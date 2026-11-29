@@ -5690,7 +5690,10 @@ body.workspace-modal-open .app-shell { user-select: none; }
 /* Running tools render expanded in the stream delivery area while the
    Thought/Action frame waits for their terminal status. */
 /* Follow reading size; rem bounds also respect the browser base font. */
-.turn-stream-tools { --stream-content-gap: clamp(.125rem, calc(var(--content-size) * .125), .25rem); display: grid; gap: var(--stream-content-gap); margin: 0 0 var(--stream-content-gap); min-width: 0; }
+/* 用户反馈：工作过程中的字体要跟随用户为 agent 选择的字体/字重。归档后的
+   Thought/Action 由 .turn-assistant-frame 提供，流式区不在那个容器里，之前只能
+   继承 :root 的 --ui-font，于是"思考"对、工具行和命令全是 UI 字体。 */
+.turn-stream-tools { --stream-content-gap: clamp(.125rem, calc(var(--content-size) * .125), .25rem); display: grid; gap: var(--stream-content-gap); margin: 0 0 var(--stream-content-gap); min-width: 0; font-family: var(--agent-other-font), var(--agent-chinese-font), sans-serif; font-weight: var(--agent-font-weight); }
 .stream-tool-row {
   border: none;
   background: transparent;
