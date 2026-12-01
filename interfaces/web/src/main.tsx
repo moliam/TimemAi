@@ -10377,11 +10377,14 @@ function TimemThread({
     };
   }, []);
   // 每次提交后让新内容吃掉底部空槽；切会话时把空槽清掉（滚动位置由既有恢复逻辑重设）。
+  // 只在真正的内容提交后读取布局：草稿节流提交、输入框局部更新等与时间线无关的
+  // Thread 重渲染不能触发整条（可能 20 万像素）时间线的强制布局。
+  const streamContentVersion = `${activeSession?.turns.at(-1)?.turn_id ?? ""}:${timelineEventsSignature(activeSession?.turns ?? [])}`;
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport || streamScrollGap <= 0) return;
     consumeStreamScrollGap(viewport);
-  });
+  }, [streamContentVersion]);
   useEffect(() => {
     resetStreamScrollGap();
   }, [activeSession?.session_id]);
@@ -10435,11 +10438,32 @@ function TimemThread({
   const pinnedScrollHeightRef = useRef(0);
   // 用户主动上滚后置位：回到底部或点“跳到最新”之前，不再自动贴底。
   const followHoldOffRef = useRef(false);
+  const turns = activeSession?.turns ?? [];
+  const streamLayoutVersion = `${turns.at(-1)?.turn_id ?? ""}:${timelineEventsSignature(turns)}`;
   const streamFollowing = activeSession?.state === "working";
+  const lastStreamFollowingRef = useRef(false);
+  const [threadAwayFromBottom, setThreadAwayFromBottom] = useState(false);
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
+    // Idle draft commits and unrelated background session events must not
+    // force a synchronous layout of the whole (potentially huge) timeline.
+    // The compensation below only matters while work is streaming or while a
+    // reserved bottom gap is active.
+    if (!streamFollowing && streamScrollGap <= 0) {
+      lastStreamFollowingRef.current = false;
+      return;
+    }
     syncStreamScrollGapLimit(viewport);
+    // On the first streaming frame, establish the baseline without trying to
+    // classify a shrink: the previous baseline may be stale from an earlier
+    // turn or from before the session switch.
+    if (lastStreamFollowingRef.current !== streamFollowing) {
+      lastStreamFollowingRef.current = streamFollowing;
+      pinnedScrollTopRef.current = viewport.scrollTop;
+      pinnedScrollHeightRef.current = viewport.scrollHeight;
+      return;
+    }
     // 只吸收「工作过程中」的变矮：任务结束时归档会一次性收起大段过程内容，
     // 那时补偿会留下整屏空白（验收里就抓到过），结束态由归档布局自己接管。
     if (!followThreadLatest.current || !streamFollowing) {
@@ -10470,7 +10494,7 @@ function TimemThread({
     }
     pinnedScrollTopRef.current = viewport.scrollTop;
     pinnedScrollHeightRef.current = viewport.scrollHeight;
-  });
+  }, [activeSession?.session_id, activeSession?.state, streamLayoutVersion, threadAwayFromBottom]);
   // 滚轮/触控板/触摸/翻页键的“向上”意图在滚动发生前就脱钩：贴底跟随只在真正
   // 回到底部时恢复。否则流式内容每帧变高，用户慢滚的那几像素会被一次次拉回底部。
   useEffect(() => {
@@ -10516,7 +10540,6 @@ function TimemThread({
     // 滚动容器在会话切换时复用同一个节点，监听一次即可。
   }, []);
 
-  const [threadAwayFromBottom, setThreadAwayFromBottom] = useState(false);
   const workingAwayButtonRef = useRef<HTMLButtonElement | null>(null);
   const workingMemoHideTimerRef = useRef<number | null>(null);
   const workingMemoPointerInsideRef = useRef(false);
@@ -10599,7 +10622,6 @@ function TimemThread({
       }
     >
   >(new Map());
-  const turns = activeSession?.turns ?? [];
   const activeSessionId = activeSession?.session_id;
   const queuedMessagesPaused =
     !!activeSession && !activeSession.message_queue.auto_send_enabled;
@@ -10797,7 +10819,7 @@ function TimemThread({
   // The version must see restored-turn hydration (events_slimmed -> full
   // events): count-stable growth otherwise strands the bottom follower
   // mid-history after a restart.
-  const latestTurnVersion = `${latestTurn?.turn_id ?? ""}:${timelineEventsSignature(turns)}`;
+  const latestTurnVersion = streamLayoutVersion;
   const liveSessionKey = sessionIds.join("\u0000");
   const liveSessionIds = useMemo(() => new Set(sessionIds), [liveSessionKey]);
   const [recentTimelineSessionIds, setRecentTimelineSessionIds] = useState<
@@ -13812,7 +13834,19 @@ function areTurnInteractionPropsEqual(
 
 // Shared interaction subscriptions avoid two document listeners per tool row/run.
 const streamInteractionSubscribers = new Set<() => void>();
-const notifyStreamInteraction = () => { for (const update of streamInteractionSubscribers) update(); };
+const notifyStreamInteraction = () => {
+  // Typing in the composer changes the selection on every keystroke. No tool
+  // row can contain that selection/focus, so skip the per-row notifications
+  // (and their DOM reads) entirely while an editor outside the timeline has
+  // focus. This keeps large sessions from doing per-keystroke work.
+  const focused = document.activeElement;
+  if (
+    focused instanceof Element &&
+    focused.closest(".composer-wrap, .expanded-text-editor, .modal, dialog")
+  )
+    return;
+  for (const update of streamInteractionSubscribers) update();
+};
 function subscribeStreamInteraction(update: () => void) {
   if (streamInteractionSubscribers.size === 0) {
     document.addEventListener("selectionchange", notifyStreamInteraction);
