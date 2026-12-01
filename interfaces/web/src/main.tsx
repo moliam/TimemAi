@@ -2557,6 +2557,14 @@ function TimemApp() {
         setSnapshotReady(true);
         return;
       }
+      if (event.type === "session_updated") {
+        toolCountBySessionRef.current.set(
+          event.session.session_id,
+          event.session.tools.length,
+        );
+        setSessions((current) => upsertSession(current, event.session));
+        return;
+      }
       if (event.type === "session_restart_cwd_resolved") {
         setSessions((current) => upsertSession(current, event.session));
         return;

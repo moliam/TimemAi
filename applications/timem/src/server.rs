@@ -110,7 +110,8 @@ use timem_session::{
         MessageQueueBlockReason, MessageQueueProjection, SessionMessageQueue,
         SessionMessageQueueError,
     },
-    CoreSessionWorkerEvent, CoreSessionWorkerHandle, CoreSessionWorkerManager, ToolGenRequest,
+    CoreSessionWorkerEvent, CoreSessionWorkerHandle, CoreSessionWorkerLifecycleState,
+    CoreSessionWorkerManager, ToolGenRequest,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -1405,6 +1406,9 @@ enum WireEvent {
         event: Box<WireEvent>,
     },
     SessionCreated {
+        session: Box<WebSession>,
+    },
+    SessionUpdated {
         session: Box<WebSession>,
     },
     SessionRenamed {
@@ -2950,6 +2954,11 @@ fn persist_prompt_context_snapshots(
     manager: &CoreSessionWorkerManager,
 ) -> Result<(), String> {
     let mut first_error = None;
+    let worker_states = manager
+        .statuses()
+        .into_iter()
+        .map(|status| (status.identity.worker_id, status.state))
+        .collect::<BTreeMap<_, _>>();
     // Match restore's authoritative owner, never BTreeMap worker ordering.
     let owners: Vec<_> = state
         .sessions
@@ -2959,6 +2968,18 @@ fn persist_prompt_context_snapshots(
         .map(|(id, session)| (id.clone(), session.primary_worker_id.clone()))
         .collect();
     for (session_id, primary) in owners {
+        // A stopped/stopping worker's context was already persisted by its
+        // explicit SessionStop. Invalidate-and-export would fail here and
+        // destroy that last usable snapshot during unrelated runtime shutdown.
+        if worker_states.get(&primary).is_some_and(|state| {
+            matches!(
+                state,
+                CoreSessionWorkerLifecycleState::Stopped
+                    | CoreSessionWorkerLifecycleState::Stopping
+            )
+        }) {
+            continue;
+        }
         let had_snapshot = current_session_store(state)?
             .prompt_context_path_for_session(&session_id)
             .try_exists()
@@ -2996,6 +3017,54 @@ fn persist_prompt_context_snapshots(
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+fn persist_prompt_context_snapshot_for_session(
+    state: &AppState,
+    session_id: &str,
+    handle: &CoreSessionWorkerHandle,
+) -> Result<(), String> {
+    remove_prompt_context_snapshot(state, session_id)?;
+    match handle.export_dynamic_context() {
+        Ok(Ok(snapshot)) => write_prompt_context_snapshot(state, session_id, &snapshot),
+        Ok(Err(error)) | Err(error) => {
+            Err(format!("prompt_context_export_failed:{session_id}:{error}"))
+        }
+    }
+}
+
+/// Persists the worker context before an explicit SessionStop tears the worker
+/// down. A repeated stop is a no-op: the previous stop snapshot is the last
+/// usable generation and must not be replaced by a failed export.
+fn persist_session_stop_context_snapshot(state: &AppState, session_id: &str) -> Result<(), String> {
+    let worker_id = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?
+        .get(session_id)
+        .map(|session| session.primary_worker_id.clone())
+        .ok_or_else(|| "session_not_found".to_string())?;
+    if worker_id.is_empty() {
+        return Ok(());
+    }
+    let lifecycle = state
+        .manager
+        .lock()
+        .map_err(|_| "worker_manager_poisoned")?
+        .statuses()
+        .into_iter()
+        .find(|status| status.identity.worker_id == worker_id)
+        .map(|status| status.state);
+    if !matches!(lifecycle, Some(CoreSessionWorkerLifecycleState::Running)) {
+        return Ok(());
+    }
+    let handle = state
+        .manager
+        .lock()
+        .map_err(|_| "worker_manager_poisoned")?
+        .handle(&worker_id)
+        .ok_or_else(|| "session_worker_not_found".to_string())?;
+    persist_prompt_context_snapshot_for_session(state, session_id, &handle)
 }
 
 fn remove_prompt_context_snapshot(state: &AppState, session_id: &str) -> Result<(), String> {
@@ -4965,6 +5034,20 @@ fn handle_command_with_id(
             }));
         }
         ClientCommand::SessionStop { session_id } => {
+            // Full stop still tears the worker down, but an explicit Web turn
+            // submission will resurrect it. Preserve the dynamic context now:
+            // once the worker exits there is no second chance to export it.
+            if let Err(error) = persist_session_stop_context_snapshot(state, &session_id) {
+                if error != "session_not_found" {
+                    state.runtime_log.record(
+                        "session_stop_context_snapshot_failed",
+                        json!({ "session_id": session_id, "reason": error }),
+                    );
+                    eprintln!(
+                        "[timem_web_warning] session_stop_context_snapshot_failed session_id={session_id:?} reason={error}"
+                    );
+                }
+            }
             {
                 let mut sessions = state
                     .sessions
@@ -13582,22 +13665,43 @@ fn create_context_with_worker(
 /// model context instead of starting from an empty one. A missing, oversized,
 /// or corrupt snapshot is not an error: the session simply starts fresh.
 fn restore_prompt_context_snapshot(state: &AppState, session_id: &str) -> Result<(), String> {
+    restore_prompt_context_snapshot_with_policy(state, session_id, true, true).map(|_| ())
+}
+
+/// Restores the snapshot written by an explicit SessionStop into the newly
+/// revived worker. Explicit user input is an authoritative resume request, so
+/// this path does not require the restart-only MEM opt-in.
+fn restore_revived_session_prompt_context(
+    state: &AppState,
+    session_id: &str,
+) -> Result<bool, String> {
+    restore_prompt_context_snapshot_with_policy(state, session_id, false, false)
+}
+
+fn restore_prompt_context_snapshot_with_policy(
+    state: &AppState,
+    session_id: &str,
+    require_restore_enabled: bool,
+    restart_semantics: bool,
+) -> Result<bool, String> {
     // MEM-scoped opt-in: shutdown snapshots always stay on disk (they reflect
     // the last exit), but auto-restore after a runtime restart only runs when
     // the user enabled it. Disabling must not consume or delete snapshots.
-    let restore_enabled = state
-        .mem
-        .lock()
-        .map(|mem| mem.settings.restore_prompt_context_on_startup)
-        .unwrap_or(false);
-    if !restore_enabled {
-        return Ok(());
+    if require_restore_enabled {
+        let restore_enabled = state
+            .mem
+            .lock()
+            .map(|mem| mem.settings.restore_prompt_context_on_startup)
+            .unwrap_or(false);
+        if !restore_enabled {
+            return Ok(false);
+        }
     }
     let store = current_session_store(state)?;
     let path = store.prompt_context_path_for_session(session_id);
     let metadata = match std::fs::metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("prompt_context_stat_failed:{error}")),
     };
     if metadata.len() > MAX_PROMPT_CONTEXT_SNAPSHOT_BYTES {
@@ -13606,7 +13710,7 @@ fn restore_prompt_context_snapshot(state: &AppState, session_id: &str) -> Result
     }
     let payload =
         std::fs::read(&path).map_err(|error| format!("prompt_context_read_failed:{error}"))?;
-    // A shutdown snapshot is a single-use handoff. Consume before importing:
+    // A stop/restart snapshot is a single-use handoff. Consume before importing:
     // a crash after subsequent compaction must never resurrect this generation.
     // Failure to invalidate fails closed, before any worker sees the snapshot.
     remove_prompt_context_snapshot(state, session_id)?;
@@ -13616,7 +13720,7 @@ fn restore_prompt_context_snapshot(state: &AppState, session_id: &str) -> Result
             eprintln!(
                 "[timem_web_warning] prompt_context_restore_failed session_id={session_id:?} reason={error}"
             );
-            return Ok(());
+            return Ok(false);
         }
     };
     let session = state
@@ -13643,14 +13747,20 @@ fn restore_prompt_context_snapshot(state: &AppState, session_id: &str) -> Result
         .map_err(|_| "session_store_poisoned")?;
     if let Some(session) = sessions.get_mut(session_id) {
         session.restored_context_prompt_tokens = Some(baseline);
-        // A restart makes the memo inactive by design. The snapshot value is
-        // kept as the authoritative "previous active memo" for the resume
-        // notice; the WebUI indicator stays hidden until the model recreates
-        // the memo.
-        session.active_memo = None;
-        session.previous_memo_for_notice = previous_memo;
+        if restart_semantics {
+            // A restart makes the memo inactive by design. The snapshot value
+            // is kept as the authoritative "previous active memo" for the
+            // resume notice; the WebUI indicator stays hidden until the model
+            // recreates the memo.
+            session.active_memo = None;
+            session.previous_memo_for_notice = previous_memo;
+        } else {
+            // A stop/revive is an explicit continuation; the imported memo is
+            // live again, so expose it instead of pretending it was deleted.
+            session.active_memo = previous_memo;
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Authoritative context reset: drops the worker's dynamic prompt context and
@@ -14007,6 +14117,12 @@ fn submit_turn_with_selected_attachments_and_kind(
     entry_kind: &str,
 ) -> Result<WebTurn, String> {
     validate_session_model_service_config(state, session_id)?;
+    // Only an explicit user Turn revives a fully stopped Session. Timer,
+    // mailbox and other Host-generated system turns keep the pre-existing
+    // fallback behavior: a stopped Session must not be woken implicitly.
+    if !entry_kind_is_system_input(entry_kind) {
+        ensure_session_primary_worker(state, session_id)?;
+    }
     apply_pending_session_mcp(state, session_id)?;
     let request = {
         let sessions = state
@@ -14454,6 +14570,233 @@ fn update_all_worker_tool_discovery_preferences(
             }
         }
     }
+    Ok(())
+}
+
+/// Ensures a user-initiated Turn has a live primary worker. Stopped workers
+/// are intentionally retained in the manager so diagnostics can still see
+/// their final state; they are not usable for execution and must be replaced
+/// before a new Turn can be admitted.
+fn ensure_session_primary_worker(state: &AppState, session_id: &str) -> Result<(), String> {
+    let worker_id = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?
+        .get(session_id)
+        .map(|session| session.primary_worker_id.clone())
+        .ok_or_else(|| "session_not_found".to_string())?;
+    let lifecycle = state
+        .manager
+        .lock()
+        .map_err(|_| "worker_manager_poisoned")?
+        .statuses()
+        .into_iter()
+        .find(|status| status.identity.worker_id == worker_id)
+        .map(|status| status.state);
+    if matches!(lifecycle, Some(CoreSessionWorkerLifecycleState::Running)) {
+        return Ok(());
+    }
+    revive_session_primary_worker(state, session_id)
+}
+
+/// Replaces a missing/stopped primary worker in the same context. Session
+/// history, roles, timers, cwd and runtime profile stay Host-owned; only the
+/// execution worker is new. A context snapshot captured by SessionStop is
+/// imported before the next Turn, preserving the model's dynamic context.
+fn revive_session_primary_worker(state: &AppState, session_id: &str) -> Result<(), String> {
+    let (old_worker_id, context_id, display_name, parent_worker_id, current_dir, context_exists) = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        let session = sessions
+            .get(session_id)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        let old_worker_id = session.primary_worker_id.clone();
+        let old_worker = session
+            .workers
+            .iter()
+            .find(|worker| worker.worker_id == old_worker_id)
+            .cloned();
+        let context_id = old_worker
+            .as_ref()
+            .map(|worker| worker.context_id.clone())
+            .filter(|context_id| !context_id.is_empty())
+            .or_else(|| {
+                (!session.active_context_id.is_empty()).then(|| session.active_context_id.clone())
+            })
+            .unwrap_or_default();
+        let context_exists = !context_id.is_empty()
+            && session
+                .contexts
+                .iter()
+                .any(|context| context.context_id == context_id);
+        let display_name = old_worker
+            .as_ref()
+            .map(|worker| worker.display_name.clone());
+        let parent_worker_id = old_worker
+            .as_ref()
+            .and_then(|worker| worker.parent_worker_id.clone());
+        let current_dir = if session.current_dir.trim().is_empty() {
+            state.template.current_dir.clone()
+        } else {
+            PathBuf::from(&session.current_dir)
+        };
+        (
+            old_worker_id,
+            context_id,
+            display_name,
+            parent_worker_id,
+            current_dir,
+            context_exists,
+        )
+    };
+
+    if !old_worker_id.is_empty() {
+        let shutdown_error = {
+            let mut manager = state
+                .manager
+                .lock()
+                .map_err(|_| "worker_manager_poisoned")?;
+            if manager.handle(&old_worker_id).is_some() {
+                manager.shutdown_worker(&old_worker_id).err()
+            } else {
+                None
+            }
+        };
+        if let Some(error) = shutdown_error {
+            state.runtime_log.record(
+                "session_worker_revival_old_shutdown_failed",
+                json!({
+                    "session_id": session_id,
+                    "worker_id": old_worker_id,
+                    "reason": error,
+                }),
+            );
+            eprintln!(
+                "[timem_web_warning] session_worker_revival_old_shutdown_failed session_id={session_id:?} worker_id={old_worker_id:?} reason={error}"
+            );
+        }
+    }
+
+    // Remove the stale projection before spawning. Otherwise the manager's
+    // new worker and the dead worker would both be visible to the WebUI.
+    {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        session
+            .workers
+            .retain(|worker| worker.worker_id != old_worker_id);
+        if !context_id.is_empty() {
+            if let Some(context) = session
+                .contexts
+                .iter_mut()
+                .find(|context| context.context_id == context_id)
+            {
+                context
+                    .worker_ids
+                    .retain(|worker_id| worker_id != &old_worker_id);
+            }
+        }
+        if session.primary_worker_id == old_worker_id {
+            session.primary_worker_id.clear();
+        }
+        session.state = aggregate_web_session_state(&session.workers, "ready");
+    }
+
+    let new_context_id = if context_exists {
+        attach_worker_to_session_context(
+            state,
+            session_id,
+            &context_id,
+            display_name,
+            parent_worker_id,
+            true,
+        )?;
+        context_id
+    } else {
+        create_context_with_worker(
+            state,
+            session_id,
+            current_dir,
+            display_name,
+            parent_worker_id,
+            true,
+        )?
+        .0
+    };
+
+    {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        session.active_context_id = new_context_id.clone();
+        session.state = aggregate_web_session_state(&session.workers, "ready");
+    }
+
+    let restored = match restore_revived_session_prompt_context(state, session_id) {
+        Ok(restored) => restored,
+        Err(error) => {
+            state.runtime_log.record(
+                "session_worker_revival_context_restore_failed",
+                json!({
+                    "session_id": session_id,
+                    "reason": error,
+                }),
+            );
+            eprintln!(
+                "[timem_web_warning] session_worker_revival_context_restore_failed session_id={session_id:?} reason={error}"
+            );
+            false
+        }
+    };
+    if !restored {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.resume_notice_pending = true;
+            if session.previous_memo_for_notice.is_none() {
+                session.previous_memo_for_notice = session.active_memo.take();
+            }
+            session.state = aggregate_web_session_state(&session.workers, "ready");
+        }
+    }
+
+    sync_worker_timers(state, session_id);
+    let session_snapshot = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?
+        .get(session_id)
+        .cloned()
+        .ok_or_else(|| "session_not_found".to_string())?;
+    persist_web_session(state, session_id)?;
+    publish_semantic(
+        state,
+        WireEvent::SessionUpdated {
+            session: Box::new(session_snapshot),
+        },
+    );
+    state.runtime_log.record(
+        "session_worker_revived",
+        json!({
+            "session_id": session_id,
+            "old_worker_id": old_worker_id,
+            "context_id": new_context_id,
+            "context_restored": restored,
+        }),
+    );
     Ok(())
 }
 
@@ -16990,6 +17333,7 @@ fn submit_toolgen_turn(
     let user_instruction = user_instruction
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    ensure_session_primary_worker(state, session_id)?;
     apply_pending_session_mcp(state, session_id)?;
     let turn = start_web_toolgen_turn(
         state,

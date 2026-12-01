@@ -2456,6 +2456,210 @@ fn interrupted_session_persists_without_an_active_or_pending_turn() {
 }
 
 #[test]
+fn web_turn_submit_revives_a_stopped_primary_worker_in_place() {
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "revive-stopped");
+    let (old_worker_id, old_context_id) = {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&session_id];
+        (
+            session.primary_worker_id.clone(),
+            session.active_context_id.clone(),
+        )
+    };
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&session_id).unwrap();
+        // The revived worker gets a fresh default HTTP model client. Keep it
+        // local and fail-fast so this test exercises admission, not networking.
+        session.runtime.settings.config.base_url = "http://127.0.0.1:9".to_string();
+    }
+
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("stop-before-revive"),
+        ClientCommand::SessionStop {
+            session_id: session_id.clone(),
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    while state
+        .manager
+        .lock()
+        .unwrap()
+        .statuses()
+        .iter()
+        .any(|status| status.state == CoreSessionWorkerLifecycleState::Running)
+    {
+        assert!(started.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let event = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("submit-after-revive"),
+        ClientCommand::TurnSubmit {
+            session_id: session_id.clone(),
+            text: "continue after stop".to_string(),
+            attachment_ids: None,
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap()
+    .expect("turn submit must return the authoritative turn");
+    let WireEvent::TurnUpdated {
+        session_id: event_session_id,
+        turn,
+    } = event
+    else {
+        panic!("turn submit must publish TurnUpdated");
+    };
+    assert_eq!(event_session_id, session_id);
+    assert_eq!(turn.state, "pending");
+    assert_eq!(turn.user_entries[0].text, "continue after stop");
+
+    let sessions = state.sessions.lock().unwrap();
+    let session = &sessions[&session_id];
+    assert_eq!(session.workers.len(), 1);
+    assert_ne!(session.primary_worker_id, old_worker_id);
+    assert_eq!(session.contexts.len(), 1);
+    assert_eq!(session.contexts[0].context_id, old_context_id);
+    assert_eq!(
+        session.contexts[0].worker_ids,
+        vec![session.primary_worker_id.clone()]
+    );
+    assert_eq!(session.active_context_id, old_context_id);
+    assert!(matches!(session.state.as_str(), "ready" | "working"));
+    drop(sessions);
+
+    let manager = std::mem::take(&mut *state.manager.lock().unwrap());
+    manager.shutdown_all().unwrap();
+}
+
+#[test]
+fn stopped_session_revival_restores_the_saved_dynamic_context() {
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "revive-with-context");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&session_id).unwrap();
+        session.runtime.settings.config.base_url = "http://127.0.0.1:9".to_string();
+    }
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("stop-with-context"),
+        ClientCommand::SessionStop {
+            session_id: session_id.clone(),
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    while state
+        .manager
+        .lock()
+        .unwrap()
+        .statuses()
+        .iter()
+        .any(|status| status.state == CoreSessionWorkerLifecycleState::Running)
+    {
+        assert!(started.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let snapshot = agent_core::DynamicContextSnapshot {
+        deltas: Vec::new(),
+        native_exchanges: Vec::new(),
+        last_observed_prompt_tokens: 4321,
+        active_memo: Some("snapshot memo".to_string()),
+        pending_forcible_memo_note: None,
+        pending_interrupted_memo_note: None,
+        active_timers: Vec::new(),
+    };
+    write_prompt_context_snapshot(&state, &session_id, &snapshot).unwrap();
+    let path = current_session_store(&state)
+        .unwrap()
+        .prompt_context_path_for_session(&session_id);
+    assert!(path.exists());
+
+    let event = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("submit-with-context"),
+        ClientCommand::TurnSubmit {
+            session_id: session_id.clone(),
+            text: "resume with context".to_string(),
+            attachment_ids: None,
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap()
+    .expect("turn submit must revive the worker");
+    assert!(matches!(event, WireEvent::TurnUpdated { .. }));
+
+    let sessions = state.sessions.lock().unwrap();
+    let session = &sessions[&session_id];
+    assert_eq!(session.restored_context_prompt_tokens, Some(4321));
+    assert_eq!(session.active_memo.as_deref(), Some("snapshot memo"));
+    assert!(!path.exists());
+    drop(sessions);
+
+    let manager = std::mem::take(&mut *state.manager.lock().unwrap());
+    manager.shutdown_all().unwrap();
+}
+
+#[test]
+fn runtime_shutdown_preserves_a_stopped_sessions_context_snapshot() {
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "snapshot-preserved");
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("stop-for-snapshot"),
+        ClientCommand::SessionStop {
+            session_id: session_id.clone(),
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    while state
+        .manager
+        .lock()
+        .unwrap()
+        .statuses()
+        .iter()
+        .any(|status| status.state == CoreSessionWorkerLifecycleState::Running)
+    {
+        assert!(started.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let path = current_session_store(&state)
+        .unwrap()
+        .prompt_context_path_for_session(&session_id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"last stop snapshot").unwrap();
+    {
+        let manager = state.manager.lock().unwrap();
+        persist_prompt_context_snapshots(&state, &manager).unwrap();
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"last stop snapshot");
+    std::fs::remove_file(&path).unwrap();
+
+    let manager = std::mem::take(&mut *state.manager.lock().unwrap());
+    manager.shutdown_all().unwrap();
+}
+
+#[test]
 fn stale_turn_started_without_command_id_cannot_revive_an_interrupted_session() {
     let state = routing_test_state();
     let session_id = "session_a";

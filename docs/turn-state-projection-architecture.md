@@ -623,9 +623,12 @@ Bridge/Core 进程重启则完全不同：旧 runtime incarnation 的 Active Tur
 | 浏览器 reconnect（同一进程） | 从 Pod Snapshot 恢复 Active + admission + intent | 不重放浏览器 command；继续接收后续权威事件 | 不能依据浏览器旧状态重新判归属 |
 | Bridge/Core 进程重启 | 所有 live dispatch ownership 失效 | 保留 Session FIFO 可见项，但清除派发锁与 continuation grant；未完成 Turn 标记 interrupted | 启动时绝不 redrive；队列项仅可在新的权威 grant 或显式队列命令后执行 |
 | MEM switch | 受 `mem_epoch` barrier 阻断 | 旧 MEM intent 不进入新 MEM | 输入、附件、ACK 同 epoch 隔离 |
-| Session delete/shutdown | 拒绝新 intent并取消当前 Turn | 丢弃/显式失败未启动 intent | 不在后台偷偷启动下一 Turn |
+| Session delete | 拒绝新 intent并取消当前 Turn | 丢弃/显式失败未启动 intent | 不在后台偷偷启动下一 Turn |
+| Session stop（显式全停） | 关闭该 Session 的 worker 并取消当前 Turn；阻塞自动 continuation | 保留已入队 intent，但停止期间不派发 | 下一次显式用户 `turn_submit` 可在同一 Context 内重建 primary worker 并恢复 stop snapshot；timer/mailbox 等 Host 自动 Turn 不得隐式唤醒 |
 
 特别地，decision reply 不是用户 task 输入；ToolGen guidance 也不能借用 supplement 通道。二者必须保留自己的命令类型和目标身份，避免“任何晚到文字都转下一 Turn”这种错误泛化。
+
+Session stop 不是永久 tombstone。它仍保持“全停”语义：释放该 Session 的 worker、阻塞队列自动 continuation，且 Host 自动产生的 timer/mailbox Turn 不会唤醒它。只有用户在输入框显式提交新 Turn（Host 权威用户输入）才是 resume 请求，Host 可以在原 Context 内重建 primary worker 并恢复 stop 时保存的 dynamic context。
 
 ### 9.7 UX 文案与控件建议
 

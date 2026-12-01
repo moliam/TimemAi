@@ -727,6 +727,7 @@ export type WireEvent =
       error?: string;
     }
   | { type: "session_created"; session: Session }
+  | { type: "session_updated"; session: Session }
   | { type: "session_renamed"; session_id: string; display_name: string }
   | {
       type: "session_memo_updated";
