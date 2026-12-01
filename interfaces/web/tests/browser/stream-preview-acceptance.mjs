@@ -781,6 +781,23 @@ async function main() {
         gap: total.getBoundingClientRect().left - elapsed.getBoundingClientRect().right,
         text: win.textContent };
     })()`);
+    const timeBaseline = await browser.evaluate(`(() => {
+      const nodes = [...document.querySelectorAll(
+        '.stream-working-total .time-flip-digit-placeholder, .stream-working-total .time-flip-static, .stream-working-total .stream-working-calls',
+      )];
+      return nodes.map((node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rect = [...range.getClientRects()][0];
+        return { text: node.textContent.trim(), top: rect.top, bottom: rect.bottom };
+      });
+    })()`);
+    assert(timeBaseline.length >= 3, `working-time baseline nodes missing: ${JSON.stringify(timeBaseline)}`);
+    assert(
+      Math.max(...timeBaseline.map((item) => item.top)) - Math.min(...timeBaseline.map((item) => item.top)) <= 1 &&
+        Math.max(...timeBaseline.map((item) => item.bottom)) - Math.min(...timeBaseline.map((item) => item.bottom)) <= 1,
+      `working-time digits, units and AI count must share one baseline: ${JSON.stringify(timeBaseline)}`,
+    );
     publishThinking(32, `${thinkingTail} newest tick`);
     await sleep(180);
     const afterTick = await browser.evaluate(`(() => {

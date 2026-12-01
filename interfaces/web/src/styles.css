@@ -6831,6 +6831,9 @@ body.workspace-modal-open .app-shell { user-select: none; }
 .time-flip,
 .time-flip-number { display: inline-flex; align-items: baseline; white-space: nowrap; }
 .time-flip-static { display: inline-block; }
+/* Keep paint containment only: layout/style containment changes the inline
+   grid's synthesized baseline, which lifts the digits above their unit (m/s)
+   and the trailing "AI N" label. */
 .time-flip-digit {
   position: relative;
   display: inline-grid;
@@ -6838,7 +6841,7 @@ body.workspace-modal-open .app-shell { user-select: none; }
   height: 1.15em;
   line-height: 1.15em;
   overflow: hidden;
-  contain: layout style paint;
+  contain: paint;
   isolation: isolate;
   font-variant-numeric: tabular-nums;
   text-align: center;

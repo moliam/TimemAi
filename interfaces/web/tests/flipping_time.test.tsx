@@ -42,6 +42,9 @@ describe("flipping live time", () => {
     expect(styles).toContain("animation: time-digit-roll-in .24s");
     expect(styles).toContain("contain: paint;");
     expect(styles).toContain("isolation: isolate;");
+    const digitRule = styles.match(/\.time-flip-digit\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(digitRule).toContain("contain: paint;");
+    expect(digitRule).not.toMatch(/contain:\s*[^;]*layout/);
     expect(styles).not.toMatch(/time-digit-roll-(?:in|out)[^}]*opacity/);
     expect(styles).toMatch(/prefers-reduced-motion: reduce[\s\S]*\.time-flip-digit-out \{ display: none; animation: none;/);
   });
