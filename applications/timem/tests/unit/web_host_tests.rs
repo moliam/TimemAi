@@ -12053,7 +12053,10 @@ fn debug_worker_event_pipeline_persists_native_dumps_metrics_and_repair_history(
         session_id,
         CoreSessionWorkerEvent::ModelResponse {
             round: 1,
-            usage: UsageStats::zero(),
+            usage: UsageStats {
+                completion_tokens: 100,
+                ..UsageStats::zero()
+            },
             content: "I will inspect the workspace.".to_string(),
             reasoning: String::new(),
             reasoning_truncated: false,
@@ -12168,6 +12171,14 @@ fn debug_worker_event_pipeline_persists_native_dumps_metrics_and_repair_history(
     );
     assert!(
         statistics.contains("<span>TTFT Samples</span><strong>1</strong>"),
+        "{statistics}"
+    );
+    assert!(
+        statistics.contains("<span>Speed Mean</span><strong>235 t/s</strong>"),
+        "{statistics}"
+    );
+    assert!(
+        statistics.contains("<span>Speed Samples</span><strong>1</strong>"),
         "{statistics}"
     );
     assert!(statistics.contains("Finish reason: length"), "{statistics}");
