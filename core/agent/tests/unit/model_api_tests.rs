@@ -2418,6 +2418,64 @@ fn kimi_chat_stream_preserves_reasoning_content_in_tool_continuation() {
 }
 
 #[test]
+fn invalid_native_tool_names_are_sanitized_for_provider_replay() {
+    fn call(name: &str) -> crate::NativeToolCall {
+        crate::NativeToolCall {
+            assistant_continuation: None,
+            id: "call_bad".to_string(),
+            name: name.to_string(),
+            arguments: json!({"fields": "null", "mode": "continue"}),
+            raw_arguments: r#"{"fields": "null", "mode": "continue"}"#.to_string(),
+        }
+    }
+    let exchange = crate::NativeExchange {
+        delta_id: "pd_bad".to_string(),
+        assistant_text: String::new(),
+        calls: vec![call("bash-emulation>false\n"), call("readfile")],
+        results: Vec::new(),
+    };
+
+    // OpenAI Responses replay.
+    let items = openai_responses_exchange_items(&exchange);
+    assert_eq!(items[0]["name"], "unsupported_tool");
+    assert_eq!(items[1]["name"], "readfile");
+
+    // OpenAI chat-completions replay.
+    let cfg = config(ApiProtocol::OpenAiCompatible);
+    let messages = openai_chat_exchange_messages(&cfg, &exchange);
+    let tool_calls = messages[0]["tool_calls"].as_array().unwrap();
+    assert_eq!(tool_calls[0]["function"]["name"], "unsupported_tool");
+    assert_eq!(tool_calls[1]["function"]["name"], "readfile");
+
+    // Anthropic replay.
+    let blocks = anthropic_exchange_messages(&exchange);
+    let assistant = blocks[0]["content"].as_array().unwrap();
+    assert_eq!(assistant[0]["name"], "unsupported_tool");
+    assert_eq!(assistant[1]["name"], "readfile");
+
+    // Result text preserves the original invalid name for model guidance.
+    let results = vec![crate::NativeToolResult {
+        call_id: "call_bad".to_string(),
+        name: "bash-emulation>false\n".to_string(),
+        content: "Action result: bash-emulation>false\nerror: unsupported_action".to_string(),
+        is_error: true,
+    }];
+    let response_items = {
+        let mut exchange = exchange.clone();
+        exchange.results = results;
+        openai_responses_exchange_items(&exchange)
+    };
+    let output = response_items
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .expect("output item");
+    assert!(output["output"]
+        .as_str()
+        .unwrap()
+        .contains("bash-emulation>false"));
+}
+
+#[test]
 fn zhipu_reasoning_defaults_disable_and_final_wire_guards() {
     for suffix in ["5.2", "5.3", "5.3-flash"] {
         let mut cfg = zhipu_config(suffix);

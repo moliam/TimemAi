@@ -1,5 +1,6 @@
 use crate::reasoning::EffectiveReasoning;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::response_protocol::KNOWN_PROMPT_BOUNDARIES;
@@ -679,12 +680,26 @@ fn exchanges_for_delta<'a>(
         .filter(move |exchange| exchange.delta_id == delta_id)
 }
 
+fn provider_safe_tool_name(name: &str) -> Cow<'_, str> {
+    const MAX_LEN: usize = 64;
+    if !name.is_empty()
+        && name.len() <= MAX_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Borrowed("unsupported_tool")
+    }
+}
+
 fn openai_chat_exchange_messages(
     config: &ModelServiceConfig,
     exchange: &crate::NativeExchange,
 ) -> Vec<Value> {
     let mut messages = vec![
-        json!({"role":"assistant","content":optional_text(&exchange.assistant_text),"tool_calls":exchange.calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.raw_arguments}})).collect::<Vec<_>>()}),
+        json!({"role":"assistant","content":optional_text(&exchange.assistant_text),"tool_calls":exchange.calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":provider_safe_tool_name(&call.name),"arguments":call.raw_arguments}})).collect::<Vec<_>>()}),
     ];
     if crate::model_catalog::chat_preserves_reasoning(config) {
         if let Some(metadata) = exchange
@@ -740,7 +755,7 @@ fn openai_responses_exchange_items(exchange: &crate::NativeExchange) -> Vec<Valu
     if !exchange.assistant_text.trim().is_empty() {
         items.push(json!({"role":"assistant","content":[{"type":"output_text","text":exchange.assistant_text}]}));
     }
-    items.extend(exchange.calls.iter().map(|call| json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":call.raw_arguments})));
+    items.extend(exchange.calls.iter().map(|call| json!({"type":"function_call","call_id":call.id,"name":provider_safe_tool_name(&call.name),"arguments":call.raw_arguments})));
     items.extend(exchange.results.iter().map(|result| json!({"type":"function_call_output","call_id":result.call_id,"output":result.content})));
     items
 }
@@ -780,7 +795,7 @@ fn anthropic_exchange_messages(exchange: &crate::NativeExchange) -> Vec<Value> {
         assistant_content.push(json!({"type":"text","text":exchange.assistant_text}));
     }
     assistant_content.extend(exchange.calls.iter().map(
-        |call| json!({"type":"tool_use","id":call.id,"name":call.name,"input":call.arguments}),
+        |call| json!({"type":"tool_use","id":call.id,"name":provider_safe_tool_name(&call.name),"input":call.arguments}),
     ));
     vec![
         json!({"role":"assistant","content":assistant_content}),
