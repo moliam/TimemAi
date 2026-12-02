@@ -24,6 +24,12 @@ Each endpoint object:
   stream                      bool, default false
   http_headers                object of extra request headers, default {}
   request_fields              object of extra request body fields, default {}
+
+A custom header named X-Sticky-Key is session-scoped: the host replaces its
+value with a stable per-Session key (timem-<session_id>) on every model
+request, so one conversation keeps route affinity across rounds and model
+upgrades. Keep the header present in the endpoint preset to opt in; do not
+configure one global fixed value for all Sessions.
   allow_cross_origin_redirects  bool, default false
   private_ca_pem              string PEM bundle, default empty
 
