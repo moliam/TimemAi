@@ -193,6 +193,10 @@ const ENDPOINT_OWNED_ENV_KEYS: [&str; 11] = [
     "TIMEM_REASONING_EFFORT",
     "TIMEM_STREAM",
 ];
+/// CHJ-style route affinity header. When an endpoint already carries this
+/// header, the Host replaces its value with a stable per-Session key so one
+/// conversation keeps the same upstream route across rounds and model upgrades.
+const SESSION_STICKY_HEADER: &str = "X-Sticky-Key";
 const WORK_INSTRUCTION_DECISION_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTANCE_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 const INSTANCE_HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -7808,7 +7812,8 @@ fn create_session_in_group(
     let current_dir = state
         .template
         .resolve_workspace(requested_workspace.as_deref())?;
-    let settings = state.template.session_settings(&env_overrides)?;
+    let mut settings = state.template.session_settings(&env_overrides)?;
+    apply_session_sticky_key(&mut settings.config, &session_id);
     let session_env = state.template.session_env(&settings, &env_overrides);
     let runtime = WebSessionRuntime {
         model_endpoint_id: None,
@@ -8729,7 +8734,8 @@ fn restore_stored_session(
     let forward_compatible_cache =
         forward_compatible_session_cache(&stored_env, &explicit_overrides);
     let cached_env = sanitize_restored_session_env(stored_env, &explicit_overrides);
-    let settings = state.template.restored_session_settings(&cached_env)?;
+    let mut settings = state.template.restored_session_settings(&cached_env)?;
+    apply_session_sticky_key(&mut settings.config, &stored.session_id);
     let session_env = state.template.session_env(&settings, &cached_env);
     let runtime = WebSessionRuntime {
         model_endpoint_id: stored.model_endpoint_id.clone(),
@@ -15285,7 +15291,11 @@ fn session_uses_model_endpoint(session: &WebSession, endpoint: &ModelEndpointCon
         && config.openai_compatible.enable_thinking.is_none()
         && config.openai_compatible.reasoning_effort == expected_reasoning
         && config.api_key == endpoint.api_key
-        && config.http_headers == endpoint.http_headers
+        && {
+            let mut expected_headers = endpoint.http_headers.clone();
+            apply_session_sticky_key_to_headers(&mut expected_headers, &session.session_id);
+            config.http_headers == expected_headers
+        }
         && config.request_fields == endpoint.request_fields
         && config.http_transport.allow_cross_origin_redirects
             == endpoint.allow_cross_origin_redirects
@@ -15640,6 +15650,25 @@ fn project_endpoint_onto_config(
     Ok(())
 }
 
+fn session_sticky_key(session_id: &str) -> String {
+    format!("timem-{session_id}")
+}
+
+fn apply_session_sticky_key_to_headers(headers: &mut BTreeMap<String, String>, session_id: &str) {
+    let Some(name) = headers
+        .keys()
+        .find(|name| name.eq_ignore_ascii_case(SESSION_STICKY_HEADER))
+        .cloned()
+    else {
+        return;
+    };
+    headers.insert(name, session_sticky_key(session_id));
+}
+
+fn apply_session_sticky_key(config: &mut ModelServiceConfig, session_id: &str) {
+    apply_session_sticky_key_to_headers(&mut config.http_headers, session_id);
+}
+
 fn supported_reasoning_levels(config: &ModelServiceConfig) -> Vec<String> {
     if let Some(levels) = &config.openai_compatible.requirements.allowed_reasoning {
         return levels.clone();
@@ -15696,6 +15725,10 @@ fn model_endpoint_session_candidate(
 ) -> Result<WebSession, String> {
     let mut candidate = session.clone();
     project_endpoint_onto_config(&mut candidate.runtime.settings.config, endpoint)?;
+    apply_session_sticky_key(
+        &mut candidate.runtime.settings.config,
+        &candidate.session_id,
+    );
     let max_input_override = candidate
         .runtime
         .endpoint_max_input_tokens
@@ -15744,7 +15777,8 @@ fn worker_model_service_route_for_session(
     state: &AppState,
     session: &WebSession,
 ) -> Result<WorkerModelServiceRoute, String> {
-    let config = session.runtime.settings.config.clone();
+    let mut config = session.runtime.settings.config.clone();
+    apply_session_sticky_key(&mut config, &session.session_id);
     let active_endpoint_id = config.interaction.model_endpoint_id.as_deref();
     let endpoints = state
         .mem
@@ -15768,6 +15802,7 @@ fn worker_model_service_route_for_session(
         };
         let mut fallback = config.clone();
         project_endpoint_onto_config(&mut fallback, endpoint)?;
+        apply_session_sticky_key(&mut fallback, &session.session_id);
         apply_session_endpoint_input_override(&mut fallback, &session.runtime, endpoint_id);
         apply_session_reasoning_override(
             &mut fallback,
@@ -15974,6 +16009,7 @@ fn apply_model_endpoint_chain(
         }
         let mut config = base_config.clone();
         project_endpoint_onto_config(&mut config, endpoint)?;
+        apply_session_sticky_key(&mut config, &candidate.session_id);
         apply_session_endpoint_input_override(&mut config, &candidate.runtime, &endpoint.id);
         apply_session_reasoning_override(
             &mut config,
@@ -16049,6 +16085,7 @@ fn update_session_reasoning_effort(
 
     let mut active_config = candidate.runtime.settings.config.clone();
     project_endpoint_onto_config(&mut active_config, &active_endpoint)?;
+    apply_session_sticky_key(&mut active_config, session_id);
     // An empty selection means "follow the model default": drop the session
     // override instead of validating it as a concrete level. Re-projecting
     // above already restored the endpoint's own reasoning configuration.
@@ -16162,6 +16199,7 @@ fn update_session_endpoint_override(
     if active_id == Some(endpoint_id.as_str()) {
         let mut active_config = candidate.runtime.settings.config.clone();
         project_endpoint_onto_config(&mut active_config, &active_endpoint)?;
+        apply_session_sticky_key(&mut active_config, session_id);
         apply_session_endpoint_input_override(&mut active_config, &candidate.runtime, &endpoint_id);
         apply_session_reasoning_override(
             &mut active_config,
@@ -16307,7 +16345,8 @@ fn unbind_session_model_endpoint(
     for key in ENDPOINT_OWNED_ENV_KEYS {
         filtered_overrides.remove(key);
     }
-    let settings = state.template.session_settings(&filtered_overrides)?;
+    let mut settings = state.template.session_settings(&filtered_overrides)?;
+    apply_session_sticky_key(&mut settings.config, session_id);
     let session_env = state.template.session_env(&settings, &filtered_overrides);
     candidate.runtime.settings = settings;
     candidate.runtime.env = session_env;

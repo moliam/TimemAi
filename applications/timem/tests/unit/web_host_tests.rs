@@ -18660,6 +18660,151 @@ fn model_endpoint_apply_persistence_failure_rolls_back_worker_memory_and_disk() 
 }
 
 #[test]
+fn session_sticky_key_is_scoped_per_session_and_shared_across_failover() {
+    let sticky_endpoint = |id: &str, model: &str, static_key: &str| ModelEndpointConfig {
+        catalog_id: None,
+        requirements: Default::default(),
+        id: id.to_string(),
+        name: id.to_string(),
+        model: model.to_string(),
+        api_protocol: "openai-compatible".to_string(),
+        response_protocol: "xml".to_string(),
+        base_url: "https://sticky.example.test/v1".to_string(),
+        max_llm_input_tokens: 32_000,
+        max_llm_output_tokens: 4_000,
+        stream: false,
+        api_key: "secret".to_string(),
+        http_headers: BTreeMap::from([
+            ("X-Sticky-Key".to_string(), static_key.to_string()),
+            ("X-Tenant".to_string(), "shared-tenant".to_string()),
+        ]),
+        request_fields: Default::default(),
+        allow_cross_origin_redirects: false,
+        private_ca_pem: String::new(),
+        reasoning_effort: None,
+        function_calling: true,
+        capability_probe: None,
+    };
+    let endpoint = sticky_endpoint("endpoint-sticky-a", "sticky-model-a", "endpoint-static-a");
+    let session_a = test_web_session("abc123", 0, "A".to_string());
+    let session_b = test_web_session("def456", 1, "B".to_string());
+    let candidate_a = model_endpoint_session_candidate(&session_a, &endpoint).unwrap();
+    let candidate_b = model_endpoint_session_candidate(&session_b, &endpoint).unwrap();
+    assert_eq!(
+        candidate_a
+            .runtime
+            .settings
+            .config
+            .http_headers
+            .get("X-Sticky-Key")
+            .map(String::as_str),
+        Some("timem-abc123")
+    );
+    assert_eq!(
+        candidate_b
+            .runtime
+            .settings
+            .config
+            .http_headers
+            .get("X-Sticky-Key")
+            .map(String::as_str),
+        Some("timem-def456")
+    );
+    assert_eq!(
+        candidate_a
+            .runtime
+            .settings
+            .config
+            .http_headers
+            .get("X-Tenant")
+            .map(String::as_str),
+        Some("shared-tenant")
+    );
+    assert_eq!(
+        endpoint
+            .http_headers
+            .get("X-Sticky-Key")
+            .map(String::as_str),
+        Some("endpoint-static-a")
+    );
+    assert!(session_uses_model_endpoint(&candidate_a, &endpoint));
+
+    // A stale endpoint-wide key must not count as the current Session route:
+    // the next refresh reapplies the Session-scoped key.
+    let mut stale = candidate_a.clone();
+    stale
+        .runtime
+        .settings
+        .config
+        .http_headers
+        .insert("X-Sticky-Key".to_string(), "endpoint-static-a".to_string());
+    assert!(!session_uses_model_endpoint(&stale, &endpoint));
+
+    // Active and failover routes in one Session must carry the same key.
+    let state = routing_test_state();
+    let failover_endpoint =
+        sticky_endpoint("endpoint-sticky-b", "sticky-model-b", "endpoint-static-b");
+    {
+        let mut mem = state.mem.lock().unwrap();
+        mem.model_endpoints = vec![endpoint.clone(), failover_endpoint.clone()];
+    }
+    let session_id = "session_a";
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(session_id).unwrap();
+        session.runtime.model_endpoint_id = Some(endpoint.id.clone());
+        session.runtime.active_model_endpoint_id = Some(endpoint.id.clone());
+        session.runtime.model_endpoint_ids =
+            vec![endpoint.id.clone(), failover_endpoint.id.clone()];
+        session.runtime.settings.config = model_endpoint_session_candidate(session, &endpoint)
+            .unwrap()
+            .runtime
+            .settings
+            .config;
+    }
+    let route =
+        worker_model_service_route_for_session(&state, &state.sessions.lock().unwrap()[session_id])
+            .unwrap();
+    assert_eq!(
+        route
+            .config
+            .http_headers
+            .get("X-Sticky-Key")
+            .map(String::as_str),
+        Some("timem-session_a")
+    );
+    assert_eq!(route.failover.len(), 1);
+    assert_eq!(
+        route.failover[0]
+            .http_headers
+            .get("X-Sticky-Key")
+            .map(String::as_str),
+        Some("timem-session_a")
+    );
+
+    // Endpoints without the header must stay untouched.
+    let mut plain = sticky_endpoint("endpoint-plain", "plain-model", "unused");
+    plain.http_headers = BTreeMap::from([("X-Tenant".to_string(), "plain".to_string())]);
+    let plain_candidate = model_endpoint_session_candidate(&session_a, &plain).unwrap();
+    assert!(!plain_candidate
+        .runtime
+        .settings
+        .config
+        .http_headers
+        .contains_key("X-Sticky-Key"));
+    assert_eq!(
+        plain_candidate
+            .runtime
+            .settings
+            .config
+            .http_headers
+            .get("X-Tenant")
+            .map(String::as_str),
+        Some("plain")
+    );
+}
+
+#[test]
 fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
     let state = routing_test_state();
     let root = std::env::temp_dir().join(unique_web_id("timem_web_model_endpoints"));
