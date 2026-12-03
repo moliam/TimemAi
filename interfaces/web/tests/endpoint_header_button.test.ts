@@ -380,3 +380,32 @@ it("ships resident instruction i18n keys and source tags for both locales", () =
   expect(zhCatalog.headerModel.workInstructions).toContain("常驻");
   expect(enCatalog.headerModel.workInstructions).toContain("Resident");
 });
+
+it("marks unchecked reasoning chips as disabled and reports the enabled count", () => {
+  const panel = source.slice(source.indexOf('<fieldset className="endpoint-allowed-reasoning">'), source.indexOf('<button\n              className="endpoint-reasoning-default"'));
+  // The count line sits between the legend and the chips so the reader sees how
+  // many of the listed levels the session selector will actually accept.
+  expect(panel.indexOf('data-testid="endpoint-reasoning-count"')).toBeGreaterThan(panel.indexOf("endpoint-reasoning-legend"));
+  expect(panel.indexOf('data-testid="endpoint-reasoning-count"')).toBeLessThan(panel.indexOf('className="endpoint-reasoning-levels"'));
+  expect(panel).toContain('t("endpoints.enabledReasoningCount", { enabled: displayedAllowed.length, total: reasoningLevelCandidates.length })');
+  expect(panel).toContain("reasoningLevelCandidates.map(level => {");
+  expect(panel).toContain('const levelEnabled = displayedAllowed.includes(level);');
+  expect(panel).toContain('data-enabled={levelEnabled ? "true" : "false"}');
+  expect(panel).toContain('title={levelEnabled ? undefined : t("endpoints.reasoningLevelDisabled")}');
+  expect(panel).toContain('{!levelEnabled && <em className="endpoint-reasoning-chip-state">');
+  // Candidates must stay the single source the chips and the count share.
+  expect(source).toContain('const reasoningLevelCandidates = selectedModel?.efforts ?? ["none", ...REASONING_EFFORT_OPTIONS];');
+  // Unchecked chips remain clickable (the toggle is how a level gets enabled).
+  expect(panel).toContain("onChange={e =>\n                updateAllowedReasoning(level, e.target.checked)");
+  expect(styles).toContain('.endpoint-reasoning-chip[data-enabled="false"] span {');
+  expect(styles).toContain('.endpoint-reasoning-chip[data-enabled="false"] .endpoint-reasoning-check { display: none; }');
+  expect(styles).toContain(':root[data-theme="light"] .endpoint-reasoning-chip[data-enabled="false"] span {');
+  expect(styles).toContain('.endpoint-reasoning-chip-state {');
+  expect(styles).toContain(':root[data-theme="light"] .endpoint-reasoning-chip-state {');
+  for (const catalog of [zhCatalog, enCatalog]) {
+    expect(catalog.endpoints.enabledReasoningCount).toContain("{enabled}");
+    expect(catalog.endpoints.enabledReasoningCount).toContain("{total}");
+    expect(catalog.endpoints.reasoningLevelDisabled).toBeTruthy();
+    expect(catalog.endpoints.reasoningCountHint).toBeTruthy();
+  }
+});

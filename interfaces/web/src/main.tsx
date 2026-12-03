@@ -20601,6 +20601,11 @@ function ModelEndpointEditor({
   const allowed = draft.requirements?.allowed_reasoning;
   const daily = draft.reasoning_effort === "disabled" ? "none" : draft.reasoning_effort ?? selectedModel?.default_effort;
   const displayedAllowed = effectiveAllowedReasoning(allowed, selectedModel?.efforts, daily);
+  // Candidate chips mirror the model's declared range (or the generic list for
+  // unknown models). Only checked chips are enabled for this endpoint; unchecked
+  // ones stay visible but are marked disabled so the panel never suggests a
+  // level the session selector will not accept.
+  const reasoningLevelCandidates = selectedModel?.efforts ?? ["none", ...REASONING_EFFORT_OPTIONS];
   const updateAllowedReasoning = (level: string, checked: boolean) => setDraft((current) => {
     const model = catalog.find((candidate) => candidate.provider === current.requirements?.provider && candidate.model === current.model);
     const currentDaily = current.reasoning_effort === REASONING_EFFORT_DISABLED
@@ -20968,12 +20973,19 @@ function ModelEndpointEditor({
             <summary><strong>{t("endpoints.configureReasoningClick")}</strong><span>{t("endpoints.configureReasoningLevels")}</span></summary>
           <fieldset className="endpoint-allowed-reasoning">
             <legend className="endpoint-reasoning-legend">{t("endpoints.allowedReasoning")}</legend>
+            <p className="endpoint-reasoning-count" data-testid="endpoint-reasoning-count">
+              {t("endpoints.enabledReasoningCount", { enabled: displayedAllowed.length, total: reasoningLevelCandidates.length })}
+              <span>{t("endpoints.reasoningCountHint")}</span>
+            </p>
             <div className="endpoint-reasoning-levels">
-            {(selectedModel?.efforts ?? ["none", ...REASONING_EFFORT_OPTIONS]).map(level => <label className="endpoint-reasoning-chip" key={level}>
-              <input type="checkbox" checked={displayedAllowed.includes(level)} onChange={e =>
+            {reasoningLevelCandidates.map(level => {
+              const levelEnabled = displayedAllowed.includes(level);
+              return <label className="endpoint-reasoning-chip" key={level} data-enabled={levelEnabled ? "true" : "false"}
+                title={levelEnabled ? undefined : t("endpoints.reasoningLevelDisabled")}>
+              <input type="checkbox" checked={levelEnabled} onChange={e =>
                 updateAllowedReasoning(level, e.target.checked)
-              } /><span>{level}<Check className="endpoint-reasoning-check" size={11} strokeWidth={3} aria-hidden="true" /></span>
-            </label>)}
+              } /><span>{level}{!levelEnabled && <em className="endpoint-reasoning-chip-state">{t("endpoints.reasoningLevelDisabled")}</em>}<Check className="endpoint-reasoning-check" size={11} strokeWidth={3} aria-hidden="true" /></span>
+            </label>; })}
             </div>
             <button
               className="endpoint-reasoning-default"

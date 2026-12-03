@@ -481,6 +481,9 @@ export const zh = {
     unknownCapabilities: "清除手动选择",
     modelReasoningRange: "使用模型支持的档位",
     restoreTemplateDefault: "恢复模板推理档位",
+    enabledReasoningCount: "已启用 {enabled} / {total}",
+    reasoningCountHint: "只有已启用的档位会出现在会话选择器中。",
+    reasoningLevelDisabled: "未启用",
     unknownReasoningRangeHint: "范围未知，不自动加强；如需加强，请手动选择支持的档位。",
     adaptiveReasoning: "需要时自动提高推理强度",
 

@@ -484,6 +484,9 @@ export const en: Strings = {
     unknownCapabilities: "Clear manual selection",
     modelReasoningRange: "Use model-supported levels",
     restoreTemplateDefault: "Restore template reasoning levels",
+    enabledReasoningCount: "{enabled} of {total} enabled",
+    reasoningCountHint: "Only enabled levels appear in the session selector.",
+    reasoningLevelDisabled: "not enabled",
     unknownReasoningRangeHint: "Unknown range: no automatic boost. Select supported levels to allow boosting.",
     adaptiveReasoning: "Increase reasoning automatically when needed",
 
