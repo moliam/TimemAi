@@ -437,6 +437,7 @@ export const zh = {
   },
   timeline: {
     turnsLoading: "正在加载会话内容…",
+    historyLoading: "正在加载更早的记录…",
     turnsLoadFailed: "会话内容未加载，点击重试",
   },
   endpoints: {

@@ -3194,3 +3194,38 @@ function formatDecisionDuration(milliseconds: number): string {
   if (seconds < 60) return `${seconds}s`;
   return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
 }
+
+// 按需拉取的 turns（Host 发送时刻的快照）到达时，流式输出可能已通过
+// turn_started/turn_updated 事件把更新的 live turn 投影到了 UI。命令响应与语义
+// 事件不是同一通道，顺序没有保证；整体替换会让正在阅读的流式内容"倒退"
+// （文本变短、状态回退）。以响应为基底，但 live turn（working / 取消中 / 活动中）
+// 保留客户端已收到的更新版本。非 live 的历史 turn 以 Host 响应为准。
+export function mergeLoadedSessionTurns(
+  session: Session,
+  loadedTurns: WebTurn[],
+): Session {
+  const liveIds = new Set<string>();
+  if (session.active_turn_id) liveIds.add(session.active_turn_id);
+  if (session.cancelling_turn_id) liveIds.add(session.cancelling_turn_id);
+  const keepTurns = new Map<string, WebTurn>();
+  for (const turn of session.turns) {
+    // Live: the client copy is ahead of the snapshot. Terminal: turn state is
+    // monotonic (same rule as upsertTurn) — a stale working copy from the
+    // snapshot must not reopen a turn the user already saw finish.
+    const terminal =
+      turn.state === "finished" || turn.state === "completed" || !!turn.completion;
+    if (terminal || turn.state === "working" || liveIds.has(turn.turn_id))
+      keepTurns.set(turn.turn_id, turn);
+  }
+  if (keepTurns.size === 0) {
+    return { ...session, turns: loadedTurns, turns_omitted: false };
+  }
+  const merged = loadedTurns.map((turn) => keepTurns.get(turn.turn_id) ?? turn);
+  const carried = new Set(loadedTurns.map((turn) => turn.turn_id));
+  // A live turn that started after the Host snapshot was taken is appended in
+  // its authoritative creation order (trimTurns in the caller bounds history).
+  for (const turn of keepTurns.values()) {
+    if (!carried.has(turn.turn_id)) merged.push(turn);
+  }
+  return { ...session, turns: trimTurns(merged), turns_omitted: false };
+}

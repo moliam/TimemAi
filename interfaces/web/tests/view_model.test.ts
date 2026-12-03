@@ -33,6 +33,7 @@ import {
   completedModelEventsByRound,
   compareTurnTimelineItems,
   isTimerEntryText,
+  mergeLoadedSessionTurns,
   parseMailboxEntryText,
   parseTimerEntryText,
   compareTurnStreamItems,
@@ -5786,5 +5787,63 @@ describe("sessionRuntimeUsage", () => {
 
   it("returns undefined when no turn contributes usage", () => {
     expect(sessionRuntimeUsage(session("session_1"))).toBeUndefined();
+  });
+});
+
+describe("mergeLoadedSessionTurns", () => {
+  const omitted = (sessionId: string, turns: WebTurn[], active?: string, cancelling?: string): Session => ({
+    ...session(sessionId),
+    turns,
+    turns_omitted: true,
+    active_turn_id: active ?? null,
+    cancelling_turn_id: cancelling ?? null,
+  });
+  const loaded: WebTurn[] = [
+    { ...turn("t1", "completed"), final_answer: "a1" },
+    { ...turn("t2", "completed"), final_answer: "a2" },
+  ];
+
+  it("adopts the loaded history verbatim when nothing is live", () => {
+    const merged = mergeLoadedSessionTurns(omitted("s", []), loaded);
+    expect(merged.turns_omitted).toBe(false);
+    expect(merged.turns.map((item) => item.turn_id)).toEqual(["t1", "t2"]);
+  });
+
+  it("keeps the client's newer live turn instead of the snapshot's older copy", () => {
+    const live = { ...turn("t3", "working"), events: [{ kind: "text", text: "streaming…" }] as never[] };
+    const staleLive = { ...turn("t3", "working"), events: [] };
+    const merged = mergeLoadedSessionTurns(
+      omitted("s", [live], "t3"),
+      [...loaded, staleLive],
+    );
+    expect(merged.turns_omitted).toBe(false);
+    expect(merged.turns.map((item) => item.turn_id)).toEqual(["t1", "t2", "t3"]);
+    expect(merged.turns[2].events).toHaveLength(1);
+  });
+
+  it("appends a live turn that started after the Host snapshot was taken", () => {
+    const live = turn("t4", "working");
+    const merged = mergeLoadedSessionTurns(omitted("s", [live], "t4"), loaded);
+    expect(merged.turns.map((item) => item.turn_id)).toEqual(["t1", "t2", "t4"]);
+    expect(merged.active_turn_id).toBe("t4");
+  });
+
+  it("does not let a stale working copy reopen a turn the client already saw finish", () => {
+    const finished = { ...turn("t2", "finished"), final_answer: "final from client" };
+    const merged = mergeLoadedSessionTurns(omitted("s", [finished]), [
+      { ...turn("t2", "working"), events: [{ kind: "text", text: "half" }] as never[] },
+    ]);
+    // Turn state is monotonic (same rule as upsertTurn): the terminal client
+    // projection wins over the snapshot's older working copy.
+    expect(merged.turns.map((item) => item.turn_id)).toEqual(["t2"]);
+    expect(merged.turns[0].state).toBe("finished");
+    expect(merged.turns[0].final_answer).toBe("final from client");
+  });
+
+  it("keeps a cancelling turn live so a cancel in flight is not lost", () => {
+    const cancelling = turn("t5", "working");
+    const merged = mergeLoadedSessionTurns(omitted("s", [cancelling], null, "t5"), loaded);
+    expect(merged.turns.map((item) => item.turn_id)).toEqual(["t1", "t2", "t5"]);
+    expect(merged.cancelling_turn_id).toBe("t5");
   });
 });

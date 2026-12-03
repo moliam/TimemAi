@@ -440,6 +440,7 @@ export const en: Strings = {
   },
   timeline: {
     turnsLoading: "Loading session content…",
+    historyLoading: "Loading earlier records…",
     turnsLoadFailed: "Session content did not load. Retry",
   },
   endpoints: {

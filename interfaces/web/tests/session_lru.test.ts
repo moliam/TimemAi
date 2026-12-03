@@ -32,7 +32,8 @@ describe("session LRU snapshot and selection persistence", () => {
   it("fetches omitted turns on demand when the user selects the session", () => {
     expect(main).toContain("const sessionTurnsLoadInFlightRef = useRef(new Set<string>());");
     expect(main).toContain('type: "session_turns_load",');
-    expect(main).toContain("{ ...session, turns: event.turns, turns_omitted: false }");
+    // 响应经 mergeLoadedSessionTurns 与已有 live turn 合并（见下一个用例）。
+    expect(main).toContain("? mergeLoadedSessionTurns(session, event.turns)");
     expect(main).toContain("sessionTurnsLoadInFlightRef.current.delete(event.session_id);");
     // 缺陷看护：在途拉取标记必须在重连（hello 基线）时清空，否则断线丢失的
     // session_turns 响应会让该会话永远不再重拉。
@@ -63,6 +64,33 @@ describe("session LRU snapshot and selection persistence", () => {
     const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
     expect(styles).toContain(".timeline-pending {");
     expect(styles).toContain(':root[data-theme="light"] .timeline-pending {');
+    // 用户反馈：不得让 session 因加载优化看起来"停了/空了"。省略 turns 的会话
+    // 若已收到 live turn（流式输出中切过来），时间线显示最新输出；此时居中的
+    // 全宽 spinner 会挂在输出下方像卡死，必须换成顶部的"更早记录加载中"横幅。
+    expect(main).toContain(
+      '{activeSession?.turns_omitted && (activeSession.turns.length ?? 0) === 0 && (',
+    );
+    expect(main).toContain(
+      '{activeSession?.turns_omitted && (activeSession.turns.length ?? 0) > 0 && (',
+    );
+    expect(main).toContain('className={`timeline-history-loading${turnsLoadExhausted ? " exhausted" : ""}`}');
+    expect(main).toContain('t("timeline.historyLoading")');
+    for (const catalog of [zh, en]) expect(catalog.timeline.historyLoading).toBeTruthy();
+    expect(styles).toContain(".timeline-history-loading {");
+    expect(styles).toContain(':root[data-theme="light"] .timeline-history-loading {');
+  });
+
+  it("merges on-demand turns under newer live turns instead of replacing them", () => {
+    // 命令响应与语义事件不是同一通道：响应是 Host 发送时刻的快照，到达前
+    // turn_updated 可能已推进 live turn。整体替换会让正在阅读的流式内容倒退。
+    expect(main).toContain("? mergeLoadedSessionTurns(session, event.turns)");
+    expect(main).not.toContain("turns: event.turns, turns_omitted: false");
+    const vm = readFileSync(new URL("../src/view_model.ts", import.meta.url), "utf8");
+    const merge = vm.slice(vm.indexOf("export function mergeLoadedSessionTurns("));
+    expect(merge).toContain('const terminal =\n      turn.state === "finished" || turn.state === "completed" || !!turn.completion;');
+    expect(merge).toContain("if (terminal || turn.state === \"working\" || liveIds.has(turn.turn_id))");
+    expect(merge).toContain("keepTurns.get(turn.turn_id) ?? turn");
+    expect(merge).toContain("turns_omitted: false");
   });
 
   it("only marks a turns load in-flight after the command was accepted", () => {
@@ -79,11 +107,12 @@ describe("session LRU snapshot and selection persistence", () => {
     // borrowing a React render to drive it.
     const accepted = request.indexOf("sessionTurnsLoadInFlightRef.current.add(sessionId);");
     const send = request.indexOf("sendCommandRef.current({");
-    const retry = request.indexOf("window.setTimeout(() => requestSessionTurns(sessionId), SESSION_TURNS_LOAD_RETRY_MS)");
+    const retry = request.indexOf("sessionTurnsLoadRetryTimerRef.current.set(");
     expect(send).toBeGreaterThan(-1);
     expect(accepted).toBeGreaterThan(send);
     expect(retry).toBeGreaterThan(accepted);
     expect(request).not.toContain("setSessions(");
+    expect(request).toContain("}, SESSION_TURNS_LOAD_RETRY_MS),");
     expect(main).toContain("const SESSION_TURNS_LOAD_MAX_ATTEMPTS = 8;");
     expect(main).toContain("const SESSION_TURNS_LOAD_RETRY_MS = 400;");
     // The selection effect only delegates; it never marks in-flight itself.
@@ -93,5 +122,47 @@ describe("session LRU snapshot and selection persistence", () => {
     );
     expect(effect).toContain("requestSessionTurns(activeSessionId);");
     expect(effect).not.toContain("InFlightRef.current.add");
+  });
+
+  it("cancels pending turns-load retry timers on re-activation, Hello and unmount", () => {
+    // 缺陷看护：被拒绝后的重试 timer 若不记录，Hello/卸载后仍会在新连接上
+    // 对旧会话再发请求；同 session 的重试若不先清掉，会在恢复/手动重试时
+    // 排出多个并发重试。每个挂起 timer 都必须可寻址、可取消。
+    const clear = main.slice(
+      main.indexOf("const clearSessionTurnsLoadRetryTimers = useCallback(() => {"),
+      main.indexOf("}, []);", main.indexOf("const clearSessionTurnsLoadRetryTimers = useCallback(() => {")),
+    );
+    expect(clear).toContain("for (const timer of sessionTurnsLoadRetryTimerRef.current.values())");
+    expect(clear).toContain("window.clearTimeout(timer);");
+    expect(clear).toContain("sessionTurnsLoadRetryTimerRef.current.clear();");
+    // Unmount.
+    expect(main).toContain(
+      "useEffect(() => clearSessionTurnsLoadRetryTimers, [clearSessionTurnsLoadRetryTimers]);",
+    );
+    // Hello: a new connection never inherits stale retries.
+    const hello = main.slice(
+      main.indexOf("clearSessionTurnsLoadRetryTimers();\n"),
+      main.indexOf("clearSessionTurnsLoadRetryTimers();\n") + 600,
+    );
+    expect(main).toContain("sessionTurnsLoadRetryRef.current.clear();");
+    // requestSessionTurns drops a pending timer for the same session before
+    // re-evaluating attempts, so at most one retry is queued per session.
+    const request = main.slice(
+      main.indexOf("const requestSessionTurns = useCallback((sessionId: string, force = false) => {"),
+      main.indexOf("}, []);", main.indexOf("const requestSessionTurns = useCallback((sessionId: string, force = false) => {")),
+    );
+    const dropPending = request.indexOf("window.clearTimeout(pendingTimer);");
+    expect(dropPending).toBeGreaterThan(-1);
+    expect(dropPending).toBeLessThan(request.indexOf("sessionTurnsLoadRetryRef.current.set(sessionId, attempts + 1);"));
+    expect(dropPending).toBeLessThan(request.indexOf("sendCommandRef.current({"));
+    // A user-initiated retry (force) bypasses a stale in-flight marker: a
+    // response lost on a dead socket would otherwise make "Retry" a no-op.
+    expect(dropPending).toBeLessThan(request.indexOf("sendCommandRef.current({"));
+    const forceDrop = request.indexOf("if (force) sessionTurnsLoadInFlightRef.current.delete(sessionId);");
+    expect(forceDrop).toBeGreaterThan(-1);
+    expect(forceDrop).toBeLessThan(request.indexOf("if (sessionTurnsLoadInFlightRef.current.has(sessionId)) return;"));
+    // The retry callback removes its own timer entry before re-requesting so a
+    // fired timer is never cleared twice or mistaken for a pending one.
+    expect(request).toContain("sessionTurnsLoadRetryTimerRef.current.delete(sessionId);\n        requestSessionTurns(sessionId);");
   });
 });

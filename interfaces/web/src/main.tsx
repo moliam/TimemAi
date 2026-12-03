@@ -284,6 +284,7 @@ import {
   turnTimelinePlacement,
   updateSessionWorkerState,
   visibleRuntimeRestartMarkers,
+  mergeLoadedSessionTurns,
   upsertSession,
   upsertTurn,
 } from "./view_model";
@@ -2168,8 +2169,25 @@ function TimemApp() {
   // 重拉，表现为"切换过去一直空白"。只有确认受理才标记；被拒绝则短延迟
   // 后直接重试同一个请求（不借道 React 渲染），退避有上限，断线期间不空转。
   const sessionTurnsLoadRetryRef = useRef<Map<string, number>>(new Map());
+  // 被拒绝后的重试 timer 按 session 记录：Hello/卸载时清掉，避免挂起的重试
+  // 在新连接上对旧会话再发请求（或反复排队直到耗尽预算）。
+  const sessionTurnsLoadRetryTimerRef = useRef<Map<string, number>>(new Map());
+  const clearSessionTurnsLoadRetryTimers = useCallback(() => {
+    for (const timer of sessionTurnsLoadRetryTimerRef.current.values())
+      window.clearTimeout(timer);
+    sessionTurnsLoadRetryTimerRef.current.clear();
+  }, []);
+  useEffect(() => clearSessionTurnsLoadRetryTimers, [clearSessionTurnsLoadRetryTimers]);
   const requestSessionTurns = useCallback((sessionId: string, force = false) => {
+    // 用户显式重试不受在途标记约束：响应可能在断线时丢失，若仍按在途直接
+    // return，"点击重试"会静默无效，会话看起来永久停在占位上。
+    if (force) sessionTurnsLoadInFlightRef.current.delete(sessionId);
     if (sessionTurnsLoadInFlightRef.current.has(sessionId)) return;
+    const pendingTimer = sessionTurnsLoadRetryTimerRef.current.get(sessionId);
+    if (pendingTimer !== undefined) {
+      window.clearTimeout(pendingTimer);
+      sessionTurnsLoadRetryTimerRef.current.delete(sessionId);
+    }
     if (force) sessionTurnsLoadRetryRef.current.delete(sessionId);
     const attempts = sessionTurnsLoadRetryRef.current.get(sessionId) ?? 0;
     if (attempts >= SESSION_TURNS_LOAD_MAX_ATTEMPTS) return;
@@ -2183,7 +2201,13 @@ function TimemApp() {
       sessionTurnsLoadInFlightRef.current.add(sessionId);
       return;
     }
-    window.setTimeout(() => requestSessionTurns(sessionId), SESSION_TURNS_LOAD_RETRY_MS);
+    sessionTurnsLoadRetryTimerRef.current.set(
+      sessionId,
+      window.setTimeout(() => {
+        sessionTurnsLoadRetryTimerRef.current.delete(sessionId);
+        requestSessionTurns(sessionId);
+      }, SESSION_TURNS_LOAD_RETRY_MS),
+    );
   }, []);
   useEffect(() => {
     if (!activeSessionId) return;
@@ -2536,6 +2560,7 @@ function TimemApp() {
         // session_turns 响应会让该会话永远不再重拉（选中后空白）。
         sessionTurnsLoadInFlightRef.current.clear();
         sessionTurnsLoadRetryRef.current.clear();
+        clearSessionTurnsLoadRetryTimers();
         // Hello carries the complete authoritative baseline. Adopt its exact
         // sequence before any later semantic event is reduced; reconnecting to
         // a Host that has already emitted events must not look like a gap from
@@ -3228,7 +3253,7 @@ function TimemApp() {
         setSessions((current) =>
           current.map((session) =>
             session.session_id === event.session_id
-              ? { ...session, turns: event.turns, turns_omitted: false }
+              ? mergeLoadedSessionTurns(session, event.turns)
               : session,
           ),
         );
@@ -10419,28 +10444,6 @@ function TimemThread({
     if (!viewport || streamScrollGap <= 0) return;
     consumeStreamScrollGap(viewport);
   }, [streamContentVersion]);
-  // 空槽清零会把内容底边下移恰好一个空槽高度：贴底跟随者必须在同一任务里
-  // 重新钉住，否则视口停在差 gap 像素处，而 UI 已显示“当前已是最新内容”
-  // （切会话、任务结束两条路径都会清槽；用户已上滚脱钩时不动）。
-  const resetStreamScrollGapFollowed = useCallback(() => {
-    if (streamScrollGap <= 0) return;
-    const viewport = viewportRef.current;
-    if (!viewport) {
-      resetStreamScrollGap();
-      return;
-    }
-    const pinned = followThreadLatest.current && !followHoldOffRef.current && !previousScrollMetrics.current;
-    const beforeGap = streamScrollGap; const beforeTop = viewport.scrollTop;
-    resetStreamScrollGap();
-    if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
-  }, []);
-  useEffect(() => {
-    resetStreamScrollGapFollowed();
-  }, [activeSession?.session_id, resetStreamScrollGapFollowed]);
-  // 任务结束就把工作期间攒下的空槽清干净，别让归档后的视图停在空白里。
-  useEffect(() => {
-    if (activeSession?.state !== "working") resetStreamScrollGapFollowed();
-  }, [activeSession?.state, resetStreamScrollGapFollowed]);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const attachComposerTextarea = useCallback(
     (textarea: HTMLTextAreaElement | null) => {
@@ -10490,6 +10493,27 @@ function TimemThread({
   // 用户主动上滚后置位：回到底部或点“跳到最新”之前，不再自动贴底。
   const followHoldOffRef = useRef(false);
   const turns = activeSession?.turns ?? [];
+  // 空槽清零会把内容底边下移恰好一个空槽高度：贴底跟随者必须在同一任务里
+  // 重新钉住，否则视口停在差 gap 像素处，而 UI 已显示“当前已是最新内容”
+  // （切会话、任务结束两条路径都会清槽；用户已上滚脱钩时不动）。
+  const resetStreamScrollGapFollowed = useCallback(() => {
+    if (streamScrollGap <= 0) return;
+    const viewport = viewportRef.current;
+    if (!viewport) {
+      resetStreamScrollGap();
+      return;
+    }
+    const pinned = followThreadLatest.current && !followHoldOffRef.current && !previousScrollMetrics.current;
+    resetStreamScrollGap();
+    if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
+  }, []);
+  useEffect(() => {
+    resetStreamScrollGapFollowed();
+  }, [activeSession?.session_id, resetStreamScrollGapFollowed]);
+  // 任务结束就把工作期间攒下的空槽清干净，别让归档后的视图停在空白里。
+  useEffect(() => {
+    if (activeSession?.state !== "working") resetStreamScrollGapFollowed();
+  }, [activeSession?.state, resetStreamScrollGapFollowed]);
   const streamLayoutVersion = `${turns.at(-1)?.turn_id ?? ""}:${timelineEventsSignature(turns)}`;
   const streamFollowing = activeSession?.state === "working";
   const lastStreamFollowingRef = useRef(false);
@@ -12167,13 +12191,25 @@ function TimemThread({
             <p>{welcomeText}</p>
           </div>
         )}
-        {activeSession?.turns_omitted && (
+        {activeSession?.turns_omitted && (activeSession.turns.length ?? 0) === 0 && (
           <div className="timeline-pending" role="status" aria-live="polite">
             {turnsLoadExhausted
               ? <button type="button" className="timeline-pending-retry" onClick={() => { setTurnsLoadExhaustedKey(null); onRetrySessionTurns(activeSession.session_id); }}>
                   {t("timeline.turnsLoadFailed")}
                 </button>
               : <><LoaderCircle size={15} className="timeline-pending-spinner" aria-hidden="true" /><span>{t("timeline.turnsLoading")}</span></>}
+          </div>
+        )}
+        {/* 省略 turns 的会话若已收到 live turn（流式输出中切过来），时间线
+            显示的是最新输出而非完整历史：在顶部标明"更早的记录还在加载"，
+            而不是在输出下方挂一个居中 spinner 让人以为它停了。 */}
+        {activeSession?.turns_omitted && (activeSession.turns.length ?? 0) > 0 && (
+          <div className={`timeline-history-loading${turnsLoadExhausted ? " exhausted" : ""}`} role="status" aria-live="polite">
+            {turnsLoadExhausted
+              ? <button type="button" className="timeline-pending-retry" onClick={() => { setTurnsLoadExhaustedKey(null); onRetrySessionTurns(activeSession.session_id); }}>
+                  {t("timeline.turnsLoadFailed")}
+                </button>
+              : <><LoaderCircle size={13} className="timeline-pending-spinner" aria-hidden="true" /><span>{t("timeline.historyLoading")}</span></>}
           </div>
         )}
         {canLoadStoredHistory && (

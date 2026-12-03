@@ -64,6 +64,23 @@ describe("thread latest-content following", () => {
     // Constant cost: no rAF loop, no timeline measurement.
     expect(reset).not.toContain("requestAnimationFrame");
     expect(reset).not.toContain("getBoundingClientRect");
+    // Every ref this callback closes over must be declared before it. A ref
+    // declared later is still `undefined` at the first render (TDZ on the
+    // const binding itself throws), so the activation effect would silently
+    // skip the re-pin on the very frame it is needed for.
+    const resetAt = source.indexOf("const resetStreamScrollGapFollowed = useCallback(() => {");
+    for (const ref of [
+      "const previousScrollMetrics = useRef",
+      "const followThreadLatest = useRef",
+      "const followHoldOffRef = useRef(false);",
+    ]) {
+      const declaredAt = source.indexOf(ref);
+      expect(declaredAt).toBeGreaterThan(-1);
+      expect(declaredAt).toBeLessThan(resetAt);
+    }
+    // No leftover debugging scaffolding.
+    expect(source).not.toContain("beforeGap");
+    expect(source).not.toContain("beforeTop");
   });
 
   it("keeps following the tail through the activation settling window", () => {
