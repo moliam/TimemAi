@@ -397,6 +397,9 @@ import { resultTailLines } from "./result_preview";
 import "./styles.css";
 
 const STORED_HISTORY_PAGE_SIZE = 50;
+// 按需拉取被 socket 背压拒绝时的重试上限与间隔。
+const SESSION_TURNS_LOAD_MAX_ATTEMPTS = 8;
+const SESSION_TURNS_LOAD_RETRY_MS = 400;
 const MAX_MOUNTED_SESSION_TIMELINES = 2;
 const TOKEN_STORAGE_KEY = "timem-web-access-token";
 const EMPTY_CHAT_MESSAGES: ChatMessage[] = [];
@@ -2158,16 +2161,36 @@ function TimemApp() {
   }, [activeSessionId]);
 
   // 用户反馈：超出 8MB 预算的 session 在快照里省略 turns，选中时按需拉取。
+  // 发送可能被拒绝（快照尚未就绪、socket 缓冲区被 Hello/事件重放占满）。
+  // 先标记再发送会让失败的请求永久占用 in-flight 槽位，此后该会话再也不
+  // 重拉，表现为"切换过去一直空白"。只有确认受理才标记；被拒绝则短延迟
+  // 后直接重试同一个请求（不借道 React 渲染），退避有上限，断线期间不空转。
+  const sessionTurnsLoadRetryRef = useRef<Map<string, number>>(new Map());
+  const requestSessionTurns = useCallback((sessionId: string) => {
+    if (sessionTurnsLoadInFlightRef.current.has(sessionId)) return;
+    const attempts = sessionTurnsLoadRetryRef.current.get(sessionId) ?? 0;
+    if (attempts >= SESSION_TURNS_LOAD_MAX_ATTEMPTS) return;
+    sessionTurnsLoadRetryRef.current.set(sessionId, attempts + 1);
+    if (
+      sendCommandRef.current({
+        type: "session_turns_load",
+        session_id: sessionId,
+      })
+    ) {
+      sessionTurnsLoadInFlightRef.current.add(sessionId);
+      return;
+    }
+    window.setTimeout(() => requestSessionTurns(sessionId), SESSION_TURNS_LOAD_RETRY_MS);
+  }, []);
   useEffect(() => {
     if (!activeSessionId) return;
     const session = sessionsRef.current.find(
       (item) => item.session_id === activeSessionId,
     );
     if (!session?.turns_omitted) return;
-    if (sessionTurnsLoadInFlightRef.current.has(activeSessionId)) return;
-    sessionTurnsLoadInFlightRef.current.add(activeSessionId);
-    sendCommandRef.current({ type: "session_turns_load", session_id: activeSessionId });
-  }, [activeSessionId, sessions]);
+    requestSessionTurns(activeSessionId);
+  }, [activeSessionId, sessions, requestSessionTurns]);
+  // Hello resets the attempt budget so a reload gets a clean slate.
 
   const receive = useCallback(
     function receiveWireEvent(event: WireEvent, fromSemantic = false) {
@@ -2506,6 +2529,7 @@ function TimemApp() {
         // 重连即新基线：在途的按需拉取作废清空，否则断线时丢失的
         // session_turns 响应会让该会话永远不再重拉（选中后空白）。
         sessionTurnsLoadInFlightRef.current.clear();
+        sessionTurnsLoadRetryRef.current.clear();
         // Hello carries the complete authoritative baseline. Adopt its exact
         // sequence before any later semantic event is reduced; reconnecting to
         // a Host that has already emitted events must not look like a gap from

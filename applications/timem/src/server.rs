@@ -20423,14 +20423,24 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
         .map(|sessions| sessions.values().cloned().collect())
         .unwrap_or_default();
     // LRU 排序（用户反馈）：view-focus / 最后 turn 活动新到旧，同刻按新会话优先。
+    // 正在工作的会话优先于 LRU（用户反馈）：刷新后多个会话并行工作时，用户
+    // 最可能切过去看的就是它们；若按 LRU 让当前选中的会话先吃掉预算，其他
+    // 活跃会话的 turns 会被省略，切换时只能按需拉取，而拉取又会被 Hello/
+    // 事件重放占满的 socket 背压拒绝，表现为"切过去没有内容"。
     let view_focus = state
         .session_view_focus
         .lock()
         .map(|focus| focus.clone())
         .unwrap_or_default();
     sessions.sort_by(|left, right| {
-        session_view_recency(&view_focus, right)
-            .cmp(&session_view_recency(&view_focus, left))
+        let left_working = left.state == "working";
+        let right_working = right.state == "working";
+        right_working
+            .cmp(&left_working)
+            .then_with(|| {
+                session_view_recency(&view_focus, right)
+                    .cmp(&session_view_recency(&view_focus, left))
+            })
             .then_with(|| right.ordinal.cmp(&left.ordinal))
     });
     // 8MB turns 预算：LRU 头号会话始终完整携带（落地视图可用），其余在预算内

@@ -29,11 +29,42 @@ describe("session LRU snapshot and selection persistence", () => {
 
   it("fetches omitted turns on demand when the user selects the session", () => {
     expect(main).toContain("const sessionTurnsLoadInFlightRef = useRef(new Set<string>());");
-    expect(main).toContain('{ type: "session_turns_load", session_id: activeSessionId }');
+    expect(main).toContain('type: "session_turns_load",');
     expect(main).toContain("{ ...session, turns: event.turns, turns_omitted: false }");
     expect(main).toContain("sessionTurnsLoadInFlightRef.current.delete(event.session_id);");
     // 缺陷看护：在途拉取标记必须在重连（hello 基线）时清空，否则断线丢失的
     // session_turns 响应会让该会话永远不再重拉。
     expect(main).toContain("sessionTurnsLoadInFlightRef.current.clear();");
+    expect(main).toContain("sessionTurnsLoadRetryRef.current.clear();");
+  });
+
+  it("only marks a turns load in-flight after the command was accepted", () => {
+    // 缺陷看护：刷新后 Hello/事件重放占满 socket 缓冲区时 sendCommand 会拒绝
+    // 发送。先标记再发送会让失败的请求永久占用 in-flight 槽位，此后该会话
+    // 再也不重拉，表现为"切换过去一直空白"。
+    const request = main.slice(
+      main.indexOf("const requestSessionTurns = useCallback((sessionId: string) => {"),
+      main.indexOf("}, []);", main.indexOf("const requestSessionTurns = useCallback((sessionId: string) => {")),
+    );
+    expect(request).toContain("if (sessionTurnsLoadInFlightRef.current.has(sessionId)) return;");
+    expect(request).toContain("if (attempts >= SESSION_TURNS_LOAD_MAX_ATTEMPTS) return;");
+    // Accepted => mark in-flight; rejected => retry the same request later without
+    // borrowing a React render to drive it.
+    const accepted = request.indexOf("sessionTurnsLoadInFlightRef.current.add(sessionId);");
+    const send = request.indexOf("sendCommandRef.current({");
+    const retry = request.indexOf("window.setTimeout(() => requestSessionTurns(sessionId), SESSION_TURNS_LOAD_RETRY_MS)");
+    expect(send).toBeGreaterThan(-1);
+    expect(accepted).toBeGreaterThan(send);
+    expect(retry).toBeGreaterThan(accepted);
+    expect(request).not.toContain("setSessions(");
+    expect(main).toContain("const SESSION_TURNS_LOAD_MAX_ATTEMPTS = 8;");
+    expect(main).toContain("const SESSION_TURNS_LOAD_RETRY_MS = 400;");
+    // The selection effect only delegates; it never marks in-flight itself.
+    const effect = main.slice(
+      main.indexOf("if (!session?.turns_omitted) return;"),
+      main.indexOf("}, [activeSessionId, sessions, requestSessionTurns]);"),
+    );
+    expect(effect).toContain("requestSessionTurns(activeSessionId);");
+    expect(effect).not.toContain("InFlightRef.current.add");
   });
 });

@@ -27631,6 +27631,105 @@ fn snapshot_orders_sessions_by_lru_and_omits_turns_over_budget() {
 }
 
 #[test]
+fn snapshot_ships_working_sessions_before_lru_within_turns_budget() {
+    // 用户反馈：刷新时多个会话并行工作，若按 LRU 让当前选中的会话先吃掉
+    // 8MiB 预算，其他活跃会话的 turns 会被省略，切换时只能按需拉取，而拉取
+    // 又会被 Hello/事件重放占满的 socket 背压拒绝，表现为"切过去没有内容"。
+    // 正在工作的会话必须排在 LRU 之前装进预算。
+    let state = routing_test_state();
+    let big_answer = "x".repeat(3 * 1024 * 1024);
+    let mk_turn = |turn_id: &str, created_at_ms: u128, answer: Option<String>| WebTurn {
+        preview: None,
+        turn_id: turn_id.to_string(),
+        state: "finished".to_string(),
+        created_at_ms,
+        interrupted_at_ms: None,
+        user_entries: Vec::new(),
+        events: Vec::new(),
+        final_answer: answer,
+        completion: None,
+        events_slimmed: false,
+        history_event_count: 0,
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
+    };
+    let mk_session = |id: &str, ordinal: u32, created_at_ms: u128, answer: Option<String>| {
+        let mut session = test_web_session(id, ordinal, format!("Session {id}"));
+        session.turns = vec![mk_turn(&format!("turn_{id}"), created_at_ms, answer)];
+        session
+    };
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.insert(
+            "zz_lru_big".to_string(),
+            mk_session("zz_lru_big", 900, 9_000, Some(big_answer.clone())),
+        );
+        sessions.insert(
+            "zz_working".to_string(),
+            mk_session("zz_working", 100, 1_000, Some(big_answer.clone())),
+        );
+        sessions.insert(
+            "zz_idle_small".to_string(),
+            mk_session("zz_idle_small", 800, 8_000, Some("small".to_string())),
+        );
+        sessions.insert(
+            "zz_lru_big_2".to_string(),
+            mk_session("zz_lru_big_2", 700, 7_000, Some(big_answer)),
+        );
+        // 只有 zz_working 在工作；LRU 头是 zz_lru_big（view-focus 最新）。
+        sessions.get_mut("zz_working").unwrap().state = "working".to_string();
+    }
+    state
+        .session_view_focus
+        .lock()
+        .unwrap()
+        .insert("zz_lru_big".to_string(), 10_000);
+    state
+        .session_view_focus
+        .lock()
+        .unwrap()
+        .insert("zz_lru_big_2".to_string(), 9_500);
+
+    let snapshot = snapshot_for(&state, TEST_PORT);
+    let ids: Vec<&str> = snapshot
+        .sessions
+        .iter()
+        .map(|session| session.session_id.as_str())
+        .collect();
+    assert_eq!(
+        ids.first(),
+        Some(&"zz_working"),
+        "正在工作的会话必须排在 LRU 头之前：{:?}",
+        ids
+    );
+    let find = |id: &str| {
+        snapshot
+            .sessions
+            .iter()
+            .find(|session| session.session_id == id)
+            .expect("session must ship in the snapshot")
+    };
+    assert!(
+        !find("zz_working").turns_omitted && !find("zz_working").turns.is_empty(),
+        "活跃会话的 turns 必须随 Hello 携带，不能依赖选中后按需拉取"
+    );
+    assert!(
+        !find("zz_lru_big").turns_omitted,
+        "LRU 头在 working 之后仍完整携带"
+    );
+    // 既有规则：一旦超预算，其后会话不论大小全部省略。排序为
+    // working(3M) → lru_big(3M) → lru_big_2(3M, 超出 8MiB) → idle_small。
+    assert!(
+        find("zz_lru_big_2").turns_omitted,
+        "超预算的会话仍按既有规则省略"
+    );
+    assert!(
+        find("zz_idle_small").turns_omitted,
+        "预算耗尽后的小会话按既有规则一并省略（候选改进：装得下就装）"
+    );
+}
+
+#[test]
 fn session_view_recency_prefers_the_latest_of_focus_and_turn_activity() {
     let mut focus = BTreeMap::new();
     focus.insert("a".to_string(), 300u64);
