@@ -27541,10 +27541,12 @@ fn restored_sessions_keep_work_instruction_selection() {
 }
 
 #[test]
-fn snapshot_orders_sessions_by_lru_and_omits_turns_over_budget() {
+fn snapshot_orders_sessions_by_lru_and_fits_each_turns_independently() {
     // 用户反馈：hello 按 session LRU 排序装载，8MiB turns 预算内的随帧携带，
     // 超限会话置空 turns 并标记 `turns_omitted`，客户端选中时按需拉取。
     // LRU 头号会话永远完整携带，保证落地视图可用。
+    // 用户反馈：每个会话独立判断装不装得下——装不下的只省略自己，不再把其后
+    // 的小会话一并截掉。
     let state = routing_test_state();
     let big_answer = "x".repeat(3 * 1024 * 1024);
     let mk_turn = |turn_id: &str, created_at_ms: u128, answer: Option<String>| WebTurn {
@@ -27615,14 +27617,22 @@ fn snapshot_orders_sessions_by_lru_and_omits_turns_over_budget() {
         !find("zz_big_keep").turns_omitted && !find("zz_big_keep").turns.is_empty(),
         "预算内的后续会话照常携带 turns"
     );
+    // 实际 LRU：empty(focus 10000) → ordinal_top(turn 9000) → big_keep(8000) → big_omit(7000)。
+    // empty(161B) + ordinal_top(3M) + big_keep(3M) ≈ 6M 在预算内：三个都带。
+    assert!(
+        !find("zz_ordinal_top").turns_omitted && !find("zz_big_keep").turns_omitted,
+        "预算内的第二、三个会话照常携带 turns"
+    );
+    // 第四个 3M 会把总量推到 9.4M，超出 8MiB：只省略它自己。
     let omitted = find("zz_big_omit");
     assert!(
         omitted.turns_omitted && omitted.turns.is_empty(),
         "超预算会话置空 turns 并标记 turns_omitted"
     );
+    // 夹具里另有两个 2 字节的小会话排在后面：装得下就装，不被大会话连累。
     assert!(
-        !find("zz_ordinal_top").turns_omitted,
-        "预算耗尽前装入的会话保持完整"
+        !find("session_a").turns_omitted && !find("session_b").turns_omitted,
+        "排在超预算会话后面的小会话随帧携带"
     );
     // 权威内存态不被投影污染：省略只发生在快照克隆里。
     let memory = state.sessions.lock().unwrap();
@@ -27717,15 +27727,11 @@ fn snapshot_ships_working_sessions_before_lru_within_turns_budget() {
         !find("zz_lru_big").turns_omitted,
         "LRU 头在 working 之后仍完整携带"
     );
-    // 既有规则：一旦超预算，其后会话不论大小全部省略。排序为
-    // working(3M) → lru_big(3M) → lru_big_2(3M, 超出 8MiB) → idle_small。
+    // 排序 working(3M) → lru_big(3M) → lru_big_2(3M, 超出 8MiB) → idle_small(小)。
+    assert!(find("zz_lru_big_2").turns_omitted, "超预算的会话只省略自己");
     assert!(
-        find("zz_lru_big_2").turns_omitted,
-        "超预算的会话仍按既有规则省略"
-    );
-    assert!(
-        find("zz_idle_small").turns_omitted,
-        "预算耗尽后的小会话按既有规则一并省略（候选改进：装得下就装）"
+        !find("zz_idle_small").turns_omitted && !find("zz_idle_small").turns.is_empty(),
+        "排在超预算大会话后面的小会话装得下就装，不再被连累"
     );
 }
 

@@ -20445,8 +20445,10 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
     });
     // 8MB turns 预算：LRU 头号会话始终完整携带（落地视图可用），其余在预算内
     // 依次携带；超限会话置空 turns 并标记 `turns_omitted`，选中时按需拉取。
+    // 用户反馈："一旦超限后面全省略"会让排在大会话后面的小会话也被截掉，
+    // 明明装得下却要点击后再加载。现在每个会话独立判断装不装得下：装得下就装，
+    // 预算总量不变。
     let mut turns_budget_bytes = 0usize;
-    let mut turns_budget_exhausted = false;
     for session in sessions.iter_mut() {
         session.turns_omitted = false;
         let active_turn_id = session.active_turn_id.clone();
@@ -20460,14 +20462,11 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             }
             slim_turn_for_snapshot_transport(turn);
         }
-        if turns_budget_exhausted {
-            session.turns = Vec::new();
-            session.turns_omitted = true;
-            continue;
-        }
         let turns_bytes = serde_json::to_vec(&session.turns)
             .map(|bytes| bytes.len())
             .unwrap_or(usize::MAX);
+        // 预算尚未使用时会话总能装下（保证头号会话落地视图可用）；之后逐个判断，
+        // 装不下的会话只省略自己，不再连累其后的会话。
         let within_budget = turns_budget_bytes == 0
             || turns_budget_bytes.saturating_add(turns_bytes) <= SNAPSHOT_TURNS_BUDGET_BYTES;
         if within_budget {
@@ -20475,7 +20474,6 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
         } else {
             session.turns = Vec::new();
             session.turns_omitted = true;
-            turns_budget_exhausted = true;
         }
     }
     let runtime_options = state
