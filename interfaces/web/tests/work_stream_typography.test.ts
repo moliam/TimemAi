@@ -42,4 +42,24 @@ describe("work stream typography follows the agent font choice", () => {
     expect(source).toContain('className="turn-stream-tools"');
     expect(source).toContain('className="turn-answer-delivery"');
   });
+
+
+  it("keeps archived thought text on the agent font instead of the tool mono face", () => {
+    // 用户反馈：流式时"思考"是 agent 字体，折叠进 run 后被工具面的 !important
+    // 等宽规则改成等宽——"先对后错"。思考文本属于正文，必须排除在工具面之外。
+    expect(styles).toContain(
+      '.stream-tool-run :where(button, span, b, code, pre, div):not(.stream-thought-text):not(.stream-thought-text *)',
+    );
+    expect(styles).toContain(
+      '.tool-activity-group :where(summary, span, b, code, pre, div):not(.stream-thought-text):not(.stream-thought-text *)',
+    );
+    expect(styles).toContain(
+      '.tool-activity :where(summary, span, b, code, pre, div):not(.stream-thought-text):not(.stream-thought-text *)',
+    );
+    // The three tool-face carriers all still carry the mono rule with !important.
+    expect(styles.match(/font-family: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace !important;/g)?.length).toBe(1);
+    // The answer delivery container inherits the agent face so no direct child
+    // leaks the UI font while streaming or after archive.
+    expect(styles).toContain('.turn-answer-delivery { margin-top: 15px; min-width: 0; font-family: var(--agent-other-font), var(--agent-chinese-font), sans-serif; font-weight: var(--agent-font-weight); }');
+  });
 });

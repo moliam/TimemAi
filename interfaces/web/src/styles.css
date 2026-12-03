@@ -3522,7 +3522,7 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
 :root[data-theme="light"] .mem-card:disabled .mem-card-copy small { color: #66716d; }
 
 /* Chat sub-answers use the same quiet disclosure language as Thought/Action. */
-.turn-answer-delivery { margin-top: 15px; min-width: 0; }
+.turn-answer-delivery { margin-top: 15px; min-width: 0; font-family: var(--agent-other-font), var(--agent-chinese-font), sans-serif; font-weight: var(--agent-font-weight); }
 .turn-chat-delivery { min-width: 0; }
 .turn-chat-heading { position: relative; z-index: 2; min-height: 28px; display: flex; align-items: center; padding: 0 0 0 10px; }
 .chat-title-chip { color: #b9d8cf; font-size: 12px; }
@@ -6837,10 +6837,12 @@ body.workspace-modal-open .app-shell { user-select: none; }
 }
 
 /* Child summaries and expanded payloads had older, more specific font rules.
-   Keep the whole tool surface on the same face rather than only its container. */
-.stream-tool-run :where(button, span, b, code, pre, div),
-.tool-activity-group :where(summary, span, b, code, pre, div),
-.tool-activity :where(summary, span, b, code, pre, div) {
+   Keep the whole tool surface on the same face rather than only its container.
+   用户反馈：流式时"思考"是 agent 字体，折叠进 run 后被这条 !important 变成
+   等宽——"先对后错"。思考文本及其后代属于正文，不属于工具面，必须排除。 */
+.stream-tool-run :where(button, span, b, code, pre, div):not(.stream-thought-text):not(.stream-thought-text *),
+.tool-activity-group :where(summary, span, b, code, pre, div):not(.stream-thought-text):not(.stream-thought-text *),
+.tool-activity :where(summary, span, b, code, pre, div):not(.stream-thought-text):not(.stream-thought-text *) {
   font-family: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace !important;
 }
 
