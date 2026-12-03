@@ -10385,13 +10385,28 @@ function TimemThread({
     if (!viewport || streamScrollGap <= 0) return;
     consumeStreamScrollGap(viewport);
   }, [streamContentVersion]);
-  useEffect(() => {
+  // 空槽清零会把内容底边下移恰好一个空槽高度：贴底跟随者必须在同一任务里
+  // 重新钉住，否则视口停在差 gap 像素处，而 UI 已显示“当前已是最新内容”
+  // （切会话、任务结束两条路径都会清槽；用户已上滚脱钩时不动）。
+  const resetStreamScrollGapFollowed = useCallback(() => {
+    if (streamScrollGap <= 0) return;
+    const viewport = viewportRef.current;
+    if (!viewport) {
+      resetStreamScrollGap();
+      return;
+    }
+    const pinned = followThreadLatest.current && !followHoldOffRef.current && !previousScrollMetrics.current;
+    const beforeGap = streamScrollGap; const beforeTop = viewport.scrollTop;
     resetStreamScrollGap();
-  }, [activeSession?.session_id]);
+    if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
+  }, []);
+  useEffect(() => {
+    resetStreamScrollGapFollowed();
+  }, [activeSession?.session_id, resetStreamScrollGapFollowed]);
   // 任务结束就把工作期间攒下的空槽清干净，别让归档后的视图停在空白里。
   useEffect(() => {
-    if (activeSession?.state !== "working") resetStreamScrollGap();
-  }, [activeSession?.state]);
+    if (activeSession?.state !== "working") resetStreamScrollGapFollowed();
+  }, [activeSession?.state, resetStreamScrollGapFollowed]);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const attachComposerTextarea = useCallback(
     (textarea: HTMLTextAreaElement | null) => {
@@ -10423,6 +10438,8 @@ function TimemThread({
   );
   const renderedSessionIdRef = useRef<string | undefined>(undefined);
   const restoredSessionIdRef = useRef<string | undefined>(undefined);
+  const restoredFollowFrameRef = useRef<number | null>(null);
+  const restoredFollowWatchRef = useRef<{ mutation: MutationObserver | { disconnect(): void }; resize: ResizeObserver | { disconnect(): void }; deadline: number } | null>(null);
   // Set by the history-prepend restore effect; the timeline-signature follow
   // effect consumes it so a prepend commit keeps its restored scroll position.
   const preservedPrependFrameRef = useRef(false);
@@ -10460,6 +10477,18 @@ function TimemThread({
     // turn or from before the session switch.
     if (lastStreamFollowingRef.current !== streamFollowing) {
       lastStreamFollowingRef.current = streamFollowing;
+      // 工作态切换帧（归档折叠 / 切回一个刚结束的会话）会改变时间线高度，
+      // 但 turn 签名不变、底部跟随 effect 不会再跑。跟随者必须在这里钉住内容
+      // 底边，否则视口停在差几十像素处而 UI 已显示“当前已是最新内容”。
+      // 只读视口几何，O(1)，不触碰时间线布局。
+      if (
+        followThreadLatest.current
+        && !followHoldOffRef.current
+        && !previousScrollMetrics.current
+      ) {
+        const target = streamContentScrollTop(viewport);
+        if (target > viewport.scrollTop) viewport.scrollTop = target;
+      }
       pinnedScrollTopRef.current = viewport.scrollTop;
       pinnedScrollHeightRef.current = viewport.scrollHeight;
       return;
@@ -11488,6 +11517,15 @@ function TimemThread({
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     renderedSessionIdRef.current = activeSessionId;
+    if (restoredFollowFrameRef.current !== null) {
+      if (restoredFollowFrameRef.current !== -1)
+        window.cancelAnimationFrame(restoredFollowFrameRef.current);
+      window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);
+      restoredFollowWatchRef.current?.mutation.disconnect();
+      restoredFollowWatchRef.current?.resize.disconnect();
+      restoredFollowFrameRef.current = null;
+      restoredFollowWatchRef.current = null;
+    }
     if (!viewport || !activeSessionId) return;
     const position = sessionScrollPositionsRef.current.get(activeSessionId);
     followThreadLatest.current = position?.followLatest ?? true;
@@ -11505,6 +11543,70 @@ function TimemThread({
       viewport.scrollHeight,
     );
     viewport.style.scrollBehavior = previousBehavior;
+    // The restore lands on the first committed frame's height, but the
+    // activation keeps settling for a few hundred ms: the archive fold flips
+    // in later effects, the reserved bottom gap is cleared, the completed
+    // frame renders taller, fonts and images load. The bottom follower's
+    // version key does not change for most of that growth, so the viewport
+    // rests a few dozen pixels short while the UI already reports "at
+    // latest". While the restored position follows the tail, watch the active
+    // timeline pane for the settling window and re-pin after each DOM or size
+    // change (coalesced to one check per frame). Observers only fire on real
+    // changes (no polling), the watch observes one pane (no timeline
+    // traversal), and it always ends at the hard deadline, so large sessions
+    // pay a bounded constant cost.
+    if (followThreadLatest.current) {
+      const pane = viewport.querySelector<HTMLElement>(
+        '[data-session-timeline-active="true"]',
+      );
+      let scheduled = 0;
+      const rePin = () => {
+        scheduled = 0;
+        if (
+          renderedSessionIdRef.current !== activeSessionId
+          || !followThreadLatest.current
+          || followHoldOffRef.current
+          || previousScrollMetrics.current
+        ) return;
+        const target = streamContentScrollTop(viewport);
+        if (target > viewport.scrollTop) viewport.scrollTop = target;
+      };
+      const scheduleRePin = () => {
+        if (scheduled) return;
+        scheduled = window.requestAnimationFrame(rePin);
+      };
+      const mutation = typeof MutationObserver === "undefined"
+        ? null
+        : new MutationObserver(scheduleRePin);
+      const resize = typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(scheduleRePin);
+      const stop = () => {
+        window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);
+        restoredFollowWatchRef.current?.mutation.disconnect();
+        restoredFollowWatchRef.current?.resize.disconnect();
+        if (scheduled) window.cancelAnimationFrame(scheduled);
+        restoredFollowFrameRef.current = null;
+        restoredFollowWatchRef.current = null;
+      };
+      restoredFollowFrameRef.current = -1; // marks "watch armed"
+      restoredFollowWatchRef.current = {
+        mutation: mutation ?? { disconnect() {} },
+        resize: resize ?? { disconnect() {} },
+        deadline: window.setTimeout(stop, ACTIVATION_FOLLOW_SETTLE_MS),
+      };
+      if (pane) {
+        mutation?.observe(pane, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          characterData: true,
+        });
+        resize?.observe(pane);
+      }
+      // First correction after the whole activation commit (layout + passive).
+      restoredFollowFrameRef.current = window.requestAnimationFrame(rePin);
+    }
   }, [activeSessionId]);
 
   // Drafts restored from disk survive progressive session restore: the Host
@@ -13878,6 +13980,10 @@ let streamScrollGapContent = 0;
 //   1) 空槽存在时滚动位置夹在「内容底边」，滚到底就是最新内容，进不了那片空白；
 //   2) 空槽总量最多两个视口高，避免重复收拢把它堆成无意义的滚动范围。
 const STREAM_SCROLL_GAP_VIEWPORTS = 2;
+
+// 激活后的贴底观察窗口：覆盖归档折叠翻转、字体/图片加载等异步稳定过程。
+// 到期即断开，保证观察者不常驻、不轮询。
+const ACTIVATION_FOLLOW_SETTLE_MS = 600;
 
 // 空槽的硬上限：所有写入路径（收拢预留、提交级补偿）都从这里夹一次，避免重复
 // 收拢把总量堆成没有意义的滚动范围。
