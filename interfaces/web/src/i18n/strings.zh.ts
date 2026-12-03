@@ -435,6 +435,10 @@ export const zh = {
     headerValuePlaceholder: "例如：Bearer {token}",
     addHeader: "添加 Header",
   },
+  timeline: {
+    turnsLoading: "正在加载会话内容…",
+    turnsLoadFailed: "会话内容未加载，点击重试",
+  },
   endpoints: {
     shareExport: "分享",
     shareImport: "导入分享",

@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { zh } from "../src/i18n/strings.zh";
+import { en } from "../src/i18n/strings.en";
 import { readFileSync } from "node:fs";
 
 const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
@@ -38,13 +40,38 @@ describe("session LRU snapshot and selection persistence", () => {
     expect(main).toContain("sessionTurnsLoadRetryRef.current.clear();");
   });
 
+  it("shows a loading placeholder instead of an empty session while turns are omitted", () => {
+    // 用户反馈：被省略 turns 的会话刷新后直接显示空会话欢迎页，连 load more 都没有，
+    // 看起来像内容被删了。省略态必须显示加载占位；宽限期耗尽给显式重试。
+    expect(main).toContain('(activeSession?.turns.length ?? 0) === 0 && !activeSession?.turns_omitted && (');
+    expect(main).toContain('className="timeline-pending"');
+    expect(main).toContain('t("timeline.turnsLoading")');
+    expect(main).toContain('t("timeline.turnsLoadFailed")');
+    expect(main).toContain("const TURNS_LOAD_GRACE_MS = 10_000;");
+    // The grace timer restarts whenever the omitted session changes and is
+    // cleared when the session stops being omitted (turns arrived).
+    expect(main).toContain("const turnsOmittedKey = activeSession?.turns_omitted ? activeSession.session_id : null;");
+    expect(main).toContain("setTurnsLoadExhaustedKey(null);");
+    // Retry goes through the App-level loader with the attempt budget reset.
+    expect(main).toContain("onRetrySessionTurns: (sessionId: string) => void;");
+    expect(main).toContain("requestSessionTurns(sessionId, true);");
+    expect(main).toContain("if (force) sessionTurnsLoadRetryRef.current.delete(sessionId);");
+    for (const catalog of [zh, en]) {
+      expect(catalog.timeline.turnsLoading).toBeTruthy();
+      expect(catalog.timeline.turnsLoadFailed).toBeTruthy();
+    }
+    const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+    expect(styles).toContain(".timeline-pending {");
+    expect(styles).toContain(':root[data-theme="light"] .timeline-pending {');
+  });
+
   it("only marks a turns load in-flight after the command was accepted", () => {
     // 缺陷看护：刷新后 Hello/事件重放占满 socket 缓冲区时 sendCommand 会拒绝
     // 发送。先标记再发送会让失败的请求永久占用 in-flight 槽位，此后该会话
     // 再也不重拉，表现为"切换过去一直空白"。
     const request = main.slice(
-      main.indexOf("const requestSessionTurns = useCallback((sessionId: string) => {"),
-      main.indexOf("}, []);", main.indexOf("const requestSessionTurns = useCallback((sessionId: string) => {")),
+      main.indexOf("const requestSessionTurns = useCallback((sessionId: string, force = false) => {"),
+      main.indexOf("}, []);", main.indexOf("const requestSessionTurns = useCallback((sessionId: string, force = false) => {")),
     );
     expect(request).toContain("if (sessionTurnsLoadInFlightRef.current.has(sessionId)) return;");
     expect(request).toContain("if (attempts >= SESSION_TURNS_LOAD_MAX_ATTEMPTS) return;");

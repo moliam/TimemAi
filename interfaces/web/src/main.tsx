@@ -400,6 +400,8 @@ const STORED_HISTORY_PAGE_SIZE = 50;
 // 按需拉取被 socket 背压拒绝时的重试上限与间隔。
 const SESSION_TURNS_LOAD_MAX_ATTEMPTS = 8;
 const SESSION_TURNS_LOAD_RETRY_MS = 400;
+// 省略态会话的加载宽限期：超过后仍未拿到 turns 就提示失败并允许手动重试。
+const TURNS_LOAD_GRACE_MS = 10_000;
 const MAX_MOUNTED_SESSION_TIMELINES = 2;
 const TOKEN_STORAGE_KEY = "timem-web-access-token";
 const EMPTY_CHAT_MESSAGES: ChatMessage[] = [];
@@ -2166,8 +2168,9 @@ function TimemApp() {
   // 重拉，表现为"切换过去一直空白"。只有确认受理才标记；被拒绝则短延迟
   // 后直接重试同一个请求（不借道 React 渲染），退避有上限，断线期间不空转。
   const sessionTurnsLoadRetryRef = useRef<Map<string, number>>(new Map());
-  const requestSessionTurns = useCallback((sessionId: string) => {
+  const requestSessionTurns = useCallback((sessionId: string, force = false) => {
     if (sessionTurnsLoadInFlightRef.current.has(sessionId)) return;
+    if (force) sessionTurnsLoadRetryRef.current.delete(sessionId);
     const attempts = sessionTurnsLoadRetryRef.current.get(sessionId) ?? 0;
     if (attempts >= SESSION_TURNS_LOAD_MAX_ATTEMPTS) return;
     sessionTurnsLoadRetryRef.current.set(sessionId, attempts + 1);
@@ -2190,6 +2193,9 @@ function TimemApp() {
     if (!session?.turns_omitted) return;
     requestSessionTurns(activeSessionId);
   }, [activeSessionId, sessions, requestSessionTurns]);
+  const retrySessionTurns = useCallback((sessionId: string) => {
+    requestSessionTurns(sessionId, true);
+  }, [requestSessionTurns]);
   // Hello resets the attempt budget so a reload gets a clean slate.
 
   const receive = useCallback(
@@ -5948,6 +5954,7 @@ function TimemApp() {
           <TimemThread
             activeSession={activeSession}
             sessions={sessions}
+            onRetrySessionTurns={retrySessionTurns}
             rejectedSubmitCommandIds={rejectedSubmitCommandIds}
             onConsumeRejectedSubmitCommandIds={consumeRejectedSubmitCommandIds}
             sessionIds={sessions.map((session) => session.session_id)}
@@ -10298,6 +10305,7 @@ const USER_MESSAGE_HISTORY_PANEL_ID = "user-message-history-panel";
 function TimemThread({
   activeSession,
   sessions,
+  onRetrySessionTurns,
   rejectedSubmitCommandIds,
   onConsumeRejectedSubmitCommandIds,
   sessionIds,
@@ -10336,6 +10344,7 @@ function TimemThread({
 }: {
   activeSession: Session | undefined;
   sessions: Session[];
+  onRetrySessionTurns: (sessionId: string) => void;
   rejectedSubmitCommandIds: ReadonlySet<string>;
   onConsumeRejectedSubmitCommandIds: (commandIds: ReadonlySet<string>) => void;
   sessionIds: string[];
@@ -10391,6 +10400,7 @@ function TimemThread({
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 }) {
+  useT();
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const scrollGapHostRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
@@ -10914,6 +10924,18 @@ function TimemThread({
   const welcomeTitle = activeSession
     ? "Ready when you are."
     : "Create a session to start.";
+  // 省略 turns 的会话正在按需拉取：Hello 快照到达后给拉取一个宽限期；宽限期
+  // 内仍为空就显示"加载失败 + 重试"，而不是让时间线看起来像"内容被删了"。
+  // 宽限按"会话变为省略态"起算，不依赖拉取内部实现。
+  const turnsOmittedKey = activeSession?.turns_omitted ? activeSession.session_id : null;
+  const [turnsLoadExhaustedKey, setTurnsLoadExhaustedKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (!turnsOmittedKey) return;
+    setTurnsLoadExhaustedKey(null);
+    const timer = window.setTimeout(() => setTurnsLoadExhaustedKey(turnsOmittedKey), TURNS_LOAD_GRACE_MS);
+    return () => window.clearTimeout(timer);
+  }, [turnsOmittedKey]);
+  const turnsLoadExhausted = turnsOmittedKey !== null && turnsLoadExhaustedKey === turnsOmittedKey;
   const welcomeText = activeSession
     ? "Ask Timem to investigate, write, or work with you."
     : "Use New session to choose a workspace and runtime profile.";
@@ -12138,11 +12160,20 @@ function TimemThread({
           });
         }}
       >
-        {(activeSession?.turns.length ?? 0) === 0 && (
+        {(activeSession?.turns.length ?? 0) === 0 && !activeSession?.turns_omitted && (
           <div className="welcome">
             <Sparkles size={24} />
             <h2>{welcomeTitle}</h2>
             <p>{welcomeText}</p>
+          </div>
+        )}
+        {activeSession?.turns_omitted && (
+          <div className="timeline-pending" role="status" aria-live="polite">
+            {turnsLoadExhausted
+              ? <button type="button" className="timeline-pending-retry" onClick={() => { setTurnsLoadExhaustedKey(null); onRetrySessionTurns(activeSession.session_id); }}>
+                  {t("timeline.turnsLoadFailed")}
+                </button>
+              : <><LoaderCircle size={15} className="timeline-pending-spinner" aria-hidden="true" /><span>{t("timeline.turnsLoading")}</span></>}
           </div>
         )}
         {canLoadStoredHistory && (

@@ -438,6 +438,10 @@ export const en: Strings = {
     headerValuePlaceholder: "e.g. Bearer {token}",
     addHeader: "Add header",
   },
+  timeline: {
+    turnsLoading: "Loading session content…",
+    turnsLoadFailed: "Session content did not load. Retry",
+  },
   endpoints: {
     shareExport: "Share",
     shareImport: "Import shared endpoint",
