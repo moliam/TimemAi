@@ -10490,6 +10490,9 @@ function TimemThread({
   // 与 pinnedScrollTopRef 同帧的 scrollHeight：用来区分「浏览器把 scrollTop 夹小
   // （上方内容变矮）」和「用户自己往上滚（高度没变）」。
   const pinnedScrollHeightRef = useRef(0);
+  // 最近一次 scroll 事件后的视口几何。onScroll 需要它来判断 scrollTop 变小是
+  // 用户上滚还是布局收缩；滚动条拖动、辅助技术滚动不会经过 wheel/touch/key。
+  const lastScrollMetricsRef = useRef<ScrollMetrics | null>(null);
   // 用户主动上滚后置位：回到底部或点“跳到最新”之前，不再自动贴底。
   const followHoldOffRef = useRef(false);
   const turns = activeSession?.turns ?? [];
@@ -11613,6 +11616,11 @@ function TimemThread({
       viewport.scrollHeight,
     );
     viewport.style.scrollBehavior = previousBehavior;
+    // 后续 scroll 事件以恢复后的几何为基线，避免把切会话前的位置当成用户上滚。
+    lastScrollMetricsRef.current = {
+      scrollTop: viewport.scrollTop,
+      scrollHeight: viewport.scrollHeight,
+    };
     // The restore lands on the first committed frame's height, but the
     // activation keeps settling for a few hundred ms: the archive fold flips
     // in later effects, the reserved bottom gap is cleared, the completed
@@ -12143,6 +12151,10 @@ function TimemThread({
               followHoldOffRef.current = false;
               followThreadLatest.current = true;
               setThreadAwayFromBottom(false);
+              lastScrollMetricsRef.current = {
+                scrollTop: event.currentTarget.scrollTop,
+                scrollHeight: event.currentTarget.scrollHeight,
+              };
               if (activeSessionId)
                 sessionScrollPositionsRef.current.set(activeSessionId, {
                   scrollTop: event.currentTarget.scrollTop,
@@ -12155,6 +12167,21 @@ function TimemThread({
               contentTop - streamScrollGap
             )
               resetStreamScrollGap();
+          }
+          const currentMetrics = {
+            scrollTop: event.currentTarget.scrollTop,
+            scrollHeight: event.currentTarget.scrollHeight,
+          };
+          const previousMetrics = lastScrollMetricsRef.current;
+          const userScrollUp = previousMetrics
+            ? classifyPinnedScrollChange(previousMetrics, currentMetrics) === "user-scroll-up"
+            : false;
+          lastScrollMetricsRef.current = currentMetrics;
+          if (userScrollUp) {
+            // 滚动条拖动、辅助技术滚动等不会经过 wheel/touch/key；只要几何证明
+            // 是用户上滚，就在这里脱钩，避免下一条流式内容把视口拉回底部。
+            followHoldOffRef.current = true;
+            followThreadLatest.current = false;
           }
           const distanceToBottom =
             event.currentTarget.scrollHeight -
@@ -13265,6 +13292,9 @@ const TurnInteraction = memo(function TurnInteraction({
   const workScrollRef = useRef<HTMLDivElement | null>(null);
   const workContentRef = useRef<HTMLDivElement | null>(null);
   const followLatest = useRef(true);
+  // 最近一次 scroll 事件后的工作面板几何。滚动条拖动、辅助技术滚动不会经过
+  // wheel/touch/key，必须靠几何区分用户上滚和内容收缩。
+  const lastWorkScrollMetricsRef = useRef<ScrollMetrics | null>(null);
   const previousUpdateCount = useRef(
     turn.events.length +
       turn.user_entries.filter((entry) => entry.kind === "supplement").length +
@@ -13504,6 +13534,17 @@ const TurnInteraction = memo(function TurnInteraction({
   const workStreamVisible = !canToggleWorkStream || showWorkStream;
   const canDeleteConversationContent =
     turn.state !== "working" && !sessionInteractionLocked;
+
+  // 面板首次可见时记录几何基线：用户的第一次上滚就能被识别，不必等第二次
+  // scroll 事件，否则第一条新内容到达时仍会把面板拉到底。
+  useLayoutEffect(() => {
+    const scroll = workScrollRef.current;
+    if (!scroll) return;
+    lastWorkScrollMetricsRef.current = {
+      scrollTop: scroll.scrollTop,
+      scrollHeight: scroll.scrollHeight,
+    };
+  }, [workStreamVisible]);
 
   useEffect(() => {
     const wasWorking = previousTurnState.current === "working";
@@ -13824,7 +13865,16 @@ const TurnInteraction = memo(function TurnInteraction({
                 ref={workScrollRef}
                 onScroll={(event) => {
                   updateWorkEdgeFades(event.currentTarget);
-                  followLatest.current = isNearScrollBottom(
+                  const currentMetrics = {
+                    scrollTop: event.currentTarget.scrollTop,
+                    scrollHeight: event.currentTarget.scrollHeight,
+                  };
+                  const previousMetrics = lastWorkScrollMetricsRef.current;
+                  const userScrollUp = previousMetrics
+                    ? classifyPinnedScrollChange(previousMetrics, currentMetrics) === "user-scroll-up"
+                    : false;
+                  lastWorkScrollMetricsRef.current = currentMetrics;
+                  followLatest.current = !userScrollUp && isNearScrollBottom(
                     {
                       scrollTop: event.currentTarget.scrollTop,
                       scrollHeight: event.currentTarget.scrollHeight,

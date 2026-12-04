@@ -172,6 +172,23 @@ describe("streaming follow-latest detachment", () => {
     ).toBe("none");
   });
 
+  it("keeps a pure clamp classified as layout shrink", () => {
+    // The whole upward move is explained by content that disappeared.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1000, scrollHeight: 4000 },
+        { scrollTop: 900, scrollHeight: 3900 },
+      ),
+    ).toBe("layout-shrink");
+    // The move exceeds the shrink: the excess is the reader's own scroll.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1000, scrollHeight: 4000 },
+        { scrollTop: 850, scrollHeight: 3900 },
+      ),
+    ).toBe("user-scroll-up");
+  });
+
   it("keeps a slow scroll-up detached even inside the near-bottom band", () => {
     // 10px from the bottom is still "near bottom" by threshold, but the user
     // asked to read: do not re-attach and pull the viewport back.

@@ -1716,6 +1716,63 @@ async function main() {
       console.log("PASS Chrome diff card fold: 6 rows for a running command, 24 for the turn summary, both expand and collapse back, folded pill stays right aligned");
       console.log("PASS Chrome edit evidence: diff priority over result preview, chip opens the diff, ordinal only for multiple files, frameless diff card, handoff absorbs one row");
     }
+    // 用户反馈：工作时聊天区屏幕往下掉。滚动条拖动、辅助技术上滚不经过
+    // wheel/touch/key；旧逻辑在 72px 贴底邻域内仍保持跟随，下一条流式内容就把
+    // 视口拉回底部。这里用几何分类补上脱钩，并同时验证邻域外仍保持脱钩。
+    {
+      const tall = Array.from({ length: 90 }, (_, i) =>
+        thoughtEvent(`scroll-probe-${i}`, `SCROLL_PROBE_${i} ${"x".repeat(40)}`, i + 1));
+      const base = makeSession({ turns: [{ ...turn("turn-1"), events: tall }] });
+      host.setSession(base);
+      await browser.call("Page.reload", { ignoreCache: true });
+      await waitFor(() => contains("body", "SCROLL_PROBE_89"), "scroll probe snapshot missing");
+      await browser.call("Emulation.setDeviceMetricsOverride", {
+        width: 900, height: 520, deviceScaleFactor: 1, mobile: false,
+      });
+      await sleep(250);
+      const measure = `(() => {
+        const v = document.querySelector('.chat-scroll');
+        return { scrollTop: Math.round(v.scrollTop * 10) / 10,
+          scrollHeight: Math.round(v.scrollHeight * 10) / 10,
+          clientHeight: v.clientHeight };
+      })()`;
+      const setScroll = async (top) => {
+        await browser.evaluate(`(() => { const v = document.querySelector('.chat-scroll');
+          v.scrollTop = ${top}; v.dispatchEvent(new Event('scroll', { bubbles: true })); })()`);
+        await sleep(80);
+      };
+      const grow = async (label) => {
+        const extra = Array.from({ length: 20 }, (_, i) =>
+          thoughtEvent(`scroll-grow-${label}-${i}`, `SCROLL_GROW_${label}_${i} ${"y".repeat(80)}`, 1000 + i));
+        const next = { ...host.getSession(),
+          turns: host.getSession().turns.map(t => ({ ...t, events: [...t.events, ...extra] })) };
+        host.setSession(next);
+        host.send({ type: "hello", snapshot: makeSnapshot(next) });
+        await waitFor(() => contains("body", `SCROLL_GROW_${label}_19`), `scroll growth ${label} missing`);
+        await sleep(250);
+        return browser.evaluate(measure);
+      };
+      await browser.evaluate(`(() => { const v = document.querySelector('.chat-scroll');
+        v.scrollTop = v.scrollHeight; v.dispatchEvent(new Event('scroll')); })()`);
+      await sleep(150);
+      const bottom = await browser.evaluate(measure);
+      await setScroll(Math.max(0, bottom.scrollHeight - bottom.clientHeight - 40));
+      const beforeNear = await browser.evaluate(measure);
+      const afterNear = await grow("near");
+      assert(afterNear.scrollTop <= beforeNear.scrollTop + 8,
+        `near-bottom scrollbar scroll-up was pulled down: ${JSON.stringify({ beforeNear, afterNear })}`);
+
+      await browser.evaluate(`(() => { const v = document.querySelector('.chat-scroll');
+        v.scrollTop = v.scrollHeight; v.dispatchEvent(new Event('scroll')); })()`);
+      await sleep(150);
+      const bottomFar = await browser.evaluate(measure);
+      await setScroll(Math.max(0, bottomFar.scrollHeight - bottomFar.clientHeight - 200));
+      const beforeFar = await browser.evaluate(measure);
+      const afterFar = await grow("far");
+      assert(afterFar.scrollTop <= beforeFar.scrollTop + 8,
+        `far scrollbar scroll-up was pulled down: ${JSON.stringify({ beforeFar, afterFar })}`);
+      console.log("PASS Chrome scrollbar-drag scroll-up detaches inside the near-bottom band");
+    }
     console.log("PASS Chrome visual interaction: stable completed groups, selection protection, failure toggle, 390/768px overflow");
     console.log("PASS Chrome continuous stream: multi-round DOM stability, completed adjacency merge/reopen, terminal animation and interruption archive");
     console.log("PASS Chrome interim continuity: deduplicated deliveries, earlier thought/answers retained, reload and typography");

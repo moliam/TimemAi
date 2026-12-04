@@ -1250,6 +1250,13 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 语义边界：预留量仍是整块高度，收拢期间上方内容的零位移契约不变；空槽只影响滚动范围，不产生可见内容。
 - 测试看护：`tool_activity_layout.test.ts` 断言总量常量、统一夹取、内容底边夹回与撤销条件；Chrome 验收 `stream-preview-acceptance.mjs` 全 PASS——`followingTrack` 的 scrollTop 全程 218 不出现回退，80 个工具的大块归档后 `trailing < 150`。
 
+## 2026-12-05 工作区贴底邻域内的滚动条上滚不再被流式内容拉回底部
+
+- 用户反馈：工作过程中聊天区域屏幕有时会往下掉。复现结果：在距内容底部 40px 处拖动滚动条上滚，下一条流式内容到达后视口被直接拉到底部，实测跳动 971px；距底部 200px 处上滚则正常脱钩。
+- 根因：贴底跟随只在 wheel/touch/键盘上滚时提前脱钩，滚动条拖动、辅助技术滚动等不会经过这些事件；`onScroll` 只凭 `isNearScrollBottom`（72px）判断，位于邻域内时继续把 `followThreadLatest` 保持为 true，下一条内容提交便重新贴底。工作面板内层滚动也有同样的 36px 邻域问题。
+- 修法：新增 `lastScrollMetricsRef` / `lastWorkScrollMetricsRef`，在每次 scroll 事件用 `classifyPinnedScrollChange` 比较前后几何；几何证明是用户上滚就立刻脱钩。分类器同时改为比较上移量与收缩量：布局收缩最多只能把 `scrollTop` 夹小“消失的高度”，超出部分即用户上滚，避免同一帧里“收缩 + 上滚”被误判为纯收缩。
+- 测试看护：`scroll.test.ts` 覆盖纯夹取与“收缩+上滚”分类；`thread_follow_latest.test.ts` 断言外层与工作面板都接入几何脱钩；Chrome `stream-preview-acceptance.mjs` 新增滚动条上滚回归——邻域内 40px 上滚后内容增长不得把视口拉回，邻域外 200px 保持脱钩，实测均通过。
+
 ## 2026-11-23 预算省略的差异不再重复「超出限制、已截断」
 
 - 用户反馈：一条「删除 `/tmp/prev.css` −1」却跟着「差异超出限制，已截断」，只有一行却说超限，自相矛盾。

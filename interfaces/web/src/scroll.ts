@@ -115,9 +115,11 @@ export function classifyPinnedScrollChange(
 ): PinnedScrollChange {
   const movedUp = previous.scrollTop - current.scrollTop;
   if (movedUp <= epsilon) return "none";
-  return previous.scrollHeight - current.scrollHeight > epsilon
-    ? "layout-shrink"
-    : "user-scroll-up";
+  const shrank = previous.scrollHeight - current.scrollHeight;
+  // A layout shrink can clamp scrollTop by at most the height that
+  // disappeared. Anything beyond that is the reader's own upward scroll, even
+  // when both happen in the same frame.
+  return movedUp > shrank + epsilon ? "user-scroll-up" : "layout-shrink";
 }
 
 /**

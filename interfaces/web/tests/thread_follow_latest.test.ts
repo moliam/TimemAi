@@ -83,6 +83,29 @@ describe("thread latest-content following", () => {
     expect(source).not.toContain("beforeTop");
   });
 
+  it("detaches a scrollbar-drag scroll-up inside the near-bottom band", () => {
+    // 滚动条拖动、辅助技术滚动不经过 wheel/touch/key；仅靠 nearBottom 会继续
+    // 跟随，下一条流式内容就把视口拉回底部。
+    expect(source).toContain("const lastScrollMetricsRef = useRef<ScrollMetrics | null>(null);");
+    const handler = source.slice(
+      source.indexOf("onScroll={(event) => {"),
+      source.indexOf('requestTimelineNavigationWork("scroll"'),
+    );
+    expect(handler).toContain("classifyPinnedScrollChange(previousMetrics, currentMetrics)");
+    expect(handler).toContain('=== "user-scroll-up"');
+    expect(handler).toContain("followHoldOffRef.current = true;");
+    expect(handler).toContain("followThreadLatest.current = false;");
+    expect(handler).toContain("lastScrollMetricsRef.current = currentMetrics;");
+    // 切会话恢复后的第一次 scroll 也要有正确基线。
+    expect(source).toContain(`lastScrollMetricsRef.current = {
+      scrollTop: viewport.scrollTop,
+      scrollHeight: viewport.scrollHeight,
+    };`);
+    // 工作面板内层滚动同样不能把上滚误当贴底。
+    expect(source).toContain("const lastWorkScrollMetricsRef = useRef<ScrollMetrics | null>(null);");
+    expect(source).toContain("followLatest.current = !userScrollUp && isNearScrollBottom(");
+  });
+
   it("keeps following the tail through the activation settling window", () => {
     const restore = source.slice(
       source.indexOf("renderedSessionIdRef.current = activeSessionId;"),
