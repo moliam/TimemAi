@@ -9822,3 +9822,120 @@ fn host_load_failure_marker_keeps_the_instruction_anchor_across_compaction() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn partial_supplement_context_keeps_turn_start_anchors_across_compaction() {
+    let dir = tmp_dir("repro_partial_supplement");
+    let audit = dir.join("audit.json");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    core.update_session_work_file(Some("/mem/sessions/static/Timem.md".to_string()));
+    let context = static_runtime_context();
+    let first = begin_turn_prompt(&mut core, "first", &context);
+    assert_eq!(first.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+
+    // A mid-turn user supplement that only carries attachments (the Host's
+    // `uploaded_context + role_context`), like a screenshot sent while the
+    // model is working.
+    let step = core.append_user_supplements_with_context_and_audit(
+        [crate::UserSupplement::new(
+            "see the attached file",
+            Some(format!("uploaded files:\n{DYNAMIC_UPLOAD_MARKER}_2")),
+        )],
+        &audit,
+        "repro_partial",
+        "turn_1",
+    );
+    assert!(matches!(step, Some(CoreStep::NeedModel { .. })));
+    core.set_response_protocol(crate::ResponseProtocolKind::Json);
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop old slices","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "a partial supplement context must not clear the instruction anchor: {prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_TOOL_REPO_MARKER).count(),
+        1,
+        "a partial supplement context must not clear the tool-repo anchor: {prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_WORKER_ROLE_MARKER).count(),
+        1,
+        "the turn-start worker role must be re-injected after compaction: {prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_WORK_FILE_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    // The supplement's own text is ordinary history: a compaction that does
+    // not keep it may discard it, which is unrelated to the anchors.
+
+    // A supplement that names a role adds it for the rest of the turn without
+    // erasing the turn-start role.
+    let step = core.append_user_supplements_with_context_and_audit(
+        [crate::UserSupplement::new(
+            "spawn a reviewer",
+            Some(r#"TIMEM_WORKER_ROLE_CONTEXT: {"name":"Reviewer","description":"unique_second_role_marker_7c1d"}"#.to_string()),
+        )],
+        &audit,
+        "repro_partial",
+        "turn_1",
+    );
+    assert!(matches!(step, Some(CoreStep::NeedModel { .. })));
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop again","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(STATIC_WORKER_ROLE_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches("unique_second_role_marker_7c1d").count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+
+    // The turn-start context is still authoritative: an explicit removal on
+    // the next turn clears every anchor again.
+    let next = begin_turn_prompt(&mut core, "second turn", "uploaded files: only");
+    assert_eq!(next.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop removed","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    for marker in [
+        STATIC_INSTRUCTION_MARKER,
+        STATIC_TOOL_REPO_MARKER,
+        STATIC_WORKER_ROLE_MARKER,
+    ] {
+        assert!(
+            !prompt.contains(marker),
+            "turn-start removal must still win: {prompt}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}

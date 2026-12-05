@@ -3999,7 +3999,11 @@ impl AgentCore {
         })
     }
 
-    fn filter_repeated_worker_roles(&mut self, supporting_context: &str) -> String {
+    fn filter_repeated_worker_roles(
+        &mut self,
+        supporting_context: &str,
+        authoritative: bool,
+    ) -> String {
         let mut rendered_in_this_context = HashSet::new();
         let mut rendered_lines = Vec::new();
         let mut role_contexts = Vec::new();
@@ -4034,25 +4038,59 @@ impl AgentCore {
                 rendered_lines.push(full);
             }
         }
-        self.last_worker_role_contexts = role_contexts;
+        // Worker roles are per-turn: the turn-start context decides the turn's
+        // roles, while a mid-turn supplement may add roles for a new
+        // subworker without erasing the ones the turn started with.
+        if authoritative {
+            self.last_worker_role_contexts = role_contexts;
+        } else {
+            for full in role_contexts {
+                if !self.last_worker_role_contexts.contains(&full) {
+                    self.last_worker_role_contexts.push(full);
+                }
+            }
+        }
         rendered_lines.join("\n").trim().to_string()
     }
 
+    /// Turn-start semantics: the Host's supporting context is the complete,
+    /// authoritative statement of every resident anchor, so an anchor that is
+    /// absent here was removed on purpose (or, for work instructions, failed
+    /// to load and carries the unavailable marker).
     fn filter_supporting_context(&mut self, supporting_context: &str) -> String {
-        let context = self.filter_repeated_work_instructions(supporting_context);
+        let authoritative = true;
+        let context = self.filter_repeated_work_instructions(supporting_context, authoritative);
         let context = self.filter_repeated_session_work_file(&context);
-        let context = self.filter_repeated_tool_repo_hint(&context);
-        self.filter_repeated_worker_roles(&context)
+        let context = self.filter_repeated_tool_repo_hint(&context, authoritative);
+        self.filter_repeated_worker_roles(&context, authoritative)
     }
 
-    fn filter_repeated_work_instructions(&mut self, supporting_context: &str) -> String {
+    /// Mid-turn supplement semantics: a supplement's context only carries what
+    /// that supplement adds (uploaded files, worker roles, a refreshed
+    /// instruction block). Anchors it does not mention keep their turn-start
+    /// value; only a turn-start context may clear them.
+    fn filter_supplement_context(&mut self, supporting_context: &str) -> String {
+        let authoritative = false;
+        let context = self.filter_repeated_work_instructions(supporting_context, authoritative);
+        let context = self.filter_repeated_session_work_file(&context);
+        let context = self.filter_repeated_tool_repo_hint(&context, authoritative);
+        self.filter_repeated_worker_roles(&context, authoritative)
+    }
+
+    fn filter_repeated_work_instructions(
+        &mut self,
+        supporting_context: &str,
+        authoritative: bool,
+    ) -> String {
         let Some((start, end, block)) = work_instruction_context_block(supporting_context) else {
             // A failed load is not a removal decision: keep the last accepted
             // block so compaction still re-injects it, and let the marker
-            // reach the model as the visible reason. Without the marker the
-            // current context carries no project instructions by the Host's
-            // decision; do not resurrect an old block after a later compaction.
-            if supporting_context.contains(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX) {
+            // reach the model as the visible reason. Without the marker an
+            // authoritative turn-start context carries no project
+            // instructions by the Host's decision; do not resurrect an old
+            // block after a later compaction. A partial supplement context
+            // says nothing about the anchor either way.
+            if !authoritative || supporting_context.contains(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX) {
                 return supporting_context.trim().to_string();
             }
             self.last_work_instruction_context = None;
@@ -4132,11 +4170,18 @@ impl AgentCore {
         supporting_context.to_string()
     }
 
-    fn filter_repeated_tool_repo_hint(&mut self, supporting_context: &str) -> String {
+    fn filter_repeated_tool_repo_hint(
+        &mut self,
+        supporting_context: &str,
+        authoritative: bool,
+    ) -> String {
         let Some((start, end, block)) = tool_repo_hint_context_block(supporting_context) else {
             // The tool repository hint is no longer present (for example the
-            // repository became empty); drop the stale compaction anchor.
-            self.last_tool_repo_hint_context = None;
+            // repository became empty); drop the stale compaction anchor. A
+            // partial supplement context never mentions the hint.
+            if authoritative {
+                self.last_tool_repo_hint_context = None;
+            }
             return supporting_context.to_string();
         };
         self.last_tool_repo_hint_context = Some(block.to_string());
@@ -4683,7 +4728,7 @@ impl AgentCore {
             if let Some(context) = supplement
                 .additional_context
                 .as_deref()
-                .map(|context| self.filter_supporting_context(context))
+                .map(|context| self.filter_supplement_context(context))
                 .filter(|context| !context.trim().is_empty())
             {
                 self.submit_prompt_component(

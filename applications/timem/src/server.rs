@@ -18064,21 +18064,29 @@ fn refresh_resident_instructions_after_compaction(state: &AppState, session_id: 
             session.work_instruction_allowed,
         )
         .then(|| {
-            work_instruction_resident_context(
+            let (status, context) = work_instruction_resident_context(
                 Path::new(&session.current_dir),
                 session.work_instruction_selection.as_ref(),
-            )
+            )?;
+            let text = match status {
+                WorkInstructionLoadStatus::Loaded => {
+                    "Context compaction finished; the resident work instructions were re-loaded and follow."
+                }
+                // `NotFound` is an explicit removal and sends nothing.
+                _ => {
+                    "Context compaction finished; the resident work instructions could not be re-loaded (see the note)."
+                }
+            };
+            Some((text, context))
         })
         .flatten()
     };
-    let Some(context) = context else {
+    let Some((text, context)) = context else {
         return;
     };
     let Ok(worker_handle) = primary_worker_handle(state, session_id) else {
         return;
     };
-    let text =
-        "Context compaction finished; the resident work instructions were re-loaded and follow.";
     match worker_handle.try_add_system_supplement_with_context_and_command_id_after(
         text,
         Some(context),
@@ -18097,24 +18105,27 @@ fn refresh_resident_instructions_after_compaction(state: &AppState, session_id: 
     }
 }
 
-/// Resident instruction context for a supporting context. `Loaded` yields the
-/// block (partial read failures are named inside it); `Failed` yields the
-/// unavailable marker so the model sees why the block is missing and Core
-/// keeps the last accepted anchor; `NotFound` yields nothing (an explicit
-/// removal).
+/// Resident instruction context for a supporting context, with its load
+/// status. `Loaded` yields the block (partial read failures are named inside
+/// it); `Failed` yields the unavailable marker so the model sees why the block
+/// is missing and Core keeps the last accepted anchor; `NotFound` yields
+/// nothing (an explicit removal).
 fn work_instruction_resident_context(
     work_dir: &Path,
     selection: Option<&BTreeSet<String>>,
-) -> Option<String> {
+) -> Option<(WorkInstructionLoadStatus, String)> {
     let report = work_instruction_load_report_selected(
         work_dir,
         work_instruction_home().as_deref(),
         selection,
     );
     match report.status {
-        WorkInstructionLoadStatus::Loaded => report.context,
-        WorkInstructionLoadStatus::Failed => Some(agent_core::work_instructions_unavailable_note(
-            report.error.as_deref().unwrap_or("unknown"),
+        WorkInstructionLoadStatus::Loaded => report.context.map(|context| (report.status, context)),
+        WorkInstructionLoadStatus::Failed => Some((
+            report.status,
+            agent_core::work_instructions_unavailable_note(
+                report.error.as_deref().unwrap_or("unknown"),
+            ),
         )),
         WorkInstructionLoadStatus::NotFound => None,
     }
@@ -18348,7 +18359,8 @@ fn session_context_with_roles(
             session.work_instruction_selection.as_ref(),
         )
     })
-    .flatten();
+    .flatten()
+    .map(|(_, context)| context);
     let uploaded_files = uploaded_files_context(attachments, spec);
     let image_note = attachments
         .iter()
