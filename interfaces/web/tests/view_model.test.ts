@@ -3844,29 +3844,40 @@ describe("web topic view model", () => {
       timeout_ms: 5000,
     });
 
-    const poll = activityFromTopic(
+    const repeat = activityFromTopic(
       topic("core.action", {
         action: "run_powershell",
         status: "running",
         input: {
-          loop_cmd: "if (Test-Path done) { exit 0 } else { exit 1 }",
+          cmd: "$null = 1",
+          repeat: 600,
+          interval_ms: 1000,
+          until: { command: "if (Test-Path done) { exit 0 } else { exit 1 }" },
         },
         kind: {
           kind: "bash",
-          command: "if (Test-Path done) { exit 0 } else { exit 1 }",
-          mode: "poll",
-          interval_ms: 1000,
-          loop_timeout_ms: 600000,
+          command: "$null = 1",
+          mode: "repeat",
+          repeat: {
+            max_attempts: 600,
+            interval_ms: 1000,
+            until: { command: "if (Test-Path done) { exit 0 } else { exit 1 }" },
+          },
+          timeout_ms: null,
         },
       }),
     );
-    expect(poll).toMatchObject({
-      title: "Poll · running",
+    expect(repeat).toMatchObject({
+      title: "Repeat · running",
       tool_name: "run_powershell",
-      tool_mode: "poll",
+      tool_mode: "repeat",
+      code: "$null = 1",
       code_language: "powershell",
-      interval_ms: 1000,
-      loop_timeout_ms: 600000,
+      repeat: {
+        max_attempts: 600,
+        interval_ms: 1000,
+        until: { command: "if (Test-Path done) { exit 0 } else { exit 1 }" },
+      },
     });
   });
 
@@ -3890,28 +3901,44 @@ describe("web topic view model", () => {
       timeout_ms: 5000,
     });
 
-    const poll = activityFromTopic(
+    const repeat = activityFromTopic(
       topic("core.action", {
         action: "run_bash",
         status: "running",
-        input: { loop_cmd: "test -f done" },
+        input: { cmd: "true", repeat: 600, interval_ms: 1000, until: { file_exists: "done" } },
         kind: {
           kind: "bash",
-          command: "test -f done",
-          mode: "poll",
-          interval_ms: 1000,
-          loop_timeout_ms: 600000,
+          command: "true",
+          mode: "repeat",
+          repeat: { max_attempts: 600, interval_ms: 1000, until: { file_exists: "done" } },
+          timeout_ms: null,
         },
       }),
     );
-    expect(poll).toMatchObject({
-      tool_mode: "poll",
-      interval_ms: 1000,
-      loop_timeout_ms: 600000,
+    expect(repeat).toMatchObject({
+      tool_mode: "repeat",
+      timeout_ms: undefined,
+      repeat: { max_attempts: 600, interval_ms: 1000, until: { file_exists: "done" } },
+    });
+
+    // Raw model input alone (records without a kind projection) still yields
+    // the repeat presentation used for the live countdown budget.
+    const rawInput = activityFromTopic(
+      topic("core.action", {
+        action: "run_bash",
+        status: "running",
+        input: { cmd: "true", repeat: 5, interval_ms: 200 },
+      }),
+    );
+    expect(rawInput).toMatchObject({
+      tool_mode: "repeat",
+      repeat: { max_attempts: 5, interval_ms: 200 },
     });
   });
 
-  it("renders polling run_bash as Poll and preserves its loop command", () => {
+  it("still renders historical loop_cmd polling records as Repeat", () => {
+    // Pre-repeat history: kind.mode === "poll" with loop_cmd input. Only the
+    // rendering path keeps this compatibility; model input no longer accepts it.
     const activity = activityFromTopic(
       topic("core.action", {
         action: "run_bash",
@@ -3922,16 +3949,58 @@ describe("web topic view model", () => {
           command: "test -f build/done",
           mode: "poll",
           interval_ms: 1000,
+          loop_timeout_ms: 600000,
         },
       }),
     );
     expect(activity).toMatchObject({
       tone: "action",
-      title: "Poll · running",
+      title: "Repeat · running",
       tool_name: "run_bash",
       tool_mode: "poll",
       code: "test -f build/done",
       code_language: "bash",
+    });
+    expect(activity.repeat).toBeUndefined();
+
+    // Even older records without a kind projection fall back to loop_cmd.
+    const legacy = activityFromTopic(
+      topic("core.action", {
+        action: "run_bash",
+        status: "running",
+        input: { loop_cmd: "test -f build/done" },
+      }),
+    );
+    expect(legacy).toMatchObject({
+      tool_mode: "poll",
+      title: "Repeat · running",
+      code: "test -f build/done",
+    });
+  });
+
+  it("renders repeat run_bash with its until condition", () => {
+    const activity = activityFromTopic(
+      topic("core.action", {
+        action: "run_bash",
+        status: "running",
+        input: { cmd: "true", repeat: 30, interval_ms: 2000, until: { file_exists: "/tmp/done.flag" } },
+        kind: {
+          kind: "bash",
+          command: "true",
+          mode: "repeat",
+          repeat: { max_attempts: 30, interval_ms: 2000, until: { file_exists: "/tmp/done.flag" } },
+          timeout_ms: null,
+        },
+      }),
+    );
+    expect(activity).toMatchObject({
+      tone: "action",
+      title: "Repeat · running",
+      tool_name: "run_bash",
+      tool_mode: "repeat",
+      code: "true",
+      code_language: "bash",
+      repeat: { max_attempts: 30, interval_ms: 2000, until: { file_exists: "/tmp/done.flag" } },
     });
   });
 
@@ -4106,28 +4175,17 @@ describe("web topic view model", () => {
     });
   });
 
-  it("keeps Poll mode and final duration after action lifecycle coalescing", () => {
-    const start = actionEvent(
-      "1000",
-      "start",
-      "running",
-      { loop_cmd: "test -f build/done" },
-      "poll",
-    );
-    const finish = actionEvent(
-      "19000",
-      "finish",
-      "completed",
-      { loop_cmd: "test -f build/done" },
-      "poll",
-    );
+  it("keeps repeat mode and final duration after action lifecycle coalescing", () => {
+    const input = { cmd: "true", repeat: 30, interval_ms: 2000, until: { file_exists: "/tmp/done.flag" } };
+    const start = actionEvent("1000", "start", "running", input);
+    const finish = actionEvent("19000", "finish", "completed", input);
     const [completed] = coalesceActionLifecycle([start, finish]);
     const completedTopic = completed.payload as unknown as CoreTopicEvent;
 
     expect(activityFromTopic(completedTopic)).toMatchObject({
-      title: "Poll · ✓",
-      tool_mode: "poll",
-      code: "test -f build/done",
+      title: "Repeat · ✓",
+      tool_mode: "repeat",
+      code: "true",
       elapsed_ms: 18000,
     });
   });

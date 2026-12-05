@@ -149,13 +149,21 @@ Normal/background execution is part of the capability interface:
   shell UI does not manage those jobs. See
   [`run-bash-job-supervision.md`](run-bash-job-supervision.md) for the complete
   ownership and state-machine contract.
-- External or remote status waiting should use `run_bash` polling mode, not a
-  normal `sleep && check` command. When `interval_ms` is present,
-  `run_bash` repeatedly runs the command until it exits with code 0, the total
-  `loop_timeout_ms` expires, or the active turn is cancelled. `once_timeout_ms`
-  bounds each individual check command. The model owns the check command; core
-  owns the fixed success condition, interval/timeout bounds, cancellation
-  checks, bounded output, approval, audit, and the structured action result.
+- External or remote status waiting should use `run_bash` repeat mode, not a
+  normal `sleep && check` command. `repeat` is the maximum number of attempts
+  (1..1000) and `interval_ms` is the delay between them; `until` is an object
+  with exactly one predefined condition (`exit_code`, `file_exists`,
+  `file_absent`, `process_exited`, `output_contains`, or a read-only
+  `command` check) evaluated after each attempt, and is optional — without it
+  `cmd` runs exactly `repeat` times. `timeout_ms` is the per-attempt wait
+  budget. The result reports `repeat_state` (`satisfied`, `completed`,
+  `exhausted`, `cancelled`), `repeat_attempts`, the last attempt's
+  `exit_code`/output, and the observed condition value; `exhausted` maps to
+  the `Timeout` lifecycle status. Core owns the condition evaluation,
+  interval bounds, cancellation checks, bounded output, approval, audit, and
+  the structured action result. The previous `loop_cmd` polling shape is no
+  longer accepted as model input; interfaces only keep reading it for
+  historical records.
 - The built-in `run_bash` manifest contains a host-environment placeholder.
   During capability registration, core replaces it with the OS and `/bin/bash`
   versions reported by the centralized `agent_core::os` interface. Detection is

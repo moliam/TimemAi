@@ -71,21 +71,21 @@ fn bash_kind(command: &str) -> CoreActionKind {
     CoreActionKind::Bash {
         command: command.to_string(),
         mode: "normal".to_string(),
-        interval_ms: None,
+        repeat: None,
         timeout_ms: None,
-        loop_timeout_ms: None,
-        once_timeout_ms: None,
     }
 }
 
-fn polling_bash_kind(command: &str) -> CoreActionKind {
+fn repeat_bash_kind(command: &str) -> CoreActionKind {
     CoreActionKind::Bash {
         command: command.to_string(),
-        mode: "poll".to_string(),
-        interval_ms: Some(5000),
+        mode: "repeat".to_string(),
+        repeat: Some(timem_in_process::agent_api::CoreRepeatSpec {
+            max_attempts: 12,
+            interval_ms: 5000,
+            until: Some(json!({"exit_code": 0})),
+        }),
         timeout_ms: None,
-        loop_timeout_ms: Some(60000),
-        once_timeout_ms: Some(5000),
     }
 }
 
@@ -434,7 +434,7 @@ fn model_response_maps_run_bash_to_user_facing_bash() {
 fn model_response_maps_polling_run_bash_to_running_before_execution_starts() {
     let events = observation_events_from_core_topic_events(&[action_topic(
         "run_bash",
-        polling_bash_kind("gh run list --branch main"),
+        repeat_bash_kind("gh run list --branch main"),
         true,
     )]);
     assert_eq!(
@@ -447,7 +447,7 @@ fn model_response_maps_polling_run_bash_to_running_before_execution_starts() {
 
 #[test]
 fn polling_execution_start_renders_active_countdown_without_duplicate_row() {
-    let kind = polling_bash_kind("test -f /tmp/timem_poll_demo");
+    let kind = repeat_bash_kind("test -f /tmp/timem_poll_demo");
     let mut panel = ObservationPanel::new(8, 80);
     panel.apply_all(observation_events_from_core_topic_events(&[action_topic(
         "run_bash",
@@ -497,10 +497,8 @@ fn background_exit_updates_the_same_action_id_after_the_running_label_changed() 
     let kind = CoreActionKind::Bash {
         command: "sleep 0.1".to_string(),
         mode: "background".to_string(),
-        interval_ms: None,
+        repeat: None,
         timeout_ms: None,
-        loop_timeout_ms: None,
-        once_timeout_ms: None,
     };
     let with_id = |mut event: CoreTopicEvent, status: &str| {
         event.topic.attributes["action_id"] = json!("call_background_1");
@@ -543,10 +541,8 @@ fn background_action_and_exit_status_render_user_facing_state() {
     let background_kind = CoreActionKind::Bash {
         command: "sleep 30".to_string(),
         mode: "background".to_string(),
-        interval_ms: None,
+        repeat: None,
         timeout_ms: None,
-        loop_timeout_ms: None,
-        once_timeout_ms: None,
     };
     let background = observation_events_from_core_topic_events(&[action_topic_with_status(
         "run_bash",
@@ -570,10 +566,8 @@ fn background_action_and_exit_status_render_user_facing_state() {
         CoreActionKind::Bash {
             command: "sleep 30".to_string(),
             mode: "background".to_string(),
-            interval_ms: None,
+            repeat: None,
             timeout_ms: None,
-            loop_timeout_ms: None,
-            once_timeout_ms: None,
         },
         false,
         "finish",
@@ -590,10 +584,8 @@ fn timed_out_bash_finish_renders_still_running_pid() {
     let kind = CoreActionKind::Bash {
         command: "sleep 18".to_string(),
         mode: "normal".to_string(),
-        interval_ms: None,
+        repeat: None,
         timeout_ms: Some(10000),
-        loop_timeout_ms: None,
-        once_timeout_ms: None,
     };
     let start =
         observation_events_from_core_topic_events(&[action_topic("run_bash", kind.clone(), true)]);
@@ -1072,10 +1064,8 @@ fn action_timer_created_for_bash_with_timeout() {
     let kind = CoreActionKind::Bash {
         command: "sleep 10".to_string(),
         mode: "normal".to_string(),
-        interval_ms: None,
+        repeat: None,
         timeout_ms: Some(10000),
-        loop_timeout_ms: None,
-        once_timeout_ms: None,
     };
     let (text, timer) = action_detail_for_shell(&kind);
     assert_eq!(text, "`sleep 10`");
@@ -1086,22 +1076,22 @@ fn action_timer_created_for_bash_with_timeout() {
 }
 
 #[test]
-fn action_timer_created_for_polling_bash() {
+fn action_timer_created_for_repeat_bash() {
     let kind = CoreActionKind::Bash {
         command: "check_status".to_string(),
-        mode: "poll".to_string(),
-        interval_ms: Some(5000),
+        mode: "repeat".to_string(),
+        repeat: Some(timem_in_process::agent_api::CoreRepeatSpec {
+            max_attempts: 12,
+            interval_ms: 5000,
+            until: None,
+        }),
         timeout_ms: None,
-        loop_timeout_ms: Some(60000),
-        once_timeout_ms: Some(10000),
     };
     let (text, timer) = action_detail_for_shell(&kind);
     assert_eq!(text, "`check_status`");
-    assert!(timer.is_some());
-    let t = timer.unwrap();
-    assert_eq!(t.loop_timeout_ms, Some(60000));
-    assert_eq!(t.interval_ms, Some(5000));
-    assert_eq!(t.once_timeout_ms, Some(10000));
+    let t = timer.expect("repeat bash gets a countdown timer");
+    assert_eq!(t.timeout_ms, None);
+    assert_eq!(t.repeat_attempts, Some((12, 5000)));
 }
 
 #[test]
@@ -1175,9 +1165,7 @@ fn format_countdown_shows_remaining_seconds() {
     let timer = ActionTimer {
         started_at_ms: now_ms - 3000,
         timeout_ms: Some(10000),
-        loop_timeout_ms: None,
-        interval_ms: None,
-        once_timeout_ms: None,
+        repeat_attempts: None,
     };
     let countdown = format_countdown(&timer, now_ms);
     assert_eq!(countdown, "⏱ 07s");
@@ -1189,9 +1177,7 @@ fn format_countdown_uses_loop_timeout_for_polling() {
     let timer = ActionTimer {
         started_at_ms: now_ms - 5000,
         timeout_ms: None,
-        loop_timeout_ms: Some(60000),
-        interval_ms: Some(5000),
-        once_timeout_ms: None,
+        repeat_attempts: Some((12, 5000)),
     };
     let countdown = format_countdown(&timer, now_ms);
     assert_eq!(countdown, "⏱ 4/55s");
@@ -1209,9 +1195,7 @@ fn format_countdown_uses_shortest_time_shape_and_never_zero_while_running() {
     let timer = ActionTimer {
         started_at_ms: now_ms - 59_100,
         timeout_ms: Some(60_000),
-        loop_timeout_ms: None,
-        interval_ms: None,
-        once_timeout_ms: None,
+        repeat_attempts: None,
     };
     assert_eq!(format_countdown(&timer, now_ms), "⏱ 01s");
 }
@@ -1222,9 +1206,7 @@ fn format_countdown_uses_poll_pulse_for_one_second_interval() {
     let timer = ActionTimer {
         started_at_ms: now_ms - 9000,
         timeout_ms: None,
-        loop_timeout_ms: Some(10000),
-        interval_ms: Some(1000),
-        once_timeout_ms: Some(1000),
+        repeat_attempts: Some((10, 1000)),
     };
     assert_eq!(format_countdown(&timer, now_ms), "⏱ ↻1s");
 }
@@ -1235,18 +1217,14 @@ fn format_countdown_shows_two_second_poll_interval_as_one_then_zero() {
     let timer = ActionTimer {
         started_at_ms: now_ms,
         timeout_ms: None,
-        loop_timeout_ms: Some(10000),
-        interval_ms: Some(2000),
-        once_timeout_ms: Some(1000),
+        repeat_attempts: Some((5, 2000)),
     };
     assert_eq!(format_countdown(&timer, now_ms), "⏱ 1/10s");
 
     let timer = ActionTimer {
         started_at_ms: now_ms - 1000,
         timeout_ms: None,
-        loop_timeout_ms: Some(10000),
-        interval_ms: Some(2000),
-        once_timeout_ms: Some(1000),
+        repeat_attempts: Some((5, 2000)),
     };
     assert_eq!(format_countdown(&timer, now_ms), "⏱ 0/9s");
 }
@@ -1257,9 +1235,7 @@ fn format_countdown_rounds_ms_up_for_ui_display() {
     let timer = ActionTimer {
         started_at_ms: now_ms - 1001,
         timeout_ms: Some(2001),
-        loop_timeout_ms: None,
-        interval_ms: None,
-        once_timeout_ms: None,
+        repeat_attempts: None,
     };
     assert_eq!(format_countdown(&timer, now_ms), "⏱ 01s");
 }
@@ -1274,9 +1250,7 @@ fn observation_line_with_timer_renders_countdown() {
             .as_millis() as u64
             - 2000,
         timeout_ms: Some(10000),
-        loop_timeout_ms: None,
-        interval_ms: None,
-        once_timeout_ms: None,
+        repeat_attempts: None,
     };
     panel.apply(ObservationEvent::ActiveWithTimer {
         text: "`sleep 10`".to_string(),
@@ -1303,9 +1277,7 @@ fn long_active_command_keeps_countdown_after_bash_label() {
             .as_millis() as u64
             - 1000,
         timeout_ms: None,
-        loop_timeout_ms: Some(15000),
-        interval_ms: Some(3000),
-        once_timeout_ms: Some(1000),
+        repeat_attempts: Some((5, 3000)),
     };
     panel.apply(ObservationEvent::ActiveChildWithTimer {
             text: "`if [ ! -f /tmp/poll_start_c2.txt ]; then date +%s > /tmp/poll_start_c2.txt; fi; START=$(cat /tmp/poll_start_c2.txt); NOW=$(date +%s); ELAPSED=$((NOW - START)); echo \"已过 ${ELAPSED}s\"; [ $ELAPSED -ge 10 ] && echo '条件满足，提前退出' && exit 0 || exit 1`".to_string(),

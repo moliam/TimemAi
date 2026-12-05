@@ -422,6 +422,7 @@ fn stream_tool_detail(action: &str, input: &Value) -> String {
     let value = match action {
         "run_bash" | "run_powershell" => input
             .get("cmd")
+            // Historical records only; current model input carries the work in `cmd`.
             .or_else(|| input.get("loop_cmd"))
             .and_then(Value::as_str),
         "readfile" => input.get("path").and_then(Value::as_str),

@@ -449,10 +449,8 @@ fn native_stream_routes_structured_actions_to_the_fold_not_the_ordinary_panel() 
                 "kind": "bash",
                 "command": "printf native-stream-marker",
                 "mode": "normal",
-                "interval_ms": null,
-                "timeout_ms": null,
-                "loop_timeout_ms": null,
-                "once_timeout_ms": null
+                "repeat": null,
+                "timeout_ms": null
             },
             "event": "start",
             "status": "running",
@@ -499,10 +497,8 @@ fn native_ordinary_keeps_structured_actions_in_the_existing_observation_panel() 
                 "kind": "bash",
                 "command": "printf native-ordinary-marker",
                 "mode": "normal",
-                "interval_ms": null,
-                "timeout_ms": null,
-                "loop_timeout_ms": null,
-                "once_timeout_ms": null
+                "repeat": null,
+                "timeout_ms": null
             },
             "event": "start",
             "status": "running",

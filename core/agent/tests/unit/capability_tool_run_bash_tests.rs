@@ -857,12 +857,16 @@ fn foreground_bash_preserves_stderr_only_and_empty_streams() {
 fn polling_bash_preserves_last_stdout_and_stderr_evidence() {
     let cwd = tmp_cwd("polling_split_streams");
     let mut runtime = NeverCancelRuntime;
-    let outcome = execute_polling_bash_outcome(
+    let outcome = execute_repeat_bash_outcome(
         "printf poll-out; printf poll-err >&2; exit 0",
         &cwd,
-        10,
+        &RepeatSpec {
+            max_attempts: 100,
+            interval_ms: 10,
+            until: Some(UntilCondition::ExitCode(0)),
+        },
         1000,
-        1000,
+        false,
         &mut runtime,
     );
 
@@ -1065,12 +1069,10 @@ fn successful_run_bash_status_is_independent_of_output_words() {
         false,
         5000,
         None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
 
@@ -1097,12 +1099,10 @@ fn normal_run_bash_rejects_long_sleep_commands() {
         false,
         5000,
         None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -1141,12 +1141,10 @@ fn sleep_scan_treats_heredoc_and_quoted_text_as_data() {
         false,
         5000,
         None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -1162,12 +1160,10 @@ fn sleep_scan_treats_heredoc_and_quoted_text_as_data() {
         false,
         5000,
         None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match rejected {
@@ -1192,12 +1188,10 @@ fn normal_run_bash_allows_short_sleep_commands() {
         false,
         3000,
         None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -1220,7 +1214,18 @@ fn run_bash_poll_mode_finishes_when_command_exits_zero() {
         shell_quote_path(&marker)
     );
     let mut runtime = NeverCancelRuntime;
-    let outcome = execute_polling_bash_outcome(&command, &dir, 1000, 5000, 1000, &mut runtime);
+    let outcome = execute_repeat_bash_outcome(
+        &command,
+        &dir,
+        &RepeatSpec {
+            max_attempts: 5,
+            interval_ms: 1000,
+            until: Some(UntilCondition::ExitCode(0)),
+        },
+        1000,
+        false,
+        &mut runtime,
+    );
     assert_eq!(outcome.status, ActionStatus::Completed);
     assert!(
         outcome.text.contains("Action result: run_bash"),
@@ -1228,49 +1233,277 @@ fn run_bash_poll_mode_finishes_when_command_exits_zero() {
         outcome.text
     );
     assert!(
-        outcome.text.contains("Polling state: finished"),
+        outcome.text.contains("Repeat state: satisfied"),
         "{}",
         outcome.text
     );
     assert!(outcome.text.contains("Attempts: 2"), "{}", outcome.text);
+    assert!(
+        outcome.text.contains("Observed: exit_code = exit 0"),
+        "{}",
+        outcome.text
+    );
+    assert_eq!(
+        outcome
+            .runtime_metadata
+            .get("repeat_state")
+            .and_then(|v| v.as_str()),
+        Some("satisfied")
+    );
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn run_bash_poll_mode_times_out_when_command_stays_nonzero() {
+fn run_bash_repeat_mode_exhausts_when_until_never_holds() {
     let mut runtime = NeverCancelRuntime;
-    let cwd = tmp_cwd("poll_timeout");
-    let outcome = execute_polling_bash_outcome(
+    let cwd = tmp_cwd("repeat_exhausted");
+    let outcome = execute_repeat_bash_outcome(
         "printf waiting; exit 7",
         &cwd,
+        &RepeatSpec {
+            max_attempts: 3,
+            interval_ms: 10,
+            until: Some(UntilCondition::ExitCode(0)),
+        },
         1000,
-        1100,
-        1000,
+        false,
         &mut runtime,
     );
     assert_eq!(outcome.status, ActionStatus::Timeout);
     assert!(
-        outcome.text.contains("Polling state: timeout"),
+        outcome.text.contains("Repeat state: exhausted"),
         "{}",
         outcome.text
     );
     assert!(
-        outcome.text.contains("Last loop_cmd exit code: 7"),
+        outcome.text.contains("Stop condition: exit_code 0"),
+        "{}",
+        outcome.text
+    );
+    assert!(
+        outcome.text.contains("Observed: exit_code = exit 7"),
+        "{}",
+        outcome.text
+    );
+    assert!(
+        outcome.text.contains("Last attempt exit code: 7"),
         "{}",
         outcome.text
     );
     assert!(outcome.text.contains("waiting"), "{}", outcome.text);
     assert!(
         outcome.text.contains(
-            "exit_code is from the last loop_cmd execution; polling does not know the waited task's own exit code"
+            "exit_code is from the last cmd attempt; repeat does not know the waited task's own exit code"
         ),
         "{}",
         outcome.text
     );
+    assert_eq!(
+        outcome
+            .runtime_metadata
+            .get("repeat_attempts")
+            .and_then(|v| v.as_u64()),
+        Some(3)
+    );
+    assert_eq!(
+        outcome
+            .runtime_metadata
+            .get("observed_value")
+            .and_then(|v| v.as_str()),
+        Some("exit 7")
+    );
     let evidence = outcome
         .bash_result
-        .expect("timed-out polling must retain structured evidence");
+        .expect("exhausted repeat must retain structured evidence");
     assert_eq!(evidence.exit_code, Some(7));
+}
+
+#[test]
+fn run_bash_repeat_without_until_runs_exactly_n_attempts() {
+    let mut runtime = NeverCancelRuntime;
+    let cwd = tmp_cwd("repeat_exact");
+    let marker = cwd.join("count.flag");
+    let marker_path = shell_quote_path(&marker);
+    let outcome = execute_repeat_bash_outcome(
+        &format!("printf x >> {marker_path}; exit 1"),
+        &cwd,
+        &RepeatSpec {
+            max_attempts: 3,
+            interval_ms: 10,
+            until: None,
+        },
+        1000,
+        false,
+        &mut runtime,
+    );
+    // Every attempt exited non-zero, but no until condition was given: the
+    // loop ran exactly `repeat` times and reports Completed, not Timeout.
+    assert_eq!(outcome.status, ActionStatus::Completed);
+    assert_eq!(
+        outcome
+            .runtime_metadata
+            .get("repeat_attempts")
+            .and_then(|v| v.as_u64()),
+        Some(3)
+    );
+    assert_eq!(
+        outcome
+            .runtime_metadata
+            .get("repeat_state")
+            .and_then(|v| v.as_str()),
+        Some("completed")
+    );
+    assert!(
+        outcome.text.contains("ran every requested attempt"),
+        "{}",
+        outcome.text
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "xxx");
+}
+
+#[test]
+fn run_bash_repeat_until_command_and_file_conditions_evaluate_after_attempt() {
+    let mut runtime = NeverCancelRuntime;
+    let cwd = tmp_cwd("repeat_conditions");
+    let present = cwd.join("present.flag");
+    let absent = cwd.join("absent.flag");
+    fs::write(&present, "ready").unwrap();
+
+    let file_exists = execute_repeat_bash_outcome(
+        "true",
+        &cwd,
+        &RepeatSpec {
+            max_attempts: 2,
+            interval_ms: 10,
+            until: Some(UntilCondition::FileExists(present.display().to_string())),
+        },
+        1000,
+        false,
+        &mut runtime,
+    );
+    assert_eq!(file_exists.status, ActionStatus::Completed);
+    assert!(
+        file_exists
+            .text
+            .contains("Observed: file_exists = exists=true"),
+        "{}",
+        file_exists.text
+    );
+
+    let file_absent = execute_repeat_bash_outcome(
+        "true",
+        &cwd,
+        &RepeatSpec {
+            max_attempts: 2,
+            interval_ms: 10,
+            until: Some(UntilCondition::FileAbsent(absent.display().to_string())),
+        },
+        1000,
+        false,
+        &mut runtime,
+    );
+    assert_eq!(file_absent.status, ActionStatus::Completed);
+    assert!(
+        file_absent
+            .text
+            .contains("Observed: file_absent = exists=false"),
+        "{}",
+        file_absent.text
+    );
+
+    let never_absent = execute_repeat_bash_outcome(
+        "true",
+        &cwd,
+        &RepeatSpec {
+            max_attempts: 2,
+            interval_ms: 10,
+            until: Some(UntilCondition::FileAbsent(present.display().to_string())),
+        },
+        1000,
+        false,
+        &mut runtime,
+    );
+    assert_eq!(never_absent.status, ActionStatus::Timeout);
+    assert!(
+        never_absent
+            .text
+            .contains("Observed: file_absent = exists=true"),
+        "{}",
+        never_absent.text
+    );
+
+    let check = execute_repeat_bash_outcome(
+        "true",
+        &cwd,
+        &RepeatSpec {
+            max_attempts: 2,
+            interval_ms: 10,
+            until: Some(UntilCondition::Command(format!(
+                "test -f {}",
+                shell_quote_path(&present)
+            ))),
+        },
+        1000,
+        false,
+        &mut runtime,
+    );
+    assert_eq!(check.status, ActionStatus::Completed);
+    assert!(
+        check.text.contains("Observed: command = exit 0"),
+        "{}",
+        check.text
+    );
+
+    let output = execute_repeat_bash_outcome(
+        "printf 'ready-marker'",
+        &cwd,
+        &RepeatSpec {
+            max_attempts: 2,
+            interval_ms: 10,
+            until: Some(UntilCondition::OutputContains("ready-marker".to_string())),
+        },
+        1000,
+        false,
+        &mut runtime,
+    );
+    assert_eq!(output.status, ActionStatus::Completed);
+    assert!(
+        output
+            .text
+            .contains("Observed: output_contains = contains=true"),
+        "{}",
+        output.text
+    );
+
+    // A background child that exits is observable through process_exited.
+    let mut child = Command::new(crate::os::BASH_EXECUTABLE)
+        .arg("-lc")
+        .arg("exit 0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn short-lived child");
+    let pid = child.id();
+    let _ = child.wait();
+    let exited = execute_repeat_bash_outcome(
+        "true",
+        &cwd,
+        &RepeatSpec {
+            max_attempts: 2,
+            interval_ms: 10,
+            until: Some(UntilCondition::ProcessExited(pid)),
+        },
+        1000,
+        false,
+        &mut runtime,
+    );
+    assert_eq!(exited.status, ActionStatus::Completed);
+    assert!(
+        exited.text.contains("Observed: process_exited = exited"),
+        "{}",
+        exited.text
+    );
 }
 
 #[test]
@@ -1280,22 +1513,33 @@ fn run_bash_poll_mode_can_be_cancelled_during_wait() {
         cancelled: &cancelled,
     };
     let cwd = tmp_cwd("poll_cancel");
-    let outcome = execute_polling_bash_outcome("exit 1", &cwd, 1000, 10_000, 1000, &mut runtime);
+    let outcome = execute_repeat_bash_outcome(
+        "exit 1",
+        &cwd,
+        &RepeatSpec {
+            max_attempts: 10,
+            interval_ms: 1000,
+            until: Some(UntilCondition::ExitCode(0)),
+        },
+        1000,
+        false,
+        &mut runtime,
+    );
     assert_eq!(outcome.status, ActionStatus::Cancelled);
     assert!(
-        outcome.text.contains("Polling state: cancelled"),
+        outcome.text.contains("Repeat state: cancelled"),
         "{}",
         outcome.text
     );
     let evidence = outcome
         .bash_result
-        .expect("cancelled polling must retain structured evidence");
+        .expect("cancelled repeat must retain structured evidence");
     assert_eq!(evidence.error_type.as_deref(), Some("Cancelled"));
     assert_eq!(evidence.pid, None);
 }
 
 #[test]
-fn run_bash_poll_mode_requests_user_approval_in_ask_mode() {
+fn run_bash_repeat_mode_requests_user_approval_in_ask_mode() {
     let store = ShellJobManager::new(&tmp_memory_dir("poll_approval"));
     let cwd = tmp_cwd("poll_approval");
     let result = execute_run_bash(
@@ -1303,13 +1547,15 @@ fn run_bash_poll_mode_requests_user_approval_in_ask_mode() {
         &cwd,
         false,
         5000,
-        Some(1000),
-        1000,
+        Some(RepeatSpec {
+            max_attempts: 5,
+            interval_ms: 10,
+            until: Some(UntilCondition::ExitCode(0)),
+        }),
         BashApprovalMode::Ask,
         &store,
         "session_a",
         "turn_a",
-        false,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -1321,63 +1567,143 @@ fn run_bash_poll_mode_requests_user_approval_in_ask_mode() {
     }
 }
 
-#[test]
-fn run_bash_polling_requires_loop_cmd_and_interval_pair() {
-    let store = ShellJobManager::new(&tmp_memory_dir("poll_pairing"));
-    let cwd = tmp_cwd("poll_pairing");
-    let cmd_with_interval = execute_run_bash(
-        "test -f /tmp/timem_poll_marker",
-        &cwd,
-        false,
-        5000,
-        Some(1000),
-        1000,
-        BashApprovalMode::Approve,
-        &store,
-        "session_a",
-        "turn_a",
-        true,
-        &mut NeverCancelRuntime,
+fn repeat_action(input: serde_json::Value) -> ActionExecution {
+    let memory_dir = tmp_memory_dir("repeat_action_input");
+    let mut core = AgentCore::new(
+        "static prompt\n{{RESPONSE_PROTOCOL_SECTION}}\n{{TOOL_CATALOG}}\n",
+        crate::CoreProfile {
+            model: "test".to_string(),
+        },
+        &memory_dir,
     );
-    match cmd_with_interval {
-        ActionExecution::Completed(outcome) => {
-            assert_eq!(outcome.status, ActionStatus::Failed);
-            assert!(
-                outcome
-                    .text
-                    .contains("interval_ms is only valid with loop_cmd"),
-                "{}",
-                outcome.text
-            );
-        }
-        other => panic!("expected pairing error, got {other:?}"),
-    }
+    core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
+        crate::capability::CapabilityHostProfile::with_local_command_execution(),
+    ));
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let action = ParsedAction {
+        action: "run_bash".to_string(),
+        name: None,
+        call_id: "repeat-input".to_string(),
+        raw_input: input,
+    };
+    let result = execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime);
+    let _ = fs::remove_dir_all(memory_dir);
+    result
+}
 
-    let loop_without_interval = execute_run_bash(
-        "test -f /tmp/timem_poll_marker",
-        &cwd,
-        false,
-        5000,
-        None,
-        1000,
-        BashApprovalMode::Approve,
-        &store,
-        "session_a",
-        "turn_a",
-        false,
-        &mut NeverCancelRuntime,
-    );
-    match loop_without_interval {
+fn rejected_reason(result: ActionExecution) -> String {
+    match result {
         ActionExecution::Completed(outcome) => {
-            assert_eq!(outcome.status, ActionStatus::Failed);
-            assert!(
-                outcome.text.contains("loop_cmd needs interval_ms"),
+            assert_eq!(outcome.status, ActionStatus::Failed, "{}", outcome.text);
+            assert_eq!(
+                outcome.bash_result.and_then(|e| e.error_type).as_deref(),
+                Some("InvalidInput"),
                 "{}",
                 outcome.text
             );
+            outcome.text
         }
-        other => panic!("expected pairing error, got {other:?}"),
+        other => panic!("expected a rejected repeat action, got {other:?}"),
     }
+}
+
+#[test]
+fn run_bash_repeat_input_requires_repeat_interval_and_single_until() {
+    // interval_ms without repeat.
+    let text = rejected_reason(repeat_action(serde_json::json!({
+        "cmd": "true", "interval_ms": 10
+    })));
+    assert!(
+        text.contains("interval_ms and until are only valid with repeat"),
+        "{text}"
+    );
+
+    // until without repeat.
+    let text = rejected_reason(repeat_action(serde_json::json!({
+        "cmd": "true", "until": {"exit_code": 0}
+    })));
+    assert!(
+        text.contains("interval_ms and until are only valid with repeat"),
+        "{text}"
+    );
+
+    // repeat without interval_ms.
+    let text = rejected_reason(repeat_action(serde_json::json!({
+        "cmd": "true", "repeat": 3
+    })));
+    assert!(text.contains("repeat needs interval_ms"), "{text}");
+
+    // repeat above the bound.
+    let text = rejected_reason(repeat_action(serde_json::json!({
+        "cmd": "true", "repeat": 1001, "interval_ms": 10
+    })));
+    assert!(text.contains("repeat must be at most 1000"), "{text}");
+
+    // More than one until condition.
+    let text = rejected_reason(repeat_action(serde_json::json!({
+        "cmd": "true", "repeat": 3, "interval_ms": 10,
+        "until": {"exit_code": 0, "file_exists": "/tmp/x"}
+    })));
+    assert!(
+        text.contains(
+            "until must contain exactly one condition, but received exit_code, file_exists"
+        ),
+        "{text}"
+    );
+
+    // Empty until object.
+    let text = rejected_reason(repeat_action(serde_json::json!({
+        "cmd": "true", "repeat": 3, "interval_ms": 10, "until": {}
+    })));
+    assert!(
+        text.contains("until must contain exactly one condition"),
+        "{text}"
+    );
+
+    // Unknown until key.
+    let text = rejected_reason(repeat_action(serde_json::json!({
+        "cmd": "true", "repeat": 3, "interval_ms": 10, "until": {"regex": "x"}
+    })));
+    assert!(text.contains("until.regex_unsupported"), "{text}");
+
+    // Wrong value type.
+    let text = rejected_reason(repeat_action(serde_json::json!({
+        "cmd": "true", "repeat": 3, "interval_ms": 10, "until": {"exit_code": "zero"}
+    })));
+    assert!(
+        text.contains("until.exit_code must be an integer exit code"),
+        "{text}"
+    );
+
+    // repeat together with background.
+    let text = rejected_reason(repeat_action(serde_json::json!({
+        "cmd": "true", "repeat": 3, "interval_ms": 10, "until": {"exit_code": 0}, "background": true
+    })));
+    assert!(
+        text.contains("Repeat mode and background mode cannot be combined"),
+        "{text}"
+    );
+
+    // A mutating until.command is rejected before execution.
+    let text = rejected_reason(repeat_action(serde_json::json!({
+        "cmd": "true", "repeat": 3, "interval_ms": 10,
+        "until": {"command": "rm -rf /"}
+    })));
+    assert!(text.contains("until.command was rejected"), "{text}");
+}
+
+#[test]
+fn run_bash_rejects_removed_loop_cmd_input_as_undefined_parameter() {
+    let registry = crate::CapabilityRegistry::builtin_for_host(
+        crate::CapabilityHostProfile::with_local_command_execution(),
+    );
+    let error = registry
+        .validate_action_input(
+            "run_bash",
+            &serde_json::json!({"loop_cmd": "test -f done", "interval_ms": 10}),
+        )
+        .unwrap_err();
+    assert_eq!(error, "input.loop_cmd_unsupported; allowed keys: background, cmd, command, edit, interval_ms, repeat, tail_out, timeout_ms, until");
 }
 
 #[test]
@@ -1397,24 +1723,28 @@ fn polling_bash_waits_until_async_file_appears() {
         .expect("spawn delayed flag creator");
 
     let started = Instant::now();
-    let outcome = execute_polling_bash_outcome(
+    let outcome = execute_repeat_bash_outcome(
         &format!("test -f {flag_path}"),
         &dir,
-        100,
-        2000,
+        &RepeatSpec {
+            max_attempts: 20,
+            interval_ms: 100,
+            until: Some(UntilCondition::ExitCode(0)),
+        },
         1000,
+        false,
         &mut runtime,
     );
     let elapsed = started.elapsed();
 
     assert_eq!(outcome.status, ActionStatus::Completed);
     assert!(
-        outcome.text.contains("Polling state: finished"),
+        outcome.text.contains("Repeat state: satisfied"),
         "{}",
         outcome.text
     );
     assert!(
-        outcome.text.contains("Success condition: exit code 0"),
+        outcome.text.contains("Stop condition: exit_code 0"),
         "{}",
         outcome.text
     );
@@ -1991,12 +2321,10 @@ fn completed_job_waits_for_its_owned_setsid_descendant() {
         false,
         5000,
         None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     let ActionExecution::Completed(outcome) = result else {
@@ -2173,12 +2501,10 @@ fn run_bash_blocks_dangerous_delete_before_spawning_or_approval() {
         false,
         5000,
         None,
-        5000,
         BashApprovalMode::Ask,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -2209,13 +2535,15 @@ fn run_bash_blocks_dangerous_polling_loop_command() {
         &cwd,
         false,
         5000,
-        Some(1000),
-        1000,
+        Some(RepeatSpec {
+            max_attempts: 1000,
+            interval_ms: 1000,
+            until: Some(UntilCondition::ExitCode(0)),
+        }),
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        false,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -2250,10 +2578,8 @@ fn approved_bash_rechecks_safety_before_execution() {
         false,
         5000,
         None,
-        5000,
         "session_a",
         "turn_a",
-        true,
         &request,
         &store,
         &mut NeverCancelRuntime,
@@ -2287,12 +2613,10 @@ fn run_bash_allows_safe_tmp_delete() {
         false,
         5000,
         None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -2370,14 +2694,12 @@ fn foreground_run_bash_preserves_raw_output_and_tail_policy_for_the_gate() {
         false,
         5000,
         None,
-        5000,
         Vec::new(),
         BashApprovalMode::Approve,
         &store,
         "session_tail",
         "turn_tail",
         "test_call",
-        true,
         true,
         &mut NeverCancelRuntime,
     );
@@ -2405,11 +2727,14 @@ fn polling_result_preserves_raw_output_for_the_gate() {
     let command =
         "printf BEGIN_MARKER; i=0; while [ $i -lt 33000 ]; do printf x; i=$((i+1)); done; printf END_MARKER; exit 0"
             .to_string();
-    let outcome = execute_polling_bash_outcome_with_tail(
+    let outcome = execute_repeat_bash_outcome(
         &command,
         &cwd,
-        10,
-        5000,
+        &RepeatSpec {
+            max_attempts: 500,
+            interval_ms: 10,
+            until: Some(UntilCondition::ExitCode(0)),
+        },
         5000,
         true,
         &mut NeverCancelRuntime,
@@ -2485,14 +2810,12 @@ fn approval_pending_action_preserves_tail_out() {
         false,
         5000,
         None,
-        5000,
         Vec::new(),
         BashApprovalMode::Ask,
         &store,
         "session_approval_tail",
         "turn_approval_tail",
         "test_call",
-        true,
         true,
         &mut NeverCancelRuntime,
     );
@@ -2518,14 +2841,12 @@ fn edited_files_declaration_reaches_outcome_and_pending_approval() {
         false,
         5000,
         None,
-        5000,
         edited.clone(),
         BashApprovalMode::Approve,
         &store,
         "session_edited",
         "turn_edited",
         "test_call",
-        true,
         false,
         &mut NeverCancelRuntime,
     );
@@ -2542,14 +2863,12 @@ fn edited_files_declaration_reaches_outcome_and_pending_approval() {
         false,
         5000,
         None,
-        5000,
         edited,
         BashApprovalMode::Ask,
         &store,
         "session_edited",
         "turn_edited",
         "test_call",
-        true,
         false,
         &mut NeverCancelRuntime,
     );
@@ -3017,14 +3336,12 @@ fn run_bash_attaches_file_edit_evidence_for_declared_paths() {
         false,
         5000,
         None,
-        5000,
         vec!["modified.txt".to_string(), "created.txt".to_string()],
         BashApprovalMode::Approve,
         &store,
         "session_edits",
         "turn_edits",
         "call_edits",
-        true,
         true,
         &mut NeverCancelRuntime,
     ) {
@@ -3064,14 +3381,12 @@ fn run_bash_validation_failure_does_not_attach_edit_evidence() {
         false,
         5000,
         None,
-        5000,
         vec!["whatever.txt".to_string()],
         BashApprovalMode::Approve,
         &store,
         "session_edits_invalid",
         "turn_edits_invalid",
         "call_edits_invalid",
-        true,
         true,
         &mut NeverCancelRuntime,
     ) {
@@ -3402,11 +3717,12 @@ fn polling_command_streams_previews_after_warmup_and_quick_polls_stay_silent() {
     let action = ParsedAction {
         action: "run_bash".to_string(),
         name: None,
-        call_id: "poll-quick".to_string(),
+        call_id: "repeat-quick".to_string(),
         raw_input: serde_json::json!({
-            "loop_cmd": "true",
+            "cmd": "true",
+            "repeat": 3,
             "interval_ms": 50,
-            "loop_timeout_ms": 300,
+            "until": {"exit_code": 1}
         }),
     };
     let mut runtime = PreviewCaptureRuntime::default();
@@ -3416,7 +3732,13 @@ fn polling_command_streams_previews_after_warmup_and_quick_polls_stay_silent() {
         panic!("approve mode should execute directly");
     };
     assert!(runtime.previews.is_empty());
-    assert!(outcome.text.contains("loop_cmd"));
+    assert_eq!(
+        outcome
+            .runtime_metadata
+            .get("repeat_attempts")
+            .and_then(|v| v.as_u64()),
+        Some(3)
+    );
     let _ = fs::remove_dir_all(memory_dir);
 
     // 长轮询（>3s 暖机）：出现带 loop 输出的运行中预览。
@@ -3436,11 +3758,12 @@ fn polling_command_streams_previews_after_warmup_and_quick_polls_stay_silent() {
         let action = ParsedAction {
             action: "run_bash".to_string(),
             name: None,
-            call_id: "poll-long".to_string(),
+            call_id: "repeat-long".to_string(),
             raw_input: serde_json::json!({
-                "loop_cmd": "echo tick; exit 1",
+                "cmd": "echo tick; exit 1",
+                "repeat": 20,
                 "interval_ms": 200,
-                "loop_timeout_ms": 4_000,
+                "until": {"exit_code": 0}
             }),
         };
         let mut runtime = PreviewCaptureRuntime::default();

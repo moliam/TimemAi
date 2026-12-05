@@ -53,10 +53,8 @@ fn notification_events_are_protocol_independent_core_data() {
                 kind: CoreActionKind::Bash {
                     command: "pwd".to_string(),
                     mode: "normal".to_string(),
-                    interval_ms: None,
+                    repeat: None,
                     timeout_ms: Some(5000),
-                    loop_timeout_ms: None,
-                    once_timeout_ms: None,
                 },
                 active: true,
                 memory_activity: CoreMemoryActivity::None,
@@ -127,7 +125,7 @@ fn grouped_actions_emit_each_action_without_intent_metadata() {
 fn run_bash_notifications_publish_effective_wait_budgets() {
     let suite = ResponseProtocolKind::Json.suite();
     let envelope = suite.parse(
-        r#"{"working_still_action":[{"run_bash":{"cmd":"sleep 10"}},{"run_bash":{"loop_cmd":"test -f done","interval_ms":1000}},{"run_bash":{"cmd":"long-task","background":true}}]}"#,
+        r#"{"working_still_action":[{"run_bash":{"cmd":"sleep 10"}},{"run_bash":{"cmd":"true","repeat":20,"interval_ms":1000,"until":{"file_exists":"done"}}},{"run_bash":{"cmd":"long-task","background":true}}]}"#,
         &crate::capability::CapabilityRegistry::builtin_for_host(
             crate::capability::CapabilityHostProfile::with_local_command_execution(),
         ),
@@ -141,16 +139,16 @@ fn run_bash_notifications_publish_effective_wait_budgets() {
                     CoreActionKind::Bash {
                         mode,
                         timeout_ms,
-                        loop_timeout_ms,
-                        once_timeout_ms,
+                        repeat,
                         ..
                     },
                 ..
             } => Some((
                 mode.as_str(),
                 *timeout_ms,
-                *loop_timeout_ms,
-                *once_timeout_ms,
+                repeat
+                    .as_ref()
+                    .map(|repeat| (repeat.max_attempts, repeat.interval_ms)),
             )),
             _ => None,
         })
@@ -159,18 +157,18 @@ fn run_bash_notifications_publish_effective_wait_budgets() {
     assert_eq!(
         bash_kinds,
         vec![
-            ("normal", Some(5000), None, None),
-            ("poll", None, Some(600_000), Some(5000)),
-            ("background", None, None, None),
+            ("normal", Some(5000), None),
+            ("repeat", None, Some((20, 1000))),
+            ("background", None, None),
         ]
     );
 }
 
 #[test]
-fn run_powershell_notification_is_an_active_local_command_with_polling_metadata() {
+fn run_powershell_notification_is_an_active_local_command_with_repeat_metadata() {
     let suite = ResponseProtocolKind::Json.suite();
     let envelope = suite.parse(
-        r#"{"working_still_action":[{"run_powershell":{"loop_cmd":"if (Test-Path done) { exit 0 } else { exit 1 }","interval_ms":750,"loop_timeout_ms":120000,"once_timeout_ms":4000}}]}"#,
+        r#"{"working_still_action":[{"run_powershell":{"cmd":"$null = 1","repeat":160,"interval_ms":750,"until":{"command":"if (Test-Path done) { exit 0 } else { exit 1 }"}}}]}"#,
         &crate::capability::CapabilityRegistry::builtin_for_host(
             crate::capability::CapabilityHostProfile::windows_with_local_command_execution(),
         ),
@@ -182,18 +180,21 @@ fn run_powershell_notification_is_an_active_local_command_with_polling_metadata(
             CoreNotification::Action {
                 action,
                 active: true,
-                kind: CoreActionKind::Bash {
-                    command,
-                    mode,
-                    interval_ms: Some(750),
-                    loop_timeout_ms: Some(120000),
-                    once_timeout_ms: Some(4000),
-                    ..
-                },
+                kind:
+                    CoreActionKind::Bash {
+                        command,
+                        mode,
+                        repeat: Some(repeat),
+                        ..
+                    },
                 ..
             } if action == "run_powershell"
-                && command.contains("Test-Path")
-                && mode == "poll"
+                && command == "$null = 1"
+                && mode == "repeat"
+                && repeat.max_attempts == 160
+                && repeat.interval_ms == 750
+                && repeat.until.as_ref().and_then(|until| until.get("command")).and_then(|command| command.as_str())
+                    == Some("if (Test-Path done) { exit 0 } else { exit 1 }")
         )
     }));
 }

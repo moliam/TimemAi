@@ -16,10 +16,10 @@ pub enum CoreActionKind {
     Bash {
         command: String,
         mode: String,
-        interval_ms: Option<u64>,
+        /// Present in repeat mode: maximum attempts, interval, and the
+        /// structured stop condition (`None` = run exactly N times).
+        repeat: Option<CoreRepeatSpec>,
         timeout_ms: Option<i64>,
-        loop_timeout_ms: Option<i64>,
-        once_timeout_ms: Option<u64>,
     },
     ShellJob {
         job_id: String,
@@ -47,6 +47,44 @@ pub enum CoreActionKind {
     Other {
         action: String,
     },
+}
+
+/// UI-facing projection of a run_bash repeat configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreRepeatSpec {
+    pub max_attempts: u64,
+    pub interval_ms: u64,
+    /// `until` condition as the single-key object the model provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Value>,
+}
+
+fn repeat_kind_from_action(action: &ParsedAction) -> Option<CoreRepeatSpec> {
+    let repeat = crate::shell_exec::RepeatSpec::from_action(action).ok()??;
+    Some(CoreRepeatSpec {
+        max_attempts: repeat.max_attempts,
+        interval_ms: repeat.interval_ms,
+        until: repeat.until.as_ref().map(|until| match until {
+            crate::shell_exec::UntilCondition::ExitCode(code) => {
+                serde_json::json!({"exit_code": code})
+            }
+            crate::shell_exec::UntilCondition::FileExists(path) => {
+                serde_json::json!({"file_exists": path})
+            }
+            crate::shell_exec::UntilCondition::FileAbsent(path) => {
+                serde_json::json!({"file_absent": path})
+            }
+            crate::shell_exec::UntilCondition::ProcessExited(pid) => {
+                serde_json::json!({"process_exited": pid})
+            }
+            crate::shell_exec::UntilCondition::OutputContains(text) => {
+                serde_json::json!({"output_contains": text})
+            }
+            crate::shell_exec::UntilCondition::Command(command) => {
+                serde_json::json!({"command": command})
+            }
+        }),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,32 +157,42 @@ pub fn notification_from_action(action: &ParsedAction) -> CoreNotification {
 fn action_kind(action: &ParsedAction) -> CoreActionKind {
     match action.action.as_str() {
         "run_bash" | "run_powershell" => {
-            let interval_ms = action.input_u64("interval_ms");
-            let loop_command = action.input_str("loop_cmd");
-            let command = if loop_command.is_empty() {
-                crate::shell_exec::display_regular_command(action)
+            // Repeat-mode input is valid when `repeat` is present; a malformed
+            // combination still projects as repeat so the UI shows what was
+            // attempted while the executor reports the validation error.
+            let repeat_requested =
+                action.raw_input.get("repeat").is_some() || action.raw_input.get("until").is_some();
+            let repeat = if repeat_requested {
+                Some(repeat_kind_from_action(action).unwrap_or_else(|| {
+                    CoreRepeatSpec {
+                        max_attempts: action.input_u64("repeat").unwrap_or(0),
+                        interval_ms: action.input_u64("interval_ms").unwrap_or(0),
+                        until: action
+                            .raw_input
+                            .get("until")
+                            .and_then(|until| until.as_object())
+                            .map(|_| serde_json::json!({"invalid": true})),
+                    }
+                }))
             } else {
-                loop_command
+                None
             };
+            let is_repeat = repeat.is_some();
             CoreActionKind::Bash {
-                command,
-                mode: if interval_ms.is_some() {
-                    "poll".to_string()
+                command: crate::shell_exec::display_regular_command(action),
+                mode: if is_repeat {
+                    "repeat".to_string()
                 } else if action.background() {
                     "background".to_string()
                 } else {
                     "normal".to_string()
                 },
-                interval_ms,
-                timeout_ms: if interval_ms.is_some() || action.background() {
+                repeat,
+                timeout_ms: if is_repeat || action.background() {
                     None
                 } else {
                     Some(action.timeout_ms_i64(5000))
                 },
-                loop_timeout_ms: interval_ms
-                    .map(|_| action.input_i64("loop_timeout_ms").unwrap_or(600_000)),
-                once_timeout_ms: interval_ms
-                    .map(|_| action.input_u64("once_timeout_ms").unwrap_or(5000)),
             }
         }
         "memmgr" => CoreActionKind::Memory {

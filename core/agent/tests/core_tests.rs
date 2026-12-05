@@ -4224,10 +4224,10 @@ fn builtin_tools_end_to_end_parse_validate_and_execute_manifest_args() {
                 "timeout_ms": 5000
             }}],
             [{"run_bash": {
-                "loop_cmd": format!("test -f {}", loop_marker.display()),
+                "cmd": "true",
+                "repeat": 5,
                 "interval_ms": 10,
-                "loop_timeout_ms": 500,
-                "once_timeout_ms": 200
+                "until": {"file_exists": loop_marker.display().to_string()}
             }}],
             [{"run_bash": {
                 "cmd": "sleep 0.1; printf builtin-bg",
@@ -4294,7 +4294,15 @@ fn builtin_tools_end_to_end_parse_validate_and_execute_manifest_args() {
     assert!(!action_results(&prompt).is_empty());
     assert!(prompt.contains("builtin-normal"));
     assert!(
-        has_runtime_metadata(&prompt, "polling_state", json!("finished")),
+        has_runtime_metadata(&prompt, "repeat_state", json!("satisfied")),
+        "{prompt}"
+    );
+    assert!(
+        has_runtime_metadata(&prompt, "repeat_attempts", json!(1)),
+        "{prompt}"
+    );
+    assert!(
+        has_runtime_metadata(&prompt, "observed_key", json!("file_exists")),
         "{prompt}"
     );
     assert!(
@@ -8440,7 +8448,7 @@ fn run_bash_missing_command_returns_tool_input_error() {
         other => panic!("unexpected step: {other:?}"),
     };
     assert!(prompt.contains("response is not protocol compliant"));
-    assert!(prompt.contains("actions[0].input.any_required:cmd|command|loop_cmd"));
+    assert!(prompt.contains("actions[0].input.any_required:cmd|command"));
     assert!(!prompt.contains("Action result: run_bash"));
 }
 
@@ -9607,10 +9615,8 @@ fn agent_core_dispatches_owned_structured_topic_events_to_host_sink() {
         agent_core::CoreActionKind::Bash {
             command: "rg --files -g '*.rs'".to_string(),
             mode: "normal".to_string(),
-            interval_ms: None,
+            repeat: None,
             timeout_ms: Some(5000),
-            loop_timeout_ms: None,
-            once_timeout_ms: None,
         }
     );
     assert!(action.active);

@@ -14157,7 +14157,7 @@ fn background_exit_event_is_appended_to_its_original_turn() {
 
 #[cfg(unix)]
 #[test]
-fn polling_action_progress_reaches_web_event_stream_before_loop_finishes() {
+fn repeat_action_progress_reaches_web_event_stream_before_loop_finishes() {
     let state = routing_test_state();
     let marker = std::env::temp_dir().join(unique_web_id("polling_progress_marker"));
     let _ = std::fs::remove_file(&marker);
@@ -14178,14 +14178,14 @@ fn polling_action_progress_reaches_web_event_stream_before_loop_finishes() {
         for event in drain_wire_events(&mut wire_events) {
             if let WireEvent::CoreTopic { event, .. } = event {
                 if event["topic"]["name"] == CORE_TOPIC_MODEL_RESPONSE
-                    && event["payload"]["free_talk"] == "Waiting for the polling marker."
+                    && event["payload"]["free_talk"] == "Waiting for the repeat marker."
                     && !loop_finished
                 {
                     saw_thought_while_polling = true;
                 }
                 if event["topic"]["name"] == CORE_TOPIC_ACTION
                     && event["payload"]["event"] == "start"
-                    && event["payload"]["kind"]["mode"] == "poll"
+                    && event["payload"]["kind"]["mode"] == "repeat"
                     && !loop_finished
                 {
                     saw_action_start_while_polling = true;
@@ -14196,13 +14196,13 @@ fn polling_action_progress_reaches_web_event_stream_before_loop_finishes() {
     }
     assert!(
         saw_thought_while_polling,
-        "free-talk should reach Web while the polling action is still blocked"
+        "free-talk should reach Web while the repeat action is still blocked"
     );
     assert!(
         saw_action_start_while_polling,
-        "poll action start should reach Web while polling is still blocked"
+        "repeat action start should reach Web while the repeat loop is still blocked"
     );
-    // Release the polling action only after both progress events were observed.
+    // Release the repeat action only after both progress events were observed.
     // This makes the ordering deterministic instead of racing a fixed-delay writer.
     std::fs::write(&marker, b"ready").unwrap();
 }
@@ -14305,11 +14305,11 @@ impl ModelClient for PollingProgressModel {
         self.calls += 1;
         let content = if self.calls == 1 {
             format!(
-                "<ASSISTANT><free_talk>Waiting for the polling marker.</free_talk><actions><run_bash name=\"wait for polling marker\" interval_ms=\"20\" loop_timeout_ms=\"2000\" once_timeout_ms=\"500\"><loop_cmd>test -f {}</loop_cmd></run_bash></actions></ASSISTANT>",
+                "<ASSISTANT><free_talk>Waiting for the repeat marker.</free_talk><actions><run_bash name=\"wait for repeat marker\" repeat=\"100\" interval_ms=\"20\"><cmd>true</cmd><until><file_exists>{}</file_exists></until></run_bash></actions></ASSISTANT>",
                 self.marker.display()
             )
         } else {
-            confirmed_xml_response("<final_answer>Polling complete.</final_answer>")
+            confirmed_xml_response("<final_answer>Repeat complete.</final_answer>")
         };
         Ok(LlmResponse {
             tool_calls: Vec::new(),

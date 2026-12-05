@@ -463,6 +463,14 @@ export type CoreTopicEvent = {
   payload: Record<string, unknown>;
 };
 
+/** UI projection of a run_bash repeat configuration (bounded attempts). */
+export type BashRepeatPresentation = {
+  max_attempts: number;
+  interval_ms: number;
+  /** Single-key until condition object as the model provided it, when present. */
+  until?: Record<string, unknown>;
+};
+
 export type Activity = {
   id: string;
   sessionId: string;
@@ -490,7 +498,11 @@ export type Activity = {
    * action); the finish event carries the final tail. Transient UI state. */
   result_preview?: string;
   timeout_ms?: number;
+  /** Repeat mode (run_bash/run_powershell): bounded attempts and stop condition. */
+  repeat?: BashRepeatPresentation | null;
+  /** Legacy polling records only (pre-repeat `loop_cmd` history rendering). */
   loop_timeout_ms?: number;
+  /** Legacy polling records only (pre-repeat `loop_cmd` history rendering). */
   interval_ms?: number;
   pid?: number;
   execution_started?: boolean;

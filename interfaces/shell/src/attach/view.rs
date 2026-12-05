@@ -362,12 +362,18 @@ pub(super) fn action_detail(payload: &Value) -> Option<String> {
     let detail = match action {
         "run_bash" | "run_powershell" => input
             .and_then(|value| {
+                // `loop_cmd` only exists in historical records; current
+                // model input always carries the work in `cmd`.
                 value
                     .get("cmd")
                     .or_else(|| value.get("loop_cmd"))
                     .and_then(Value::as_str)
+                    .map(|command| (command, value.get("repeat").is_some()))
             })
-            .map(|command| format!("`{}`", truncate_line(command, 120)))
+            .map(|(command, repeated)| {
+                let suffix = if repeated { " ↻" } else { "" };
+                format!("`{}`{suffix}", truncate_line(command, 120))
+            })
             .unwrap_or_default(),
         "readfile" => input
             .and_then(|value| value.get("path"))

@@ -206,7 +206,7 @@ pub use negotiation::{
     negotiate_interaction_outcome, NegotiationOutcome,
 };
 use notification::CoreNotification;
-pub use notification::{CoreActionKind, CoreMemoryActivity};
+pub use notification::{CoreActionKind, CoreMemoryActivity, CoreRepeatSpec};
 pub use profiler::{
     collect_storage_profile, profile_cache_hit_percent_tenths, profile_wait_per_1k_output,
     runtime_profile_report, ModelProfile, ModelProfileReport, RuntimeProfileReport,
@@ -737,8 +737,7 @@ pub(crate) enum PendingApprovedAction {
         command: String,
         background: bool,
         timeout_ms: i64,
-        interval_ms: Option<u64>,
-        once_timeout_ms: u64,
+        repeat: Option<shell_exec::RepeatSpec>,
         session_id: String,
         turn_id: String,
         tool_call_id: String,
@@ -750,6 +749,19 @@ pub(crate) enum PendingApprovedAction {
         repo: SessionToolRepo,
         draft_path: PathBuf,
     },
+}
+
+/// Audit/projection form of an `until` condition: the same single-key object
+/// the model provided, so approval logs and UI show the original contract.
+fn until_input_json(until: &shell_exec::UntilCondition) -> Value {
+    match until {
+        shell_exec::UntilCondition::ExitCode(code) => json!({"exit_code": code}),
+        shell_exec::UntilCondition::FileExists(path) => json!({"file_exists": path}),
+        shell_exec::UntilCondition::FileAbsent(path) => json!({"file_absent": path}),
+        shell_exec::UntilCondition::ProcessExited(pid) => json!({"process_exited": pid}),
+        shell_exec::UntilCondition::OutputContains(text) => json!({"output_contains": text}),
+        shell_exec::UntilCondition::Command(command) => json!({"command": command}),
+    }
 }
 
 impl PendingApprovedAction {
@@ -772,8 +784,7 @@ impl PendingApprovedAction {
                 command,
                 background,
                 timeout_ms,
-                interval_ms,
-                once_timeout_ms,
+                repeat,
                 session_id,
                 turn_id,
                 tool_call_id,
@@ -784,9 +795,9 @@ impl PendingApprovedAction {
                 "cmd": command,
                 "background": background,
                 "timeout_ms": timeout_ms,
-                "interval_ms": interval_ms,
-                "loop_timeout_ms": if interval_ms.is_some() { Some(*timeout_ms) } else { None },
-                "once_timeout_ms": if interval_ms.is_some() { Some(*once_timeout_ms) } else { None },
+                "repeat": repeat.as_ref().map(|repeat| repeat.max_attempts),
+                "interval_ms": repeat.as_ref().map(|repeat| repeat.interval_ms),
+                "until": repeat.as_ref().and_then(|repeat| repeat.until.as_ref().map(until_input_json)),
                 "session_id": session_id,
                 "turn_id": turn_id,
                 "tool_call_id": tool_call_id,
@@ -6010,8 +6021,7 @@ impl AgentCore {
                     command,
                     background,
                     timeout_ms,
-                    interval_ms,
-                    once_timeout_ms,
+                    repeat,
                     session_id,
                     turn_id,
                     tool_call_id,
@@ -6023,12 +6033,10 @@ impl AgentCore {
                     cwd,
                     *background,
                     *timeout_ms,
-                    *interval_ms,
-                    *once_timeout_ms,
+                    repeat.clone(),
                     session_id,
                     turn_id,
                     tool_call_id,
-                    interval_ms.is_none(),
                     *tail_out,
                     edited_files,
                     &pending.request,
@@ -8053,8 +8061,7 @@ Runtime tool_call ids:",
                     command,
                     background,
                     timeout_ms,
-                    interval_ms,
-                    once_timeout_ms,
+                    repeat,
                     session_id,
                     turn_id,
                     tool_call_id,
@@ -8069,12 +8076,10 @@ Runtime tool_call ids:",
                         cwd,
                         *background,
                         *timeout_ms,
-                        *interval_ms,
-                        *once_timeout_ms,
+                        repeat.clone(),
                         session_id,
                         turn_id,
                         tool_call_id,
-                        interval_ms.is_none(),
                         *tail_out,
                         edited_files,
                         &pending_for_thread.request,
@@ -8114,56 +8119,45 @@ Runtime tool_call ids:",
         }
         thread::spawn(move || {
             let wall_start = Instant::now();
-            let loop_command = action.input_str("loop_cmd");
-            let is_regular_command = loop_command.is_empty();
-            let regular_command = shell_exec::regular_command_from_action(&action);
-            let validation_error = match &regular_command {
-                Err(reason) => Some(reason.clone()),
-                Ok(regular_command) if !loop_command.is_empty() && !regular_command.is_empty() => {
-                    Some("The action provided both cmd/command and loop_cmd. Use cmd (or its alias command) for a normal/background command, or loop_cmd with interval_ms for polling.".to_string())
-                }
-                _ => None,
-            };
-            let command = match &regular_command {
-                Ok(regular_command) if is_regular_command => regular_command.clone(),
-                _ => loop_command.clone(),
-            };
-            let result = if let Some(reason) = validation_error {
-                ActionExecution::Completed(ActionOutcome::failed(format!(
+            let not_executed = |reason: String| {
+                ActionOutcome::failed(format!(
                     "Action result: {}\nThe command was not executed.\nReason: {}",
                     action.action, reason
-                )))
-            } else {
-                let mut should_cancel = || cancel_requested.load(Ordering::SeqCst);
-                let mut runtime = CancelOnlyActionRuntime::new(&mut should_cancel);
-                shell_exec::execute_run_bash_with_tail(
-                    &command,
-                    &cwd,
-                    action.background(),
-                    if is_regular_command {
-                        action.timeout_ms_i64(5000)
-                    } else {
-                        action
-                            .input_i64("loop_timeout_ms")
-                            .unwrap_or(shell_exec::DEFAULT_LOOP_TIMEOUT_MS)
-                    },
-                    action.input_u64("interval_ms"),
-                    action.input_u64("once_timeout_ms").unwrap_or(5000),
-                    action.input_list("edit"),
-                    BashApprovalMode::Approve,
-                    &shell_jobs,
-                    &session_id,
-                    &turn_id,
-                    action.call_id.as_str(),
-                    is_regular_command,
-                    action
-                        .raw_input
-                        .get("tail_out")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
-                    &mut runtime,
-                )
+                ))
             };
+            let command = match shell_exec::regular_command_from_action(&action) {
+                Ok(command) => command,
+                Err(reason) => {
+                    return (idx, action_for_audit, not_executed(reason), None);
+                }
+            };
+            let repeat = match shell_exec::RepeatSpec::from_action(&action) {
+                Ok(repeat) => repeat,
+                Err(reason) => {
+                    return (idx, action_for_audit, not_executed(reason), None);
+                }
+            };
+            let mut should_cancel = || cancel_requested.load(Ordering::SeqCst);
+            let mut runtime = CancelOnlyActionRuntime::new(&mut should_cancel);
+            let result = shell_exec::execute_run_bash_with_tail(
+                &command,
+                &cwd,
+                action.background(),
+                action.timeout_ms_i64(5_000),
+                repeat,
+                action.input_list("edit"),
+                BashApprovalMode::Approve,
+                &shell_jobs,
+                &session_id,
+                &turn_id,
+                action.call_id.as_str(),
+                action
+                    .raw_input
+                    .get("tail_out")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                &mut runtime,
+            );
             let outcome = match result {
                 ActionExecution::Completed(mut outcome) => {
                     if outcome.elapsed_ms.is_none() {

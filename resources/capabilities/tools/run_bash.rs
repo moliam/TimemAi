@@ -4,6 +4,7 @@ use crate::{
     BashApprovalMode, BashResultEvidence, LongRunningCommandStatus, PendingApproval,
     PendingApprovedAction, StreamCaptureTruncation,
 };
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,8 +17,166 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(all(test, unix))]
 static SHELL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 const LONG_RUNNING_COMMAND_PROMPT_AFTER: Duration = Duration::from_secs(60);
-/// Default total polling wait budget (loop_timeout_ms) when loop_cmd is present.
-pub(crate) const DEFAULT_LOOP_TIMEOUT_MS: i64 = 60_000;
+/// Per-attempt wait budget in repeat mode when `timeout_ms` is absent.
+const DEFAULT_REPEAT_ATTEMPT_TIMEOUT_MS: i64 = 5_000;
+/// Hard upper bound for `repeat`; the manifest advertises the same maximum.
+pub(crate) const MAX_REPEAT_ATTEMPTS: u64 = 1_000;
+
+/// Structured stop condition evaluated after every repeat attempt. Exactly
+/// one variant is constructed from the `until` object; the parser rejects
+/// anything else before execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UntilCondition {
+    ExitCode(i64),
+    FileExists(String),
+    FileAbsent(String),
+    ProcessExited(u32),
+    OutputContains(String),
+    /// Read-only shell/PowerShell check; exit code 0 means satisfied.
+    Command(String),
+}
+
+impl UntilCondition {
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            UntilCondition::ExitCode(code) => format!("exit_code {code}"),
+            UntilCondition::FileExists(path) => format!("file_exists {path}"),
+            UntilCondition::FileAbsent(path) => format!("file_absent {path}"),
+            UntilCondition::ProcessExited(pid) => format!("process_exited {pid}"),
+            UntilCondition::OutputContains(text) => format!("output_contains {text:?}"),
+            UntilCondition::Command(command) => format!("command `{command}`"),
+        }
+    }
+
+    fn key(&self) -> &'static str {
+        match self {
+            UntilCondition::ExitCode(_) => "exit_code",
+            UntilCondition::FileExists(_) => "file_exists",
+            UntilCondition::FileAbsent(_) => "file_absent",
+            UntilCondition::ProcessExited(_) => "process_exited",
+            UntilCondition::OutputContains(_) => "output_contains",
+            UntilCondition::Command(_) => "command",
+        }
+    }
+}
+
+/// Bounded repeat configuration: run `cmd` at most `max_attempts` times,
+/// waiting `interval_ms` between attempts, stopping as soon as `until` is
+/// satisfied (or after exactly `max_attempts` runs when `until` is absent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RepeatSpec {
+    pub max_attempts: u64,
+    pub interval_ms: u64,
+    pub until: Option<UntilCondition>,
+}
+
+impl RepeatSpec {
+    /// Parses and validates the model-facing `repeat` / `interval_ms` /
+    /// `until` input. The tool schema already rejects unknown keys; this is
+    /// the authoritative semantic check (pairing, bounds, exactly one
+    /// condition).
+    pub(crate) fn from_action(action: &ParsedAction) -> Result<Option<Self>, String> {
+        let repeat = action.input_u64("repeat");
+        let interval_ms = action.input_u64("interval_ms");
+        let until = action.raw_input.get("until");
+        if repeat.is_none() && interval_ms.is_none() && until.is_none() {
+            return Ok(None);
+        }
+        let Some(max_attempts) = repeat else {
+            return Err(
+                "interval_ms and until are only valid with repeat. Provide repeat (maximum attempts) or remove them."
+                    .to_string(),
+            );
+        };
+        let Some(interval_ms) = interval_ms else {
+            return Err(
+                "repeat needs interval_ms so the runtime knows how long to wait between attempts."
+                    .to_string(),
+            );
+        };
+        if max_attempts == 0 {
+            return Err("repeat must be at least 1.".to_string());
+        }
+        if max_attempts > MAX_REPEAT_ATTEMPTS {
+            return Err(format!(
+                "repeat must be at most {MAX_REPEAT_ATTEMPTS}; choose a smaller attempt count."
+            ));
+        }
+        if interval_ms == 0 {
+            return Err("interval_ms must be a positive integer.".to_string());
+        }
+        let until = match until {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(parse_until_condition(value)?),
+        };
+        Ok(Some(Self {
+            max_attempts,
+            interval_ms,
+            until,
+        }))
+    }
+}
+
+fn parse_until_condition(value: &Value) -> Result<UntilCondition, String> {
+    let Some(object) = value.as_object() else {
+        return Err("until must be an object with exactly one condition key.".to_string());
+    };
+    let non_null = object
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .collect::<Vec<_>>();
+    if non_null.is_empty() {
+        return Err("until must contain exactly one condition: exit_code, file_exists, file_absent, process_exited, output_contains, or command.".to_string());
+    }
+    if non_null.len() > 1 {
+        return Err(format!(
+            "until must contain exactly one condition, but received {}. Keep one of exit_code, file_exists, file_absent, process_exited, output_contains, or command.",
+            non_null
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let (key, value) = non_null[0];
+    let condition = match key.as_str() {
+        "exit_code" => value
+            .as_i64()
+            .map(UntilCondition::ExitCode)
+            .ok_or_else(|| "until.exit_code must be an integer exit code.".to_string())?,
+        "file_exists" => non_empty_string(value)
+            .map(UntilCondition::FileExists)
+            .ok_or_else(|| "until.file_exists must be a non-empty path.".to_string())?,
+        "file_absent" => non_empty_string(value)
+            .map(UntilCondition::FileAbsent)
+            .ok_or_else(|| "until.file_absent must be a non-empty path.".to_string())?,
+        "process_exited" => value
+            .as_u64()
+            .filter(|pid| *pid > 0 && *pid <= u32::MAX as u64)
+            .map(|pid| UntilCondition::ProcessExited(pid as u32))
+            .ok_or_else(|| "until.process_exited must be a positive process id.".to_string())?,
+        "output_contains" => non_empty_string(value)
+            .map(UntilCondition::OutputContains)
+            .ok_or_else(|| "until.output_contains must be a non-empty text.".to_string())?,
+        "command" => non_empty_string(value)
+            .map(UntilCondition::Command)
+            .ok_or_else(|| "until.command must be a non-empty read-only check command.".to_string())?,
+        other => {
+            return Err(format!(
+                "until.{other}_unsupported; allowed keys: command, exit_code, file_absent, file_exists, output_contains, process_exited"
+            ))
+        }
+    };
+    Ok(condition)
+}
+
+fn non_empty_string(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
 
 pub(crate) fn is_local_shell_action(action: &str) -> bool {
     matches!(action, "run_bash" | "run_powershell")
@@ -1958,7 +2117,6 @@ pub(crate) fn execute_run_bash_action(
     action: &ParsedAction,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
-    let loop_command = action.input_str("loop_cmd");
     let regular_command = match regular_command_from_action(action) {
         Ok(command) => command,
         Err(reason) => {
@@ -1969,28 +2127,21 @@ pub(crate) fn execute_run_bash_action(
             ));
         }
     };
-    if !loop_command.is_empty() && !regular_command.is_empty() {
-        let reason = "The action provided both cmd/command and loop_cmd. Use cmd (or its alias command) for a normal/background command, or loop_cmd with interval_ms for polling.";
-        return ActionExecution::Completed(bash_finished_error_outcome(
-            bash_action_not_executed(None, reason),
-            "InvalidInput",
-            reason,
-        ));
-    }
-    let is_regular_command = loop_command.is_empty();
-    let command_to_run = if is_regular_command {
-        regular_command
-    } else {
-        loop_command.clone()
+    let repeat = match RepeatSpec::from_action(action) {
+        Ok(repeat) => repeat,
+        Err(reason) => {
+            return ActionExecution::Completed(bash_finished_error_outcome(
+                bash_action_not_executed(None, &reason),
+                "InvalidInput",
+                reason,
+            ));
+        }
     };
-    let interval_ms = action.input_u64("interval_ms");
-    let timeout_ms = if is_regular_command {
-        action.timeout_ms_i64(5000)
+    let timeout_ms = action.timeout_ms_i64(if repeat.is_some() {
+        DEFAULT_REPEAT_ATTEMPT_TIMEOUT_MS
     } else {
-        action
-            .input_i64("loop_timeout_ms")
-            .unwrap_or(DEFAULT_LOOP_TIMEOUT_MS)
-    };
+        5_000
+    });
     let session_id = core.current_session_id();
     let turn_id = core.current_action_turn_id();
     let cwd = core.current_prompt_cwd().to_path_buf();
@@ -2008,19 +2159,17 @@ pub(crate) fn execute_run_bash_action(
             .register(&cwd, &turn_id, &edited_files);
     }
     execute_run_bash_with_tail(
-        &command_to_run,
+        &regular_command,
         &cwd,
         action.background(),
         timeout_ms,
-        interval_ms,
-        action.input_u64("once_timeout_ms").unwrap_or(5000),
+        repeat,
         edited_files,
         core.bash_approval_mode,
         &core.shell_jobs,
         &session_id,
         &turn_id,
         tool_call_id,
-        is_regular_command,
         tail_out,
         runtime,
     )
@@ -2033,13 +2182,11 @@ pub(crate) fn execute_run_bash(
     cwd: &Path,
     background: bool,
     timeout_ms: i64,
-    interval_ms: Option<u64>,
-    once_timeout_ms: u64,
+    repeat: Option<RepeatSpec>,
     approval_mode: BashApprovalMode,
     shell_jobs: &ShellJobManager,
     session_id: &str,
     turn_id: &str,
-    is_regular_command: bool,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
     execute_run_bash_with_tail(
@@ -2047,35 +2194,30 @@ pub(crate) fn execute_run_bash(
         cwd,
         background,
         timeout_ms,
-        interval_ms,
-        once_timeout_ms,
+        repeat,
         Vec::new(),
         approval_mode,
         shell_jobs,
         session_id,
         turn_id,
         "unknown_tool_call",
-        is_regular_command,
         false,
         runtime,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_run_bash_with_tail(
     command: &str,
     cwd: &Path,
     background: bool,
     timeout_ms: i64,
-    interval_ms: Option<u64>,
-    once_timeout_ms: u64,
+    repeat: Option<RepeatSpec>,
     edited_files: Vec<String>,
     approval_mode: BashApprovalMode,
     shell_jobs: &ShellJobManager,
     session_id: &str,
     turn_id: &str,
     tool_call_id: &str,
-    is_regular_command: bool,
     tail_out: bool,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
@@ -2104,7 +2246,7 @@ pub(crate) fn execute_run_bash_with_tail(
             message,
         ));
     }
-    if !background && is_regular_command && timeout_ms <= 0 {
+    if !background && timeout_ms <= 0 {
         let reason =
             "timeout_ms must be a positive integer. Choose a wait budget that matches the command.";
         return ActionExecution::Completed(bash_finished_error_outcome(
@@ -2113,46 +2255,30 @@ pub(crate) fn execute_run_bash_with_tail(
             reason,
         ));
     }
-    if !background && !is_regular_command && timeout_ms <= 0 {
-        let reason = "loop_timeout_ms must be a positive integer. Choose a total polling wait budget that matches the external state you are waiting for.";
+    if repeat.is_some() && background {
+        let reason = "Repeat mode and background mode cannot be combined. Use repeat with interval_ms for bounded polling, or background=true for a persistent background command.";
         return ActionExecution::Completed(bash_finished_error_outcome(
             bash_action_not_executed(Some(command_to_run), reason),
             "InvalidInput",
             reason,
         ));
     }
-    if !background && is_regular_command && contains_long_local_shell_sleep(command_to_run) {
-        let reason = "The command contains a long sleep in normal mode. Use loop_cmd with interval_ms to poll external status, or background=true for long local work that should continue across turns. If the `sleep N` text is only data inside a script or fixture, put it inside a quoted string or a heredoc (<<'EOF') body and retry.";
+    if !background && repeat.is_none() && contains_long_local_shell_sleep(command_to_run) {
+        let reason = "The command contains a long sleep in normal mode. Use repeat with interval_ms and an until condition to wait for external status, or background=true for long local work that should continue across turns. If the `sleep N` text is only data inside a script or fixture, put it inside a quoted string or a heredoc (<<'EOF') body and retry.";
         return ActionExecution::Completed(bash_finished_error_outcome(
-            bash_action_not_executed(Some(command_to_run), reason),
+            bash_action_not_executed(Some(command_to_run), &reason),
             "InvalidInput",
             reason,
         ));
     }
-    if background && interval_ms.is_some() {
-        let reason = "Polling mode and background mode cannot be combined. Use loop_cmd with interval_ms for polling, or background=true for a persistent background command.";
-        return ActionExecution::Completed(bash_finished_error_outcome(
-            bash_action_not_executed(Some(command_to_run), reason),
-            "InvalidInput",
-            reason,
-        ));
-    }
-    if interval_ms.is_some() && is_regular_command {
-        let reason = "interval_ms is only valid with loop_cmd. Move the check command to loop_cmd, or remove interval_ms for a normal command.";
-        return ActionExecution::Completed(bash_finished_error_outcome(
-            bash_action_not_executed(Some(command_to_run), reason),
-            "InvalidInput",
-            reason,
-        ));
-    }
-    if interval_ms.is_none() && !is_regular_command {
-        let reason =
-            "loop_cmd needs interval_ms so the runtime knows how often to check the condition.";
-        return ActionExecution::Completed(bash_finished_error_outcome(
-            bash_action_not_executed(Some(command_to_run), reason),
-            "InvalidInput",
-            reason,
-        ));
+    if let Some(repeat) = &repeat {
+        if let Err(reason) = validate_repeat_mode(command_to_run, repeat) {
+            return ActionExecution::Completed(bash_finished_error_outcome(
+                bash_action_not_executed(Some(command_to_run), &reason),
+                "InvalidInput",
+                reason,
+            ));
+        }
     }
     if approval_mode == BashApprovalMode::Ask {
         return ActionExecution::NeedsApproval(PendingApproval {
@@ -2170,8 +2296,7 @@ pub(crate) fn execute_run_bash_with_tail(
                 command: command_to_run.to_string(),
                 background,
                 timeout_ms,
-                interval_ms,
-                once_timeout_ms,
+                repeat,
                 edited_files,
                 session_id: session_id.to_string(),
                 turn_id: turn_id.to_string(),
@@ -2184,9 +2309,45 @@ pub(crate) fn execute_run_bash_with_tail(
             continuation: None,
         });
     }
-    let edit_context = crate::file_edits::EditContext::capture(cwd, &edited_files);
+    let outcome = execute_run_bash_outcome(
+        command_to_run,
+        cwd,
+        background,
+        timeout_ms,
+        repeat.as_ref(),
+        tail_out,
+        &edited_files,
+        shell_jobs,
+        session_id,
+        turn_id,
+        tool_call_id,
+        runtime,
+    );
+    ActionExecution::Completed(outcome)
+}
+
+/// Shared execution path for direct execution and approved execution. The
+/// approval metadata is attached by the approved caller.
+#[allow(clippy::too_many_arguments)]
+fn execute_run_bash_outcome(
+    command_to_run: &str,
+    cwd: &Path,
+    background: bool,
+    timeout_ms: i64,
+    repeat: Option<&RepeatSpec>,
+    tail_out: bool,
+    edited_files: &[String],
+    shell_jobs: &ShellJobManager,
+    session_id: &str,
+    turn_id: &str,
+    tool_call_id: &str,
+    runtime: &mut dyn ActionRuntime,
+) -> ActionOutcome {
+    let edit_context = crate::file_edits::EditContext::capture(cwd, edited_files);
     let has_edit_context = !edit_context.is_empty();
-    let mut outcome = if background {
+    let mut outcome = if let Some(repeat) = repeat {
+        execute_repeat_bash_outcome(command_to_run, cwd, repeat, timeout_ms, tail_out, runtime)
+    } else if background {
         shell_jobs.spawn_background_outcome(
             command_to_run,
             cwd,
@@ -2195,16 +2356,6 @@ pub(crate) fn execute_run_bash_with_tail(
             tool_call_id,
             tail_out,
             edit_context.clone(),
-        )
-    } else if let Some(interval_ms) = interval_ms {
-        execute_polling_bash_outcome_with_tail(
-            command_to_run,
-            cwd,
-            interval_ms,
-            timeout_ms,
-            once_timeout_ms,
-            tail_out,
-            runtime,
         )
     } else {
         shell_jobs.run_with_timeout_outcome(
@@ -2222,8 +2373,31 @@ pub(crate) fn execute_run_bash_with_tail(
     if !background && has_edit_context {
         outcome = outcome.with_edits(edit_context.compute_evidence());
     }
-    append_edited_files_note(&mut outcome.text, &edited_files);
-    ActionExecution::Completed(outcome)
+    append_edited_files_note(&mut outcome.text, edited_files);
+    outcome
+}
+
+/// Repeat-mode command policy: the long-sleep guard also applies to the
+/// repeated command, and an `until.command` check must be read-only.
+fn validate_repeat_mode(command_to_run: &str, repeat: &RepeatSpec) -> Result<(), String> {
+    if contains_long_local_shell_sleep(command_to_run) {
+        return Err("The repeated command contains a long sleep. Keep the attempt short and let interval_ms pace the retries; if the `sleep N` text is only data, put it inside a quoted string or a heredoc (<<'EOF') body.".to_string());
+    }
+    if let Some(UntilCondition::Command(check)) = &repeat.until {
+        if let Err(reason) = validate_local_shell_request(check) {
+            return Err(format!(
+                "until.command was rejected: {}. Use a read-only check command.",
+                bash_validation_message(&reason)
+            ));
+        }
+        if !validate_local_shell_lifecycle(check, false).is_ok() {
+            return Err(
+                "until.command must be a read-only check that finishes on its own; background and wait style checks are not allowed."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn append_edited_files_note(text: &mut String, edited_files: &[String]) {
@@ -2244,11 +2418,9 @@ pub(crate) fn execute_approved_bash(
     cwd: &Path,
     background: bool,
     timeout_ms: i64,
-    interval_ms: Option<u64>,
-    once_timeout_ms: u64,
+    repeat: Option<RepeatSpec>,
     session_id: &str,
     turn_id: &str,
-    is_regular_command: bool,
     request: &ApprovalRequest,
     shell_jobs: &ShellJobManager,
     runtime: &mut dyn ActionRuntime,
@@ -2258,12 +2430,10 @@ pub(crate) fn execute_approved_bash(
         cwd,
         background,
         timeout_ms,
-        interval_ms,
-        once_timeout_ms,
+        repeat,
         session_id,
         turn_id,
         "unknown_tool_call",
-        is_regular_command,
         false,
         &[],
         request,
@@ -2272,18 +2442,19 @@ pub(crate) fn execute_approved_bash(
     )
 }
 
+/// Approved execution re-validates the command (the approval dialog showed
+/// exactly this command) and then runs the shared execution path with the
+/// approval evidence attached.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_approved_bash_with_tail(
     command: &str,
     cwd: &Path,
     background: bool,
     timeout_ms: i64,
-    interval_ms: Option<u64>,
-    once_timeout_ms: u64,
+    repeat: Option<RepeatSpec>,
     session_id: &str,
     turn_id: &str,
     tool_call_id: &str,
-    _is_regular_command: bool,
     tail_out: bool,
     edited_files: &[String],
     request: &ApprovalRequest,
@@ -2291,70 +2462,42 @@ pub(crate) fn execute_approved_bash_with_tail(
     runtime: &mut dyn ActionRuntime,
 ) -> ActionOutcome {
     let clean = command.trim();
-    if let Err(reason) = validate_local_shell_request(clean) {
-        let message = bash_validation_message(&reason);
-        let outcome = bash_finished_error_outcome(
+    let rejected = |message: &str| {
+        bash_finished_error_outcome(
             bash_action_not_executed(Some(clean), message),
             "InvalidInput",
             message,
-        );
-        return outcome
-            .with_runtime_metadata("approval_id", request.approval_id.clone())
-            .with_runtime_metadata("approval_status", "approved_by_user");
-    }
-    if let Err(reason) = validate_local_shell_lifecycle(clean, background) {
-        let message = bash_validation_message(&reason);
-        let outcome = bash_finished_error_outcome(
-            bash_action_not_executed(Some(clean), message),
-            "InvalidInput",
-            message,
-        );
-        return outcome
-            .with_runtime_metadata("approval_id", request.approval_id.clone())
-            .with_runtime_metadata("approval_status", "approved_by_user");
-    }
-    let edit_context = crate::file_edits::EditContext::capture(cwd, edited_files);
-    let has_edit_context = !edit_context.is_empty();
-    let mut outcome = if background {
-        shell_jobs.spawn_background_outcome(
-            clean,
-            cwd,
-            session_id,
-            turn_id,
-            tool_call_id,
-            tail_out,
-            edit_context.clone(),
         )
-    } else if let Some(interval_ms) = interval_ms {
-        execute_polling_bash_outcome_with_tail(
-            clean,
-            cwd,
-            interval_ms,
-            timeout_ms,
-            once_timeout_ms,
-            tail_out,
-            runtime,
-        )
-    } else {
-        shell_jobs.run_with_timeout_outcome(
-            clean,
-            cwd,
-            timeout_ms,
-            session_id,
-            turn_id,
-            tool_call_id,
-            tail_out,
-            runtime,
-            edit_context.clone(),
-        )
-    };
-    if !background && has_edit_context {
-        outcome = outcome.with_edits(edit_context.compute_evidence());
-    }
-    append_edited_files_note(&mut outcome.text, edited_files);
-    outcome
         .with_runtime_metadata("approval_id", request.approval_id.clone())
         .with_runtime_metadata("approval_status", "approved_by_user")
+    };
+    if let Err(reason) = validate_local_shell_request(clean) {
+        return rejected(bash_validation_message(&reason));
+    }
+    if let Err(reason) = validate_local_shell_lifecycle(clean, background) {
+        return rejected(bash_validation_message(&reason));
+    }
+    if let Some(repeat) = &repeat {
+        if let Err(reason) = validate_repeat_mode(clean, repeat) {
+            return rejected(&reason);
+        }
+    }
+    execute_run_bash_outcome(
+        clean,
+        cwd,
+        background,
+        timeout_ms,
+        repeat.as_ref(),
+        tail_out,
+        edited_files,
+        shell_jobs,
+        session_id,
+        turn_id,
+        tool_call_id,
+        runtime,
+    )
+    .with_runtime_metadata("approval_id", request.approval_id.clone())
+    .with_runtime_metadata("approval_status", "approved_by_user")
 }
 
 pub fn execute_one_bash(command: &str, timeout_ms: i64, runtime: &mut dyn ActionRuntime) -> String {
@@ -2363,275 +2506,367 @@ pub fn execute_one_bash(command: &str, timeout_ms: i64, runtime: &mut dyn Action
         .to_action_result(crate::os::local_shell_tool_name())
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn execute_polling_bash_outcome(
-    command: &str,
-    cwd: &Path,
-    interval_ms: u64,
-    timeout_ms: i64,
-    once_timeout_ms: u64,
-    runtime: &mut dyn ActionRuntime,
-) -> ActionOutcome {
-    execute_polling_bash_outcome_with_tail(
-        command,
-        cwd,
-        interval_ms,
-        timeout_ms,
-        once_timeout_ms,
-        false,
-        runtime,
-    )
+/// Repeat-mode lifecycle reported in `repeat_state` runtime metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepeatState {
+    /// `until` held after an attempt.
+    Satisfied,
+    /// No `until` was given and all attempts ran.
+    Completed,
+    /// `until` never held before the attempt limit.
+    Exhausted,
+    Cancelled,
+    Handoff,
 }
 
-pub(crate) fn execute_polling_bash_outcome_with_tail(
+impl RepeatState {
+    fn as_str(self) -> &'static str {
+        match self {
+            RepeatState::Satisfied => "satisfied",
+            RepeatState::Completed => "completed",
+            RepeatState::Exhausted => "exhausted",
+            RepeatState::Cancelled => "cancelled",
+            RepeatState::Handoff => "dispatch_timeout_interrupted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepeatObservation {
+    /// Condition kind that was evaluated (e.g. `file_exists`).
+    key: &'static str,
+    /// Human-readable observed value (e.g. `false`, `exit 3`, `missing`).
+    observed: String,
+    satisfied: bool,
+}
+
+/// Runs `command` up to `repeat.max_attempts` times with `interval_ms`
+/// between attempts, evaluating the `until` condition after each attempt.
+/// The first attempt runs immediately. Attempts whose wait budget expires
+/// (timeout) or that are cancelled end the loop with the last evidence.
+pub(crate) fn execute_repeat_bash_outcome(
     command: &str,
     cwd: &Path,
-    interval_ms: u64,
-    timeout_ms: i64,
-    once_timeout_ms: u64,
+    repeat: &RepeatSpec,
+    attempt_timeout_ms: i64,
     tail_out: bool,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionOutcome {
-    if timeout_ms <= 0 {
-        return polling_result(
-            command,
-            "not_executed",
-            0,
-            Duration::ZERO,
-            None,
-            None,
-            "",
-            "",
-            "",
-            tail_out,
-            Some("loop_timeout_ms must be a positive integer."),
-        );
-    }
-    if interval_ms == 0 {
-        return polling_result(
-            command,
-            "not_executed",
-            0,
-            Duration::ZERO,
-            None,
-            None,
-            "",
-            "",
-            "",
-            tail_out,
-            Some("interval_ms must be a positive integer."),
-        );
-    }
-    if once_timeout_ms == 0 {
-        return polling_result(
-            command,
-            "not_executed",
-            0,
-            Duration::ZERO,
-            None,
-            None,
-            "",
-            "",
-            "",
-            tail_out,
-            Some("once_timeout_ms must be a positive integer."),
-        );
-    }
-    let interval = Duration::from_millis(interval_ms);
-    let max_wait = Duration::from_millis(timeout_ms as u64);
     let started = Instant::now();
     let mut attempts = 0_u64;
-    let mut last_status = None;
-    let mut last_output = String::new();
-    let mut last_stdout = String::new();
-    let mut last_stderr = String::new();
-    let mut last_signal = None;
-    let mut last_error = None;
-    // Live preview streaming starts only after the warmup interval, so
-    // quick polls never flash a transient preview box.
+    let mut last: Option<BashCommandOutput> = None;
     let mut preview_tick = Instant::now();
     let mut preview_streaming = true;
 
     loop {
         if runtime.should_cancel() {
-            return polling_result(
+            return repeat_result(
                 command,
-                "cancelled",
+                repeat,
+                RepeatState::Cancelled,
                 attempts,
                 started.elapsed(),
-                last_status,
-                last_signal,
-                &last_stdout,
-                &last_stderr,
-                &last_output,
+                last.as_ref(),
+                None,
                 tail_out,
-                last_error.as_deref(),
+                None,
             );
         }
         if runtime.should_force_handoff() {
-            return polling_result(
+            return repeat_result(
                 command,
-                "dispatch_timeout_interrupted",
+                repeat,
+                RepeatState::Handoff,
                 attempts,
                 started.elapsed(),
-                last_status,
-                last_signal,
-                &last_stdout,
-                &last_stderr,
-                &last_output,
+                last.as_ref(),
+                None,
                 tail_out,
-                last_error.as_deref(),
+                None,
             );
         }
 
         attempts = attempts.saturating_add(1);
-        let result = execute_one_bash_structured(command, cwd, once_timeout_ms as i64, runtime);
-        last_status = result.status;
-        last_signal = result.signal;
-        last_stdout = result.stdout;
-        last_stderr = result.stderr;
-        last_output = result.output;
-        last_error = result.error;
+        let result = execute_one_bash_structured(command, cwd, attempt_timeout_ms, runtime);
+        let observation = evaluate_until(repeat, &result, cwd);
         if preview_streaming && preview_tick.elapsed() >= crate::OUTPUT_PREVIEW_MIN_INTERVAL {
             preview_tick = Instant::now();
-            let stdout = last_stdout.trim_end();
-            let stderr = last_stderr.trim_end();
-            let mut combined = String::new();
-            if !stdout.is_empty() {
-                combined.push_str(stdout);
-            }
-            if !stderr.is_empty() {
-                if !combined.is_empty() {
-                    combined.push('\n');
-                }
-                combined.push_str(stderr);
-            }
-            if !combined.is_empty() {
-                let preview = crate::retain_tail_preview(
-                    &combined,
-                    crate::TOOL_OUTPUT_PREVIEW_LINES,
-                    crate::TOOL_OUTPUT_PREVIEW_BYTES,
-                );
-                if !runtime.report_running_output(&preview) {
-                    // Runtime went silent (cap exhausted): stop snapshotting.
-                    preview_streaming = false;
-                }
+            let preview = preview_text(&result);
+            if !preview.is_empty() && !runtime.report_running_output(&preview) {
+                // Runtime went silent (cap exhausted): stop snapshotting.
+                preview_streaming = false;
             }
         }
-
-        if let Some(status) = last_status {
-            if status == 0 {
-                return polling_result(
-                    command,
-                    "finished",
-                    attempts,
-                    started.elapsed(),
-                    last_status,
-                    last_signal,
-                    &last_stdout,
-                    &last_stderr,
-                    &last_output,
-                    tail_out,
-                    None,
-                );
-            }
-        }
-
-        if started.elapsed() >= max_wait {
-            return polling_result(
+        let satisfied = observation.as_ref().map(|o| o.satisfied).unwrap_or(false);
+        let error = result.error.as_deref();
+        // A cancelled attempt, or one that could not run at all, ends the
+        // loop immediately: retrying cannot change the outcome.
+        let terminal_error = error
+            .filter(|error| {
+                matches!(
+                    *error,
+                    "cancelled" | "cancelled_by_user" | "invalid_timeout" | "command_failed"
+                )
+            })
+            .map(str::to_string);
+        if let Some(error) = terminal_error {
+            let state = if error.starts_with("cancelled") {
+                RepeatState::Cancelled
+            } else {
+                RepeatState::Exhausted
+            };
+            return repeat_result(
                 command,
-                "timeout",
+                repeat,
+                state,
                 attempts,
                 started.elapsed(),
-                last_status,
-                last_signal,
-                &last_stdout,
-                &last_stderr,
-                &last_output,
+                Some(&result),
+                observation.as_ref(),
                 tail_out,
-                last_error.as_deref(),
+                Some(error.as_str()),
             );
         }
-
-        let wait = interval.min(max_wait.saturating_sub(started.elapsed()));
-        sleep_cancelable(wait, &mut || runtime.should_cancel());
+        if satisfied {
+            return repeat_result(
+                command,
+                repeat,
+                RepeatState::Satisfied,
+                attempts,
+                started.elapsed(),
+                Some(&result),
+                observation.as_ref(),
+                tail_out,
+                None,
+            );
+        }
+        if attempts >= repeat.max_attempts {
+            return repeat_result(
+                command,
+                repeat,
+                if repeat.until.is_none() {
+                    RepeatState::Completed
+                } else {
+                    RepeatState::Exhausted
+                },
+                attempts,
+                started.elapsed(),
+                Some(&result),
+                observation.as_ref(),
+                tail_out,
+                error,
+            );
+        }
+        last = Some(result);
+        sleep_cancelable(Duration::from_millis(repeat.interval_ms), &mut || {
+            runtime.should_cancel()
+        });
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn polling_result(
+fn preview_text(result: &BashCommandOutput) -> String {
+    let stdout = result.stdout.trim_end();
+    let stderr = result.stderr.trim_end();
+    let mut combined = String::new();
+    if !stdout.is_empty() {
+        combined.push_str(stdout);
+    }
+    if !stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stderr);
+    }
+    if combined.is_empty() {
+        return combined;
+    }
+    crate::retain_tail_preview(
+        &combined,
+        crate::TOOL_OUTPUT_PREVIEW_LINES,
+        crate::TOOL_OUTPUT_PREVIEW_BYTES,
+    )
+}
+
+/// Evaluates the `until` condition against the attempt result. `None` means
+/// no condition was configured (run exactly `repeat` times).
+fn evaluate_until(
+    repeat: &RepeatSpec,
+    result: &BashCommandOutput,
+    cwd: &Path,
+) -> Option<RepeatObservation> {
+    let condition = repeat.until.as_ref()?;
+    let (observed, satisfied) = match condition {
+        UntilCondition::ExitCode(expected) => (
+            match result.status {
+                Some(code) => format!("exit {code}"),
+                None => match result.signal {
+                    Some(signal) => format!("signal {signal}"),
+                    None => result
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "no exit status".to_string()),
+                },
+            },
+            result.status == Some(*expected as i32),
+        ),
+        UntilCondition::FileExists(path) => (
+            format!("exists={}", Path::new(path).exists()),
+            Path::new(path).exists(),
+        ),
+        UntilCondition::FileAbsent(path) => (
+            format!("exists={}", Path::new(path).exists()),
+            !Path::new(path).exists(),
+        ),
+        UntilCondition::ProcessExited(pid) => {
+            let alive = crate::os::process_is_alive(u64::from(*pid));
+            (
+                match alive {
+                    Some(true) => "running".to_string(),
+                    Some(false) => "exited".to_string(),
+                    None => "unknown".to_string(),
+                },
+                matches!(alive, Some(false)),
+            )
+        }
+        UntilCondition::OutputContains(text) => (
+            format!("contains={}", result.output.contains(text.as_str())),
+            result.output.contains(text.as_str()),
+        ),
+        UntilCondition::Command(check) => {
+            // The read-only check runs in the same cwd as the repeated command
+            // so relative paths resolve identically.
+            let mut check_runtime = SilentRuntime;
+            let check_output = execute_one_bash_structured(
+                check,
+                cwd,
+                DEFAULT_REPEAT_ATTEMPT_TIMEOUT_MS,
+                &mut check_runtime,
+            );
+            (
+                match check_output.status {
+                    Some(code) => format!("exit {code}"),
+                    None => check_output
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "no exit status".to_string()),
+                },
+                check_output.status == Some(0),
+            )
+        }
+    };
+    Some(RepeatObservation {
+        key: condition.key(),
+        observed,
+        satisfied,
+    })
+}
+
+/// Minimal runtime for the read-only `until.command` check so the check can
+/// neither cancel the outer loop nor emit its own topic events.
+struct SilentRuntime;
+
+impl ActionRuntime for SilentRuntime {
+    fn should_cancel(&mut self) -> bool {
+        false
+    }
+}
+
+fn repeat_result(
     _command: &str,
-    state: &str,
+    repeat: &RepeatSpec,
+    state: RepeatState,
     attempts: u64,
     elapsed: Duration,
-    last_status: Option<i32>,
-    last_signal: Option<i32>,
-    stdout: &str,
-    stderr: &str,
-    output: &str,
+    last: Option<&BashCommandOutput>,
+    observation: Option<&RepeatObservation>,
     _tail_out: bool,
     error: Option<&str>,
 ) -> ActionOutcome {
+    let condition_text = match &repeat.until {
+        Some(until) => until.describe(),
+        None => format!("run exactly {} attempt(s)", repeat.max_attempts),
+    };
     let state_sentence = match state {
-        "finished" => "The polling command finished because the check command exited with code 0.",
-        "timeout" => "The polling command stopped because the total wait budget was reached before the check command exited with code 0.",
-        "cancelled" => "The polling command was cancelled before the check command exited with code 0.",
-        "dispatch_timeout_interrupted" => "The polling wait was interrupted because an accepted user supplement reached its dispatch deadline; the waited task was not cancelled by the user.",
-        _ => "The polling command stopped.",
+        RepeatState::Satisfied => "The repeated command stopped because the until condition was satisfied.",
+        RepeatState::Completed => "The repeated command ran every requested attempt because no until condition was given.",
+        RepeatState::Exhausted => "The repeated command stopped because the repeat limit was reached before the until condition was satisfied.",
+        RepeatState::Cancelled => "The repeated command was cancelled before the until condition was satisfied.",
+        RepeatState::Handoff => "The repeat wait was interrupted because an accepted user supplement reached its dispatch deadline; the waited task was not cancelled by the user.",
     };
     let mut out = format!(
-        "Action result: {}\n{state_sentence}\nPolling state: {}\nAttempts: {}\nElapsed: {} ms\nSuccess condition: exit code 0",
+        "Action result: {}\n{state_sentence}\nRepeat state: {}\nAttempts: {}\nElapsed: {} ms\nStop condition: {condition_text}",
         crate::os::local_shell_tool_name(),
-        state,
+        state.as_str(),
         attempts,
         elapsed.as_millis()
     );
-    out.push_str("\nExit-code semantics: exit_code is from the last loop_cmd execution; polling does not know the waited task's own exit code unless loop_cmd reads and reports it.");
-    if let Some(status) = last_status {
-        out.push_str(&format!("\nLast loop_cmd exit code: {status}"));
+    if let Some(observation) = observation {
+        out.push_str(&format!(
+            "\nObserved: {} = {}",
+            observation.key, observation.observed
+        ));
+    }
+    out.push_str("\nExit-code semantics: exit_code is from the last cmd attempt; repeat does not know the waited task's own exit code unless the until condition reads and reports it.");
+    if let Some(last) = last {
+        if let Some(status) = last.status {
+            out.push_str(&format!("\nLast attempt exit code: {status}"));
+        }
+        if let Some(signal) = last.signal {
+            out.push_str(&format!("\nLast attempt signal: {signal}"));
+        }
+        if !last.output.trim().is_empty() {
+            out.push_str("\nLast output:\n");
+            out.push_str(&last.output);
+        }
     }
     if let Some(error) = error {
         out.push_str(&format!("\nLast execution problem: {error}"));
     }
-    if !output.trim().is_empty() {
-        out.push_str("\nLast output:\n");
-        out.push_str(output);
-    }
     let status = match state {
-        "finished" => ActionStatus::Completed,
-        "timeout" => ActionStatus::Timeout,
-        "cancelled" | "dispatch_timeout_interrupted" => ActionStatus::Cancelled,
-        _ => ActionStatus::Failed,
+        RepeatState::Satisfied | RepeatState::Completed => ActionStatus::Completed,
+        RepeatState::Exhausted => ActionStatus::Timeout,
+        RepeatState::Cancelled | RepeatState::Handoff => ActionStatus::Cancelled,
     };
     let mut outcome = ActionOutcome::new(status, out)
-        .with_runtime_metadata("polling_state", state)
-        .with_runtime_metadata("polling_attempts", attempts)
-        .with_runtime_metadata("polling_elapsed_ms", elapsed.as_millis() as u64)
-        .with_runtime_metadata("success_condition", "loop_cmd exit code 0")
+        .with_runtime_metadata("repeat_state", state.as_str())
+        .with_runtime_metadata("repeat_attempts", attempts)
+        .with_runtime_metadata("repeat_max_attempts", repeat.max_attempts)
+        .with_runtime_metadata("repeat_interval_ms", repeat.interval_ms)
+        .with_runtime_metadata("repeat_elapsed_ms", elapsed.as_millis() as u64)
+        .with_runtime_metadata("stop_condition", condition_text.as_str())
         .with_runtime_metadata(
             "exit_code_semantics",
-            "exit_code belongs to the last loop_cmd execution, not automatically to the waited task",
-        )
-        .with_bash_result(BashResultEvidence {
-            stdout: stdout.to_string(),
-            stderr: stderr.to_string(),
-            stdout_truncation: None,
-            stderr_truncation: None,
-            exit_code: last_status,
-            signal: last_signal,
-            pid: None,
-            timed_out: false,
-            pid_kind: None,
-            error_type: match state {
-                "cancelled" | "dispatch_timeout_interrupted" => Some("Cancelled".to_string()),
-                "not_executed" => Some("InvalidInput".to_string()),
-                _ => None,
-            },
-        });
+            "exit_code belongs to the last cmd attempt, not automatically to the waited task",
+        );
+    if let Some(observation) = observation {
+        outcome = outcome
+            .with_runtime_metadata("observed_key", observation.key)
+            .with_runtime_metadata("observed_value", observation.observed.as_str());
+    }
     if let Some(error) = error {
         outcome = outcome.with_runtime_metadata("last_execution_problem", error);
     }
-    outcome
+    let last_status = last.and_then(|last| last.status);
+    let last_signal = last.and_then(|last| last.signal);
+    let (stdout, stderr) = match last {
+        Some(last) => (last.stdout.clone(), last.stderr.clone()),
+        None => (String::new(), String::new()),
+    };
+    outcome.with_bash_result(BashResultEvidence {
+        stdout,
+        stderr,
+        stdout_truncation: None,
+        stderr_truncation: None,
+        exit_code: last_status,
+        signal: last_signal,
+        pid: None,
+        timed_out: false,
+        pid_kind: None,
+        error_type: match state {
+            RepeatState::Cancelled | RepeatState::Handoff => Some("Cancelled".to_string()),
+            _ => None,
+        },
+    })
 }
 
 fn sleep_cancelable(duration: Duration, cancelled: &mut impl FnMut() -> bool) {
@@ -2645,7 +2880,7 @@ fn sleep_cancelable(duration: Duration, cancelled: &mut impl FnMut() -> bool) {
     }
 }
 
-/// Resolves the regular (non-polling) command from `cmd` and its `command`
+/// Resolves the command from `cmd` and its `command`
 /// alias. Models frequently emit `command`; accepting it here keeps the tool
 /// schema, execution, and UI projection consistent. If both fields are
 /// present with different non-empty values the action is ambiguous and is
@@ -3109,7 +3344,7 @@ fn bash_runtime_error_message(error: &str) -> &'static str {
     match error {
         "output_capture_incomplete" => "output_capture_incomplete: output capture failed or did not reach EOF after the managed scope ended. Captured output is partial; processes outside the managed scope may still be running.",
         "timeout" => {
-            "Timem stopped waiting because the configured timeout was reached. This message does not by itself mean the process was killed. For long local work, use background=true; for waiting on external state, use loop_cmd with interval_ms."
+            "Timem stopped waiting because the configured timeout was reached. This message does not by itself mean the process was killed. For long local work, use background=true; for waiting on external state, use repeat with interval_ms and an until condition."
         }
         "cancelled" | "cancelled_by_user" => {
             "The command was cancelled before it completed."

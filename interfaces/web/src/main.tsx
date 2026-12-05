@@ -16455,7 +16455,10 @@ function ToolActivity({ activity }: { activity: Activity }) {
   const bashActivity =
     activity.tool_name === "run_bash" ||
     activity.tool_name === "run_powershell";
-  const pollingActivity = bashActivity && activity.tool_mode === "poll";
+  // "poll" only appears in records produced before repeat/until existed.
+  const pollingActivity =
+    bashActivity &&
+    (activity.tool_mode === "repeat" || activity.tool_mode === "poll");
   // 用户反馈：修改证据自动展开只呈现 diff 面板，命令保持单行缩略显示；
   // 完整输出与代码仍由手动展开控制，手动收起后不再强制展开。
   const hasEdits = !!activity.edits?.length;
@@ -16470,7 +16473,9 @@ function ToolActivity({ activity }: { activity: Activity }) {
     if (hasEdits) setOpen(true);
   }, [hasEdits]);
   const waitBudgetMs = pollingActivity
-    ? activity.loop_timeout_ms
+    ? activity.repeat
+      ? activity.repeat.max_attempts * activity.repeat.interval_ms
+      : activity.loop_timeout_ms
     : bashActivity && activity.tool_mode !== "background"
       ? activity.timeout_ms
       : undefined;

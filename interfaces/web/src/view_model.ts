@@ -2808,9 +2808,12 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
       const toolMode =
         typeof kind?.mode === "string"
           ? kind.mode
-          : typeof input?.loop_cmd === "string"
+          : // Legacy polling record without a kind projection.
+            typeof input?.loop_cmd === "string"
             ? "poll"
-            : undefined;
+            : typeof input?.repeat === "number"
+              ? "repeat"
+              : undefined;
       const localShellAction =
         action === "run_bash" || action === "run_powershell";
       const command = localShellAction
@@ -2854,6 +2857,8 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
             ? payload.tool_output_preview
             : undefined,
         timeout_ms: numericKindValue("timeout_ms"),
+        repeat: repeatPresentation(kind?.repeat ?? input?.repeat, input),
+        // Legacy polling records only.
         loop_timeout_ms: numericKindValue("loop_timeout_ms"),
         interval_ms: numericKindValue("interval_ms"),
         pid:
@@ -3038,9 +3043,48 @@ export function hasOnlyFreeTalkActivity(
   );
 }
 
+function repeatPresentation(
+  kindRepeat: unknown,
+  input: Record<string, unknown> | undefined,
+): import("./protocol").BashRepeatPresentation | undefined {
+  // Authoritative projection from the host kind payload.
+  if (kindRepeat && typeof kindRepeat === "object") {
+    const repeat = kindRepeat as Record<string, unknown>;
+    const maxAttempts = repeat.max_attempts;
+    const intervalMs = repeat.interval_ms;
+    if (typeof maxAttempts !== "number" || typeof intervalMs !== "number")
+      return undefined;
+    const until =
+      repeat.until && typeof repeat.until === "object"
+        ? (repeat.until as Record<string, unknown>)
+        : undefined;
+    return until
+      ? { max_attempts: maxAttempts, interval_ms: intervalMs, until }
+      : { max_attempts: maxAttempts, interval_ms: intervalMs };
+  }
+  // Fallback for records that only carry the raw model input.
+  if (
+    input &&
+    typeof input.repeat === "number" &&
+    typeof input.interval_ms === "number"
+  ) {
+    const until =
+      input.until && typeof input.until === "object"
+        ? (input.until as Record<string, unknown>)
+        : undefined;
+    return until
+      ? { max_attempts: input.repeat, interval_ms: input.interval_ms, until }
+      : { max_attempts: input.repeat, interval_ms: input.interval_ms };
+  }
+  return undefined;
+}
+
 export function toolActivityDisplayName(name: string, mode?: string) {
-  if ((name === "run_bash" || name === "run_powershell") && mode === "poll")
-    return "Poll";
+  if (
+    (name === "run_bash" || name === "run_powershell") &&
+    (mode === "repeat" || mode === "poll")
+  )
+    return "Repeat";
   return toolDisplayName(name);
 }
 

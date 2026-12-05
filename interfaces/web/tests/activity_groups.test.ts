@@ -56,12 +56,14 @@ describe("tool activity grouping", () => {
     expect(summary?.activities).toHaveLength(4);
   });
 
-  it("counts polling Bash separately as Poll", () => {
+  it("counts repeat Bash separately from plain Bash", () => {
     expect(summarizeToolActivities([
+      { ...activity("run_bash", "running"), tool_mode: "repeat" },
+      // Historical polling records share the Repeat display name.
       { ...activity("run_bash", "running"), tool_mode: "poll" },
       activity("run_bash", "completed"),
     ])?.counts).toEqual([
-      { name: "poll", count: 1 },
+      { name: "repeat", count: 2 },
       { name: "bash", count: 1 },
     ]);
   });
