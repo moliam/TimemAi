@@ -4224,10 +4224,8 @@ fn builtin_tools_end_to_end_parse_validate_and_execute_manifest_args() {
                 "timeout_ms": 5000
             }}],
             [{"run_bash": {
-                "cmd": "true",
-                "repeat": 5,
-                "interval_ms": 10,
-                "until": {"file_exists": loop_marker.display().to_string()}
+                "cmd": format!("while [ ! -f '{}' ]; do sleep 0.01; done", loop_marker.display()),
+                "timeout_ms": 5000
             }}],
             [{"run_bash": {
                 "cmd": "sleep 0.1; printf builtin-bg",
@@ -4293,18 +4291,13 @@ fn builtin_tools_end_to_end_parse_validate_and_execute_manifest_args() {
     assert!(prompt.contains("TimemAi"));
     assert!(!action_results(&prompt).is_empty());
     assert!(prompt.contains("builtin-normal"));
+    // The while-loop wait finished with the marker present and reports no
+    // repeat contract: the model owns the loop, the runtime only runs it.
     assert!(
-        has_runtime_metadata(&prompt, "repeat_state", json!("satisfied")),
+        has_runtime_metadata(&prompt, "status", json!("completed")),
         "{prompt}"
     );
-    assert!(
-        has_runtime_metadata(&prompt, "repeat_attempts", json!(1)),
-        "{prompt}"
-    );
-    assert!(
-        has_runtime_metadata(&prompt, "observed_key", json!("file_exists")),
-        "{prompt}"
-    );
+    assert!(!prompt.contains("repeat_state"), "{prompt}");
     assert!(
         has_runtime_metadata(&prompt, "status", json!("background_running")),
         "{prompt}"
@@ -9615,7 +9608,6 @@ fn agent_core_dispatches_owned_structured_topic_events_to_host_sink() {
         agent_core::CoreActionKind::Bash {
             command: "rg --files -g '*.rs'".to_string(),
             mode: "normal".to_string(),
-            repeat: None,
             timeout_ms: Some(5000),
         }
     );

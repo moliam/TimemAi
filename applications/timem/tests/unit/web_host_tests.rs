@@ -14279,54 +14279,46 @@ fn background_exit_event_is_appended_to_its_original_turn() {
 
 #[cfg(unix)]
 #[test]
-fn repeat_action_progress_reaches_web_event_stream_before_loop_finishes() {
+fn blocking_action_progress_reaches_web_event_stream_before_command_finishes() {
     let state = routing_test_state();
-    let marker = std::env::temp_dir().join(unique_web_id("polling_progress_marker"));
-    let _ = std::fs::remove_file(&marker);
-    let session_id = register_polling_progress_worker(&state, marker.clone());
+    let session_id = register_blocking_progress_worker(&state);
     let mut wire_events = state.events.subscribe();
-    submit_turn(&state, &session_id, "wait for marker".to_string()).unwrap();
+    submit_turn(&state, &session_id, "run blocking command".to_string()).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut saw_thought_while_polling = false;
-    let mut saw_action_start_while_polling = false;
+    let mut saw_thought_while_blocked = false;
+    let mut saw_action_start_while_blocked = false;
     while Instant::now() < deadline
-        && !(saw_thought_while_polling && saw_action_start_while_polling)
+        && !(saw_thought_while_blocked && saw_action_start_while_blocked)
     {
         for (event_session_id, context_id, worker_id, event) in drain_worker_events(&state) {
             handle_scoped_worker_event(&state, &event_session_id, &context_id, &worker_id, event);
         }
-        let loop_finished = marker.exists();
         for event in drain_wire_events(&mut wire_events) {
             if let WireEvent::CoreTopic { event, .. } = event {
                 if event["topic"]["name"] == CORE_TOPIC_MODEL_RESPONSE
-                    && event["payload"]["free_talk"] == "Waiting for the repeat marker."
-                    && !loop_finished
+                    && event["payload"]["free_talk"] == "Waiting for the blocking command."
                 {
-                    saw_thought_while_polling = true;
+                    saw_thought_while_blocked = true;
                 }
                 if event["topic"]["name"] == CORE_TOPIC_ACTION
                     && event["payload"]["event"] == "start"
-                    && event["payload"]["kind"]["mode"] == "repeat"
-                    && !loop_finished
+                    && event["payload"]["kind"]["mode"] == "normal"
                 {
-                    saw_action_start_while_polling = true;
+                    saw_action_start_while_blocked = true;
                 }
             }
         }
         thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        saw_thought_while_polling,
-        "free-talk should reach Web while the repeat action is still blocked"
+        saw_thought_while_blocked,
+        "free-talk should reach Web while the command is still blocked"
     );
     assert!(
-        saw_action_start_while_polling,
-        "repeat action start should reach Web while the repeat loop is still blocked"
+        saw_action_start_while_blocked,
+        "action start should reach Web while the command is still blocked"
     );
-    // Release the repeat action only after both progress events were observed.
-    // This makes the ordering deterministic instead of racing a fixed-delay writer.
-    std::fs::write(&marker, b"ready").unwrap();
 }
 
 #[test]
@@ -14410,13 +14402,12 @@ fn active_turn_user_entries_drop_only_the_oldest_entries_at_the_bound() {
 }
 
 #[cfg(unix)]
-struct PollingProgressModel {
+struct BlockingProgressModel {
     calls: u8,
-    marker: PathBuf,
 }
 
 #[cfg(unix)]
-impl ModelClient for PollingProgressModel {
+impl ModelClient for BlockingProgressModel {
     fn call_model(
         &mut self,
         _config: &ModelServiceConfig,
@@ -14426,12 +14417,9 @@ impl ModelClient for PollingProgressModel {
     ) -> Result<LlmResponse, String> {
         self.calls += 1;
         let content = if self.calls == 1 {
-            format!(
-                "<ASSISTANT><free_talk>Waiting for the repeat marker.</free_talk><actions><run_bash name=\"wait for repeat marker\" repeat=\"100\" interval_ms=\"20\"><cmd>true</cmd><until><file_exists>{}</file_exists></until></run_bash></actions></ASSISTANT>",
-                self.marker.display()
-            )
+            "<ASSISTANT><free_talk>Waiting for the blocking command.</free_talk><actions><run_bash name=\"blocking sleep\" timeout_ms=\"10000\"><cmd>sleep 4</cmd></run_bash></actions></ASSISTANT>".to_string()
         } else {
-            confirmed_xml_response("<final_answer>Repeat complete.</final_answer>")
+            confirmed_xml_response("<final_answer>Blocking command complete.</final_answer>")
         };
         Ok(LlmResponse {
             tool_calls: Vec::new(),
@@ -14638,9 +14626,9 @@ impl ModelClient for InspectPathModel {
 }
 
 #[cfg(unix)]
-fn register_polling_progress_worker(state: &AppState, marker: PathBuf) -> String {
+fn register_blocking_progress_worker(state: &AppState) -> String {
     let ordinal = state.sessions.lock().unwrap().len() as u32;
-    let session_id = unique_web_id("polling_progress_session");
+    let session_id = unique_web_id("blocking_progress_session");
     let context_id = test_context_id(&session_id);
     let worker_dir = std::env::temp_dir().join(format!("timem_web_polling_progress_{}", now_ms()));
     std::fs::create_dir_all(&worker_dir).unwrap();
@@ -14670,7 +14658,7 @@ fn register_polling_progress_worker(state: &AppState, marker: PathBuf) -> String
             context_id.clone(),
             Some("Polling progress test".to_string()),
             None,
-            PollingProgressModel { calls: 0, marker },
+            BlockingProgressModel { calls: 0 },
         )
         .unwrap();
     let mut session = test_web_session(&session_id, ordinal, "Polling progress test".to_string());

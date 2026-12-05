@@ -560,7 +560,6 @@ fn core_notifications_can_be_published_as_topic_events() {
             kind: crate::CoreActionKind::Bash {
                 command: "pwd".to_string(),
                 mode: "normal".to_string(),
-                repeat: None,
                 timeout_ms: None,
             },
             active: true,
@@ -643,7 +642,6 @@ fn core_notifications_can_be_published_as_topic_events() {
                     "kind": "bash",
                     "command": "pwd",
                     "mode": "normal",
-                    "repeat": null,
                     "timeout_ms": null,
                 },
                 "active": true,
@@ -662,7 +660,6 @@ fn core_notifications_can_be_published_as_topic_events() {
             kind: CoreActionKind::Bash {
                 command: "pwd".to_string(),
                 mode: "normal".to_string(),
-                repeat: None,
                 timeout_ms: None,
             },
             active: true,
@@ -902,7 +899,6 @@ fn topic_callbacks_can_copy_owned_snapshots_for_async_hosts() {
         kind: CoreActionKind::Bash {
             command: "pwd".to_string(),
             mode: "normal".to_string(),
-            repeat: None,
             timeout_ms: None,
         },
         active: true,
@@ -931,23 +927,17 @@ fn action_topic_kind_wire_payload_is_explicit_and_round_trips() {
             CoreActionKind::Bash {
                 command: "pwd".to_string(),
                 mode: "normal".to_string(),
-                repeat: None,
                 timeout_ms: None,
             },
-            json!({"kind": "bash", "command": "pwd", "mode": "normal", "repeat": null, "timeout_ms": null}),
+            json!({"kind": "bash", "command": "pwd", "mode": "normal", "timeout_ms": null}),
         ),
         (
             CoreActionKind::Bash {
-                command: "gh run list".to_string(),
-                mode: "repeat".to_string(),
-                repeat: Some(crate::CoreRepeatSpec {
-                    max_attempts: 10,
-                    interval_ms: 5000,
-                    until: Some(json!({"file_exists": "/tmp/done.flag"})),
-                }),
-                timeout_ms: None,
+                command: "sleep 5".to_string(),
+                mode: "background".to_string(),
+                timeout_ms: Some(5000),
             },
-            json!({"kind": "bash", "command": "gh run list", "mode": "repeat", "repeat": {"max_attempts": 10, "interval_ms": 5000, "until": {"file_exists": "/tmp/done.flag"}}, "timeout_ms": null}),
+            json!({"kind": "bash", "command": "sleep 5", "mode": "background", "timeout_ms": 5000}),
         ),
         (
             CoreActionKind::ShellJob {

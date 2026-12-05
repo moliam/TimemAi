@@ -49,8 +49,8 @@ fn windows_local_command_catalog_is_powershell_specific() {
         .expect("run_powershell catalog section");
 
     assert!(section.contains("PowerShell"), "{section}");
-    assert!(section.contains("\"until\":{"), "{section}");
-    assert!(section.contains("Test-Path"), "{section}");
+    assert!(!section.contains("\"repeat\":"), "{section}");
+    assert!(!section.contains("\"until\":"), "{section}");
     for unix_only_text in [
         "run_bash",
         "Bash",
@@ -208,13 +208,35 @@ fn registry_renders_prompt_tool_catalog_from_manifests() {
     assert!(!rendered.contains("#### `shell_job_status`"));
     assert!(!rendered.contains("#### `tool_job_status`"));
     assert!(rendered.contains("#### `self_tool`"));
-    assert!(rendered.contains("interval_ms"));
-    assert!(rendered.contains("\"repeat\":"));
-    assert!(rendered.contains("\"until\":"));
+    let run_bash_section = rendered
+        .split("#### `run_bash`")
+        .nth(1)
+        .and_then(|tail| tail.split("\n#### `").next())
+        .expect("run_bash catalog section");
+    assert!(
+        run_bash_section.contains("`timeout_ms`:"),
+        "{run_bash_section}"
+    );
+    assert!(
+        !run_bash_section.contains("\"repeat\":"),
+        "{run_bash_section}"
+    );
+    assert!(
+        !run_bash_section.contains("\"until\":"),
+        "{run_bash_section}"
+    );
+    assert!(
+        !run_bash_section.contains("`repeat`:"),
+        "{run_bash_section}"
+    );
+    assert!(
+        !run_bash_section.contains("interval_ms"),
+        "{run_bash_section}"
+    );
     assert!(!rendered.contains("loop_cmd"));
     assert!(!rendered.contains("loop_timeout_ms"));
     assert!(!rendered.contains("once_timeout_ms"));
-    assert!(rendered.contains("exit code 0 means satisfied"));
+    assert!(run_bash_section.contains("Use loops, waits and sleeps smartly"));
     assert!(rendered.contains("**Synopsis**"));
     assert!(rendered.contains("**Options**"));
     assert!(rendered.contains("Search and save durable user facts"));
@@ -247,14 +269,11 @@ fn registry_renders_prompt_tool_catalog_from_manifests() {
     assert!(rendered.contains("`background`:"));
     assert!(rendered.contains("standard structured result with lifecycle"));
     assert!(rendered.contains("`status`, `exit_code`, and stdout/stderr"));
-    assert!(rendered.contains("`exit_code` belongs"));
-    assert!(rendered.contains("not automatically to the task being waited on"));
     assert!(rendered.contains("Background returns"));
     assert!(rendered.contains("Timeout command won't be killed automatically"));
     assert!(rendered.contains("`timeout_ms` is only how long Timem waits"));
     assert!(rendered.contains("It is not a kill deadline"));
-    assert!(rendered.contains("provide cmd together with repeat, interval_ms"));
-    assert!(rendered.contains("`until` holds exactly one condition"));
+    assert!(rendered.contains("provide cmd (or its alias `command`); timeout_ms,"));
     assert!(rendered.contains("`op`:"));
     assert!(rendered.contains("`kind`:"));
     assert!(rendered.contains("`id`:"));
@@ -332,10 +351,12 @@ fn readfile_synopsis_is_rendered_in_the_active_response_protocol() {
     );
     assert!(
         xml.contains(
-            "<run_bash><cmd>true</cmd><repeat>30</repeat><interval_ms>2000</interval_ms><until><file_exists>/tmp/done.flag</file_exists></until></run_bash>"
+            "<run_bash><cmd>sed -i 's/3.0/3.1/' /tmp/demo/version.txt &amp;&amp; rm /tmp/demo/config.old</cmd><edit><item>/tmp/demo/version.txt</item><item>/tmp/demo/config.old</item></edit><background>true</background></run_bash>"
         ),
         "{xml}"
     );
+    assert!(!xml.contains("<repeat>"), "{xml}");
+    assert!(!xml.contains("<until>"), "{xml}");
     assert!(
         xml.contains("<self_tool><type>path</type></self_tool>"),
         "{xml}"
@@ -755,7 +776,7 @@ fn registry_enriches_static_prompt_tool_catalog() {
 }
 
 #[test]
-fn run_bash_idl_uses_cmd_repeat_until_without_removed_expect_fields() {
+fn run_bash_idl_uses_only_cmd_background_timeout_without_removed_fields() {
     let registry =
         CapabilityRegistry::builtin_for_host(CapabilityHostProfile::with_local_command_execution());
     let catalog = registry.tool_catalog_value();
@@ -773,27 +794,24 @@ fn run_bash_idl_uses_cmd_repeat_until_without_removed_expect_fields() {
         .expect("run_bash input schema properties");
 
     assert!(input_properties.contains_key("cmd"));
-    assert!(input_properties.contains_key("repeat"));
-    assert!(input_properties.contains_key("interval_ms"));
-    let until = input_properties
-        .get("until")
-        .and_then(Value::as_object)
-        .expect("until property");
-    assert_eq!(until.get("maxProperties"), Some(&Value::from(1)));
-    let until_keys = until
-        .get("properties")
-        .and_then(Value::as_object)
-        .expect("until properties");
-    for key in [
-        "exit_code",
-        "file_exists",
-        "file_absent",
-        "process_exited",
-        "output_contains",
-        "command",
-    ] {
-        assert!(until_keys.contains_key(key), "until.{key}");
-    }
+    assert!(input_properties.contains_key("timeout_ms"));
+    assert!(input_properties.contains_key("background"));
+    assert!(input_properties.contains_key("tail_out"));
+    assert_eq!(
+        input_properties.keys().collect::<Vec<_>>(),
+        [
+            "background",
+            "cmd",
+            "command",
+            "edit",
+            "tail_out",
+            "timeout_ms"
+        ],
+        "run_bash exposes exactly the normal/background contract"
+    );
+    assert!(!input_properties.contains_key("repeat"));
+    assert!(!input_properties.contains_key("interval_ms"));
+    assert!(!input_properties.contains_key("until"));
     assert!(!input_properties.contains_key("loop_cmd"));
     assert!(!input_properties.contains_key("loop_timeout_ms"));
     assert!(!input_properties.contains_key("once_timeout_ms"));
@@ -816,10 +834,15 @@ fn run_bash_idl_uses_cmd_repeat_until_without_removed_expect_fields() {
     }));
 
     let prompt = registry.render_tool_catalog_markdown();
-    assert!(prompt.contains(r#"{"run_bash":{"cmd":"true","repeat":30,"interval_ms":2000,"until":{"file_exists":"/tmp/done.flag"}}}"#));
-    assert!(prompt.contains("`repeat`:"));
-    assert!(prompt.contains("`until`:"));
-    assert!(prompt.contains("Exactly one key"));
+    let run_bash_section = prompt
+        .split("#### `run_bash`")
+        .nth(1)
+        .and_then(|tail| tail.split("\n#### `").next())
+        .expect("run_bash catalog section");
+    assert!(run_bash_section.contains("`timeout_ms`:"));
+    assert!(run_bash_section.contains("`background`:"));
+    assert!(!run_bash_section.contains("`repeat`:"));
+    assert!(!run_bash_section.contains("interval_ms"));
     assert!(!prompt.contains("loop_cmd"));
     assert!(!prompt.contains("check_timeout_ms"));
     assert!(!prompt.contains("`expect`:"));
@@ -832,7 +855,6 @@ fn run_bash_manifest_renders_every_example_array_element() {
         CapabilityRegistry::builtin_for_host(CapabilityHostProfile::with_local_command_execution());
 
     let markdown = registry.render_tool_catalog_markdown();
-    assert!(markdown.contains(r#"{"run_bash":{"cmd":"true","repeat":30,"interval_ms":2000,"until":{"file_exists":"/tmp/done.flag"}}}"#));
     let section = markdown
         .split("#### `run_bash`")
         .nth(1)
@@ -843,15 +865,9 @@ fn run_bash_manifest_renders_every_example_array_element() {
         .filter(|line| line.starts_with("`{\"run_bash\":"))
         .count();
     assert_eq!(
-        synopsis_lines, 4,
+        synopsis_lines, 2,
         "run_bash must render exactly one synopsis line per example: {section}"
     );
-    let poll_at = section
-        .find(r#"{"run_bash":{"cmd":"true","repeat":30"#)
-        .expect("poll example line");
-    let retry_at = section
-        .find(r#"{"run_bash":{"cmd":"./job.sh","repeat":3"#)
-        .expect("retry example line");
     let sed_at = section
         .find(r#"{"run_bash":{"cmd":"sed -i"#)
         .expect("sed example line");
@@ -859,7 +875,7 @@ fn run_bash_manifest_renders_every_example_array_element() {
         .find(r#"{"run_bash":{"cmd":"cd /tmp/demo && python3 -c"#)
         .expect("python example line");
     assert!(
-        poll_at < retry_at && retry_at < sed_at && sed_at < python_at,
+        sed_at < python_at,
         "synopsis lines must keep the manifest's example order"
     );
 
@@ -876,12 +892,8 @@ fn run_bash_manifest_renders_every_example_array_element() {
 
     let tools = registry.native_tool_definitions();
     let run_bash = tools.iter().find(|tool| tool.name == "run_bash").unwrap();
-    assert!(run_bash
-        .description
-        .contains(r#""cmd":"true","interval_ms":2000,"repeat":30"#));
-    assert!(run_bash
-        .description
-        .contains(r#""until":{"file_exists":"/tmp/done.flag"}"#));
+    assert!(!run_bash.description.contains("interval_ms"));
+    assert!(!run_bash.description.contains("\"until\":"));
     assert!(run_bash.description.contains(
         r#""cmd":"sed -i 's/3.0/3.1/' /tmp/demo/version.txt && rm /tmp/demo/config.old""#
     ));
@@ -1031,7 +1043,7 @@ fn capmgr_can_list_and_load_skill_content() {
     assert!(loaded_tool.contains("manual:"));
     assert!(loaded_tool.contains("#### `run_bash`"));
     assert!(loaded_tool.contains("**Options**"));
-    assert!(loaded_tool.contains(r#"{"run_bash":{"cmd":"true","repeat":30,"interval_ms":2000,"until":{"file_exists":"/tmp/done.flag"}}}"#));
+    assert!(!loaded_tool.contains("interval_ms"));
     assert!(!loaded_tool.contains("read_back_command"));
     assert!(!loaded_tool.contains("large_readback"));
     assert!(!loaded_tool.contains("expect_timeout_ms"));
@@ -1477,14 +1489,17 @@ fn native_schema_generation_synthesizes_required_any_without_decoration() {
     assert_eq!(
         run_bash.input_schema["allOf"],
         serde_json::json!([
-            {"if": {"required": ["repeat"]}, "then": {"required": ["interval_ms"]}},
-            {"if": {"required": ["interval_ms"]}, "then": {"required": ["repeat"]}},
             {"anyOf": [
                 {"required": ["cmd"]},
                 {"required": ["command"]}
             ]}
         ]),
-        "repeat/interval pairing and cmd/command exclusivity must survive"
+        "cmd/command exclusivity must survive via the synthesized x-required-any rule"
+    );
+    assert!(
+        !run_bash.input_schema.to_string().contains("interval_ms"),
+        "{}",
+        run_bash.input_schema
     );
     assert!(
         run_bash.input_schema["properties"].get("command").is_some(),
@@ -1548,17 +1563,11 @@ fn builtin_native_schemas_preserve_runtime_constraints_and_argument_examples() {
     assert!(run_bash.input_schema.get("oneOf").is_none());
     assert!(run_bash.input_schema.get("allOf").is_some());
     assert_eq!(
-        run_bash.input_schema["properties"]["interval_ms"]["minimum"],
+        run_bash.input_schema["properties"]["timeout_ms"]["minimum"],
         1
     );
-    assert_eq!(
-        run_bash.input_schema["properties"]["repeat"]["maximum"],
-        1000
-    );
-    assert_eq!(
-        run_bash.input_schema["properties"]["until"]["maxProperties"],
-        1
-    );
+    assert!(run_bash.input_schema["properties"].get("repeat").is_none());
+    assert!(run_bash.input_schema["properties"].get("until").is_none());
 
     let compact = tools
         .iter()

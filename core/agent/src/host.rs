@@ -1638,7 +1638,6 @@ pub fn running_shell_job_exit_topic_event(update: &crate::ShellJobExitUpdate) ->
         "kind": "bash",
         "command": update.command,
         "mode": update.kind,
-        "repeat": null,
         "timeout_ms": null,
     },
     "active": false,
@@ -1723,13 +1722,11 @@ fn action_kind_topic_payload(kind: &CoreActionKind) -> Value {
         CoreActionKind::Bash {
             command,
             mode,
-            repeat,
             timeout_ms,
         } => json!({
             "kind": "bash",
             "command": command,
             "mode": mode,
-            "repeat": repeat,
             "timeout_ms": timeout_ms,
         }),
         CoreActionKind::ShellJob { job_id } => json!({
@@ -1772,7 +1769,6 @@ fn action_kind_from_topic_payload(value: &Value, fallback_action: &str) -> CoreA
         "bash" => CoreActionKind::Bash {
             command: value["command"].as_str().unwrap_or_default().to_string(),
             mode: value["mode"].as_str().unwrap_or("normal").to_string(),
-            repeat: serde_json::from_value(value["repeat"].clone()).unwrap_or(None),
             timeout_ms: value["timeout_ms"].as_i64(),
         },
         "shell_job" => CoreActionKind::ShellJob {

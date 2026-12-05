@@ -53,7 +53,6 @@ fn notification_events_are_protocol_independent_core_data() {
                 kind: CoreActionKind::Bash {
                     command: "pwd".to_string(),
                     mode: "normal".to_string(),
-                    repeat: None,
                     timeout_ms: Some(5000),
                 },
                 active: true,
@@ -125,9 +124,9 @@ fn grouped_actions_emit_each_action_without_intent_metadata() {
 fn run_bash_notifications_publish_effective_wait_budgets() {
     let suite = ResponseProtocolKind::Json.suite();
     let envelope = suite.parse(
-        r#"{"working_still_action":[{"run_bash":{"cmd":"sleep 10"}},{"run_bash":{"cmd":"true","repeat":20,"interval_ms":1000,"until":{"file_exists":"done"}}},{"run_bash":{"cmd":"long-task","background":true}}]}"#,
+        r#"{"working_still_action":[{"run_bash":{"cmd":"sleep 10"}},{"run_bash":{"cmd":"printf b","timeout_ms":25000}},{"run_bash":{"cmd":"long-task","background":true}}]}"#,
         &crate::capability::CapabilityRegistry::builtin_for_host(
-            crate::capability::CapabilityHostProfile::with_local_command_execution(),
+            crate::CapabilityHostProfile::with_local_command_execution(),
         ),
     );
     let events = notifications_from_envelope(&envelope);
@@ -137,19 +136,10 @@ fn run_bash_notifications_publish_effective_wait_budgets() {
             CoreNotification::Action {
                 kind:
                     CoreActionKind::Bash {
-                        mode,
-                        timeout_ms,
-                        repeat,
-                        ..
+                        mode, timeout_ms, ..
                     },
                 ..
-            } => Some((
-                mode.as_str(),
-                *timeout_ms,
-                repeat
-                    .as_ref()
-                    .map(|repeat| (repeat.max_attempts, repeat.interval_ms)),
-            )),
+            } => Some((mode.as_str(), *timeout_ms)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -157,20 +147,20 @@ fn run_bash_notifications_publish_effective_wait_budgets() {
     assert_eq!(
         bash_kinds,
         vec![
-            ("normal", Some(5000), None),
-            ("repeat", None, Some((20, 1000))),
-            ("background", None, None),
+            ("normal", Some(5000)),
+            ("normal", Some(25000)),
+            ("background", None),
         ]
     );
 }
 
 #[test]
-fn run_powershell_notification_is_an_active_local_command_with_repeat_metadata() {
+fn run_powershell_notification_is_an_active_local_command() {
     let suite = ResponseProtocolKind::Json.suite();
     let envelope = suite.parse(
-        r#"{"working_still_action":[{"run_powershell":{"cmd":"$null = 1","repeat":160,"interval_ms":750,"until":{"command":"if (Test-Path done) { exit 0 } else { exit 1 }"}}}]}"#,
+        r#"{"working_still_action":[{"run_powershell":{"cmd":"Get-ChildItem","timeout_ms":9000}}]}"#,
         &crate::capability::CapabilityRegistry::builtin_for_host(
-            crate::capability::CapabilityHostProfile::windows_with_local_command_execution(),
+            crate::CapabilityHostProfile::windows_with_local_command_execution(),
         ),
     );
     let events = notifications_from_envelope(&envelope);
@@ -184,17 +174,13 @@ fn run_powershell_notification_is_an_active_local_command_with_repeat_metadata()
                     CoreActionKind::Bash {
                         command,
                         mode,
-                        repeat: Some(repeat),
+                        timeout_ms: Some(9000),
                         ..
                     },
                 ..
             } if action == "run_powershell"
-                && command == "$null = 1"
-                && mode == "repeat"
-                && repeat.max_attempts == 160
-                && repeat.interval_ms == 750
-                && repeat.until.as_ref().and_then(|until| until.get("command")).and_then(|command| command.as_str())
-                    == Some("if (Test-Path done) { exit 0 } else { exit 1 }")
+                && command == "Get-ChildItem"
+                && mode == "normal"
         )
     }));
 }

@@ -629,7 +629,7 @@ impl ModelClient for SupplementModelDispatchTimeoutModel {
         self.prompts.push(prompt.to_string());
         if self.prompts.len() == 1 {
             return Ok(llm(
-                r#"{"free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"cmd":"sleep 3","repeat":50,"interval_ms":10,"until":{"exit_code":1}}}]}"#,
+                r#"{"free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"cmd":"sleep 3","timeout_ms":10000}}]}"#,
                 1_000,
                 false,
             ));
@@ -2791,7 +2791,7 @@ fn session_turn_does_not_retry_non_transient_model_api_errors() {
 
 #[cfg(unix)]
 #[test]
-fn session_turn_run_bash_repeat_mode_waits_until_condition_holds() {
+fn session_turn_run_bash_while_loop_waits_until_condition_holds() {
     let dir = tmp_dir("run_bash_poll_session");
     let audit = dir.join("audit.json");
     let flag = dir.join("ci_done.flag");
@@ -2800,45 +2800,47 @@ fn session_turn_run_bash_repeat_mode_waits_until_condition_holds() {
         shell_quote(&flag),
         shell_quote(&flag)
     );
-    let flag_json = serde_json::to_string(&flag.display().to_string()).unwrap();
+
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
     core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
-    struct PollTopicTimingUi {
+    struct WaitTopicTimingUi {
         flag: std::path::PathBuf,
-        saw_poll_before_flag: bool,
+        saw_wait_before_flag: bool,
         events: Vec<CoreTopicEvent>,
     }
-    impl TurnUi for PollTopicTimingUi {
+    impl TurnUi for WaitTopicTimingUi {
         fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
             for event in events {
-                let is_poll = event.as_action().is_some_and(|topic| {
-                    matches!(
-                        topic.kind,
-                        CoreActionKind::Bash {
-                            ref mode,
-                            ..
-                        } if mode == "repeat"
-                    )
+                let is_wait = event.as_action().is_some_and(|topic| {
+                    topic.event == "start"
+                        && matches!(
+                            topic.kind,
+                            CoreActionKind::Bash {
+                                ref command,
+                                ref mode,
+                                ..
+                            } if mode == "normal" && command.contains("while")
+                        )
                 });
-                if is_poll && !self.flag.exists() {
-                    self.saw_poll_before_flag = true;
+                if is_wait && !self.flag.exists() {
+                    self.saw_wait_before_flag = true;
                 }
             }
             self.events.extend_from_slice(events);
         }
     }
-    let mut ui = PollTopicTimingUi {
+    let mut ui = WaitTopicTimingUi {
         flag: flag.clone(),
-        saw_poll_before_flag: false,
+        saw_wait_before_flag: false,
         events: Vec::new(),
     };
     let mut model = ReplayModel::new([
         Ok(llm(
             format!(
-                r#"{{"status":"working","free_talk":"等待 CI 完成。","working_still_action":[{{"run_bash":{{"cmd":{},"background":true}}}},{{"run_bash":{{"cmd":"true","repeat":30,"interval_ms":100,"until":{{"file_exists":{}}}}}}}]}}"#,
+                r#"{{"status":"working","free_talk":"等待 CI 完成。","working_still_action":[{{"run_bash":{{"cmd":{},"background":true}}}},{{"run_bash":{{"cmd":"while [ ! -f {} ]; do sleep 0.1; done","timeout_ms":10000}}}}]}}"#,
                 serde_json::to_string(&bootstrap_command).unwrap(),
-                flag_json
+                shell_quote(&flag)
             ),
             1_000,
             false,
@@ -2869,27 +2871,24 @@ fn session_turn_run_bash_repeat_mode_waits_until_condition_holds() {
 
     assert_eq!(outcome.text, "CI 已完成。");
     assert!(
-        ui.saw_poll_before_flag,
-        "poll action topic should be delivered before polling command finishes"
+        ui.saw_wait_before_flag,
+        "wait action start topic should be delivered before the while loop finishes"
     );
     assert!(
         ui.events.iter().any(|event| {
             event.as_action().is_some_and(|topic| {
                 topic.event == "finish"
                     && topic.status == "completed"
-                    && matches!(topic.kind, CoreActionKind::Bash { ref mode, .. } if mode == "repeat")
+                    && matches!(topic.kind, CoreActionKind::Bash { ref mode, .. } if mode == "normal")
             })
         }),
-        "poll action should emit a finish/completed topic"
+        "wait action should emit a finish/completed topic"
     );
     assert_eq!(model.prompts.len(), 2);
     assert!(model.prompts[1].contains(r#""status":"completed""#));
     assert!(model.prompts[1].contains(r#""exit_code":0"#));
-    assert!(model.prompts[1].contains(r#""repeat_state":"satisfied""#));
-    assert!(model.prompts[1].contains(r#""stop_condition":"file_exists "#));
-    assert!(model.prompts[1].contains(
-        r#""exit_code_semantics":"exit_code belongs to the last cmd attempt, not automatically to the waited task""#
-    ));
+    assert!(flag.exists());
+    assert!(!model.prompts[1].contains("repeat_state"));
 }
 
 #[cfg(unix)]
@@ -3704,7 +3703,7 @@ fn user_supplement_dispatch_timeout_prompt_includes_still_running_work() {
                 2 => {
                     let _ = should_cancel;
                     Ok(llm(
-                        r#"{"free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"cmd":"sleep 3","repeat":50,"interval_ms":10,"until":{"exit_code":1}}}]}"#,
+                        r#"{"free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"cmd":"sleep 3","timeout_ms":10000}}]}"#,
                         1_100,
                         false,
                     ))

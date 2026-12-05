@@ -384,7 +384,7 @@ impl ModelClient for SupplementDispatchTimeoutModel {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             return Ok(LlmResponse {
                 tool_calls: Vec::new(),
-                content: r#"{"status":"working","free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"cmd":"true","repeat":50,"interval_ms":20,"until":{"exit_code":1}}}]}"#.to_string(),
+                content: r#"{"status":"working","free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"cmd":"sleep 3","timeout_ms":10000}}]}"#.to_string(),
                 model_name: "test-model".to_string(),
                 usage: UsageStats {
                     llm_calls: 1,
@@ -408,7 +408,7 @@ impl ModelClient for SupplementDispatchTimeoutModel {
             content: if has_dispatch_timeout {
                 r#"{"status":"ALL_FINISHED","final_answer":"WORKER_DISPATCH_TIMEOUT_OK"}"#
             } else {
-                r#"{"status":"working","free_talk":"continue.","working_still_action":[{"run_bash":{"cmd":"true","repeat":50,"interval_ms":20,"until":{"exit_code":1}}}]}"#
+                r#"{"status":"working","free_talk":"continue.","working_still_action":[{"run_bash":{"cmd":"sleep 3","timeout_ms":10000}}]}"#
             }
             .to_string(),
             model_name: "test-model".to_string(),

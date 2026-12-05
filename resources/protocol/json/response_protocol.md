@@ -58,10 +58,8 @@ Examples below are format examples ONLY:
     ],
     {
       "run_bash": {
-        "cmd": "true",
-        "repeat": 60,
-        "interval_ms": 10000,
-        "until": { "file_exists": "/tmp/job.done" }
+        "cmd": "while [ ! -f /tmp/job.done ]; do sleep 5; done",
+        "timeout_ms": 600000
       }
     }
   ]

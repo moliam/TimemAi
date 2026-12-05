@@ -7,7 +7,7 @@ summary: Run local shell commands.
 description: |
   RUNTIME's local command environment is ({{RUN_BASH_HOST_ENVIRONMENT}}).
   `run_bash` runs a shell command on the local machine and captures its result.
-  It supports normal, background, and repeat execution. Bash is a
+  It supports normal and background execution. Bash is a
   powerful action through which you can execute programs in the user's system
   environment. However, prefer `readfile` over shell commands when reading text
   files.
@@ -17,18 +17,10 @@ description: |
   retains its end by default, which is useful for compiler and test summaries.
   Set `tail_out=false` to retain its beginning.
   Accomplish your goals by intelligently choosing and organizing your commands.
-  Revert tmp changes in the user's environment in a timely manner. Prefer to
-  transform long sleeps into `repeat` with a structured `until` condition
-  (polling) or `while` loops with short sleeps that can return as soon as the
-  work is done. `repeat` re-runs `cmd` at most that many times with
-  `interval_ms` between attempts and stops as soon as `until` is satisfied;
-  without `until` it runs `cmd` exactly `repeat` times. Keep the repeated
-  command small, idempotent and read-only when you only wait for external
-  state: the check is the `until` condition, so `cmd` can stay a no-op such
-  as `true`. `timeout_ms` is the per-attempt wait budget in repeat mode. The
-  repeat result reports `attempts`, `elapsed_ms`, the last attempt's
-  `exit_code`/output, and the observed condition value; `exit_code` is not
-  automatically the exit code of the task being waited on.
+  Revert tmp changes in the user's environment in a timely manner. Use loops,
+  waits and sleeps smartly (for example `while` loops with short sleeps that
+  return as soon as the work is done, instead of one long blocking sleep) to
+  keep the runtime efficient.
   For long local work that should keep running across interaction rounds, use
   background=true. Runtime-managed jobs are cleaned up on cancellation or
   shutdown where the host platform permits; prefer background=true rather than
@@ -45,16 +37,10 @@ description: |
   place real `sleep N` (N>=30) or a trailing `&` outside quotes. If a
   legitimate command is rejected by the scan, restructure it (quote the data
   part) rather than trying obfuscation.
-  For the call itself: for a normal or background command provide cmd (or its
-  alias `command`); for repeat mode provide cmd together with repeat,
-  interval_ms and an optional until object, and keep background false or
-  absent. `until` holds exactly one condition: exit_code, file_exists,
-  file_absent, process_exited, output_contains, or command (a read-only shell
-  check whose exit code 0 means satisfied).
-  Normal, repeat, and background execution use the standard structured
-  result with lifecycle `status`, `exit_code`, and stdout/stderr. In repeat
-  mode, `exit_code` belongs to the last `cmd` attempt, not automatically to the
-  task being waited on; read the reported observed condition instead. Timem's
+  For the call itself: provide cmd (or its alias `command`); timeout_ms,
+  background, and tail_out are optional.
+  Normal and background execution use the standard structured result with
+  lifecycle `status`, `exit_code`, and stdout/stderr. Timem's
   shared result gate bounds only the model-visible evidence according to
   tail_out. Background
   returns `pid=..., now keeps running in background`.
@@ -72,47 +58,17 @@ input_schema: |
     "type": "object",
     "additionalProperties": false,
     "properties": {
-      "cmd": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Non-empty shell command. In normal/background mode it runs once; in repeat mode it is re-run up to `repeat` times."},
+      "cmd": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Non-empty shell command for normal or background mode."},
       "command": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Alias for cmd. Provide either cmd or command; if both are present their values must match."},
-      "timeout_ms": {"type": "integer", "minimum": 1, "description": "Per-execution wait budget in milliseconds (normal mode default: 5000; repeat mode default: 5000 per attempt). It is not a kill deadline."},
-      "repeat": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of times to run cmd. Requires interval_ms. Stops early when `until` is satisfied."},
-      "interval_ms": {"type": "integer", "minimum": 1, "description": "Delay between repeat attempts in milliseconds. Required with repeat; invalid without repeat."},
-      "until": {"type": "object", "minProperties": 1, "maxProperties": 1, "additionalProperties": false, "description": "Stop condition evaluated after each attempt. Exactly one key. Omit it to run cmd exactly `repeat` times.", "properties": {
-        "exit_code": {"type": "integer", "description": "Satisfied when the attempt exited with this code."},
-        "file_exists": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Satisfied when this path exists."},
-        "file_absent": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Satisfied when this path does not exist."},
-        "process_exited": {"type": "integer", "minimum": 1, "description": "Satisfied when this process id no longer exists."},
-        "output_contains": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Satisfied when the attempt's combined stdout/stderr contains this text."},
-        "command": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Read-only shell check evaluated after the attempt. Satisfied when it exits with code 0. It runs in its own shell and cannot see the attempt's shell variables."}
-      }},
+      "timeout_ms": {"type": "integer", "minimum": 1, "description": "Normal command wait budget in milliseconds. Default: 5000. It is not a kill deadline."},
       "background": {"type": "boolean", "description": "When true, runtime continues interaction without blocking on the action, returning a pid for future reference. Use it for persistent long-running commands that should keep running across interaction rounds."},
       "tail_out": {"type": "boolean", "description": "Controls which side of oversized output is retained. True retains the ending; false retains the beginning. Default: true. Truncation facts are reported in runtime metadata, not inserted into stdout or stderr."},
       "edit": {"description": "IMPORTANT! Declare the absolute paths of every file this command creates, modifies, or deletes. Accept a single path string or an array of path strings. Not needed for read-only commands. VERY IMPORTANT and necessary for audit: don't cheat!", "oneOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "pattern": "\\S"}}]}
     },
-    "x-required-any": [["cmd", "command"]],
-    "allOf": [
-      {"if": {"required": ["repeat"]}, "then": {"required": ["interval_ms"]}},
-      {"if": {"required": ["interval_ms"]}, "then": {"required": ["repeat"]}}
-    ]
+    "x-required-any": [["cmd", "command"]]
   }
 example_json: |
   [
-    {
-      "run_bash": {
-        "cmd": "true",
-        "repeat": 30,
-        "interval_ms": 2000,
-        "until": {"file_exists": "/tmp/done.flag"}
-      }
-    },
-    {
-      "run_bash": {
-        "cmd": "./job.sh",
-        "repeat": 3,
-        "interval_ms": 5000,
-        "until": {"exit_code": 0}
-      }
-    },
     {
       "run_bash": {
         "cmd": "sed -i 's/3.0/3.1/' /tmp/demo/version.txt && rm /tmp/demo/config.old",

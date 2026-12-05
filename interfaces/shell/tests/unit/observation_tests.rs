@@ -24,6 +24,54 @@ fn action_topic(action: &str, kind: CoreActionKind, active: bool) -> CoreTopicEv
     action_topic_with_status(action, kind, active, "start", "running")
 }
 
+/// Historical repeat-mode topic as the pre-removal Host published it: the
+/// attempt contract lives only in the raw model input.
+fn legacy_repeat_topic(
+    command: &str,
+    repeat: u64,
+    interval_ms: u64,
+    until: serde_json::Value,
+    active: bool,
+) -> CoreTopicEvent {
+    legacy_repeat_topic_at(command, repeat, interval_ms, until, active, "start")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn legacy_repeat_topic_at(
+    command: &str,
+    repeat: u64,
+    interval_ms: u64,
+    until: serde_json::Value,
+    active: bool,
+    event: &str,
+) -> CoreTopicEvent {
+    let kind = CoreActionKind::Bash {
+        command: command.to_string(),
+        mode: "repeat".to_string(),
+        timeout_ms: None,
+    };
+    CoreTopicEvent::new(
+        "session_test",
+        CoreTopic::new(CORE_TOPIC_ACTION, json!({ "name": CORE_TOPIC_ACTION })),
+        CoreSessionState::Running,
+        json!({
+            "action": "run_bash",
+            "input": {
+                "cmd": command,
+                "repeat": repeat,
+                "interval_ms": interval_ms,
+                "until": until,
+            },
+            "kind": kind,
+            "active": active,
+            "event": event,
+            "status": "running",
+            "pid": null,
+            "memory_activity": CoreMemoryActivity::None,
+        }),
+    )
+}
+
 fn action_topic_with_status(
     action: &str,
     kind: CoreActionKind,
@@ -71,20 +119,6 @@ fn bash_kind(command: &str) -> CoreActionKind {
     CoreActionKind::Bash {
         command: command.to_string(),
         mode: "normal".to_string(),
-        repeat: None,
-        timeout_ms: None,
-    }
-}
-
-fn repeat_bash_kind(command: &str) -> CoreActionKind {
-    CoreActionKind::Bash {
-        command: command.to_string(),
-        mode: "repeat".to_string(),
-        repeat: Some(timem_in_process::agent_api::CoreRepeatSpec {
-            max_attempts: 12,
-            interval_ms: 5000,
-            until: Some(json!({"exit_code": 0})),
-        }),
         timeout_ms: None,
     }
 }
@@ -431,10 +465,12 @@ fn model_response_maps_run_bash_to_user_facing_bash() {
 }
 
 #[test]
-fn model_response_maps_polling_run_bash_to_running_before_execution_starts() {
-    let events = observation_events_from_core_topic_events(&[action_topic(
-        "run_bash",
-        repeat_bash_kind("gh run list --branch main"),
+fn model_response_maps_historical_repeat_run_bash_to_running_before_execution_starts() {
+    let events = observation_events_from_core_topic_events(&[legacy_repeat_topic(
+        "gh run list --branch main",
+        12,
+        5000,
+        json!({"exit_code": 0}),
         true,
     )]);
     assert_eq!(
@@ -446,19 +482,29 @@ fn model_response_maps_polling_run_bash_to_running_before_execution_starts() {
 }
 
 #[test]
-fn polling_execution_start_renders_active_countdown_without_duplicate_row() {
-    let kind = repeat_bash_kind("test -f /tmp/timem_poll_demo");
+fn historical_repeat_execution_start_renders_active_countdown_without_duplicate_row() {
     let mut panel = ObservationPanel::new(8, 80);
-    panel.apply_all(observation_events_from_core_topic_events(&[action_topic(
-        "run_bash",
-        kind.clone(),
-        true,
-    )]));
+    panel.apply_all(observation_events_from_core_topic_events(&[
+        legacy_repeat_topic(
+            "test -f /tmp/timem_poll_demo",
+            12,
+            5000,
+            json!({"exit_code": 0}),
+            true,
+        ),
+    ]));
     let before = strip_ansi(&render_observation_panel_at(&panel, 0));
     assert!(!before.contains("⏱"), "{before}");
 
     panel.apply_all(observation_events_from_core_topic_events(&[
-        action_topic_with_status("run_bash", kind, true, "execution_start", "running"),
+        legacy_repeat_topic_at(
+            "test -f /tmp/timem_poll_demo",
+            12,
+            5000,
+            json!({"exit_code": 0}),
+            true,
+            "execution_start",
+        ),
     ]));
     let after = strip_ansi(&render_observation_panel_at(&panel, 0));
     assert!(after.contains("⏱"), "{after}");
@@ -497,7 +543,6 @@ fn background_exit_updates_the_same_action_id_after_the_running_label_changed() 
     let kind = CoreActionKind::Bash {
         command: "sleep 0.1".to_string(),
         mode: "background".to_string(),
-        repeat: None,
         timeout_ms: None,
     };
     let with_id = |mut event: CoreTopicEvent, status: &str| {
@@ -541,7 +586,6 @@ fn background_action_and_exit_status_render_user_facing_state() {
     let background_kind = CoreActionKind::Bash {
         command: "sleep 30".to_string(),
         mode: "background".to_string(),
-        repeat: None,
         timeout_ms: None,
     };
     let background = observation_events_from_core_topic_events(&[action_topic_with_status(
@@ -566,7 +610,6 @@ fn background_action_and_exit_status_render_user_facing_state() {
         CoreActionKind::Bash {
             command: "sleep 30".to_string(),
             mode: "background".to_string(),
-            repeat: None,
             timeout_ms: None,
         },
         false,
@@ -584,7 +627,6 @@ fn timed_out_bash_finish_renders_still_running_pid() {
     let kind = CoreActionKind::Bash {
         command: "sleep 18".to_string(),
         mode: "normal".to_string(),
-        repeat: None,
         timeout_ms: Some(10000),
     };
     let start =
@@ -1064,10 +1106,9 @@ fn action_timer_created_for_bash_with_timeout() {
     let kind = CoreActionKind::Bash {
         command: "sleep 10".to_string(),
         mode: "normal".to_string(),
-        repeat: None,
         timeout_ms: Some(10000),
     };
-    let (text, timer) = action_detail_for_shell(&kind);
+    let (text, timer) = action_detail_for_shell(&kind, None);
     assert_eq!(text, "`sleep 10`");
     assert!(timer.is_some());
     let t = timer.unwrap();
@@ -1076,28 +1117,29 @@ fn action_timer_created_for_bash_with_timeout() {
 }
 
 #[test]
-fn action_timer_created_for_repeat_bash() {
+fn action_timer_created_for_historical_repeat_bash_from_raw_input() {
     let kind = CoreActionKind::Bash {
         command: "check_status".to_string(),
         mode: "repeat".to_string(),
-        repeat: Some(timem_in_process::agent_api::CoreRepeatSpec {
-            max_attempts: 12,
-            interval_ms: 5000,
-            until: None,
-        }),
         timeout_ms: None,
     };
-    let (text, timer) = action_detail_for_shell(&kind);
+    let input = json!({"cmd": "check_status", "repeat": 12, "interval_ms": 5000});
+    let (text, timer) = action_detail_for_shell(&kind, input.as_object());
     assert_eq!(text, "`check_status`");
-    let t = timer.expect("repeat bash gets a countdown timer");
+    let t = timer.expect("historical repeat bash gets a countdown timer");
     assert_eq!(t.timeout_ms, None);
     assert_eq!(t.repeat_attempts, Some((12, 5000)));
+
+    // Without the raw input (current Hosts never publish repeat) there is no
+    // countdown: the mode string alone must not resurrect the contract.
+    let (_, timer) = action_detail_for_shell(&kind, None);
+    assert!(timer.is_none());
 }
 
 #[test]
 fn no_timer_for_bash_without_timeout() {
     let kind = bash_kind("echo hello");
-    let (text, timer) = action_detail_for_shell(&kind);
+    let (text, timer) = action_detail_for_shell(&kind, None);
     assert_eq!(text, "`echo hello`");
     assert!(timer.is_none());
 }

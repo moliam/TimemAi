@@ -274,10 +274,10 @@ fn diverse_confusing_json_responses_keep_strict_execution_boundary() {
             vec!["memmgr"],
         ),
         (
-            "repeat bash action",
+            "while-loop bash action",
             json!({
                 "free_talk": "waiting",
-                "working_still_action": {"run_bash": {"cmd": "true", "repeat": 15, "interval_ms": 1000, "until": {"file_exists": "/tmp/timem_marker"}}}
+                "working_still_action": {"run_bash": {"cmd": "while [ ! -f /tmp/timem_marker ]; do sleep 1; done", "timeout_ms": 60000}}
             }),
             vec!["run_bash"],
         ),

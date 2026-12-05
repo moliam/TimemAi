@@ -206,7 +206,7 @@ pub use negotiation::{
     negotiate_interaction_outcome, NegotiationOutcome,
 };
 use notification::CoreNotification;
-pub use notification::{CoreActionKind, CoreMemoryActivity, CoreRepeatSpec};
+pub use notification::{CoreActionKind, CoreMemoryActivity};
 pub use profiler::{
     collect_storage_profile, profile_cache_hit_percent_tenths, profile_wait_per_1k_output,
     runtime_profile_report, ModelProfile, ModelProfileReport, RuntimeProfileReport,
@@ -737,7 +737,6 @@ pub(crate) enum PendingApprovedAction {
         command: String,
         background: bool,
         timeout_ms: i64,
-        repeat: Option<shell_exec::RepeatSpec>,
         session_id: String,
         turn_id: String,
         tool_call_id: String,
@@ -749,19 +748,6 @@ pub(crate) enum PendingApprovedAction {
         repo: SessionToolRepo,
         draft_path: PathBuf,
     },
-}
-
-/// Audit/projection form of an `until` condition: the same single-key object
-/// the model provided, so approval logs and UI show the original contract.
-fn until_input_json(until: &shell_exec::UntilCondition) -> Value {
-    match until {
-        shell_exec::UntilCondition::ExitCode(code) => json!({"exit_code": code}),
-        shell_exec::UntilCondition::FileExists(path) => json!({"file_exists": path}),
-        shell_exec::UntilCondition::FileAbsent(path) => json!({"file_absent": path}),
-        shell_exec::UntilCondition::ProcessExited(pid) => json!({"process_exited": pid}),
-        shell_exec::UntilCondition::OutputContains(text) => json!({"output_contains": text}),
-        shell_exec::UntilCondition::Command(command) => json!({"command": command}),
-    }
 }
 
 impl PendingApprovedAction {
@@ -784,7 +770,6 @@ impl PendingApprovedAction {
                 command,
                 background,
                 timeout_ms,
-                repeat,
                 session_id,
                 turn_id,
                 tool_call_id,
@@ -795,9 +780,6 @@ impl PendingApprovedAction {
                 "cmd": command,
                 "background": background,
                 "timeout_ms": timeout_ms,
-                "repeat": repeat.as_ref().map(|repeat| repeat.max_attempts),
-                "interval_ms": repeat.as_ref().map(|repeat| repeat.interval_ms),
-                "until": repeat.as_ref().and_then(|repeat| repeat.until.as_ref().map(until_input_json)),
                 "session_id": session_id,
                 "turn_id": turn_id,
                 "tool_call_id": tool_call_id,
@@ -6021,7 +6003,6 @@ impl AgentCore {
                     command,
                     background,
                     timeout_ms,
-                    repeat,
                     session_id,
                     turn_id,
                     tool_call_id,
@@ -6033,7 +6014,6 @@ impl AgentCore {
                     cwd,
                     *background,
                     *timeout_ms,
-                    repeat.clone(),
                     session_id,
                     turn_id,
                     tool_call_id,
@@ -8061,7 +8041,6 @@ Runtime tool_call ids:",
                     command,
                     background,
                     timeout_ms,
-                    repeat,
                     session_id,
                     turn_id,
                     tool_call_id,
@@ -8076,7 +8055,6 @@ Runtime tool_call ids:",
                         cwd,
                         *background,
                         *timeout_ms,
-                        repeat.clone(),
                         session_id,
                         turn_id,
                         tool_call_id,
@@ -8131,12 +8109,6 @@ Runtime tool_call ids:",
                     return (idx, action_for_audit, not_executed(reason), None);
                 }
             };
-            let repeat = match shell_exec::RepeatSpec::from_action(&action) {
-                Ok(repeat) => repeat,
-                Err(reason) => {
-                    return (idx, action_for_audit, not_executed(reason), None);
-                }
-            };
             let mut should_cancel = || cancel_requested.load(Ordering::SeqCst);
             let mut runtime = CancelOnlyActionRuntime::new(&mut should_cancel);
             let result = shell_exec::execute_run_bash_with_tail(
@@ -8144,7 +8116,6 @@ Runtime tool_call ids:",
                 &cwd,
                 action.background(),
                 action.timeout_ms_i64(5_000),
-                repeat,
                 action.input_list("edit"),
                 BashApprovalMode::Approve,
                 &shell_jobs,

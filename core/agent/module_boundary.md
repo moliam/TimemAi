@@ -220,9 +220,8 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   cause a native in-process fault must use process isolation rather than relying
   on panic recovery.
 - Foreground `run_bash` action timing and lifecycle topics. Core publishes the
-  effective wait budgets used by execution, including the per-attempt default
-  when the model omits `timeout_ms`, and the repeat projection (`repeat`,
-  `interval_ms`, `until`) for repeat-mode actions. The action
+  effective wait budgets used by execution, including the default when the
+  model omits `timeout_ms`. The action
   lifecycle uses `event: "start"` for proposal/approval visibility,
   `event: "execution_start"` when foreground execution handling begins, and
   the terminal finish event for settlement. Hosts must start countdown UI from
