@@ -2836,6 +2836,7 @@ mod tests {
         let native_request = agent_core::ModelInteractionRequest {
             rendered_prompt: "second prompt".to_string(),
             images: Vec::new(),
+            images_delta_id: None,
             static_tool_count: 1,
             tools: vec![
                 agent_core::ToolDefinition {
@@ -2946,6 +2947,7 @@ mod tests {
         let request = agent_core::ModelInteractionRequest {
             rendered_prompt: "rendered prompt before native messages".to_string(),
             images: Vec::new(),
+            images_delta_id: None,
             static_tool_count: 0,
             tools: Vec::new(),
             native_exchanges: vec![

@@ -1421,6 +1421,7 @@ fn zhipu_native_stream_tool_roundtrip_over_real_http() {
             rendered_prompt: "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nread fixture"
                 .into(),
             images: vec![],
+            images_delta_id: None,
             static_tool_count: 1,
             tools: vec![ToolDefinition {
                 name: "readfile".into(),

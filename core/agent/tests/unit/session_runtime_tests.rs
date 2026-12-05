@@ -3650,6 +3650,168 @@ fn user_supplement_model_dispatch_timeout_interrupts_wait_and_builds_stateful_pr
 
 #[cfg(unix)]
 #[test]
+fn turn_images_anchor_to_the_input_delta_on_every_round() {
+    // Regression (user feedback, session nkm3jo): a 28-round turn re-appended
+    // the one screenshot as a trailing image-only user message on every round,
+    // so the model re-acknowledged "a new screenshot" in each round. Every
+    // round must anchor the images to the turn's input delta, the anchor must
+    // be the delta that carries the user's text, and the wire payload must
+    // carry the image exactly once inside that user message.
+    #[derive(Default)]
+    struct ImageAnchorUi {
+        rounds: Vec<(u32, Option<String>, usize, usize)>,
+    }
+    impl TurnUi for ImageAnchorUi {
+        fn on_model_api_request(
+            &mut self,
+            round: u32,
+            request: &crate::ModelInteractionRequest,
+            api_payload: &serde_json::Value,
+        ) {
+            let messages = api_payload["messages"].as_array().expect("messages");
+            let image_messages = messages
+                .iter()
+                .filter(|message| {
+                    message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
+                })
+                .count();
+            let image_parts = messages
+                .iter()
+                .filter_map(|message| message["content"].as_array())
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter(|part| part["type"] == "image_url")
+                        .count()
+                })
+                .sum::<usize>();
+            self.rounds.push((
+                round,
+                request.images_delta_id.clone(),
+                image_messages,
+                image_parts,
+            ));
+        }
+    }
+    struct TwoToolRoundsModel {
+        prompts: Vec<String>,
+    }
+    impl ModelClient for TwoToolRoundsModel {
+        fn call_model(
+            &mut self,
+            _config: &ModelServiceConfig,
+            prompt: &str,
+            _audit_file: &std::path::Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            let _ = _should_cancel;
+            self.prompts.push(prompt.to_string());
+            Ok(match self.prompts.len() {
+                1 => llm(
+                    r#"{"free_talk":"先看第一处。","working_still_action":[{"run_bash":{"cmd":"printf one"}}]}"#,
+                    1_000,
+                    false,
+                ),
+                2 => llm(
+                    r#"{"free_talk":"再看第二处。","working_still_action":[{"run_bash":{"cmd":"printf two"}}]}"#,
+                    1_100,
+                    false,
+                ),
+                _ => llm(
+                    r#"{"status":"ALL_FINISHED","final_answer":"两处都看完了。"}"#,
+                    1_200,
+                    false,
+                ),
+            })
+        }
+    }
+    let dir = tmp_dir("turn_images_anchor");
+    let audit = dir.join("audit.json");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let mut config = test_config();
+    let mut ui = ImageAnchorUi::default();
+    let mut model = TwoToolRoundsModel {
+        prompts: Vec::new(),
+    };
+    let images = vec![crate::ModelImagePart::new("image/png", "QUJD")];
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "看看这张截图里的两处重复",
+            session: "test_session",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &images,
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.text, "两处都看完了。");
+    assert_eq!(model.prompts.len(), 3, "three model rounds");
+
+    let anchors: Vec<_> = ui
+        .rounds
+        .iter()
+        .map(|(_, anchor, _, _)| anchor.clone())
+        .collect();
+    let anchor = anchors[0]
+        .clone()
+        .expect("first round must know the turn's input delta");
+    assert!(
+        anchors
+            .iter()
+            .all(|item| item.as_deref() == Some(anchor.as_str())),
+        "every round must anchor to the same input delta: {anchors:?}"
+    );
+    // The anchor is the delta that carries the user's text in the prompt.
+    let first_prompt = &model.prompts[0];
+    let delta_open = format!("[BEGIN DELTA delta_id: {anchor}");
+    let delta_pos = first_prompt
+        .find(&delta_open)
+        .unwrap_or_else(|| panic!("anchor delta must exist in the prompt: {first_prompt}"));
+    let user_pos = first_prompt[delta_pos..]
+        .find("## USER")
+        .map(|offset| delta_pos + offset)
+        .expect("anchor delta must carry the user block");
+    let question_pos = first_prompt
+        .find("看看这张截图里的两处重复")
+        .expect("user question in prompt");
+    assert!(user_pos < question_pos, "{first_prompt}");
+    // The anchor is a real delta of this turn (the first flushed one), never a
+    // later tool-exchange delta: the exchange deltas of this turn come after
+    // the user question in the second prompt.
+    let second_prompt = &model.prompts[1];
+    let question_in_second = second_prompt.find("看看这张截图里的两处重复").unwrap();
+    let anchor_in_second = second_prompt
+        .find(&delta_open)
+        .expect("anchor delta persists in round two");
+    assert!(anchor_in_second < question_in_second);
+    assert!(
+        second_prompt[question_in_second..].contains("printf one"),
+        "tool exchange follows the anchored user block"
+    );
+
+    // Wire: exactly one message carries the image and it is never a trailing
+    // image-only message after the tool exchange.
+    for (round, _, image_messages, image_parts) in &ui.rounds {
+        assert_eq!(*image_messages, 1, "round {round}: one image message");
+        assert_eq!(*image_parts, 1, "round {round}: one image part");
+    }
+    let last_payload_round = ui.rounds.last().unwrap().0;
+    assert_eq!(last_payload_round, 3);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
 fn user_supplement_dispatch_timeout_prompt_includes_still_running_work() {
     struct BackgroundThenDispatchUi {
         model_request_count: u32,

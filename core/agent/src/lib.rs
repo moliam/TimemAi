@@ -2264,6 +2264,12 @@ pub struct AgentCore {
     #[cfg(test)]
     process_scope_snapshot_override: Option<os::ProcessAggregateScopeSnapshot>,
     current_action_user_question: String,
+    /// Delta id of the current turn's input block: set by the first
+    /// `flush_pending_prompt_components` after `begin_turn`. The turn's
+    /// images anchor to that block on every round so they never look like a
+    /// new trailing user message (see `ModelInteractionRequest::images_delta_id`).
+    turn_input_delta_id: Option<String>,
+    pending_turn_input_delta: bool,
     last_notifications: Vec<CoreNotification>,
     /// Last accepted work-instruction block: re-injected right after a
     /// compaction so the remainder of the turn keeps the project-level
@@ -2436,6 +2442,8 @@ impl AgentCore {
             #[cfg(test)]
             process_scope_snapshot_override: None,
             current_action_user_question: String::new(),
+            turn_input_delta_id: None,
+            pending_turn_input_delta: false,
             last_notifications: Vec::new(),
             last_work_instruction_context: None,
             last_session_work_file_context: None,
@@ -2537,6 +2545,7 @@ impl AgentCore {
         ModelInteractionRequest {
             rendered_prompt: rendered_prompt.into(),
             images: Vec::new(),
+            images_delta_id: None,
             static_tool_count,
             tools,
             native_exchanges: self.native_exchange_request_view(),
@@ -2550,6 +2559,13 @@ impl AgentCore {
             },
             critical_reasoning: self.reasoning_critical(),
         }
+    }
+
+    /// Delta id of the current turn's input block once it has been flushed
+    /// into a delta (the first model request of the turn does that); `None`
+    /// before that or when the turn produced no textual input block.
+    pub fn turn_input_delta_id(&self) -> Option<&str> {
+        self.turn_input_delta_id.as_deref()
     }
 
     pub fn reasoning_critical(&self) -> bool {
@@ -4450,6 +4466,8 @@ impl AgentCore {
         let action_turn_id = unique_id("action_turn");
         self.current_action_turn_id = Some(action_turn_id.clone());
         self.current_action_user_question = user_input.trim().to_string();
+        self.turn_input_delta_id = None;
+        self.pending_turn_input_delta = true;
         self.action_audit.begin_turn(
             &action_turn_id,
             now_ms(),
@@ -7121,6 +7139,18 @@ Runtime tool_call ids:",
         let delta_sequence = self.next_delta_sequence;
         self.next_delta_sequence = self.next_delta_sequence.saturating_add(1);
         let delta_id = format!("pd_{delta_sequence}");
+        if self.pending_turn_input_delta {
+            // Only a delta that carries the user's own text (the `## USER`
+            // block) may anchor the turn's images; a runtime-note-only delta
+            // must not, otherwise the images would land in a RUNTIME block.
+            if components
+                .iter()
+                .any(|component| component.role == PromptComponentRole::User)
+            {
+                self.pending_turn_input_delta = false;
+                self.turn_input_delta_id = Some(delta_id.clone());
+            }
+        }
         let chunks = components
             .into_iter()
             .flat_map(|component| {

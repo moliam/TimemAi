@@ -660,6 +660,13 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     core.build_model_request_prompt_with_runtime(prompt, &mut action_runtime);
                 let mut interaction_request = core.model_interaction_request(prompt);
                 interaction_request.images = request.images.to_vec();
+                // Every round anchors the turn's images to the turn's input
+                // block; a trailing image-only user message per round made the
+                // model re-acknowledge "a new screenshot" in every round.
+                interaction_request.images_delta_id = core
+                    .turn_input_delta_id()
+                    .map(str::to_string)
+                    .filter(|_| !interaction_request.images.is_empty());
                 let reasoning_upgrade =
                     apply_higher_than_h0_trailer(config, &mut interaction_request);
                 let api_payload =

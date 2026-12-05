@@ -7,8 +7,8 @@ use crate::response_protocol::KNOWN_PROMPT_BOUNDARIES;
 use crate::tool_schema_renderer::{render_tool_input_schema, ToolSchemaDialect};
 use crate::{
     plan_prompt_cache, redact_value, stable_text_fingerprint, CacheControl, CoreProfile,
-    LlmResponse, ModelImagePart, ModelInteractionRequest, NativeToolCall, PromptBlock,
-    PromptBlockRole, ResponseProtocolKind, ToolDefinition, UsageStats,
+    LlmResponse, ModelInteractionRequest, NativeToolCall, PromptBlock, PromptBlockRole,
+    ResponseProtocolKind, ToolDefinition, UsageStats,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,27 +364,34 @@ pub fn prepare_model_interaction_http_request(
             &mut request.model_request.body,
             config.api_protocol,
             interaction.is_native(),
-            &interaction.images,
+            interaction,
         );
     }
     request
 }
 
-/// Append this turn's images as one trailing user message so provider cache
-/// prefixes (system + earlier history, including tool-result messages) stay
-/// byte-identical across rounds and Anthropic tool_result ordering rules are
-/// never violated. Runs after text/native assembly and only touches the tail.
+/// Place this turn's images inside the user message that carries them.
+///
+/// `interaction.images_delta_id` names the turn's input delta. Anchoring the
+/// image parts to that exact user block keeps every round of the turn byte-
+/// identical up to and including the image (stable provider cache prefix) and,
+/// more importantly, stops presenting the model with a fresh trailing
+/// image-only user message on every round: that read as "the user sent
+/// another screenshot" and made the model re-acknowledge the screenshot in
+/// each round. Without an anchor (inline mode or an unknown delta) the images
+/// fall back to one trailing user message after text/native assembly.
 fn attach_interaction_images(
     body: &mut Value,
     protocol: ApiProtocol,
     is_native: bool,
-    images: &[ModelImagePart],
+    interaction: &ModelInteractionRequest,
 ) {
+    let images = &interaction.images;
     let data_urls = images
         .iter()
         .map(|image| format!("data:{};base64,{}", image.media_type, image.data))
         .collect::<Vec<_>>();
-    let parts = match protocol {
+    let image_parts = match protocol {
         ApiProtocol::OpenAiCompatible => data_urls
             .into_iter()
             .map(|url| json!({"type": "image_url", "image_url": {"url": url}}))
@@ -407,7 +414,13 @@ fn attach_interaction_images(
             })
             .collect::<Vec<_>>(),
     };
-    let image_message = json!({"role": "user", "content": parts});
+    let anchor = interaction.images_delta_id.as_deref();
+    let anchored =
+        anchor.is_some_and(|anchor| anchor_image_parts(body, protocol, anchor, &image_parts));
+    if anchored {
+        return;
+    }
+    let image_message = json!({"role": "user", "content": image_parts});
     match protocol {
         ApiProtocol::OpenAiResponses => {
             let input = body
@@ -461,6 +474,98 @@ fn attach_interaction_images(
                         .unwrap_or_default(),
                 );
             }
+        }
+    }
+}
+
+/// A rendered user block starts with `[BEGIN DELTA delta_id: <id>]` (or the
+/// XML `<prompt_delta id="...">` form); `prompt_delta_id` reads that id.
+fn block_carries_delta(text: &str, delta_id: &str) -> bool {
+    prompt_delta_id(text).is_some_and(|block_delta| block_delta == delta_id)
+}
+
+/// Insert the image parts right after the text of the user item that opens
+/// with the anchored delta. Returns `false` when no item matches so the
+/// caller can fall back to the trailing message.
+fn anchor_image_parts(
+    body: &mut Value,
+    protocol: ApiProtocol,
+    delta_id: &str,
+    image_parts: &[Value],
+) -> bool {
+    match protocol {
+        ApiProtocol::OpenAiCompatible => {
+            let messages = body
+                .as_object_mut()
+                .and_then(|body| body.get_mut("messages"))
+                .and_then(Value::as_array_mut)
+                .expect("chat body must keep a messages array");
+            let Some(message) = messages.iter_mut().find(|message| {
+                message
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| block_carries_delta(text, delta_id))
+            }) else {
+                return false;
+            };
+            let text = message
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut parts = vec![json!({"type": "text", "text": text})];
+            parts.extend(image_parts.iter().cloned());
+            message["content"] = Value::Array(parts);
+            true
+        }
+        ApiProtocol::OpenAiResponses => {
+            let input = body
+                .as_object_mut()
+                .and_then(|body| body.get_mut("input"))
+                .and_then(Value::as_array_mut)
+                .expect("responses body must keep an input array");
+            let item_text = |item: &Value| {
+                item.get("content")
+                    .and_then(Value::as_array)
+                    .and_then(|parts| parts.first())
+                    .and_then(|part| part.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let Some(item) = input
+                .iter_mut()
+                .find(|item| block_carries_delta(&item_text(item), delta_id))
+            else {
+                return false;
+            };
+            item.get_mut("content")
+                .and_then(Value::as_array_mut)
+                .expect("responses user item content array")
+                .extend(image_parts.iter().cloned());
+            true
+        }
+        ApiProtocol::Anthropic => {
+            let messages = body
+                .as_object_mut()
+                .and_then(|body| body.get_mut("messages"))
+                .and_then(Value::as_array_mut)
+                .expect("anthropic body must keep a messages array");
+            for message in messages.iter_mut() {
+                let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                let anchored = content.iter().any(|part| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| block_carries_delta(text, delta_id))
+                });
+                if anchored {
+                    content.extend(image_parts.iter().cloned());
+                    return true;
+                }
+            }
+            false
         }
     }
 }

@@ -584,8 +584,14 @@ OpenAI Chat (`image_url`), OpenAI Responses (`input_image`) and Anthropic
 (`image` base64) request bodies, with Anthropic inline mode merging parts into
 its single user message instead of emitting consecutive user messages.
 `attached_images_append_after_native_history_without_touching_cache_marks`
-keeps image delivery after projected tool results and leaves cache-marked
-deltas untouched. `multimodal_audit_events_redact_image_payloads` keeps base64
+keeps the anchor-less fallback (image delivery after projected tool results,
+cache-marked deltas untouched). `turn_images_anchor_to_the_input_delta_user_
+message_on_every_protocol` and `turn_images_anchor_to_the_input_delta_on_every_
+round` pin the in-turn contract: every round of a turn places the images
+inside the user message that carries the turn's input delta (`images_delta_id`,
+the first flushed delta with a `## USER` block), never as a fresh trailing
+image-only user message — the old per-round trailing message made the model
+re-acknowledge "a new screenshot" in every round. `multimodal_audit_events_redact_image_payloads` keeps base64
 payloads out of audit dumps. Host `turn_image_parts_encodes_images_skips_files_
 and_fails_closed` covers base64 encoding, non-image skipping and oversized or
 unreadable image rejection. Web pasting reuses `clipboardImageFiles`

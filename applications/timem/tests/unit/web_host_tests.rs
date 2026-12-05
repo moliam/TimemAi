@@ -12308,6 +12308,7 @@ fn debug_worker_event_pipeline_persists_native_dumps_metrics_and_repair_history(
             }),
             interaction_request: Some(Box::new(agent_core::ModelInteractionRequest {
                 images: Vec::new(),
+                images_delta_id: None,
                 rendered_prompt: "debug prompt".to_string(),
                 static_tool_count: 1,
                 tools: vec![agent_core::ToolDefinition {

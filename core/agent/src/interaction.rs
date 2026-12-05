@@ -196,9 +196,17 @@ pub struct ModelInteractionRequest {
     pub rendered_prompt: String,
     /// Images attached to this turn (typically pasted/uploaded screenshots).
     /// They ride outside the rendered prompt so prompt-cache planning and the
-    /// text pipeline stay unchanged; the protocol layer appends them to the
-    /// final user message of the request body.
+    /// text pipeline stay unchanged; the protocol layer places them inside the
+    /// user message that carries them (see `images_delta_id`).
     pub images: Vec<ModelImagePart>,
+    /// Delta id of the user block the images belong to (the turn's input
+    /// delta). Every round of the turn anchors the images to that same block,
+    /// so the provider sees one user message that carries the images at a
+    /// fixed position (stable cache prefix) instead of a fresh trailing
+    /// image-only user message per round, which read as "the user sent
+    /// another screenshot" to the model. `None` (inline mode or unknown
+    /// anchor) falls back to appending one trailing user message.
+    pub images_delta_id: Option<String>,
     /// Number of leading tool definitions that are stable built-in
     /// capabilities. Any request-scoped tools follow this cacheable prefix.
     pub static_tool_count: usize,
@@ -222,6 +230,7 @@ impl ModelInteractionRequest {
         Self {
             rendered_prompt: rendered_prompt.into(),
             images: Vec::new(),
+            images_delta_id: None,
             static_tool_count: 0,
             tools: Vec::new(),
             native_exchanges: Vec::new(),

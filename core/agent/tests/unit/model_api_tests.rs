@@ -1,6 +1,6 @@
 use super::*;
 use crate::reasoning::{ReasoningDemand, ReasoningPreference};
-use crate::{NativeExchange, NativeToolChoice, NativeToolResult, ToolCallMode};
+use crate::{ModelImagePart, NativeExchange, NativeToolChoice, NativeToolResult, ToolCallMode};
 
 fn config(api_protocol: ApiProtocol) -> ModelServiceConfig {
     ModelServiceConfig {
@@ -1083,6 +1083,7 @@ fn native_request() -> ModelInteractionRequest {
     ModelInteractionRequest {
         rendered_prompt: "SYSTEM PROMPT\n\n---USER---\ncount files".to_string(),
         images: Vec::new(),
+        images_delta_id: None,
         static_tool_count: 1,
         tools: vec![ToolDefinition {
             name: "count_lines".to_string(),
@@ -1110,6 +1111,7 @@ fn image_interaction_request(resolved_mode: ToolCallMode) -> ModelInteractionReq
 What is in this screenshot?"
             .to_string(),
         images: vec![ModelImagePart::new("image/png", "QUJD")],
+        images_delta_id: None,
         static_tool_count: 0,
         tools: Vec::new(),
         native_exchanges: Vec::new(),
@@ -1233,6 +1235,142 @@ fn attached_images_append_after_native_history_without_touching_cache_marks() {
         .unwrap()
         .iter()
         .any(|part| part.get("cache_control").is_some()));
+}
+
+#[test]
+fn turn_images_anchor_to_the_input_delta_user_message_on_every_protocol() {
+    // Regression (user feedback): every round of a long turn re-appended the
+    // turn's screenshot as a fresh trailing image-only user message, so the
+    // model read it as "another screenshot" and re-acknowledged it each round
+    // ("现在截图看清楚了" x20 in one turn). With `images_delta_id` set, the
+    // image parts must ride inside the user message that carries that delta,
+    // before the tool exchanges that follow it, and no extra user message
+    // may appear at the tail.
+    let prompt = concat!(
+        "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nWhat is in this screenshot?\n\n",
+    );
+    let exchange = NativeExchange {
+        delta_id: "pd_1".to_string(),
+        assistant_text: "looking".to_string(),
+        calls: vec![NativeToolCall {
+            assistant_continuation: None,
+            id: "call_1".to_string(),
+            name: "count_lines".to_string(),
+            arguments: json!({}),
+            raw_arguments: "{}".to_string(),
+        }],
+        results: vec![NativeToolResult {
+            call_id: "call_1".to_string(),
+            name: "count_lines".to_string(),
+            content: "42".to_string(),
+            is_error: false,
+        }],
+    };
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let mut request = image_interaction_request(ToolCallMode::Native);
+        request.rendered_prompt =
+            format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+        request.native_exchanges = vec![exchange.clone()];
+        request.images_delta_id = Some("pd_1".to_string());
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+
+        // Collect (role, text, has_image) per message/item in wire order.
+        let items: Vec<(String, String, bool)> = match protocol {
+            ApiProtocol::OpenAiResponses => body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    let text = item["content"]
+                        .as_array()
+                        .and_then(|parts| parts.first())
+                        .and_then(|part| part.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let has_image = item["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| part["type"] == "input_image")
+                    });
+                    (
+                        item["role"].as_str().unwrap_or("").to_string(),
+                        text,
+                        has_image,
+                    )
+                })
+                .collect(),
+            _ => body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| {
+                    let text = message["content"]
+                        .as_array()
+                        .and_then(|parts| parts.first())
+                        .and_then(|part| part.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let has_image = message["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            matches!(part["type"].as_str(), Some("image_url") | Some("image"))
+                        })
+                    });
+                    (
+                        message["role"].as_str().unwrap_or("").to_string(),
+                        text,
+                        has_image,
+                    )
+                })
+                .collect(),
+        };
+        let image_items: Vec<_> = items
+            .iter()
+            .filter(|(_, _, has_image)| *has_image)
+            .collect();
+        assert_eq!(
+            image_items.len(),
+            1,
+            "{protocol:?}: exactly one message carries the image: {items:?}"
+        );
+        let (role, text, _) = image_items[0];
+        assert_eq!(role, "user");
+        assert!(text.contains("What is in this screenshot?"), "{protocol:?}");
+        assert!(text.contains("delta_id: pd_1"), "{protocol:?}");
+        // No trailing image-only user message after the tool exchange.
+        assert!(
+            !items.last().unwrap().2,
+            "{protocol:?}: tail must not carry an image: {items:?}"
+        );
+        // Tool exchange stays after the anchored user message.
+        let tool_position = items
+            .iter()
+            .position(|(r, _, _)| r == "tool" || r == "function_call_output" || r.is_empty())
+            .unwrap_or(items.len());
+        let user_position = items.iter().position(|(r, _, _)| r == "user").unwrap();
+        assert!(user_position < tool_position, "{protocol:?}: {items:?}");
+    }
+
+    // Without an anchor the legacy trailing-message fallback still carries
+    // the images (inline mode and unknown anchors must never drop them).
+    let mut request = image_interaction_request(ToolCallMode::Native);
+    request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+    request.images_delta_id = Some("pd_unknown".to_string());
+    let body =
+        prepare_model_interaction_http_request(&config(ApiProtocol::OpenAiCompatible), &request)
+            .model_request
+            .body;
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(
+        messages.last().unwrap()["content"].as_array().unwrap()[0]["type"],
+        "image_url"
+    );
 }
 
 #[test]
@@ -1364,6 +1502,7 @@ fn builtin_tool_schemas_render_per_protocol_without_weakening_registry_validatio
     let request = ModelInteractionRequest {
         rendered_prompt: "SYSTEM PROMPT\n\n---USER---\nuse tools".to_string(),
         images: Vec::new(),
+        images_delta_id: None,
         static_tool_count: original_tools.len(),
         tools: original_tools.clone(),
         native_exchanges: Vec::new(),
@@ -1644,6 +1783,7 @@ fn native_exchange_can_be_owned_by_a_visible_delta_without_text_slices() {
     };
     let request = ModelInteractionRequest {
         images: Vec::new(),
+        images_delta_id: None,
         rendered_prompt,
         static_tool_count: 0,
         tools: Vec::new(),
@@ -1715,6 +1855,7 @@ fn native_exchanges_follow_owning_delta_order_for_all_providers() {
     };
     let request = ModelInteractionRequest {
         images: Vec::new(),
+        images_delta_id: None,
         rendered_prompt,
         static_tool_count: 0,
         tools: Vec::new(),
