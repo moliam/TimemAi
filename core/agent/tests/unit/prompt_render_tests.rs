@@ -573,6 +573,16 @@ fn prompt_renderer_injects_only_the_active_protocol_context_structure() {
     assert!(!xml.contains("[BEGIN DELTA "));
     assert!(!json.contains("{{PROMPT_CONTEXT_STRUCTURE}}"));
     assert!(!xml.contains("{{PROMPT_CONTEXT_STRUCTURE}}"));
+    // Runtime-injected notes are for the model only: act on them, never echo
+    // them into user-facing output unless asked. Both protocols must say so.
+    let silent_note = "do not visibly respond to them in user-facing output";
+    assert!(json.contains("`## RUNTIME`"), "{json}");
+    assert!(json.contains(silent_note), "{json}");
+    assert!(
+        xml.contains("`<RUNTIME>` entries are notes the runtime system injects"),
+        "{xml}"
+    );
+    assert!(xml.contains(silent_note), "{xml}");
 }
 
 #[test]
@@ -1053,6 +1063,13 @@ fn prompt_structure_documentation_matches_rendered_assistant_headings() {
     assert!(rendered.contains("`## ASSISTANT (thinking)`"));
     assert!(rendered.contains("`## ASSISTANT (context compression summary)`"));
     assert!(rendered.contains("`## RUNTIME`"));
+    // Runtime-injected notes are for the model only: act on them, never echo
+    // them into user-facing output unless asked.
+    assert!(
+        rendered.contains("do not visibly respond to them in user-facing output"),
+        "context structure must tell the model that RUNTIME entries are silent runtime notes:\n{}",
+        rendered
+    );
     assert!(
         rendered.contains("\n## ASSISTANT\nyour response in this round"),
         "delta example assistant heading must match the documented heading:\n{}",
