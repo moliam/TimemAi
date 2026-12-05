@@ -15,6 +15,28 @@ const PROJECT_INSTRUCTION_CANDIDATES: [&str; 4] = [
     ".codex/AGENTS.md",
 ];
 
+/// Plain instruction files looked up in ancestor directories, nearest first.
+/// Nested `.claude`/`.codex` files belong to the working directory only.
+const ANCESTOR_INSTRUCTION_CANDIDATES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+
+/// Upper bound on the ancestor walk. Repository roots sit a few levels below
+/// the home directory in practice; the bound keeps discovery finite on deep or
+/// cyclic paths.
+const MAX_ANCESTOR_DEPTH: usize = 16;
+
+/// Leading marker of the runtime note the Host emits when instruction files
+/// exist but could not be read. Core treats this as "not a removal": the last
+/// accepted block stays anchored for compaction re-injection.
+pub const WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX: &str = "work_directory_instructions_unavailable:";
+
+/// Builds the marker note for a failed load. The detail is the loader's own
+/// error text (path and OS error), which carries no file content.
+pub fn work_instructions_unavailable_note(detail: &str) -> String {
+    format!(
+        "{WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX} Resident work instructions exist for the current working directory but could not be loaded for this turn (detail: {detail}). Keep following any instruction block already present in this context; do not treat this as a removal of those instructions."
+    )
+}
+
 /// Claude/Codex user-global instruction files, relative to the user home.
 const GLOBAL_INSTRUCTION_CANDIDATES: [&str; 2] = [".claude/CLAUDE.md", ".codex/AGENTS.md"];
 
@@ -70,6 +92,10 @@ pub struct WorkInstructionFile {
 pub struct WorkInstructionContext {
     pub files: Vec<WorkInstructionFile>,
     pub context: String,
+    /// Candidates that existed but could not be read. One unreadable file
+    /// must not blank the other instruction files; the failure is surfaced
+    /// inside the block and through the load report instead.
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +238,29 @@ pub fn discover_work_instruction_candidates(
             );
         }
     }
+    // Ancestor directories contribute their plain AGENTS.md/CLAUDE.md, nearest
+    // first, like Claude Code's upward walk. The walk stops at the user home
+    // (or the filesystem root) so a sibling or unrelated tree never leaks in.
+    let mut ancestor = work_dir.parent();
+    let mut depth = 0usize;
+    while let Some(dir) = ancestor {
+        if depth >= MAX_ANCESTOR_DEPTH || home.is_some_and(|home| dir == home) {
+            break;
+        }
+        for relative in ANCESTOR_INSTRUCTION_CANDIDATES {
+            let path = dir.join(relative);
+            if path.is_file() {
+                push_work_instruction_candidate(
+                    &mut candidates,
+                    &mut seen,
+                    path,
+                    WorkInstructionSource::Project,
+                );
+            }
+        }
+        ancestor = dir.parent();
+        depth += 1;
+    }
     if let Some(home) = home {
         for relative in GLOBAL_INSTRUCTION_CANDIDATES {
             let path = home.join(relative);
@@ -336,19 +385,30 @@ pub fn load_work_instruction_context_selected(
     }
 
     let mut files = Vec::new();
+    let mut errors = Vec::new();
     for candidate in candidates
         .iter()
         .filter(|candidate| paths.contains(&candidate.path))
     {
-        files.push(work_instruction_file_from_candidate(
+        match work_instruction_file_from_candidate(
             candidate.path.clone(),
             candidate.filename.clone(),
             candidate.source,
-        )?);
+        ) {
+            Ok(file) => files.push(file),
+            Err(error) => errors.push(error),
+        }
+    }
+    if files.is_empty() {
+        return Err(errors.join("; "));
     }
 
-    let context = format_work_instruction_context(&files).unwrap_or_default();
-    Ok(Some(WorkInstructionContext { files, context }))
+    let context = format_work_instruction_context_with_errors(&files, &errors).unwrap_or_default();
+    Ok(Some(WorkInstructionContext {
+        files,
+        context,
+        errors,
+    }))
 }
 
 pub fn load_work_instruction_context(dir: &Path) -> Result<Option<WorkInstructionContext>, String> {
@@ -374,7 +434,11 @@ pub fn load_work_instruction_context(dir: &Path) -> Result<Option<WorkInstructio
     }
 
     let context = format_work_instruction_context(&files).unwrap_or_default();
-    Ok(Some(WorkInstructionContext { files, context }))
+    Ok(Some(WorkInstructionContext {
+        files,
+        context,
+        errors: Vec::new(),
+    }))
 }
 
 pub fn work_instruction_load_report_selected(
@@ -403,7 +467,7 @@ pub fn work_instruction_load_report_selected(
                 .map(|file| file.filename.clone())
                 .collect(),
             context: Some(context.context),
-            error: None,
+            error: (!context.errors.is_empty()).then(|| context.errors.join("; ")),
         },
         Ok(None) => WorkInstructionLoadReport {
             status: WorkInstructionLoadStatus::NotFound,
@@ -433,7 +497,7 @@ pub fn work_instruction_load_report(dir: &Path) -> WorkInstructionLoadReport {
                 .map(|file| file.filename.clone())
                 .collect(),
             context: Some(context.context),
-            error: None,
+            error: (!context.errors.is_empty()).then(|| context.errors.join("; ")),
         },
         Ok(None) => WorkInstructionLoadReport {
             status: WorkInstructionLoadStatus::NotFound,
@@ -525,6 +589,15 @@ fn claude_guidance_scope(files: &[WorkInstructionFile]) -> Option<&'static str> 
 }
 
 pub fn format_work_instruction_context(files: &[WorkInstructionFile]) -> Option<String> {
+    format_work_instruction_context_with_errors(files, &[])
+}
+
+/// Renders the resident block. Unreadable candidates are named inside the
+/// block so the model knows guidance is missing rather than absent.
+pub fn format_work_instruction_context_with_errors(
+    files: &[WorkInstructionFile],
+    errors: &[String],
+) -> Option<String> {
     if files.is_empty() {
         return None;
     }
@@ -532,6 +605,15 @@ pub fn format_work_instruction_context(files: &[WorkInstructionFile]) -> Option<
     let mut out = String::from(
         "work_directory_instructions:\nThese instructions were loaded from Claude/Codex-compatible instruction files for the current working directory. Follow them while working in that directory.\n",
     );
+    if !errors.is_empty() {
+        out.push_str(
+            "Some candidate instruction files could not be read and are NOT included below (detail: ",
+        );
+        out.push_str(&errors.join("; "));
+        out.push_str(
+            "). Do not assume those files are empty or removed; follow the blocks that did load.\n",
+        );
+    }
     if let Some(scope) = claude_guidance_scope(files) {
         out.push_str(&format!(
             "CLAUDE.md guidance ({scope}) is injected below. Keep following the Timem working guidance and also follow that CLAUDE.md guidance as far as it does not conflict with Timem's own instructions.\n"

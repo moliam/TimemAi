@@ -6,7 +6,7 @@ use agent_core::{
     CoreTopic, CoreTopicEvent, LlmResponse, TurnOutcome, UsageStats, CORE_TOPIC_ACTION,
     CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE,
 };
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Condvar;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27888,4 +27888,255 @@ fn prune_session_view_focus_drops_dead_sessions_and_caps_entries() {
     assert_eq!(pruned.len(), 2);
     assert_eq!(pruned.get("live_new"), Some(&3_000));
     assert_eq!(pruned.get("live_old"), Some(&1_000));
+}
+
+#[test]
+fn session_context_surfaces_unreadable_instruction_files_and_ancestors() {
+    use std::os::unix::fs::PermissionsExt;
+    let _env = work_instruction_env_guard();
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let root = work_instruction_fixture_root("timem_web_wi_unreadable");
+    let repo = root.join("repo");
+    let workspace = repo.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::write(repo.join("CLAUDE.md"), "parent claude unique_wi_parent").unwrap();
+    let agents = workspace.join("AGENTS.md");
+    std::fs::write(&agents, "project agents unique_wi_agents").unwrap();
+    let claude = workspace.join("CLAUDE.md");
+    std::fs::write(&claude, "secret unique_wi_claude").unwrap();
+    std::env::set_var("TIMEM_WORK_INSTRUCTION_HOME", root.join("home"));
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(session_id).unwrap();
+        session.current_dir = workspace.display().to_string();
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Silent;
+    }
+
+    // One unreadable file: the others still load and the gap is named.
+    let mut permissions = std::fs::metadata(&claude).unwrap().permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(&claude, permissions).unwrap();
+    let partial = session_context(&state, session_id, &[]).unwrap().unwrap();
+    assert!(partial.contains("unique_wi_agents"), "{partial}");
+    assert!(partial.contains("unique_wi_parent"), "{partial}");
+    assert!(partial.contains("could not be read"), "{partial}");
+    assert!(partial.contains("CLAUDE.md"), "{partial}");
+    assert!(!partial.contains("secret unique_wi_claude"));
+    assert!(
+        !partial.contains(agent_core::WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX),
+        "{partial}"
+    );
+
+    // Every file unreadable: the marker replaces the block instead of a
+    // silent None, so Core keeps the previous anchor and the model sees why.
+    let mut permissions = std::fs::metadata(&agents).unwrap().permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(&agents, permissions).unwrap();
+    let mut permissions = std::fs::metadata(repo.join("CLAUDE.md"))
+        .unwrap()
+        .permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(repo.join("CLAUDE.md"), permissions).unwrap();
+    let failed = session_context(&state, session_id, &[]).unwrap().unwrap();
+    assert!(
+        failed.contains(agent_core::WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX),
+        "{failed}"
+    );
+    assert!(failed.contains("read_work_instruction_failed"), "{failed}");
+    assert!(!failed.contains("[BEGIN PROJECT INSTRUCTION"), "{failed}");
+
+    for path in [&agents, &claude, &repo.join("CLAUDE.md")] {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o644);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// JSON-protocol scripted model. The first call compacts and only returns once
+/// the test releases it; later calls keep working until the test sets
+/// `finish`, so the Host's completed-compression hook always has a model
+/// round left to receive the refreshed block. Every prompt is captured.
+struct CompactionRefreshCaptureModel {
+    prompts: Arc<Mutex<Vec<String>>>,
+    compact_released: Arc<AtomicBool>,
+    finish: Arc<AtomicBool>,
+}
+
+impl ModelClient for CompactionRefreshCaptureModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        let call = {
+            let mut prompts = self.prompts.lock().unwrap();
+            prompts.push(prompt.to_string());
+            prompts.len()
+        };
+        let response = |content: &str| LlmResponse {
+            tool_calls: Vec::new(),
+            content: content.to_string(),
+            model_name: "test-model".to_string(),
+            usage: UsageStats {
+                llm_calls: 1,
+                ..UsageStats::zero()
+            },
+            truncated: false,
+        };
+        if call == 1 {
+            let started = std::time::Instant::now();
+            while !self.compact_released.load(Ordering::SeqCst) {
+                if should_cancel() || started.elapsed() > Duration::from_secs(10) {
+                    return Err("compact_wait_timeout".to_string());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            return Ok(response(
+                r#"{"free_talk":"compact","context_compress":{"summary":"checkpoint","keywords":"k"}}"#,
+            ));
+        }
+        if self.finish.load(Ordering::SeqCst) {
+            Ok(response(
+                r#"{"status":"ALL_FINISHED","final_answer":"done"}"#,
+            ))
+        } else {
+            Ok(response(r#"{"free_talk":"still working"}"#))
+        }
+    }
+}
+
+#[test]
+fn compaction_completion_refreshes_resident_instructions_through_the_supplement_shuttle() {
+    let _env = work_instruction_env_guard();
+    let mut state = routing_test_state();
+    let ordinal = state.sessions.lock().unwrap().len() as u32;
+    let session_id = unique_web_id("wi_refresh_session");
+    let context_id = test_context_id(&session_id);
+    let root = work_instruction_fixture_root("timem_web_wi_refresh");
+    let workspace = root.join("workspace");
+    let home = root.join("home");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::env::set_var("TIMEM_WORK_INSTRUCTION_HOME", &home);
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let compact_released = Arc::new(AtomicBool::new(false));
+    let finish = Arc::new(AtomicBool::new(false));
+    let runtime_log_path = root.join("runtime.log");
+    state.runtime_log = RuntimeLog::with_path_and_limit(runtime_log_path.clone(), 64 * 1024);
+    let core = AgentCore::new(
+        STATIC_PROMPT,
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &root,
+    );
+    let mut config = state.template.settings.lock().unwrap().config.clone();
+    config.response_protocol = ResponseProtocolKind::Json;
+    let worker_id = state
+        .manager
+        .lock()
+        .unwrap()
+        .spawn_worker_in_session_with_model_client(
+            core,
+            config,
+            CoreSessionWorkerWorkspace::new(&root, root.join("audit.json"), "test-web", "local"),
+            session_id.clone(),
+            context_id.clone(),
+            Some("WI refresh test".to_string()),
+            None,
+            CompactionRefreshCaptureModel {
+                prompts: prompts.clone(),
+                compact_released: compact_released.clone(),
+                finish: finish.clone(),
+            },
+        )
+        .unwrap();
+    let mut session = test_web_session(&session_id, ordinal, "WI refresh test".to_string());
+    session.current_dir = workspace.display().to_string();
+    session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Silent;
+    session.contexts[0] = WebContext {
+        context_id: context_id.clone(),
+        current_dir: workspace.display().to_string(),
+        worker_ids: vec![worker_id.clone()],
+    };
+    session.workers[0].worker_id = worker_id.clone();
+    session.workers[0].context_id = context_id;
+    session.active_context_id = session.contexts[0].context_id.clone();
+    session.primary_worker_id = worker_id;
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), session);
+
+    // The turn starts with no instruction files at all: the turn-start
+    // context is empty and Core has no anchor to re-inject after compaction.
+    submit_turn(&state, &session_id, "long running task".to_string()).unwrap();
+    let started = std::time::Instant::now();
+    while prompts.lock().unwrap().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "model not called"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!prompts.lock().unwrap()[0].contains("work_directory_instructions"));
+
+    // The instruction file appears mid-turn; the compaction completes while
+    // the turn keeps running. The Host's completed-compression hook must push
+    // the fresh block through the supplement shuttle on its own (no direct
+    // call from the test).
+    std::fs::write(workspace.join("AGENTS.md"), "unique_wi_refresh_rules").unwrap();
+    compact_released.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let mut hook_fired = false;
+    loop {
+        for (event_session_id, event_context_id, event_worker_id, event) in
+            drain_worker_events(&state)
+        {
+            handle_scoped_worker_event(
+                &state,
+                &event_session_id,
+                &event_context_id,
+                &event_worker_id,
+                event,
+            );
+        }
+        if !hook_fired
+            && std::fs::read_to_string(&runtime_log_path)
+                .map(|log| log.contains("work_instruction_refreshed_after_compaction"))
+                .unwrap_or(false)
+        {
+            hook_fired = true;
+            finish.store(true, Ordering::SeqCst);
+        }
+        let done = state.sessions.lock().unwrap()[&session_id]
+            .messages
+            .iter()
+            .any(|message| message.text == "done");
+        if done || started.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(hook_fired, "the Host hook must refresh after compaction");
+    let captured = prompts.lock().unwrap().clone();
+    assert!(captured.len() >= 3, "prompts: {captured:?}");
+    assert!(
+        captured[captured.len() - 1].contains("unique_wi_refresh_rules"),
+        "the post-compaction prompt must carry the refreshed block: {}",
+        captured[captured.len() - 1]
+    );
+    assert!(state.sessions.lock().unwrap()[&session_id]
+        .messages
+        .iter()
+        .any(|message| message.text == "done"));
+    let _ = std::fs::remove_dir_all(root);
 }

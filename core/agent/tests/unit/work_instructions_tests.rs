@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn tmp_dir(name: &str) -> PathBuf {
@@ -199,8 +200,11 @@ fn write_candidate(dir: &Path, relative: &str, body: &str) -> PathBuf {
 
 #[test]
 fn discovers_ecosystem_candidates_in_stable_order() {
-    let dir = tmp_dir("candidates");
+    // The work directory sits inside the instruction home so the ancestor
+    // walk stops there and the shared temp root can never leak candidates.
     let home = tmp_dir("candidates_home");
+    let dir = home.join("work");
+    fs::create_dir_all(&dir).unwrap();
     let agents = write_candidate(&dir, "AGENTS.md", "agents rules\n");
     let claude = write_candidate(&dir, "CLAUDE.md", "claude rules\n");
     let nested_claude = write_candidate(&dir, ".claude/CLAUDE.md", "nested claude rules\n");
@@ -238,9 +242,24 @@ fn discovers_ecosystem_candidates_in_stable_order() {
     assert_eq!(WorkInstructionSource::Project.label(), "project");
     assert_eq!(WorkInstructionSource::Global.label(), "global");
 
-    // Without a home, only project candidates exist.
-    let project_only = discover_work_instruction_candidates(&dir, None);
-    assert_eq!(project_only.len(), 4);
+    // Without a home, the global candidates are absent and the walk may
+    // only add ancestors; the working-directory candidates keep their order.
+    let without_home = discover_work_instruction_candidates(&dir, None);
+    assert!(without_home
+        .iter()
+        .all(|c| c.source == WorkInstructionSource::Project));
+    assert_eq!(
+        without_home[..4]
+            .iter()
+            .map(|c| c.path.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            agents.clone(),
+            claude.clone(),
+            nested_claude.clone(),
+            nested_codex.clone()
+        ]
+    );
 
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(home);
@@ -397,4 +416,87 @@ fn instruction_home_from_env_prefers_the_explicit_override() {
     if let Some(value) = previous {
         std::env::set_var("TIMEM_WORK_INSTRUCTION_HOME", value);
     }
+}
+
+#[test]
+fn ancestor_instruction_files_are_discovered_nearest_first_and_stop_at_home() {
+    let home = tmp_dir("ancestors_home");
+    let repo = home.join("mach").join("repo");
+    let work = repo.join("crates").join("app");
+    fs::create_dir_all(&work).unwrap();
+    let repo_agents = write_candidate(&repo, "AGENTS.md", "repo agents\n");
+    let mach_claude = write_candidate(&home.join("mach"), "CLAUDE.md", "mach claude\n");
+    // Nested ecosystem files in ancestors are working-directory-only.
+    write_candidate(&repo, ".claude/CLAUDE.md", "nested must not load\n");
+    // The home's plain files are not walked into; only its global candidates are.
+    write_candidate(&home, "CLAUDE.md", "home plain must not load\n");
+    let global_claude = write_candidate(&home, ".claude/CLAUDE.md", "global claude\n");
+    let work_agents = write_candidate(&work, "AGENTS.md", "work agents\n");
+
+    let candidates = discover_work_instruction_candidates(&work, Some(&home));
+    let paths: Vec<_> = candidates.iter().map(|c| c.path.clone()).collect();
+    assert_eq!(
+        paths,
+        vec![work_agents, repo_agents, mach_claude, global_claude,],
+        "nearest ancestor first, then global"
+    );
+    assert!(candidates[..3]
+        .iter()
+        .all(|c| c.source == WorkInstructionSource::Project));
+
+    let report = work_instruction_load_report_selected(&work, Some(&home), None);
+    assert_eq!(report.status, WorkInstructionLoadStatus::Loaded);
+    let context = report.context.unwrap();
+    let work_pos = context.find("work agents").unwrap();
+    let repo_pos = context.find("repo agents").unwrap();
+    let mach_pos = context.find("mach claude").unwrap();
+    assert!(work_pos < repo_pos && repo_pos < mach_pos);
+    assert!(!context.contains("must not load"));
+    assert!(context.contains(&format!("directory=\"{}\"", repo.display())));
+
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn one_unreadable_file_keeps_the_others_and_surfaces_the_error() {
+    let home = tmp_dir("unreadable_home");
+    let work = home.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let good = write_candidate(&work, "AGENTS.md", "good rules\n");
+    // A present but unreadable file, like a save that lost its permissions
+    // or an editor racing a read. `is_file()` still accepts it as a candidate.
+    let unreadable = write_candidate(&work, "CLAUDE.md", "secret rules\n");
+    let mut permissions = fs::metadata(&unreadable).unwrap().permissions();
+    assert!(!permissions.readonly());
+    permissions.set_mode(0o000);
+    fs::set_permissions(&unreadable, permissions).unwrap();
+    assert!(unreadable.is_file(), "fixture must be a file candidate");
+
+    let report = work_instruction_load_report_selected(&work, Some(&home), None);
+    assert_eq!(
+        report.status,
+        WorkInstructionLoadStatus::Loaded,
+        "a single unreadable file must not fail the whole load"
+    );
+    assert_eq!(report.file_names, vec!["AGENTS.md".to_string()]);
+    let error = report.error.expect("the unreadable file is reported");
+    assert!(error.contains("read_work_instruction_failed"), "{error}");
+    let context = report.context.unwrap();
+    assert!(context.contains("good rules"));
+    assert!(context.contains("could not be read"), "{context}");
+    assert!(context.contains("CLAUDE.md"), "{context}");
+    assert!(!context.contains("[END PROJECT INSTRUCTION file=\"CLAUDE.md\"]"));
+
+    // Every candidate unreadable is still a hard failure, never a fake
+    // success with an empty block.
+    let _ = fs::remove_file(&good);
+    let report = work_instruction_load_report_selected(&work, Some(&home), None);
+    assert_eq!(report.status, WorkInstructionLoadStatus::Failed);
+    assert!(report.error.is_some());
+    assert!(report.context.is_none());
+
+    let mut permissions = fs::metadata(&unreadable).unwrap().permissions();
+    permissions.set_mode(0o644);
+    let _ = fs::set_permissions(&unreadable, permissions);
+    let _ = fs::remove_dir_all(home);
 }

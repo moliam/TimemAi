@@ -275,10 +275,11 @@ pub use work_instructions::{
     validate_work_instruction_selection, work_instruction_home_from_env,
     work_instruction_load_report, work_instruction_load_report_selected,
     work_instruction_load_request, work_instruction_load_request_selected,
-    work_instruction_mode_from_sources, WorkInstructionCandidate, WorkInstructionContext,
-    WorkInstructionFile, WorkInstructionLoadMessage, WorkInstructionLoadMessageKind,
-    WorkInstructionLoadMode, WorkInstructionLoadReport, WorkInstructionLoadRequest,
-    WorkInstructionLoadStatus, WorkInstructionSource, WORK_INSTRUCTION_FILENAMES,
+    work_instruction_mode_from_sources, work_instructions_unavailable_note,
+    WorkInstructionCandidate, WorkInstructionContext, WorkInstructionFile,
+    WorkInstructionLoadMessage, WorkInstructionLoadMessageKind, WorkInstructionLoadMode,
+    WorkInstructionLoadReport, WorkInstructionLoadRequest, WorkInstructionLoadStatus,
+    WorkInstructionSource, WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX, WORK_INSTRUCTION_FILENAMES,
     WORK_INSTRUCTION_FILE_CONTENT_LIMIT,
 };
 pub use workspace::{
@@ -4046,8 +4047,14 @@ impl AgentCore {
 
     fn filter_repeated_work_instructions(&mut self, supporting_context: &str) -> String {
         let Some((start, end, block)) = work_instruction_context_block(supporting_context) else {
-            // The current context carries no project instructions; do not
-            // resurrect an old block after a later compaction.
+            // A failed load is not a removal decision: keep the last accepted
+            // block so compaction still re-injects it, and let the marker
+            // reach the model as the visible reason. Without the marker the
+            // current context carries no project instructions by the Host's
+            // decision; do not resurrect an old block after a later compaction.
+            if supporting_context.contains(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX) {
+                return supporting_context.trim().to_string();
+            }
             self.last_work_instruction_context = None;
             return supporting_context.trim().to_string();
         };
@@ -5108,8 +5115,12 @@ impl AgentCore {
             // block. Re-inject the last accepted block right away so the
             // remainder of this turn keeps the project-level guidance (a
             // new supporting context only arrives with the next turn).
+            // Re-inject only when compaction actually dropped the block; a
+            // retained copy is never duplicated.
             if let Some(block) = self.last_work_instruction_context.clone() {
-                slices.push(("runtime_note".to_string(), block));
+                if !self.visible_context_contains(&block) {
+                    slices.push(("runtime_note".to_string(), block));
+                }
             }
             // The session work file follows the same survival rule.
             if let Some(context) = self.last_session_work_file_context.clone() {

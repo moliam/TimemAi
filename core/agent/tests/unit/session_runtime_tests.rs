@@ -9745,3 +9745,80 @@ fn session_work_file_pointer_path_parses_iterative_condense_copy() {
         Some("/mem/sessions/6lal8v/Timem.md")
     );
 }
+
+#[test]
+fn host_load_failure_marker_keeps_the_instruction_anchor_across_compaction() {
+    // Root cause of the lost CLAUDE.md/AGENTS.md: the Host omitted the block
+    // from a turn-start supporting context (transient read failure), which
+    // cleared the compaction anchor for the rest of a multi-hour turn. The
+    // marker tells Core "not a removal", so the last accepted block survives.
+    let dir = tmp_dir("instruction_anchor_marker");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let context = static_runtime_context();
+    let first = begin_turn_prompt(&mut core, "first", &context);
+    assert_eq!(first.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+
+    // The block is still visible from turn one, but the Host could not load
+    // it for turn two and says so explicitly.
+    let marker = crate::work_instructions_unavailable_note(
+        "read_work_instruction_failed:/p/CLAUDE.md: denied",
+    );
+    let second = begin_turn_prompt(&mut core, "second", &marker);
+    assert_eq!(
+        second.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "no duplicate: {second}"
+    );
+    assert!(
+        second.contains(crate::WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX),
+        "the load failure must be visible to the model: {second}"
+    );
+    core.set_response_protocol(crate::ResponseProtocolKind::Json);
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop old slices","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "compaction must re-inject the anchored block exactly once: {prompt}"
+    );
+
+    // A second compaction in the same turn keeps re-injecting it.
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop again","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "the second compaction must still carry the block: {prompt}"
+    );
+
+    // A later explicit removal (no block, no marker) still wins.
+    let third = begin_turn_prompt(&mut core, "third", "uploaded files: only");
+    assert_eq!(third.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+    assert!(!third.contains(crate::WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX));
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop removed","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert!(
+        !prompt.contains(STATIC_INSTRUCTION_MARKER),
+        "removed static context was resurrected: {prompt}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

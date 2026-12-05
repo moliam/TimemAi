@@ -66,10 +66,11 @@ use agent_core::{
     HostDecision, HostDecisionRequest, HttpModelClient, InterfacePreferences, ModelClient,
     ModelServiceConfig, ModelServiceConfigSource, ResponseProtocolKind, RuntimeDataLayout,
     SessionToolRepo, TimerSpec, ToolDetail, ToolSummary, TopicReply, TurnProjection,
-    WorkInstructionLoadMode, CORE_TOPIC_ACTION, CORE_TOPIC_CONTEXT_COMPRESS, CORE_TOPIC_MAILBOX,
-    CORE_TOPIC_MODEL_ENDPOINT_FAILOVER, CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE,
-    CORE_TOPIC_RUNTIME_ROOT_REPAIR_HELP, CORE_TOPIC_TIMER, CORE_TOPIC_TOOLGEN,
-    CORE_TOPIC_USER_APPROVAL_REQUEST, CORE_TOPIC_WORK_INSTRUCTION_LOAD,
+    WorkInstructionLoadMode, WorkInstructionLoadStatus, CORE_TOPIC_ACTION,
+    CORE_TOPIC_CONTEXT_COMPRESS, CORE_TOPIC_MAILBOX, CORE_TOPIC_MODEL_ENDPOINT_FAILOVER,
+    CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE, CORE_TOPIC_RUNTIME_ROOT_REPAIR_HELP,
+    CORE_TOPIC_TIMER, CORE_TOPIC_TOOLGEN, CORE_TOPIC_USER_APPROVAL_REQUEST,
+    CORE_TOPIC_WORK_INSTRUCTION_LOAD,
 };
 use agent_core::{
     capability::CapabilityRegistry, rolling_file_store::RollingCapacity, self_tool::SelfToolPaths,
@@ -18033,6 +18034,92 @@ fn work_instruction_home() -> Option<PathBuf> {
     agent_core::work_instruction_home_from_env()
 }
 
+/// Whether resident instructions are loaded for this session right now.
+fn work_instruction_mode_allows(mode: WorkInstructionLoadMode, allowed: Option<bool>) -> bool {
+    match mode {
+        WorkInstructionLoadMode::Silent => true,
+        WorkInstructionLoadMode::Ask => allowed == Some(true),
+        WorkInstructionLoadMode::Off => false,
+    }
+}
+
+/// Compaction may have dropped the resident instruction block while the turn
+/// keeps running for hours without another turn-start context. Re-send the
+/// freshly loaded block (or its load-failure marker) through the runtime
+/// supplement shuttle: Core strips a still-visible duplicate, re-anchors on
+/// the latest content, and restores the block when it was the only loss.
+/// Bounded: one supplement per completed compaction of the primary context,
+/// silently dropped when no turn is running (the next turn-start context
+/// carries the block anyway).
+fn refresh_resident_instructions_after_compaction(state: &AppState, session_id: &str) {
+    let context = {
+        let Ok(sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(session) = sessions.get(session_id) else {
+            return;
+        };
+        work_instruction_mode_allows(
+            session.runtime.settings.work_instruction_mode,
+            session.work_instruction_allowed,
+        )
+        .then(|| {
+            work_instruction_resident_context(
+                Path::new(&session.current_dir),
+                session.work_instruction_selection.as_ref(),
+            )
+        })
+        .flatten()
+    };
+    let Some(context) = context else {
+        return;
+    };
+    let Ok(worker_handle) = primary_worker_handle(state, session_id) else {
+        return;
+    };
+    let text =
+        "Context compaction finished; the resident work instructions were re-loaded and follow.";
+    match worker_handle.try_add_system_supplement_with_context_and_command_id_after(
+        text,
+        Some(context),
+        None,
+        || Ok(()),
+    ) {
+        Ok(true) => state.runtime_log.record(
+            "work_instruction_refreshed_after_compaction",
+            json!({ "session_id": session_id }),
+        ),
+        Ok(false) => {}
+        Err(error) => state.runtime_log.record(
+            "work_instruction_refresh_after_compaction_failed",
+            json!({ "session_id": session_id, "error": error }),
+        ),
+    }
+}
+
+/// Resident instruction context for a supporting context. `Loaded` yields the
+/// block (partial read failures are named inside it); `Failed` yields the
+/// unavailable marker so the model sees why the block is missing and Core
+/// keeps the last accepted anchor; `NotFound` yields nothing (an explicit
+/// removal).
+fn work_instruction_resident_context(
+    work_dir: &Path,
+    selection: Option<&BTreeSet<String>>,
+) -> Option<String> {
+    let report = work_instruction_load_report_selected(
+        work_dir,
+        work_instruction_home().as_deref(),
+        selection,
+    );
+    match report.status {
+        WorkInstructionLoadStatus::Loaded => report.context,
+        WorkInstructionLoadStatus::Failed => Some(agent_core::work_instructions_unavailable_note(
+            report.error.as_deref().unwrap_or("unknown"),
+        )),
+        WorkInstructionLoadStatus::NotFound => None,
+    }
+}
+
 /// Best-effort file size for display; a missing or unreadable file counts as 0
 /// so the resident-context projection never fails on stat errors.
 fn file_size_bytes(path: &Path) -> u64 {
@@ -18247,25 +18334,21 @@ fn session_context_with_roles(
             agent_core::os::local_shell_tool_name()
         ))
     };
-    let instructions = match session.runtime.settings.work_instruction_mode {
-        WorkInstructionLoadMode::Silent => {
-            work_instruction_load_report_selected(
-                Path::new(&current_dir),
-                work_instruction_home().as_deref(),
-                session.work_instruction_selection.as_ref(),
-            )
-            .context
-        }
-        WorkInstructionLoadMode::Ask if session.work_instruction_allowed == Some(true) => {
-            work_instruction_load_report_selected(
-                Path::new(&current_dir),
-                work_instruction_home().as_deref(),
-                session.work_instruction_selection.as_ref(),
-            )
-            .context
-        }
-        WorkInstructionLoadMode::Ask | WorkInstructionLoadMode::Off => None,
-    };
+    // Silent mode (or an approved Ask) loads the resident instructions. A
+    // load failure is never silent: the marker reaches the model and tells
+    // Core this is not a removal, so the last accepted block stays anchored
+    // for compaction re-injection. Off / unapproved Ask are explicit removals.
+    let instructions = work_instruction_mode_allows(
+        session.runtime.settings.work_instruction_mode,
+        session.work_instruction_allowed,
+    )
+    .then(|| {
+        work_instruction_resident_context(
+            Path::new(&current_dir),
+            session.work_instruction_selection.as_ref(),
+        )
+    })
+    .flatten();
     let uploaded_files = uploaded_files_context(attachments, spec);
     let image_note = attachments
         .iter()
@@ -18611,11 +18694,11 @@ fn work_instruction_notice_event(state: &AppState, session_id: &str) -> Option<W
     let (current_dir, selection) = {
         let sessions = state.sessions.lock().ok()?;
         let session = sessions.get(session_id)?;
-        let loaded = session.runtime.settings.work_instruction_mode
-            == WorkInstructionLoadMode::Silent
-            || (session.runtime.settings.work_instruction_mode == WorkInstructionLoadMode::Ask
-                && session.work_instruction_allowed == Some(true));
-        loaded.then(|| {
+        work_instruction_mode_allows(
+            session.runtime.settings.work_instruction_mode,
+            session.work_instruction_allowed,
+        )
+        .then(|| {
             (
                 PathBuf::from(&session.current_dir),
                 session.work_instruction_selection.clone(),
@@ -19212,6 +19295,7 @@ fn handle_scoped_worker_event(
                     && is_primary_worker(state, session_id, worker_id)
                 {
                     fire_trigger_timers(state, session_id, "after_compression");
+                    refresh_resident_instructions_after_compaction(state, session_id);
                 }
                 if event.topic.name == CORE_TOPIC_MODEL_REPAIR {
                     if let Some(issue) = event.payload.get("issue").and_then(Value::as_str) {

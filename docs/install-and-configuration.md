@@ -405,9 +405,12 @@ export TIMEM_WORK_INSTRUCTIONS=silent
 
 Resident instruction candidates are discovered per session. Project scope
 covers `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, and `.codex/AGENTS.md`
-inside the session working directory; global scope covers `~/.claude/CLAUDE.md`
-and `~/.codex/AGENTS.md`. `TIMEM_WORK_INSTRUCTION_HOME` relocates the global
-instruction home for sandboxes and containers. In the Web header popover
+inside the session working directory, then plain `AGENTS.md`/`CLAUDE.md` from
+its ancestor directories (nearest first, like Claude Code's upward walk; the
+walk stops at the instruction home or the filesystem root and is bounded to 16
+levels); global scope covers `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`.
+`TIMEM_WORK_INSTRUCTION_HOME` relocates the global instruction home for
+sandboxes and containers. In the Web header popover
 (model button → 上下文管理), every discovered file gets a checkbox that decides
 whether it stays resident in context; the `Timem.md` session work file is
 always resident. Selections are per-session, validated against the current
@@ -422,6 +425,18 @@ it was found at (`project-level`, `user-level`, or both) and tells the model to
 keep following the Timem working guidance while also following that `CLAUDE.md`
 guidance as far as it does not conflict with it. Only `AGENTS.md` selections keep
 the plain header.
+
+Loading is per-file tolerant: a candidate that exists but cannot be read is
+named inside the injected block ("could not be read", with the OS error) while
+the other files still load. Only when every candidate is unreadable does the
+turn-start context carry a `work_directory_instructions_unavailable:` runtime
+note instead of the block, so the model sees why the guidance is missing.
+Either way a read failure is never a removal: the last accepted block stays
+anchored and keeps being re-injected after every context compaction, and when a
+compaction of the primary context completes the Host re-sends the freshly loaded
+block (or the unavailable note) through the runtime supplement shuttle. An
+explicit removal (no candidate files, mode `off`, deselected files, or `ask`
+without approval) still clears the block for the rest of the turn.
 
 `TIMEM_BASH_APPROVAL` controls model-requested command approval:
 
