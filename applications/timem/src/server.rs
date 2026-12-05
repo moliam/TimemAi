@@ -2457,6 +2457,11 @@ impl ClientCommand {
             Self::ModelEndpointShareImport { .. }
                 | Self::TurnHistoryPage { .. }
                 | Self::HistoryPage { .. }
+                // Per-session on-demand turns payload for snapshot-omitted
+                // sessions. It is a request/response result like the history
+                // pages: without direct delivery the completion drops it and
+                // the timeline stays on "content did not load".
+                | Self::SessionTurnsLoad { .. }
                 | Self::ChatSearch { .. }
                 | Self::FavoritesList
                 | Self::FavoriteCreate { .. }

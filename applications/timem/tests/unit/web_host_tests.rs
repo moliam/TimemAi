@@ -9549,6 +9549,128 @@ fn mem_temporary_commands_return_correlated_results_without_background_broadcast
     assert!(!memory_dir.join("listed.tmp").exists());
 }
 
+// 回归（用户反馈：巨型会话选中后一直"会话内容未加载，点击重试"，只剩"加载更早"
+// 能翻到几天前的内容）：`session_turns_load` 的结果此前没被列入 direct 投递，
+// handler 返回的 `SessionTurns` 在 `execute_browser_command` 完成路径被静默丢弃，
+// 而它又不 publish 语义事件，前端永远等不到 turns。WebUI 对该命令不带
+// command_id（见 command_outbox.ts UNCORRELATED_REQUESTS），所以必须同时覆盖
+// 有关联 id 和无关联 id 两条路径。
+#[test]
+fn session_turns_load_delivers_turns_directly_with_or_without_command_id() {
+    assert!(ClientCommand::SessionTurnsLoad {
+        session_id: "session_a".to_string()
+    }
+    .result_is_direct());
+    assert!(!ClientCommand::SessionTurnsLoad {
+        session_id: "session_a".to_string()
+    }
+    .result_is_sensitive());
+
+    let state = routing_test_state();
+    let records = vec![
+        ChatHistoryRecord::Message {
+            role: ChatHistoryRole::User,
+            turn_id: "turn_recent".to_string(),
+            created_at_ms: 20,
+            kind: Some("task".to_string()),
+            command_id: None,
+            delivery_state: None,
+            content: "most recent task".to_string(),
+        },
+        ChatHistoryRecord::Message {
+            role: ChatHistoryRole::User,
+            turn_id: "turn_older".to_string(),
+            created_at_ms: 10,
+            kind: Some("task".to_string()),
+            command_id: None,
+            delivery_state: None,
+            content: "older task".to_string(),
+        },
+    ];
+    let turns = restored_turns_from_history_records(&records);
+    assert_eq!(turns.len(), 2);
+    // Simulate a snapshot-omitted session: turns live in the Host, the client
+    // only holds the `turns_omitted` marker and must fetch them on selection.
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("session_a")
+        .unwrap()
+        .turns = turns;
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("session_a")
+        .unwrap()
+        .turns_omitted = true;
+
+    // Correlated request: result rides on the completion event plus a Committed ack.
+    let command_id = "session_turns_load_correlated";
+    assert!(reserve_command_dedup(&state, command_id).unwrap().is_none());
+    let correlated = execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: Some(command_id.to_string()),
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: ClientCommand::SessionTurnsLoad {
+                session_id: "session_a".to_string(),
+            },
+        },
+    );
+    assert!(matches!(
+        correlated.ack,
+        Some(WireEvent::CommandAck {
+            status: CommandAckStatus::Committed,
+            ..
+        })
+    ));
+    let Some(WireEvent::SessionTurns { session_id, turns }) = correlated.event else {
+        panic!("session_turns_load must deliver its result directly");
+    };
+    assert_eq!(session_id, "session_a");
+    let turn_ids = turns
+        .iter()
+        .map(|turn| turn.turn_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(turn_ids, ["turn_older", "turn_recent"]);
+    assert!(matches!(
+        reserve_command_dedup(&state, command_id).unwrap(),
+        Some(CommandDedupState::Committed {
+            serialized_event: Some(_),
+            ..
+        })
+    ));
+
+    // Uncorrelated request (exactly what the WebUI sends): no ack, but the
+    // payload must still be returned to the delivery layer.
+    let uncorrelated = execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: None,
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: ClientCommand::SessionTurnsLoad {
+                session_id: "session_a".to_string(),
+            },
+        },
+    );
+    assert!(uncorrelated.ack.is_none());
+    let Some(WireEvent::SessionTurns { session_id, turns }) = uncorrelated.event else {
+        panic!("uncorrelated session_turns_load must still deliver its result");
+    };
+    assert_eq!(session_id, "session_a");
+    assert_eq!(turns.len(), 2);
+}
+
 fn set_test_mem(state: &AppState, data_dir: PathBuf, space: &str) {
     *state.mem.lock().unwrap() = WebMemState::new(data_dir, space.to_string()).unwrap();
 }
