@@ -3810,6 +3810,317 @@ fn turn_images_anchor_to_the_input_delta_on_every_round() {
     let _ = fs::remove_dir_all(dir);
 }
 
+#[test]
+fn compacted_turn_images_are_reattached_behind_the_summary_not_at_the_tail() {
+    // Production finding (session nkm3jo, round 86): the user attached one
+    // screenshot at turn start; a mid-turn compaction discarded the task
+    // delta, and every later round appended the labelled image message after
+    // the whole live history, so the model saw a fresh user image as the
+    // newest message on every round and re-acknowledged it again and again.
+    // After the compaction the image must be re-attached exactly once, right
+    // after the compaction-summary delta and before the live history, at the
+    // same place on every later round; the tail stays tool exchanges and the
+    // trailer.
+    #[derive(Default)]
+    struct CompactedImageUi {
+        rounds: Vec<WireRound>,
+    }
+    struct WireRound {
+        anchor: Option<String>,
+        // (first text, has_image, delta_id) per message, in wire order
+        messages: Vec<(String, bool, Option<String>)>,
+    }
+    impl TurnUi for CompactedImageUi {
+        fn on_model_api_request(
+            &mut self,
+            _round: u32,
+            request: &crate::ModelInteractionRequest,
+            api_payload: &serde_json::Value,
+        ) {
+            let messages = api_payload["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .map(|message| {
+                    let parts = message["content"].as_array();
+                    let text = match &parts {
+                        Some(parts) => parts
+                            .iter()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        None => message["content"].as_str().unwrap_or_default().to_string(),
+                    };
+                    let has_image = parts
+                        .as_ref()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"));
+                    let delta_id = text
+                        .lines()
+                        .find_map(|line| {
+                            crate::response_protocol::KNOWN_PROMPT_BOUNDARIES
+                                .iter()
+                                .find_map(|boundaries| boundaries.parse_delta_id(line.trim_end()))
+                        })
+                        .or_else(|| {
+                            crate::response_protocol::KNOWN_PROMPT_BOUNDARIES
+                                .iter()
+                                .find_map(|boundaries| boundaries.parse_delta_id(&text))
+                        });
+                    (text, has_image, delta_id)
+                })
+                .collect();
+            self.rounds.push(WireRound {
+                anchor: request.images_delta_id.clone(),
+                messages,
+            });
+        }
+    }
+    struct CompactThenWorkModel {
+        prompts: Vec<String>,
+    }
+    impl ModelClient for CompactThenWorkModel {
+        fn call_model(
+            &mut self,
+            _config: &ModelServiceConfig,
+            _prompt: &str,
+            _audit_file: &Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            panic!("native turn must use call_model_interaction")
+        }
+
+        fn call_model_interaction(
+            &mut self,
+            config: &ModelServiceConfig,
+            _request: &ModelInteractionRequest,
+            _audit_file: &Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            let (name, arguments, usage_tokens) = match self.prompts.len() {
+                0 => ("run_bash", serde_json::json!({"cmd": "printf one"}), 1_000),
+                // Discard every delta but this request's own, i.e. the task
+                // delta that carries the turn-start image anchor.
+                1 => (
+                    "context_compress",
+                    serde_json::json!({
+                        "summary": "用户要求：按截图固定这条线。",
+                        "keywords": "screenshot pin line"
+                    }),
+                    1_100,
+                ),
+                2 | 3 => ("run_bash", serde_json::json!({"cmd": "printf two"}), 1_200),
+                _ => (
+                    "task_finished",
+                    serde_json::json!({"summary": "done after compaction"}),
+                    1_300,
+                ),
+            };
+            self.prompts.push(String::new());
+            Ok(LlmResponse {
+                tool_calls: vec![crate::NativeToolCall {
+                    assistant_continuation: None,
+                    id: format!("call_{}", self.prompts.len()),
+                    name: name.to_string(),
+                    arguments: arguments.clone(),
+                    raw_arguments: arguments.to_string(),
+                }],
+                content: format!("progress {}", self.prompts.len()),
+                model_name: config.model.clone(),
+                usage: usage(usage_tokens, 10),
+                truncated: false,
+            })
+        }
+    }
+    let dir = tmp_dir("compacted_turn_images");
+    let audit = dir.join("audit.json");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let mut config = test_config();
+    config.interaction.tool_call_mode = crate::ToolCallMode::Native;
+    let mut ui = CompactedImageUi::default();
+    let mut model = CompactThenWorkModel {
+        prompts: Vec::new(),
+    };
+    let images = vec![crate::ModelImagePart::new("image/png", "UElO")];
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "fix-pin-marker: 按这张截图把这条线固定住",
+            session: "compacted_turn_images",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &images,
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.text, "done after compaction");
+    assert!(ui.rounds.len() >= 5, "rounds: {}", ui.rounds.len());
+
+    let anchor = ui.rounds[0]
+        .anchor
+        .clone()
+        .expect("first round knows the turn input delta");
+    // Round one: anchored to the user message that carries the task text.
+    let first = &ui.rounds[0];
+    let first_image = first
+        .messages
+        .iter()
+        .position(|(_, has_image, _)| *has_image)
+        .expect("round one sends the image");
+    assert!(first.messages[first_image].0.contains("fix-pin-marker"));
+
+    // Rounds after the compaction: the task delta is gone, so the anchor
+    // cannot match; the image is re-attached at the stable slot.
+    let post: Vec<&WireRound> = ui
+        .rounds
+        .iter()
+        .skip(2)
+        .filter(|round| {
+            !round
+                .messages
+                .iter()
+                .any(|(_, _, delta)| delta.as_deref() == Some(anchor.as_str()))
+        })
+        .collect();
+    assert!(
+        post.len() >= 2,
+        "the task delta must be compacted away in later rounds"
+    );
+    for round in &post {
+        let image_indexes: Vec<usize> = round
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, has_image, _))| *has_image)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            image_indexes.len(),
+            1,
+            "exactly one image message after compaction: {:?}",
+            round.messages
+        );
+        let index = image_indexes[0];
+        let (text, _, _) = &round.messages[index];
+        assert!(
+            text.contains("not a new upload"),
+            "the re-attachment is labelled: {text}"
+        );
+        // The slot sits right behind the compaction summary delta ...
+        let summary_index = round
+            .messages
+            .iter()
+            .position(|(text, _, _)| text.contains("context compression summary"))
+            .expect("compaction summary in the prompt");
+        assert_eq!(
+            index,
+            summary_index + 1,
+            "slot follows the summary delta: {:?}",
+            round
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(i, (text, has_image, delta))| (
+                    i,
+                    *has_image,
+                    delta.clone(),
+                    text.lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .chars()
+                        .take(90)
+                        .collect::<String>()
+                ))
+                .collect::<Vec<_>>()
+        );
+        // ... and whatever comes next (later live exchanges, the trailer)
+        // follows it, so the image is never the newest user message. On the
+        // round right after the compaction nothing follows yet: the image is
+        // the only history the model has, directly behind the summary.
+        let (tail_text, tail_image, _) = round.messages.last().unwrap();
+        if tail_text.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER {
+            assert!(!*tail_image, "trailer stays last: {tail_text}");
+        } else {
+            // No trailer item (native mode folds it into the system block):
+            // the tail may only be the slot itself or a live exchange.
+            assert!(
+                *tail_image || !tail_text.contains("not a new upload"),
+                "a labelled image never precedes anything: {tail_text}"
+            );
+        }
+        // Stable across rounds: the same predecessor (the summary delta), and on
+        // rounds with live exchanges those exchanges follow the slot.
+        assert_eq!(
+            round.messages[summary_index].2.as_deref(),
+            post[0].messages[post[0]
+                .messages
+                .iter()
+                .position(|(text, _, _)| text.contains("context compression summary"))
+                .unwrap()]
+            .2
+            .as_deref(),
+            "slot predecessor must not change between rounds"
+        );
+        // Live exchanges (assistant progress + tool results) never precede
+        // the slot: the model meets the image as history before any of its
+        // own later work.
+        let live_before_slot = round.messages[..index]
+            .iter()
+            .any(|(text, _, _)| text.contains("progress") || text.contains("action_result"));
+        assert!(
+            !live_before_slot,
+            "live exchanges never precede the slot: {:?}",
+            &round.messages[..index]
+        );
+    }
+    // At least one post-compaction round carries live exchanges, and there
+    // the image precedes them (the model reads it as history, not as new).
+    let live_rounds: Vec<&WireRound> = post
+        .iter()
+        .copied()
+        .filter(|round| {
+            round
+                .messages
+                .iter()
+                .any(|(text, _, _)| text.contains("action_result"))
+        })
+        .collect();
+    assert!(
+        live_rounds.len() >= 2,
+        "later rounds must carry live exchanges: {}",
+        live_rounds.len()
+    );
+    for round in &live_rounds {
+        let slot = round
+            .messages
+            .iter()
+            .position(|(_, has_image, _)| *has_image)
+            .unwrap();
+        let first_live = round
+            .messages
+            .iter()
+            .position(|(_, _, delta)| delta.is_some() && delta.as_deref() != Some("pd_3"))
+            .unwrap();
+        assert!(
+            slot < first_live,
+            "image precedes the live history: slot {slot}, first live delta {first_live}"
+        );
+    }
+    assert!(
+        !ui.rounds[2..]
+            .iter()
+            .any(|round| round.anchor.as_deref() != Some(anchor.as_str())),
+        "the anchor id itself is never rewritten: the fix is placement only"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn user_supplement_dispatch_timeout_prompt_includes_still_running_work() {

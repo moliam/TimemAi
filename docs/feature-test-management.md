@@ -614,6 +614,30 @@ turn's images rode on the system prompt. `turn_images_never_anchor_to_the_
 system_prompt_quoting_the_delta_example` pins the rule on every protocol: only
 a `user` message may carry the anchored delta (the OpenAI Responses
 `instructions` and Anthropic top-level `system` must stay image-free).
+`images_whose_anchor_was_compacted_away_are_reattached_at_a_stable_slot`
+(production finding, long turn with a turn-start screenshot: round 86 and
+every round after a mid-turn compaction appended the labelled image after the
+whole live history, so the model read a fresh user image as the newest
+message and re-acknowledged it each round) pins the post-compaction contract
+on every protocol: the anchor delta is gone, the image is re-attached exactly
+once right after the compaction-summary delta (including the runtime notes
+re-injected into that delta), in front of the live history and the response
+trailer, at the same index when the live history grows and behind the latest
+summary after a second compaction; the stable slot also keeps the image
+inside the provider cache prefix. `every_image_group_compacted_away_keeps_
+its_own_slot_in_group_order` covers turn input plus several mid-turn
+supplement groups losing their anchors at once (one labelled message per
+group, group order, no reversal, nothing at the tail).
+`a_compacted_anchor_without_any_summary_degrades_to_after_the_first_user_
+delta` pins the fail-closed shape when the anchor is missing without any
+summary (after the first user delta item, before the trailer, never the
+newest message). Inline mode keeps the legacy shape: its whole prompt is one
+user text, so a trailing part cannot impersonate a new message.
+`session_runtime::tests::compacted_turn_images_are_reattached_behind_the_
+summary_not_at_the_tail` drives a real native turn (tool round, compaction
+that discards the task delta, two more tool rounds, finish) and checks every
+post-compaction wire body: one labelled image directly behind the summary
+delta, live exchanges never before it, anchor id untouched.
 `multimodal_audit_events_redact_image_payloads` keeps base64
 payloads out of audit dumps. Host `turn_image_parts_encodes_images_skips_files_
 and_fails_closed` covers base64 encoding, non-image skipping and oversized or

@@ -391,8 +391,15 @@ pub fn prepare_model_interaction_http_request(
 /// more importantly, stops presenting the model with a fresh trailing
 /// image-only user message on every round: that read as "the user sent
 /// another screenshot" and made the model re-acknowledge the screenshot in
-/// each round. Without an anchor (inline mode or an unknown delta) the images
-/// fall back to one trailing user message after text/native assembly.
+/// each round.
+///
+/// When the anchor names a delta the body no longer carries (a compaction
+/// discarded it), the image is re-attached at a **stable position** in native
+/// mode: right after the compaction-summary delta and its exchanges, before
+/// the live history. That position is identical on every later round of the
+/// turn (it sits in the cached prefix) and it never reads as the newest user
+/// message. Without an anchor (inline mode) the images fall back to one
+/// trailing user message after text/native assembly.
 const COMPACTED_IMAGE_ANCHOR_NOTE: &str = "The image part(s) in this message were attached by the user earlier in this turn; context compaction removed the block that carried them, so they are re-attached here. They are not a new upload.";
 
 fn attach_interaction_images(
@@ -437,8 +444,10 @@ fn attach_interaction_images(
     // An anchor that names a delta the body no longer carries (compaction
     // replaced the block that held it) must not leave an unexplained
     // image-only message at the tail: the model would read it as a new
-    // screenshot the user just sent. Name the re-attachment instead. The
-    // anchor-less fallback (inline mode) keeps the legacy shape.
+    // screenshot the user just sent. Name the re-attachment instead, and in
+    // native mode place it at the stable re-attachment slot (see
+    // `reattached_image_insert_index`). The anchor-less fallback (inline
+    // mode) keeps the legacy trailing shape.
     let image_parts = if anchor.is_some() {
         let mut parts = vec![match protocol {
             ApiProtocol::OpenAiResponses => json!({
@@ -453,9 +462,18 @@ fn attach_interaction_images(
         image_parts
     };
     let image_message = json!({"role": "user", "content": image_parts});
+    // Inline mode renders the whole prompt as one user text, so there is no
+    // "newest message" for a trailing image to impersonate; it keeps the
+    // legacy shape.
+    let insert_index =
+        (anchor.is_some() && is_native).then(|| reattached_image_insert_index(body, protocol));
     match protocol {
         ApiProtocol::OpenAiResponses => {
-            openai_responses_input_array(body).push(image_message);
+            let input = openai_responses_input_array(body);
+            match insert_index {
+                Some(index) if index < input.len() => input.insert(index, image_message),
+                _ => input.push(image_message),
+            }
         }
         ApiProtocol::OpenAiCompatible => {
             let messages = body
@@ -463,7 +481,10 @@ fn attach_interaction_images(
                 .and_then(|body| body.get_mut("messages"))
                 .and_then(Value::as_array_mut)
                 .expect("chat body must keep a messages array");
-            messages.push(image_message);
+            match insert_index {
+                Some(index) if index < messages.len() => messages.insert(index, image_message),
+                _ => messages.push(image_message),
+            }
         }
         ApiProtocol::Anthropic => {
             let messages = body
@@ -472,10 +493,16 @@ fn attach_interaction_images(
                 .and_then(Value::as_array_mut)
                 .expect("anthropic body must keep a messages array");
             if is_native {
-                // Native history already contains consecutive user messages
-                // (tool results followed by pending deltas); one more trailing
-                // user message keeps the marked cache prefix untouched.
-                messages.push(image_message);
+                match insert_index {
+                    Some(index) if index < messages.len() => messages.insert(index, image_message),
+                    _ => {
+                        // Native history already contains consecutive user
+                        // messages (tool results followed by pending deltas);
+                        // one more trailing user message keeps the marked
+                        // cache prefix untouched.
+                        messages.push(image_message)
+                    }
+                }
             } else {
                 // Inline builds exactly one user message; Anthropic requires
                 // alternating roles, so the image parts join that message.
@@ -494,6 +521,98 @@ fn attach_interaction_images(
             }
         }
     }
+}
+
+/// Where a re-attached (anchor compacted away) image message goes in the
+/// native item list so it is both stable across rounds and never the newest
+/// user message.
+///
+/// Native items alternate between delta items (text opening with
+/// `[BEGIN DELTA delta_id: X]`) and the exchanges that follow them. The
+/// compaction summary is an assistant slice inside its own delta item, which
+/// also carries the runtime notes re-injected after the compaction. The
+/// stable slot is right after that delta's exchanges, i.e. in front of the
+/// next delta item (the live history) — or before the response trailer /
+/// at the end when nothing follows.
+///
+/// Without a compaction summary the anchor cannot be legitimately missing,
+/// so the slot degrades to right after the first user delta item (still
+/// before the live history) and, failing that, to the end of the list.
+fn reattached_image_insert_index(body: &Value, protocol: ApiProtocol) -> usize {
+    let empty: Vec<Value> = Vec::new();
+    let items: &[Value] = match protocol {
+        ApiProtocol::OpenAiResponses => body
+            .get("input")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty),
+        _ => body
+            .get("messages")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty),
+    };
+    let item_text = |item: &Value| -> String {
+        match protocol {
+            ApiProtocol::OpenAiResponses => item
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|parts| parts.first())
+                .and_then(|part| part.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            ApiProtocol::OpenAiCompatible => item
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            ApiProtocol::Anthropic => item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| part.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default(),
+        }
+    };
+    let is_summary_delta = |item: &Value| -> bool {
+        let role = item.get("role").and_then(Value::as_str);
+        if role != Some("user") {
+            return false;
+        }
+        let text = item_text(item);
+        prompt_delta_id(&text).is_some()
+            && (text.contains("(context compression summary)")
+                || text.contains("kind=\"context_compression_summary\""))
+    };
+    let is_user_delta = |item: &Value| -> bool {
+        item.get("role").and_then(Value::as_str) == Some("user")
+            && prompt_delta_id(&item_text(item)).is_some()
+    };
+    let is_trailer = |item: &Value| -> bool {
+        item.get("role").and_then(Value::as_str) == Some("user")
+            && item_text(item).trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER
+    };
+    let anchor = items
+        .iter()
+        .rposition(is_summary_delta)
+        .or_else(|| items.iter().position(is_user_delta));
+    let Some(anchor) = anchor else {
+        return items.len();
+    };
+    // Skip the exchanges (assistant / tool / function_call_output items, all
+    // non-user or non-delta) that belong to the anchor delta, and any image
+    // message already placed there by an earlier group; stop in front of the
+    // next user delta item or the response trailer. Groups inserted in
+    // sequence therefore keep their order instead of reversing.
+    let mut index = anchor + 1;
+    while index < items.len() && !is_user_delta(&items[index]) && !is_trailer(&items[index]) {
+        index += 1;
+    }
+    index
 }
 
 /// A rendered user block starts with `[BEGIN DELTA delta_id: <id>]` (or the

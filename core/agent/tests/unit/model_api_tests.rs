@@ -1493,8 +1493,9 @@ fn turn_images_anchor_to_the_input_delta_user_message_on_every_protocol() {
     }
 
     // An anchor that names a delta the body does not carry (compacted away,
-    // or simply unknown) still delivers the images, now as a labelled trailing
-    // message instead of a bare one; the inline anchor-less fallback stays bare.
+    // or simply unknown) still delivers the images as a labelled message at
+    // the stable re-attachment slot: right after the first user delta item
+    // when there is no compaction summary, and before the response trailer.
     let mut request = image_interaction_request(ToolCallMode::Native);
     request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
     request.images_delta_id = Some("pd_unknown".to_string());
@@ -1503,10 +1504,27 @@ fn turn_images_anchor_to_the_input_delta_user_message_on_every_protocol() {
             .model_request
             .body;
     let messages = body["messages"].as_array().unwrap();
-    let tail = messages.last().unwrap()["content"].as_array().unwrap();
-    assert_eq!(tail.len(), 2, "{tail:?}");
-    assert_eq!(tail[0]["type"], "text");
-    assert_eq!(tail[1]["type"], "image_url");
+    assert_eq!(
+        messages.len(),
+        4,
+        "system, delta, image, trailer: {messages:?}"
+    );
+    assert!(messages[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("delta_id: pd_1"));
+    let slot = &messages[2];
+    assert_eq!(slot["role"], "user");
+    let parts = slot["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(parts[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not a new upload"));
+    assert_eq!(parts[1]["type"], "image_url");
+    assert!(messages[3]["content"]
+        .as_str()
+        .is_some_and(|text| text.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER));
     request.images_delta_id = None;
     let body =
         prepare_model_interaction_http_request(&config(ApiProtocol::OpenAiCompatible), &request)
@@ -1598,18 +1616,86 @@ fn turn_images_never_anchor_to_the_system_prompt_quoting_the_delta_example() {
     }
 }
 
-#[test]
-fn images_whose_anchor_was_compacted_away_are_reattached_with_a_label() {
-    // e2e finding (isolated Host): after a mid-turn context compaction the
-    // turn's input delta is gone, so `images_delta_id` no longer matches and
-    // the fallback appended a bare image-only user message. The model read it
-    // as a fresh screenshot with no explanation. A known-but-missing anchor
-    // must label the re-attachment; the anchor-less (inline) fallback keeps
-    // the legacy shape.
-    let prompt = concat!(
-        "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
-        "[BEGIN DELTA delta_id: pd_9, time_ms: 1]\n\n## ASSISTANT (context compression summary)\nSUMMARY\n\n",
+/// Wire-order view of a native body: one entry per message / input item as
+/// `(role, text, image_payload_count)`. `text` concatenates every text part
+/// of the item, so labelled image messages read as their label. Items
+/// without a role (Responses `function_call` / `function_call_output`) keep
+/// an empty role.
+fn native_wire_items(protocol: ApiProtocol, body: &Value) -> Vec<(String, String, usize)> {
+    let raw: Vec<&Value> = match protocol {
+        ApiProtocol::OpenAiResponses => body["input"].as_array().unwrap().iter().collect(),
+        _ => body["messages"].as_array().unwrap().iter().collect(),
+    };
+    raw.iter()
+        .map(|item| {
+            let text = match item.get("content") {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Array(parts)) => parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            let images = item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter(|part| {
+                            matches!(
+                                part["type"].as_str(),
+                                Some("image_url") | Some("input_image") | Some("image")
+                            )
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            (
+                item["role"].as_str().unwrap_or("").to_string(),
+                text,
+                images,
+            )
+        })
+        .collect()
+}
+
+fn compacted_prompt(second_summary: bool) -> String {
+    let mut prompt = String::from("[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n");
+    prompt.push_str(
+        "[BEGIN DELTA delta_id: pd_9, time_ms: 1]\n\n## ASSISTANT (context compression summary)\nSUMMARY ONE\n\n## RUNTIME\nRe-injected work instructions.\n\n",
     );
+    if second_summary {
+        prompt.push_str(
+            "[BEGIN DELTA delta_id: pd_20, time_ms: 2]\n\n## ASSISTANT (context compression summary)\nSUMMARY TWO\n\n",
+        );
+    }
+    prompt.push_str("[BEGIN DELTA delta_id: pd_21, time_ms: 3]\n\n## RUNTIME\nlive note\n\n");
+    prompt
+}
+
+/// Indices of the items that carry an image payload, in wire order.
+fn image_item_indexes(items: &[(String, String, usize)]) -> Vec<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, images))| *images > 0)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+#[test]
+fn images_whose_anchor_was_compacted_away_are_reattached_at_a_stable_slot() {
+    // Production finding (session nkm3jo, round 86): every round after the
+    // compaction appended the labelled image message after the whole live
+    // history, so the model saw a user image as the newest message on every
+    // round and re-acknowledged "the screenshot" again and again. The label
+    // says "not a new upload"; the position said the opposite, and position
+    // wins. The re-attachment must sit right after the compaction-summary
+    // delta (including the runtime notes re-injected into that delta) and in
+    // front of the live history, at the same index on every round.
+    let prompt = compacted_prompt(false);
     for protocol in [
         ApiProtocol::OpenAiCompatible,
         ApiProtocol::OpenAiResponses,
@@ -1622,32 +1708,98 @@ fn images_whose_anchor_was_compacted_away_are_reattached_with_a_label() {
         let body = prepare_model_interaction_http_request(&config(protocol), &request)
             .model_request
             .body;
-        let (tail, text) = match protocol {
-            ApiProtocol::OpenAiCompatible | ApiProtocol::Anthropic => {
-                let messages = body["messages"].as_array().unwrap();
-                let tail = messages.last().unwrap();
-                let parts = tail["content"].as_array().unwrap();
-                (
-                    tail.clone(),
-                    parts[0]["text"].as_str().unwrap_or("").to_string(),
-                )
-            }
-            ApiProtocol::OpenAiResponses => {
-                let input = body["input"].as_array().unwrap();
-                let tail = input.last().unwrap();
-                let parts = tail["content"].as_array().unwrap();
-                (
-                    tail.clone(),
-                    parts[0]["text"].as_str().unwrap_or("").to_string(),
-                )
-            }
-        };
-        assert_eq!(tail["role"], "user", "{protocol:?}");
-        assert!(
-            text.contains("not a new upload"),
-            "{protocol:?}: the re-attached image must be labelled: {tail}"
+        let items = native_wire_items(protocol, &body);
+        let summary_index = items
+            .iter()
+            .position(|(_, text, _)| text.contains("SUMMARY ONE"))
+            .unwrap_or_else(|| panic!("{protocol:?}: {items:?}"));
+        let live_index = items
+            .iter()
+            .position(|(_, text, _)| text.contains("live note"))
+            .unwrap_or_else(|| panic!("{protocol:?}: {items:?}"));
+        assert_eq!(
+            image_item_indexes(&items),
+            vec![summary_index + 1],
+            "{protocol:?}: exactly one image item, right after the summary delta: {items:?}"
         );
-        assert!(tail.to_string().contains("QUJD"), "{protocol:?}");
+        let slot = &items[summary_index + 1];
+        assert_eq!(slot.0, "user", "{protocol:?}");
+        assert!(
+            slot.1.contains("not a new upload"),
+            "{protocol:?}: the re-attached image must be labelled: {slot:?}"
+        );
+        assert!(
+            items[summary_index]
+                .1
+                .contains("Re-injected work instructions"),
+            "{protocol:?}: summary delta keeps its re-injected notes: {items:?}"
+        );
+        assert_eq!(
+            live_index,
+            summary_index + 2,
+            "{protocol:?}: live history follows the slot: {items:?}"
+        );
+        assert!(
+            items.last().unwrap().2 == 0,
+            "{protocol:?}: tail must not carry the image: {items:?}"
+        );
+        // The same index when the live history grows: the slot is stable
+        // across rounds, so it stays inside the cached prefix.
+        request.native_exchanges = vec![crate::NativeExchange {
+            delta_id: "pd_21".to_string(),
+            assistant_text: "working".to_string(),
+            calls: vec![crate::NativeToolCall {
+                assistant_continuation: None,
+                id: "call_1".to_string(),
+                name: "count_lines".to_string(),
+                arguments: json!({}),
+                raw_arguments: "{}".to_string(),
+            }],
+            results: vec![crate::NativeToolResult {
+                call_id: "call_1".to_string(),
+                name: "count_lines".to_string(),
+                content: "42".to_string(),
+                is_error: false,
+            }],
+        }];
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let items = native_wire_items(protocol, &body);
+        assert_eq!(
+            image_item_indexes(&items),
+            vec![summary_index + 1],
+            "{protocol:?}: slot must not move when the live history grows: {items:?}"
+        );
+    }
+    // A second compaction: the slot follows the latest summary, not the first.
+    let prompt = compacted_prompt(true);
+    let mut request = image_interaction_request(ToolCallMode::Native);
+    request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+    request.images_delta_id = Some("pd_1".to_string());
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let items = native_wire_items(protocol, &body);
+        let first = items
+            .iter()
+            .position(|(_, text, _)| text.contains("SUMMARY ONE"))
+            .unwrap();
+        let second = items
+            .iter()
+            .position(|(_, text, _)| text.contains("SUMMARY TWO"))
+            .unwrap();
+        assert_eq!(
+            image_item_indexes(&items),
+            vec![second + 1],
+            "{protocol:?}: second compaction moves the slot behind the latest summary: {items:?}"
+        );
+        assert!(first < second, "{protocol:?}");
     }
     // Anchor-less fallback (inline mode) is unchanged: bare image message.
     let mut request = image_interaction_request(ToolCallMode::Inline);
@@ -1660,6 +1812,117 @@ fn images_whose_anchor_was_compacted_away_are_reattached_with_a_label() {
     let tail = body["messages"].as_array().unwrap().last().unwrap();
     let parts = tail["content"].as_array().unwrap();
     assert_eq!(parts[0]["type"], "image_url", "inline fallback stays bare");
+}
+
+#[test]
+fn every_image_group_compacted_away_keeps_its_own_slot_in_group_order() {
+    // Several groups can lose their anchor at once (the turn's input plus
+    // mid-turn supplements). Each must be re-attached once, in group order,
+    // directly after the summary delta and in front of the live history;
+    // none may trail, and a group's images stay inside one message.
+    let prompt = compacted_prompt(false);
+    let mut request = image_interaction_request(ToolCallMode::Native);
+    request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+    request.images_delta_id = Some("pd_1".to_string());
+    request.supplement_image_groups = vec![
+        (
+            "pd_5".to_string(),
+            vec![
+                ModelImagePart::new("image/png", "QUJD"),
+                ModelImagePart::new("image/webp", "V0VCUA=="),
+            ],
+        ),
+        (
+            "pd_7".to_string(),
+            vec![ModelImagePart::new("image/jpeg", "REVG")],
+        ),
+    ];
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let items = native_wire_items(protocol, &body);
+        let summary_index = items
+            .iter()
+            .position(|(_, text, _)| text.contains("SUMMARY ONE"))
+            .unwrap();
+        let live_index = items
+            .iter()
+            .position(|(_, text, _)| text.contains("live note"))
+            .unwrap();
+        assert_eq!(
+            image_item_indexes(&items),
+            vec![summary_index + 1, summary_index + 2, summary_index + 3],
+            "{protocol:?}: {items:?}"
+        );
+        assert_eq!(live_index, summary_index + 4, "{protocol:?}: {items:?}");
+        // turn input (1 image), pd_5 (2 images), pd_7 (1 image): group order.
+        let counts: Vec<usize> = items[summary_index + 1..=summary_index + 3]
+            .iter()
+            .map(|(_, _, images)| *images)
+            .collect();
+        assert_eq!(counts, vec![1, 2, 1], "{protocol:?}: {items:?}");
+        let slot_texts: Vec<&str> = items[summary_index + 1..=summary_index + 3]
+            .iter()
+            .map(|(_, text, _)| text.as_str())
+            .collect();
+        assert!(
+            slot_texts
+                .iter()
+                .all(|text| text.contains("not a new upload")),
+            "{protocol:?}: every re-attached group is labelled: {items:?}"
+        );
+        assert!(
+            items.last().unwrap().2 == 0,
+            "{protocol:?}: nothing at the tail: {items:?}"
+        );
+    }
+}
+
+#[test]
+fn a_compacted_anchor_without_any_summary_degrades_to_after_the_first_user_delta() {
+    // A lost anchor without a compaction summary is a programming error, not
+    // a flow the product reaches; still fail closed: deliver the image once,
+    // after the first user delta item and in front of the response trailer,
+    // never as the newest message.
+    let prompt = concat!(
+        "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: pd_30, time_ms: 1]\n\n## USER\nlater text\n\n",
+    );
+    let mut request = image_interaction_request(ToolCallMode::Native);
+    request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+    request.images_delta_id = Some("pd_1".to_string());
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let items = native_wire_items(protocol, &body);
+        let delta_index = items
+            .iter()
+            .position(|(_, text, _)| text.contains("later text"))
+            .unwrap();
+        assert_eq!(
+            image_item_indexes(&items),
+            vec![delta_index + 1],
+            "{protocol:?}: {items:?}"
+        );
+        assert!(
+            items[delta_index + 1].1.contains("not a new upload"),
+            "{protocol:?}: {items:?}"
+        );
+        assert!(
+            items.last().unwrap().1.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER,
+            "{protocol:?}: the trailer stays the last item: {items:?}"
+        );
+    }
 }
 
 #[test]
