@@ -7819,7 +7819,8 @@ const ChatLibraryFavoriteRow = memo(function ChatLibraryFavoriteRow({
   deleteMode: boolean;
   selected: boolean;
   pending: boolean;
-  onOpen: (sessionId: string, turnId: string) => void;
+  /** Default click: read the saved snapshot in the panel's reading view. */
+  onOpen: (favoriteId: string) => void;
   onToggleSelection: (favoriteId: string) => void;
 }) {
   return (
@@ -7841,9 +7842,7 @@ const ChatLibraryFavoriteRow = memo(function ChatLibraryFavoriteRow({
               : `Open ${item.sessionName}`
         }
         onClick={() =>
-          deleteMode
-            ? onToggleSelection(item.id)
-            : onOpen(item.sessionId, item.turnId)
+          deleteMode ? onToggleSelection(item.id) : onOpen(item.id)
         }
       >
         {deleteMode && (
@@ -7940,6 +7939,10 @@ function ChatLibraryPanel({
   onClose: () => void;
 }) {
   const [openNotice, setOpenNotice] = useState<string | null>(null);
+  // 阅读视图：默认点击一条收藏就在面板内单独渲染它的快照（Markdown 全文），
+  // 用户大多只想看收藏的那段文字；「跳转到聊天上下文」是显式的第二步。
+  const [readingFavoriteId, setReadingFavoriteId] = useState<string | null>(null);
+  const [readingNotice, setReadingNotice] = useState<string | null>(null);
   const [favoriteSort, setFavoriteSort] = useState<
     "time-desc" | "time-asc" | "size-desc" | "size-asc"
   >("time-desc");
@@ -7955,19 +7958,27 @@ function ChatLibraryPanel({
   );
   const onOpenRef = useRef(onOpen);
   onOpenRef.current = onOpen;
-  const openLibraryItem = useCallback(
-    (sessionId: string, turnId: string) => {
-      if (!onOpenRef.current(sessionId, turnId))
-        setOpenNotice(t("chatLibrary.sessionMissing"));
-    },
-    [],
-  );
+  const openLibraryItem = useCallback((sessionId: string, turnId: string) => {
+    if (!onOpenRef.current(sessionId, turnId)) setOpenNotice(t("chatLibrary.sessionMissing"));
+  }, []);
   useEffect(() => {
     if (scope !== "favorites") {
       setFavoriteDeleteMode(false);
       setSelectedFavoriteIds(new Set());
+      setReadingFavoriteId(null);
     }
   }, [scope]);
+  // Escape 在阅读视图里先返回列表，而不是直接关掉整个面板。
+  useEffect(() => {
+    if (!readingFavoriteId) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setReadingFavoriteId(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [readingFavoriteId]);
   useEffect(() => {
     setVisibleSearchCount(CHAT_LIBRARY_INITIAL_ROWS);
   }, [results, scope]);
@@ -8026,6 +8037,30 @@ function ChatLibraryPanel({
         }),
     [favorites, favoriteSort, knownSessionIds],
   );
+  const readingFavorite = readingFavoriteId
+    ? favoriteItems.find((item) => item.id === readingFavoriteId) ?? null
+    : null;
+  // 跳转到聊天上下文（阅读视图的第二个按钮）。会话已不存在时留在阅读视图并说明。
+  const jumpFromReading = useCallback(() => {
+    if (!readingFavorite) return;
+    if (!onOpenRef.current(readingFavorite.sessionId, readingFavorite.turnId)) {
+      setReadingNotice(t("chatLibrary.sessionMissing"));
+      readingFooterRef.current?.focus({ preventScroll: true });
+    }
+  }, [readingFavorite]);
+  const readingFooterRef = useRef<HTMLElement | null>(null);
+  const readingBodyRef = useRef<HTMLElement | null>(null);
+  // 进入阅读视图：正文滚回顶部并把焦点交给正文，键盘/读屏用户直接落在内容上。
+  useEffect(() => {
+    if (!readingFavoriteId) return;
+    setReadingNotice(null);
+    const body = readingBodyRef.current;
+    if (body) {
+      body.scrollTop = 0;
+      body.focus({ preventScroll: true });
+    }
+  }, [readingFavoriteId]);
+
   const normalizedFavoriteQuery = query.trim().toLocaleLowerCase();
   const filteredFavoriteItems = normalizedFavoriteQuery
     ? favoriteItems.filter((item) =>
@@ -8118,247 +8153,307 @@ function ChatLibraryPanel({
             <X size={16} />
           </button>
         </header>
-        <form
-          className="chat-library-search"
-          onSubmit={(event) => {
-            event.preventDefault();
-            onSearch();
-          }}
-        >
-          <label>
-            <Search size={14} />
-            <input
-              autoFocus
-              value={query}
-              maxLength={256}
-              placeholder={showingFavorites ? t("chatLibrary.filterFavorites") : t("chatLibrary.keywords")}
-              aria-label={
-                showingFavorites
-                  ? t("chatLibrary.filterFavoritesAria")
-                  : t("chatLibrary.searchHistory")
-              }
-              onChange={(event) => onQueryChange(event.target.value)}
-            />
-            {query && (
+        {readingFavorite ? (
+          <div className="chat-library-reading" data-favorite-reading={readingFavorite.id}>
+            <div className="chat-library-reading-head">
               <button
                 type="button"
-                title={t("chatLibrary.clearSearch")}
-                aria-label={t("chatLibrary.clearSearch")}
-                onClick={() => onQueryChange("")}
+                className="chat-library-reading-back"
+                onClick={() => { setReadingFavoriteId(null); setReadingNotice(null); }}
+                title={t("chatLibrary.backToFavorites")}
               >
-                <X size={12} />
+                <ChevronLeft size={14} />
+                <span>{t("chatLibrary.backToFavorites")}</span>
               </button>
-            )}
-          </label>
-          <div className="chat-library-scope">
-            <label>
-              <span>{t("nav.searchScope")}</span>
-              <select
-                aria-label={t("nav.searchScope")}
-                value={scope}
-                onChange={(event) =>
-                  onScopeChange(
-                    event.target.value as "all" | "session" | "favorites",
-                  )
-                }
-              >
-                <option value="all">{t("nav.scopeAll")}</option>
-                <option value="session" disabled={!activeSession}>
-                  {t("chatLibrary.scopeSession")}
-                </option>
-                <option value="favorites">{t("nav.scopeFavorites")}</option>
-              </select>
-            </label>
-            {!showingFavorites && (
-              <button
-                type="submit"
-                className="chat-library-submit"
-                disabled={!query.trim() || searchPending}
-              >
-                {searchPending ? (
-                  <LoaderCircle size={13} />
-                ) : (
-                  <ArrowDown className="chat-library-submit-arrow" size={13} />
+              <div className="chat-library-reading-meta">
+                <strong title={readingFavorite.sessionName}>{readingFavorite.sessionName}</strong>
+                <time dateTime={new Date(readingFavorite.createdAt).toISOString()}>{readingFavorite.formattedDate}</time>
+                {readingFavorite.sessionMissing && (
+                  <span className="chat-library-favorite-missing" title={t("chatLibrary.sessionMissing")}>
+                    {t("chatLibrary.sessionDeleted")}
+                  </span>
                 )}
-                <span>{t("chatLibrary.submit")}</span>
-              </button>
-            )}
-          </div>
-        </form>
-        <div
-          className={`chat-library-summary ${showingFavorites ? "favorites" : ""}`}
-        >
-          <span>
-            {showingFavorites
-              ? `${itemCount} saved`
-              : `${itemCount} result${itemCount === 1 ? "" : "s"}`}
-          </span>
-          {scope === "session" && activeSession && (
-            <small title={activeSession.display_name}>
-              {activeSession.display_name}
-            </small>
-          )}
-          {showingFavorites && (
-            <div className="chat-library-favorite-tools">
-              {!favoriteDeleteMode && (
-                <label>
-                  Sort{" "}
-                  <select
-                    aria-label="Sort favorites"
-                    value={favoriteSort}
-                    onChange={(event) =>
-                      setFavoriteSort(event.target.value as typeof favoriteSort)
-                    }
-                  >
-                    <option value="time-desc">{t("nav.sortNewest")}</option>
-                    <option value="time-asc">{t("nav.sortOldest")}</option>
-                    <option value="size-desc">{t("nav.sortLargest")}</option>
-                    <option value="size-asc">{t("nav.sortSmallest")}</option>
-                  </select>
-                </label>
+              </div>
+            </div>
+            <article
+              className="chat-library-reading-body markdown-body"
+              data-favorite-snapshot={readingFavorite.id}
+              tabIndex={-1}
+              ref={readingBodyRef}
+            >
+              <MarkdownContent text={readingFavorite.content} headingIdPrefix={`favorite-${readingFavorite.id}`} />
+            </article>
+            <footer className="chat-library-reading-foot" ref={readingFooterRef} tabIndex={-1}>
+              {readingNotice && (
+                <div className="chat-library-notice" role="status">
+                  <span>{readingNotice}</span>
+                </div>
               )}
-              {favoriteDeleteMode && (
+              <button
+                type="button"
+                className="chat-library-reading-back"
+                onClick={() => { setReadingFavoriteId(null); setReadingNotice(null); }}
+              >
+                <ChevronLeft size={14} />
+                <span>{t("chatLibrary.backToFavorites")}</span>
+              </button>
+              <button
+                type="button"
+                className="chat-library-reading-jump"
+                disabled={readingFavorite.sessionMissing}
+                title={readingFavorite.sessionMissing ? t("chatLibrary.sessionMissing") : t("chatLibrary.jumpToContext")}
+                onClick={jumpFromReading}
+              >
+                <MessageSquareText size={14} />
+                <span>{t("chatLibrary.jumpToContext")}</span>
+              </button>
+            </footer>
+          </div>
+        ) : (
+          <>
+          <form
+            className="chat-library-search"
+            onSubmit={(event) => {
+              event.preventDefault();
+              onSearch();
+            }}
+          >
+            <label>
+              <Search size={14} />
+              <input
+                autoFocus
+                value={query}
+                maxLength={256}
+                placeholder={showingFavorites ? t("chatLibrary.filterFavorites") : t("chatLibrary.keywords")}
+                aria-label={
+                  showingFavorites
+                    ? t("chatLibrary.filterFavoritesAria")
+                    : t("chatLibrary.searchHistory")
+                }
+                onChange={(event) => onQueryChange(event.target.value)}
+              />
+              {query && (
                 <button
                   type="button"
-                  className="chat-library-delete-cancel"
-                  onClick={cancelFavoriteDelete}
+                  title={t("chatLibrary.clearSearch")}
+                  aria-label={t("chatLibrary.clearSearch")}
+                  onClick={() => onQueryChange("")}
                 >
-                  Cancel
+                  <X size={12} />
                 </button>
               )}
+            </label>
+            <div className="chat-library-scope">
+              <label>
+                <span>{t("nav.searchScope")}</span>
+                <select
+                  aria-label={t("nav.searchScope")}
+                  value={scope}
+                  onChange={(event) =>
+                    onScopeChange(
+                      event.target.value as "all" | "session" | "favorites",
+                    )
+                  }
+                >
+                  <option value="all">{t("nav.scopeAll")}</option>
+                  <option value="session" disabled={!activeSession}>
+                    {t("chatLibrary.scopeSession")}
+                  </option>
+                  <option value="favorites">{t("nav.scopeFavorites")}</option>
+                </select>
+              </label>
+              {!showingFavorites && (
+                <button
+                  type="submit"
+                  className="chat-library-submit"
+                  disabled={!query.trim() || searchPending}
+                >
+                  {searchPending ? (
+                    <LoaderCircle size={13} />
+                  ) : (
+                    <ArrowDown className="chat-library-submit-arrow" size={13} />
+                  )}
+                  <span>{t("chatLibrary.submit")}</span>
+                </button>
+              )}
+            </div>
+          </form>
+          <div
+            className={`chat-library-summary ${showingFavorites ? "favorites" : ""}`}
+          >
+            <span>
+              {showingFavorites
+                ? `${itemCount} saved`
+                : `${itemCount} result${itemCount === 1 ? "" : "s"}`}
+            </span>
+            {scope === "session" && activeSession && (
+              <small title={activeSession.display_name}>
+                {activeSession.display_name}
+              </small>
+            )}
+            {showingFavorites && (
+              <div className="chat-library-favorite-tools">
+                {!favoriteDeleteMode && (
+                  <label>
+                    Sort{" "}
+                    <select
+                      aria-label="Sort favorites"
+                      value={favoriteSort}
+                      onChange={(event) =>
+                        setFavoriteSort(event.target.value as typeof favoriteSort)
+                      }
+                    >
+                      <option value="time-desc">{t("nav.sortNewest")}</option>
+                      <option value="time-asc">{t("nav.sortOldest")}</option>
+                      <option value="size-desc">{t("nav.sortLargest")}</option>
+                      <option value="size-asc">{t("nav.sortSmallest")}</option>
+                    </select>
+                  </label>
+                )}
+                {favoriteDeleteMode && (
+                  <button
+                    type="button"
+                    className="chat-library-delete-cancel"
+                    onClick={cancelFavoriteDelete}
+                  >
+                    Cancel
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`chat-library-delete ${favoriteDeleteMode ? "confirm" : ""}`}
+                  disabled={
+                    favoriteItems.length === 0 ||
+                    (favoriteDeleteMode && selectedFavoriteIds.size === 0)
+                  }
+                  onClick={() =>
+                    favoriteDeleteMode
+                      ? deleteSelectedFavorites()
+                      : setFavoriteDeleteMode(true)
+                  }
+                >
+                  {favoriteDeleteMode ? (
+                    <>
+                      <Trash2 size={12} /> Delete {selectedFavoriteIds.size}
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 size={12} /> Delete
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+          {openNotice && (
+            <div className="chat-library-notice" role="status">
+              <span>{openNotice}</span>
               <button
                 type="button"
-                className={`chat-library-delete ${favoriteDeleteMode ? "confirm" : ""}`}
-                disabled={
-                  favoriteItems.length === 0 ||
-                  (favoriteDeleteMode && selectedFavoriteIds.size === 0)
-                }
-                onClick={() =>
-                  favoriteDeleteMode
-                    ? deleteSelectedFavorites()
-                    : setFavoriteDeleteMode(true)
-                }
+                className="icon-button"
+                aria-label={t("chatLibrary.dismissNotice")}
+                onClick={() => setOpenNotice(null)}
               >
-                {favoriteDeleteMode ? (
-                  <>
-                    <Trash2 size={12} /> Delete {selectedFavoriteIds.size}
-                  </>
-                ) : (
-                  <>
-                    <Trash2 size={12} /> Delete
-                  </>
-                )}
+                <X size={13} />
               </button>
             </div>
           )}
-        </div>
-        {openNotice && (
-          <div className="chat-library-notice" role="status">
-            <span>{openNotice}</span>
-            <button
-              type="button"
-              className="icon-button"
-              aria-label={t("chatLibrary.dismissNotice")}
-              onClick={() => setOpenNotice(null)}
+          {!showingFavorites ? (
+            <div
+              className="chat-library-list search-results"
+              aria-busy={loading || undefined}
             >
-              <X size={13} />
-            </button>
-          </div>
-        )}
-        {!showingFavorites ? (
-          <div
-            className="chat-library-list search-results"
-            aria-busy={loading || undefined}
-          >
-            {loading && searchItems.length === 0 ? (
-              <div className="chat-library-empty">
-                <LoaderCircle size={16} />
-                <span>Loading…</span>
-              </div>
-            ) : searchItems.length === 0 ? (
-              <div className="chat-library-empty">
-                <span>{emptyLabel}</span>
-              </div>
-            ) : (
-              visibleSearchItems.map((item) => (
-                <ChatLibrarySearchRow
-                  item={item}
-                  onOpen={openLibraryItem}
-                  key={item.id}
-                />
-              ))
-            )}
-            {visibleSearchCount < searchItems.length && (
-              <button
-                type="button"
-                className="chat-library-load-more"
-                onClick={() =>
-                  setVisibleSearchCount((current) =>
-                    Math.min(
-                      current + CHAT_LIBRARY_MORE_ROWS,
-                      searchItems.length,
-                    ),
-                  )
-                }
-              >
-                Show{" "}
-                {Math.min(
-                  CHAT_LIBRARY_MORE_ROWS,
-                  searchItems.length - visibleSearchCount,
-                )}{" "}
-                more
-              </button>
-            )}
-          </div>
-        ) : (
-          <div
-            className={`chat-library-list favorites ${favoriteDeleteMode ? "selecting" : ""}`}
-            aria-busy={loading || undefined}
-          >
-            {loading && favoriteItems.length === 0 ? (
-              <div className="chat-library-empty">
-                <LoaderCircle size={16} />
-                <span>Loading…</span>
-              </div>
-            ) : favoriteItems.length === 0 ? (
-              <div className="chat-library-empty">
-                <span>{emptyLabel}</span>
-              </div>
-            ) : (
-              visibleFavoriteItems.map((item) => (
-                <ChatLibraryFavoriteRow
-                  item={item}
-                  deleteMode={favoriteDeleteMode}
-                  selected={selectedFavoriteIds.has(item.id)}
-                  pending={pendingFavoriteSourceKeys.has(item.sourceKey)}
-                  onOpen={openLibraryItem}
-                  onToggleSelection={toggleFavoriteSelection}
-                  key={item.id}
-                />
-              ))
-            )}
-            {visibleFavoriteCount < filteredFavoriteItems.length && (
-              <button
-                type="button"
-                className="chat-library-load-more"
-                onClick={() =>
-                  setVisibleFavoriteCount((current) =>
-                    Math.min(
-                      current + CHAT_LIBRARY_MORE_ROWS,
-                      filteredFavoriteItems.length,
-                    ),
-                  )
-                }
-              >
-                Show{" "}
-                {Math.min(
-                  CHAT_LIBRARY_MORE_ROWS,
-                  filteredFavoriteItems.length - visibleFavoriteCount,
-                )}{" "}
-                more
-              </button>
-            )}
-          </div>
+              {loading && searchItems.length === 0 ? (
+                <div className="chat-library-empty">
+                  <LoaderCircle size={16} />
+                  <span>Loading…</span>
+                </div>
+              ) : searchItems.length === 0 ? (
+                <div className="chat-library-empty">
+                  <span>{emptyLabel}</span>
+                </div>
+              ) : (
+                visibleSearchItems.map((item) => (
+                  <ChatLibrarySearchRow
+                    item={item}
+                    onOpen={(sessionId, turnId) => openLibraryItem(sessionId, turnId)}
+                    key={item.id}
+                  />
+                ))
+              )}
+              {visibleSearchCount < searchItems.length && (
+                <button
+                  type="button"
+                  className="chat-library-load-more"
+                  onClick={() =>
+                    setVisibleSearchCount((current) =>
+                      Math.min(
+                        current + CHAT_LIBRARY_MORE_ROWS,
+                        searchItems.length,
+                      ),
+                    )
+                  }
+                >
+                  Show{" "}
+                  {Math.min(
+                    CHAT_LIBRARY_MORE_ROWS,
+                    searchItems.length - visibleSearchCount,
+                  )}{" "}
+                  more
+                </button>
+              )}
+            </div>
+          ) : (
+            <div
+              className={`chat-library-list favorites ${favoriteDeleteMode ? "selecting" : ""}`}
+              aria-busy={loading || undefined}
+            >
+              {loading && favoriteItems.length === 0 ? (
+                <div className="chat-library-empty">
+                  <LoaderCircle size={16} />
+                  <span>Loading…</span>
+                </div>
+              ) : favoriteItems.length === 0 ? (
+                <div className="chat-library-empty">
+                  <span>{emptyLabel}</span>
+                </div>
+              ) : (
+                visibleFavoriteItems.map((item) => (
+                  <ChatLibraryFavoriteRow
+                    item={item}
+                    deleteMode={favoriteDeleteMode}
+                    selected={selectedFavoriteIds.has(item.id)}
+                    pending={pendingFavoriteSourceKeys.has(item.sourceKey)}
+                    onOpen={setReadingFavoriteId}
+                    onToggleSelection={toggleFavoriteSelection}
+                    key={item.id}
+                  />
+                ))
+              )}
+              {visibleFavoriteCount < filteredFavoriteItems.length && (
+                <button
+                  type="button"
+                  className="chat-library-load-more"
+                  onClick={() =>
+                    setVisibleFavoriteCount((current) =>
+                      Math.min(
+                        current + CHAT_LIBRARY_MORE_ROWS,
+                        filteredFavoriteItems.length,
+                      ),
+                    )
+                  }
+                >
+                  Show{" "}
+                  {Math.min(
+                    CHAT_LIBRARY_MORE_ROWS,
+                    filteredFavoriteItems.length - visibleFavoriteCount,
+                  )}{" "}
+                  more
+                </button>
+              )}
+            </div>
+          )}
+          </>
         )}
       </section>
     </div>,

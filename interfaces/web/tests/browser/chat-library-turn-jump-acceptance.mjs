@@ -298,6 +298,20 @@ const CLICK_FAVORITE = (favoriteId) => `(() => {
   row.click();
   return true;
 })()`;
+// Default click = reading view (Markdown snapshot rendered inside the panel).
+const READING_VIEW = `(() => {
+  const view = document.querySelector('.chat-library-reading');
+  if (!view) return null;
+  return {
+    snapshot: view.querySelector('[data-favorite-snapshot]')?.dataset.favoriteSnapshot ?? null,
+    text: view.querySelector('.chat-library-reading-body')?.textContent ?? '',
+    html: view.querySelector('.chat-library-reading-body')?.innerHTML ?? '',
+    jumpDisabled: view.querySelector('.chat-library-reading-jump')?.disabled ?? null,
+    badge: !!view.querySelector('.chat-library-favorite-missing'),
+    listVisible: !!document.querySelector('.chat-library-favorite-main'),
+  };
+})()`;
+const JUMP_FROM_READING = `document.querySelector('.chat-library-reading-jump')?.click()`;
 
 async function main() {
   let peer = null;
@@ -367,12 +381,28 @@ async function main() {
     // Landing on the current session is pinned to its bottom.
     await waitFor(async () => (await browser.evaluate(TURN_TOP("current-1"))) !== null && (await browser.evaluate(TURN_TOP("current-1"))) < 0, "current session should land at the bottom");
 
-    // 1) Same-session favorite: the target turn is already rendered, jump immediately.
+    // 1) Default click opens the reading view (the user usually just wants the
+    //    saved text): the snapshot is rendered as Markdown inside the panel,
+    //    the list is hidden, and "Back" returns to the list without touching
+    //    the timeline. "Jump to chat context" then lands on the Turn.
     await browser.evaluate(OPEN_FAVORITES);
     await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list");
     assert(await browser.evaluate(CLICK_FAVORITE("fav-local")), "local favorite row should exist");
-    await waitFor(async () => (await browser.evaluate(TURN_TOP("current-1"))) !== null && Math.abs((await browser.evaluate(TURN_TOP("current-1"))) - 24) <= 2, "same-session favorite should land on its turn", 5000);
-    assert(!(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close after opening a favorite");
+    await waitFor(async () => (await browser.evaluate(READING_VIEW))?.snapshot === "fav-local", "clicking a favorite should open its reading view");
+    const reading = await browser.evaluate(READING_VIEW);
+    assert(reading.listVisible === false, "reading view must replace the favorites list");
+    assert(reading.html.includes("<strong>") || reading.html.includes("<p>"), "snapshot must be rendered as Markdown, not as raw text");
+    assert(reading.jumpDisabled === false && reading.badge === false, "openable favorite must offer an enabled jump and no deleted badge");
+    assert(await browser.evaluate("!!document.querySelector('.chat-library-center')"), "panel stays open in the reading view");
+    await browser.evaluate("document.querySelector('.chat-library-reading-head .chat-library-reading-back').click()");
+    await waitFor(async () => !(await browser.evaluate("!!document.querySelector('.chat-library-reading')")), "Back should leave the reading view");
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "Back should restore the favorites list");
+    // Open again and jump to the chat context.
+    assert(await browser.evaluate(CLICK_FAVORITE("fav-local")), "local favorite row should exist again");
+    await waitFor(async () => (await browser.evaluate(READING_VIEW))?.snapshot === "fav-local", "reading view should reopen");
+    await browser.evaluate(JUMP_FROM_READING);
+    await waitFor(async () => (await browser.evaluate(TURN_TOP("current-1"))) !== null && Math.abs((await browser.evaluate(TURN_TOP("current-1"))) - 24) <= 2, "jump from the reading view should land on its turn", 5000);
+    assert(!(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close after jumping to the chat context");
 
     // 2) Cross-session favorite whose session omits turns: the turn only exists
     //    after session_turns_load answers; the viewport must land on it, not on
@@ -380,6 +410,8 @@ async function main() {
     await browser.evaluate(OPEN_FAVORITES);
     await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list again");
     assert(await browser.evaluate(CLICK_FAVORITE("fav-target")), "target favorite row should exist");
+    await waitFor(async () => (await browser.evaluate(READING_VIEW))?.snapshot === "fav-target", "reading view should open for fav-target");
+    await browser.evaluate(JUMP_FROM_READING);
     await waitFor(() => loads.includes("session-target"), "client should request the omitted turns of the target session");
     await waitFor(async () => (await bodyText()).includes("answer target-42 paragraph 39"), "target session window should render after the load");
     // The favorited Turn is not in that window: the client must ask the Host to
@@ -402,6 +434,8 @@ async function main() {
     await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a third time");
     const beforeStale = await browser.evaluate(TURN_TOP("target-1"));
     assert(await browser.evaluate(CLICK_FAVORITE("fav-gone")), "stale favorite row should exist");
+    await waitFor(async () => (await browser.evaluate(READING_VIEW))?.snapshot === "fav-gone", "reading view should open for fav-gone");
+    await browser.evaluate(JUMP_FROM_READING);
     await waitFor(async () => !(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close");
     await waitFor(() => locates.includes("target-gone"), "stale favorite should still be located once");
     await sleep(400);
@@ -415,13 +449,19 @@ async function main() {
     await browser.evaluate(OPEN_FAVORITES);
     await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a fourth time");
     assert(await browser.evaluate(CLICK_FAVORITE("fav-deleted")), "deleted-session favorite row should exist");
-    await waitFor(async () => (await browser.evaluate("document.querySelector('.chat-library-notice')?.textContent ?? ''")).includes("会话已不存在"), "deleted-session favorite should explain instead of opening");
-    assert(await browser.evaluate("!!document.querySelector('.chat-library-center')"), "library must stay open for a deleted-session favorite");
+    await waitFor(async () => (await browser.evaluate(READING_VIEW))?.snapshot === "fav-deleted", "deleted-session favorite should still open its reading view");
+    const gone = await browser.evaluate(READING_VIEW);
+    assert(gone.jumpDisabled === true, "jump to chat context must be disabled when the session is gone");
+    assert(gone.badge === true, "reading view should carry the deleted-session badge");
+    assert(gone.text.length > 10, "the saved snapshot must stay readable");
+    await browser.evaluate("document.querySelector('.chat-library-reading-jump')?.click()");
+    await sleep(200);
+    assert(await browser.evaluate("!!document.querySelector('.chat-library-reading')"), "disabled jump must keep the reading view");
     assert(await browser.evaluate("!!document.querySelector('[data-session-timeline-id=\"session-target\"][data-session-timeline-active=\"true\"]')"), "active session must not change for a deleted-session favorite");
     assert(loads.length + locates.length === loadsBeforeDeleted, "deleted-session favorite must not request anything");
-    assert(await browser.evaluate("Array.from(document.querySelectorAll('.chat-library-favorite-missing')).length === 1"), "deleted-session row should carry the deleted badge");
-    await browser.evaluate("document.querySelector('.chat-library-notice .icon-button').click()");
-    await waitFor(async () => !(await browser.evaluate("!!document.querySelector('.chat-library-notice')")), "notice should dismiss");
+    await browser.evaluate("document.querySelector('.chat-library-reading-head .chat-library-reading-back').click()");
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "Back should restore the list");
+    assert(await browser.evaluate("Array.from(document.querySelectorAll('.chat-library-favorite-missing')).length === 1"), "deleted-session row should carry the deleted badge in the list");
     await browser.evaluate("document.querySelector('.chat-library-center header .icon-button').click()");
     await waitFor(async () => !(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close via header");
 
@@ -429,13 +469,18 @@ async function main() {
     //    land; the first one must not fire late and yank the viewport away.
     await browser.evaluate(OPEN_FAVORITES);
     await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a fifth time");
-    await browser.evaluate(`(() => {
-      const rows = Array.from(document.querySelectorAll('.chat-library-favorite-main'));
-      const byTitle = (id) => rows.find((row) => row.querySelector('strong')?.textContent === "Favorite " + id);
-      byTitle('fav-local').click();
-      document.querySelector('button[aria-label="收藏的回答"]').click();
-      byTitle('fav-target').click();
-    })()`);
+    // Open the first reading view, close the panel, open the second and jump:
+    // only that jump may land; nothing from the first may fire late.
+    assert(await browser.evaluate(CLICK_FAVORITE("fav-local")), "first favorite row should exist");
+    await waitFor(async () => (await browser.evaluate(READING_VIEW))?.snapshot === "fav-local", "first reading view should open");
+    await browser.evaluate("document.querySelector('.chat-library-center header .icon-button').click()");
+    await waitFor(async () => !(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close via header");
+    await browser.evaluate(OPEN_FAVORITES);
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a fifth time");
+    assert(await browser.evaluate(CLICK_FAVORITE("fav-target")), "second favorite row should exist");
+    await waitFor(async () => (await browser.evaluate(READING_VIEW))?.snapshot === "fav-target", "second reading view should open");
+    await browser.evaluate(JUMP_FROM_READING);
+    await waitFor(async () => !(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close after jumping");
     await waitFor(async () => {
       const top = await browser.evaluate(TURN_TOP("target-1"));
       return top !== null && Math.abs(top - 24) <= 2;
@@ -455,6 +500,8 @@ async function main() {
     await browser.evaluate(OPEN_FAVORITES);
     await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a sixth time");
     assert(await browser.evaluate(CLICK_FAVORITE("fav-far")), "far favorite row should exist (reduced motion)");
+    await waitFor(async () => (await browser.evaluate(READING_VIEW))?.snapshot === "fav-far", "reading view should open for fav-far");
+    await browser.evaluate(JUMP_FROM_READING);
     await waitFor(() => locates.includes("target-25"), "far turn should be located (reduced motion)");
     await waitFor(async () => (await bodyText()).includes("far target-25 answer"), "located far page should render (reduced motion)");
     await waitFor(async () => {
@@ -472,6 +519,8 @@ async function main() {
     await browser.evaluate(OPEN_FAVORITES);
     await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a seventh time");
     assert(await browser.evaluate(CLICK_FAVORITE("fav-omitted")), "omitted favorite row should exist");
+    await waitFor(async () => (await browser.evaluate(READING_VIEW))?.snapshot === "fav-omitted", "reading view should open for fav-omitted");
+    await browser.evaluate(JUMP_FROM_READING);
     await waitFor(() => loads.includes("session-omitted"), "omitted session turns should be requested");
     await waitFor(async () => {
       const top = await browser.evaluate(TURN_TOP("omitted-1"));
