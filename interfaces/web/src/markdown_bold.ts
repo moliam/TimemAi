@@ -10,6 +10,12 @@
 // re-pairs exactly those leftovers into `strong` nodes. It never touches text
 // the parser already accepted, code, or unpaired/space-padded markers, so the
 // output is identical to CommonMark everywhere CommonMark already worked.
+//
+// Triple-star bold+italic leftovers (`***对。***更`) stay fully literal: their
+// markers are adjacent asterisk runs the parser left verbatim, and re-pairing
+// two asterisks out of each run would surface stray `*` characters around a
+// mangled bold. The strict boundaries below therefore require each `**` to be
+// a standalone run and the content to start/end outside the marker asterisks.
 
 interface MdBoldNode {
   type: string;
@@ -17,7 +23,7 @@ interface MdBoldNode {
   children?: MdBoldNode[];
 }
 
-const LEFTOVER_BOLD = /\*\*(?=\S)((?:(?!\*\*).)+?)(?<=\S)\*\*/g;
+const LEFTOVER_BOLD = /(?<!\*)\*\*(?!\*)(?=[^\s*])((?:(?!\*\*).)+?)(?<![\s*])\*\*(?!\*)/g;
 
 function rescueChildren(children: MdBoldNode[]): MdBoldNode[] {
   const out: MdBoldNode[] = [];

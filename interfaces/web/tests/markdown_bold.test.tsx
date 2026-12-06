@@ -37,6 +37,18 @@ describe("bold whose closing marker follows punctuation", () => {
     expect(body("**粗体** 与 *斜体* 混排")).toBe("<p><strong>粗体</strong> 与 <em>斜体</em> 混排</p>");
   });
 
+  it("leaves triple-star bold+italic leftovers fully literal instead of mangling them", () => {
+    // `***…***` runs that CommonMark cannot close (punctuation before the
+    // closing run, text right after it) must stay verbatim: re-pairing two
+    // asterisks out of each three-star run used to surface stray `*`
+    // characters around a mangled bold (`<strong>*对。</strong>*更`).
+    expect(body("***对。***更准确的结论")).toBe("<p>***对。***更准确的结论</p>");
+    expect(body("***Correct.***Next")).toBe("<p>***Correct.***Next</p>");
+    expect(body("****更准确的结论")).toBe("<p>****更准确的结论</p>");
+    // The `**` rescue still applies next to longer asterisk runs.
+    expect(body("x ***a。***y **b。**z")).toBe("<p>x ***a。***y <strong>b。</strong>z</p>");
+  });
+
   it("does not touch code, unpaired or space-padded markers", () => {
     expect(body("`**对。**x`")).toBe("<p><code>**对。**x</code></p>");
     expect(body("```\n**对。**x\n```")).toContain("**对。**x");
