@@ -939,6 +939,17 @@ export type WireEvent =
       before_cursor?: string | null;
       has_more: boolean;
     }
+  | {
+      type: "session_turn_located";
+      session_id: string;
+      /** The requested Turn id, echoed for request matching. */
+      turn_id: string;
+      /** `false` when the session has no record of that Turn (deleted/rotated). */
+      found: boolean;
+      records: ChatHistoryRecord[];
+      before_cursor?: string | null;
+      has_more: boolean;
+    }
   | { type: "tool_repo_updated"; session_id: string; tools: ToolSummary[] }
   | {
       type: "tool_repo_search_result";
@@ -1098,6 +1109,9 @@ export type ClientCommand =
     }
   | { type: "session_focus"; session_id: string }
   | { type: "session_turns_load"; session_id: string }
+  /** One history page ending at `turn_id` (chat-library jump to a Turn older
+   * than the restored window). Response: `session_turn_located`. */
+  | { type: "session_turn_locate"; session_id: string; turn_id: string }
   | {
       type: "history_page";
       session_id: string;

@@ -1389,6 +1389,32 @@ impl SessionStore {
         read_history_page_from_index(&path, &index, before_cursor, turn_limit)
     }
 
+    /// One bounded history page whose window ends at `turn_id`: the page holds
+    /// `turn_limit` turns ending with the requested one, in the same
+    /// cursor/has_more shape as [`Self::read_history_page`]. Restored sessions
+    /// only carry the newest turns, so a chat-library jump to an older Turn
+    /// needs to load the history around it without paging from the tail.
+    /// `Ok(None)` means the session has no record for that Turn.
+    pub fn read_history_page_ending_at_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        turn_limit: usize,
+    ) -> Result<Option<ChatHistoryPage>, String> {
+        validate_session_id(session_id)?;
+        let path = self.history_path_for_session(session_id);
+        let index = self.history_index_for_path(&path)?;
+        let Some(end) = index
+            .entries
+            .iter()
+            .rposition(|entry| entry.turn_id == turn_id)
+        else {
+            return Ok(None);
+        };
+        read_history_page_from_index(&path, &index, Some(&(end + 1).to_string()), turn_limit)
+            .map(Some)
+    }
+
     /// Read one bounded page of a turn's records without scanning other payloads.
     pub fn read_turn_history_page(
         &self,

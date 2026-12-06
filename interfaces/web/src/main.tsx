@@ -752,6 +752,10 @@ function TimemApp() {
   // 跳转到某个 Turn（检索库的收藏/搜索结果）：只记录请求，由时间线在目标
   // Turn 真正渲染后再滚动——跨会话时目标会话的 turns 可能还在异步加载。
   const [turnJumpRequest, setTurnJumpRequest] = useState<TurnJumpRequest | null>(null);
+  // session_turn_locate 的「目标 Turn 不存在于历史」应答（session\u0000turn）；
+  // revision 让状态机在应答到达时重新判定。
+  const turnJumpLocatedMissingRef = useRef<Set<string>>(new Set());
+  const [turnJumpLocateRevision, setTurnJumpLocateRevision] = useState(0);
   const [chatSearchQuery, setChatSearchQuery] = useState("");
   const [chatSearchScope, setChatSearchScope] = useState<
     "all" | "session" | "favorites"
@@ -1000,6 +1004,10 @@ function TimemApp() {
   const chatLibraryPanelRef = useRef<HTMLElement | null>(null);
   const chatLibraryTriggerRef = useRef<HTMLButtonElement | null>(null);
   const settingsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const sessionIdsForLibrary = useMemo(
+    () => new Set(sessions.map((session) => session.session_id)),
+    [sessions],
+  );
   const activeSession =
     sessions.find((session) => session.session_id === activeSessionId) ??
     sessions[0];
@@ -3302,6 +3310,23 @@ function TimemApp() {
           }
           finishTurnHistoryHydrationChain(turnHydrationQueueRef.current, key, startTurnHistoryChain);
         }
+        return;
+      }
+      if (event.type === "session_turn_located") {
+        if (!event.found) {
+          // 收藏指向已删除/轮转的内容：记录为缺失，跳转状态机据此放弃。
+          turnJumpLocatedMissingRef.current.add(`${event.session_id}\u0000${event.turn_id}`);
+          setTurnJumpLocateRevision((value) => value + 1);
+          return;
+        }
+        turnJumpLocatedMissingRef.current.delete(`${event.session_id}\u0000${event.turn_id}`);
+        setSessions((current) =>
+          current.map((session) =>
+            session.session_id === event.session_id
+              ? prependHistoryRecords(session, event.records)
+              : session,
+          ),
+        );
         return;
       }
       if (event.type === "history_page") {
@@ -5992,6 +6017,15 @@ function TimemApp() {
             activeSession={activeSession}
             sessions={sessions}
             turnJumpRequest={turnJumpRequest}
+            turnJumpLocateRevision={turnJumpLocateRevision}
+            turnJumpLocatedMissing={
+              turnJumpRequest !== null &&
+              turnJumpLocatedMissingRef.current.has(
+                `${turnJumpRequest.sessionId}\u0000${turnJumpRequest.turnId}`,
+              )
+            }
+            onTurnJumpLocate={(sessionId, turnId) =>
+              sendCommand({ type: "session_turn_locate", session_id: sessionId, turn_id: turnId })}
             onTurnJumpConsumed={() => setTurnJumpRequest(null)}
             onRetrySessionTurns={retrySessionTurns}
             rejectedSubmitCommandIds={rejectedSubmitCommandIds}
@@ -6235,11 +6269,16 @@ function TimemApp() {
             }}
             pendingFavoriteSourceKeys={pendingFavoriteSourceKeys}
             onToggleFavorite={toggleFavorite}
+            knownSessionIds={sessionIdsForLibrary}
             onOpen={(sessionId, turnId) => {
+              // 收藏/搜索结果可能指向已删除（或尚未恢复）的会话：不能把用户
+              // 带到一个空白时间线；面板保持打开并说明原因。
+              if (!sessionIdsForLibrary.has(sessionId)) return false;
               setActiveSessionId(sessionId);
               closeMobileSidebar(false);
               closeChatLibrary();
               setTurnJumpRequest({ sessionId, turnId, nonce: Date.now() });
+              return true;
             }}
             onClose={closeChatLibrary}
           />
@@ -7722,6 +7761,8 @@ type ChatLibraryFavoriteItem = {
   sourceKey: string;
   sessionId: string;
   sessionName: string;
+  /** The session is not in the client's list (deleted or not restored). */
+  sessionMissing: boolean;
   turnId: string;
   title: string;
   content: string;
@@ -7795,7 +7836,9 @@ const ChatLibraryFavoriteRow = memo(function ChatLibraryFavoriteRow({
             ? selected
               ? "Deselect favorite"
               : "Select favorite"
-            : `Open ${item.sessionName}`
+            : item.sessionMissing
+              ? t("chatLibrary.sessionMissing")
+              : `Open ${item.sessionName}`
         }
         onClick={() =>
           deleteMode
@@ -7806,6 +7849,11 @@ const ChatLibraryFavoriteRow = memo(function ChatLibraryFavoriteRow({
         {deleteMode && (
           <span className="chat-library-favorite-check" aria-hidden="true">
             {selected && <Check size={13} strokeWidth={2.25} />}
+          </span>
+        )}
+        {item.sessionMissing && (
+          <span className="chat-library-favorite-missing" title={t("chatLibrary.sessionMissing")}>
+            {t("chatLibrary.sessionDeleted")}
           </span>
         )}
         <span className="chat-library-favorite-copy">
@@ -7858,6 +7906,7 @@ function ChatLibraryPanel({
   onQueryChange,
   onScopeChange,
   onSearch,
+  knownSessionIds,
   onToggleFavorite,
   onOpen,
   onClose,
@@ -7866,6 +7915,10 @@ function ChatLibraryPanel({
   query: string;
   scope: "all" | "session" | "favorites";
   activeSession: Session | undefined;
+  /** Sessions currently known to the client; favorites/search hits of other
+   * sessions belong to deleted (or not yet restored) sessions and cannot be
+   * opened in the timeline. */
+  knownSessionIds: ReadonlySet<string>;
   results: ChatSearchHit[];
   favorites: ChatFavorite[];
   searchPending: boolean;
@@ -7880,9 +7933,13 @@ function ChatLibraryPanel({
     favoriteId?: string,
     sourceKey?: string,
   ) => boolean;
-  onOpen: (sessionId: string, turnId: string) => void;
+  /** Returns false when the target session is not openable (deleted); the
+   * panel then stays open and explains instead of leaving the user on a blank
+   * timeline. */
+  onOpen: (sessionId: string, turnId: string) => boolean;
   onClose: () => void;
 }) {
+  const [openNotice, setOpenNotice] = useState<string | null>(null);
   const [favoriteSort, setFavoriteSort] = useState<
     "time-desc" | "time-asc" | "size-desc" | "size-asc"
   >("time-desc");
@@ -7899,7 +7956,10 @@ function ChatLibraryPanel({
   const onOpenRef = useRef(onOpen);
   onOpenRef.current = onOpen;
   const openLibraryItem = useCallback(
-    (sessionId: string, turnId: string) => onOpenRef.current(sessionId, turnId),
+    (sessionId: string, turnId: string) => {
+      if (!onOpenRef.current(sessionId, turnId))
+        setOpenNotice(t("chatLibrary.sessionMissing"));
+    },
     [],
   );
   useEffect(() => {
@@ -7946,6 +8006,7 @@ function ChatLibraryPanel({
           sourceKey: favorite.source_key,
           sessionId: favorite.session_id,
           sessionName: favorite.session_display_name,
+          sessionMissing: !knownSessionIds.has(favorite.session_id),
           turnId: favorite.turn_id,
           title: favorite.title,
           content: favorite.content_snapshot,
@@ -7963,7 +8024,7 @@ function ChatLibraryPanel({
             return right.bytes - left.bytes || right.createdAt - left.createdAt;
           return left.bytes - right.bytes || right.createdAt - left.createdAt;
         }),
-    [favorites, favoriteSort],
+    [favorites, favoriteSort, knownSessionIds],
   );
   const normalizedFavoriteQuery = query.trim().toLocaleLowerCase();
   const filteredFavoriteItems = normalizedFavoriteQuery
@@ -8191,6 +8252,19 @@ function ChatLibraryPanel({
             </div>
           )}
         </div>
+        {openNotice && (
+          <div className="chat-library-notice" role="status">
+            <span>{openNotice}</span>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={t("chatLibrary.dismissNotice")}
+              onClick={() => setOpenNotice(null)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
         {!showingFavorites ? (
           <div
             className="chat-library-list search-results"
@@ -10334,6 +10408,9 @@ function TimemThread({
   activeSession,
   sessions,
   turnJumpRequest,
+  turnJumpLocateRevision,
+  turnJumpLocatedMissing,
+  onTurnJumpLocate,
   onTurnJumpConsumed,
   onRetrySessionTurns,
   rejectedSubmitCommandIds,
@@ -10375,6 +10452,9 @@ function TimemThread({
   activeSession: Session | undefined;
   sessions: Session[];
   turnJumpRequest: TurnJumpRequest | null;
+  turnJumpLocateRevision: number;
+  turnJumpLocatedMissing: boolean;
+  onTurnJumpLocate: (sessionId: string, turnId: string) => boolean;
   onTurnJumpConsumed: () => void;
   onRetrySessionTurns: (sessionId: string) => void;
   rejectedSubmitCommandIds: ReadonlySet<string>;
@@ -11703,61 +11783,39 @@ function TimemThread({
     () => new Set(turns.filter(turnShouldRenderInTimeline).map((turn) => turn.turn_id)),
     [turns],
   );
+  // turnJumpLocateRevision 只用于在 locate 应答到达时重新判定。
   const turnJumpState = resolveTurnJumpState({
     request: turnJumpRequest,
     activeSessionId: activeSessionId ?? "",
     turnsOmitted: activeSession?.turns_omitted === true,
     renderedTurnIds: turnJumpRenderedTurnIds,
+    locatedMissing: turnJumpLocatedMissing,
   });
-  // 兜底截止：Host 不回 session_turns（或一直回不来）时不能永远挂着请求。
-  // 依赖里的 turnJumpRequest 保证新请求重新计时，旧请求的截止不会误伤新请求。
+  void turnJumpLocateRevision;
+  // 兜底截止：Host 不回 session_turns / session_turn_located（或一直回不来）时
+  // 不能永远挂着请求。依赖里的 turnJumpRequest 保证新请求重新计时。
   useEffect(() => {
-    if (turnJumpState !== "pending" || !turnJumpRequest) return;
+    if ((turnJumpState !== "pending" && turnJumpState !== "locate") || !turnJumpRequest) return;
     const timer = window.setTimeout(() => onTurnJumpConsumed(), TURN_JUMP_PENDING_DEADLINE_MS);
     return () => window.clearTimeout(timer);
   }, [turnJumpState, turnJumpRequest, onTurnJumpConsumed]);
-  useLayoutEffect(() => {
-    if (turnJumpState !== "consume") return;
-    onTurnJumpConsumed();
-    const viewport = viewportRef.current;
-    if (!viewport || !activeSessionId) return;
-    const element = viewport.querySelector<HTMLElement>(
-      `[data-session-timeline-active="true"] article[data-turn-id="${globalThis.CSS.escape(turnJumpRequest?.turnId ?? "")}"]`,
-    );
-    if (!element) return;
-    // 跳转是明确的阅读意图：脱钩贴底跟随，之后新内容到达不再把视口拉回底部。
-    followHoldOffRef.current = true;
-    followThreadLatest.current = false;
-    if (userMessageNavigationAnimationRef.current !== null) {
-      cancelAnimationFrame(userMessageNavigationAnimationRef.current);
-      userMessageNavigationAnimationRef.current = null;
+  // 目标 Turn 比恢复窗口更早（大会话只恢复最近 30 个 turn）：请 Host 从索引定位
+  // 该 Turn 并返回以它结尾的一页；合并后下一次判定即为 consume。每个请求只发一次。
+  const turnJumpLocateSentRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (turnJumpState !== "locate" || !turnJumpRequest) return;
+    if (turnJumpLocateSentRef.current === turnJumpRequest.nonce) return;
+    turnJumpLocateSentRef.current = turnJumpRequest.nonce;
+    if (!onTurnJumpLocate(turnJumpRequest.sessionId, turnJumpRequest.turnId)) {
+      // 发送被拒（快照未就绪/缓冲满）：允许下次重试，截止计时器仍兜底。
+      turnJumpLocateSentRef.current = null;
     }
-    const targetTop = turnJumpTargetScrollTop({
-      scrollTop: viewport.scrollTop,
-      turnViewportTop: element.getBoundingClientRect().top,
-      viewportTop: viewport.getBoundingClientRect().top,
-      maxScrollTop: Math.max(0, viewport.scrollHeight - viewport.clientHeight),
-      offset: TURN_JUMP_SCROLL_OFFSET,
-    });
-    if (prefersReducedMotion()) {
-      viewport.scrollTop = targetTop;
-      updateUserMessageNavigation();
-      return;
-    }
-    const startTop = viewport.scrollTop;
-    const startedAt = performance.now();
-    const animate = (now: number) => {
-      const elapsedMs = now - startedAt;
-      viewport.scrollTop = markdownOutlineAnimationPosition(startTop, targetTop, elapsedMs, TURN_JUMP_SCROLL_DURATION_MS);
-      if (elapsedMs < TURN_JUMP_SCROLL_DURATION_MS) {
-        userMessageNavigationAnimationRef.current = requestAnimationFrame(animate);
-      } else {
-        userMessageNavigationAnimationRef.current = null;
-        updateUserMessageNavigation();
-      }
-    };
-    userMessageNavigationAnimationRef.current = requestAnimationFrame(animate);
-  }, [turnJumpState, turnJumpRequest, activeSessionId, onTurnJumpConsumed, updateUserMessageNavigation]);
+  }, [turnJumpState, turnJumpRequest, onTurnJumpLocate]);
+  // give-up：会话已加载且 Host 确认没有该 Turn，或请求属于别的会话；消费掉，
+  // 不能让它在用户之后手动切到该会话时突然跳转。
+  useEffect(() => {
+    if (turnJumpState === "give-up" && turnJumpRequest) onTurnJumpConsumed();
+  }, [turnJumpState, turnJumpRequest, onTurnJumpConsumed]);
 
   // Drafts restored from disk survive progressive session restore: the Host
   // fills the session list newest-first in the background, so a missing id is
@@ -11925,6 +11983,52 @@ function TimemThread({
     });
     return () => window.cancelAnimationFrame(frame);
   }, [activeSessionId, latestTurn?.turn_id]);
+
+  // 声明在「最新 Turn 变化 → 贴底」effect 之后：同一提交里若两者都触发（目前
+  // 真实数据下不可达——locate 页只 prepend 更旧的 Turn，latestTurn 不变），
+  // 后执行的 effect 赢，避免 reduced-motion 的同步滚动被贴底覆盖。
+  useLayoutEffect(() => {
+    if (turnJumpState !== "consume") return;
+    onTurnJumpConsumed();
+    const viewport = viewportRef.current;
+    if (!viewport || !activeSessionId) return;
+    const element = viewport.querySelector<HTMLElement>(
+      `[data-session-timeline-active="true"] article[data-turn-id="${globalThis.CSS.escape(turnJumpRequest?.turnId ?? "")}"]`,
+    );
+    if (!element) return;
+    // 跳转是明确的阅读意图：脱钩贴底跟随，之后新内容到达不再把视口拉回底部。
+    followHoldOffRef.current = true;
+    followThreadLatest.current = false;
+    if (userMessageNavigationAnimationRef.current !== null) {
+      cancelAnimationFrame(userMessageNavigationAnimationRef.current);
+      userMessageNavigationAnimationRef.current = null;
+    }
+    const targetTop = turnJumpTargetScrollTop({
+      scrollTop: viewport.scrollTop,
+      turnViewportTop: element.getBoundingClientRect().top,
+      viewportTop: viewport.getBoundingClientRect().top,
+      maxScrollTop: Math.max(0, viewport.scrollHeight - viewport.clientHeight),
+      offset: TURN_JUMP_SCROLL_OFFSET,
+    });
+    if (prefersReducedMotion()) {
+      viewport.scrollTop = targetTop;
+      updateUserMessageNavigation();
+      return;
+    }
+    const startTop = viewport.scrollTop;
+    const startedAt = performance.now();
+    const animate = (now: number) => {
+      const elapsedMs = now - startedAt;
+      viewport.scrollTop = markdownOutlineAnimationPosition(startTop, targetTop, elapsedMs, TURN_JUMP_SCROLL_DURATION_MS);
+      if (elapsedMs < TURN_JUMP_SCROLL_DURATION_MS) {
+        userMessageNavigationAnimationRef.current = requestAnimationFrame(animate);
+      } else {
+        userMessageNavigationAnimationRef.current = null;
+        updateUserMessageNavigation();
+      }
+    };
+    userMessageNavigationAnimationRef.current = requestAnimationFrame(animate);
+  }, [turnJumpState, turnJumpRequest, activeSessionId, onTurnJumpConsumed, updateUserMessageNavigation]);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;

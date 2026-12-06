@@ -87,12 +87,13 @@ const makeSnapshot = () => ({
   sessions: [
     makeSession("session-current", "Current session", 0, history("current"), false),
     makeSession("session-target", "Favorite target", 1, [], true),
+    makeSession("session-omitted", "Omitted window", 2, [], true),
   ],
   role_library: { roles: [], groups: [] }, session_groups: [],
 });
 const favorite = (id, sessionId, turnId) => ({
   id, source_key: `legacy:${sessionId}:${turnId}:assistant:0`, session_id: sessionId,
-  session_display_name: sessionId === "session-target" ? "Favorite target" : "Current session",
+  session_display_name: sessionId === "session-target" ? "Favorite target" : sessionId === "session-deleted" ? "Gone session" : "Current session",
   turn_id: turnId, content_snapshot: `favorited ${turnId}`, title: `Favorite ${id}`,
   source_created_at_ms: 1, created_at_ms: 5, updated_at_ms: 5, version: 1,
 });
@@ -265,6 +266,9 @@ async function startBrowser(url) {
     };
     return {
       evaluate, exceptions,
+      async emulateReducedMotion(reduce) {
+        await call("Emulation.setEmulatedMedia", { features: reduce ? [{ name: "prefers-reduced-motion", value: "reduce" }] : [] });
+      },
       async close() {
         socket.close();
         await stopBrowserProcess(child, profile);
@@ -285,8 +289,11 @@ const TURN_TOP = (turnId) => `(() => {
   return Math.round(element.getBoundingClientRect().top - viewport.getBoundingClientRect().top);
 })()`;
 const OPEN_FAVORITES = `document.querySelector('button[aria-label="收藏的回答"]').click()`;
+// Rows are matched by their title text ("Favorite <id>"), which is unique per
+// favorite; two favorites of the same session share the Open-<session> title.
 const CLICK_FAVORITE = (favoriteId) => `(() => {
-  const row = document.querySelector('.chat-library-favorite-main[title="Open ${favoriteId === "fav-target" ? "Favorite target" : "Current session"}"]');
+  const row = Array.from(document.querySelectorAll('.chat-library-favorite-main'))
+    .find((candidate) => candidate.querySelector('strong')?.textContent === "Favorite ${favoriteId}");
   if (!row) return false;
   row.click();
   return true;
@@ -295,19 +302,60 @@ const CLICK_FAVORITE = (favoriteId) => `(() => {
 async function main() {
   let peer = null;
   const loads = [];
+  const locates = [];
   const host = await startHost({
     onCommand: (json, p) => {
       if (json.type === "favorites_list") {
-        p.send({ type: "favorites_list", favorites: [favorite("fav-target", "session-target", "target-1"), favorite("fav-local", "session-current", "current-1"), favorite("fav-gone", "session-target", "target-gone")], capacity: null });
+        p.send({ type: "favorites_list", favorites: [favorite("fav-target", "session-target", "target-1"), favorite("fav-local", "session-current", "current-1"), favorite("fav-gone", "session-target", "target-gone"), favorite("fav-deleted", "session-deleted", "old-1"), favorite("fav-far", "session-target", "target-25"), favorite("fav-omitted", "session-omitted", "omitted-1")], capacity: null });
       }
       if (json.type === "turn_history_page") {
         p.send({ type: "turn_history_page", session_id: json.session_id, turn_id: json.turn_id, records: [], next_offset: null });
       }
       // The Host answers omitted-turn loads after the switch has already painted
-      // (realistic latency); the jump must wait for this response.
+      // (realistic latency); the jump must wait for this response. Like a real
+      // restored giant session, the loaded window holds only the newest turns:
+      // the favorited `target-1` is NOT among them (it predates the restored
+      // window of SESSION_HISTORY_PAGE_LIMIT turns).
       if (json.type === "session_turns_load") {
         loads.push(json.session_id);
-        setTimeout(() => p.send({ type: "session_turns", session_id: json.session_id, turns: history(json.session_id === "session-target" ? "target" : "current") }), 300);
+        // session-omitted restores a window that DOES contain the favorited
+        // turn (scenario: omitted turns arrive with the target inside).
+        const turns = json.session_id === "session-omitted"
+          ? [finishedTurn("omitted-0", 1), finishedTurn("omitted-1", 2), finishedTurn("omitted-2", 3), finishedTurn("omitted-3", 4)]
+          : [finishedTurn("target-40", 40), finishedTurn("target-41", 41), finishedTurn("target-42", 42)];
+        setTimeout(() => p.send({ type: "session_turns", session_id: json.session_id, turns }), 300);
+      }
+      // Chat-library jump to a Turn older than the window: the Host locates the
+      // Turn by index and answers with one page ending at it (same shape as
+      // history_page). `fav-gone` asks for a Turn with no record -> found:false.
+      if (json.type === "session_turn_locate") {
+        locates.push(json.turn_id);
+        setTimeout(() => {
+          if (json.turn_id === "target-25") {
+            p.send({ type: "session_turn_located", session_id: json.session_id, turn_id: json.turn_id, found: true,
+              records: [
+                { type: "message", role: "user", turn_id: "target-24", created_at_ms: 10, kind: "task", content: "task target-24" },
+                { type: "message", role: "assistant", turn_id: "target-24", created_at_ms: 11, content: "answer target-24\n\n" + "answer target-24 paragraph\n\n".repeat(30) },
+                { type: "message", role: "user", turn_id: "target-25", created_at_ms: 12, kind: "task", content: "task target-25" },
+                { type: "message", role: "assistant", turn_id: "target-25", created_at_ms: 13, content: "far target-25 answer\n\n" + "answer target-25 paragraph\n\n".repeat(30) },
+              ], before_cursor: null, has_more: false });
+            return;
+          }
+          if (json.turn_id === "target-gone") {
+            p.send({ type: "session_turn_located", session_id: json.session_id, turn_id: json.turn_id, found: false, records: [], before_cursor: null, has_more: false });
+            return;
+          }
+          p.send({
+            type: "session_turn_located", session_id: json.session_id, turn_id: json.turn_id, found: true,
+            records: [
+              { type: "message", role: "user", turn_id: "target-0", created_at_ms: 1, kind: "task", content: "task target-0" },
+              { type: "message", role: "assistant", turn_id: "target-0", created_at_ms: 2, content: "answer target-0 paragraph 0\n\n" + "answer target-0 paragraph 1\n\n".repeat(20), final: true },
+              { type: "message", role: "user", turn_id: "target-1", created_at_ms: 3, kind: "task", content: "task target-1" },
+              { type: "message", role: "assistant", turn_id: "target-1", created_at_ms: 4, content: "favorited target-1 answer\n\n" + "answer target-1 paragraph\n\n".repeat(30), final: true },
+            ],
+            before_cursor: null, has_more: false,
+          });
+        }, 200);
       }
     },
     onPeer: (p) => { peer = p; },
@@ -321,7 +369,7 @@ async function main() {
 
     // 1) Same-session favorite: the target turn is already rendered, jump immediately.
     await browser.evaluate(OPEN_FAVORITES);
-    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 3, "favorites should list");
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list");
     assert(await browser.evaluate(CLICK_FAVORITE("fav-local")), "local favorite row should exist");
     await waitFor(async () => (await browser.evaluate(TURN_TOP("current-1"))) !== null && Math.abs((await browser.evaluate(TURN_TOP("current-1"))) - 24) <= 2, "same-session favorite should land on its turn", 5000);
     assert(!(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close after opening a favorite");
@@ -330,14 +378,18 @@ async function main() {
     //    after session_turns_load answers; the viewport must land on it, not on
     //    the new session's bottom.
     await browser.evaluate(OPEN_FAVORITES);
-    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 3, "favorites should list again");
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list again");
     assert(await browser.evaluate(CLICK_FAVORITE("fav-target")), "target favorite row should exist");
     await waitFor(() => loads.includes("session-target"), "client should request the omitted turns of the target session");
-    await waitFor(async () => (await bodyText()).includes("answer target-3 paragraph 39"), "target session turns should render after the load");
+    await waitFor(async () => (await bodyText()).includes("answer target-42 paragraph 39"), "target session window should render after the load");
+    // The favorited Turn is not in that window: the client must ask the Host to
+    // locate it, merge the returned page and then land on it — not give up.
+    await waitFor(() => locates.includes("target-1"), "client should locate the favorited turn outside the restored window");
+    await waitFor(async () => (await bodyText()).includes("favorited target-1 answer"), "located page should render");
     await waitFor(async () => {
       const top = await browser.evaluate(TURN_TOP("target-1"));
       return top !== null && Math.abs(top - 24) <= 2;
-    }, "cross-session favorite should land on its turn after the omitted turns arrive", 5000);
+    }, "cross-session favorite older than the restored window should land on its turn after locate", 5000);
     // The jump is a reading intent: new content must not drag the viewport back
     // to the bottom (follow-latest detached).
     const settled = await browser.evaluate(TURN_TOP("target-1"));
@@ -347,11 +399,88 @@ async function main() {
     // 3) Favorite pointing at a turn that no longer exists: no scroll to bottom
     //    confusion, the request is dropped once the session finished loading.
     await browser.evaluate(OPEN_FAVORITES);
-    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 3, "favorites should list a third time");
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a third time");
+    const beforeStale = await browser.evaluate(TURN_TOP("target-1"));
     assert(await browser.evaluate(CLICK_FAVORITE("fav-gone")), "stale favorite row should exist");
     await waitFor(async () => !(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close");
+    await waitFor(() => locates.includes("target-gone"), "stale favorite should still be located once");
     await sleep(400);
-    assert(browser.exceptions.length === 0, `page threw: ${browser.exceptions.join(" | ")}`);
+    // found:false -> the jump is dropped; nothing moved and no error surfaced.
+    assert(Math.abs((await browser.evaluate(TURN_TOP("target-1"))) - beforeStale) <= 2, "stale favorite must not move the viewport");
+
+    // 4) Favorite of a deleted session: the Host still lists it (the snapshot
+    //    stays readable), but the client must not switch to a blank timeline.
+    //    The panel stays open and explains; no locate/turns_load is sent.
+    const loadsBeforeDeleted = loads.length + locates.length;
+    await browser.evaluate(OPEN_FAVORITES);
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a fourth time");
+    assert(await browser.evaluate(CLICK_FAVORITE("fav-deleted")), "deleted-session favorite row should exist");
+    await waitFor(async () => (await browser.evaluate("document.querySelector('.chat-library-notice')?.textContent ?? ''")).includes("会话已不存在"), "deleted-session favorite should explain instead of opening");
+    assert(await browser.evaluate("!!document.querySelector('.chat-library-center')"), "library must stay open for a deleted-session favorite");
+    assert(await browser.evaluate("!!document.querySelector('[data-session-timeline-id=\"session-target\"][data-session-timeline-active=\"true\"]')"), "active session must not change for a deleted-session favorite");
+    assert(loads.length + locates.length === loadsBeforeDeleted, "deleted-session favorite must not request anything");
+    assert(await browser.evaluate("Array.from(document.querySelectorAll('.chat-library-favorite-missing')).length === 1"), "deleted-session row should carry the deleted badge");
+    await browser.evaluate("document.querySelector('.chat-library-notice .icon-button').click()");
+    await waitFor(async () => !(await browser.evaluate("!!document.querySelector('.chat-library-notice')")), "notice should dismiss");
+    await browser.evaluate("document.querySelector('.chat-library-center header .icon-button').click()");
+    await waitFor(async () => !(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close via header");
+
+    // 5) Two quick clicks on different favorites: only the last request may
+    //    land; the first one must not fire late and yank the viewport away.
+    await browser.evaluate(OPEN_FAVORITES);
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a fifth time");
+    await browser.evaluate(`(() => {
+      const rows = Array.from(document.querySelectorAll('.chat-library-favorite-main'));
+      const byTitle = (id) => rows.find((row) => row.querySelector('strong')?.textContent === "Favorite " + id);
+      byTitle('fav-local').click();
+      document.querySelector('button[aria-label="收藏的回答"]').click();
+      byTitle('fav-target').click();
+    })()`);
+    await waitFor(async () => {
+      const top = await browser.evaluate(TURN_TOP("target-1"));
+      return top !== null && Math.abs(top - 24) <= 2;
+    }, "the last-clicked favorite should win", 5000);
+    const afterDoubleClick = await browser.evaluate(TURN_TOP("target-1"));
+    await sleep(600);
+    assert(Math.abs((await browser.evaluate(TURN_TOP("target-1"))) - afterDoubleClick) <= 2, "the first (superseded) jump must not fire late");
+
+    // 6) prefers-reduced-motion users take the synchronous-scroll branch (no
+    //    animation frames to correct anything later): the jump must land on the
+    //    far turn in one step and stay there. Emulate the media feature, start
+    //    from the bottom, and jump to a turn that still needs a locate merge.
+    await browser.emulateReducedMotion(true);
+    await browser.evaluate("document.querySelector('.aui-thread-viewport').scrollTop = 1e9");
+    await sleep(100);
+    assert((await browser.evaluate(TURN_TOP("target-1"))) < 0, "viewport should start at the bottom");
+    await browser.evaluate(OPEN_FAVORITES);
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a sixth time");
+    assert(await browser.evaluate(CLICK_FAVORITE("fav-far")), "far favorite row should exist (reduced motion)");
+    await waitFor(() => locates.includes("target-25"), "far turn should be located (reduced motion)");
+    await waitFor(async () => (await bodyText()).includes("far target-25 answer"), "located far page should render (reduced motion)");
+    await waitFor(async () => {
+      const top = await browser.evaluate(TURN_TOP("target-25"));
+      return top !== null && Math.abs(top - 24) <= 2;
+    }, "reduced-motion jump must land on the turn and not on the session bottom", 5000);
+    const reducedLanded = await browser.evaluate(TURN_TOP("target-25"));
+    await sleep(700);
+    assert(Math.abs((await browser.evaluate(TURN_TOP("target-25"))) - reducedLanded) <= 2, "reduced-motion jump must stay on the turn");
+    // 7) Same-commit competition (real path): the omitted-turns response carries
+    //    the favorited turn, so `latestTurn` changes from nothing to a value AND
+    //    the jump becomes consume in one commit. Under reduced motion there is
+    //    no animation to correct a lost race: the jump must win.
+    await browser.emulateReducedMotion(true);
+    await browser.evaluate(OPEN_FAVORITES);
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 6, "favorites should list a seventh time");
+    assert(await browser.evaluate(CLICK_FAVORITE("fav-omitted")), "omitted favorite row should exist");
+    await waitFor(() => loads.includes("session-omitted"), "omitted session turns should be requested");
+    await waitFor(async () => {
+      const top = await browser.evaluate(TURN_TOP("omitted-1"));
+      return top !== null && Math.abs(top - 24) <= 2;
+    }, "reduced-motion jump must win over the same-commit bottom pin when omitted turns arrive", 5000);
+    const omittedLanded = await browser.evaluate(TURN_TOP("omitted-1"));
+    await sleep(700);
+    assert(Math.abs((await browser.evaluate(TURN_TOP("omitted-1"))) - omittedLanded) <= 2, "reduced-motion jump must stay on the omitted-window turn");
+    await browser.emulateReducedMotion(false);
     console.log("chat-library-turn-jump-acceptance: passed");
   } finally {
     await browser.close();

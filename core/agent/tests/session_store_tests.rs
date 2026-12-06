@@ -495,6 +495,70 @@ fn history_page_loads_latest_then_older_without_overlap() {
 }
 
 #[test]
+fn history_page_ending_at_turn_loads_a_window_around_an_old_turn_without_paging_from_the_tail() {
+    // Restored sessions only carry the newest turns; a chat-library jump to a
+    // Turn far back in history must load one page that ends at that Turn,
+    // shaped exactly like a cursor page so the client merges it the same way.
+    let root = tmp_dir("turn_window");
+    let store = SessionStore::new(&root);
+    for index in 0..450 {
+        store
+            .append_history_record("session_a", &message(index))
+            .unwrap();
+    }
+
+    let window = store
+        .read_history_page_ending_at_turn("session_a", "turn_100", 3)
+        .unwrap()
+        .expect("turn_100 exists");
+    assert_eq!(
+        window
+            .records
+            .iter()
+            .map(ChatHistoryRecord::turn_id)
+            .collect::<Vec<_>>(),
+        vec!["turn_98", "turn_99", "turn_100"]
+    );
+    assert_eq!(window.before_cursor.as_deref(), Some("98"));
+    assert!(window.has_more);
+
+    // The newest Turn yields the same page as the tail read.
+    let newest = store
+        .read_history_page_ending_at_turn("session_a", "turn_449", 2)
+        .unwrap()
+        .unwrap();
+    let tail = store.read_history_page("session_a", None, 2).unwrap();
+    assert_eq!(newest.records, tail.records);
+    assert_eq!(newest.before_cursor, tail.before_cursor);
+    assert_eq!(newest.has_more, tail.has_more);
+
+    // The oldest Turn: nothing before it.
+    let oldest = store
+        .read_history_page_ending_at_turn("session_a", "turn_0", 3)
+        .unwrap()
+        .unwrap();
+    assert_eq!(oldest.records.len(), 1);
+    assert!(oldest.before_cursor.is_none());
+    assert!(!oldest.has_more);
+
+    // Unknown Turn (deleted/rotated content) is a miss, not an empty page.
+    assert!(store
+        .read_history_page_ending_at_turn("session_a", "turn_missing", 3)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .read_history_page_ending_at_turn("session_without_history", "turn_1", 3)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .read_history_page_ending_at_turn("../escape", "turn_1", 3)
+            .unwrap_err(),
+        "session_id_invalid"
+    );
+}
+
+#[test]
 fn indexed_history_pages_match_the_uncached_reader_and_refresh_after_append() {
     let root = tmp_dir("indexed_history");
     let store = SessionStore::new(&root);

@@ -70,29 +70,36 @@ export type ViewportTurnAnchor = { turnId: string; viewportTop: number };
 
 export type TurnJumpRequest = { sessionId: string; turnId: string; nonce: number };
 
-export type TurnJumpResolution = "consume" | "pending" | "give-up";
+export type TurnJumpResolution = "consume" | "pending" | "locate" | "give-up";
 
 /**
  * Jump-to-turn (chat library favorites/search) across the async session
- * switch: the target Session may still be loading its omitted turns, so the
- * target Turn is not necessarily in the DOM when the request arrives.
- *  - consume: the Turn is rendered (or its Session has no omitted turns left),
- *    so the timeline can scroll now; the request is consumed either way.
- *  - pending: the Session still omits turns and the Turn has not arrived; wait
- *    for the session_turns response (bounded by the caller's deadline).
- *  - give-up: the Session finished loading and the Turn is still absent (the
- *    favorite points at deleted/rotated content); drop the request.
+ * switch: the target Session may still be loading its omitted turns, and the
+ * target Turn may be older than the restored window, so it is not necessarily
+ * in the DOM (or even in the client's Session) when the request arrives.
+ *  - consume: the Turn is rendered; the timeline scrolls now.
+ *  - pending: the Session still omits its turns and the Turn has not arrived;
+ *    wait for the session_turns response (bounded by the caller's deadline).
+ *  - locate: the Session's turns are loaded but the Turn is not among them —
+ *    it predates the restored window. Ask the Host for one history page
+ *    ending at the Turn (session_turn_locate); the merged page makes the
+ *    next pass consume. Sent once per request (tracked by the caller).
+ *  - give-up: the Host reported no record of the Turn (deleted/rotated
+ *    content), or the request belongs to another Session; drop it.
  */
 export function resolveTurnJumpState(params: {
   request: TurnJumpRequest | null | undefined;
   activeSessionId: string;
   turnsOmitted: boolean;
   renderedTurnIds: ReadonlySet<string>;
+  /** Set by the caller once `session_turn_locate` answered `turn_id: null`. */
+  locatedMissing?: boolean;
 }): TurnJumpResolution {
   const { request } = params;
   if (!request || request.sessionId !== params.activeSessionId) return "give-up";
   if (params.renderedTurnIds.has(request.turnId)) return "consume";
-  return params.turnsOmitted ? "pending" : "give-up";
+  if (params.turnsOmitted) return "pending";
+  return params.locatedMissing ? "give-up" : "locate";
 }
 
 /**

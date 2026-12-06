@@ -146,6 +146,9 @@ const SESSION_RESTORE_WORKERS: usize = 3;
 // Restore only the most recent slice of history for the initial snapshot;
 // earlier turns load lazily via the history_page command while scrolling.
 const SESSION_HISTORY_PAGE_LIMIT: usize = 30;
+/// Turns per chat-library jump window (`session_turn_locate`); matches the
+/// Web client's stored-history page size so the merged page stays bounded.
+const STORED_HISTORY_PAGE_SIZE: usize = 50;
 const DEFAULT_MEM_TEMPORARY_RETENTION_DAYS: u16 = 5;
 const MEM_CAPACITY_32_MB: u64 = 32 * 1024 * 1024;
 const MEM_CAPACITY_64_MB: u64 = 64 * 1024 * 1024;
@@ -1624,6 +1627,19 @@ enum WireEvent {
         before_cursor: Option<String>,
         has_more: bool,
     },
+    /// One history page ending at the requested Turn (chat-library jump to a
+    /// Turn older than the restored window). `found: false` = the session has
+    /// no record of that Turn (deleted/rotated); the client drops the jump.
+    /// The requested `turn_id` is always echoed so the client can match the
+    /// answer to its pending request.
+    SessionTurnLocated {
+        session_id: String,
+        turn_id: String,
+        found: bool,
+        records: Vec<ChatHistoryRecord>,
+        before_cursor: Option<String>,
+        has_more: bool,
+    },
     ToolRepoUpdated {
         session_id: String,
         tools: Vec<ToolSummary>,
@@ -2132,6 +2148,12 @@ enum ClientCommand {
         before_cursor: Option<String>,
         limit: Option<usize>,
     },
+    /// Load one history page ending at `turn_id` so the client can show a
+    /// Turn that is older than the restored window (chat-library jump).
+    SessionTurnLocate {
+        session_id: String,
+        turn_id: String,
+    },
     ToolRepoSearch {
         session_id: String,
         query: String,
@@ -2313,6 +2335,7 @@ impl ClientCommand {
         match self {
             Self::TurnHistoryPage { .. }
             | Self::HistoryPage { .. }
+            | Self::SessionTurnLocate { .. }
             | Self::ChatSearch { .. }
             | Self::FavoritesList
             | Self::ToolRepoSearch { .. }
@@ -2458,6 +2481,7 @@ impl ClientCommand {
             Self::ModelEndpointShareImport { .. }
                 | Self::TurnHistoryPage { .. }
                 | Self::HistoryPage { .. }
+                | Self::SessionTurnLocate { .. }
                 // Per-session on-demand turns payload for snapshot-omitted
                 // sessions. It is a request/response result like the history
                 // pages: without direct delivery the completion drops it and
@@ -5974,6 +5998,37 @@ fn handle_command_with_id(
                 records: page.records,
                 before_cursor: page.before_cursor,
                 has_more: page.has_more,
+            }));
+        }
+        ClientCommand::SessionTurnLocate {
+            session_id,
+            turn_id,
+        } => {
+            // Same page shape as HistoryPage (records/before_cursor/has_more)
+            // so the client merges it through the same prepend path; the
+            // window ends at the requested Turn instead of the session tail.
+            let page = current_session_store(state)?.read_history_page_ending_at_turn(
+                &session_id,
+                &turn_id,
+                STORED_HISTORY_PAGE_SIZE,
+            )?;
+            return Ok(Some(match page {
+                Some(page) => WireEvent::SessionTurnLocated {
+                    session_id,
+                    turn_id,
+                    found: true,
+                    records: page.records,
+                    before_cursor: page.before_cursor,
+                    has_more: page.has_more,
+                },
+                None => WireEvent::SessionTurnLocated {
+                    session_id,
+                    turn_id,
+                    found: false,
+                    records: Vec::new(),
+                    before_cursor: None,
+                    has_more: false,
+                },
             }));
         }
         ClientCommand::ToolRepoSearch {

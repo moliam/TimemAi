@@ -1418,9 +1418,20 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 顺带发现并修复：inline（JSON/XML 响应协议）+ OpenAI Responses 时 `input` 是字符串，`anchor_image_parts` 直接 `expect` 数组而 panic——turn-start 图片在这条组合上从未能发出请求。现在先规范化成单个 user item；且一个 item 承载多个 delta 时按行匹配锚点。
 - 测试看护：`mid_turn_supplement_images_reach_the_model_anchored_to_their_own_user_block`（Core wire 级：锚点、每轮、不干扰 turn-start 锚点；去掉 runtime 接线即失败）、`inline_protocol_images_anchor_without_panic_and_keep_supplement_groups_distinct`（旧代码 panic）、Host `mid_turn_screenshot_supplement_reaches_the_model_as_an_image_part`（真实 worker + openai-responses，断言 supplement 的 user item 内恰好一个 `input_image` 且字节等于附件；去掉 Host 装图即失败）。
 
-## 2026-12-06 检索库收藏点击跳转不过去（跨会话 + turns 异步回填）
+## 2026-12-06 检索库收藏点击跳转不过去（跨会话、turns 异步回填、超出恢复窗口）
 
 - 现象：点击「收藏的回答」里的条目，面板关闭、切到了目标会话，但视口停在该会话底部，没有跳到收藏对应的那条回答。
-- 根因（真实 Chrome 复现）：`onOpen` 只做 `setActiveSessionId` + 80ms 后一次性 `querySelector([data-turn-id])?.scrollIntoView`。目标会话在快照里省略 turns（预算）时，turns 由 `session_turns_load` 异步回填，切换瞬间目标 Turn 根本不在 DOM 里，一次性滚动必然落空；turns 到达后视口按新会话默认贴底，用户看到的就是「跳不过去」。同会话内点击（Turn 已渲染）能跳，所以问题只在跨会话/大会话上出现。
-- 修复：跳转改为一个 `{sessionId, turnId, nonce}` 请求状态交给 `TimemThread`；时间线按纯函数 `resolveTurnJumpState`（`scroll.ts`）判定——目标 Turn 已渲染 → 消费并滚动；会话仍在省略态且 Turn 未到 → pending（等 `session_turns` 到达后的提交再试，5s 截止兜底）；会话已无省略 turns 却仍找不到目标 → 放弃（收藏指向已删除/轮转内容，不悬挂）。滚动复用阅读大纲动画（`markdownOutlineAnimationPosition`，180ms），目标为 Turn 顶部留 24px 内边距、夹在可达范围内，并脱钩贴底跟随（跳转是明确的阅读意图，新内容不再把视口拉回底部）。
-- 测试看护：Web 单测 `scroll.test.ts`「chat library turn jump」（pending/consume/give-up 判定 + 目标 scrollTop 夹取与非有限值回退）；真实 Chrome e2e `chat-library-turn-jump-acceptance.mjs`（已挂入 `test:browser`）：同会话收藏立即落到 Turn 顶部 24px、跨会话（turns 延迟 300ms 回填）收藏在回填后落到 Turn 顶部而非会话底部、落定后 700ms 内视口不被拉回底部、收藏指向不存在的 Turn 不报错。反向验证：恢复旧的一次性滚动，跨会话用例精确失败（`cross-session favorite should land on its turn after the omitted turns arrive`），同会话用例通过。
+- 根因（真实 Chrome 复现 + 用户数据核对）：
+  1. `onOpen` 只做 `setActiveSessionId` + 80ms 后一次性 `querySelector([data-turn-id])?.scrollIntoView`。目标会话在快照里省略 turns（预算）时，turns 由 `session_turns_load` 异步回填，切换瞬间目标 Turn 不在 DOM，一次性滚动落空。
+  2. 更深一层（用户实际场景，285MB 会话 `nkm3jo`）：Host 恢复会话只装载最近 `SESSION_HISTORY_PAGE_LIMIT = 30` 个 turn，`session_turns_load` 返回的也是这批；收藏的 Turn 之后还有约 9 万条记录，**永远不在其中**。既有「加载更早」只能从尾部按游标翻页（每页 50 turn），到不了几天前的 Turn。
+- 修复：
+  - Web：跳转改为 `{sessionId, turnId, nonce}` 请求交给 `TimemThread`，由纯函数 `resolveTurnJumpState`（`scroll.ts`）判定：目标已渲染 → `consume` 滚动；会话仍省略 → `pending`；会话已到齐却没有目标 → `locate`（请 Host 定位，每个请求只发一次）；Host 确认无记录或请求属于别的会话 → `give-up`（消费掉，避免用户之后手动切到该会话时突然跳转）。`pending`/`locate` 共用 5s 截止。
+  - Host/Core：新增 `session_turn_locate{session_id, turn_id}` → `session_turn_located{turn_id, found, records, before_cursor, has_more}`（与 `history_page` 同形，客户端走同一条 `prependHistoryRecords` 合并路径）。Core `SessionStore::read_history_page_ending_at_turn` 用索引 `rposition` 定位 Turn，以它为窗口末尾复用 `read_history_page_from_index`（每页 `STORED_HISTORY_PAGE_SIZE = 50` turn）。`turn_id` 始终回显、`found:false` 表示无记录（已删除/轮转），客户端据此放弃。只读、lane None、`result_is_direct`。
+  - 收藏/搜索结果指向**已删除会话**（Host 删会话不清理收藏、列表不过滤）：`onOpen` 不再把用户带到空白时间线；面板保持打开并显示提示，收藏行带「会话已删除」标记（快照仍可读）。
+  - consume effect 声明在「最新 Turn 变化 → 贴底」effect 之后：省略 turns 回填与 consume 同一提交时（目标在回填内容里），reduced-motion 的同步滚动必须赢过贴底。
+- 测试看护：
+  - Core `history_page_ending_at_turn_loads_a_window_around_an_old_turn_without_paging_from_the_tail`（窗口边界、与尾部读一致、最旧 Turn、缺失 Turn 为 `None`、非法 session_id）。
+  - Host `session_turn_locate_loads_one_page_ending_at_the_requested_turn_directly`（相关/无 command_id 两条 direct 投递路径、50 turn 窗口、最旧 Turn 无前页、缺失回显 id + `found:false`）。
+  - Web 单测 `scroll.test.ts`「chat library turn jump」（pending/locate/give-up/consume 判定、缺失标记不盖过已渲染目标、目标 scrollTop 夹取）；`wire_delivery.test.ts` 把 `session_turn_located` 列入 direct 事件（否则语义投递模式下结果被丢弃——Chrome 验收曾精确抓到）。
+  - 真实 Chrome e2e `chat-library-turn-jump-acceptance.mjs`（挂入 `test:browser`）七个场景：① 同会话立即落到 Turn 顶部 24px；② 跨会话省略 turns、回填窗口不含目标 → locate 合并后落到目标；③ 收藏指向不存在的 Turn → locate 回 `found:false`，视口不动；④ 收藏指向已删除会话 → 面板保持打开、提示、不切换、不发请求、行带标记、提示可关闭；⑤ 连续点击两个收藏 → 只有最后一个落地，先前的不会晚到突跳；⑥ reduced-motion 同步滚动落到远端 Turn 并保持；⑦ reduced-motion 下省略 turns 回填与 consume 同提交 → 跳转赢过贴底。
+  - 反向验证：去掉 locate 发送 → ② 精确失败；consume effect 换回旧声明顺序 → ⑦ 精确失败（⑥ 不覆盖该竞争，已如实标注）。

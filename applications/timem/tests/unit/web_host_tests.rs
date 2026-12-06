@@ -7069,6 +7069,148 @@ fn runtime_restart_preserves_never_dispatched_queue_items_in_message_queue() {
         .any(|record| matches!(record, ChatHistoryRecord::Message { role: ChatHistoryRole::User, kind: Some(kind), .. } if kind == "queued_interrupted")));
 }
 
+// 回归（用户反馈：收藏的回答点击跳不过去——会话 285MB，收藏的 Turn 之后还有
+// 9 万条记录）：Host 恢复只装载最近 SESSION_HISTORY_PAGE_LIMIT 个 turn，
+// `session_turns_load` 返回的也是这批，目标 Turn 永远不在其中；而「加载更早」
+// 只能从尾部按游标翻页，到不了几天前的 Turn。`session_turn_locate` 用索引直接
+// 定位目标 Turn，返回以它结尾的一页（与 history_page 同形，客户端走同一条
+// prepend 合并路径）。与 SessionTurnsLoad 一样：结果必须 direct 投递，且
+// WebUI 不带 command_id，两条路径都要覆盖。
+#[test]
+fn session_turn_locate_loads_one_page_ending_at_the_requested_turn_directly() {
+    let command = |turn_id: &str| ClientCommand::SessionTurnLocate {
+        session_id: "session_a".to_string(),
+        turn_id: turn_id.to_string(),
+    };
+    assert!(command("turn_100").result_is_direct());
+    assert!(!command("turn_100").result_is_sensitive());
+
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let store = current_session_store(&state).unwrap();
+    for index in 0..450 {
+        store
+            .append_history_record(
+                session_id,
+                &ChatHistoryRecord::Message {
+                    role: ChatHistoryRole::User,
+                    turn_id: format!("turn_{index}"),
+                    created_at_ms: index,
+                    kind: None,
+                    command_id: None,
+                    delivery_state: None,
+                    content: format!("line {index}"),
+                },
+            )
+            .unwrap();
+    }
+
+    // Correlated request: result rides on the completion event plus a Committed ack.
+    let command_id = "session_turn_locate_correlated";
+    assert!(reserve_command_dedup(&state, command_id).unwrap().is_none());
+    let correlated = execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: Some(command_id.to_string()),
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: command("turn_100"),
+        },
+    );
+    assert!(matches!(
+        correlated.ack,
+        Some(WireEvent::CommandAck {
+            status: CommandAckStatus::Committed,
+            ..
+        })
+    ));
+    let Some(WireEvent::SessionTurnLocated {
+        session_id: located_session,
+        turn_id: located_turn,
+        found,
+        records,
+        before_cursor,
+        has_more,
+    }) = correlated.event
+    else {
+        panic!("session_turn_locate must deliver its result directly");
+    };
+    assert_eq!(located_session, session_id);
+    assert_eq!(located_turn, "turn_100");
+    assert!(found);
+    // STORED_HISTORY_PAGE_SIZE turns ending at the requested one — far older
+    // than anything the restored window (30 turns) or a tail page could reach.
+    let turn_ids = records
+        .iter()
+        .map(ChatHistoryRecord::turn_id)
+        .collect::<Vec<_>>();
+    assert_eq!(turn_ids.len(), 50);
+    assert_eq!(turn_ids.first(), Some(&"turn_51"));
+    assert_eq!(turn_ids.last(), Some(&"turn_100"));
+    assert_eq!(before_cursor.as_deref(), Some("51"));
+    assert!(has_more);
+
+    // Uncorrelated request (exactly what the WebUI sends): no ack, payload
+    // still delivered.
+    let uncorrelated = execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: None,
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: command("turn_7"),
+        },
+    );
+    assert!(uncorrelated.ack.is_none());
+    let Some(WireEvent::SessionTurnLocated {
+        turn_id: located_turn,
+        records,
+        before_cursor,
+        has_more,
+        ..
+    }) = uncorrelated.event
+    else {
+        panic!("uncorrelated session_turn_locate must still deliver its result");
+    };
+    assert_eq!(located_turn, "turn_7");
+    let turn_ids = records
+        .iter()
+        .map(ChatHistoryRecord::turn_id)
+        .collect::<Vec<_>>();
+    assert_eq!(turn_ids.first(), Some(&"turn_0"));
+    assert_eq!(turn_ids.last(), Some(&"turn_7"));
+    // Nothing before turn_0: the client must not think an older page exists.
+    assert!(before_cursor.is_none());
+    assert!(!has_more);
+
+    // A favorite can point at deleted/rotated content: report a miss instead
+    // of an empty page so the client drops the jump instead of merging nothing.
+    let missing = handle_command(&state, TEST_PORT, command("turn_missing"))
+        .unwrap()
+        .unwrap();
+    let WireEvent::SessionTurnLocated {
+        turn_id: located_turn,
+        found,
+        records,
+        has_more,
+        ..
+    } = missing
+    else {
+        panic!("expected session turn located");
+    };
+    // The requested id is echoed so the client can match the miss.
+    assert_eq!(located_turn, "turn_missing");
+    assert!(!found);
+    assert!(records.is_empty());
+    assert!(!has_more);
+}
+
 #[test]
 fn history_page_command_loads_older_records_by_cursor() {
     let state = routing_test_state();

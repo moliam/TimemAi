@@ -6,6 +6,7 @@ const UNCORRELATED_REQUESTS = new Set<ClientCommand["type"]>([
   "turn_history_page",
   "session_focus",
   "session_turns_load",
+  "session_turn_locate",
   "tool_repo_search",
   "tool_repo_detail",
   "tool_repo_open_terminal",

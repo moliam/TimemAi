@@ -13,6 +13,7 @@ const DIRECT_EVENT_TYPES: ReadonlySet<WireEvent["type"]> = new Set([
   "history_page",
   "turn_history_page",
   "session_turns",
+  "session_turn_located",
   "mem_temporary_items",
   "chat_search_result",
   "favorites_list",

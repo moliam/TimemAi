@@ -250,8 +250,9 @@ describe("chat library turn jump", () => {
     ).toBe("consume");
   });
 
-  it("gives up when the session finished loading without the turn, or the request is stale", () => {
-    // 收藏指向已删除/轮转的内容：会话 turns 已完整到达却没有目标，不能永远挂着。
+  it("asks the Host to locate a turn older than the restored window once the session is loaded", () => {
+    // 大会话只恢复最近 30 个 turn：会话 turns 已到齐却没有目标，不是「不存在」，
+    // 而是要 Host 从索引定位该 Turn 并返回以它结尾的一页。
     expect(
       resolveTurnJumpState({
         request,
@@ -259,7 +260,30 @@ describe("chat library turn jump", () => {
         turnsOmitted: false,
         renderedTurnIds: new Set(["turn-other"]),
       }),
+    ).toBe("locate");
+  });
+
+  it("gives up only once the Host confirmed the turn is missing, or the request is stale", () => {
+    // Host 回 session_turn_located{found:false}（收藏指向已删除/轮转的内容）。
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: false,
+        renderedTurnIds: new Set(["turn-other"]),
+        locatedMissing: true,
+      }),
     ).toBe("give-up");
+    // 缺失标记不能盖过已渲染的目标（比如同一 Turn 刚被别处加载进来）。
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: false,
+        renderedTurnIds: new Set(["turn-old"]),
+        locatedMissing: true,
+      }),
+    ).toBe("consume");
     // 切到别的会话后残留的请求不属于当前时间线。
     expect(
       resolveTurnJumpState({
