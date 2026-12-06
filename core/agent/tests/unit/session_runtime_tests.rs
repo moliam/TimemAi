@@ -3900,9 +3900,12 @@ fn compacted_turn_images_are_reattached_behind_the_summary_not_at_the_tail() {
                 0 => ("run_bash", serde_json::json!({"cmd": "printf one"}), 1_000),
                 // Discard every delta but this request's own, i.e. the task
                 // delta that carries the turn-start image anchor.
+                // Keep the screenshot: this test pins the placement of a
+                // kept image; the release default is covered elsewhere.
                 1 => (
                     "context_compress",
                     serde_json::json!({
+                        "keep_attachments": ["img_KEEPME"],
                         "summary": "用户要求：按截图固定这条线。",
                         "keywords": "screenshot pin line"
                     }),
@@ -3941,7 +3944,11 @@ fn compacted_turn_images_are_reattached_behind_the_summary_not_at_the_tail() {
     let mut model = CompactThenWorkModel {
         prompts: Vec::new(),
     };
-    let images = vec![crate::ModelImagePart::new("image/png", "UElO")];
+    let images = vec![crate::ModelImagePart::with_id(
+        "image/png",
+        "UElO",
+        "img_KEEPME",
+    )];
     let outcome = run_session_turn_with_model_client(
         &mut core,
         &mut config,
@@ -4119,6 +4126,331 @@ fn compacted_turn_images_are_reattached_behind_the_summary_not_at_the_tail() {
     );
 
     let _ = fs::remove_dir_all(dir);
+}
+
+/// Drives a native turn: tool round, compaction (with the model's
+/// `keep_attachments` decision), tool round, finish. Records every wire body
+/// and every compaction request so both the decision input (attachment card)
+/// and its effect (images on the wire) can be asserted.
+struct AttachmentDecisionRun {
+    rounds: Vec<Vec<(bool, String)>>,
+    compaction_prompts: Vec<String>,
+    decision_prompt: String,
+    outcome_text: String,
+    last_repair_issue: Option<String>,
+    released_ids: Vec<String>,
+}
+
+fn run_attachment_decision_turn(
+    keep_attachments: serde_json::Value,
+    with_supplement: bool,
+) -> AttachmentDecisionRun {
+    #[derive(Default)]
+    struct Ui {
+        rounds: Vec<Vec<(bool, String)>>,
+        compaction_prompts: Vec<String>,
+        decision_prompt: String,
+        with_supplement: bool,
+        supplement_delivered: bool,
+    }
+    impl TurnUi for Ui {
+        fn on_model_api_request(
+            &mut self,
+            _round: u32,
+            request: &crate::ModelInteractionRequest,
+            api_payload: &serde_json::Value,
+        ) {
+            if request
+                .rendered_prompt
+                .contains("Your tool calls must start with context_compress:")
+            {
+                self.compaction_prompts
+                    .push(request.rendered_prompt.clone());
+            }
+            if self.rounds.len() == 1 {
+                // The request in which the model decides to compact (its
+                // second call); the ids must already be visible here.
+                self.decision_prompt = request.rendered_prompt.clone();
+            }
+            let round = api_payload["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .map(|message| {
+                    let has_image = message.to_string().contains("data:image/");
+                    let text = message["content"]
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter_map(|part| part["text"].as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_else(|| {
+                            message["content"].as_str().unwrap_or_default().to_string()
+                        });
+                    (has_image, text)
+                })
+                .collect();
+            self.rounds.push(round);
+        }
+        fn drain_user_supplements_with_context(&mut self) -> Vec<crate::UserSupplement> {
+            // Deliver once, after the first model request; draining happens
+            // on every prompt build, so a plain round check would re-deliver
+            // forever.
+            if !self.with_supplement || self.supplement_delivered || self.rounds.len() != 1 {
+                return Vec::new();
+            }
+            self.supplement_delivered = true;
+            vec![crate::UserSupplement::new(
+                "supplement-marker: second screenshot",
+                Some("uploaded files:\n- shot2.jpg (/tmp/shot2.jpg)".to_string()),
+            )
+            .with_images(vec![crate::ModelImagePart::new("image/jpeg", "U1VQMg==")])]
+        }
+    }
+    struct Model {
+        prompts: Vec<String>,
+        keep_attachments: serde_json::Value,
+    }
+    impl ModelClient for Model {
+        fn call_model(
+            &mut self,
+            _config: &ModelServiceConfig,
+            _prompt: &str,
+            _audit_file: &Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            panic!("native turn must use call_model_interaction")
+        }
+        fn call_model_interaction(
+            &mut self,
+            config: &ModelServiceConfig,
+            request: &ModelInteractionRequest,
+            _audit_file: &Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            // The model initiates the compaction on its second call, with
+            // or without a threshold trailer.
+            let is_compaction = self.prompts.len() == 1;
+            let turn_image_id = request
+                .images
+                .first()
+                .map(|image| image.id.clone())
+                .unwrap_or_default();
+            let supplement_image_id = request
+                .supplement_image_groups
+                .first()
+                .and_then(|(_, images)| images.first())
+                .map(|image| image.id.clone())
+                .unwrap_or_default();
+            let (name, arguments) = match self.prompts.len() {
+                0 => ("run_bash", serde_json::json!({"cmd": "printf one"})),
+                1 if is_compaction => {
+                    let mut arguments = serde_json::json!({
+                        "summary": "用户要求：按截图固定这条线。",
+                        "keywords": "screenshot pin line"
+                    });
+                    if !self.keep_attachments.is_null() {
+                        let keep_attachments = self.keep_attachments.clone();
+                        let keep: Vec<String> = keep_attachments
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|slot| match slot.as_str().unwrap() {
+                                "turn" => turn_image_id.clone(),
+                                "supplement" => supplement_image_id.clone(),
+                                other => other.to_string(),
+                            })
+                            .collect();
+                        arguments["keep_attachments"] = serde_json::json!(keep);
+                    }
+                    ("context_compress", arguments)
+                }
+                _ if self.prompts.len() <= 3 => {
+                    ("run_bash", serde_json::json!({"cmd": "printf two"}))
+                }
+                _ => (
+                    "task_finished",
+                    serde_json::json!({"summary": "done after compaction"}),
+                ),
+            };
+            self.prompts.push(String::new());
+            Ok(LlmResponse {
+                tool_calls: vec![crate::NativeToolCall {
+                    assistant_continuation: None,
+                    id: format!("call_{}", self.prompts.len()),
+                    name: name.to_string(),
+                    arguments: arguments.clone(),
+                    raw_arguments: arguments.to_string(),
+                }],
+                content: format!("progress {}", self.prompts.len()),
+                model_name: config.model.clone(),
+                usage: usage(1_000, 10),
+                truncated: false,
+            })
+        }
+    }
+    let dir = tmp_dir("attachment_decision");
+    let audit = dir.join("audit.json");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let mut config = test_config();
+    config.interaction.tool_call_mode = crate::ToolCallMode::Native;
+    let mut ui = Ui {
+        with_supplement,
+        ..Default::default()
+    };
+    let mut model = Model {
+        prompts: Vec::new(),
+        keep_attachments,
+    };
+    let images = vec![crate::ModelImagePart::new("image/png", "UElO")];
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "fix-pin-marker: 按这张截图把这条线固定住",
+            session: "attachment_decision",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &images,
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    let released_ids = core.released_image_attachment_ids();
+    let last_repair_issue = core.last_repair_issue_for_test();
+    let _ = fs::remove_dir_all(&dir);
+    AttachmentDecisionRun {
+        last_repair_issue,
+        rounds: ui.rounds,
+        compaction_prompts: ui.compaction_prompts,
+        decision_prompt: ui.decision_prompt,
+        outcome_text: outcome.text,
+        released_ids,
+    }
+}
+
+fn image_count(round: &[(bool, String)]) -> usize {
+    round.iter().filter(|(has_image, _)| *has_image).count()
+}
+
+#[test]
+fn compaction_without_keep_attachments_releases_every_turn_image() {
+    // Default: the model names nothing, so after the compaction no image is
+    // sent any more (the cost floor of a long turn stops growing), and the
+    // model is never told about the release.
+    let run = run_attachment_decision_turn(serde_json::Value::Null, false);
+    assert_eq!(run.outcome_text, "done after compaction");
+    assert_eq!(run.rounds.len(), 5, "rounds: {}", run.rounds.len());
+    assert_eq!(image_count(&run.rounds[0]), 1, "round one sends the image");
+    assert!(
+        run.compaction_prompts.is_empty(),
+        "a model-initiated compaction needs no threshold trailer: {}",
+        run.compaction_prompts.len()
+    );
+    // The decision input: the request in which the model decides names the
+    // live image id and the contract.
+    let id = run.released_ids[0].clone();
+    assert!(
+        run.decision_prompt.contains(&format!("{id}: image/png")),
+        "the decision request must list the live image id"
+    );
+    assert!(
+        run.decision_prompt.contains("keep_attachments"),
+        "the listing explains the keep_attachments contract"
+    );
+    // The decision effect: nothing on the wire afterwards, and the
+    // confirmation never mentions released images.
+    for (index, round) in run.rounds.iter().enumerate().skip(2) {
+        assert_eq!(image_count(round), 0, "round {index} must not send images");
+        assert!(
+            !round
+                .iter()
+                .any(|(_, text)| text.contains("Released") || text.contains("released")),
+            "round {index}: the model is not told about released images: {round:?}"
+        );
+    }
+    assert_eq!(run.released_ids.len(), 1);
+}
+
+#[test]
+fn compaction_with_the_right_attachment_id_keeps_that_image_on_the_wire() {
+    let run = run_attachment_decision_turn(serde_json::json!(["turn"]), false);
+    assert_eq!(run.outcome_text, "done after compaction");
+    assert!(run.released_ids.is_empty(), "nothing released");
+    for (index, round) in run.rounds.iter().enumerate() {
+        assert_eq!(
+            image_count(round),
+            1,
+            "round {index} keeps exactly one image"
+        );
+    }
+    // Still at the stable slot behind the summary, never at the tail.
+    let last = run.rounds.last().unwrap();
+    let image_index = last.iter().position(|(has_image, _)| *has_image).unwrap();
+    let summary_index = last
+        .iter()
+        .position(|(_, text)| text.contains("context compression summary"))
+        .unwrap();
+    assert_eq!(image_index, summary_index + 1, "{last:?}");
+}
+
+#[test]
+fn compaction_with_an_unknown_attachment_id_releases_everything_fail_closed() {
+    let run = run_attachment_decision_turn(serde_json::json!(["img_does_not_exist"]), false);
+    assert_eq!(run.outcome_text, "done after compaction");
+    assert_eq!(run.released_ids.len(), 1, "unknown ids keep nothing");
+    for round in run.rounds.iter().skip(2) {
+        assert_eq!(image_count(round), 0);
+    }
+}
+
+#[test]
+fn attachment_keep_decision_is_per_image_across_turn_and_supplement_groups() {
+    let run = run_attachment_decision_turn(serde_json::json!(["supplement"]), true);
+    assert_eq!(
+        run.outcome_text,
+        "done after compaction",
+        "repair issue: {:?}, rounds: {}",
+        run.last_repair_issue,
+        run.rounds.len()
+    );
+    assert_eq!(run.released_ids.len(), 1, "only the turn image is released");
+    // Before the compaction both images ride; afterwards only the supplement's.
+    assert_eq!(image_count(&run.rounds[1]), 2, "{:?}", run.rounds[1]);
+    let kept_text = run.rounds[1]
+        .iter()
+        .find(|(has_image, _)| *has_image)
+        .map(|(_, text)| text.clone())
+        .unwrap();
+    assert!(kept_text.contains("supplement-marker") || kept_text.contains("fix-pin-marker"));
+    for round in run.rounds.iter().skip(2) {
+        assert_eq!(image_count(round), 1, "{round:?}");
+        // The supplement's delta was compacted away too, so its image sits
+        // at the stable slot; the media type tells which image survived.
+        let (_, image_text) = round.iter().find(|(has_image, _)| *has_image).unwrap();
+        assert!(
+            image_text.contains("not a new upload"),
+            "kept images of compacted anchors use the stable slot: {image_text}"
+        );
+    }
+    // The decision request (second call, after the supplement arrived)
+    // listed both ids.
+    assert_eq!(
+        run.rounds[1]
+            .iter()
+            .map(|(_, text)| text.matches(": image/").count())
+            .sum::<usize>(),
+        2,
+        "{:?}",
+        &run.rounds[1]
+    );
 }
 
 #[cfg(unix)]

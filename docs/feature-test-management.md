@@ -638,6 +638,39 @@ summary_not_at_the_tail` drives a real native turn (tool round, compaction
 that discards the task delta, two more tool rounds, finish) and checks every
 post-compaction wire body: one labelled image directly behind the summary
 delta, live exchanges never before it, anchor id untouched.
+**Image attachment lifecycle across compactions** (`keep_attachments`).
+Every image attached to a turn (turn input or mid-turn supplement) gets a
+stable content id `img_<fingerprint>` (`ModelImagePart::id`) and lives in a
+Core-owned table (`turn_image_attachments`), not in the Host's per-round
+injection: the Host supplies the bytes once (`set_turn_input_images`, first
+request; supplement images bind at their delta flush) and every later round
+sends what is still live. The ids are listed to the model in a runtime note
+next to the user input / supplement (a model-initiated compaction never sees a
+compaction trailer) and again in every compaction request. At a successful
+`context_compress` the model names the ids it still needs in
+`keep_attachments` (own id namespace, parsed by the JSON/XML suites and the
+native tool parser, declared in the yaml schema); every other live image is
+released, i.e. no longer sent. Default is release (the model names nothing);
+unknown ids keep nothing (fail closed); released images are never announced
+to the model and their file paths stay in the uploaded-files list so the
+model can read them again. Kept images of compacted anchors use the stable
+slot behind the summary. Inline mode keeps the legacy shape.
+Tests: `parses_keep_attachments_as_their_own_id_namespace`,
+`parses_context_compress_keep_attachments_without_touching_delta_ids`,
+`json_xml_protocols_parse_the_same_keep_attachments` (parsers);
+`compaction_without_keep_attachments_releases_every_turn_image`,
+`compaction_with_the_right_attachment_id_keeps_that_image_on_the_wire`,
+`compaction_with_an_unknown_attachment_id_releases_everything_fail_closed`,
+`attachment_keep_decision_is_per_image_across_turn_and_supplement_groups`
+(real native turns through Core; reverse-verified: a no-op release decision
+fails three of them). Isolated-Host e2e against a recording proxy
+(`/tmp/timem_e2e_attach/suite_keep.py`): release by default, keep by id at
+the stable slot, unknown id fail-closed, per-image decision across turn +
+supplement images; the previous binary fails 9 of those checks. A
+regression the unit tests missed and the e2e caught: registering the turn
+images on a later round cleared supplement rows already bound, so the
+supplement image vanished from the wire; `set_turn_input_images` now ignores
+empty inputs and never clobbers bound rows.
 `multimodal_audit_events_redact_image_payloads` keeps base64
 payloads out of audit dumps. Host `turn_image_parts_encodes_images_skips_files_
 and_fails_closed` covers base64 encoding, non-image skipping and oversized or

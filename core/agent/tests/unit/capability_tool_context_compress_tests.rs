@@ -43,6 +43,29 @@ fn parses_full_input_dedupes_ids_and_keeps_fields() {
 }
 
 #[test]
+fn parses_keep_attachments_as_their_own_id_namespace() {
+    let parsed = from_action(&action(object(json!({
+        "keep_attachments": ["img_1a2b3c4d", "img_1a2b3c4d", " img_00000000 "],
+        "summary": "checkpoint",
+        "keywords": "alpha"
+    }))))
+    .unwrap();
+    assert_eq!(
+        parsed.keep_attachments,
+        vec!["img_1a2b3c4d", "img_00000000"]
+    );
+    // Attachment ids never count as delta refs.
+    assert!(parsed.delta_ids.is_empty());
+    let err = from_action(&action(object(json!({
+        "keep_attachments": "img_1a2b3c4d",
+        "summary": "checkpoint",
+        "keywords": "alpha"
+    }))))
+    .unwrap_err();
+    assert_eq!(err, "context_compress.keep_attachments_must_be_array");
+}
+
+#[test]
 fn rejects_overlap_between_keep_and_offload() {
     let error = from_action(&action(object(json!({
         "keep": ["pd_4"],

@@ -487,6 +487,9 @@ impl ParsedEnvelope {
 pub struct ParsedContextCompress {
     pub call_id: String,
     pub keep_delta_ids: Vec<String>,
+    /// Attachment ids (`img_...`) the model still needs on the wire after the
+    /// compaction. Every live image not listed here is released.
+    pub keep_attachments: Vec<String>,
     pub offload_delta_ids: Vec<String>,
     pub delta_ids: Vec<String>,
     pub slice_ids: Vec<String>,

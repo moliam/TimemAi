@@ -200,6 +200,20 @@ fn json_xml_protocols_parse_same_context_compress() {
 }
 
 #[test]
+fn json_xml_protocols_parse_the_same_keep_attachments() {
+    assert_protocols_equivalent(
+        r#"{"free_talk":"compact","context_compress":{"keep_attachments":["img_1a2b3c4d","img_00000000"],"summary":"keep state","keywords":"checkpoint keywords"}}"#,
+        "\x3cASSISTANT>\x3cfree_talk>compact\x3c/free_talk>\x3ccontext_compress>\x3ckeep_attachments>img_1a2b3c4d, img_00000000\x3c/keep_attachments>\x3csummary>keep state\x3c/summary>\x3ckeywords>checkpoint keywords\x3c/keywords>\x3c/context_compress>\x3c/ASSISTANT>",
+    );
+    let xml = parse_xml("\x3cASSISTANT>\x3ccontext_compress>\x3ckeep_attachments>img_1a2b3c4d, img_00000000\x3c/keep_attachments>\x3csummary>keep state\x3c/summary>\x3ckeywords>checkpoint keywords\x3c/keywords>\x3c/context_compress>\x3c/ASSISTANT>");
+    assert!(xml.repair_issue.is_none(), "{:?}", xml.repair_issue);
+    assert_eq!(
+        xml.context_compresses[0].keep_attachments,
+        vec!["img_1a2b3c4d", "img_00000000"]
+    );
+}
+
+#[test]
 fn toolgen_retrospect_has_equivalent_final_semantics_in_json_and_xml() {
     let json = parse_json(
         r#"{"status":"ALL_FINISHED","toolgen_retrospect":"Created semantic-tool after runtime returned ready.","final_answer":"review done"}"#,

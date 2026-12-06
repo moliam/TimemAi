@@ -2169,6 +2169,31 @@ enum PostCompactionVerification {
     Followup,
 }
 
+/// One image the user attached to the current turn, tracked by Core so the
+/// model can decide at compaction time whether it stays on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnImageAttachment {
+    pub id: String,
+    pub media_type: String,
+    pub data: String,
+    pub anchor: TurnImageAnchor,
+    /// Set by `context_compress` when the model did not list this id in
+    /// `keep_attachments`; released images are no longer sent.
+    pub released: bool,
+}
+
+impl TurnImageAttachment {
+    fn to_part(&self) -> ModelImagePart {
+        ModelImagePart::with_id(&self.media_type, &self.data, &self.id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnImageAnchor {
+    TurnInput,
+    Supplement(String),
+}
+
 #[derive(Debug)]
 pub struct AgentCore {
     memory_dir: PathBuf,
@@ -2279,6 +2304,12 @@ pub struct AgentCore {
     /// later round of the turn re-sends them at their own anchor so the model
     /// keeps seeing the picture the user sent while it was working.
     supplement_image_groups: Vec<(String, Vec<ModelImagePart>)>,
+    /// Images attached to this turn (turn input first, then supplements in
+    /// arrival order) with their live/released state. The model decides at
+    /// every compaction which ones stay visible (`keep_attachments`); the
+    /// rest are released, i.e. no longer sent on the wire but still listed
+    /// by path so the model can re-read them if needed. Empty between turns.
+    turn_image_attachments: Vec<TurnImageAttachment>,
     last_notifications: Vec<CoreNotification>,
     /// Last accepted work-instruction block: re-injected right after a
     /// compaction so the remainder of the turn keeps the project-level
@@ -2455,6 +2486,7 @@ impl AgentCore {
             pending_turn_input_delta: false,
             pending_supplement_images: None,
             supplement_image_groups: Vec::new(),
+            turn_image_attachments: Vec::new(),
             last_notifications: Vec::new(),
             last_work_instruction_context: None,
             last_session_work_file_context: None,
@@ -2584,6 +2616,134 @@ impl AgentCore {
     /// supplement rendered into.
     pub fn supplement_image_groups(&self) -> &[(String, Vec<ModelImagePart>)] {
         &self.supplement_image_groups
+    }
+
+    /// Register the turn's input images. Called once per turn before the
+    /// first request; later rounds read the attachment table instead of the
+    /// Host re-supplying the bytes.
+    pub fn set_turn_input_images(&mut self, images: &[ModelImagePart]) {
+        if images.is_empty() {
+            // Never clobber supplement rows bound before this call.
+            return;
+        }
+        if self
+            .turn_image_attachments
+            .iter()
+            .any(|attachment| attachment.anchor == TurnImageAnchor::TurnInput)
+        {
+            // Already registered for this turn.
+            return;
+        }
+        // The ids must be visible before the model decides to compact (a
+        // model-initiated compaction never sees a compaction trailer), so
+        // they ride in the same delta as the user's input.
+        let card = images
+            .iter()
+            .map(|image| format!("{}: {}", image.id, image.media_type))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.submit_prompt_component(
+            PromptComponentRole::system(),
+            "runtime_note",
+            format!(
+                "Image attachments of this turn (id: media type). The visual content is delivered as image parts of this request; to keep an image visible across a context compression list its id in `context_compress.keep_attachments`, otherwise it is released.\n{card}"
+            ),
+            "runtime_image_attachments",
+        );
+        self.turn_image_attachments = images
+            .iter()
+            .map(|image| TurnImageAttachment {
+                id: image.id.clone(),
+                media_type: image.media_type.clone(),
+                data: image.data.clone(),
+                anchor: TurnImageAnchor::TurnInput,
+                released: false,
+            })
+            .collect();
+    }
+
+    /// Images of the turn that are still live, as the protocol layer expects
+    /// them: turn input images first, then each supplement group in arrival
+    /// order.
+    pub fn live_turn_images(&self) -> (Vec<ModelImagePart>, Vec<(String, Vec<ModelImagePart>)>) {
+        let input = self
+            .turn_image_attachments
+            .iter()
+            .filter(|attachment| !attachment.released)
+            .filter(|attachment| attachment.anchor == TurnImageAnchor::TurnInput)
+            .map(TurnImageAttachment::to_part)
+            .collect();
+        let mut groups: Vec<(String, Vec<ModelImagePart>)> = Vec::new();
+        for attachment in self
+            .turn_image_attachments
+            .iter()
+            .filter(|attachment| !attachment.released)
+        {
+            if let TurnImageAnchor::Supplement(delta_id) = &attachment.anchor {
+                match groups.iter_mut().find(|(id, _)| id == delta_id) {
+                    Some((_, images)) => images.push(attachment.to_part()),
+                    None => groups.push((delta_id.clone(), vec![attachment.to_part()])),
+                }
+            }
+        }
+        (input, groups)
+    }
+
+    /// Apply a compaction's `keep_attachments` decision: live attachments
+    /// whose id is not listed are released (no longer sent). Unknown ids keep
+    /// nothing (fail closed). Returns the released ids for the Host/UI.
+    pub fn apply_attachment_keep_decision(&mut self, keep: &[String]) -> Vec<String> {
+        let keep: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
+        let mut released = Vec::new();
+        for attachment in &mut self.turn_image_attachments {
+            if !attachment.released && !keep.contains(attachment.id.as_str()) {
+                attachment.released = true;
+                released.push(attachment.id.clone());
+            }
+        }
+        released
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_repair_issue_for_test(&self) -> Option<String> {
+        self.last_repair_issue.clone()
+    }
+
+    /// Ids of attachments released so far in this turn (by any compaction).
+    pub fn released_image_attachment_ids(&self) -> Vec<String> {
+        self.turn_image_attachments
+            .iter()
+            .filter(|attachment| attachment.released)
+            .map(|attachment| attachment.id.clone())
+            .collect()
+    }
+
+    /// Model-visible listing of the attachments still on the wire, for the
+    /// compaction request (the model decides which ids to keep). Released
+    /// attachments are not listed. `None` when nothing is live.
+    pub fn live_attachment_card(&self) -> Option<String> {
+        let lines: Vec<String> = self
+            .turn_image_attachments
+            .iter()
+            .filter(|attachment| !attachment.released)
+            .map(|attachment| {
+                let origin = match &attachment.anchor {
+                    TurnImageAnchor::TurnInput => "attached with the turn input",
+                    TurnImageAnchor::Supplement(_) => "attached with a mid-turn supplement",
+                };
+                format!("{}: {}, {}", attachment.id, attachment.media_type, origin)
+            })
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// Prepend the live attachment card to a compaction request body so the
+    /// model can name the ids it wants to keep. No-op when no image is live.
+    fn push_live_attachment_card(&self, prompt: &mut String) {
+        if let Some(card) = self.live_attachment_card() {
+            prompt.push_str("\n\nImage attachments currently visible to you (id, media type, origin). After this compaction only the ones you list in `keep_attachments` stay visible; every other one is released and is no longer sent. Keep an image only when the remaining work still needs to look at it; otherwise rely on the file path in the uploaded-files list and read it again if needed:\n");
+            prompt.push_str(&card);
+        }
     }
 
     pub fn reasoning_critical(&self) -> bool {
@@ -3226,6 +3386,9 @@ impl AgentCore {
         }
         if let Some(trailer) = self.take_memo_deleted_trailer() {
             prompt.push_str(&trailer);
+        }
+        if self.context_compress_required {
+            self.push_live_attachment_card(&mut prompt);
         }
         prompt.push_str("\n\n");
         // The manual wording persists across retries (like the threshold
@@ -3938,6 +4101,7 @@ impl AgentCore {
         self.last_session_work_file_context = None;
         self.supplement_image_groups.clear();
         self.pending_supplement_images = None;
+        self.turn_image_attachments.clear();
         self.last_worker_role_contexts.clear();
         self.last_tool_repo_hint_context = None;
         self.cwd_note_pending = true;
@@ -4541,6 +4705,7 @@ impl AgentCore {
         self.pending_turn_input_delta = true;
         self.pending_supplement_images = None;
         self.supplement_image_groups.clear();
+        self.turn_image_attachments.clear();
         self.action_audit.begin_turn(
             &action_turn_id,
             now_ms(),
@@ -4770,6 +4935,23 @@ impl AgentCore {
                 // of their images to the same user block.
                 let pending = self.pending_supplement_images.get_or_insert_with(Vec::new);
                 pending.extend(supplement.images.iter().cloned());
+                // The ids ride in the same pending batch as the supplement
+                // text. Never submit them from inside a flush: that re-enters
+                // the flush loop.
+                self.submit_prompt_component(
+                    PromptComponentRole::system(),
+                    "runtime_note",
+                    format!(
+                        "Image attachments of the supplement above (id: media type): {}. Same rule as the turn's images: list an id in `context_compress.keep_attachments` to keep it visible across a compression, otherwise it is released.",
+                        supplement
+                            .images
+                            .iter()
+                            .map(|image| format!("{}: {}", image.id, image.media_type))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    "runtime_image_attachments",
+                );
             }
             added = true;
         }
@@ -4834,6 +5016,7 @@ impl AgentCore {
                 let (body, response_trailer) =
                     prompt_render::split_formatted_response_trailer(&prompt);
                 prompt = body.trim_end().to_string();
+                self.push_live_attachment_card(&mut prompt);
                 prompt.push_str("\n\n");
                 if self.manual_compact_trailer_pending {
                     prompt.push_str(prompt_render::MANUAL_CONTEXT_COMPRESS_TRAILER);
@@ -5085,6 +5268,10 @@ impl AgentCore {
                 // model; only an offload scratch id remains actionable afterward.
                 let _shrink_report =
                     self.apply_prompt_shrink(&discarded_delta_ids, &compact.slice_ids);
+                // Images are not deltas: the model names the ones it still
+                // needs by attachment id; everything else is released.
+                let _released_attachments =
+                    self.apply_attachment_keep_decision(&compact.keep_attachments);
                 if let Some(record) = offload_record.as_ref() {
                     slices.push((
                         "runtime_note".to_string(),
@@ -6623,6 +6810,7 @@ impl AgentCore {
                 prompt_render::CONTEXT_COMPRESS_REQUIRED_TRAILER
             };
             prompt = body.trim_end().to_string();
+            self.push_live_attachment_card(&mut prompt);
             prompt.push_str("\n\n");
             prompt.push_str(compact_trailer);
             if let Some(response_trailer) = response_trailer {
@@ -7239,6 +7427,15 @@ Runtime tool_call ids:",
         if carries_user_block {
             if let Some(images) = self.pending_supplement_images.take() {
                 if !images.is_empty() {
+                    for image in &images {
+                        self.turn_image_attachments.push(TurnImageAttachment {
+                            id: image.id.clone(),
+                            media_type: image.media_type.clone(),
+                            data: image.data.clone(),
+                            anchor: TurnImageAnchor::Supplement(delta_id.clone()),
+                            released: false,
+                        });
+                    }
                     self.supplement_image_groups
                         .push((delta_id.clone(), images));
                 }

@@ -279,6 +279,10 @@ fn parse_context_compresses(
             .get("offload")
             .map(super::json_string_list)
             .unwrap_or_default();
+        let keep_attachments = object
+            .get("keep_attachments")
+            .map(super::json_string_list)
+            .unwrap_or_default();
         if let Some(id) = keep_delta_ids
             .iter()
             .find(|id| offload_delta_ids.contains(id))
@@ -319,6 +323,7 @@ fn parse_context_compresses(
         compacts.push(ParsedContextCompress {
             call_id: super::generated_inline_tool_call_id(),
             keep_delta_ids,
+            keep_attachments,
             offload_delta_ids,
             delta_ids,
             slice_ids: Vec::new(),

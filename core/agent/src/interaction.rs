@@ -6,17 +6,41 @@ pub const DEFAULT_MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
 
 /// One image attached to this turn's model input. `data` is base64 without
 /// the data-URL prefix; the protocol layer wraps it per provider format.
+/// `id` is a stable content-derived handle (`img_<fingerprint>`) the model
+/// can name in `context_compress.keep_attachments` to keep this image live
+/// across a compaction; every other image is released (see
+/// `AgentCore::turn_image_attachments`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelImagePart {
     pub media_type: String,
     pub data: String,
+    pub id: String,
 }
 
 impl ModelImagePart {
     pub fn new(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        let data = data.into();
+        let id = format!("img_{}", &crate::stable_text_fingerprint(&data)[..8]);
+        Self::with_id(media_type, data, id)
+    }
+
+    /// Explicit id (restored state / tests). Empty ids are replaced by the
+    /// content-derived one so a persisted record can never be id-less.
+    pub fn with_id(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+        id: impl Into<String>,
+    ) -> Self {
+        let data = data.into();
+        let media_type = media_type.into();
+        let mut id = id.into();
+        if id.trim().is_empty() {
+            id = format!("img_{}", &crate::stable_text_fingerprint(&data)[..8]);
+        }
         Self {
-            media_type: media_type.into(),
-            data: data.into(),
+            media_type,
+            data,
+            id,
         }
     }
 }

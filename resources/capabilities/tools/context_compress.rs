@@ -11,6 +11,7 @@ pub(crate) fn from_action(action: &ParsedAction) -> Result<ParsedContextCompress
         .as_object()
         .ok_or_else(|| "context_compress.input_must_be_object".to_string())?;
     let keep_delta_ids = string_ids(input.get("keep"), "keep")?;
+    let keep_attachments = string_ids(input.get("keep_attachments"), "keep_attachments")?;
     let offload_delta_ids = string_ids(input.get("offload"), "offload")?;
     let summary = input
         .get("summary")
@@ -46,6 +47,7 @@ pub(crate) fn from_action(action: &ParsedAction) -> Result<ParsedContextCompress
     Ok(ParsedContextCompress {
         call_id: action.call_id.clone(),
         keep_delta_ids,
+        keep_attachments,
         offload_delta_ids,
         delta_ids,
         slice_ids: Vec::new(),

@@ -659,9 +659,15 @@ fn run_session_turn_with_model_client_and_reminder_override(
                 let prompt =
                     core.build_model_request_prompt_with_runtime(prompt, &mut action_runtime);
                 let mut interaction_request = core.model_interaction_request(prompt);
-                interaction_request.images = request.images.to_vec();
-                interaction_request.supplement_image_groups =
-                    core.supplement_image_groups().to_vec();
+                // Core owns the turn's image table: the Host supplies the
+                // bytes once; every round sends what the model has not
+                // released at a compaction.
+                if rounds == 1 {
+                    core.set_turn_input_images(request.images);
+                }
+                let (live_images, live_groups) = core.live_turn_images();
+                interaction_request.images = live_images;
+                interaction_request.supplement_image_groups = live_groups;
                 // Every round anchors the turn's images to the turn's input
                 // block; a trailing image-only user message per round made the
                 // model re-acknowledge "a new screenshot" in every round.
