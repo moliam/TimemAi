@@ -194,9 +194,9 @@ const ENDPOINT_OWNED_ENV_KEYS: [&str; 11] = [
     "TIMEM_REASONING_EFFORT",
     "TIMEM_STREAM",
 ];
-/// CHJ-style route affinity header. When an endpoint already carries this
-/// header, the Host replaces its value with a stable per-Session key so one
-/// conversation keeps the same upstream route across rounds and model upgrades.
+/// Route-affinity header. When an endpoint already carries this header, the
+/// Host replaces its value with a stable per-Session key so one conversation
+/// keeps the same upstream route across rounds and model upgrades.
 const SESSION_STICKY_HEADER: &str = "X-Sticky-Key";
 const WORK_INSTRUCTION_DECISION_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTANCE_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);

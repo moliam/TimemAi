@@ -5035,9 +5035,15 @@ function TimemApp() {
                                         );
                                       const visuallyWorking =
                                         sessionVisuallyWorking(session);
-                                      const sessionActiveEndpointId = session.state === "working"
-                                        ? session.runtime_profile?.active_model_endpoint_id
-                                        : session.runtime_profile?.model_endpoint_id;
+                                      // The Host keeps `active_model_endpoint_id`
+                                      // on the failover target after the turn
+                                      // settles (until the user re-applies an
+                                      // endpoint), so the list must show it in
+                                      // every state — the header selector made
+                                      // the same mistake once.
+                                      const sessionActiveEndpointId =
+                                        session.runtime_profile?.active_model_endpoint_id ??
+                                        session.runtime_profile?.model_endpoint_id;
                                       const sessionEndpointName = sessionActiveEndpointId
                                         ? (server?.model_endpoints ?? []).find(
                                             (endpoint) => endpoint.id === sessionActiveEndpointId,

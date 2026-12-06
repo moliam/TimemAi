@@ -16,6 +16,15 @@ describe("header endpoint selector", () => {
     expect(source).not.toMatch(/activeSession\?\.state === "working"\s+\? activeSession\.runtime_profile\?\.active_model_endpoint_id/);
   });
 
+  it("session list hover shows the failover endpoint, not the first-priority selection", () => {
+    // User report: after the chain fell from the first endpoint to the second,
+    // hovering the Session row still named the first one once the turn ended.
+    // The list must resolve the endpoint the same way as the header: the
+    // Host-confirmed active id first, the selected id only as a fallback.
+    expect(source).toMatch(/const sessionActiveEndpointId =\s+session\.runtime_profile\?\.active_model_endpoint_id\s*\?\?\s*session\.runtime_profile\?\.model_endpoint_id;/);
+    expect(source).not.toMatch(/session\.state === "working"\s*\?\s*session\.runtime_profile\?\.active_model_endpoint_id/);
+  });
+
   it("replaces the context meter with Session Insights and puts MCP beside Timer", () => {
     expect(source).not.toContain('className="header-context-meter"');
     expect(source).toContain("<SessionInsights");
