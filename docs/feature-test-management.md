@@ -605,7 +605,16 @@ covers the inline protocols: the OpenAI Responses inline body renders `input`
 as one string, which used to panic on the first image (now normalized into one
 user item), and an item that carries several blocks matches the anchored delta
 on any of its lines so a supplement image never trails as a new image-only
-message. `multimodal_audit_events_redact_image_payloads` keeps base64
+message. The any-line match introduced a regression that the isolated-Host
+e2e caught on a fresh session's first turn: the system prompt quotes the
+delta marker as a worked example (`Prompt delta example: [BEGIN DELTA delta_id:
+pd_1]`) and the first turn of a new session really is `pd_1`, so the
+role-blind anchor search hit the chat body's system message first and the
+turn's images rode on the system prompt. `turn_images_never_anchor_to_the_
+system_prompt_quoting_the_delta_example` pins the rule on every protocol: only
+a `user` message may carry the anchored delta (the OpenAI Responses
+`instructions` and Anthropic top-level `system` must stay image-free).
+`multimodal_audit_events_redact_image_payloads` keeps base64
 payloads out of audit dumps. Host `turn_image_parts_encodes_images_skips_files_
 and_fails_closed` covers base64 encoding, non-image skipping and oversized or
 unreadable image rejection. Web pasting reuses `clipboardImageFiles`
@@ -1382,6 +1391,13 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 - 追加（同日）：同类第二例——**mid-turn supplement 的部分上下文清空锚点**。用户在工作途中发一张图/一个文件时，Host 只把 `uploaded_context + role_context` 作为 supplement 的 `additional_context` 送入 Core，`filter_supporting_context` 把它当作完整的 turn-start 上下文处理：无指令块 → 清指令锚点；无 tool-repo 提示 → 清 tool-repo 锚点；无角色 → 清空角色锚点。下一次压缩三个常驻块一起消失（worker 角色、工具仓库提示、CLAUDE.md/AGENTS.md），且 Host 永远不会重发（它只在 turn-start 构造）。修复：Core 区分 `filter_supporting_context`（turn-start，权威：缺席 = 移除）与 `filter_supplement_context`（supplement，只增不清；角色取并集）。回归测试 `partial_supplement_context_keeps_turn_start_anchors_across_compaction`（旧逻辑下必失败）。
 - 审计过但不成立的候选：CJK token 估算（`estimate_prompt_tokens` chars/4 低估 4 倍）——阈值检查已用 `last_observed_prompt_tokens.max(estimate)` 校正，且注释点名了这个漂移；MCP 摘要、cwd 提示、memo/定时器/邮箱/后台任务在压缩确认里重述；direct resume 与 timer 触发的 turn 都走完整 turn-start 上下文。
+
+## 2026-12-06 新会话首个 turn 的图片挂到了 system prompt 上（e2e 发现）
+
+- 现象（隔离 Host + 记录代理的真实 wire body）：新会话第一个 turn 带图时，chat body 的 `messages[0]`（system）变成 `[text, image_url]`，用户消息仍是纯字符串，图片没有跟用户输入在一起。
+- 根因：系统提示词「Prompt context」一节有一行示例 `[BEGIN DELTA delta_id: pd_1]`，而新会话首个 turn 的真实 delta id 恰好也是 `pd_1`。`176f65f7` 为支持「一个 item 承载多个 delta」把 `block_carries_delta` 从「只看首行」放宽到「任一行以标记开头」，而 `anchor_image_parts` 的 OpenAI-Compatible 分支按 `messages` 顺序取第一个命中且不看 `role` → system 命中。`65e46042` 时期只看首行，system 首行是标题，所以该回归是 `176f65f7` 引入的。后续 turn（pd_2+）不受影响，单元测试的 system 文本是 `STATIC` 所以没暴露。
+- 修复：三个协议分支的锚定搜索都限定 `role == user`（Responses 的 `instructions`、Anthropic 顶层 `system` 自然排除）。
+- 测试看护：`turn_images_never_anchor_to_the_system_prompt_quoting_the_delta_example`（system 文本含示例行，三协议断言图片只在 user 输入块；去掉角色过滤即失败）。端到端：隔离 Host（`--space` 独立目录、独立端口）+ 记录代理（native tool-call SSE）驱动 7 个场景（turn-start 单图 / 文本文件 / mid-turn 图 / mid-turn 文件 / 图文混合 / 多图 / 排队消息带附件），逐请求断言 image part 位置与字节、附件清单、image note；去掉修复的 release 二进制跑同一套件，新会话首 turn 带图的 3 个场景全部失败。
 
 ## 2026-12-06 工作中途发送的图片没有作为图像送达模型
 

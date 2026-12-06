@@ -527,11 +527,17 @@ fn anchor_image_parts(
                 .and_then(|body| body.get_mut("messages"))
                 .and_then(Value::as_array_mut)
                 .expect("chat body must keep a messages array");
+            // Only a user message may carry the anchored delta. The system
+            // prompt quotes the delta marker as a worked example
+            // ("Prompt delta example: [BEGIN DELTA delta_id: pd_1]"), and a
+            // fresh session's first turn really is pd_1, so a role-blind
+            // search anchored the turn's images onto the system message.
             let Some(message) = messages.iter_mut().find(|message| {
-                message
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| block_carries_delta(text, delta_id))
+                message.get("role").and_then(Value::as_str) == Some("user")
+                    && message
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| block_carries_delta(text, delta_id))
             }) else {
                 return false;
             };
@@ -556,10 +562,12 @@ fn anchor_image_parts(
                     .unwrap_or_default()
                     .to_string()
             };
-            let Some(item) = input
-                .iter_mut()
-                .find(|item| block_carries_delta(&item_text(item), delta_id))
-            else {
+            // Same role restriction as the chat protocol: the instructions
+            // item may quote the delta marker example.
+            let Some(item) = input.iter_mut().find(|item| {
+                item.get("role").and_then(Value::as_str) == Some("user")
+                    && block_carries_delta(&item_text(item), delta_id)
+            }) else {
                 return false;
             };
             item.get_mut("content")
@@ -575,6 +583,9 @@ fn anchor_image_parts(
                 .and_then(Value::as_array_mut)
                 .expect("anthropic body must keep a messages array");
             for message in messages.iter_mut() {
+                if message.get("role").and_then(Value::as_str) != Some("user") {
+                    continue;
+                }
                 let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
                     continue;
                 };

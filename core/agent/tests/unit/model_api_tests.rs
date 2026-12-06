@@ -1509,6 +1509,84 @@ fn turn_images_anchor_to_the_input_delta_user_message_on_every_protocol() {
 }
 
 #[test]
+fn turn_images_never_anchor_to_the_system_prompt_quoting_the_delta_example() {
+    // e2e finding (isolated Host, fresh session, turn 1 = pd_1): the system
+    // prompt carries a worked example line "[BEGIN DELTA delta_id: pd_1]"
+    // (prompt_render "Prompt delta example"), and the chat body's system
+    // message is a plain string, so the role-blind anchor search matched the
+    // system message first and the turn's image rode on the system prompt
+    // instead of the user input.
+    let prompt = concat!(
+        "[BEGIN SYSTEM PROMPT]\n",
+        "Prompt delta example:\n\n[BEGIN DELTA delta_id: pd_1]\n\nUse the delta `id`\n",
+        "[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nWhat is in this screenshot?\n\n",
+    );
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let mut request = image_interaction_request(ToolCallMode::Native);
+        request.rendered_prompt =
+            format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+        request.images_delta_id = Some("pd_1".to_string());
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let body_text = body.to_string();
+        assert!(
+            body_text.contains("QUJD"),
+            "{protocol:?}: image must still be sent"
+        );
+        match protocol {
+            ApiProtocol::OpenAiCompatible | ApiProtocol::Anthropic => {
+                let messages = body["messages"].as_array().unwrap();
+                let system = match protocol {
+                    ApiProtocol::Anthropic => body["system"].to_string(),
+                    _ => messages[0].to_string(),
+                };
+                assert!(
+                    !system.contains("QUJD") && !system.contains("image"),
+                    "{protocol:?}: system must not carry the image: {system}"
+                );
+                let carriers: Vec<&Value> = messages
+                    .iter()
+                    .filter(|m| m.to_string().contains("QUJD"))
+                    .collect();
+                assert_eq!(carriers.len(), 1, "{protocol:?}: {messages:?}");
+                assert_eq!(carriers[0]["role"], "user", "{protocol:?}");
+                assert!(
+                    carriers[0]
+                        .to_string()
+                        .contains("What is in this screenshot?"),
+                    "{protocol:?}: image must ride inside the user input"
+                );
+            }
+            ApiProtocol::OpenAiResponses => {
+                let input = body["input"].as_array().unwrap();
+                let carriers: Vec<&Value> = input
+                    .iter()
+                    .filter(|item| item.to_string().contains("QUJD"))
+                    .collect();
+                assert_eq!(carriers.len(), 1, "{input:?}");
+                assert_eq!(carriers[0]["role"], "user");
+                assert!(
+                    carriers[0]
+                        .to_string()
+                        .contains("What is in this screenshot?"),
+                    "{input:?}"
+                );
+                assert!(
+                    !body["instructions"].to_string().contains("QUJD"),
+                    "instructions must not carry the image"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn multimodal_audit_events_redact_image_payloads() {
     let request = image_interaction_request(ToolCallMode::Inline);
     let prepared =
