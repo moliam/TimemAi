@@ -200,9 +200,12 @@ import {
   pickViewportTurnAnchor,
   preservePrependScrollTop,
   resolveFollowLatest,
+  resolveTurnJumpState,
   restoreSessionScrollTop,
   scrollEdgeFades,
   ScrollMetrics,
+  TurnJumpRequest,
+  turnJumpTargetScrollTop,
   ViewportTurnAnchor,
   SessionScrollPosition,
   UserMessageNavigationDirection,
@@ -746,6 +749,9 @@ function TimemApp() {
   const [chatLibraryMode, setChatLibraryMode] = useState<
     "search" | "favorites" | null
   >(null);
+  // 跳转到某个 Turn（检索库的收藏/搜索结果）：只记录请求，由时间线在目标
+  // Turn 真正渲染后再滚动——跨会话时目标会话的 turns 可能还在异步加载。
+  const [turnJumpRequest, setTurnJumpRequest] = useState<TurnJumpRequest | null>(null);
   const [chatSearchQuery, setChatSearchQuery] = useState("");
   const [chatSearchScope, setChatSearchScope] = useState<
     "all" | "session" | "favorites"
@@ -5985,6 +5991,8 @@ function TimemApp() {
           <TimemThread
             activeSession={activeSession}
             sessions={sessions}
+            turnJumpRequest={turnJumpRequest}
+            onTurnJumpConsumed={() => setTurnJumpRequest(null)}
             onRetrySessionTurns={retrySessionTurns}
             rejectedSubmitCommandIds={rejectedSubmitCommandIds}
             onConsumeRejectedSubmitCommandIds={consumeRejectedSubmitCommandIds}
@@ -6231,18 +6239,7 @@ function TimemApp() {
               setActiveSessionId(sessionId);
               closeMobileSidebar(false);
               closeChatLibrary();
-              window.setTimeout(
-                () =>
-                  document
-                    .querySelector<HTMLElement>(
-                      `[data-turn-id="${globalThis.CSS.escape(turnId)}"]`,
-                    )
-                    ?.scrollIntoView({
-                      behavior: prefersReducedMotion() ? "auto" : "smooth",
-                      block: "center",
-                    }),
-                80,
-              );
+              setTurnJumpRequest({ sessionId, turnId, nonce: Date.now() });
             }}
             onClose={closeChatLibrary}
           />
@@ -10336,6 +10333,8 @@ const USER_MESSAGE_HISTORY_PANEL_ID = "user-message-history-panel";
 function TimemThread({
   activeSession,
   sessions,
+  turnJumpRequest,
+  onTurnJumpConsumed,
   onRetrySessionTurns,
   rejectedSubmitCommandIds,
   onConsumeRejectedSubmitCommandIds,
@@ -10375,6 +10374,8 @@ function TimemThread({
 }: {
   activeSession: Session | undefined;
   sessions: Session[];
+  turnJumpRequest: TurnJumpRequest | null;
+  onTurnJumpConsumed: () => void;
   onRetrySessionTurns: (sessionId: string) => void;
   rejectedSubmitCommandIds: ReadonlySet<string>;
   onConsumeRejectedSubmitCommandIds: (commandIds: ReadonlySet<string>) => void;
@@ -11692,6 +11693,71 @@ function TimemThread({
       restoredFollowFrameRef.current = window.requestAnimationFrame(rePin);
     }
   }, [activeSessionId]);
+
+  // 跳转到检索库指定的 Turn（收藏/搜索结果）。请求只在目标 Turn 渲染后执行：
+  // 跨会话时目标会话的 turns 由 session_turns_load 异步回填，若在切换时一次性
+  // scrollIntoView 会落空，之后视口停在新会话底部。状态由纯函数判定，便于
+  // 测试；pending 时不消费请求，等 session_turns 到达后的提交再试；会话已无
+  // 省略 turns 却仍找不到目标，说明收藏指向已删除/轮转的内容，放弃请求。
+  const turnJumpRenderedTurnIds = useMemo(
+    () => new Set(turns.filter(turnShouldRenderInTimeline).map((turn) => turn.turn_id)),
+    [turns],
+  );
+  const turnJumpState = resolveTurnJumpState({
+    request: turnJumpRequest,
+    activeSessionId: activeSessionId ?? "",
+    turnsOmitted: activeSession?.turns_omitted === true,
+    renderedTurnIds: turnJumpRenderedTurnIds,
+  });
+  // 兜底截止：Host 不回 session_turns（或一直回不来）时不能永远挂着请求。
+  // 依赖里的 turnJumpRequest 保证新请求重新计时，旧请求的截止不会误伤新请求。
+  useEffect(() => {
+    if (turnJumpState !== "pending" || !turnJumpRequest) return;
+    const timer = window.setTimeout(() => onTurnJumpConsumed(), TURN_JUMP_PENDING_DEADLINE_MS);
+    return () => window.clearTimeout(timer);
+  }, [turnJumpState, turnJumpRequest, onTurnJumpConsumed]);
+  useLayoutEffect(() => {
+    if (turnJumpState !== "consume") return;
+    onTurnJumpConsumed();
+    const viewport = viewportRef.current;
+    if (!viewport || !activeSessionId) return;
+    const element = viewport.querySelector<HTMLElement>(
+      `[data-session-timeline-active="true"] article[data-turn-id="${globalThis.CSS.escape(turnJumpRequest?.turnId ?? "")}"]`,
+    );
+    if (!element) return;
+    // 跳转是明确的阅读意图：脱钩贴底跟随，之后新内容到达不再把视口拉回底部。
+    followHoldOffRef.current = true;
+    followThreadLatest.current = false;
+    if (userMessageNavigationAnimationRef.current !== null) {
+      cancelAnimationFrame(userMessageNavigationAnimationRef.current);
+      userMessageNavigationAnimationRef.current = null;
+    }
+    const targetTop = turnJumpTargetScrollTop({
+      scrollTop: viewport.scrollTop,
+      turnViewportTop: element.getBoundingClientRect().top,
+      viewportTop: viewport.getBoundingClientRect().top,
+      maxScrollTop: Math.max(0, viewport.scrollHeight - viewport.clientHeight),
+      offset: TURN_JUMP_SCROLL_OFFSET,
+    });
+    if (prefersReducedMotion()) {
+      viewport.scrollTop = targetTop;
+      updateUserMessageNavigation();
+      return;
+    }
+    const startTop = viewport.scrollTop;
+    const startedAt = performance.now();
+    const animate = (now: number) => {
+      const elapsedMs = now - startedAt;
+      viewport.scrollTop = markdownOutlineAnimationPosition(startTop, targetTop, elapsedMs, TURN_JUMP_SCROLL_DURATION_MS);
+      if (elapsedMs < TURN_JUMP_SCROLL_DURATION_MS) {
+        userMessageNavigationAnimationRef.current = requestAnimationFrame(animate);
+      } else {
+        userMessageNavigationAnimationRef.current = null;
+        updateUserMessageNavigation();
+      }
+    };
+    userMessageNavigationAnimationRef.current = requestAnimationFrame(animate);
+  }, [turnJumpState, turnJumpRequest, activeSessionId, onTurnJumpConsumed, updateUserMessageNavigation]);
 
   // Drafts restored from disk survive progressive session restore: the Host
   // fills the session list newest-first in the background, so a missing id is
@@ -14131,6 +14197,11 @@ const STREAM_SCROLL_GAP_VIEWPORTS = 2;
 // 激活后的贴底观察窗口：覆盖归档折叠翻转、字体/图片加载等异步稳定过程。
 // 到期即断开，保证观察者不常驻、不轮询。
 const ACTIVATION_FOLLOW_SETTLE_MS = 600;
+
+// 检索库跳转：等待目标会话 turns 异步回填的上限；滚动动画与阅读大纲导航一致。
+const TURN_JUMP_PENDING_DEADLINE_MS = 5000;
+const TURN_JUMP_SCROLL_OFFSET = 24;
+const TURN_JUMP_SCROLL_DURATION_MS = 180;
 
 // 空槽的硬上限：所有写入路径（收拢预留、提交级补偿）都从这里夹一次，避免重复
 // 收拢把总量堆成没有意义的滚动范围。

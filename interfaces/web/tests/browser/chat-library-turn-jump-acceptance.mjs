@@ -1,0 +1,361 @@
+// 用户反馈：点击「收藏的回答」里的条目跳转不过去。
+// 场景：收藏属于另一个会话，且该会话在快照里省略了 turns（预算），切换后由
+// session_turns_load 异步回填。切换瞬间目标 Turn 不在 DOM 里，一次性
+// scrollIntoView 必然落空，视口随后停在新会话底部（看起来"没跳"）。
+// 修复：跳转作为请求交给时间线，等目标 Turn 渲染后再滚动；本验收同时覆盖
+// 同会话直接跳转（不等待）与收藏指向已不存在 Turn 时的放弃（不悬挂）。
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createStartupDiagnostics } from "./browser-startup.mjs";
+
+const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+const chromeCandidates = [
+  process.env.CHROME_BIN,
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+].filter(Boolean);
+const chrome = chromeCandidates.find((candidate) => existsSync(candidate));
+if (!chrome) {
+  throw new Error(`Chrome/Chromium not found; checked: ${chromeCandidates.join(", ")}`);
+}
+const sleep = (ms) => new Promise((settle) => setTimeout(settle, ms));
+const assert = (condition, message) => { if (!condition) throw new Error(message); };
+async function waitFor(check, message, timeout = 15000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    try { if (await check()) return; } catch {}
+    await sleep(40);
+  }
+  throw new Error(typeof message === "function" ? await message() : message);
+}
+
+const worker = () => ({ worker_id: "worker-1", context_id: "context-1", display_name: "Primary", ordinal: 0, state: "ready", parent_worker_id: null });
+// Each turn is taller than the viewport so "did we land on it" is unambiguous.
+const finishedTurn = (id, ms) => ({
+  turn_id: id, state: "finished", created_at_ms: ms,
+  user_entries: [{ kind: "task", text: `task ${id}`, created_at_ms: ms }],
+  events: [],
+  final_answer: Array.from({ length: 40 }, (_, index) => `answer ${id} paragraph ${index}`).join("\n\n"),
+  completion: { stop_reason: "TurnComplete" },
+});
+const history = (prefix) => [finishedTurn(`${prefix}-1`, 1), finishedTurn(`${prefix}-2`, 2), finishedTurn(`${prefix}-3`, 3)];
+const makeSession = (sessionId, displayName, ordinal, turns, turnsOmitted) => ({
+  session_id: sessionId, display_name: displayName, ordinal,
+  state: "ready", current_dir: "/work", max_llm_input_tokens: 100000,
+  tools: [], mcp_server_ids: [],
+  contexts: [{ context_id: "context-1", current_dir: "/work", worker_ids: ["worker-1"] }],
+  workers: [worker()], active_context_id: "context-1", primary_worker_id: "worker-1",
+  attachments: [], roles: [], messages: [],
+  turns, turns_omitted: turnsOmitted, active_turn_id: null,
+  history_before_cursor: null, history_has_more: false,
+  cancelling_turn_id: null, pending_turn_id: null,
+  message_queue: {
+    revision: 0, items: [], auto_send_enabled: true,
+    continuation: { state: "awaiting_normal_completion" },
+    dispatching_command_id: null,
+  },
+});
+const makeSnapshot = () => ({
+  server: {
+    version: "ui-acceptance", protocol_version: 1, port: 0,
+    bind_host: "127.0.0.1", public_access: false, debug_mode: false,
+    performance_trace: false,
+    mem: {
+      space: "ui-test", data_dir: "/tmp", space_dir: "/tmp/timem-ui-test",
+      memory_dir: "/tmp/timem-ui-test/memory", temporary_retention_days: 5,
+      temporary_capacity_bytes: null, conversation_capacity_bytes: null,
+    },
+    runtime_options: [], session_env_defaults: {}, workspace_dirs: ["/work"],
+    mcp_servers: [],
+    model_endpoints: [{
+      id: "endpoint-1", name: "Acceptance endpoint", model: "test-model",
+      api_protocol: "openai-compatible", response_protocol: "xml",
+      base_url: "http://127.0.0.1/model", max_llm_input_tokens: 100000,
+      max_llm_output_tokens: 4096, stream: true, api_key_configured: true,
+      http_headers: {},
+    }],
+  },
+  sessions: [
+    makeSession("session-current", "Current session", 0, history("current"), false),
+    makeSession("session-target", "Favorite target", 1, [], true),
+  ],
+  role_library: { roles: [], groups: [] }, session_groups: [],
+});
+const favorite = (id, sessionId, turnId) => ({
+  id, source_key: `legacy:${sessionId}:${turnId}:assistant:0`, session_id: sessionId,
+  session_display_name: sessionId === "session-target" ? "Favorite target" : "Current session",
+  turn_id: turnId, content_snapshot: `favorited ${turnId}`, title: `Favorite ${id}`,
+  source_created_at_ms: 1, created_at_ms: 5, updated_at_ms: 5, version: 1,
+});
+
+function encodeFrame(event) {
+  const payload = Buffer.from(JSON.stringify(event));
+  if (payload.length < 126) return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  const header = Buffer.alloc(4);
+  header[0] = 0x81; header[1] = 126; header.writeUInt16BE(payload.length, 2);
+  return Buffer.concat([header, payload]);
+}
+function makePeer(socket, onJson) {
+  let buffer = Buffer.alloc(0);
+  socket.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 2) {
+      const opcode = buffer[0] & 0x0f;
+      let length = buffer[1] & 0x7f;
+      let offset = 2;
+      if (length === 126) {
+        if (buffer.length < 4) return;
+        length = buffer.readUInt16BE(2); offset = 4;
+      } else if (length === 127) {
+        if (buffer.length < 10) return;
+        length = Number(buffer.readBigUInt64BE(2)); offset = 10;
+      }
+      const masked = Boolean(buffer[1] & 0x80);
+      const mask = masked ? buffer.subarray(offset, offset + 4) : null;
+      if (masked) offset += 4;
+      if (buffer.length < offset + length) return;
+      const payload = Buffer.from(buffer.subarray(offset, offset + length));
+      buffer = buffer.subarray(offset + length);
+      if (mask) for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
+      if (opcode === 0x8) { socket.end(); return; }
+      if (opcode === 0x1) onJson(JSON.parse(payload.toString("utf8")));
+    }
+  });
+  return { send: (event) => socket.write(encodeFrame(event)) };
+}
+
+async function startHost(script = {}) {
+  const mime = {
+    ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2",
+    ".ttf": "font/ttf", ".svg": "image/svg+xml", ".png": "image/png",
+  };
+  const server = createServer(async (request, response) => {
+    try {
+      const pathname = new URL(request.url, "http://localhost").pathname;
+      const file = resolve(root, "dist", pathname === "/" ? "index.html" : pathname.slice(1));
+      assert(file.startsWith(resolve(root, "dist")), "unsafe asset path");
+      const body = await readFile(file);
+      response.writeHead(200, { "content-type": mime[extname(file)] ?? "application/octet-stream" });
+      response.end(body);
+    } catch {
+      response.writeHead(404); response.end("not found");
+    }
+  });
+  server.on("upgrade", (request, socket) => {
+    const accept = createHash("sha1")
+      .update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    const peer = makePeer(socket, (json) => script.onCommand?.(json, peer));
+    socket.on("error", () => {});
+    peer.send({ type: "hello", snapshot: makeSnapshot(), event_cursor: 0, event_replay_floor: 0 });
+    script.onPeer?.(peer);
+  });
+  await new Promise((settle) => server.listen(0, "127.0.0.1", settle));
+  return {
+    url: `http://127.0.0.1:${server.address().port}/`,
+    close: () => new Promise((settle) => server.close(settle)),
+  };
+}
+
+async function waitForProcessExit(child, timeoutMs) {
+  if (child.exitCode !== null) return true;
+  return Promise.race([
+    new Promise((settle) => child.once("exit", () => settle(true))),
+    sleep(timeoutMs).then(() => false),
+  ]);
+}
+async function removeBrowserProfile(profile) {
+  const deadline = Date.now() + 5000;
+  while (true) {
+    try {
+      await rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      return;
+    } catch (error) {
+      if (Date.now() >= deadline || !["EBUSY", "ENOTEMPTY", "EPERM"].includes(error?.code)) throw error;
+    }
+    await sleep(100);
+  }
+}
+async function stopBrowserProcess(child, profile) {
+  if (child.exitCode === null) child.kill("SIGTERM");
+  if (!(await waitForProcessExit(child, 2500)) && child.exitCode === null) {
+    child.kill("SIGKILL");
+    await waitForProcessExit(child, 2500);
+  }
+  await removeBrowserProfile(profile);
+}
+async function readDevToolsPort(profile) {
+  try {
+    const [portLine] = (await readFile(join(profile, "DevToolsActivePort"), "utf8")).trim().split("\n");
+    const port = Number(portLine);
+    return Number.isInteger(port) && port > 0 ? port : null;
+  } catch { return null; }
+}
+
+async function startBrowser(url) {
+  const profile = await mkdtemp(join(tmpdir(), "timem-chat-library-jump-"));
+  const child = spawn(chrome, [
+    "--remote-debugging-port=0", `--user-data-dir=${profile}`,
+    "--headless=new", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",  "--no-sandbox", "--disable-dev-shm-usage",
+    "--lang=zh-CN", "--accept-lang=zh-CN",
+    "--no-first-run", "--no-default-browser-check",
+    "--disable-background-networking", "--disable-component-update", "--disable-sync",
+    "--window-size=1440,1000", "about:blank",
+  ], { stdio: ["ignore", "ignore", "pipe"] });
+  const startup = createStartupDiagnostics(child, chrome);
+
+  try {
+    let port = null;
+    await waitFor(async () => {
+      if (startup.stopped()) return false;
+      port = await readDevToolsPort(profile);
+      startup.port(port);
+      if (port === null) return false;
+      return startup.probe(`http://127.0.0.1:${port}/json/version`);
+    }, () => startup.failure(), 30000);
+    const target = await (await fetch(
+      `http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`,
+      { method: "PUT" },
+    )).json();
+    const socket = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((settle, reject) => {
+      socket.addEventListener("open", settle, { once: true });
+      socket.addEventListener("error", reject, { once: true });
+    });
+    let sequence = 0;
+    const requests = new Map();
+    const exceptions = [];
+    socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(String(data));
+      if (message.method === "Runtime.exceptionThrown") {
+        const detail = message.params.exceptionDetails;
+        exceptions.push(detail.text ?? detail.exception?.description ?? "unknown exception");
+        return;
+      }
+      if (!message.id || !requests.has(message.id)) return;
+      const { resolve, reject } = requests.get(message.id);
+      requests.delete(message.id);
+      if (message.error) reject(new Error(message.error.message));
+      else resolve(message.result);
+    });
+    const call = (method, params = {}) => new Promise((settle, reject) => {
+      const id = ++sequence;
+      requests.set(id, { resolve: settle, reject });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+    await call("Runtime.enable"); await call("Page.enable");
+    const evaluate = async (expression) => {
+      const result = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
+      return result.result.value;
+    };
+    return {
+      evaluate, exceptions,
+      async close() {
+        socket.close();
+        await stopBrowserProcess(child, profile);
+      },
+    };
+  } catch (error) {
+    await stopBrowserProcess(child, profile);
+    throw error;
+  }
+}
+
+// Top of the target turn relative to the active timeline viewport, or null
+// when the turn is not rendered.
+const TURN_TOP = (turnId) => `(() => {
+  const viewport = document.querySelector(".aui-thread-viewport");
+  const element = document.querySelector('[data-session-timeline-active="true"] article[data-turn-id="${turnId}"]');
+  if (!viewport || !element) return null;
+  return Math.round(element.getBoundingClientRect().top - viewport.getBoundingClientRect().top);
+})()`;
+const OPEN_FAVORITES = `document.querySelector('button[aria-label="收藏的回答"]').click()`;
+const CLICK_FAVORITE = (favoriteId) => `(() => {
+  const row = document.querySelector('.chat-library-favorite-main[title="Open ${favoriteId === "fav-target" ? "Favorite target" : "Current session"}"]');
+  if (!row) return false;
+  row.click();
+  return true;
+})()`;
+
+async function main() {
+  let peer = null;
+  const loads = [];
+  const host = await startHost({
+    onCommand: (json, p) => {
+      if (json.type === "favorites_list") {
+        p.send({ type: "favorites_list", favorites: [favorite("fav-target", "session-target", "target-1"), favorite("fav-local", "session-current", "current-1"), favorite("fav-gone", "session-target", "target-gone")], capacity: null });
+      }
+      if (json.type === "turn_history_page") {
+        p.send({ type: "turn_history_page", session_id: json.session_id, turn_id: json.turn_id, records: [], next_offset: null });
+      }
+      // The Host answers omitted-turn loads after the switch has already painted
+      // (realistic latency); the jump must wait for this response.
+      if (json.type === "session_turns_load") {
+        loads.push(json.session_id);
+        setTimeout(() => p.send({ type: "session_turns", session_id: json.session_id, turns: history(json.session_id === "session-target" ? "target" : "current") }), 300);
+      }
+    },
+    onPeer: (p) => { peer = p; },
+  });
+  const browser = await startBrowser(host.url);
+  try {
+    const bodyText = () => browser.evaluate("document.body.innerText");
+    await waitFor(async () => (await bodyText()).includes("answer current-3 paragraph 39"), "current session should render");
+    // Landing on the current session is pinned to its bottom.
+    await waitFor(async () => (await browser.evaluate(TURN_TOP("current-1"))) !== null && (await browser.evaluate(TURN_TOP("current-1"))) < 0, "current session should land at the bottom");
+
+    // 1) Same-session favorite: the target turn is already rendered, jump immediately.
+    await browser.evaluate(OPEN_FAVORITES);
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 3, "favorites should list");
+    assert(await browser.evaluate(CLICK_FAVORITE("fav-local")), "local favorite row should exist");
+    await waitFor(async () => (await browser.evaluate(TURN_TOP("current-1"))) !== null && Math.abs((await browser.evaluate(TURN_TOP("current-1"))) - 24) <= 2, "same-session favorite should land on its turn", 5000);
+    assert(!(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close after opening a favorite");
+
+    // 2) Cross-session favorite whose session omits turns: the turn only exists
+    //    after session_turns_load answers; the viewport must land on it, not on
+    //    the new session's bottom.
+    await browser.evaluate(OPEN_FAVORITES);
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 3, "favorites should list again");
+    assert(await browser.evaluate(CLICK_FAVORITE("fav-target")), "target favorite row should exist");
+    await waitFor(() => loads.includes("session-target"), "client should request the omitted turns of the target session");
+    await waitFor(async () => (await bodyText()).includes("answer target-3 paragraph 39"), "target session turns should render after the load");
+    await waitFor(async () => {
+      const top = await browser.evaluate(TURN_TOP("target-1"));
+      return top !== null && Math.abs(top - 24) <= 2;
+    }, "cross-session favorite should land on its turn after the omitted turns arrive", 5000);
+    // The jump is a reading intent: new content must not drag the viewport back
+    // to the bottom (follow-latest detached).
+    const settled = await browser.evaluate(TURN_TOP("target-1"));
+    await sleep(700);
+    assert(Math.abs((await browser.evaluate(TURN_TOP("target-1"))) - settled) <= 2, "viewport must stay on the jumped turn");
+
+    // 3) Favorite pointing at a turn that no longer exists: no scroll to bottom
+    //    confusion, the request is dropped once the session finished loading.
+    await browser.evaluate(OPEN_FAVORITES);
+    await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.chat-library-favorite-main').length")) === 3, "favorites should list a third time");
+    assert(await browser.evaluate(CLICK_FAVORITE("fav-gone")), "stale favorite row should exist");
+    await waitFor(async () => !(await browser.evaluate("!!document.querySelector('.chat-library-center')")), "library should close");
+    await sleep(400);
+    assert(browser.exceptions.length === 0, `page threw: ${browser.exceptions.join(" | ")}`);
+    console.log("chat-library-turn-jump-acceptance: passed");
+  } finally {
+    await browser.close();
+    await host.close();
+  }
+}
+main().catch((error) => { console.error(error.stack ?? error); process.exit(1); });

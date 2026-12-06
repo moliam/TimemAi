@@ -68,6 +68,51 @@ export function adjacentUserMessageIndex(
 
 export type ViewportTurnAnchor = { turnId: string; viewportTop: number };
 
+export type TurnJumpRequest = { sessionId: string; turnId: string; nonce: number };
+
+export type TurnJumpResolution = "consume" | "pending" | "give-up";
+
+/**
+ * Jump-to-turn (chat library favorites/search) across the async session
+ * switch: the target Session may still be loading its omitted turns, so the
+ * target Turn is not necessarily in the DOM when the request arrives.
+ *  - consume: the Turn is rendered (or its Session has no omitted turns left),
+ *    so the timeline can scroll now; the request is consumed either way.
+ *  - pending: the Session still omits turns and the Turn has not arrived; wait
+ *    for the session_turns response (bounded by the caller's deadline).
+ *  - give-up: the Session finished loading and the Turn is still absent (the
+ *    favorite points at deleted/rotated content); drop the request.
+ */
+export function resolveTurnJumpState(params: {
+  request: TurnJumpRequest | null | undefined;
+  activeSessionId: string;
+  turnsOmitted: boolean;
+  renderedTurnIds: ReadonlySet<string>;
+}): TurnJumpResolution {
+  const { request } = params;
+  if (!request || request.sessionId !== params.activeSessionId) return "give-up";
+  if (params.renderedTurnIds.has(request.turnId)) return "consume";
+  return params.turnsOmitted ? "pending" : "give-up";
+}
+
+/**
+ * ScrollTop that puts a Turn's top at the viewport top (same inset as the
+ * reading-outline navigation). Falls back to the bottom-most reachable
+ * position when the Turn is shorter than the viewport.
+ */
+export function turnJumpTargetScrollTop(params: {
+  scrollTop: number;
+  turnViewportTop: number;
+  viewportTop: number;
+  maxScrollTop: number;
+  offset: number;
+}): number {
+  const { scrollTop, turnViewportTop, viewportTop, maxScrollTop, offset } = params;
+  if (![scrollTop, turnViewportTop, viewportTop, maxScrollTop, offset].every(Number.isFinite))
+    return scrollTop;
+  return Math.max(0, Math.min(scrollTop + turnViewportTop - viewportTop - Math.max(0, offset), maxScrollTop));
+}
+
 /**
  * First restored turn whose bottom edge reaches the viewport. Anchoring its
  * top pins the reading position while later turns hydrate and grow: a

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { adjacentUserMessageIndex, anchorScrollDelta, canScrollInDirection, classifyPinnedScrollChange, isNearScrollBottom, pickViewportTurnAnchor, preservePrependScrollTop, resolveFollowLatest, restoreSessionScrollTop, scrollEdgeFades, wheelDeltaPixels } from "../src/scroll";
+import { adjacentUserMessageIndex, anchorScrollDelta, canScrollInDirection, classifyPinnedScrollChange, isNearScrollBottom, pickViewportTurnAnchor, preservePrependScrollTop, resolveFollowLatest, resolveTurnJumpState, restoreSessionScrollTop, scrollEdgeFades, turnJumpTargetScrollTop, wheelDeltaPixels } from "../src/scroll";
 
 describe("progressive history scroll anchoring", () => {
   it("keeps the same content under the viewport after older content is prepended", () => {
@@ -211,5 +211,114 @@ describe("streaming follow-latest detachment", () => {
     expect(
       resolveFollowLatest({ holdOff: false, nearBottom: false, distanceToBottom: 900 }),
     ).toEqual({ follow: false, holdOff: false });
+  });
+});
+
+describe("chat library turn jump", () => {
+  // 用户反馈：点击收藏的回答跳转不过去。跨会话时目标会话的 turns 由
+  // session_turns_load 异步回填；切换瞬间一次性 scrollIntoView 必然找不到目标，
+  // 之后视口停在新会话底部。请求必须等到目标 Turn 渲染后再消费。
+  const request = { sessionId: "session-b", turnId: "turn-old", nonce: 7 };
+
+  it("waits while the target session still omits its turns and the turn has not arrived", () => {
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: true,
+        renderedTurnIds: new Set(),
+      }),
+    ).toBe("pending");
+  });
+
+  it("consumes the request once the target turn is rendered", () => {
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: true,
+        renderedTurnIds: new Set(["turn-old"]),
+      }),
+    ).toBe("consume");
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: false,
+        renderedTurnIds: new Set(["turn-old"]),
+      }),
+    ).toBe("consume");
+  });
+
+  it("gives up when the session finished loading without the turn, or the request is stale", () => {
+    // 收藏指向已删除/轮转的内容：会话 turns 已完整到达却没有目标，不能永远挂着。
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: false,
+        renderedTurnIds: new Set(["turn-other"]),
+      }),
+    ).toBe("give-up");
+    // 切到别的会话后残留的请求不属于当前时间线。
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-c",
+        turnsOmitted: true,
+        renderedTurnIds: new Set(),
+      }),
+    ).toBe("give-up");
+    expect(
+      resolveTurnJumpState({
+        request: null,
+        activeSessionId: "session-b",
+        turnsOmitted: false,
+        renderedTurnIds: new Set(),
+      }),
+    ).toBe("give-up");
+  });
+
+  it("targets the turn top with the outline inset, clamped to the reachable range", () => {
+    // 目标在视口上方：scrollTop 减去相对偏移，留出 24px 顶部内边距。
+    expect(
+      turnJumpTargetScrollTop({
+        scrollTop: 3226,
+        turnViewportTop: -3194,
+        viewportTop: 0,
+        maxScrollTop: 3226,
+        offset: 24,
+      }),
+    ).toBe(8);
+    // 目标在视口下方且短于视口：不能滚超过最大可达位置。
+    expect(
+      turnJumpTargetScrollTop({
+        scrollTop: 0,
+        turnViewportTop: 5000,
+        viewportTop: 0,
+        maxScrollTop: 3226,
+        offset: 24,
+      }),
+    ).toBe(3226);
+    // 视口自身被顶部工具栏偏移时，用相对几何而不是绝对坐标。
+    expect(
+      turnJumpTargetScrollTop({
+        scrollTop: 100,
+        turnViewportTop: 400,
+        viewportTop: 50,
+        maxScrollTop: 5000,
+        offset: 24,
+      }),
+    ).toBe(426);
+    // 非有限值回退到当前滚动位置，不产生 NaN。
+    expect(
+      turnJumpTargetScrollTop({
+        scrollTop: 100,
+        turnViewportTop: Number.NaN,
+        viewportTop: 0,
+        maxScrollTop: 5000,
+        offset: 24,
+      }),
+    ).toBe(100);
   });
 });
