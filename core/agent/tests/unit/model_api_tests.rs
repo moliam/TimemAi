@@ -1492,8 +1492,9 @@ fn turn_images_anchor_to_the_input_delta_user_message_on_every_protocol() {
         assert!(user_position < tool_position, "{protocol:?}: {items:?}");
     }
 
-    // Without an anchor the legacy trailing-message fallback still carries
-    // the images (inline mode and unknown anchors must never drop them).
+    // An anchor that names a delta the body does not carry (compacted away,
+    // or simply unknown) still delivers the images, now as a labelled trailing
+    // message instead of a bare one; the inline anchor-less fallback stays bare.
     let mut request = image_interaction_request(ToolCallMode::Native);
     request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
     request.images_delta_id = Some("pd_unknown".to_string());
@@ -1502,9 +1503,20 @@ fn turn_images_anchor_to_the_input_delta_user_message_on_every_protocol() {
             .model_request
             .body;
     let messages = body["messages"].as_array().unwrap();
+    let tail = messages.last().unwrap()["content"].as_array().unwrap();
+    assert_eq!(tail.len(), 2, "{tail:?}");
+    assert_eq!(tail[0]["type"], "text");
+    assert_eq!(tail[1]["type"], "image_url");
+    request.images_delta_id = None;
+    let body =
+        prepare_model_interaction_http_request(&config(ApiProtocol::OpenAiCompatible), &request)
+            .model_request
+            .body;
+    let messages = body["messages"].as_array().unwrap();
     assert_eq!(
         messages.last().unwrap()["content"].as_array().unwrap()[0]["type"],
-        "image_url"
+        "image_url",
+        "inline anchor-less fallback stays bare"
     );
 }
 
@@ -1584,6 +1596,70 @@ fn turn_images_never_anchor_to_the_system_prompt_quoting_the_delta_example() {
             }
         }
     }
+}
+
+#[test]
+fn images_whose_anchor_was_compacted_away_are_reattached_with_a_label() {
+    // e2e finding (isolated Host): after a mid-turn context compaction the
+    // turn's input delta is gone, so `images_delta_id` no longer matches and
+    // the fallback appended a bare image-only user message. The model read it
+    // as a fresh screenshot with no explanation. A known-but-missing anchor
+    // must label the re-attachment; the anchor-less (inline) fallback keeps
+    // the legacy shape.
+    let prompt = concat!(
+        "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: pd_9, time_ms: 1]\n\n## ASSISTANT (context compression summary)\nSUMMARY\n\n",
+    );
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let mut request = image_interaction_request(ToolCallMode::Native);
+        request.rendered_prompt =
+            format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+        request.images_delta_id = Some("pd_1".to_string());
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let (tail, text) = match protocol {
+            ApiProtocol::OpenAiCompatible | ApiProtocol::Anthropic => {
+                let messages = body["messages"].as_array().unwrap();
+                let tail = messages.last().unwrap();
+                let parts = tail["content"].as_array().unwrap();
+                (
+                    tail.clone(),
+                    parts[0]["text"].as_str().unwrap_or("").to_string(),
+                )
+            }
+            ApiProtocol::OpenAiResponses => {
+                let input = body["input"].as_array().unwrap();
+                let tail = input.last().unwrap();
+                let parts = tail["content"].as_array().unwrap();
+                (
+                    tail.clone(),
+                    parts[0]["text"].as_str().unwrap_or("").to_string(),
+                )
+            }
+        };
+        assert_eq!(tail["role"], "user", "{protocol:?}");
+        assert!(
+            text.contains("not a new upload"),
+            "{protocol:?}: the re-attached image must be labelled: {tail}"
+        );
+        assert!(tail.to_string().contains("QUJD"), "{protocol:?}");
+    }
+    // Anchor-less fallback (inline mode) is unchanged: bare image message.
+    let mut request = image_interaction_request(ToolCallMode::Inline);
+    request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+    request.images_delta_id = None;
+    let body =
+        prepare_model_interaction_http_request(&config(ApiProtocol::OpenAiCompatible), &request)
+            .model_request
+            .body;
+    let tail = body["messages"].as_array().unwrap().last().unwrap();
+    let parts = tail["content"].as_array().unwrap();
+    assert_eq!(parts[0]["type"], "image_url", "inline fallback stays bare");
 }
 
 #[test]

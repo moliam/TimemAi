@@ -12776,12 +12776,21 @@ fn send_queued_message_now(
         persist_message_queue(state, session_id)?;
         publish_message_queue(state, session_id);
         let payload = item.payload.clone();
-        let context = session_context_with_roles(
+        // The item is already reserved (`dispatching_command_id`); every
+        // failure below must release the reservation, otherwise the queue
+        // refuses every later mutation with `DispatchInProgress`.
+        let context = match session_context_with_roles(
             state,
             session_id,
             &payload.attachments,
             &payload.worker_roles,
-        )?;
+        ) {
+            Ok(context) => context,
+            Err(error) => {
+                reject_queued_dispatch(state, session_id, &item.command_id, &payload.turn_id);
+                return Err(error);
+            }
+        };
         let images = match turn_image_parts(&payload.attachments) {
             Ok(images) => images,
             Err(error) => {
@@ -18120,6 +18129,83 @@ fn refresh_resident_instructions_after_compaction(state: &AppState, session_id: 
     }
 }
 
+/// Compaction replaces the block that listed the files the user attached to
+/// the running turn, so the model loses the paths it needs for `readfile`
+/// and the note that explains the image parts. The turn's own record keeps
+/// every attachment, so re-list them once per completed compaction through the
+/// same runtime shuttle as the instruction refresh. Images are not re-sent
+/// here: Core still carries the turn's image parts on every request and
+/// labels them when their anchor was compacted away.
+fn refresh_turn_attachments_after_compaction(state: &AppState, session_id: &str) {
+    let context = {
+        let Ok(sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(session) = sessions.get(session_id) else {
+            return;
+        };
+        let Some(turn_id) = current_turn_id(session) else {
+            return;
+        };
+        let Some(turn) = session.turns.iter().find(|turn| turn.turn_id == turn_id) else {
+            return;
+        };
+        let mut attachments: Vec<WebAttachment> = Vec::new();
+        for entry in &turn.user_entries {
+            for file in &entry.attachments {
+                if !attachments.iter().any(|known| known.id == file.id) {
+                    attachments.push(file.clone());
+                }
+            }
+        }
+        if attachments.is_empty() {
+            return;
+        }
+        let spec = session
+            .runtime
+            .settings
+            .config
+            .response_protocol
+            .suite()
+            .prompt_boundaries();
+        let mut parts = Vec::new();
+        if let Some(listing) = uploaded_files_context(&attachments, spec) {
+            parts.push(listing);
+        }
+        if let Some(note) = image_attachments_note(&attachments) {
+            parts.push(format!("{}\n{}", spec.runtime_heading_line(), note));
+        }
+        parts.push(format!(
+            "{}\nContext compaction finished; the file list above was re-sent because the block that carried it was compacted away. Paths are unchanged.",
+            spec.runtime_heading_line()
+        ));
+        Some(parts.join("\n\n"))
+    };
+    let Some(context) = context else {
+        return;
+    };
+    let Ok(worker_handle) = primary_worker_handle(state, session_id) else {
+        return;
+    };
+    match worker_handle.try_add_system_supplement_with_context_and_command_id_after(
+        "Context compaction finished; the user's uploaded files for this turn are re-listed below."
+            .to_string(),
+        Some(context),
+        None,
+        || Ok(()),
+    ) {
+        Ok(true) => state.runtime_log.record(
+            "turn_attachments_refreshed_after_compaction",
+            json!({ "session_id": session_id }),
+        ),
+        Ok(false) => {}
+        Err(error) => state.runtime_log.record(
+            "turn_attachments_refresh_after_compaction_failed",
+            json!({ "session_id": session_id, "error": error }),
+        ),
+    }
+}
+
 /// Resident instruction context for a supporting context, with its load
 /// status. `Loaded` yields the block (partial read failures are named inside
 /// it); `Failed` yields the unavailable marker so the model sees why the block
@@ -19329,6 +19415,7 @@ fn handle_scoped_worker_event(
                 {
                     fire_trigger_timers(state, session_id, "after_compression");
                     refresh_resident_instructions_after_compaction(state, session_id);
+                    refresh_turn_attachments_after_compaction(state, session_id);
                 }
                 if event.topic.name == CORE_TOPIC_MODEL_REPAIR {
                     if let Some(issue) = event.payload.get("issue").and_then(Value::as_str) {

@@ -13676,6 +13676,98 @@ fn runtime_restart_preserves_persisted_message_queue_without_dispatch_grant() {
 }
 
 #[test]
+fn send_now_rejects_the_dispatch_reservation_when_context_building_fails() {
+    // Regression: `send_queued_message_now` built the turn context before
+    // loading images, but only the image step released the dispatch
+    // reservation on failure. A context failure (here: the session tool repo
+    // root is unreadable) left `dispatching_command_id` and `pending_turn_id`
+    // set, so every later queue mutation answered `DispatchInProgress` and the
+    // queue was stuck for the rest of the session.
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "SEND_NOW_CONTEXT_FAILURE");
+    start_web_turn(&state, &session_id, "active turn").unwrap();
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("queue-ctx"),
+        ClientCommand::TurnSubmit {
+            session_id: session_id.clone(),
+            text: "queued".to_string(),
+            attachment_ids: None,
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap()
+    .expect("enqueue returns the Host projection");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&session_id).unwrap();
+        session.active_turn_id = None;
+        session.pending_turn_id = None;
+        session.state = "ready".to_string();
+    }
+    // Make the tool repo root exist as a plain file: `SessionToolRepo::list`
+    // then fails with `toolrepo_read_failed`.
+    let tool_repo_root = {
+        let mem = state.mem.lock().unwrap();
+        agent_core::tool_repo::SessionToolRepo::new(mem.layout.memory_dir(), &session_id).root()
+    };
+    std::fs::create_dir_all(tool_repo_root.parent().unwrap()).unwrap();
+    std::fs::write(&tool_repo_root, b"not a directory").unwrap();
+
+    let error = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::MessageQueueSendNow {
+            session_id: session_id.clone(),
+            queued_command_id: "queue-ctx".to_string(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("toolrepo_read_failed"),
+        "the context failure must surface: {error}"
+    );
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&session_id];
+        let queue = session.message_queue.projection();
+        assert_eq!(
+            queue.dispatching_command_id, None,
+            "a failed send-now must release the dispatch reservation"
+        );
+        assert!(
+            session.pending_turn_id.is_none(),
+            "a failed send-now must not leave a pending turn: {:?}",
+            session.pending_turn_id
+        );
+        assert_eq!(session.message_queue.len(), 1, "the item stays queued");
+    }
+    // The queue must accept mutations again.
+    std::fs::remove_file(&tool_repo_root).unwrap();
+    let event = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::MessageQueueRemove {
+            session_id: session_id.clone(),
+            queued_command_id: "queue-ctx".to_string(),
+        },
+    )
+    .unwrap()
+    .expect("queue accepts mutations after the failed send-now");
+    assert!(matches!(event, WireEvent::MessageQueueUpdated { .. }));
+    assert_eq!(
+        state.sessions.lock().unwrap()[&session_id]
+            .message_queue
+            .len(),
+        0
+    );
+}
+
+#[test]
 fn message_queue_commands_return_authoritative_projection_and_started_confirms_removal() {
     let state = routing_test_state();
     let session_id = register_real_worker(&state, "MESSAGE_QUEUE_COMMANDS");
@@ -28145,6 +28237,165 @@ fn compaction_completion_refreshes_resident_instructions_through_the_supplement_
 /// JSON-protocol scripted model for the mid-turn screenshot path: the first
 /// call blocks until released, later calls finish once `finish` is set. Every
 /// rendered prompt is captured.
+#[test]
+fn compaction_completion_relists_the_turn_attachments_through_the_supplement_shuttle() {
+    // e2e finding (isolated Host): a mid-turn compaction replaced the block
+    // that listed the user's uploads, so the model lost every attachment
+    // path (`readfile` targets) and the image note for the rest of the turn.
+    // The Host must re-list the running turn's attachments once per completed
+    // compaction, through the same runtime shuttle as the instruction refresh.
+    let _env = work_instruction_env_guard();
+    let mut state = routing_test_state();
+    let ordinal = state.sessions.lock().unwrap().len() as u32;
+    let session_id = unique_web_id("attach_refresh_session");
+    let context_id = test_context_id(&session_id);
+    let root = work_instruction_fixture_root("timem_web_attach_refresh");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::env::set_var("TIMEM_WORK_INSTRUCTION_HOME", root.join("home"));
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let compact_released = Arc::new(AtomicBool::new(false));
+    let finish = Arc::new(AtomicBool::new(false));
+    let runtime_log_path = root.join("runtime.log");
+    state.runtime_log = RuntimeLog::with_path_and_limit(runtime_log_path.clone(), 64 * 1024);
+    let core = AgentCore::new(
+        STATIC_PROMPT,
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &root,
+    );
+    let mut config = state.template.settings.lock().unwrap().config.clone();
+    config.response_protocol = ResponseProtocolKind::Json;
+    let worker_id = state
+        .manager
+        .lock()
+        .unwrap()
+        .spawn_worker_in_session_with_model_client(
+            core,
+            config,
+            CoreSessionWorkerWorkspace::new(&root, root.join("audit.json"), "test-web", "local"),
+            session_id.clone(),
+            context_id.clone(),
+            Some("Attachment refresh test".to_string()),
+            None,
+            CompactionRefreshCaptureModel {
+                prompts: prompts.clone(),
+                compact_released: compact_released.clone(),
+                finish: finish.clone(),
+            },
+        )
+        .unwrap();
+    let mut session = test_web_session(&session_id, ordinal, "Attachment refresh test".to_string());
+    session.current_dir = workspace.display().to_string();
+    session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Off;
+    session.contexts[0] = WebContext {
+        context_id: context_id.clone(),
+        current_dir: workspace.display().to_string(),
+        worker_ids: vec![worker_id.clone()],
+    };
+    session.workers[0].worker_id = worker_id.clone();
+    session.workers[0].context_id = context_id;
+    session.active_context_id = session.contexts[0].context_id.clone();
+    session.primary_worker_id = worker_id;
+    let notes_path = root.join("notes.txt");
+    std::fs::write(&notes_path, "attached notes").unwrap();
+    let notes = WebAttachment {
+        id: unique_web_id("upload"),
+        name: "notes.txt".to_string(),
+        path: notes_path.display().to_string(),
+        bytes: 15,
+    };
+    session.attachments.push(notes.clone());
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), session);
+
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("attach-refresh-cmd"),
+        ClientCommand::TurnSubmit {
+            session_id: session_id.clone(),
+            text: "use the attached notes".to_string(),
+            attachment_ids: Some(vec![notes.id.clone()]),
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap()
+    .expect("turn starts");
+    let started = std::time::Instant::now();
+    while prompts.lock().unwrap().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "model not called"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(prompts.lock().unwrap()[0].contains("- notes.txt ("));
+    compact_released.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let mut hook_fired = false;
+    loop {
+        for (event_session_id, event_context_id, event_worker_id, event) in
+            drain_worker_events(&state)
+        {
+            handle_scoped_worker_event(
+                &state,
+                &event_session_id,
+                &event_context_id,
+                &event_worker_id,
+                event,
+            );
+        }
+        if !hook_fired
+            && std::fs::read_to_string(&runtime_log_path)
+                .map(|log| log.contains("turn_attachments_refreshed_after_compaction"))
+                .unwrap_or(false)
+        {
+            hook_fired = true;
+            finish.store(true, Ordering::SeqCst);
+        }
+        let done = state.sessions.lock().unwrap()[&session_id]
+            .messages
+            .iter()
+            .any(|message| message.text == "done");
+        if done || started.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        hook_fired,
+        "the Host hook must re-list attachments after compaction"
+    );
+    let captured = prompts.lock().unwrap().clone();
+    let last = captured.last().unwrap();
+    assert!(
+        last.contains("- notes.txt (") && last.contains("attach_refresh"),
+        "the post-compaction prompt must re-list the attachment path: {last}"
+    );
+    assert!(
+        last.contains("checkpoint"),
+        "sanity: the compaction summary is in the same prompt: {last}"
+    );
+    assert_eq!(
+        captured
+            .iter()
+            .filter(|prompt| prompt.matches("- notes.txt (").count() > 1)
+            .count(),
+        0,
+        "the re-listed block must not duplicate a still-visible listing"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 struct SupplementImageCaptureModel {
     prompts: Arc<Mutex<Vec<String>>>,
     bodies: Arc<Mutex<Vec<serde_json::Value>>>,

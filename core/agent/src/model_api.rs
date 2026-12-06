@@ -393,6 +393,8 @@ pub fn prepare_model_interaction_http_request(
 /// another screenshot" and made the model re-acknowledge the screenshot in
 /// each round. Without an anchor (inline mode or an unknown delta) the images
 /// fall back to one trailing user message after text/native assembly.
+const COMPACTED_IMAGE_ANCHOR_NOTE: &str = "The image part(s) in this message were attached by the user earlier in this turn; context compaction removed the block that carried them, so they are re-attached here. They are not a new upload.";
+
 fn attach_interaction_images(
     body: &mut Value,
     protocol: ApiProtocol,
@@ -432,6 +434,24 @@ fn attach_interaction_images(
     if anchored {
         return;
     }
+    // An anchor that names a delta the body no longer carries (compaction
+    // replaced the block that held it) must not leave an unexplained
+    // image-only message at the tail: the model would read it as a new
+    // screenshot the user just sent. Name the re-attachment instead. The
+    // anchor-less fallback (inline mode) keeps the legacy shape.
+    let image_parts = if anchor.is_some() {
+        let mut parts = vec![match protocol {
+            ApiProtocol::OpenAiResponses => json!({
+                "type": "input_text",
+                "text": COMPACTED_IMAGE_ANCHOR_NOTE,
+            }),
+            _ => json!({ "type": "text", "text": COMPACTED_IMAGE_ANCHOR_NOTE }),
+        }];
+        parts.extend(image_parts);
+        parts
+    } else {
+        image_parts
+    };
     let image_message = json!({"role": "user", "content": image_parts});
     match protocol {
         ApiProtocol::OpenAiResponses => {

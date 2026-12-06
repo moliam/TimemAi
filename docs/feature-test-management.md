@@ -1392,6 +1392,17 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 追加（同日）：同类第二例——**mid-turn supplement 的部分上下文清空锚点**。用户在工作途中发一张图/一个文件时，Host 只把 `uploaded_context + role_context` 作为 supplement 的 `additional_context` 送入 Core，`filter_supporting_context` 把它当作完整的 turn-start 上下文处理：无指令块 → 清指令锚点；无 tool-repo 提示 → 清 tool-repo 锚点；无角色 → 清空角色锚点。下一次压缩三个常驻块一起消失（worker 角色、工具仓库提示、CLAUDE.md/AGENTS.md），且 Host 永远不会重发（它只在 turn-start 构造）。修复：Core 区分 `filter_supporting_context`（turn-start，权威：缺席 = 移除）与 `filter_supplement_context`（supplement，只增不清；角色取并集）。回归测试 `partial_supplement_context_keeps_turn_start_anchors_across_compaction`（旧逻辑下必失败）。
 - 审计过但不成立的候选：CJK token 估算（`estimate_prompt_tokens` chars/4 低估 4 倍）——阈值检查已用 `last_observed_prompt_tokens.max(estimate)` 校正，且注释点名了这个漂移；MCP 摘要、cwd 提示、memo/定时器/邮箱/后台任务在压缩确认里重述；direct resume 与 timer 触发的 turn 都走完整 turn-start 上下文。
 
+## 2026-12-06 附件第二轮审计：压缩后附件清单丢失、send-now 失败卡死队列（e2e 发现）
+
+- 现象 1（隔离 Host + 记录代理，turn 带图 + 文本文件后 `context_compress`）：压缩后的请求里 `- notes.txt (path)` 清单和 image note 全部消失（模型失去 `readfile` 目标）；图片退化为尾部**无文字**的 image-only user 消息（`images_delta_id` 指向的 delta 已被摘要掉 → `anchor_image_parts` 未命中 → fallback），与 `65e46042` 想消除的「凭空一张新截图」语义相同。
+- 根因 1：Core 压缩后只重注入 work instructions / work file / 角色上下文 / tool repo 提示 / memo / timers，附件清单（Host 放在 turn-start `additional_context` 的 `Files explicitly uploaded by the user` 块）没有存活机制；fallback 分支对「锚点已知但已丢失」和「无锚点（inline）」一视同仁。
+- 修复 1：Core `attach_interaction_images` 对「锚点已知但未命中」的 fallback 在图片前加一行说明（`COMPACTED_IMAGE_ANCHOR_NOTE`，三协议），inline 无锚点 fallback 保持原样；Host 在压缩完成钩子（与 `refresh_resident_instructions_after_compaction` 同一位置）新增 `refresh_turn_attachments_after_compaction`：当前 turn 的 `user_entries[].attachments` 去重后，用 system supplement 重发 `uploaded_files_context + image_attachments_note`（图片本身 Core 每轮仍带，不重复发）。
+- 现象 2（代码审计，单元测试证实）：`send_queued_message_now`（UI「立即发送」）idle 分支里 `session_context_with_roles(...)?` 失败时不调用 `reject_queued_dispatch`，`dispatching_command_id`/`pending_turn_id` 残留 → 之后 `begin_automatic_dispatch`/`begin_immediate_dispatch`/`remove`/`reorder` 全部 `DispatchInProgress`，队列本会话内永久卡死。
+- 修复 2：该失败分支同样 `reject_queued_dispatch`。审计过但不成立：active-turn 分支（作为 supplement 注入）不做 reservation，失败无残留；压缩完成钩子对 supplement 图片走 system 通道不带图（图片由 Core 每轮携带），不存在错位。
+- 测试看护：Core `images_whose_anchor_was_compacted_away_are_reattached_with_a_label`（去说明即失败）；Host `compaction_completion_relists_the_turn_attachments_through_the_supplement_shuttle`（去钩子即失败）、`send_now_rejects_the_dispatch_reservation_when_context_building_fails`（去 reject 即失败，且断言失败后队列可再次变更）。
+- 端到端（隔离 Host，全部真实 wire body）：H 压缩×附件（修复后：压缩当轮图片已带说明，下一轮起清单恢复——钩子是异步通道，与 work instruction 刷新同样晚一拍）；I cancel 后 send-now 带图；J Host 重启后队列项含附件保留且不自动派发，send-now 后图片在该 turn 的 user 块内；K 校验：文本伪装 `.png` 按扩展名以 `image/png` 发出（设计如此，由模型边界拒绝）、`../../evil.txt` 被 sanitize、>20MB 拒绝；inline 模式（`function_calling=false`）turn-start 图锚定 user 块、mid-turn 图锚定 supplement 块。未修（体验改进点，需产品决定）：非 ASCII 文件名被整体替换为 `_`（`报告 最终.txt` → `______v2_.txt`），模型看不到原名。
+- 脚手架：`model_endpoints.json` 只在 WebUI 模式生效；CLI 模式 `function_calling` 硬编码 true，inline e2e 需 `model_endpoint_upsert`（`function_calling:false`）+ `model_endpoint_apply`；同名端点重复 upsert 返回 `model_endpoint_name_conflict`。
+
 ## 2026-12-06 新会话首个 turn 的图片挂到了 system prompt 上（e2e 发现）
 
 - 现象（隔离 Host + 记录代理的真实 wire body）：新会话第一个 turn 带图时，chat body 的 `messages[0]`（system）变成 `[text, image_url]`，用户消息仍是纯字符串，图片没有跟用户输入在一起。
