@@ -2,6 +2,7 @@ import { memo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { remarkRescueBold } from "./markdown_bold";
 import { CodeBlock, textFromNode } from "./markdown_render";
 import { heavyRehypePlugins } from "./markdown_plugins";
 import { normalizeMarkdownMath } from "./markdown_math";
@@ -28,7 +29,7 @@ export const MarkdownContentFull = memo(function MarkdownContentFull({ text, hea
     return <Tag {...props} id={id}>{children}</Tag>;
   };
   return <div className="markdown-body"><ReactMarkdown
-    remarkPlugins={[remarkGfm, remarkMath]}
+    remarkPlugins={[remarkGfm, remarkMath, remarkRescueBold]}
     urlTransform={(url) => url}
     rehypePlugins={[...heavyRehypePlugins]}
     components={{
