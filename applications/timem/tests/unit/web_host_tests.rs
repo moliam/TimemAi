@@ -12309,6 +12309,7 @@ fn debug_worker_event_pipeline_persists_native_dumps_metrics_and_repair_history(
             interaction_request: Some(Box::new(agent_core::ModelInteractionRequest {
                 images: Vec::new(),
                 images_delta_id: None,
+                supplement_image_groups: Vec::new(),
                 rendered_prompt: "debug prompt".to_string(),
                 static_tool_count: 1,
                 tools: vec![agent_core::ToolDefinition {
@@ -28138,5 +28139,304 @@ fn compaction_completion_refreshes_resident_instructions_through_the_supplement_
         .messages
         .iter()
         .any(|message| message.text == "done"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// JSON-protocol scripted model for the mid-turn screenshot path: the first
+/// call blocks until released, later calls finish once `finish` is set. Every
+/// rendered prompt is captured.
+struct SupplementImageCaptureModel {
+    prompts: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+    released: Arc<AtomicBool>,
+    finish: Arc<AtomicBool>,
+}
+
+impl ModelClient for SupplementImageCaptureModel {
+    fn call_model_interaction(
+        &mut self,
+        config: &ModelServiceConfig,
+        request: &agent_core::ModelInteractionRequest,
+        audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        // Render the real wire body so the test sees what the provider sees.
+        let body = agent_core::prepare_model_interaction_http_request(config, request)
+            .model_request
+            .body;
+        self.bodies.lock().unwrap().push(body);
+        self.call_model(config, &request.rendered_prompt, audit_file, should_cancel)
+    }
+
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        let response = |content: &str| LlmResponse {
+            tool_calls: Vec::new(),
+            content: content.to_string(),
+            model_name: "test-model".to_string(),
+            usage: UsageStats {
+                llm_calls: 1,
+                ..UsageStats::zero()
+            },
+            truncated: false,
+        };
+        let started = std::time::Instant::now();
+        while !self.released.load(Ordering::SeqCst) {
+            if should_cancel() || started.elapsed() > Duration::from_secs(10) {
+                return Err("release_wait_timeout".to_string());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        if self.finish.load(Ordering::SeqCst) {
+            Ok(response(
+                r#"{"status":"ALL_FINISHED","final_answer":"SUPPLEMENT_IMAGE_DONE"}"#,
+            ))
+        } else {
+            // A working round needs an action under the Json protocol; a
+            // trivial shell command keeps the turn alive until the
+            // supplement has been consumed.
+            Ok(response(
+                r#"{"free_talk":"still working","working_still_action":[{"run_bash":{"cmd":"printf ok"}}]}"#,
+            ))
+        }
+    }
+}
+
+#[test]
+fn mid_turn_screenshot_supplement_reaches_the_model_as_an_image_part() {
+    // User feedback (session nkm3jo): a .jpg sent while the model was working
+    // only produced an "uploaded files" line; the model called readfile on the
+    // binary, got InvalidEncoding and fell back to OCR. The Host must hand
+    // the picture to the supplement shuttle (image parts are asserted at the
+    // Core wire level by
+    // `mid_turn_supplement_images_reach_the_model_anchored_to_their_own_user_block`)
+    // and tell the model in the same block that the visual content arrives.
+    let state = routing_test_state();
+    let ordinal = state.sessions.lock().unwrap().len() as u32;
+    let session_id = unique_web_id("wi_supplement_image_session");
+    let context_id = test_context_id(&session_id);
+    let root = work_instruction_fixture_root("timem_web_supplement_image");
+    std::fs::create_dir_all(&root).unwrap();
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let released = Arc::new(AtomicBool::new(false));
+    let finish = Arc::new(AtomicBool::new(false));
+    let core = AgentCore::new(
+        STATIC_PROMPT,
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &root,
+    );
+    let mut config = state.template.settings.lock().unwrap().config.clone();
+    config.response_protocol = ResponseProtocolKind::Json;
+    // Same protocol family as the user's real session (openai-responses).
+    config.api_protocol = agent_core::ApiProtocol::OpenAiResponses;
+    let worker_id = state
+        .manager
+        .lock()
+        .unwrap()
+        .spawn_worker_in_session_with_model_client(
+            core,
+            config,
+            CoreSessionWorkerWorkspace::new(&root, root.join("audit.json"), "test-web", "local"),
+            session_id.clone(),
+            context_id.clone(),
+            Some("Supplement image test".to_string()),
+            None,
+            SupplementImageCaptureModel {
+                prompts: prompts.clone(),
+                bodies: bodies.clone(),
+                released: released.clone(),
+                finish: finish.clone(),
+            },
+        )
+        .unwrap();
+    let mut session = test_web_session(&session_id, ordinal, "Supplement image test".to_string());
+    session.current_dir = root.display().to_string();
+    session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Off;
+    session.runtime.settings.bash_approval_mode = BashApprovalMode::Approve;
+    session.contexts[0] = WebContext {
+        context_id: context_id.clone(),
+        current_dir: root.display().to_string(),
+        worker_ids: vec![worker_id.clone()],
+    };
+    session.workers[0].worker_id = worker_id.clone();
+    session.workers[0].context_id = context_id;
+    session.active_context_id = session.contexts[0].context_id.clone();
+    session.primary_worker_id = worker_id;
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), session);
+
+    submit_turn(
+        &state,
+        &session_id,
+        "inspect the measurement chart".to_string(),
+    )
+    .unwrap();
+    // Round one is blocked inside the model while the screenshot arrives as a
+    // pending upload and is sent as a mid-turn supplement.
+    let started = std::time::Instant::now();
+    while !session_has_active_turn(&state, &session_id).unwrap() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "turn not active"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let image_path = root.join("chart.png");
+    std::fs::write(
+        &image_path,
+        [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3],
+    )
+    .unwrap();
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&session_id)
+        .unwrap()
+        .attachments
+        .push(WebAttachment {
+            id: "upload_chart".to_string(),
+            name: "chart.png".to_string(),
+            path: image_path.display().to_string(),
+            bytes: 12,
+        });
+    // Same entry the browser uses (Send while a turn is running).
+    let updated = append_supplement_or_submit_turn(
+        &state,
+        &session_id,
+        "compare the D column in this screenshot".to_string(),
+        Some(&["upload_chart".to_string()]),
+        Some("cmd_supplement_chart"),
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        updated.user_entries.len(),
+        2,
+        "must stay in the active turn"
+    );
+    assert_eq!(updated.user_entries[1].attachments[0].name, "chart.png");
+    assert!(state.sessions.lock().unwrap()[&session_id]
+        .attachments
+        .is_empty());
+    released.store(true, Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    let mut seen_supplement = false;
+    while !seen_supplement && started.elapsed() < Duration::from_secs(15) {
+        for (event_session_id, event_context_id, event_worker_id, event) in
+            drain_worker_events(&state)
+        {
+            handle_scoped_worker_event(
+                &state,
+                &event_session_id,
+                &event_context_id,
+                &event_worker_id,
+                event,
+            );
+        }
+        seen_supplement = prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|prompt| prompt.contains("compare the D column in this screenshot"));
+        if !seen_supplement {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    finish.store(true, Ordering::SeqCst);
+    assert!(seen_supplement, "the supplement must reach the model");
+    let started = std::time::Instant::now();
+    loop {
+        for (event_session_id, event_context_id, event_worker_id, event) in
+            drain_worker_events(&state)
+        {
+            handle_scoped_worker_event(
+                &state,
+                &event_session_id,
+                &event_context_id,
+                &event_worker_id,
+                event,
+            );
+        }
+        let done = state.sessions.lock().unwrap()[&session_id]
+            .messages
+            .iter()
+            .any(|message| message.text == "SUPPLEMENT_IMAGE_DONE");
+        if done || started.elapsed() > Duration::from_secs(15) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let captured = prompts.lock().unwrap().clone();
+    assert!(
+        state.sessions.lock().unwrap()[&session_id]
+            .messages
+            .iter()
+            .any(|message| message.text == "SUPPLEMENT_IMAGE_DONE"),
+        "turn must finish"
+    );
+    let with_supplement = captured
+        .iter()
+        .find(|prompt| prompt.contains("compare the D column in this screenshot"))
+        .expect("the supplement must reach the model");
+    assert!(
+        with_supplement.contains("The user attached image file(s) to this message: chart.png"),
+        "the image note rides with the supplement: {with_supplement}"
+    );
+    assert!(with_supplement.contains("chart.png ("), "{with_supplement}");
+    // The wire body the provider receives: the supplement's user item carries
+    // one image part with the real bytes, next to its own text.
+    use base64::Engine as _;
+    let bodies = bodies.lock().unwrap().clone();
+    let with_image = bodies
+        .iter()
+        .rev()
+        .find_map(|body| {
+            let input = body.get("input")?.as_array()?;
+            input.iter().find_map(|item| {
+                let parts = item.get("content")?.as_array()?;
+                let text = parts
+                    .iter()
+                    .filter(|part| part["type"] == "input_text")
+                    .map(|part| part["text"].as_str().unwrap_or(""))
+                    .collect::<String>();
+                let images = parts
+                    .iter()
+                    .filter(|part| part["type"] == "input_image")
+                    .count();
+                if text.contains("compare the D column") && images == 1 {
+                    parts
+                        .iter()
+                        .find(|part| part["type"] == "input_image")
+                        .and_then(|part| part["image_url"].as_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        })
+        .expect("the supplement's user item must carry exactly one image part");
+    let expected_png = base64::engine::general_purpose::STANDARD
+        .encode([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3]);
+    assert_eq!(
+        with_image,
+        format!("data:image/png;base64,{expected_png}"),
+        "the image part must carry the attachment's bytes"
+    );
     let _ = std::fs::remove_dir_all(root);
 }

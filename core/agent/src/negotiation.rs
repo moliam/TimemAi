@@ -457,6 +457,7 @@ pub fn model_availability_probe_request() -> ModelInteractionRequest {
         rendered_prompt: "Reply with the single word: ok".to_string(),
         images: Vec::new(),
         images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         static_tool_count: 0,
         tools: Vec::new(),
         native_exchanges: Vec::new(),
@@ -473,6 +474,7 @@ fn probe_request(prompt: &str, parallel: bool) -> ModelInteractionRequest {
         rendered_prompt: prompt.to_string(),
         images: Vec::new(),
         images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         static_tool_count: 1,
         tools: vec![ToolDefinition {
             name: PROBE_TOOL_NAME.to_string(),

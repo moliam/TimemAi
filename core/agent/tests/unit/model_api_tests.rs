@@ -1084,6 +1084,7 @@ fn native_request() -> ModelInteractionRequest {
         rendered_prompt: "SYSTEM PROMPT\n\n---USER---\ncount files".to_string(),
         images: Vec::new(),
         images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         static_tool_count: 1,
         tools: vec![ToolDefinition {
             name: "count_lines".to_string(),
@@ -1112,6 +1113,7 @@ What is in this screenshot?"
             .to_string(),
         images: vec![ModelImagePart::new("image/png", "QUJD")],
         images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         static_tool_count: 0,
         tools: Vec::new(),
         native_exchanges: Vec::new(),
@@ -1235,6 +1237,139 @@ fn attached_images_append_after_native_history_without_touching_cache_marks() {
         .unwrap()
         .iter()
         .any(|part| part.get("cache_control").is_some()));
+}
+
+#[test]
+fn inline_protocol_images_anchor_without_panic_and_keep_supplement_groups_distinct() {
+    // Regression (found while fixing mid-turn screenshots): the inline
+    // (JSON/XML response) OpenAI Responses body renders `input` as one string.
+    // Anchoring an image expected an array and panicked; inline-mode users
+    // with a screenshot never got a request at all. Both the turn-start image
+    // and a supplement image group must be placed inside their own user
+    // items, the string input becoming one user item first.
+    let prompt = concat!(
+        "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nfirst screenshot\n\n",
+        "[BEGIN DELTA delta_id: pd_2, time_ms: 2]\n\n## USER\nsupplement screenshot\n\n",
+        "Continue the work and express thought in the user's language:"
+    );
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let mut request = image_interaction_request(ToolCallMode::Inline);
+        request.rendered_prompt = prompt.to_string();
+        request.images_delta_id = Some("pd_1".to_string());
+        request.supplement_image_groups = vec![(
+            "pd_2".to_string(),
+            vec![ModelImagePart::new("image/jpeg", "U1VQ")],
+        )];
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        // (all text parts joined, image count) per item/message in wire order.
+        let items: Vec<(String, usize)> = match protocol {
+            ApiProtocol::OpenAiResponses => {
+                assert!(body["input"].is_array(), "string input must be normalized");
+                body["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        let text = item["content"]
+                            .as_array()
+                            .map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter(|part| part["type"] == "input_text")
+                                    .filter_map(|part| part["text"].as_str())
+                                    .collect::<String>()
+                            })
+                            .unwrap_or_default();
+                        let images = item["content"]
+                            .as_array()
+                            .map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter(|part| part["type"] == "input_image")
+                                    .count()
+                            })
+                            .unwrap_or(0);
+                        (text, images)
+                    })
+                    .collect()
+            }
+            _ => body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| {
+                    let text = message["content"]
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter_map(|part| part["text"].as_str())
+                                .collect::<String>()
+                        })
+                        .unwrap_or_default();
+                    let images = message["content"]
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter(|part| {
+                                    matches!(
+                                        part["type"].as_str(),
+                                        Some("image_url") | Some("image")
+                                    )
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    (text, images)
+                })
+                .collect(),
+        };
+        let image_items: Vec<&(String, usize)> =
+            items.iter().filter(|(_, images)| *images > 0).collect();
+        match protocol {
+            ApiProtocol::OpenAiResponses | ApiProtocol::Anthropic => {
+                // Inline renders the whole prompt as one user item/message,
+                // so both anchored groups land inside it after the text, in
+                // prompt order (turn-start first, supplement second).
+                assert_eq!(items.len(), 1, "{protocol:?}: {items:?}");
+                assert_eq!(image_items.len(), 1);
+                assert_eq!(image_items[0].1, 2, "{protocol:?}: {items:?}");
+                assert!(
+                    image_items[0].0.contains("first screenshot")
+                        && image_items[0].0.contains("supplement screenshot"),
+                    "{protocol:?}: {items:?}"
+                );
+            }
+            ApiProtocol::OpenAiCompatible => {
+                // Chat inline renders one message per delta, so each group
+                // anchors to its own message.
+                assert_eq!(image_items.len(), 2, "{protocol:?}: {items:?}");
+                assert!(
+                    image_items[0].0.contains("first screenshot"),
+                    "{protocol:?}: {items:?}"
+                );
+                assert_eq!(image_items[0].1, 1);
+                assert!(
+                    image_items[1].0.contains("supplement screenshot"),
+                    "{protocol:?}: {items:?}"
+                );
+                assert_eq!(image_items[1].1, 1);
+            }
+        }
+        // Nothing was dropped by the normalization.
+        let all_text: String = items.iter().map(|(text, _)| text.clone()).collect();
+        assert!(
+            all_text.contains("first screenshot") && all_text.contains("supplement screenshot")
+        );
+    }
 }
 
 #[test]
@@ -1503,6 +1638,7 @@ fn builtin_tool_schemas_render_per_protocol_without_weakening_registry_validatio
         rendered_prompt: "SYSTEM PROMPT\n\n---USER---\nuse tools".to_string(),
         images: Vec::new(),
         images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         static_tool_count: original_tools.len(),
         tools: original_tools.clone(),
         native_exchanges: Vec::new(),
@@ -1784,6 +1920,7 @@ fn native_exchange_can_be_owned_by_a_visible_delta_without_text_slices() {
     let request = ModelInteractionRequest {
         images: Vec::new(),
         images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         rendered_prompt,
         static_tool_count: 0,
         tools: Vec::new(),
@@ -1856,6 +1993,7 @@ fn native_exchanges_follow_owning_delta_order_for_all_providers() {
     let request = ModelInteractionRequest {
         images: Vec::new(),
         images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         rendered_prompt,
         static_tool_count: 0,
         tools: Vec::new(),

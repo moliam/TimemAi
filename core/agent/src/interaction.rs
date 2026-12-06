@@ -207,6 +207,11 @@ pub struct ModelInteractionRequest {
     /// another screenshot" to the model. `None` (inline mode or unknown
     /// anchor) falls back to appending one trailing user message.
     pub images_delta_id: Option<String>,
+    /// Images the user attached to mid-turn supplements, each anchored to the
+    /// user delta that supplement rendered into. Unlike the turn-start pair
+    /// above there can be several groups (one per supplement); each is placed
+    /// inside its own user block on every round.
+    pub supplement_image_groups: Vec<(String, Vec<ModelImagePart>)>,
     /// Number of leading tool definitions that are stable built-in
     /// capabilities. Any request-scoped tools follow this cacheable prefix.
     pub static_tool_count: usize,
@@ -231,6 +236,7 @@ impl ModelInteractionRequest {
             rendered_prompt: rendered_prompt.into(),
             images: Vec::new(),
             images_delta_id: None,
+            supplement_image_groups: Vec::new(),
             static_tool_count: 0,
             tools: Vec::new(),
             native_exchanges: Vec::new(),

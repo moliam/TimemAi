@@ -2271,6 +2271,14 @@ pub struct AgentCore {
     /// new trailing user message (see `ModelInteractionRequest::images_delta_id`).
     turn_input_delta_id: Option<String>,
     pending_turn_input_delta: bool,
+    /// Images of an accepted mid-turn supplement that are still waiting for
+    /// the user block they will be anchored to (the next flushed delta that
+    /// carries a `User` component, i.e. this supplement's own text).
+    pending_supplement_images: Option<Vec<ModelImagePart>>,
+    /// Anchored mid-turn supplement images: `(user delta id, images)`. Every
+    /// later round of the turn re-sends them at their own anchor so the model
+    /// keeps seeing the picture the user sent while it was working.
+    supplement_image_groups: Vec<(String, Vec<ModelImagePart>)>,
     last_notifications: Vec<CoreNotification>,
     /// Last accepted work-instruction block: re-injected right after a
     /// compaction so the remainder of the turn keeps the project-level
@@ -2445,6 +2453,8 @@ impl AgentCore {
             current_action_user_question: String::new(),
             turn_input_delta_id: None,
             pending_turn_input_delta: false,
+            pending_supplement_images: None,
+            supplement_image_groups: Vec::new(),
             last_notifications: Vec::new(),
             last_work_instruction_context: None,
             last_session_work_file_context: None,
@@ -2547,6 +2557,7 @@ impl AgentCore {
             rendered_prompt: rendered_prompt.into(),
             images: Vec::new(),
             images_delta_id: None,
+            supplement_image_groups: Vec::new(),
             static_tool_count,
             tools,
             native_exchanges: self.native_exchange_request_view(),
@@ -2567,6 +2578,12 @@ impl AgentCore {
     /// before that or when the turn produced no textual input block.
     pub fn turn_input_delta_id(&self) -> Option<&str> {
         self.turn_input_delta_id.as_deref()
+    }
+
+    /// Mid-turn supplement image groups, each anchored to the user delta the
+    /// supplement rendered into.
+    pub fn supplement_image_groups(&self) -> &[(String, Vec<ModelImagePart>)] {
+        &self.supplement_image_groups
     }
 
     pub fn reasoning_critical(&self) -> bool {
@@ -3919,6 +3936,8 @@ impl AgentCore {
         self.restart_notice_restate = None;
         self.last_work_instruction_context = None;
         self.last_session_work_file_context = None;
+        self.supplement_image_groups.clear();
+        self.pending_supplement_images = None;
         self.last_worker_role_contexts.clear();
         self.last_tool_repo_hint_context = None;
         self.cwd_note_pending = true;
@@ -4520,6 +4539,8 @@ impl AgentCore {
         self.current_action_user_question = user_input.trim().to_string();
         self.turn_input_delta_id = None;
         self.pending_turn_input_delta = true;
+        self.pending_supplement_images = None;
+        self.supplement_image_groups.clear();
         self.action_audit.begin_turn(
             &action_turn_id,
             now_ms(),
@@ -4744,6 +4765,12 @@ impl AgentCore {
                 (PromptComponentRole::user(), "user_supplement", "user_input")
             };
             self.submit_prompt_component(role, kind, text, source);
+            if !supplement.images.is_empty() {
+                // Several supplements in one batch flush together; anchor all
+                // of their images to the same user block.
+                let pending = self.pending_supplement_images.get_or_insert_with(Vec::new);
+                pending.extend(supplement.images.iter().cloned());
+            }
             added = true;
         }
         added.then(|| CoreStep::NeedModel {
@@ -7195,16 +7222,26 @@ Runtime tool_call ids:",
         let delta_sequence = self.next_delta_sequence;
         self.next_delta_sequence = self.next_delta_sequence.saturating_add(1);
         let delta_id = format!("pd_{delta_sequence}");
+        let carries_user_block = components
+            .iter()
+            .any(|component| component.role == PromptComponentRole::User);
         if self.pending_turn_input_delta {
             // Only a delta that carries the user's own text (the `## USER`
             // block) may anchor the turn's images; a runtime-note-only delta
             // must not, otherwise the images would land in a RUNTIME block.
-            if components
-                .iter()
-                .any(|component| component.role == PromptComponentRole::User)
-            {
+            if carries_user_block {
                 self.pending_turn_input_delta = false;
                 self.turn_input_delta_id = Some(delta_id.clone());
+            }
+        }
+        // A supplement's images anchor to the delta that carries that
+        // supplement's own text; the binding is consumed on that flush.
+        if carries_user_block {
+            if let Some(images) = self.pending_supplement_images.take() {
+                if !images.is_empty() {
+                    self.supplement_image_groups
+                        .push((delta_id.clone(), images));
+                }
             }
         }
         let chunks = components

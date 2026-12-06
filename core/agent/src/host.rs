@@ -2151,6 +2151,11 @@ pub struct UserSupplement {
     /// queued interruption) instead of the user typing it. It then renders as
     /// a runtime observation rather than a user supplement.
     pub system_input: bool,
+    /// Images the user attached to this supplement (screenshots sent while
+    /// the model was working). Core anchors them to the user block this
+    /// supplement renders into, exactly like turn-start images, so the model
+    /// sees the picture itself instead of only a filename.
+    pub images: Vec<crate::ModelImagePart>,
 }
 
 impl UserSupplement {
@@ -2159,6 +2164,7 @@ impl UserSupplement {
             text: text.into(),
             additional_context,
             system_input: false,
+            images: Vec::new(),
         }
     }
 
@@ -2169,11 +2175,17 @@ impl UserSupplement {
             text: text.into(),
             additional_context,
             system_input: true,
+            images: Vec::new(),
         }
     }
 
     pub fn with_system_input(mut self, system_input: bool) -> Self {
         self.system_input = system_input;
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<crate::ModelImagePart>) -> Self {
+        self.images = images;
         self
     }
 }
@@ -2199,7 +2211,7 @@ pub fn normalize_user_supplements_with_context(
         .into_iter()
         .filter_map(|mut supplement| {
             supplement.text = supplement.text.trim().to_string();
-            if supplement.text.is_empty() {
+            if supplement.text.is_empty() && supplement.images.is_empty() {
                 return None;
             }
             supplement.additional_context = supplement

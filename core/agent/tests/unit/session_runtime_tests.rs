@@ -9939,3 +9939,178 @@ fn partial_supplement_context_keeps_turn_start_anchors_across_compaction() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn mid_turn_supplement_images_reach_the_model_anchored_to_their_own_user_block() {
+    // Regression (user feedback, session nkm3jo): a screenshot sent while the
+    // model was working never became an image part. The model only saw the
+    // filename in "uploaded files", called readfile on the jpg (rejected as
+    // binary) and fell back to OCR. The supplement's images must ride inside
+    // the user message that carries the supplement's text, on every later
+    // round, without touching the turn-start image anchor.
+    #[derive(Default)]
+    struct Round {
+        turn_anchor: Option<String>,
+        supplement_groups: Vec<(String, usize)>,
+        // text of every user message that carries an image part
+        image_message_texts: Vec<String>,
+    }
+    struct SupplementImageUi {
+        rounds: Vec<Round>,
+        delivered: bool,
+    }
+    impl TurnUi for SupplementImageUi {
+        fn on_model_api_request(
+            &mut self,
+            _round: u32,
+            request: &crate::ModelInteractionRequest,
+            api_payload: &serde_json::Value,
+        ) {
+            let messages = api_payload["messages"].as_array().expect("messages");
+            let image_message_texts = messages
+                .iter()
+                .filter(|message| {
+                    message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
+                })
+                .map(|message| {
+                    message["content"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|part| part["type"] == "text")
+                        .map(|part| part["text"].as_str().unwrap_or("").to_string())
+                        .collect::<String>()
+                })
+                .collect();
+            self.rounds.push(Round {
+                turn_anchor: request.images_delta_id.clone(),
+                supplement_groups: request
+                    .supplement_image_groups
+                    .iter()
+                    .map(|(delta, images)| (delta.clone(), images.len()))
+                    .collect(),
+                image_message_texts,
+            });
+        }
+        fn drain_user_supplements_with_context(&mut self) -> Vec<crate::UserSupplement> {
+            // The screenshot arrives after the first model request.
+            if !self.delivered && !self.rounds.is_empty() {
+                self.delivered = true;
+                return vec![crate::UserSupplement::new(
+                    "supplement-marker: look at this screenshot",
+                    Some("uploaded files:\n- shot.jpg (/tmp/shot.jpg)".to_string()),
+                )
+                .with_images(vec![
+                    crate::ModelImagePart::new("image/jpeg", "U1VQUA=="),
+                    crate::ModelImagePart::new("image/jpeg", "U1VQUDI="),
+                ])];
+            }
+            Vec::new()
+        }
+    }
+    struct ThreeRoundsModel {
+        prompts: Vec<String>,
+    }
+    impl ModelClient for ThreeRoundsModel {
+        fn call_model(
+            &mut self,
+            _config: &ModelServiceConfig,
+            prompt: &str,
+            _audit_file: &std::path::Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            let _ = _should_cancel;
+            self.prompts.push(prompt.to_string());
+            Ok(match self.prompts.len() {
+                1 | 2 => llm(
+                    r#"{"free_talk":"working","working_still_action":[{"run_bash":{"cmd":"printf one"}}]}"#,
+                    1_000,
+                    false,
+                ),
+                _ => llm(
+                    r#"{"status":"ALL_FINISHED","final_answer":"seen the mid-turn screenshot"}"#,
+                    1_200,
+                    false,
+                ),
+            })
+        }
+    }
+    let dir = tmp_dir("supplement_images_anchor");
+    let audit = dir.join("audit.json");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let mut config = test_config();
+    let mut ui = SupplementImageUi {
+        rounds: Vec::new(),
+        delivered: false,
+    };
+    let mut model = ThreeRoundsModel {
+        prompts: Vec::new(),
+    };
+    let turn_images = vec![crate::ModelImagePart::new("image/png", "VFVSTg==")];
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "start with one screenshot",
+            session: "supplement_images_anchor",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &turn_images,
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.text, "seen the mid-turn screenshot");
+    assert!(ui.delivered, "the supplement must have been delivered");
+    assert!(ui.rounds.len() >= 3, "rounds: {}", ui.rounds.len());
+
+    // Round one: only the turn-start image, anchored to the turn's input.
+    let first = &ui.rounds[0];
+    assert!(first.turn_anchor.is_some());
+    assert!(first.supplement_groups.is_empty(), "no supplement yet");
+    assert_eq!(first.image_message_texts.len(), 1);
+    assert!(first.image_message_texts[0].contains("start with one screenshot"));
+
+    // Later rounds: the turn-start anchor is unchanged and the supplement's
+    // two images sit inside the message that carries the supplement text.
+    let anchor = first.turn_anchor.clone().unwrap();
+    for round in &ui.rounds[1..] {
+        assert_eq!(round.turn_anchor.as_deref(), Some(anchor.as_str()));
+        assert_eq!(round.supplement_groups.len(), 1, "one anchored group");
+        assert_eq!(round.supplement_groups[0].1, 2, "both supplement images");
+        assert_eq!(round.image_message_texts.len(), 2, "two image messages");
+        let supplement_text = round
+            .image_message_texts
+            .iter()
+            .find(|text| text.contains("supplement-marker"))
+            .expect("the supplement's own user message carries its images");
+        assert!(
+            supplement_text.contains("shot.jpg"),
+            "the upload listing rides in the same block: {supplement_text}"
+        );
+        assert!(
+            round
+                .image_message_texts
+                .iter()
+                .any(|text| text.contains("start with one screenshot")),
+            "the turn-start image keeps its own message"
+        );
+    }
+    // The anchored delta is the supplement's user delta, not the input delta.
+    let supplement_delta = &ui.rounds[1].supplement_groups[0].0;
+    assert_ne!(supplement_delta, &anchor);
+    let second_prompt = &model.prompts[1];
+    let open = format!("[BEGIN DELTA delta_id: {supplement_delta}]");
+    let pos = second_prompt
+        .find(&open)
+        .unwrap_or_else(|| panic!("supplement delta must exist: {second_prompt}"));
+    assert!(second_prompt[pos..].contains("supplement-marker"));
+
+    let _ = fs::remove_dir_all(dir);
+}

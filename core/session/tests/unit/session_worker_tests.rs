@@ -97,6 +97,7 @@ fn manual_compact_marker_drains_into_flag_not_prompt_text() {
     let (mut ui, mailbox, manual_flag) = manual_compact_ui("session_manual_compact_drain");
     // Queue a real user supplement plus the manual compact marker.
     mailbox.lock().unwrap().queue.push(QueuedSupplement {
+        images: Vec::new(),
         text: "user follow-up".to_string(),
         additional_context: None,
         command_id: None,
@@ -105,6 +106,7 @@ fn manual_compact_marker_drains_into_flag_not_prompt_text() {
         manual_context_compress: false,
     });
     mailbox.lock().unwrap().queue.push(QueuedSupplement {
+        images: Vec::new(),
         text: String::new(),
         additional_context: None,
         command_id: None,
@@ -127,6 +129,7 @@ fn manual_compact_marker_uses_short_dispatch_timeout() {
     use agent_core::TurnUi as _;
     let (mut ui, mailbox, _flag) = manual_compact_ui("session_manual_compact_timeout");
     mailbox.lock().unwrap().queue.push(QueuedSupplement {
+        images: Vec::new(),
         text: String::new(),
         additional_context: None,
         command_id: None,
@@ -6328,6 +6331,7 @@ fn manual_compact_at_finish_is_handed_off_without_waiting_for_user_input() {
             flag.store(true, Ordering::SeqCst);
         } else {
             mailbox.lock().unwrap().queue.push(QueuedSupplement {
+                images: Vec::new(),
                 text: String::new(),
                 additional_context: None,
                 command_id: None,

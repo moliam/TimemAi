@@ -591,7 +591,21 @@ round` pin the in-turn contract: every round of a turn places the images
 inside the user message that carries the turn's input delta (`images_delta_id`,
 the first flushed delta with a `## USER` block), never as a fresh trailing
 image-only user message — the old per-round trailing message made the model
-re-acknowledge "a new screenshot" in every round. `multimodal_audit_events_redact_image_payloads` keeps base64
+re-acknowledge "a new screenshot" in every round. Mid-turn screenshots ride
+the same contract: `mid_turn_supplement_images_reach_the_model_anchored_to_their_
+own_user_block` (Core wire level) and Host `mid_turn_screenshot_supplement_reaches_
+the_model_as_an_image_part` (browser Send while a turn runs) place a
+supplement's images inside the user block that carries the supplement's own
+text on every later round (`ModelInteractionRequest.supplement_image_groups`,
+each bound to the supplement's user delta at flush time), without moving the
+turn-start anchor. Before this, a screenshot sent while the model was working
+only produced an "uploaded files" line and the model fell back to readfile/OCR.
+`inline_protocol_images_anchor_without_panic_and_keep_supplement_groups_distinct`
+covers the inline protocols: the OpenAI Responses inline body renders `input`
+as one string, which used to panic on the first image (now normalized into one
+user item), and an item that carries several blocks matches the anchored delta
+on any of its lines so a supplement image never trails as a new image-only
+message. `multimodal_audit_events_redact_image_payloads` keeps base64
 payloads out of audit dumps. Host `turn_image_parts_encodes_images_skips_files_
 and_fails_closed` covers base64 encoding, non-image skipping and oversized or
 unreadable image rejection. Web pasting reuses `clipboardImageFiles`
@@ -1368,3 +1382,11 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 - 追加（同日）：同类第二例——**mid-turn supplement 的部分上下文清空锚点**。用户在工作途中发一张图/一个文件时，Host 只把 `uploaded_context + role_context` 作为 supplement 的 `additional_context` 送入 Core，`filter_supporting_context` 把它当作完整的 turn-start 上下文处理：无指令块 → 清指令锚点；无 tool-repo 提示 → 清 tool-repo 锚点；无角色 → 清空角色锚点。下一次压缩三个常驻块一起消失（worker 角色、工具仓库提示、CLAUDE.md/AGENTS.md），且 Host 永远不会重发（它只在 turn-start 构造）。修复：Core 区分 `filter_supporting_context`（turn-start，权威：缺席 = 移除）与 `filter_supplement_context`（supplement，只增不清；角色取并集）。回归测试 `partial_supplement_context_keeps_turn_start_anchors_across_compaction`（旧逻辑下必失败）。
 - 审计过但不成立的候选：CJK token 估算（`estimate_prompt_tokens` chars/4 低估 4 倍）——阈值检查已用 `last_observed_prompt_tokens.max(estimate)` 校正，且注释点名了这个漂移；MCP 摘要、cwd 提示、memo/定时器/邮箱/后台任务在压缩确认里重述；direct resume 与 timer 触发的 turn 都走完整 turn-start 上下文。
+
+## 2026-12-06 工作中途发送的图片没有作为图像送达模型
+
+- 现象（nkm3jo）：用户在模型工作时上传截图，模型回复「我无法直接在上下文中查看图片（readfile 会拒绝接收二进制文件），先运行 OCR」。审计回放：带附件的那几条请求 `image_parts=0`，连「用户附带了图片」的文本说明都没有；模型只从 `uploaded files` 看到文件名，`readfile` 打开 jpg 得到 `InvalidEncoding`，于是退化到 OCR。
+- 根因：`turn_images` 只在 turn-start 构造一次；mid-turn supplement 的 `additional_context` 只有 `uploaded_context + role_context`，`UserSupplement`/`QueuedSupplement` 没有图片字段，所以这条路径从来没有传过图。与 `65e46042`（turn-start 图片锚定）无关。
+- 修复：`UserSupplement.images` / `QueuedSupplement.images` / `CoreSessionWorkerHandle::try_add_user_supplement_with_context_images_and_command_id_after`；Core 在 supplement 的用户 delta flush 时把图片绑定到该 delta（`supplement_image_groups`），`ModelInteractionRequest.supplement_image_groups` 在每轮请求里把这些图片放回 supplement 自己的 user 块（`attach_interaction_images` 参数化为 `(images, anchor)`）；Host 的 active-turn / 队列两条 supplement 路径都用 `turn_image_parts` 装图并附带 image note。
+- 顺带发现并修复：inline（JSON/XML 响应协议）+ OpenAI Responses 时 `input` 是字符串，`anchor_image_parts` 直接 `expect` 数组而 panic——turn-start 图片在这条组合上从未能发出请求。现在先规范化成单个 user item；且一个 item 承载多个 delta 时按行匹配锚点。
+- 测试看护：`mid_turn_supplement_images_reach_the_model_anchored_to_their_own_user_block`（Core wire 级：锚点、每轮、不干扰 turn-start 锚点；去掉 runtime 接线即失败）、`inline_protocol_images_anchor_without_panic_and_keep_supplement_groups_distinct`（旧代码 panic）、Host `mid_turn_screenshot_supplement_reaches_the_model_as_an_image_part`（真实 worker + openai-responses，断言 supplement 的 user item 内恰好一个 `input_image` 且字节等于附件；去掉 Host 装图即失败）。

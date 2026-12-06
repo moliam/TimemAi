@@ -1422,6 +1422,7 @@ fn zhipu_native_stream_tool_roundtrip_over_real_http() {
                 .into(),
             images: vec![],
             images_delta_id: None,
+            supplement_image_groups: Vec::new(),
             static_tool_count: 1,
             tools: vec![ToolDefinition {
                 name: "readfile".into(),

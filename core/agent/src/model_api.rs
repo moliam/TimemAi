@@ -7,8 +7,8 @@ use crate::response_protocol::KNOWN_PROMPT_BOUNDARIES;
 use crate::tool_schema_renderer::{render_tool_input_schema, ToolSchemaDialect};
 use crate::{
     plan_prompt_cache, redact_value, stable_text_fingerprint, CacheControl, CoreProfile,
-    LlmResponse, ModelInteractionRequest, NativeToolCall, PromptBlock, PromptBlockRole,
-    ResponseProtocolKind, ToolDefinition, UsageStats,
+    LlmResponse, ModelImagePart, ModelInteractionRequest, NativeToolCall, PromptBlock,
+    PromptBlockRole, ResponseProtocolKind, ToolDefinition, UsageStats,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,7 +364,20 @@ pub fn prepare_model_interaction_http_request(
             &mut request.model_request.body,
             config.api_protocol,
             interaction.is_native(),
-            interaction,
+            &interaction.images,
+            interaction.images_delta_id.as_deref(),
+        );
+    }
+    // Mid-turn supplement images ride their own user blocks. The anchor is
+    // always known, so a group whose delta was compacted away is appended as
+    // a trailing image message instead of silently disappearing.
+    for (delta_id, images) in &interaction.supplement_image_groups {
+        attach_interaction_images(
+            &mut request.model_request.body,
+            config.api_protocol,
+            interaction.is_native(),
+            images,
+            Some(delta_id.as_str()),
         );
     }
     request
@@ -384,9 +397,9 @@ fn attach_interaction_images(
     body: &mut Value,
     protocol: ApiProtocol,
     is_native: bool,
-    interaction: &ModelInteractionRequest,
+    images: &[ModelImagePart],
+    anchor: Option<&str>,
 ) {
-    let images = &interaction.images;
     let data_urls = images
         .iter()
         .map(|image| format!("data:{};base64,{}", image.media_type, image.data))
@@ -414,7 +427,6 @@ fn attach_interaction_images(
             })
             .collect::<Vec<_>>(),
     };
-    let anchor = interaction.images_delta_id.as_deref();
     let anchored =
         anchor.is_some_and(|anchor| anchor_image_parts(body, protocol, anchor, &image_parts));
     if anchored {
@@ -423,21 +435,7 @@ fn attach_interaction_images(
     let image_message = json!({"role": "user", "content": image_parts});
     match protocol {
         ApiProtocol::OpenAiResponses => {
-            let input = body
-                .as_object_mut()
-                .and_then(|body| body.get_mut("input"))
-                .expect("responses body must keep an input field");
-            if !input.is_array() {
-                let text = input.take();
-                *input = Value::Array(Vec::from([json!({
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": text}],
-                })]));
-            }
-            input
-                .as_array_mut()
-                .expect("input array")
-                .push(image_message);
+            openai_responses_input_array(body).push(image_message);
         }
         ApiProtocol::OpenAiCompatible => {
             let messages = body
@@ -480,13 +478,42 @@ fn attach_interaction_images(
 
 /// A rendered user block starts with `[BEGIN DELTA delta_id: <id>]` (or the
 /// XML `<prompt_delta id="...">` form); `prompt_delta_id` reads that id.
+/// An item that carries several blocks (the inline protocols render the whole
+/// prompt as one user item) also matches when the delta opens a line inside
+/// the text, so a mid-turn supplement's images anchor to the item that holds
+/// the supplement text instead of trailing as a new image-only message.
 fn block_carries_delta(text: &str, delta_id: &str) -> bool {
-    prompt_delta_id(text).is_some_and(|block_delta| block_delta == delta_id)
+    if prompt_delta_id(text).is_some_and(|block_delta| block_delta == delta_id) {
+        return true;
+    }
+    text.lines().any(|line| {
+        line.trim_start().starts_with("[BEGIN DELTA delta_id:")
+            && prompt_delta_id(line) == Some(delta_id.to_string())
+    })
 }
 
 /// Insert the image parts right after the text of the user item that opens
 /// with the anchored delta. Returns `false` when no item matches so the
 /// caller can fall back to the trailing message.
+/// The `input` array of an OpenAI Responses body. The inline protocol renders
+/// `input` as one string; images need per-item placement, so the string is
+/// normalized into a single user item first (the native protocol already
+/// renders items).
+fn openai_responses_input_array(body: &mut Value) -> &mut Vec<Value> {
+    let input = body
+        .as_object_mut()
+        .and_then(|body| body.get_mut("input"))
+        .expect("responses body must keep an input field");
+    if !input.is_array() {
+        let text = input.take();
+        *input = Value::Array(Vec::from([json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": text}],
+        })]));
+    }
+    input.as_array_mut().expect("responses input array")
+}
+
 fn anchor_image_parts(
     body: &mut Value,
     protocol: ApiProtocol,
@@ -519,11 +546,7 @@ fn anchor_image_parts(
             true
         }
         ApiProtocol::OpenAiResponses => {
-            let input = body
-                .as_object_mut()
-                .and_then(|body| body.get_mut("input"))
-                .and_then(Value::as_array_mut)
-                .expect("responses body must keep an input array");
+            let input = openai_responses_input_array(body);
             let item_text = |item: &Value| {
                 item.get("content")
                     .and_then(Value::as_array)

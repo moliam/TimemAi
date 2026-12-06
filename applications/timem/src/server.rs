@@ -12830,12 +12830,18 @@ fn send_queued_message_now(
     };
     let uploaded_context = uploaded_files_context(&item.payload.attachments, spec);
     let role_context = worker_roles_context(&item.payload.worker_roles);
-    let additional_context =
-        combine_additional_contexts([uploaded_context.as_deref(), role_context.as_deref()]);
+    let image_context = image_attachments_note(&item.payload.attachments);
+    let supplement_images = turn_image_parts(&item.payload.attachments)?;
+    let additional_context = combine_additional_contexts([
+        uploaded_context.as_deref(),
+        image_context.as_deref(),
+        role_context.as_deref(),
+    ]);
     let mut appended = None;
-    let accepted = worker.try_add_user_supplement_with_context_and_command_id_after(
+    let accepted = worker.try_add_user_supplement_with_context_images_and_command_id_after(
         item.payload.text.clone(),
         additional_context,
+        supplement_images,
         Some(item.command_id.clone()),
         || {
             let previous;
@@ -13517,8 +13523,16 @@ fn try_append_turn_supplement_with_kind(
     };
     let uploaded_context = uploaded_files_context(&selected_attachments, spec);
     let role_context = worker_roles_context(&worker_roles);
-    let additional_context =
-        combine_additional_contexts([uploaded_context.as_deref(), role_context.as_deref()]);
+    // Images sent while the model is working reach the model as image parts
+    // anchored to this supplement's user block; before this they only rode as
+    // a filename and the model had to guess it could not see them.
+    let image_context = image_attachments_note(&selected_attachments);
+    let supplement_images = turn_image_parts(&selected_attachments)?;
+    let additional_context = combine_additional_contexts([
+        uploaded_context.as_deref(),
+        image_context.as_deref(),
+        role_context.as_deref(),
+    ]);
     let mut appended_turn = None;
     let system_input = entry_kind_is_system_input(entry_kind);
     let before_enqueue = || {
@@ -13541,9 +13555,10 @@ fn try_append_turn_supplement_with_kind(
             before_enqueue,
         )?
     } else {
-        worker_handle.try_add_user_supplement_with_context_and_command_id_after(
+        worker_handle.try_add_user_supplement_with_context_images_and_command_id_after(
             text.clone(),
             additional_context,
+            supplement_images,
             command_id.map(str::to_string),
             before_enqueue,
         )?
@@ -18362,19 +18377,7 @@ fn session_context_with_roles(
     .flatten()
     .map(|(_, context)| context);
     let uploaded_files = uploaded_files_context(attachments, spec);
-    let image_note = attachments
-        .iter()
-        .filter(|file| image_media_type(&file.name).is_some())
-        .map(|file| file.name.as_str())
-        .collect::<Vec<_>>();
-    let image_note = if image_note.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "The user attached image file(s) to this message: {}. Their visual content is delivered as image parts of this request.",
-            image_note.join(", ")
-        ))
-    };
+    let image_note = image_attachments_note(attachments);
     let worker_roles = worker_roles_context(worker_roles);
     let session_work_file = session_work_file_context(state, session_id)?;
     Ok(combine_additional_contexts([
@@ -18472,6 +18475,24 @@ fn image_media_type(name: &str) -> Option<&'static str> {
         "webp" => Some("image/webp"),
         "gif" => Some("image/gif"),
         _ => None,
+    }
+}
+
+/// Image note for a message that carries images: names the files and tells the
+/// model their visual content arrives as image parts of the same request.
+fn image_attachments_note(attachments: &[WebAttachment]) -> Option<String> {
+    let names = attachments
+        .iter()
+        .filter(|file| image_media_type(&file.name).is_some())
+        .map(|file| file.name.as_str())
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "The user attached image file(s) to this message: {}. Their visual content is delivered as image parts of this request.",
+            names.join(", ")
+        ))
     }
 }
 

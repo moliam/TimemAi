@@ -462,6 +462,9 @@ const MANUAL_CONTEXT_COMPRESS_DISPATCH_TIMEOUT: Duration = Duration::from_secs(1
 struct QueuedSupplement {
     text: String,
     additional_context: Option<String>,
+    /// Images attached to a mid-turn user supplement; Core anchors them to the
+    /// user block this supplement renders into.
+    images: Vec<agent_core::ModelImagePart>,
     command_id: Option<String>,
     /// Runtime-triggered message (mailbox/timer/interruption) instead of a
     /// user-typed supplement.
@@ -748,6 +751,7 @@ impl CoreSessionWorkerHandle {
                     .map(|(supplement, command_id)| QueuedSupplement {
                         text: supplement.text,
                         additional_context: supplement.additional_context,
+                        images: Vec::new(),
                         command_id,
                         system_input: supplement.system_input,
                         queued_at: Instant::now(),
@@ -823,6 +827,7 @@ impl CoreSessionWorkerHandle {
                 mailbox.queue.push(QueuedSupplement {
                     text: supplement.into(),
                     additional_context: None,
+                    images: Vec::new(),
                     command_id: None,
                     system_input: false,
                     queued_at: Instant::now(),
@@ -855,6 +860,7 @@ impl CoreSessionWorkerHandle {
         mailbox.queue.push(QueuedSupplement {
             text: supplement.into(),
             additional_context: None,
+            images: Vec::new(),
             command_id: None,
             system_input: false,
             queued_at: Instant::now(),
@@ -890,9 +896,33 @@ impl CoreSessionWorkerHandle {
     where
         F: FnOnce() -> Result<(), String>,
     {
+        self.try_add_user_supplement_with_context_images_and_command_id_after(
+            supplement,
+            additional_context,
+            Vec::new(),
+            command_id,
+            before_enqueue,
+        )
+    }
+
+    /// User supplement carrying images (screenshots sent while the model was
+    /// working). The images reach the model as image parts anchored to this
+    /// supplement's own user block; the text and context ride as before.
+    pub fn try_add_user_supplement_with_context_images_and_command_id_after<F>(
+        &self,
+        supplement: impl Into<String>,
+        additional_context: Option<String>,
+        images: Vec<agent_core::ModelImagePart>,
+        command_id: Option<String>,
+        before_enqueue: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
         self.enqueue_supplement_with_context_and_command_id_after(
             supplement,
             additional_context,
+            images,
             command_id,
             false,
             before_enqueue,
@@ -915,6 +945,7 @@ impl CoreSessionWorkerHandle {
         self.enqueue_supplement_with_context_and_command_id_after(
             supplement,
             additional_context,
+            Vec::new(),
             command_id,
             true,
             before_enqueue,
@@ -925,6 +956,7 @@ impl CoreSessionWorkerHandle {
         &self,
         supplement: impl Into<String>,
         additional_context: Option<String>,
+        images: Vec<agent_core::ModelImagePart>,
         command_id: Option<String>,
         system_input: bool,
         before_enqueue: F,
@@ -959,6 +991,7 @@ impl CoreSessionWorkerHandle {
         mailbox.queue.push(QueuedSupplement {
             text: supplement.into(),
             additional_context,
+            images,
             command_id,
             system_input,
             queued_at: Instant::now(),
@@ -992,6 +1025,7 @@ impl CoreSessionWorkerHandle {
         mailbox.queue.push(QueuedSupplement {
             text: String::new(),
             additional_context: None,
+            images: Vec::new(),
             command_id: None,
             system_input: false,
             queued_at: Instant::now(),
@@ -3167,11 +3201,15 @@ impl WorkerTurnUi {
                 self.manual_compact_requested.store(true, Ordering::SeqCst);
                 continue;
             }
-            supplements.push(if queued.system_input {
-                agent_core::UserSupplement::runtime(queued.text, queued.additional_context)
-            } else {
-                agent_core::UserSupplement::new(queued.text, queued.additional_context)
-            });
+            let images = queued.images;
+            supplements.push(
+                if queued.system_input {
+                    agent_core::UserSupplement::runtime(queued.text, queued.additional_context)
+                } else {
+                    agent_core::UserSupplement::new(queued.text, queued.additional_context)
+                }
+                .with_images(images),
+            );
         }
         supplements
     }

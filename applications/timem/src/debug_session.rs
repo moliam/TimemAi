@@ -2837,6 +2837,7 @@ mod tests {
             rendered_prompt: "second prompt".to_string(),
             images: Vec::new(),
             images_delta_id: None,
+            supplement_image_groups: Vec::new(),
             static_tool_count: 1,
             tools: vec![
                 agent_core::ToolDefinition {
@@ -2948,6 +2949,7 @@ mod tests {
             rendered_prompt: "rendered prompt before native messages".to_string(),
             images: Vec::new(),
             images_delta_id: None,
+            supplement_image_groups: Vec::new(),
             static_tool_count: 0,
             tools: Vec::new(),
             native_exchanges: vec![
