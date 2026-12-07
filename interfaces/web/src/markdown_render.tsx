@@ -3,6 +3,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { remarkRescueBold } from "./markdown_bold";
+import { remarkTrimAutolinkPunctuation } from "./markdown_autolink";
 import { CheckCheck, Copy } from "lucide-react";
 import { useTimedClipboardCopy } from "./clipboard_copy";
 import { normalizeMarkdownMath } from "./markdown_math";
@@ -71,7 +72,7 @@ export const MarkdownContent = memo(function MarkdownContent({ text, headingIdPr
   // module-wide, but a plain-text render never passes them to the pipeline.
   const rehypePlugins = ((needsHeavy ? heavyPlugins : null) ?? []) as never[];
   return <div className="markdown-body"><ReactMarkdown
-    remarkPlugins={[remarkGfm, remarkMath, remarkRescueBold]}
+    remarkPlugins={[remarkGfm, remarkMath, remarkTrimAutolinkPunctuation, remarkRescueBold]}
     urlTransform={(url) => url}
     rehypePlugins={rehypePlugins}
     components={{
