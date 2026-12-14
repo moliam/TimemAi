@@ -549,26 +549,23 @@ async function main() {
     })()`);
     const LINK_PROBE = ".turn-final-delivery .markdown-body a.markdown-external-link";
     const CHIP_PROBE = ".turn-final-delivery .markdown-body a.markdown-address-link";
-    // Anchor colors transition; slow runners starve the animation timeline
-    // with background work, so poll the probe color until it settles (two
-    // equal consecutive reads, bounded fallback) instead of a fixed sleep
-    // that can sample a mid-flight frame on loaded machines.
+    // Links transition color/background for 150ms. Polling computed colors
+    // cannot prove a transition finished on a starved runner: two reads can
+    // land on the same pre-transition frame (no frame was produced in
+    // between) and settle on the old theme's colors. Disable the probe's
+    // transition while the theme flips, flush the new computed style, then
+    // restore the stylesheet transition for the hover checks below.
     const setTheme = async (theme, probe) => {
-      await browser.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
-      await browser.evaluate(`new Promise(resolve => {
-        const selector = ${JSON.stringify(probe)};
-        let last = null;
-        const started = Date.now();
-        const tick = () => {
-          const element = document.querySelector(selector);
-          const value = element ? getComputedStyle(element).color : "";
-          if (value && value === last) { resolve(); return; }
-          last = value;
-          if (Date.now() - started > 4000) { resolve(); return; }
-          setTimeout(tick, 80);
-        };
-        setTimeout(tick, 80);
-      })`);
+      await browser.evaluate(`(() => {
+        const element = document.querySelector(${JSON.stringify(probe)});
+        if (element) element.style.setProperty("transition", "none", "important");
+        document.documentElement.dataset.theme = ${JSON.stringify(theme)};
+        if (element) {
+          void getComputedStyle(element).color;
+          void getComputedStyle(element).backgroundColor;
+          element.style.removeProperty("transition");
+        }
+      })()`);
     };
     await setTheme("dark", LINK_PROBE);
     const darkLink = await readLink();
