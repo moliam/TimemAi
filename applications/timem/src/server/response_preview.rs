@@ -146,6 +146,12 @@ pub(super) fn publish(state: &AppState, session_id: &str, worker_id: &str, event
         .and_then(Value::as_str);
     let final_preview = response_status == Some("final");
     let settled_intermediate = response_status == Some("intermediate");
+    // A retracted/cleared preview (no response object) is a one-shot state
+    // transition too: it must clear text the client already shows. Letting it
+    // enter the coalescing window would let the next attempt's streaming frame
+    // overwrite it in `pending` before it ever reached the wire, silently
+    // losing the retraction.
+    let retracted_preview = !preview.get("response").is_some_and(Value::is_object);
     // Thinking frames carry only a bounded reasoning tail and no answer text,
     // so bypass the 150ms answer-preview window to keep the strip fluid.
     let live_thinking = !final_preview
@@ -164,12 +170,14 @@ pub(super) fn publish(state: &AppState, session_id: &str, worker_id: &str, event
         let now = now_ms();
         let throttle = &mut session.preview_throttle;
         let mut due: Vec<PendingPreview> = Vec::new();
-        if final_preview || settled_intermediate || live_thinking {
-            // Settled frames never wait: flush any withheld streaming frame
-            // first so wire order stays monotonic, then publish the settled
-            // frame immediately. Final must also precede the terminal turn
-            // event; Intermediate must not wait for a next topic event that a
-            // long-running foreground tool may not produce.
+        if final_preview || settled_intermediate || live_thinking || retracted_preview {
+            // Settled and retracted frames never wait: flush any withheld
+            // streaming frame first so wire order stays monotonic, then publish
+            // the transition immediately. Final must also precede the terminal
+            // turn event; Intermediate must not wait for a next topic event
+            // that a long-running foreground tool may not produce; a
+            // retraction must not be overwritten in the pending slot by the
+            // next attempt's streaming frame before it reaches the wire.
             if let Some(pending) = throttle.pending.take() {
                 due.push(pending);
             }

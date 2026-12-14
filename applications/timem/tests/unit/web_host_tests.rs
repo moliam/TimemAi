@@ -26504,6 +26504,108 @@ fn streaming_preview_broadcasts_are_throttled_and_terminal_answer_drops_pending(
 }
 
 #[test]
+fn retracted_preview_bypasses_throttle_and_is_not_overwritten_by_next_attempt() {
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let _web_turn = start_web_turn(&state, session_id, "retract a failed attempt").unwrap();
+    let worker_id = test_worker_id(session_id);
+    let core_turn_id = "core_turn_retracted_preview";
+    handle_worker_event(
+        &state,
+        session_id,
+        CoreSessionWorkerEvent::TurnProjection(agent_core::TurnProjection::Active(
+            agent_core::ActiveTurnProjection {
+                token: agent_core::TurnToken {
+                    session_id: session_id.to_string(),
+                    turn_id: core_turn_id.to_string(),
+                    epoch: 1,
+                },
+                stop_requested: false,
+                input_admission: agent_core::TurnInputAdmission::Open,
+                activity: agent_core::TurnActivity::Running,
+            },
+        )),
+    );
+    let mut receiver = state.events.subscribe();
+    let preview = |attempt: u64, revision: u64, response: Value| {
+        CoreTopicEvent::new(
+            session_id,
+            CoreTopic::new("core.model.preview", json!({})),
+            CoreSessionState::WaitingModel,
+            json!({
+                "turn_id": core_turn_id,
+                "attempt": attempt,
+                "revision": revision,
+                "interruption": null,
+                "response": response
+            }),
+        )
+        .with_worker_scope(test_context_id(session_id), worker_id.clone())
+    };
+
+    // The first streaming frame broadcasts and opens the throttle window.
+    response_preview::publish(
+        &state,
+        session_id,
+        &worker_id,
+        &preview(
+            1,
+            1,
+            json!({
+                "attempt": 1,
+                "revision": 1,
+                "text": "HTTP early response",
+                "status": "streaming"
+            }),
+        ),
+    );
+    assert_eq!(drain_wire_events(&mut receiver).len(), 1);
+
+    // Invalid XML retracts attempt 1 inside the throttle window. The retraction
+    // is a one-shot state transition; it must reach the wire immediately
+    // instead of sitting in pending where the next attempt's frame could
+    // overwrite it.
+    response_preview::publish(&state, session_id, &worker_id, &preview(1, 2, Value::Null));
+    let drained = drain_wire_events(&mut receiver);
+    assert_eq!(
+        drained.len(),
+        1,
+        "retraction must bypass the throttle window: {drained:?}"
+    );
+    match &drained[0] {
+        WireEvent::CoreTopic { event, .. } => {
+            assert_eq!(event["payload"]["attempt"], json!(1));
+            assert_eq!(event["payload"]["response"], Value::Null);
+        }
+        other => panic!("expected preview topic, got {other:?}"),
+    }
+
+    // The repair attempt's streaming frame lands right after. It is a regular
+    // streaming frame and may be withheld, but the retraction is already on the
+    // wire and can no longer be overwritten.
+    response_preview::publish(
+        &state,
+        session_id,
+        &worker_id,
+        &preview(
+            2,
+            3,
+            json!({
+                "attempt": 2,
+                "revision": 3,
+                "text": "HTTP final",
+                "status": "streaming"
+            }),
+        ),
+    );
+    assert_eq!(drain_wire_events(&mut receiver).len(), 0);
+    assert!(state.sessions.lock().unwrap()[session_id]
+        .preview_throttle
+        .pending
+        .is_some());
+}
+
+#[test]
 fn periodic_flush_broadcasts_withheld_preview_without_next_worker_event() {
     let state = routing_test_state();
     let session_id = "session_a";
