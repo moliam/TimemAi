@@ -629,7 +629,7 @@ impl ModelClient for SupplementModelDispatchTimeoutModel {
         self.prompts.push(prompt.to_string());
         if self.prompts.len() == 1 {
             return Ok(llm(
-                r#"{"free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"loop_cmd":"sleep 3","interval_ms":10,"loop_timeout_ms":600000}}]}"#,
+                r#"{"free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"cmd":"sleep 3","timeout_ms":10000}}]}"#,
                 1_000,
                 false,
             ));
@@ -771,7 +771,8 @@ fn every_model_request_lists_still_running_commands_with_the_creating_tool_call_
     assert_eq!(model.prompts.len(), 2);
     assert!(!model.prompts[0].contains("#### jobmanager"));
     let second = &model.prompts[1];
-    assert!(second.contains("### RUNTIME_INFO"), "{second}");
+    assert!(second.contains("## RUNTIME"), "{second}");
+    assert!(!second.contains("RUNTIME_INFO"), "{second}");
     assert!(second.contains("#### jobmanager"), "{second}");
     assert!(
         second.contains("| pid | elapsed | created by tool_call id | command | notes |"),
@@ -1010,6 +1011,108 @@ fn native_task_finished_summary_streams_optimistically_then_confirms_final() {
         "duplicate final publishes, log: {:?}",
         ui.log
     );
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Streams two answer chunks back-to-back, then idles while polling
+/// `should_cancel` every ~10ms exactly like the real transport's wait loop.
+/// The second chunk lands inside the core preview coalescing window; the
+/// trailing flush must publish it once the window elapses even though no
+/// further stream event arrives before the response completes.
+struct QuietStreamPreviewModel;
+
+impl ModelClient for QuietStreamPreviewModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _prompt: &str,
+        _audit_file: &Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        Err("unexpected_non_streaming_call".to_string())
+    }
+
+    fn call_model_interaction_streaming(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _request: &ModelInteractionRequest,
+        _audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+        on_content: &mut dyn FnMut(&serde_json::Value),
+    ) -> Result<LlmResponse, String> {
+        let chunk = |text: &str| serde_json::json!({"choices": [{"delta": {"content": text}}]});
+        on_content(&chunk("<ASSISTANT><final_answer>alpha"));
+        on_content(&chunk(" beta"));
+        let idle = Instant::now();
+        while idle.elapsed() < Duration::from_millis(160) {
+            if should_cancel() {
+                return Err("cancelled_by_user".to_string());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        on_content(&chunk("</final_answer></ASSISTANT>"));
+        Ok(llm(
+            "<ASSISTANT><final_answer>alpha beta</final_answer></ASSISTANT>",
+            1_000,
+            false,
+        ))
+    }
+}
+
+#[test]
+fn quiet_stream_trailing_preview_frame_flushes_after_coalescing_window() {
+    let dir = tmp_dir("stream_preview_trailing_flush");
+    let audit = dir.join("audit.json");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let mut config = test_config();
+    config.response_protocol = crate::ResponseProtocolKind::Xml;
+    let mut model = QuietStreamPreviewModel;
+    let mut ui = FinishPreviewOrderUi::default();
+
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "stream with a quiet gap",
+            session: "test_session",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &[],
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+
+    assert_eq!(outcome.text, "alpha beta");
+    let streaming = ui
+        .log
+        .iter()
+        .filter_map(|entry| entry.strip_prefix("preview:streaming:"))
+        .collect::<Vec<_>>();
+    assert!(
+        streaming.contains(&"alpha"),
+        "first chunk must publish immediately: {:?}",
+        ui.log
+    );
+    assert!(
+        streaming.contains(&"alpha beta"),
+        "withheld trailing chunk must flush while the stream is quiet: {:?}",
+        ui.log
+    );
+    let trailing = ui
+        .log
+        .iter()
+        .position(|entry| entry == "preview:streaming:alpha beta")
+        .unwrap();
+    let final_publish = ui
+        .log
+        .iter()
+        .position(|entry| entry == "preview:final:alpha beta")
+        .expect("settled final preview");
+    assert!(trailing < final_publish, "log: {:?}", ui.log);
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -2630,7 +2733,7 @@ fn session_turn_xml_invalid_native_action_still_repairs() {
     assert_eq!(repair_topics.len(), 1);
     assert_eq!(
         repair_topics[0].issue,
-        "actions[0][0].input.any_required:cmd|loop_cmd"
+        "actions[0][0].input.any_required:cmd|command"
     );
     let events = read_audit_events(&audit);
     assert_eq!(audit_event_count(&events, "model_repair_request"), 1);
@@ -2790,7 +2893,7 @@ fn session_turn_does_not_retry_non_transient_model_api_errors() {
 
 #[cfg(unix)]
 #[test]
-fn session_turn_run_bash_poll_mode_waits_until_check_succeeds() {
+fn session_turn_run_bash_while_loop_waits_until_condition_holds() {
     let dir = tmp_dir("run_bash_poll_session");
     let audit = dir.join("audit.json");
     let flag = dir.join("ci_done.flag");
@@ -2799,45 +2902,47 @@ fn session_turn_run_bash_poll_mode_waits_until_check_succeeds() {
         shell_quote(&flag),
         shell_quote(&flag)
     );
-    let check_command = format!("test -f {}", shell_quote(&flag));
+
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
     core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
-    struct PollTopicTimingUi {
+    struct WaitTopicTimingUi {
         flag: std::path::PathBuf,
-        saw_poll_before_flag: bool,
+        saw_wait_before_flag: bool,
         events: Vec<CoreTopicEvent>,
     }
-    impl TurnUi for PollTopicTimingUi {
+    impl TurnUi for WaitTopicTimingUi {
         fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
             for event in events {
-                let is_poll = event.as_action().is_some_and(|topic| {
-                    matches!(
-                        topic.kind,
-                        CoreActionKind::Bash {
-                            ref mode,
-                            ..
-                        } if mode == "poll"
-                    )
+                let is_wait = event.as_action().is_some_and(|topic| {
+                    topic.event == "start"
+                        && matches!(
+                            topic.kind,
+                            CoreActionKind::Bash {
+                                ref command,
+                                ref mode,
+                                ..
+                            } if mode == "normal" && command.contains("while")
+                        )
                 });
-                if is_poll && !self.flag.exists() {
-                    self.saw_poll_before_flag = true;
+                if is_wait && !self.flag.exists() {
+                    self.saw_wait_before_flag = true;
                 }
             }
             self.events.extend_from_slice(events);
         }
     }
-    let mut ui = PollTopicTimingUi {
+    let mut ui = WaitTopicTimingUi {
         flag: flag.clone(),
-        saw_poll_before_flag: false,
+        saw_wait_before_flag: false,
         events: Vec::new(),
     };
     let mut model = ReplayModel::new([
         Ok(llm(
             format!(
-                r#"{{"status":"working","free_talk":"等待 CI 完成。","working_still_action":[{{"run_bash":{{"cmd":{},"background":true}}}},{{"run_bash":{{"loop_cmd":{},"interval_ms":100,"loop_timeout_ms":3000,"once_timeout_ms":1000}}}}]}}"#,
+                r#"{{"status":"working","free_talk":"等待 CI 完成。","working_still_action":[{{"run_bash":{{"cmd":{},"background":true}}}},{{"run_bash":{{"cmd":"while [ ! -f {} ]; do sleep 0.1; done","timeout_ms":10000}}}}]}}"#,
                 serde_json::to_string(&bootstrap_command).unwrap(),
-                serde_json::to_string(&check_command).unwrap()
+                shell_quote(&flag)
             ),
             1_000,
             false,
@@ -2868,27 +2973,24 @@ fn session_turn_run_bash_poll_mode_waits_until_check_succeeds() {
 
     assert_eq!(outcome.text, "CI 已完成。");
     assert!(
-        ui.saw_poll_before_flag,
-        "poll action topic should be delivered before polling command finishes"
+        ui.saw_wait_before_flag,
+        "wait action start topic should be delivered before the while loop finishes"
     );
     assert!(
         ui.events.iter().any(|event| {
             event.as_action().is_some_and(|topic| {
                 topic.event == "finish"
                     && topic.status == "completed"
-                    && matches!(topic.kind, CoreActionKind::Bash { ref mode, .. } if mode == "poll")
+                    && matches!(topic.kind, CoreActionKind::Bash { ref mode, .. } if mode == "normal")
             })
         }),
-        "poll action should emit a finish/completed topic"
+        "wait action should emit a finish/completed topic"
     );
     assert_eq!(model.prompts.len(), 2);
     assert!(model.prompts[1].contains(r#""status":"completed""#));
     assert!(model.prompts[1].contains(r#""exit_code":0"#));
-    assert!(model.prompts[1].contains(r#""polling_state":"finished""#));
-    assert!(model.prompts[1].contains(r#""success_condition":"loop_cmd exit code 0""#));
-    assert!(model.prompts[1].contains(
-        r#""exit_code_semantics":"exit_code belongs to the last loop_cmd execution, not automatically to the waited task""#
-    ));
+    assert!(flag.exists());
+    assert!(!model.prompts[1].contains("repeat_state"));
 }
 
 #[cfg(unix)]
@@ -3650,6 +3752,811 @@ fn user_supplement_model_dispatch_timeout_interrupts_wait_and_builds_stateful_pr
 
 #[cfg(unix)]
 #[test]
+fn turn_images_anchor_to_the_input_delta_on_every_round() {
+    // Regression (user feedback, session nkm3jo): a 28-round turn re-appended
+    // the one screenshot as a trailing image-only user message on every round,
+    // so the model re-acknowledged "a new screenshot" in each round. Every
+    // round must anchor the images to the turn's input delta, the anchor must
+    // be the delta that carries the user's text, and the wire payload must
+    // carry the image exactly once inside that user message.
+    #[derive(Default)]
+    struct ImageAnchorUi {
+        rounds: Vec<(u32, Option<String>, usize, usize)>,
+    }
+    impl TurnUi for ImageAnchorUi {
+        fn on_model_api_request(
+            &mut self,
+            round: u32,
+            request: &crate::ModelInteractionRequest,
+            api_payload: &serde_json::Value,
+        ) {
+            let messages = api_payload["messages"].as_array().expect("messages");
+            let image_messages = messages
+                .iter()
+                .filter(|message| {
+                    message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
+                })
+                .count();
+            let image_parts = messages
+                .iter()
+                .filter_map(|message| message["content"].as_array())
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter(|part| part["type"] == "image_url")
+                        .count()
+                })
+                .sum::<usize>();
+            self.rounds.push((
+                round,
+                request.images_delta_id.clone(),
+                image_messages,
+                image_parts,
+            ));
+        }
+    }
+    struct TwoToolRoundsModel {
+        prompts: Vec<String>,
+    }
+    impl ModelClient for TwoToolRoundsModel {
+        fn call_model(
+            &mut self,
+            _config: &ModelServiceConfig,
+            prompt: &str,
+            _audit_file: &std::path::Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            let _ = _should_cancel;
+            self.prompts.push(prompt.to_string());
+            Ok(match self.prompts.len() {
+                1 => llm(
+                    r#"{"free_talk":"先看第一处。","working_still_action":[{"run_bash":{"cmd":"printf one"}}]}"#,
+                    1_000,
+                    false,
+                ),
+                2 => llm(
+                    r#"{"free_talk":"再看第二处。","working_still_action":[{"run_bash":{"cmd":"printf two"}}]}"#,
+                    1_100,
+                    false,
+                ),
+                _ => llm(
+                    r#"{"status":"ALL_FINISHED","final_answer":"两处都看完了。"}"#,
+                    1_200,
+                    false,
+                ),
+            })
+        }
+    }
+    let dir = tmp_dir("turn_images_anchor");
+    let audit = dir.join("audit.json");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let mut config = test_config();
+    let mut ui = ImageAnchorUi::default();
+    let mut model = TwoToolRoundsModel {
+        prompts: Vec::new(),
+    };
+    let images = vec![crate::ModelImagePart::new("image/png", "QUJD")];
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "看看这张截图里的两处重复",
+            session: "test_session",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &images,
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.text, "两处都看完了。");
+    assert_eq!(model.prompts.len(), 3, "three model rounds");
+
+    let anchors: Vec<_> = ui
+        .rounds
+        .iter()
+        .map(|(_, anchor, _, _)| anchor.clone())
+        .collect();
+    let anchor = anchors[0]
+        .clone()
+        .expect("first round must know the turn's input delta");
+    assert!(
+        anchors
+            .iter()
+            .all(|item| item.as_deref() == Some(anchor.as_str())),
+        "every round must anchor to the same input delta: {anchors:?}"
+    );
+    // The anchor is the delta that carries the user's text in the prompt.
+    let first_prompt = &model.prompts[0];
+    let delta_open = format!("[BEGIN DELTA delta_id: {anchor}");
+    let delta_pos = first_prompt
+        .find(&delta_open)
+        .unwrap_or_else(|| panic!("anchor delta must exist in the prompt: {first_prompt}"));
+    let user_pos = first_prompt[delta_pos..]
+        .find("## USER")
+        .map(|offset| delta_pos + offset)
+        .expect("anchor delta must carry the user block");
+    let question_pos = first_prompt
+        .find("看看这张截图里的两处重复")
+        .expect("user question in prompt");
+    assert!(user_pos < question_pos, "{first_prompt}");
+    // The anchor is a real delta of this turn (the first flushed one), never a
+    // later tool-exchange delta: the exchange deltas of this turn come after
+    // the user question in the second prompt.
+    let second_prompt = &model.prompts[1];
+    let question_in_second = second_prompt.find("看看这张截图里的两处重复").unwrap();
+    let anchor_in_second = second_prompt
+        .find(&delta_open)
+        .expect("anchor delta persists in round two");
+    assert!(anchor_in_second < question_in_second);
+    assert!(
+        second_prompt[question_in_second..].contains("printf one"),
+        "tool exchange follows the anchored user block"
+    );
+
+    // Wire: exactly one message carries the image and it is never a trailing
+    // image-only message after the tool exchange.
+    for (round, _, image_messages, image_parts) in &ui.rounds {
+        assert_eq!(*image_messages, 1, "round {round}: one image message");
+        assert_eq!(*image_parts, 1, "round {round}: one image part");
+    }
+    let last_payload_round = ui.rounds.last().unwrap().0;
+    assert_eq!(last_payload_round, 3);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn compacted_turn_images_are_reattached_behind_the_summary_not_at_the_tail() {
+    // Production finding (session nkm3jo, round 86): the user attached one
+    // screenshot at turn start; a mid-turn compaction discarded the task
+    // delta, and every later round appended the labelled image message after
+    // the whole live history, so the model saw a fresh user image as the
+    // newest message on every round and re-acknowledged it again and again.
+    // After the compaction the image must be re-attached exactly once, right
+    // after the compaction-summary delta and before the live history, at the
+    // same place on every later round; the tail stays tool exchanges and the
+    // trailer.
+    #[derive(Default)]
+    struct CompactedImageUi {
+        rounds: Vec<WireRound>,
+    }
+    struct WireRound {
+        anchor: Option<String>,
+        // (first text, has_image, delta_id) per message, in wire order
+        messages: Vec<(String, bool, Option<String>)>,
+    }
+    impl TurnUi for CompactedImageUi {
+        fn on_model_api_request(
+            &mut self,
+            _round: u32,
+            request: &crate::ModelInteractionRequest,
+            api_payload: &serde_json::Value,
+        ) {
+            let messages = api_payload["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .map(|message| {
+                    let parts = message["content"].as_array();
+                    let text = match &parts {
+                        Some(parts) => parts
+                            .iter()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        None => message["content"].as_str().unwrap_or_default().to_string(),
+                    };
+                    let has_image = parts
+                        .as_ref()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"));
+                    let delta_id = text
+                        .lines()
+                        .find_map(|line| {
+                            crate::response_protocol::KNOWN_PROMPT_BOUNDARIES
+                                .iter()
+                                .find_map(|boundaries| boundaries.parse_delta_id(line.trim_end()))
+                        })
+                        .or_else(|| {
+                            crate::response_protocol::KNOWN_PROMPT_BOUNDARIES
+                                .iter()
+                                .find_map(|boundaries| boundaries.parse_delta_id(&text))
+                        });
+                    (text, has_image, delta_id)
+                })
+                .collect();
+            self.rounds.push(WireRound {
+                anchor: request.images_delta_id.clone(),
+                messages,
+            });
+        }
+    }
+    struct CompactThenWorkModel {
+        prompts: Vec<String>,
+    }
+    impl ModelClient for CompactThenWorkModel {
+        fn call_model(
+            &mut self,
+            _config: &ModelServiceConfig,
+            _prompt: &str,
+            _audit_file: &Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            panic!("native turn must use call_model_interaction")
+        }
+
+        fn call_model_interaction(
+            &mut self,
+            config: &ModelServiceConfig,
+            _request: &ModelInteractionRequest,
+            _audit_file: &Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            let (name, arguments, usage_tokens) = match self.prompts.len() {
+                0 => ("run_bash", serde_json::json!({"cmd": "printf one"}), 1_000),
+                // Discard every delta but this request's own, i.e. the task
+                // delta that carries the turn-start image anchor.
+                // Keep the screenshot: this test pins the placement of a
+                // kept image; the release default is covered elsewhere.
+                1 => (
+                    "context_compress",
+                    serde_json::json!({
+                        "keep_attachments": ["img_KEEPME"],
+                        "summary": "用户要求：按截图固定这条线。",
+                        "keywords": "screenshot pin line"
+                    }),
+                    1_100,
+                ),
+                2 | 3 => ("run_bash", serde_json::json!({"cmd": "printf two"}), 1_200),
+                _ => (
+                    "task_finished",
+                    serde_json::json!({"summary": "done after compaction"}),
+                    1_300,
+                ),
+            };
+            self.prompts.push(String::new());
+            Ok(LlmResponse {
+                tool_calls: vec![crate::NativeToolCall {
+                    assistant_continuation: None,
+                    id: format!("call_{}", self.prompts.len()),
+                    name: name.to_string(),
+                    arguments: arguments.clone(),
+                    raw_arguments: arguments.to_string(),
+                }],
+                content: format!("progress {}", self.prompts.len()),
+                model_name: config.model.clone(),
+                usage: usage(usage_tokens, 10),
+                truncated: false,
+            })
+        }
+    }
+    let dir = tmp_dir("compacted_turn_images");
+    let audit = dir.join("audit.json");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let mut config = test_config();
+    config.interaction.tool_call_mode = crate::ToolCallMode::Native;
+    let mut ui = CompactedImageUi::default();
+    let mut model = CompactThenWorkModel {
+        prompts: Vec::new(),
+    };
+    let images = vec![crate::ModelImagePart::with_id(
+        "image/png",
+        "UElO",
+        "img_KEEPME",
+    )];
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "fix-pin-marker: 按这张截图把这条线固定住",
+            session: "compacted_turn_images",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &images,
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.text, "done after compaction");
+    assert!(ui.rounds.len() >= 5, "rounds: {}", ui.rounds.len());
+
+    let anchor = ui.rounds[0]
+        .anchor
+        .clone()
+        .expect("first round knows the turn input delta");
+    // Round one: anchored to the user message that carries the task text.
+    let first = &ui.rounds[0];
+    let first_image = first
+        .messages
+        .iter()
+        .position(|(_, has_image, _)| *has_image)
+        .expect("round one sends the image");
+    assert!(first.messages[first_image].0.contains("fix-pin-marker"));
+
+    // Rounds after the compaction: the task delta is gone, so the anchor
+    // cannot match; the image is re-attached at the stable slot.
+    let post: Vec<&WireRound> = ui
+        .rounds
+        .iter()
+        .skip(2)
+        .filter(|round| {
+            !round
+                .messages
+                .iter()
+                .any(|(_, _, delta)| delta.as_deref() == Some(anchor.as_str()))
+        })
+        .collect();
+    assert!(
+        post.len() >= 2,
+        "the task delta must be compacted away in later rounds"
+    );
+    for round in &post {
+        let image_indexes: Vec<usize> = round
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, has_image, _))| *has_image)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            image_indexes.len(),
+            1,
+            "exactly one image message after compaction: {:?}",
+            round.messages
+        );
+        let index = image_indexes[0];
+        let (text, _, _) = &round.messages[index];
+        assert!(
+            text.contains("not a new upload"),
+            "the re-attachment is labelled: {text}"
+        );
+        // The slot sits right behind the compaction summary delta ...
+        let summary_index = round
+            .messages
+            .iter()
+            .position(|(text, _, _)| text.contains("context compression summary"))
+            .expect("compaction summary in the prompt");
+        assert_eq!(
+            index,
+            summary_index + 1,
+            "slot follows the summary delta: {:?}",
+            round
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(i, (text, has_image, delta))| (
+                    i,
+                    *has_image,
+                    delta.clone(),
+                    text.lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .chars()
+                        .take(90)
+                        .collect::<String>()
+                ))
+                .collect::<Vec<_>>()
+        );
+        // ... and whatever comes next (later live exchanges, the trailer)
+        // follows it, so the image is never the newest user message. On the
+        // round right after the compaction nothing follows yet: the image is
+        // the only history the model has, directly behind the summary.
+        let (tail_text, tail_image, _) = round.messages.last().unwrap();
+        if tail_text.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER {
+            assert!(!*tail_image, "trailer stays last: {tail_text}");
+        } else {
+            // No trailer item (native mode folds it into the system block):
+            // the tail may only be the slot itself or a live exchange.
+            assert!(
+                *tail_image || !tail_text.contains("not a new upload"),
+                "a labelled image never precedes anything: {tail_text}"
+            );
+        }
+        // Stable across rounds: the same predecessor (the summary delta), and on
+        // rounds with live exchanges those exchanges follow the slot.
+        assert_eq!(
+            round.messages[summary_index].2.as_deref(),
+            post[0].messages[post[0]
+                .messages
+                .iter()
+                .position(|(text, _, _)| text.contains("context compression summary"))
+                .unwrap()]
+            .2
+            .as_deref(),
+            "slot predecessor must not change between rounds"
+        );
+        // Live exchanges (assistant progress + tool results) never precede
+        // the slot: the model meets the image as history before any of its
+        // own later work.
+        let live_before_slot = round.messages[..index]
+            .iter()
+            .any(|(text, _, _)| text.contains("progress") || text.contains("action_result"));
+        assert!(
+            !live_before_slot,
+            "live exchanges never precede the slot: {:?}",
+            &round.messages[..index]
+        );
+    }
+    // At least one post-compaction round carries live exchanges, and there
+    // the image precedes them (the model reads it as history, not as new).
+    let live_rounds: Vec<&WireRound> = post
+        .iter()
+        .copied()
+        .filter(|round| {
+            round
+                .messages
+                .iter()
+                .any(|(text, _, _)| text.contains("action_result"))
+        })
+        .collect();
+    assert!(
+        live_rounds.len() >= 2,
+        "later rounds must carry live exchanges: {}",
+        live_rounds.len()
+    );
+    for round in &live_rounds {
+        let slot = round
+            .messages
+            .iter()
+            .position(|(_, has_image, _)| *has_image)
+            .unwrap();
+        let first_live = round
+            .messages
+            .iter()
+            .position(|(_, _, delta)| delta.is_some() && delta.as_deref() != Some("pd_3"))
+            .unwrap();
+        assert!(
+            slot < first_live,
+            "image precedes the live history: slot {slot}, first live delta {first_live}"
+        );
+    }
+    assert!(
+        !ui.rounds[2..]
+            .iter()
+            .any(|round| round.anchor.as_deref() != Some(anchor.as_str())),
+        "the anchor id itself is never rewritten: the fix is placement only"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Drives a native turn: tool round, compaction (with the model's
+/// `keep_attachments` decision), tool round, finish. Records every wire body
+/// and every compaction request so both the decision input (attachment card)
+/// and its effect (images on the wire) can be asserted.
+struct AttachmentDecisionRun {
+    rounds: Vec<Vec<(bool, String)>>,
+    compaction_prompts: Vec<String>,
+    decision_prompt: String,
+    outcome_text: String,
+    last_repair_issue: Option<String>,
+    released_ids: Vec<String>,
+}
+
+fn run_attachment_decision_turn(
+    keep_attachments: serde_json::Value,
+    with_supplement: bool,
+) -> AttachmentDecisionRun {
+    #[derive(Default)]
+    struct Ui {
+        rounds: Vec<Vec<(bool, String)>>,
+        compaction_prompts: Vec<String>,
+        decision_prompt: String,
+        with_supplement: bool,
+        supplement_delivered: bool,
+    }
+    impl TurnUi for Ui {
+        fn on_model_api_request(
+            &mut self,
+            _round: u32,
+            request: &crate::ModelInteractionRequest,
+            api_payload: &serde_json::Value,
+        ) {
+            if request
+                .rendered_prompt
+                .contains("Your tool calls must start with context_compress:")
+            {
+                self.compaction_prompts
+                    .push(request.rendered_prompt.clone());
+            }
+            if self.rounds.len() == 1 {
+                // The request in which the model decides to compact (its
+                // second call); the ids must already be visible here.
+                self.decision_prompt = request.rendered_prompt.clone();
+            }
+            let round = api_payload["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .map(|message| {
+                    let has_image = message.to_string().contains("data:image/");
+                    let text = message["content"]
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter_map(|part| part["text"].as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_else(|| {
+                            message["content"].as_str().unwrap_or_default().to_string()
+                        });
+                    (has_image, text)
+                })
+                .collect();
+            self.rounds.push(round);
+        }
+        fn drain_user_supplements_with_context(&mut self) -> Vec<crate::UserSupplement> {
+            // Deliver once, after the first model request; draining happens
+            // on every prompt build, so a plain round check would re-deliver
+            // forever.
+            if !self.with_supplement || self.supplement_delivered || self.rounds.len() != 1 {
+                return Vec::new();
+            }
+            self.supplement_delivered = true;
+            vec![crate::UserSupplement::new(
+                "supplement-marker: second screenshot",
+                Some("uploaded files:\n- shot2.jpg (/tmp/shot2.jpg)".to_string()),
+            )
+            .with_images(vec![crate::ModelImagePart::new("image/jpeg", "U1VQMg==")])]
+        }
+    }
+    struct Model {
+        prompts: Vec<String>,
+        keep_attachments: serde_json::Value,
+    }
+    impl ModelClient for Model {
+        fn call_model(
+            &mut self,
+            _config: &ModelServiceConfig,
+            _prompt: &str,
+            _audit_file: &Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            panic!("native turn must use call_model_interaction")
+        }
+        fn call_model_interaction(
+            &mut self,
+            config: &ModelServiceConfig,
+            request: &ModelInteractionRequest,
+            _audit_file: &Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            // The model initiates the compaction on its second call, with
+            // or without a threshold trailer.
+            let is_compaction = self.prompts.len() == 1;
+            let turn_image_id = request
+                .images
+                .first()
+                .map(|image| image.id.clone())
+                .unwrap_or_default();
+            let supplement_image_id = request
+                .supplement_image_groups
+                .first()
+                .and_then(|(_, images)| images.first())
+                .map(|image| image.id.clone())
+                .unwrap_or_default();
+            let (name, arguments) = match self.prompts.len() {
+                0 => ("run_bash", serde_json::json!({"cmd": "printf one"})),
+                1 if is_compaction => {
+                    let mut arguments = serde_json::json!({
+                        "summary": "用户要求：按截图固定这条线。",
+                        "keywords": "screenshot pin line"
+                    });
+                    if !self.keep_attachments.is_null() {
+                        let keep_attachments = self.keep_attachments.clone();
+                        let keep: Vec<String> = keep_attachments
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|slot| match slot.as_str().unwrap() {
+                                "turn" => turn_image_id.clone(),
+                                "supplement" => supplement_image_id.clone(),
+                                other => other.to_string(),
+                            })
+                            .collect();
+                        arguments["keep_attachments"] = serde_json::json!(keep);
+                    }
+                    ("context_compress", arguments)
+                }
+                _ if self.prompts.len() <= 3 => {
+                    ("run_bash", serde_json::json!({"cmd": "printf two"}))
+                }
+                _ => (
+                    "task_finished",
+                    serde_json::json!({"summary": "done after compaction"}),
+                ),
+            };
+            self.prompts.push(String::new());
+            Ok(LlmResponse {
+                tool_calls: vec![crate::NativeToolCall {
+                    assistant_continuation: None,
+                    id: format!("call_{}", self.prompts.len()),
+                    name: name.to_string(),
+                    arguments: arguments.clone(),
+                    raw_arguments: arguments.to_string(),
+                }],
+                content: format!("progress {}", self.prompts.len()),
+                model_name: config.model.clone(),
+                usage: usage(1_000, 10),
+                truncated: false,
+            })
+        }
+    }
+    let dir = tmp_dir("attachment_decision");
+    let audit = dir.join("audit.json");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let mut config = test_config();
+    config.interaction.tool_call_mode = crate::ToolCallMode::Native;
+    let mut ui = Ui {
+        with_supplement,
+        ..Default::default()
+    };
+    let mut model = Model {
+        prompts: Vec::new(),
+        keep_attachments,
+    };
+    let images = vec![crate::ModelImagePart::new("image/png", "UElO")];
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "fix-pin-marker: 按这张截图把这条线固定住",
+            session: "attachment_decision",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &images,
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    let released_ids = core.released_image_attachment_ids();
+    let last_repair_issue = core.last_repair_issue_for_test();
+    let _ = fs::remove_dir_all(&dir);
+    AttachmentDecisionRun {
+        last_repair_issue,
+        rounds: ui.rounds,
+        compaction_prompts: ui.compaction_prompts,
+        decision_prompt: ui.decision_prompt,
+        outcome_text: outcome.text,
+        released_ids,
+    }
+}
+
+fn image_count(round: &[(bool, String)]) -> usize {
+    round.iter().filter(|(has_image, _)| *has_image).count()
+}
+
+#[test]
+fn compaction_without_keep_attachments_releases_every_turn_image() {
+    // Default: the model names nothing, so after the compaction no image is
+    // sent any more (the cost floor of a long turn stops growing), and the
+    // model is never told about the release.
+    let run = run_attachment_decision_turn(serde_json::Value::Null, false);
+    assert_eq!(run.outcome_text, "done after compaction");
+    assert_eq!(run.rounds.len(), 5, "rounds: {}", run.rounds.len());
+    assert_eq!(image_count(&run.rounds[0]), 1, "round one sends the image");
+    assert!(
+        run.compaction_prompts.is_empty(),
+        "a model-initiated compaction needs no threshold trailer: {}",
+        run.compaction_prompts.len()
+    );
+    // The decision input: the request in which the model decides names the
+    // live image id and the contract.
+    let id = run.released_ids[0].clone();
+    assert!(
+        run.decision_prompt.contains(&format!("{id}: image/png")),
+        "the decision request must list the live image id"
+    );
+    assert!(
+        run.decision_prompt.contains("keep_attachments"),
+        "the listing explains the keep_attachments contract"
+    );
+    // The decision effect: nothing on the wire afterwards, and the
+    // confirmation never mentions released images.
+    for (index, round) in run.rounds.iter().enumerate().skip(2) {
+        assert_eq!(image_count(round), 0, "round {index} must not send images");
+        assert!(
+            !round
+                .iter()
+                .any(|(_, text)| text.contains("Released") || text.contains("released")),
+            "round {index}: the model is not told about released images: {round:?}"
+        );
+    }
+    assert_eq!(run.released_ids.len(), 1);
+}
+
+#[test]
+fn compaction_with_the_right_attachment_id_keeps_that_image_on_the_wire() {
+    let run = run_attachment_decision_turn(serde_json::json!(["turn"]), false);
+    assert_eq!(run.outcome_text, "done after compaction");
+    assert!(run.released_ids.is_empty(), "nothing released");
+    for (index, round) in run.rounds.iter().enumerate() {
+        assert_eq!(
+            image_count(round),
+            1,
+            "round {index} keeps exactly one image"
+        );
+    }
+    // Still at the stable slot behind the summary, never at the tail.
+    let last = run.rounds.last().unwrap();
+    let image_index = last.iter().position(|(has_image, _)| *has_image).unwrap();
+    let summary_index = last
+        .iter()
+        .position(|(_, text)| text.contains("context compression summary"))
+        .unwrap();
+    assert_eq!(image_index, summary_index + 1, "{last:?}");
+}
+
+#[test]
+fn compaction_with_an_unknown_attachment_id_releases_everything_fail_closed() {
+    let run = run_attachment_decision_turn(serde_json::json!(["img_does_not_exist"]), false);
+    assert_eq!(run.outcome_text, "done after compaction");
+    assert_eq!(run.released_ids.len(), 1, "unknown ids keep nothing");
+    for round in run.rounds.iter().skip(2) {
+        assert_eq!(image_count(round), 0);
+    }
+}
+
+#[test]
+fn attachment_keep_decision_is_per_image_across_turn_and_supplement_groups() {
+    let run = run_attachment_decision_turn(serde_json::json!(["supplement"]), true);
+    assert_eq!(
+        run.outcome_text,
+        "done after compaction",
+        "repair issue: {:?}, rounds: {}",
+        run.last_repair_issue,
+        run.rounds.len()
+    );
+    assert_eq!(run.released_ids.len(), 1, "only the turn image is released");
+    // Before the compaction both images ride; afterwards only the supplement's.
+    assert_eq!(image_count(&run.rounds[1]), 2, "{:?}", run.rounds[1]);
+    let kept_text = run.rounds[1]
+        .iter()
+        .find(|(has_image, _)| *has_image)
+        .map(|(_, text)| text.clone())
+        .unwrap();
+    assert!(kept_text.contains("supplement-marker") || kept_text.contains("fix-pin-marker"));
+    for round in run.rounds.iter().skip(2) {
+        assert_eq!(image_count(round), 1, "{round:?}");
+        // The supplement's delta was compacted away too, so its image sits
+        // at the stable slot; the media type tells which image survived.
+        let (_, image_text) = round.iter().find(|(has_image, _)| *has_image).unwrap();
+        assert!(
+            image_text.contains("not a new upload"),
+            "kept images of compacted anchors use the stable slot: {image_text}"
+        );
+    }
+    // The decision request (second call, after the supplement arrived)
+    // listed both ids.
+    assert_eq!(
+        run.rounds[1]
+            .iter()
+            .map(|(_, text)| text.matches(": image/").count())
+            .sum::<usize>(),
+        2,
+        "{:?}",
+        run.rounds[1]
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn user_supplement_dispatch_timeout_prompt_includes_still_running_work() {
     struct BackgroundThenDispatchUi {
         model_request_count: u32,
@@ -3703,7 +4610,7 @@ fn user_supplement_dispatch_timeout_prompt_includes_still_running_work() {
                 2 => {
                     let _ = should_cancel;
                     Ok(llm(
-                        r#"{"free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"loop_cmd":"sleep 3","interval_ms":10,"loop_timeout_ms":600000}}]}"#,
+                        r#"{"free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"cmd":"sleep 3","timeout_ms":10000}}]}"#,
                         1_100,
                         false,
                     ))
@@ -4197,7 +5104,7 @@ fn session_turn_replays_previous_assistant_components_before_next_user_input() {
     assert!(previous_answer < user);
     assert!(previous_answer < runtime_note);
     assert!(runtime_note < user);
-    assert!(prompt.contains("## Ai4"));
+    assert!(prompt.contains("## ASSISTANT"));
     assert!(!prompt.contains("created_at_ms"));
     assert!(!prompt.contains("batch_id"));
 }
@@ -6278,19 +7185,22 @@ impl ModelClient for NativeRoundTripModel {
             });
         }
         self.business_calls += 1;
+        let static_end = request
+            .rendered_prompt
+            .find("[END SYSTEM PROMPT]")
+            .unwrap_or(0);
         self.observed_native_prompt_contract = request
             .rendered_prompt
             .starts_with("[BEGIN SYSTEM PROMPT]\n")
-            && request
-                .rendered_prompt
-                .ends_with(crate::prompt_render::NATIVE_RESPONSE_TRAILER)
+            && request.rendered_prompt[..static_end]
+                .contains(crate::prompt_render::NATIVE_RESPONSE_TRAILER)
             && !request
                 .rendered_prompt
                 .contains("# ASSISTANT Response Protocol")
             && request.rendered_prompt.contains("## Built-in Tools")
             && request
                 .rendered_prompt
-                .contains("refer to each tool's schema description for usage details")
+                .contains("`run_bash`: Run local shell commands.")
             && request.rendered_prompt.contains("`run_bash`")
             && !request.rendered_prompt.contains("## Actions")
             && !request
@@ -6544,9 +7454,9 @@ fn memo_finish_guard_blocks_consecutive_finishes_then_allows_through() {
     // Guard intercepts each consecutive finish attempt until the token
     // budget is exhausted (cap 3); only the attempt after exhaustion is
     // allowed through so the turn cannot loop forever.
-    for i in 2..=4 {
+    for (i, prompt) in model.prompts.iter().enumerate().skip(2).take(3) {
         assert!(
-            model.prompts[i].contains("still memo active"),
+            prompt.contains("still memo active"),
             "guard reminder missing in prompt[{i}]"
         );
     }
@@ -7275,7 +8185,7 @@ fn runtime_state_reminder_skips_work_file_already_visible() {
     core.submit_prompt_component(
         crate::prompt_components::PromptComponentRole::system(),
         "runtime_note",
-        "Session work file: /mem/sessions/6lal8v/Timem.md. You SHOULD update this file occasionally to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.",
+        "Session work file: /mem/sessions/6lal8v/Timem.md. You SHOULD update/condense this file iteratively and keep only valid info, to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.",
         "test_host_context",
     );
     let lines = core.runtime_state_reminder_lines();
@@ -7430,7 +8340,7 @@ fn session_work_file_content_block_is_injected_once_then_filtered() {
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Json;
-    let pointer = "Session work file: /mem/sessions/6lal8v/Timem.md. You SHOULD update this file occasionally to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.";
+    let pointer = "Session work file: /mem/sessions/6lal8v/Timem.md. You SHOULD update/condense this file iteratively and keep only valid info, to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.";
     let block = format!(
         "{pointer}\n\n[BEGIN SESSION INSTRUCTION file=\"/mem/sessions/6lal8v/Timem.md\"]\n## Active work\n- keep the goal anchored\n[END SESSION INSTRUCTION]"
     );
@@ -7509,9 +8419,12 @@ fn session_work_file_content_block_is_injected_once_then_filtered() {
     );
     assert_eq!(second.text, "second");
     let second_prompt = &model.prompts[1];
-    assert!(
-        second_prompt.contains("Session work file: /mem/sessions/6lal8v/Timem.md"),
-        "the pointer line must still ride the supporting context: {second_prompt}"
+    assert_eq!(
+        second_prompt
+            .matches("Session work file: /mem/sessions/6lal8v/Timem.md")
+            .count(),
+        1,
+        "the pointer line must not be repeated when the work file is already visible: {second_prompt}"
     );
     assert_eq!(
         second_prompt.matches("[BEGIN SESSION INSTRUCTION").count(),
@@ -7528,7 +8441,7 @@ fn session_work_file_content_block_survives_compaction() {
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Json;
-    let pointer = "Session work file: /mem/sessions/6lal8v/Timem.md. You SHOULD update this file occasionally to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.";
+    let pointer = "Session work file: /mem/sessions/6lal8v/Timem.md. You SHOULD update/condense this file iteratively and keep only valid info, to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.";
     let block = format!(
         "{pointer}\n\n[BEGIN SESSION INSTRUCTION file=\"/mem/sessions/6lal8v/Timem.md\"]\n## Active work\n- keep the goal anchored\n[END SESSION INSTRUCTION]"
     );
@@ -8734,4 +9647,1215 @@ fn rate_limited_failover_consumes_a_newer_host_route_first() {
     assert!(!model
         .seen_endpoints
         .contains(&"endpoint-b-stale".to_string()));
+}
+
+struct ReasoningRejectThenSucceedModel {
+    continuations: Vec<bool>,
+}
+
+impl ModelClient for ReasoningRejectThenSucceedModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _prompt: &str,
+        _audit_file: &Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        Err("unexpected_non_streaming_call".to_string())
+    }
+
+    fn call_model_interaction_streaming(
+        &mut self,
+        config: &ModelServiceConfig,
+        request: &ModelInteractionRequest,
+        _audit_file: &Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+        _on_content: &mut dyn FnMut(&serde_json::Value),
+    ) -> Result<LlmResponse, String> {
+        let has_continuation = request
+            .native_exchanges
+            .first()
+            .and_then(|exchange| exchange.calls.first())
+            .map(|call| call.assistant_continuation.is_some())
+            .unwrap_or(false);
+        self.continuations.push(has_continuation);
+        if self.continuations.len() == 1 {
+            return Err("model_http_400: unknown parameter: reasoning_content".to_string());
+        }
+        Ok(LlmResponse {
+            tool_calls: vec![crate::NativeToolCall {
+                assistant_continuation: None,
+                id: "call_finish_downgrade".to_string(),
+                name: "task_finished".to_string(),
+                arguments: serde_json::json!({"summary": "downgraded retry finished"}),
+                raw_arguments: String::new(),
+            }],
+            content: String::new(),
+            model_name: config.model.clone(),
+            usage: usage(100, 10),
+            truncated: false,
+        })
+    }
+}
+
+#[test]
+fn reasoning_content_rejection_downgrades_and_retries_without_the_field() {
+    let dir = tmp_dir("reasoning_reject_downgrade");
+    let audit = dir.join("audit.json");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let mut config = test_config();
+    config.interaction.tool_call_mode = crate::ToolCallMode::Native;
+
+    // Seed one completed native exchange carrying the continuation metadata a
+    // reasoning-preserving catalog entry would replay on the next request.
+    core.append_delta(vec![("user_question".to_string(), "seed".to_string())]);
+    core.native_exchanges.push(crate::NativeExchange {
+        delta_id: core.deltas[0].delta_id.clone(),
+        assistant_text: String::new(),
+        calls: vec![crate::NativeToolCall {
+            assistant_continuation: Some(crate::AssistantContinuation {
+                catalog_id: String::new(),
+                model: "test-model".to_string(),
+                reasoning_content: "SECRET CONTINUATION".to_string(),
+            }),
+            id: "call_seed".to_string(),
+            name: "self_tool".to_string(),
+            arguments: serde_json::json!({"type": "cwd"}),
+            raw_arguments: String::new(),
+        }],
+        results: Vec::new(),
+    });
+
+    let mut model = ReasoningRejectThenSucceedModel {
+        continuations: Vec::new(),
+    };
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "answer in one shot",
+            session: "test_session",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+
+    // First attempt carried the continuation, the provider rejected it, and
+    // the immediate retry succeeded without the field.
+    assert_eq!(model.continuations, vec![true, false]);
+    assert_eq!(outcome.text, "downgraded retry finished");
+    // The downgrade is latched for the rest of the session.
+    assert!(!core.reasoning_input_supported);
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn work_file_pointer() -> &'static str {
+    "Session work file: /mem/sessions/6lal8v/Timem.md. You SHOULD update this file occasionally to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content."
+}
+
+fn work_file_block(version: &str) -> String {
+    format!(
+        "{}\n\n[BEGIN SESSION INSTRUCTION file=\"/mem/sessions/6lal8v/Timem.md\"]\n## Active work\n- {}\n[END SESSION INSTRUCTION]",
+        work_file_pointer(),
+        version
+    )
+}
+
+#[test]
+fn session_work_file_changed_content_updates_block_without_repeating_pointer() {
+    let dir = tmp_dir("work_file_changed_visible");
+    let audit = dir.join("audit.json");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    let mut config = test_config();
+    let block_a = work_file_block("first version");
+    let block_b = work_file_block("second version");
+    let mut model = ReplayModel::new([
+        Ok(llm(
+            r#"{"status":"ALL_FINISHED","final_answer":"first"}"#,
+            1_000,
+            false,
+        )),
+        Ok(llm(
+            r#"{"status":"ALL_FINISHED","final_answer":"second"}"#,
+            1_100,
+            false,
+        )),
+    ]);
+
+    let first = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "turn one",
+            session: "work_file_changed_session",
+            audit_file: &audit,
+            runtime: "timem_web",
+            run_bash_target: "user_local_machine",
+            additional_context: Some(block_a.as_str()),
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+    assert_eq!(first.text, "first");
+
+    let second = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "turn two",
+            session: "work_file_changed_session",
+            audit_file: &audit,
+            runtime: "timem_web",
+            run_bash_target: "user_local_machine",
+            additional_context: Some(block_b.as_str()),
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+    assert_eq!(second.text, "second");
+
+    let second_prompt = &model.prompts[1];
+    assert_eq!(
+        second_prompt
+            .matches("Session work file: /mem/sessions/6lal8v/Timem.md")
+            .count(),
+        1,
+        "a content update must not repeat the pointer line: {second_prompt}"
+    );
+    assert!(
+        second_prompt.contains("second version"),
+        "changed work file content must be admitted: {second_prompt}"
+    );
+    assert!(
+        second_prompt.contains("first version"),
+        "the historical copy remains visible: {second_prompt}"
+    );
+    assert_eq!(
+        second_prompt.matches("[BEGIN SESSION INSTRUCTION").count(),
+        2,
+        "a changed content version adds one new block: {second_prompt}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn session_work_file_pointer_is_injected_once_without_content() {
+    let dir = tmp_dir("work_file_pointer_only");
+    let audit = dir.join("audit.json");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    let mut config = test_config();
+    let pointer = work_file_pointer();
+    let mut model = ReplayModel::new([
+        Ok(llm(
+            r#"{"status":"ALL_FINISHED","final_answer":"first"}"#,
+            1_000,
+            false,
+        )),
+        Ok(llm(
+            r#"{"status":"ALL_FINISHED","final_answer":"second"}"#,
+            1_100,
+            false,
+        )),
+    ]);
+
+    let first = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "turn one",
+            session: "work_file_pointer_session",
+            audit_file: &audit,
+            runtime: "timem_web",
+            run_bash_target: "user_local_machine",
+            additional_context: Some(pointer),
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+    assert_eq!(first.text, "first");
+
+    let second = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "turn two",
+            session: "work_file_pointer_session",
+            audit_file: &audit,
+            runtime: "timem_web",
+            run_bash_target: "user_local_machine",
+            additional_context: Some(pointer),
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+    assert_eq!(second.text, "second");
+
+    let second_prompt = &model.prompts[1];
+    assert_eq!(
+        second_prompt
+            .matches("Session work file: /mem/sessions/6lal8v/Timem.md")
+            .count(),
+        1,
+        "a pointer-only work file must not repeat on every turn: {second_prompt}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn session_work_file_is_reinjected_after_context_clear() {
+    let dir = tmp_dir("work_file_clear_reinject");
+    let audit = dir.join("audit.json");
+    let block = work_file_block("clear version");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    let mut config = test_config();
+    let mut model = ReplayModel::new([
+        Ok(llm(
+            r#"{"status":"ALL_FINISHED","final_answer":"first"}"#,
+            1_000,
+            false,
+        )),
+        Ok(llm(
+            r#"{"status":"ALL_FINISHED","final_answer":"second"}"#,
+            1_100,
+            false,
+        )),
+    ]);
+
+    let first = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "turn one",
+            session: "work_file_clear_session",
+            audit_file: &audit,
+            runtime: "timem_web",
+            run_bash_target: "user_local_machine",
+            additional_context: Some(block.as_str()),
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+    assert_eq!(first.text, "first");
+
+    core.clear_dynamic_context();
+
+    let second = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "turn two",
+            session: "work_file_clear_session",
+            audit_file: &audit,
+            runtime: "timem_web",
+            run_bash_target: "user_local_machine",
+            additional_context: Some(block.as_str()),
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+    assert_eq!(second.text, "second");
+
+    let second_prompt = &model.prompts[1];
+    assert_eq!(
+        second_prompt.matches("[BEGIN SESSION INSTRUCTION").count(),
+        1,
+        "a cleared context must receive the work file once: {second_prompt}"
+    );
+    assert_eq!(
+        second_prompt
+            .matches("Session work file: /mem/sessions/6lal8v/Timem.md")
+            .count(),
+        1,
+        "a cleared context must receive the pointer once: {second_prompt}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn session_work_file_restored_context_is_not_duplicated() {
+    let dir = tmp_dir("work_file_restore_dedupe");
+    let audit = dir.join("audit.json");
+    let block = work_file_block("restored version");
+    let mut original = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    let mut config = test_config();
+    let mut original_model = ReplayModel::new([Ok(llm(
+        r#"{"status":"ALL_FINISHED","final_answer":"origin"}"#,
+        1_000,
+        false,
+    ))]);
+
+    let origin = run_session_turn_with_model_client(
+        &mut original,
+        &mut config,
+        TurnInput {
+            input: "origin turn",
+            session: "work_file_restore_session",
+            audit_file: &audit,
+            runtime: "timem_web",
+            run_bash_target: "user_local_machine",
+            additional_context: Some(block.as_str()),
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut original_model,
+    );
+    assert_eq!(origin.text, "origin");
+
+    let snapshot = original.export_dynamic_context();
+    let mut restored = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    restored.import_dynamic_context(snapshot);
+    let mut restored_model = ReplayModel::new([Ok(llm(
+        r#"{"status":"ALL_FINISHED","final_answer":"restored"}"#,
+        1_100,
+        false,
+    ))]);
+
+    let resumed = run_session_turn_with_model_client(
+        &mut restored,
+        &mut config,
+        TurnInput {
+            input: "restored turn",
+            session: "work_file_restore_session",
+            audit_file: &audit,
+            runtime: "timem_web",
+            run_bash_target: "user_local_machine",
+            additional_context: Some(block.as_str()),
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut restored_model,
+    );
+    assert_eq!(resumed.text, "restored");
+
+    let prompt = &restored_model.prompts[0];
+    assert_eq!(
+        prompt.matches("[BEGIN SESSION INSTRUCTION").count(),
+        1,
+        "a restored copy must suppress the incoming duplicate: {prompt}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn session_work_file_compaction_reinjects_latest_accepted_version() {
+    let dir = tmp_dir("work_file_compact_latest");
+    let audit = dir.join("audit.json");
+    let block_a = work_file_block("first version");
+    let block_b = work_file_block("second version");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    let mut config = test_config();
+    let mut model = ReplayModel::new([
+        Ok(llm(
+            r#"{"status":"ALL_FINISHED","final_answer":"setup"}"#,
+            1_000,
+            false,
+        )),
+        Ok(llm(
+            r#"{"free_talk":"整理上下文。","context_compress":{"summary":"保留工作文件要点。","keywords":"checkpoint keywords"}}"#,
+            3_000,
+            false,
+        )),
+        Ok(llm(
+            r#"{"status":"ALL_FINISHED","final_answer":"compacted"}"#,
+            1_300,
+            false,
+        )),
+    ]);
+
+    let setup = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "setup turn",
+            session: "work_file_compact_latest_session",
+            audit_file: &audit,
+            runtime: "timem_web",
+            run_bash_target: "user_local_machine",
+            additional_context: Some(block_a.as_str()),
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+    assert_eq!(setup.text, "setup");
+
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "compact turn",
+            session: "work_file_compact_latest_session",
+            audit_file: &audit,
+            runtime: "timem_web",
+            run_bash_target: "user_local_machine",
+            additional_context: Some(block_b.as_str()),
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.text, "compacted");
+    assert!(
+        model.prompts[2].contains("second version"),
+        "compaction must re-inject the latest accepted work file: {}",
+        model.prompts[2]
+    );
+    let pointer_count = model.prompts[2]
+        .matches("Session work file: /mem/sessions/6lal8v/Timem.md")
+        .count()
+        + model.prompts[2]
+            .matches("session work file: /mem/sessions/6lal8v/Timem.md")
+            .count();
+    assert_eq!(
+        pointer_count, 1,
+        "compaction must not duplicate the work-file pointer: {}",
+        model.prompts[2]
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+const STATIC_INSTRUCTION_MARKER: &str = "unique_static_instruction_marker_7c1d";
+const STATIC_WORK_FILE_MARKER: &str = "unique_static_work_file_marker_7c1d";
+const STATIC_TOOL_REPO_MARKER: &str = "unique_static_tool_repo_marker_7c1d";
+const STATIC_WORKER_ROLE_MARKER: &str = "unique_static_worker_role_marker_7c1d";
+const DYNAMIC_UPLOAD_MARKER: &str = "unique_dynamic_upload_marker_7c1d";
+const DYNAMIC_IMAGE_MARKER: &str = "unique_dynamic_image_marker_7c1d";
+
+fn static_runtime_context() -> String {
+    format!(
+        "work_directory_instructions:\nThese instructions were loaded from files in the current working directory. Follow them while working in that directory.\n\n[BEGIN PROJECT INSTRUCTION file=\"AGENTS.md\" directory=\"/tmp/project\"]\n{STATIC_INSTRUCTION_MARKER}\n[END PROJECT INSTRUCTION file=\"AGENTS.md\"]\n\n\
+Session work file: /mem/sessions/static/Timem.md. You SHOULD update this file occasionally to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.\n\n[BEGIN SESSION INSTRUCTION file=\"/mem/sessions/static/Timem.md\"]\n{STATIC_WORK_FILE_MARKER}\n[END SESSION INSTRUCTION]\n\n\
+uploaded files:\n{DYNAMIC_UPLOAD_MARKER}\n\n\
+The user attached image file(s): {DYNAMIC_IMAGE_MARKER}\n\n\
+TIMEM_WORKER_ROLE_CONTEXT: {{\"name\":\"Reviewer\",\"description\":\"{STATIC_WORKER_ROLE_MARKER}\"}}\n\n\
+Previously accumulated reusable scripts are available at: /tmp/tools\n{STATIC_TOOL_REPO_MARKER}\nThe tool directories have semantic names."
+    )
+}
+
+fn begin_turn_prompt(core: &mut AgentCore, input: &str, context: &str) -> String {
+    match core.begin_turn(input, Some(context)) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected NeedModel, got {other:?}"),
+    }
+}
+
+fn work_file_pointer_count(prompt: &str, path: &str) -> usize {
+    prompt
+        .matches(&format!("Session work file: {path}"))
+        .count()
+        + prompt
+            .matches(&format!("session work file: {path}"))
+            .count()
+}
+
+#[test]
+fn static_runtime_context_is_one_anchor_per_visible_context() {
+    let dir = tmp_dir("static_runtime_anchor");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let context = static_runtime_context();
+
+    let first = begin_turn_prompt(&mut core, "first", &context);
+    assert_eq!(
+        first.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "{first}"
+    );
+    assert_eq!(
+        work_file_pointer_count(&first, "/mem/sessions/static/Timem.md"),
+        1,
+        "{first}"
+    );
+    assert_eq!(first.matches(STATIC_WORK_FILE_MARKER).count(), 1, "{first}");
+    assert_eq!(first.matches(STATIC_TOOL_REPO_MARKER).count(), 1, "{first}");
+    assert_eq!(
+        first.matches(STATIC_WORKER_ROLE_MARKER).count(),
+        1,
+        "{first}"
+    );
+    assert_eq!(first.matches(DYNAMIC_UPLOAD_MARKER).count(), 1, "{first}");
+    assert_eq!(first.matches(DYNAMIC_IMAGE_MARKER).count(), 1, "{first}");
+
+    let second = begin_turn_prompt(&mut core, "second", &context);
+    assert_eq!(
+        second.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "work instructions must not repeat: {second}"
+    );
+    assert_eq!(
+        work_file_pointer_count(&second, "/mem/sessions/static/Timem.md"),
+        1,
+        "the work-file pointer must not repeat: {second}"
+    );
+    assert_eq!(
+        second.matches(STATIC_WORK_FILE_MARKER).count(),
+        1,
+        "the unchanged work-file block must not repeat: {second}"
+    );
+    assert_eq!(
+        second.matches(STATIC_TOOL_REPO_MARKER).count(),
+        1,
+        "the tool-repo hint must not repeat: {second}"
+    );
+    assert_eq!(
+        second.matches(STATIC_WORKER_ROLE_MARKER).count(),
+        1,
+        "the full worker-role instruction must appear once: {second}"
+    );
+    assert_eq!(
+        second.matches("(also used in the above)").count(),
+        1,
+        "the worker role must be referenced once for the new turn: {second}"
+    );
+    assert_eq!(
+        second.matches(DYNAMIC_UPLOAD_MARKER).count(),
+        2,
+        "per-turn uploaded-file context must still ride every turn: {second}"
+    );
+    assert_eq!(
+        second.matches(DYNAMIC_IMAGE_MARKER).count(),
+        2,
+        "per-turn image context must still ride every turn: {second}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn large_instruction_and_work_file_deltas_bypass_the_tool_result_gate() {
+    let dir = tmp_dir("instruction_delta_beyond_tool_budget");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    // Several selected instruction files legitimately exceed the per-tool-output
+    // budget (default 16 KiB, hard cap 30 KiB). The injected delta rides the
+    // plain `runtime_note` kind exactly so the tool-result gate never applies;
+    // its only bounds are the loader's per-file cap and context dedupe.
+    let instruction_filler = "a".repeat(32 * 1024);
+    let work_file_filler = "b".repeat(18 * 1024);
+    let context = format!(
+        "work_directory_instructions:\nThese instructions were loaded from Claude/Codex-compatible instruction files for the current working directory. Follow them while working in that directory.\n\n\
+         [BEGIN PROJECT INSTRUCTION file=\"AGENTS.md\" directory=\"/tmp/project\"]\n{STATIC_INSTRUCTION_MARKER}\n{instruction_filler}\nINSTRUCTION_TAIL_MARKER_9q\n[END PROJECT INSTRUCTION file=\"AGENTS.md\"]\n\n\
+         Session work file: /mem/sessions/large/Timem.md. You SHOULD update this file occasionally to maintain your long-task ability.\n\n\
+         [BEGIN SESSION INSTRUCTION file=\"/mem/sessions/large/Timem.md\"]\n{STATIC_WORK_FILE_MARKER}\n{work_file_filler}\nWORK_FILE_TAIL_MARKER_8w\n[END SESSION INSTRUCTION]"
+    );
+    let prompt = begin_turn_prompt(&mut core, "first", &context);
+    assert!(
+        prompt.contains(&instruction_filler),
+        "instruction content beyond the tool-output budget must reach the model"
+    );
+    assert!(
+        prompt.contains("INSTRUCTION_TAIL_MARKER_9q"),
+        "the instruction delta tail must not be clipped"
+    );
+    assert!(
+        prompt.contains(&work_file_filler),
+        "session work-file content beyond the tool-output budget must reach the model"
+    );
+    assert!(
+        prompt.contains("WORK_FILE_TAIL_MARKER_8w"),
+        "the session work-file delta tail must not be clipped"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn static_runtime_context_is_reanchored_after_context_clear() {
+    let dir = tmp_dir("static_runtime_clear");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let context = static_runtime_context();
+
+    let _ = begin_turn_prompt(&mut core, "first", &context);
+    core.clear_dynamic_context();
+    let prompt = begin_turn_prompt(&mut core, "after clear", &context);
+
+    assert_eq!(
+        prompt.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        work_file_pointer_count(&prompt, "/mem/sessions/static/Timem.md"),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_WORK_FILE_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_TOOL_REPO_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_WORKER_ROLE_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(prompt.matches(DYNAMIC_UPLOAD_MARKER).count(), 1, "{prompt}");
+    assert_eq!(prompt.matches(DYNAMIC_IMAGE_MARKER).count(), 1, "{prompt}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn static_runtime_context_survives_restore_without_duplicates() {
+    let dir = tmp_dir("static_runtime_restore");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let context = static_runtime_context();
+
+    let _ = begin_turn_prompt(&mut core, "first", &context);
+    let snapshot = core.export_dynamic_context();
+    let mut restored = test_core("STATIC", test_profile(), &dir);
+    restored.import_dynamic_context(snapshot);
+    let prompt = begin_turn_prompt(&mut restored, "second", &context);
+
+    assert_eq!(
+        prompt.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        work_file_pointer_count(&prompt, "/mem/sessions/static/Timem.md"),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_WORK_FILE_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_TOOL_REPO_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_WORKER_ROLE_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches("(also used in the above)").count(),
+        1,
+        "{prompt}"
+    );
+    // Restored context still carries the first turn's per-turn notes; the
+    // new turn adds one more copy. They must not be collapsed like anchors.
+    assert_eq!(prompt.matches(DYNAMIC_UPLOAD_MARKER).count(), 2, "{prompt}");
+    assert_eq!(prompt.matches(DYNAMIC_IMAGE_MARKER).count(), 2, "{prompt}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tool_repo_hint_is_injected_once_per_visible_context() {
+    let dir = tmp_dir("tool_repo_hint_once");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let context = "Previously accumulated reusable scripts are available at: /tmp/tools\nunique_tool_repo_marker_9f3a\nThe tool directories have semantic names.";
+
+    let first = begin_turn_prompt(&mut core, "first", context);
+    assert_eq!(first.matches("unique_tool_repo_marker_9f3a").count(), 1);
+    let second = begin_turn_prompt(&mut core, "second", context);
+    assert_eq!(
+        second.matches("unique_tool_repo_marker_9f3a").count(),
+        1,
+        "{second}"
+    );
+
+    core.clear_dynamic_context();
+    let after_clear = begin_turn_prompt(&mut core, "third", context);
+    assert_eq!(
+        after_clear.matches("unique_tool_repo_marker_9f3a").count(),
+        1,
+        "{after_clear}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dynamic_upload_after_work_instructions_is_not_swallowed_by_trailing_marker() {
+    let dir = tmp_dir("work_instruction_trailing_marker");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let context = format!(
+        "work_directory_instructions:\nThese instructions were loaded from files in the current working directory. Follow them while working in that directory.\n\n[BEGIN PROJECT INSTRUCTION file=\"AGENTS.md\" directory=\"/tmp/project\"]\n{STATIC_INSTRUCTION_MARKER}\n[END PROJECT INSTRUCTION file=\"AGENTS.md\"]\n\nuploaded files:\n{DYNAMIC_UPLOAD_MARKER}\n[END PROJECT INSTRUCTION file=\"uploaded.md\"]"
+    );
+
+    let first = begin_turn_prompt(&mut core, "first", &context);
+    assert_eq!(
+        first.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "the project instruction must be present: {first}"
+    );
+    assert_eq!(
+        first.matches(DYNAMIC_UPLOAD_MARKER).count(),
+        1,
+        "the uploaded file must be present: {first}"
+    );
+
+    let second = begin_turn_prompt(&mut core, "second", &context);
+    assert_eq!(
+        second.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "the project instruction must stay one-time: {second}"
+    );
+    assert_eq!(
+        second.matches(DYNAMIC_UPLOAD_MARKER).count(),
+        2,
+        "a trailing marker inside an uploaded file must not swallow the new dynamic context: {second}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn removed_static_context_is_not_resurrected_by_compaction() {
+    let dir = tmp_dir("static_runtime_removed");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    core.update_session_work_file(Some("/mem/sessions/static/Timem.md".to_string()));
+    let context = static_runtime_context();
+    let _ = begin_turn_prompt(&mut core, "first", &context);
+
+    // The Host explicitly removes the work file and sends only dynamic
+    // context. None of the previous static anchors may survive compaction.
+    core.update_session_work_file(None);
+    let next_context = format!("uploaded files:\n{DYNAMIC_UPLOAD_MARKER}");
+    let _ = begin_turn_prompt(&mut core, "second", &next_context);
+    core.set_response_protocol(crate::ResponseProtocolKind::Json);
+
+    let step = core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop removed static context","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    ));
+    let prompt = match step {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    for marker in [
+        STATIC_INSTRUCTION_MARKER,
+        STATIC_WORK_FILE_MARKER,
+        STATIC_TOOL_REPO_MARKER,
+        STATIC_WORKER_ROLE_MARKER,
+    ] {
+        assert!(
+            !prompt.contains(marker),
+            "removed static anchor {marker} was resurrected: {prompt}"
+        );
+    }
+    assert!(
+        !prompt.contains("/mem/sessions/static/Timem.md"),
+        "removed work-file path was resurrected: {prompt}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn session_work_file_pointer_path_parses_iterative_condense_copy() {
+    // The pointer line's path/body boundary is ". You SHOULD "; the
+    // iterative-condense copy (dfe2e87e) and the older occasional-update
+    // copy must both parse, or pointer dedup silently breaks.
+    let iterative = "Session work file: /mem/sessions/6lal8v/Timem.md. You SHOULD update/condense this file iteratively and keep only valid info, to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.";
+    assert_eq!(
+        crate::session_work_file_pointer_path(iterative),
+        Some("/mem/sessions/6lal8v/Timem.md")
+    );
+    let legacy = "Session work file: /mem/sessions/6lal8v/Timem.md. You SHOULD update this file occasionally to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.";
+    assert_eq!(
+        crate::session_work_file_pointer_path(legacy),
+        Some("/mem/sessions/6lal8v/Timem.md")
+    );
+}
+
+#[test]
+fn host_load_failure_marker_keeps_the_instruction_anchor_across_compaction() {
+    // Root cause of the lost CLAUDE.md/AGENTS.md: the Host omitted the block
+    // from a turn-start supporting context (transient read failure), which
+    // cleared the compaction anchor for the rest of a multi-hour turn. The
+    // marker tells Core "not a removal", so the last accepted block survives.
+    let dir = tmp_dir("instruction_anchor_marker");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let context = static_runtime_context();
+    let first = begin_turn_prompt(&mut core, "first", &context);
+    assert_eq!(first.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+
+    // The block is still visible from turn one, but the Host could not load
+    // it for turn two and says so explicitly.
+    let marker = crate::work_instructions_unavailable_note(
+        "read_work_instruction_failed:/p/CLAUDE.md: denied",
+    );
+    let second = begin_turn_prompt(&mut core, "second", &marker);
+    assert_eq!(
+        second.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "no duplicate: {second}"
+    );
+    assert!(
+        second.contains(crate::WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX),
+        "the load failure must be visible to the model: {second}"
+    );
+    core.set_response_protocol(crate::ResponseProtocolKind::Json);
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop old slices","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "compaction must re-inject the anchored block exactly once: {prompt}"
+    );
+
+    // A second compaction in the same turn keeps re-injecting it.
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop again","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "the second compaction must still carry the block: {prompt}"
+    );
+
+    // A later explicit removal (no block, no marker) still wins.
+    let third = begin_turn_prompt(&mut core, "third", "uploaded files: only");
+    assert_eq!(third.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+    assert!(!third.contains(crate::WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX));
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop removed","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert!(
+        !prompt.contains(STATIC_INSTRUCTION_MARKER),
+        "removed static context was resurrected: {prompt}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn partial_supplement_context_keeps_turn_start_anchors_across_compaction() {
+    let dir = tmp_dir("repro_partial_supplement");
+    let audit = dir.join("audit.json");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    core.update_session_work_file(Some("/mem/sessions/static/Timem.md".to_string()));
+    let context = static_runtime_context();
+    let first = begin_turn_prompt(&mut core, "first", &context);
+    assert_eq!(first.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+
+    // A mid-turn user supplement that only carries attachments (the Host's
+    // `uploaded_context + role_context`), like a screenshot sent while the
+    // model is working.
+    let step = core.append_user_supplements_with_context_and_audit(
+        [crate::UserSupplement::new(
+            "see the attached file",
+            Some(format!("uploaded files:\n{DYNAMIC_UPLOAD_MARKER}_2")),
+        )],
+        &audit,
+        "repro_partial",
+        "turn_1",
+    );
+    assert!(matches!(step, Some(CoreStep::NeedModel { .. })));
+    core.set_response_protocol(crate::ResponseProtocolKind::Json);
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop old slices","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "a partial supplement context must not clear the instruction anchor: {prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_TOOL_REPO_MARKER).count(),
+        1,
+        "a partial supplement context must not clear the tool-repo anchor: {prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_WORKER_ROLE_MARKER).count(),
+        1,
+        "the turn-start worker role must be re-injected after compaction: {prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_WORK_FILE_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    // The supplement's own text is ordinary history: a compaction that does
+    // not keep it may discard it, which is unrelated to the anchors.
+
+    // A supplement that names a role adds it for the rest of the turn without
+    // erasing the turn-start role.
+    let step = core.append_user_supplements_with_context_and_audit(
+        [crate::UserSupplement::new(
+            "spawn a reviewer",
+            Some(r#"TIMEM_WORKER_ROLE_CONTEXT: {"name":"Reviewer","description":"unique_second_role_marker_7c1d"}"#.to_string()),
+        )],
+        &audit,
+        "repro_partial",
+        "turn_1",
+    );
+    assert!(matches!(step, Some(CoreStep::NeedModel { .. })));
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop again","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(STATIC_WORKER_ROLE_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches("unique_second_role_marker_7c1d").count(),
+        1,
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt.matches(STATIC_INSTRUCTION_MARKER).count(),
+        1,
+        "{prompt}"
+    );
+
+    // The turn-start context is still authoritative: an explicit removal on
+    // the next turn clears every anchor again.
+    let next = begin_turn_prompt(&mut core, "second turn", "uploaded files: only");
+    assert_eq!(next.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+    let prompt = match core.apply_model_response(llm(
+        r#"{"context_compress":{"summary":"drop removed","keywords":"checkpoint keywords"}}"#,
+        3_000,
+        false,
+    )) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    for marker in [
+        STATIC_INSTRUCTION_MARKER,
+        STATIC_TOOL_REPO_MARKER,
+        STATIC_WORKER_ROLE_MARKER,
+    ] {
+        assert!(
+            !prompt.contains(marker),
+            "turn-start removal must still win: {prompt}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mid_turn_supplement_images_reach_the_model_anchored_to_their_own_user_block() {
+    // Regression (user feedback, session nkm3jo): a screenshot sent while the
+    // model was working never became an image part. The model only saw the
+    // filename in "uploaded files", called readfile on the jpg (rejected as
+    // binary) and fell back to OCR. The supplement's images must ride inside
+    // the user message that carries the supplement's text, on every later
+    // round, without touching the turn-start image anchor.
+    #[derive(Default)]
+    struct Round {
+        turn_anchor: Option<String>,
+        supplement_groups: Vec<(String, usize)>,
+        // text of every user message that carries an image part
+        image_message_texts: Vec<String>,
+    }
+    struct SupplementImageUi {
+        rounds: Vec<Round>,
+        delivered: bool,
+    }
+    impl TurnUi for SupplementImageUi {
+        fn on_model_api_request(
+            &mut self,
+            _round: u32,
+            request: &crate::ModelInteractionRequest,
+            api_payload: &serde_json::Value,
+        ) {
+            let messages = api_payload["messages"].as_array().expect("messages");
+            let image_message_texts = messages
+                .iter()
+                .filter(|message| {
+                    message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
+                })
+                .map(|message| {
+                    message["content"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|part| part["type"] == "text")
+                        .map(|part| part["text"].as_str().unwrap_or("").to_string())
+                        .collect::<String>()
+                })
+                .collect();
+            self.rounds.push(Round {
+                turn_anchor: request.images_delta_id.clone(),
+                supplement_groups: request
+                    .supplement_image_groups
+                    .iter()
+                    .map(|(delta, images)| (delta.clone(), images.len()))
+                    .collect(),
+                image_message_texts,
+            });
+        }
+        fn drain_user_supplements_with_context(&mut self) -> Vec<crate::UserSupplement> {
+            // The screenshot arrives after the first model request.
+            if !self.delivered && !self.rounds.is_empty() {
+                self.delivered = true;
+                return vec![crate::UserSupplement::new(
+                    "supplement-marker: look at this screenshot",
+                    Some("uploaded files:\n- shot.jpg (/tmp/shot.jpg)".to_string()),
+                )
+                .with_images(vec![
+                    crate::ModelImagePart::new("image/jpeg", "U1VQUA=="),
+                    crate::ModelImagePart::new("image/jpeg", "U1VQUDI="),
+                ])];
+            }
+            Vec::new()
+        }
+    }
+    struct ThreeRoundsModel {
+        prompts: Vec<String>,
+    }
+    impl ModelClient for ThreeRoundsModel {
+        fn call_model(
+            &mut self,
+            _config: &ModelServiceConfig,
+            prompt: &str,
+            _audit_file: &std::path::Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            let _ = _should_cancel;
+            self.prompts.push(prompt.to_string());
+            Ok(match self.prompts.len() {
+                1 | 2 => llm(
+                    r#"{"free_talk":"working","working_still_action":[{"run_bash":{"cmd":"printf one"}}]}"#,
+                    1_000,
+                    false,
+                ),
+                _ => llm(
+                    r#"{"status":"ALL_FINISHED","final_answer":"seen the mid-turn screenshot"}"#,
+                    1_200,
+                    false,
+                ),
+            })
+        }
+    }
+    let dir = tmp_dir("supplement_images_anchor");
+    let audit = dir.join("audit.json");
+    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let mut config = test_config();
+    let mut ui = SupplementImageUi {
+        rounds: Vec::new(),
+        delivered: false,
+    };
+    let mut model = ThreeRoundsModel {
+        prompts: Vec::new(),
+    };
+    let turn_images = vec![crate::ModelImagePart::new("image/png", "VFVSTg==")];
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "start with one screenshot",
+            session: "supplement_images_anchor",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &turn_images,
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.text, "seen the mid-turn screenshot");
+    assert!(ui.delivered, "the supplement must have been delivered");
+    assert!(ui.rounds.len() >= 3, "rounds: {}", ui.rounds.len());
+
+    // Round one: only the turn-start image, anchored to the turn's input.
+    let first = &ui.rounds[0];
+    assert!(first.turn_anchor.is_some());
+    assert!(first.supplement_groups.is_empty(), "no supplement yet");
+    assert_eq!(first.image_message_texts.len(), 1);
+    assert!(first.image_message_texts[0].contains("start with one screenshot"));
+
+    // Later rounds: the turn-start anchor is unchanged and the supplement's
+    // two images sit inside the message that carries the supplement text.
+    let anchor = first.turn_anchor.clone().unwrap();
+    for round in &ui.rounds[1..] {
+        assert_eq!(round.turn_anchor.as_deref(), Some(anchor.as_str()));
+        assert_eq!(round.supplement_groups.len(), 1, "one anchored group");
+        assert_eq!(round.supplement_groups[0].1, 2, "both supplement images");
+        assert_eq!(round.image_message_texts.len(), 2, "two image messages");
+        let supplement_text = round
+            .image_message_texts
+            .iter()
+            .find(|text| text.contains("supplement-marker"))
+            .expect("the supplement's own user message carries its images");
+        assert!(
+            supplement_text.contains("shot.jpg"),
+            "the upload listing rides in the same block: {supplement_text}"
+        );
+        assert!(
+            round
+                .image_message_texts
+                .iter()
+                .any(|text| text.contains("start with one screenshot")),
+            "the turn-start image keeps its own message"
+        );
+    }
+    // The anchored delta is the supplement's user delta, not the input delta.
+    let supplement_delta = &ui.rounds[1].supplement_groups[0].0;
+    assert_ne!(supplement_delta, &anchor);
+    let second_prompt = &model.prompts[1];
+    let open = format!("[BEGIN DELTA delta_id: {supplement_delta}]");
+    let pos = second_prompt
+        .find(&open)
+        .unwrap_or_else(|| panic!("supplement delta must exist: {second_prompt}"));
+    assert!(second_prompt[pos..].contains("supplement-marker"));
+
+    let _ = fs::remove_dir_all(dir);
 }

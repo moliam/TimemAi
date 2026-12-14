@@ -129,6 +129,32 @@ fn parses_context_compress_keep_and_offload_fields() {
 }
 
 #[test]
+fn parses_context_compress_keep_attachments_without_touching_delta_ids() {
+    // Image attachments are addressed by their own id namespace; they must
+    // never leak into the delta-id validation (keep/offload/delta_ids).
+    let env = parse_envelope(
+        r#"{"context_compress":{"keep":["pd_a"],"keep_attachments":["img_1a2b3c4d","img_1a2b3c4d"],"summary":"state","keywords":"checkpoint keywords"}}"#,
+        &caps(),
+    );
+    assert!(env.repair_issue.is_none(), "{:?}", env.repair_issue);
+    assert_eq!(env.context_compresses.len(), 1);
+    // The inline suite keeps the model's list verbatim (same as `keep`);
+    // duplicates are harmless: the decision is a set membership test.
+    assert_eq!(
+        env.context_compresses[0].keep_attachments,
+        vec!["img_1a2b3c4d", "img_1a2b3c4d"]
+    );
+    assert_eq!(env.context_compresses[0].keep_delta_ids, vec!["pd_a"]);
+    assert_eq!(env.context_compresses[0].delta_ids, vec!["pd_a"]);
+    // Absent field: nothing kept (fail closed, every live image released).
+    let env = parse_envelope(
+        r#"{"context_compress":{"summary":"state","keywords":"checkpoint keywords"}}"#,
+        &caps(),
+    );
+    assert!(env.context_compresses[0].keep_attachments.is_empty());
+}
+
+#[test]
 fn rejects_all_unknown_context_compress_fields_uniformly() {
     for field in ["discard", "throw", "remove"] {
         let raw = format!(
@@ -274,10 +300,10 @@ fn diverse_confusing_json_responses_keep_strict_execution_boundary() {
             vec!["memmgr"],
         ),
         (
-            "polling bash action",
+            "while-loop bash action",
             json!({
                 "free_talk": "waiting",
-                "working_still_action": {"run_bash": {"loop_cmd": "test -f /tmp/timem_marker", "interval_ms": 1000, "loop_timeout_ms": 15000, "once_timeout_ms": 5000}}
+                "working_still_action": {"run_bash": {"cmd": "while [ ! -f /tmp/timem_marker ]; do sleep 1; done", "timeout_ms": 60000}}
             }),
             vec!["run_bash"],
         ),

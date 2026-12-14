@@ -1,23 +1,12 @@
 use super::*;
 use crate::LongRunningCommandDecision;
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 struct NeverCancelRuntime;
 
 impl ActionRuntime for NeverCancelRuntime {
     fn should_cancel(&mut self) -> bool {
         false
-    }
-}
-
-struct ToggleCancelRuntime<'a> {
-    cancelled: &'a AtomicBool,
-}
-
-impl ActionRuntime for ToggleCancelRuntime<'_> {
-    fn should_cancel(&mut self) -> bool {
-        self.cancelled.swap(true, Ordering::Relaxed)
     }
 }
 
@@ -278,6 +267,7 @@ fn synthetic_managed_job(delivery: ShellJobDelivery) -> ManagedShellJob {
             crate::shell_exec::ShellJobManagerExitHooks::default(),
         )),
         process_job: None,
+        edits: None,
     }
 }
 
@@ -343,6 +333,7 @@ fn direct_completion_is_removed_from_the_manager_index() {
         "direct-call",
         false,
         &mut NeverCancelRuntime,
+        None,
     );
 
     assert_eq!(result.status, Some(0));
@@ -852,27 +843,6 @@ fn foreground_bash_preserves_stderr_only_and_empty_streams() {
 }
 
 #[test]
-fn polling_bash_preserves_last_stdout_and_stderr_evidence() {
-    let cwd = tmp_cwd("polling_split_streams");
-    let mut runtime = NeverCancelRuntime;
-    let outcome = execute_polling_bash_outcome(
-        "printf poll-out; printf poll-err >&2; exit 0",
-        &cwd,
-        10,
-        1000,
-        1000,
-        &mut runtime,
-    );
-
-    assert_eq!(outcome.status, ActionStatus::Completed);
-    let evidence = outcome.bash_result.expect("polling Bash evidence");
-    assert_eq!(evidence.stdout, "poll-out");
-    assert_eq!(evidence.stderr, "poll-err");
-    assert_eq!(evidence.exit_code, Some(0));
-    assert_eq!(evidence.signal, None);
-}
-
-#[test]
 fn run_bash_action_results_do_not_repeat_command_text() {
     let command = "printf unique_command_marker";
     let completed = BashCommandOutput {
@@ -1062,13 +1032,10 @@ fn successful_run_bash_status_is_independent_of_output_words() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
 
@@ -1094,13 +1061,10 @@ fn normal_run_bash_rejects_long_sleep_commands() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -1111,7 +1075,7 @@ fn normal_run_bash_rejects_long_sleep_commands() {
                 "{}",
                 outcome.text
             );
-            assert!(outcome.text.contains("interval_ms"));
+            assert!(outcome.text.contains("while"));
             let evidence = outcome
                 .bash_result
                 .expect("rejected run_bash must retain structured evidence");
@@ -1138,13 +1102,10 @@ fn sleep_scan_treats_heredoc_and_quoted_text_as_data() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -1159,13 +1120,10 @@ fn sleep_scan_treats_heredoc_and_quoted_text_as_data() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match rejected {
@@ -1189,13 +1147,10 @@ fn normal_run_bash_allows_short_sleep_commands() {
         &cwd,
         false,
         3000,
-        None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -1209,225 +1164,29 @@ fn normal_run_bash_allows_short_sleep_commands() {
 }
 
 #[test]
-fn run_bash_poll_mode_finishes_when_command_exits_zero() {
-    let dir = tmp_memory_dir("poll_success");
-    let marker = dir.join("ready.flag");
-    let command = format!(
-        "test -f {} || (touch {}; exit 1)",
-        shell_quote_path(&marker),
-        shell_quote_path(&marker)
+fn run_bash_rejects_removed_loop_cmd_input_as_undefined_parameter() {
+    let registry = crate::CapabilityRegistry::builtin_for_host(
+        crate::CapabilityHostProfile::with_local_command_execution(),
     );
-    let mut runtime = NeverCancelRuntime;
-    let outcome = execute_polling_bash_outcome(&command, &dir, 1000, 5000, 1000, &mut runtime);
-    assert_eq!(outcome.status, ActionStatus::Completed);
-    assert!(
-        outcome.text.contains("Action result: run_bash"),
-        "{}",
-        outcome.text
-    );
-    assert!(
-        outcome.text.contains("Polling state: finished"),
-        "{}",
-        outcome.text
-    );
-    assert!(outcome.text.contains("Attempts: 2"), "{}", outcome.text);
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn run_bash_poll_mode_times_out_when_command_stays_nonzero() {
-    let mut runtime = NeverCancelRuntime;
-    let cwd = tmp_cwd("poll_timeout");
-    let outcome = execute_polling_bash_outcome(
-        "printf waiting; exit 7",
-        &cwd,
-        1000,
-        1100,
-        1000,
-        &mut runtime,
-    );
-    assert_eq!(outcome.status, ActionStatus::Timeout);
-    assert!(
-        outcome.text.contains("Polling state: timeout"),
-        "{}",
-        outcome.text
-    );
-    assert!(
-        outcome.text.contains("Last loop_cmd exit code: 7"),
-        "{}",
-        outcome.text
-    );
-    assert!(outcome.text.contains("waiting"), "{}", outcome.text);
-    assert!(
-        outcome.text.contains(
-            "exit_code is from the last loop_cmd execution; polling does not know the waited task's own exit code"
-        ),
-        "{}",
-        outcome.text
-    );
-    let evidence = outcome
-        .bash_result
-        .expect("timed-out polling must retain structured evidence");
-    assert_eq!(evidence.exit_code, Some(7));
-}
-
-#[test]
-fn run_bash_poll_mode_can_be_cancelled_during_wait() {
-    let cancelled = AtomicBool::new(false);
-    let mut runtime = ToggleCancelRuntime {
-        cancelled: &cancelled,
-    };
-    let cwd = tmp_cwd("poll_cancel");
-    let outcome = execute_polling_bash_outcome("exit 1", &cwd, 1000, 10_000, 1000, &mut runtime);
-    assert_eq!(outcome.status, ActionStatus::Cancelled);
-    assert!(
-        outcome.text.contains("Polling state: cancelled"),
-        "{}",
-        outcome.text
-    );
-    let evidence = outcome
-        .bash_result
-        .expect("cancelled polling must retain structured evidence");
-    assert_eq!(evidence.error_type.as_deref(), Some("Cancelled"));
-    assert_eq!(evidence.pid, None);
-}
-
-#[test]
-fn run_bash_poll_mode_requests_user_approval_in_ask_mode() {
-    let store = ShellJobManager::new(&tmp_memory_dir("poll_approval"));
-    let cwd = tmp_cwd("poll_approval");
-    let result = execute_run_bash(
-        "test -f /tmp/timem_poll_marker",
-        &cwd,
-        false,
-        5000,
-        Some(1000),
-        1000,
-        BashApprovalMode::Ask,
-        &store,
-        "session_a",
-        "turn_a",
-        false,
-        &mut NeverCancelRuntime,
-    );
-    match result {
-        ActionExecution::NeedsApproval(pending) => {
-            assert_eq!(pending.request.action, "run_bash");
-            assert_eq!(pending.request.risk, "local_command_execution");
-        }
-        other => panic!("expected run_bash approval request, got {other:?}"),
+    let error = registry
+        .validate_action_input("run_bash", &serde_json::json!({"loop_cmd": "test -f done"}))
+        .unwrap_err();
+    assert_eq!(error, "input.loop_cmd_unsupported; allowed keys: background, cmd, command, edit, tail_out, timeout_ms");
+    // The removed repeat/until/interval_ms contract is rejected the same way.
+    for removed in ["repeat", "interval_ms", "until"] {
+        let error = registry
+            .validate_action_input(
+                "run_bash",
+                &serde_json::json!({ "cmd": "true", removed: 1 }),
+            )
+            .unwrap_err();
+        assert!(
+            error.starts_with(&format!("input.{removed}_unsupported")),
+            "{removed}: {error}"
+        );
     }
 }
 
-#[test]
-fn run_bash_polling_requires_loop_cmd_and_interval_pair() {
-    let store = ShellJobManager::new(&tmp_memory_dir("poll_pairing"));
-    let cwd = tmp_cwd("poll_pairing");
-    let cmd_with_interval = execute_run_bash(
-        "test -f /tmp/timem_poll_marker",
-        &cwd,
-        false,
-        5000,
-        Some(1000),
-        1000,
-        BashApprovalMode::Approve,
-        &store,
-        "session_a",
-        "turn_a",
-        true,
-        &mut NeverCancelRuntime,
-    );
-    match cmd_with_interval {
-        ActionExecution::Completed(outcome) => {
-            assert_eq!(outcome.status, ActionStatus::Failed);
-            assert!(
-                outcome
-                    .text
-                    .contains("interval_ms is only valid with loop_cmd"),
-                "{}",
-                outcome.text
-            );
-        }
-        other => panic!("expected pairing error, got {other:?}"),
-    }
-
-    let loop_without_interval = execute_run_bash(
-        "test -f /tmp/timem_poll_marker",
-        &cwd,
-        false,
-        5000,
-        None,
-        1000,
-        BashApprovalMode::Approve,
-        &store,
-        "session_a",
-        "turn_a",
-        false,
-        &mut NeverCancelRuntime,
-    );
-    match loop_without_interval {
-        ActionExecution::Completed(outcome) => {
-            assert_eq!(outcome.status, ActionStatus::Failed);
-            assert!(
-                outcome.text.contains("loop_cmd needs interval_ms"),
-                "{}",
-                outcome.text
-            );
-        }
-        other => panic!("expected pairing error, got {other:?}"),
-    }
-}
-
-#[test]
-fn polling_bash_waits_until_async_file_appears() {
-    let dir = tmp_memory_dir("poll_async_file");
-    let flag = dir.join("done.flag");
-    let flag_path = shell_quote_path(&flag);
-    let mut runtime = NeverCancelRuntime;
-    let _ = fs::remove_file(&flag);
-    let mut child = Command::new(crate::os::BASH_EXECUTABLE)
-        .arg("-lc")
-        .arg(format!("sleep 0.3; touch {flag_path}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn delayed flag creator");
-
-    let started = Instant::now();
-    let outcome = execute_polling_bash_outcome(
-        &format!("test -f {flag_path}"),
-        &dir,
-        100,
-        2000,
-        1000,
-        &mut runtime,
-    );
-    let elapsed = started.elapsed();
-
-    assert_eq!(outcome.status, ActionStatus::Completed);
-    assert!(
-        outcome.text.contains("Polling state: finished"),
-        "{}",
-        outcome.text
-    );
-    assert!(
-        outcome.text.contains("Success condition: exit code 0"),
-        "{}",
-        outcome.text
-    );
-    assert!(
-        elapsed >= Duration::from_millis(200),
-        "poll should wait for asynchronous file creation, elapsed={elapsed:?}\n{}",
-        outcome.text
-    );
-    assert!(
-        elapsed < Duration::from_millis(1500),
-        "poll should return soon after condition succeeds, elapsed={elapsed:?}\n{}",
-        outcome.text
-    );
-    let _ = child.wait();
-}
 #[test]
 fn background_job_reports_pid_and_running_list_until_exit() {
     let dir = tmp_memory_dir("background_job");
@@ -1810,6 +1569,7 @@ fn managed_shell_job_pid_is_a_distinct_runtime_child_process_group() {
         "managed-turn",
         "test_call",
         false,
+        crate::file_edits::EditContext::default(),
     );
     let evidence = started.bash_result.expect("managed child evidence");
     let pid = evidence.pid.expect("managed child pid");
@@ -1894,6 +1654,18 @@ fn shell_lifecycle_validation_ignores_heredoc_body_content() {
         false
     )
     .is_ok());
+    // POSIX allows blanks between `<<`/`<<-` and the delimiter word; the
+    // body stays data and its `&` must not reach the background detector.
+    assert!(validate_bash_lifecycle(
+        "cat > /tmp/t.py << 'EOF'\ns = &format!(\"{stamp}\")\nsetsid & sleep 30\nEOF\necho done",
+        false
+    )
+    .is_ok());
+    assert!(validate_bash_lifecycle(
+        "cat <<- 'EOF'\n\tdata with & and setsid\n\tEOF\necho ok",
+        false
+    )
+    .is_ok());
     // A real background launch after a heredoc is still rejected.
     assert_eq!(
         validate_bash_lifecycle("cat <<'EOF'\nbody\nEOF\nsleep 30 &", false),
@@ -1975,13 +1747,10 @@ fn completed_job_waits_for_its_owned_setsid_descendant() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     let ActionExecution::Completed(outcome) = result else {
@@ -2069,6 +1838,7 @@ fn supervisor_waits_for_managed_process_group_after_launcher_exits() {
         "group-turn",
         "group-call",
         false,
+        crate::file_edits::EditContext::default(),
     );
     let pid = started
         .bash_result
@@ -2156,13 +1926,10 @@ fn run_bash_blocks_dangerous_delete_before_spawning_or_approval() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         BashApprovalMode::Ask,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -2185,37 +1952,6 @@ fn run_bash_blocks_dangerous_delete_before_spawning_or_approval() {
 }
 
 #[test]
-fn run_bash_blocks_dangerous_polling_loop_command() {
-    let store = ShellJobManager::new(&tmp_memory_dir("dangerous_poll_guard"));
-    let cwd = tmp_cwd("dangerous_poll_guard");
-    let result = execute_run_bash(
-        "rm -rf $(printf '')/*",
-        &cwd,
-        false,
-        5000,
-        Some(1000),
-        1000,
-        BashApprovalMode::Approve,
-        &store,
-        "session_a",
-        "turn_a",
-        false,
-        &mut NeverCancelRuntime,
-    );
-    match result {
-        ActionExecution::Completed(outcome) => {
-            assert_eq!(outcome.status, ActionStatus::Failed);
-            assert!(
-                outcome.text.contains("blocked by Timem safety policy"),
-                "{}",
-                outcome.text
-            );
-        }
-        other => panic!("expected safety block, got {other:?}"),
-    }
-}
-
-#[test]
 fn approved_bash_rechecks_safety_before_execution() {
     let store = ShellJobManager::new(&tmp_memory_dir("approved_dangerous_guard"));
     let cwd = tmp_cwd("approved_dangerous_guard");
@@ -2233,11 +1969,8 @@ fn approved_bash_rechecks_safety_before_execution() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         "session_a",
         "turn_a",
-        true,
         &request,
         &store,
         &mut NeverCancelRuntime,
@@ -2270,13 +2003,10 @@ fn run_bash_allows_safe_tmp_delete() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
-        true,
         &mut NeverCancelRuntime,
     );
     match result {
@@ -2353,15 +2083,12 @@ fn foreground_run_bash_preserves_raw_output_and_tail_policy_for_the_gate() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         Vec::new(),
         BashApprovalMode::Approve,
         &store,
         "session_tail",
         "turn_tail",
         "test_call",
-        true,
         true,
         &mut NeverCancelRuntime,
     );
@@ -2384,33 +2111,6 @@ fn foreground_run_bash_preserves_raw_output_and_tail_policy_for_the_gate() {
 }
 
 #[test]
-fn polling_result_preserves_raw_output_for_the_gate() {
-    let cwd = tmp_cwd("polling_tail_out");
-    let command =
-        "printf BEGIN_MARKER; i=0; while [ $i -lt 33000 ]; do printf x; i=$((i+1)); done; printf END_MARKER; exit 0"
-            .to_string();
-    let outcome = execute_polling_bash_outcome_with_tail(
-        &command,
-        &cwd,
-        10,
-        5000,
-        5000,
-        true,
-        &mut NeverCancelRuntime,
-    );
-
-    assert_eq!(outcome.status, ActionStatus::Completed);
-    let last_output = outcome
-        .text
-        .split_once("Last output:\n")
-        .expect("polling result should contain a last-output section")
-        .1;
-    assert!(!last_output.contains("truncated"), "{last_output}");
-    assert!(last_output.contains("END_MARKER"), "{last_output}");
-    assert!(last_output.contains("BEGIN_MARKER"), "{last_output}");
-}
-
-#[test]
 fn background_tail_out_retains_bounded_tail_until_exit_refresh() {
     let dir = tmp_memory_dir("background_tail_out");
     let store = ShellJobManager::new(&dir);
@@ -2425,6 +2125,7 @@ fn background_tail_out_retains_bounded_tail_until_exit_refresh() {
         "turn_tail_background",
         "test_call",
         true,
+        crate::file_edits::EditContext::default(),
     );
     assert_eq!(started.status, ActionStatus::BackgroundRunning);
 
@@ -2467,15 +2168,12 @@ fn approval_pending_action_preserves_tail_out() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         Vec::new(),
         BashApprovalMode::Ask,
         &store,
         "session_approval_tail",
         "turn_approval_tail",
         "test_call",
-        true,
         true,
         &mut NeverCancelRuntime,
     );
@@ -2500,15 +2198,12 @@ fn edited_files_declaration_reaches_outcome_and_pending_approval() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         edited.clone(),
         BashApprovalMode::Approve,
         &store,
         "session_edited",
         "turn_edited",
         "test_call",
-        true,
         false,
         &mut NeverCancelRuntime,
     );
@@ -2524,15 +2219,12 @@ fn edited_files_declaration_reaches_outcome_and_pending_approval() {
         &cwd,
         false,
         5000,
-        None,
-        5000,
         edited,
         BashApprovalMode::Ask,
         &store,
         "session_edited",
         "turn_edited",
         "test_call",
-        true,
         false,
         &mut NeverCancelRuntime,
     );
@@ -2565,7 +2257,8 @@ fn exit_listener_fires_once_with_terminal_update_for_background_jobs() {
     store.spawn_background("printf hi", &dir, "listener_sess", "turn_l");
     let (running, updates) = store.consume_completed_for_session("listener_sess");
     // Race: consume may run before or after exit; retry until finished.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Throttled CI runners can delay the exit bookkeeping well past 10s.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut updates = updates;
     let mut running = running;
     while updates.is_empty() && deadline > std::time::Instant::now() {
@@ -2854,6 +2547,33 @@ fn incomplete_capture_preserves_launcher_exit_without_reporting_success() {
     assert_eq!(event.payload["capture_error"], "output_capture_incomplete");
 }
 
+#[test]
+fn background_exit_topic_carries_file_edit_evidence() {
+    // A default context serializes as an empty edits array. It still proves
+    // the background exit path computes evidence and forwards it to topic
+    // payloads; populated contexts are covered by the direct execution test.
+    let finished = FinishedShellJob {
+        completion_sequence: 1,
+        finished_at_ms: now_ms(),
+        status: "0".to_string(),
+        capture_error: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        stdout_truncation: None,
+        stderr_truncation: None,
+        output: String::new(),
+    };
+    let mut job = synthetic_managed_job(ShellJobDelivery::Background);
+    job.edits = Some(crate::file_edits::EditContext::default());
+    let update = job.exit_update(&finished);
+    assert!(
+        update.edits.is_some(),
+        "background update must retain edits"
+    );
+    let event = crate::running_shell_job_exit_topic_event(&update);
+    assert_eq!(event.payload["edits"], serde_json::json!([]));
+}
+
 #[cfg(unix)]
 #[test]
 fn background_spawn_rejects_when_job_cap_is_reached() {
@@ -2877,4 +2597,547 @@ fn background_spawn_rejects_when_job_cap_is_reached() {
     );
     drop(manager);
     let _ = fs::remove_dir_all(&memory_dir);
+}
+
+#[test]
+fn command_alias_resolution_prefers_the_only_value() {
+    assert_eq!(resolve_regular_command("", "pwd").unwrap(), "pwd");
+    assert_eq!(resolve_regular_command("pwd", "").unwrap(), "pwd");
+    assert_eq!(resolve_regular_command("pwd", "pwd").unwrap(), "pwd");
+    assert!(resolve_regular_command("", "").unwrap().is_empty());
+}
+
+#[test]
+fn command_alias_rejects_different_values() {
+    let error = resolve_regular_command("pwd", "ls").unwrap_err();
+    assert!(error.contains("both cmd and command"), "{error}");
+}
+
+#[test]
+fn run_bash_accepts_command_as_cmd_alias() {
+    let memory_dir = tmp_memory_dir("run_bash_command_alias");
+    let mut core = AgentCore::new(
+        "static prompt\n{{RESPONSE_PROTOCOL_SECTION}}\n{{TOOL_CATALOG}}\n",
+        crate::CoreProfile {
+            model: "test".to_string(),
+        },
+        memory_dir,
+    );
+    core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
+        crate::capability::CapabilityHostProfile::with_local_command_execution(),
+    ));
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let action = ParsedAction {
+        action: "run_bash".to_string(),
+        name: None,
+        call_id: "command_alias".to_string(),
+        raw_input: serde_json::json!({"command": "printf command_alias_ok"}),
+    };
+    let ActionExecution::Completed(outcome) =
+        execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime)
+    else {
+        panic!("approve mode should execute directly");
+    };
+    let evidence = outcome.bash_result.expect("structured shell evidence");
+    assert!(
+        evidence.stdout.contains("command_alias_ok"),
+        "{}",
+        evidence.stdout
+    );
+}
+
+#[test]
+fn run_bash_rejects_conflicting_cmd_and_command() {
+    let memory_dir = tmp_memory_dir("run_bash_command_alias_conflict");
+    let mut core = AgentCore::new(
+        "static prompt\n{{RESPONSE_PROTOCOL_SECTION}}\n{{TOOL_CATALOG}}\n",
+        crate::CoreProfile {
+            model: "test".to_string(),
+        },
+        memory_dir,
+    );
+    core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
+        crate::capability::CapabilityHostProfile::with_local_command_execution(),
+    ));
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let action = ParsedAction {
+        action: "run_bash".to_string(),
+        name: None,
+        call_id: "command_alias_conflict".to_string(),
+        raw_input: serde_json::json!({"cmd": "printf one", "command": "printf two"}),
+    };
+    let ActionExecution::Completed(outcome) =
+        execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime)
+    else {
+        panic!("approve mode should return an invalid-input outcome, not approval");
+    };
+    assert_eq!(outcome.status, ActionStatus::Failed);
+    assert!(
+        outcome.text.contains("both cmd and command"),
+        "{}",
+        outcome.text
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bash_attaches_file_edit_evidence_for_declared_paths() {
+    let store = ShellJobManager::new(&tmp_memory_dir("edit_evidence"));
+    let cwd = tmp_cwd("edit_evidence");
+    let existing = cwd.join("modified.txt");
+    fs::write(&existing, "one\ntwo\n").expect("seed file");
+    let outcome = match execute_run_bash_with_tail(
+        "printf 'one\\nCHANGED\\n' > modified.txt; printf 'new\\n' > created.txt",
+        &cwd,
+        false,
+        5000,
+        vec!["modified.txt".to_string(), "created.txt".to_string()],
+        BashApprovalMode::Approve,
+        &store,
+        "session_edits",
+        "turn_edits",
+        "call_edits",
+        true,
+        &mut NeverCancelRuntime,
+    ) {
+        ActionExecution::Completed(outcome) => outcome,
+        other => panic!("approve mode should execute directly, got {other:?}"),
+    };
+    let evidence = outcome.edits.expect("edit evidence");
+    assert_eq!(evidence.edits.len(), 2);
+    let modified = &evidence.edits[0];
+    assert_eq!(modified.path, "modified.txt");
+    assert_eq!(modified.op, crate::file_edits::FileEditOp::Modified);
+    assert_eq!((modified.added_lines, modified.removed_lines), (1, 1));
+    let diff = modified.diff.as_deref().expect("modified diff");
+    assert!(diff.contains("--- a/modified.txt\n+++ b/modified.txt\n"));
+    assert!(diff.contains("+CHANGED\n"));
+    let created = &evidence.edits[1];
+    assert_eq!(created.op, crate::file_edits::FileEditOp::Created);
+    assert_eq!((created.added_lines, created.removed_lines), (1, 0));
+    assert!(created
+        .diff
+        .as_deref()
+        .expect("created diff")
+        .contains("--- /dev/null\n+++ b/created.txt\n"));
+    assert!(outcome
+        .text
+        .contains("edited_files: modified.txt, created.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bash_validation_failure_does_not_attach_edit_evidence() {
+    let store = ShellJobManager::new(&tmp_memory_dir("edit_evidence_invalid"));
+    let cwd = tmp_cwd("edit_evidence_invalid");
+    let outcome = match execute_run_bash_with_tail(
+        "",
+        &cwd,
+        false,
+        5000,
+        vec!["whatever.txt".to_string()],
+        BashApprovalMode::Approve,
+        &store,
+        "session_edits_invalid",
+        "turn_edits_invalid",
+        "call_edits_invalid",
+        true,
+        &mut NeverCancelRuntime,
+    ) {
+        ActionExecution::Completed(outcome) => outcome,
+        other => panic!("expected completed outcome, got {other:?}"),
+    };
+    assert!(outcome.edits.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bash_empty_stringified_edit_array_is_not_a_path() {
+    // edit: "[]" means "no edits". The e2e wiring must not turn the
+    // stringified empty array into a path named "[]": no edited_files
+    // line, no edit evidence, no ledger registration.
+    let memory_dir = tmp_memory_dir("run_bash_empty_edit_array");
+    let mut core = AgentCore::new(
+        "static prompt\n{{RESPONSE_PROTOCOL_SECTION}}\n{{TOOL_CATALOG}}\n",
+        crate::CoreProfile {
+            model: "test".to_string(),
+        },
+        memory_dir,
+    );
+    core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
+        crate::capability::CapabilityHostProfile::with_local_command_execution(),
+    ));
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let action = ParsedAction {
+        action: "run_bash".to_string(),
+        name: None,
+        call_id: "empty_edit_array".to_string(),
+        raw_input: serde_json::json!({"command": "printf empty_edit_guard", "edit": "[]"}),
+    };
+    let ActionExecution::Completed(outcome) =
+        execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime)
+    else {
+        panic!("approve mode should execute directly");
+    };
+    assert_eq!(outcome.status, ActionStatus::Completed);
+    assert!(outcome.edits.is_none());
+    assert!(!outcome.text.contains("edited_files"), "{}", outcome.text);
+    assert!(!outcome.text.contains("[]"), "{}", outcome.text);
+}
+
+// ---------- 结果预览（仅观察瞬时窗口）：预算与发射契约 ----------
+
+#[derive(Default)]
+struct PreviewCaptureRuntime {
+    previews: Vec<String>,
+    events: Vec<crate::host::CoreTopicEvent>,
+}
+
+impl ActionRuntime for PreviewCaptureRuntime {
+    fn should_cancel(&mut self) -> bool {
+        false
+    }
+
+    fn on_core_topic_events(&mut self, events: &[crate::host::CoreTopicEvent]) {
+        self.events.extend(events.iter().cloned());
+    }
+
+    fn report_running_output(&mut self, preview: &str) -> bool {
+        self.previews.push(preview.to_string());
+        true
+    }
+}
+
+#[test]
+fn tail_preview_bounds_lines_and_bytes_with_ellipsis_marker() {
+    // 短输出：原样保留，无省略标记。
+    let short = crate::retain_tail_preview("alpha\nbeta", 16, 4096);
+    assert_eq!(short, "alpha\nbeta");
+    // 空输入：空串（不产生预览事件）。
+    assert_eq!(crate::retain_tail_preview("   \n", 16, 4096), "");
+    // 超过 16 行：省略行 + 最后 16 行。
+    let long = (1..=30)
+        .map(|index| format!("row-{index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bounded = crate::retain_tail_preview(&long, 16, 4096);
+    let lines: Vec<&str> = bounded.lines().collect();
+    assert_eq!(lines.len(), 17);
+    assert_eq!(lines[0], "\u{2026}");
+    assert_eq!(lines[1], "row-15");
+    assert_eq!(lines[16], "row-30");
+    // 单行超长：按字节截断（UTF-8 安全），保留尾部。
+    let huge = "x".repeat(9_000);
+    let capped = crate::retain_tail_preview(&huge, 16, 4_096);
+    assert!(capped.len() <= 4_096 + 4);
+    assert!(capped.starts_with('\u{2026}'));
+    assert!(capped.ends_with(&huge[huge.len() - 4_096..]));
+}
+
+#[test]
+fn tool_output_preview_text_combines_payload_fields() {
+    // stdout+stderr 依序合并。
+    let combined = serde_json::json!({
+        "stdout": "out-1",
+        "stderr": "err-1",
+    });
+    assert_eq!(
+        crate::tool_output_preview_text(&combined).as_deref(),
+        Some("out-1\nerr-1")
+    );
+    // content 回退。
+    let content = serde_json::json!({ "content": "file body" });
+    assert_eq!(
+        crate::tool_output_preview_text(&content).as_deref(),
+        Some("file body")
+    );
+    // 空结果：None。
+    assert!(crate::tool_output_preview_text(&serde_json::json!({})).is_none());
+    assert!(crate::tool_output_preview_text(&serde_json::json!({
+        "stdout": "   ",
+    }))
+    .is_none());
+}
+
+#[derive(Default, Clone)]
+struct BridgeCaptureRuntime {
+    events: std::rc::Rc<std::cell::RefCell<Vec<crate::host::CoreTopicEvent>>>,
+}
+
+impl ActionRuntime for BridgeCaptureRuntime {
+    fn should_cancel(&mut self) -> bool {
+        false
+    }
+
+    fn on_core_topic_events(&mut self, events: &[crate::host::CoreTopicEvent]) {
+        self.events.borrow_mut().extend(events.iter().cloned());
+    }
+}
+
+fn captured_events(
+    runtime: &BridgeCaptureRuntime,
+) -> std::cell::Ref<'_, Vec<crate::host::CoreTopicEvent>> {
+    runtime.events.borrow()
+}
+
+#[test]
+fn running_output_bridge_projects_throttled_authoritative_events() {
+    let inner = BridgeCaptureRuntime::default();
+    let mut target = inner.clone();
+    let mut bridge = crate::RunningOutputBridge::new(&mut target, "sess-1", "run_bash", "call-7")
+        .with_min_interval(Duration::ZERO);
+    // 首个快照立即投影，事件形状：core.action / event=output / action_id / tail。
+    // 注意：捕获 Ref 必须在下次投影前释放（同一 Rc 的 borrow_mut 会冲突）。
+    assert!(bridge.report_running_output("tail-1"));
+    {
+        let events = captured_events(&inner);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.topic.name, "core.action");
+        assert_eq!(event.topic.attributes["event"], "output");
+        assert_eq!(event.payload["action_id"], "call-7");
+        assert_eq!(event.payload["tool_output_preview"], "tail-1");
+    }
+    // 相同 tail：抑制（保持流式状态）。
+    assert!(bridge.report_running_output("tail-1"));
+    {
+        assert_eq!(captured_events(&inner).len(), 1);
+    }
+    // 空 tail：忽略但不断流。
+    assert!(bridge.report_running_output(""));
+    {
+        assert_eq!(captured_events(&inner).len(), 1);
+    }
+    // 硬上限 240：超出后返回 false（executor 停止快照）。
+    for index in 2..=240 {
+        assert!(bridge.report_running_output(&format!("tail-{index}")));
+    }
+    {
+        assert_eq!(captured_events(&inner).len(), 240);
+    }
+    assert!(!bridge.report_running_output("tail-241"));
+    {
+        assert_eq!(captured_events(&inner).len(), 240);
+    }
+}
+
+#[test]
+fn running_output_bridge_suppresses_changed_text_inside_window() {
+    let inner = BridgeCaptureRuntime::default();
+    let mut target = inner.clone();
+    let mut bridge = crate::RunningOutputBridge::new(&mut target, "s", "run_bash", "c")
+        .with_min_interval(Duration::from_secs(3600));
+    assert!(bridge.report_running_output("first"));
+    assert_eq!(captured_events(&inner).len(), 1);
+    // 窗口内变化文本：仍被抑制。
+    assert!(bridge.report_running_output("second"));
+    assert_eq!(captured_events(&inner).len(), 1);
+}
+
+#[cfg(unix)]
+fn run_bash_with_preview_runtime(
+    command: &str,
+    extra: serde_json::Value,
+    call_id: &str,
+) -> (crate::ActionOutcome, PreviewCaptureRuntime) {
+    let memory_dir = tmp_memory_dir("result_preview");
+    let mut core = AgentCore::new(
+        "static prompt\n{{RESPONSE_PROTOCOL_SECTION}}\n{{TOOL_CATALOG}}\n",
+        crate::CoreProfile {
+            model: "test".to_string(),
+        },
+        &memory_dir,
+    );
+    core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
+        crate::capability::CapabilityHostProfile::with_local_command_execution(),
+    ));
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let mut raw_input = serde_json::json!({ "cmd": command, "timeout_ms": 12_000 });
+    if let serde_json::Value::Object(map) = extra {
+        for (key, value) in map {
+            raw_input[key.as_str()] = value;
+        }
+    }
+    let action = ParsedAction {
+        action: "run_bash".to_string(),
+        name: None,
+        call_id: call_id.to_string(),
+        raw_input,
+    };
+    let mut runtime = PreviewCaptureRuntime::default();
+    let ActionExecution::Completed(outcome) =
+        execute_run_bash_action(&mut core, &action, &mut runtime)
+    else {
+        panic!("approve mode should execute directly");
+    };
+    let _ = fs::remove_dir_all(memory_dir);
+    (outcome, runtime)
+}
+
+#[test]
+#[cfg(unix)]
+fn quick_command_projects_no_live_preview_but_finish_tail() {
+    // 快速结束（<3s 暖机）：无运行中预览事件。
+    let (outcome, runtime) =
+        run_bash_with_preview_runtime("echo quick-marker", serde_json::json!({}), "quick-1");
+    assert!(runtime.previews.is_empty());
+    let evidence = outcome.bash_result.expect("shell evidence");
+    assert!(evidence.stdout.contains("quick-marker"));
+    // finish 预览可由 tool_output_preview_text 从结构化证据导出。
+    let tool_output = serde_json::json!({
+        "stdout": evidence.stdout.trim_end(),
+    });
+    assert_eq!(
+        crate::tool_output_preview_text(&tool_output).as_deref(),
+        Some("quick-marker")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn long_running_command_streams_bounded_live_previews() {
+    // 长前台命令：暖机后出现运行中预览，且有界（≤16 行 / ≤4KiB）。
+    let (outcome, runtime) = run_bash_with_preview_runtime(
+        "echo early-tail; sleep 4; echo late-tail",
+        serde_json::json!({}),
+        "long-1",
+    );
+    assert!(!runtime.previews.is_empty());
+    for preview in &runtime.previews {
+        assert!(preview.lines().count() <= 17); // 可能带省略行
+        assert!(preview.len() <= 4_096 + 4);
+    }
+    assert!(runtime
+        .previews
+        .iter()
+        .any(|text| text.contains("early-tail")));
+    let evidence = outcome.bash_result.expect("shell evidence");
+    assert!(evidence.stdout.contains("late-tail"));
+}
+
+#[test]
+#[cfg(unix)]
+fn long_output_finish_preview_keeps_tail_with_ellipsis() {
+    // 很长的输出（30 行）：finish 预览 = 省略行 + 最后 16 行。
+    let script = "for i in $(seq 1 30); do echo row-$i; done; sleep 4";
+    let (outcome, runtime) = run_bash_with_preview_runtime(script, serde_json::json!({}), "long-2");
+    let evidence = outcome.bash_result.expect("shell evidence");
+    let tool_output = serde_json::json!({
+        "stdout": evidence.stdout.trim_end(),
+    });
+    let preview = crate::tool_output_preview_text(&tool_output).expect("tail preview");
+    let lines: Vec<&str> = preview.lines().collect();
+    assert_eq!(lines.len(), 17);
+    assert_eq!(lines[0], "\u{2026}");
+    assert_eq!(lines[1], "row-15");
+    assert_eq!(lines[16], "row-30");
+    // 运行中预览同样出现（sleep 4 > 暖机 3s）。
+    assert!(!runtime.previews.is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn stderr_only_command_projects_stderr_tail() {
+    // 仅 stderr：预览来自 stderr。
+    let (outcome, runtime) = run_bash_with_preview_runtime(
+        "echo error-marker >&2; sleep 4",
+        serde_json::json!({}),
+        "err-1",
+    );
+    assert!(runtime
+        .previews
+        .iter()
+        .any(|text| text.contains("error-marker")));
+    let evidence = outcome.bash_result.expect("shell evidence");
+    assert!(evidence.stderr.contains("error-marker"));
+}
+
+fn last_turn_edits(runtime: &PreviewCaptureRuntime) -> Vec<serde_json::Value> {
+    runtime
+        .events
+        .iter()
+        .filter_map(|event| event.payload.get("turn_edits").cloned())
+        .next_back()
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_else(|| panic!("no turn_edits payload captured"))
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bash_ships_ledger_turn_edits_alongside_per_call_edits() {
+    // 端到端：run_bash 的 edit 声明登记进轮级维护表，完成的 finish 事件同时
+    // 携带 per-call `edits` 与基线→终态的 `turn_edits`；文件轮内新建又删除时，
+    // 净结果为空数组（权威地清空总结）而不是误导性的「新建」。
+    let memory_dir = tmp_memory_dir("turn_edits_e2e");
+    let cwd = tmp_cwd("turn_edits_e2e");
+    let mut core = AgentCore::new(
+        "static prompt\n{{RESPONSE_PROTOCOL_SECTION}}\n{{TOOL_CATALOG}}\n",
+        crate::CoreProfile {
+            model: "test".to_string(),
+        },
+        &memory_dir,
+    );
+    core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
+        crate::capability::CapabilityHostProfile::with_local_command_execution(),
+    ));
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    core.change_prompt_cwd(cwd.to_string_lossy().as_ref())
+        .expect("set cwd");
+    // 轮循环在执行动作前设置当前 turn id；维护表按它判重与重置。
+    core.current_action_turn_id = Some("turn-e2e".to_string());
+
+    let action = |cmd: &str, edits: &[&str], call: &str| ParsedAction {
+        action: "run_bash".to_string(),
+        name: None,
+        call_id: call.to_string(),
+        raw_input: serde_json::json!({
+            "cmd": cmd,
+            "timeout_ms": 12_000,
+            "edit": edits,
+        }),
+    };
+    let mut runtime = PreviewCaptureRuntime::default();
+
+    let ActionExecution::Completed(outcome) = core.execute_action(
+        action("printf 'a\\nb\\n' > gen.txt", &["gen.txt"], "call-1"),
+        &mut runtime,
+    ) else {
+        panic!("call-1 should complete directly in approve mode");
+    };
+    assert!(outcome.edits.is_some(), "per-call evidence stays");
+    let rows = last_turn_edits(&runtime);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["path"], "gen.txt");
+    assert_eq!(rows[0]["op"], "created");
+    assert_eq!(rows[0]["added_lines"], 2);
+
+    // 轮内删除：净结果清空。
+    let ActionExecution::Completed(_) =
+        core.execute_action(action("rm gen.txt", &["gen.txt"], "call-2"), &mut runtime)
+    else {
+        panic!("call-2 should complete directly in approve mode");
+    };
+    let rows = last_turn_edits(&runtime);
+    assert!(
+        rows.is_empty(),
+        "created-then-deleted must net out to no row: {rows:?}"
+    );
+
+    // 轮次推进后维护表重置：下一轮重新按首触登记。
+    core.current_action_turn_id = Some("turn-2".to_string());
+    let ActionExecution::Completed(outcome) = core.execute_action(
+        action("printf 'fresh\\n' > gen.txt", &["gen.txt"], "call-3"),
+        &mut runtime,
+    ) else {
+        panic!("call-3 should complete directly in approve mode");
+    };
+    assert!(outcome.edits.is_some());
+    let rows = last_turn_edits(&runtime);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["op"], "created");
+    // 新一轮的基线是「命令执行前」的状态（文件已被删除）：重建后整文件 1 行。
+    assert_eq!(rows[0]["added_lines"], 1);
+
+    let _ = fs::remove_dir_all(memory_dir);
+    let _ = fs::remove_dir_all(cwd);
 }

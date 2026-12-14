@@ -6,7 +6,7 @@ fn openai_preserves_the_original_schema_exactly() {
     let schema = json!({
         "type": "object",
         "properties": {"cmd": {"type": "string"}},
-        "oneOf": [{"required": ["cmd"]}, {"required": ["loop_cmd"]}],
+        "oneOf": [{"required": ["cmd"]}, {"required": ["repeat"]}],
         "allOf": [{"if": {"required": ["cmd"]}, "then": {"required": ["timeout_ms"]}}],
         "additionalProperties": false
     });
@@ -26,7 +26,7 @@ fn anthropic_bedrock_removes_only_unsupported_root_composition() {
             "selector": {"oneOf": [{"type": "string"}, {"type": "number"}]}
         },
         "required": ["selector"],
-        "oneOf": [{"required": ["cmd"]}, {"required": ["loop_cmd"]}],
+        "oneOf": [{"required": ["cmd"]}, {"required": ["repeat"]}],
         "allOf": [{"if": {"required": ["cmd"]}, "then": {"required": ["timeout_ms"]}}],
         "additionalProperties": false
     });

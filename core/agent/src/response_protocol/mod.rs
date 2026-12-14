@@ -67,24 +67,18 @@ impl PromptBoundarySpec {
         format!("## {}", self.runtime_role)
     }
 
-    pub fn assistant_heading_line(&self, id: &str) -> String {
-        format!("## {}", id)
-    }
-
     pub fn uses_xml_role_elements(self) -> bool {
         self.role_boundary == PromptRoleBoundary::XmlElement
     }
 
-    pub fn render_role_open(self, role: &str, assistant_id: Option<&str>) -> String {
+    pub fn render_role_open(self, role: &str) -> String {
         match self.role_boundary {
-            PromptRoleBoundary::MarkdownHeading => {
-                format!("## {}", assistant_id.unwrap_or(role))
-            }
+            PromptRoleBoundary::MarkdownHeading => format!("## {role}"),
             PromptRoleBoundary::XmlElement => format!("<{role}>"),
         }
     }
 
-    pub fn render_role_close(self, role: &str, _assistant_id: Option<&str>) -> Option<String> {
+    pub fn render_role_close(self, role: &str) -> Option<String> {
         match self.role_boundary {
             PromptRoleBoundary::MarkdownHeading => None,
             PromptRoleBoundary::XmlElement => Some(format!("</{role}>")),
@@ -493,6 +487,9 @@ impl ParsedEnvelope {
 pub struct ParsedContextCompress {
     pub call_id: String,
     pub keep_delta_ids: Vec<String>,
+    /// Attachment ids (`img_...`) the model still needs on the wire after the
+    /// compaction. Every live image not listed here is released.
+    pub keep_attachments: Vec<String>,
     pub offload_delta_ids: Vec<String>,
     pub delta_ids: Vec<String>,
     pub slice_ids: Vec<String>,
@@ -565,9 +562,9 @@ pub fn json_string_list(value: &Value) -> Vec<String> {
             // Models sometimes stringify the whole array (edit: "[\"/a/b.py\"]");
             // parse it as JSON first so brackets never leak into item text.
             if let Ok(items) = serde_json::from_str::<Vec<String>>(text) {
-                if !items.is_empty() {
-                    return items;
-                }
+                // A parsed JSON array is authoritative even when empty:
+                // edit: "[]" means "no edits", never a path named "[]".
+                return items;
             }
             text.split(',')
                 .map(str::trim)

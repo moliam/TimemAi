@@ -54,14 +54,50 @@ export function runBashEditPresentation(
   input: unknown,
 ): RunBashEditPresentation | undefined {
   if (action !== "run_bash" || !record(input)) return;
-  const edit = input.edit;
-  const paths = typeof edit === "string"
-    ? [edit]
-    : Array.isArray(edit) && edit.every(path => typeof path === "string")
-      ? edit
-      : undefined;
+  const paths = normalizeEditPaths(input.edit);
   if (!paths || paths.length === 0 || paths.some(path => !path.trim())) return;
   return { paths: paths.map(path => path.trim()) };
+}
+
+// The model sometimes stringify-declares the whole array (edit: "[]") or
+// passes a single bare path. Parse the same shapes the runtime's
+// json_string_list accepts, so a degenerate empty form never renders the call
+// as an edit command with a path literally named "[]".
+function normalizeEditPaths(edit: unknown): string[] | undefined {
+  const raw = typeof edit === "string"
+    ? parseStringifiedEditPaths(edit)
+    : Array.isArray(edit) && edit.every((item) => typeof item === "string")
+      ? edit.map((item) => item.trim())
+      : undefined;
+  if (!raw) return undefined;
+  // 用户反馈：遍历下来没有真实、可定位的文件，就当作空——不渲染 edit、
+  // 不把调用当成 edit 命令。展示层无法访问文件系统，用可定位形态近似：
+  // 绝对路径、~、./ ../、含分隔符，或带扩展名的相对路径。
+  const locatable = raw.filter(isLocatablePathShape);
+  return locatable.length > 0 ? locatable : undefined;
+}
+
+function parseStringifiedEditPaths(text: string): string[] | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      if (!parsed.every((item) => typeof item === "string")) return undefined;
+      return parsed.map((item) => item.trim());
+    }
+  } catch {
+    // Plain path text, not JSON.
+  }
+  return [trimmed];
+}
+
+function isLocatablePathShape(path: string): boolean {
+  if (!path) return false;
+  return /^(?:[A-Za-z]:[\\/]|~(?:\/|\b)|\.{1,2}\/)/.test(path)
+    || path.includes("/")
+    || path.includes("\\")
+    || /\.[^./\\]+(?:$|[\\/])/.test(path);
 }
 
 
@@ -106,53 +142,87 @@ export function isMemorySearch(action: string, input: unknown): boolean {
 export type TimerPresentation =
   | { kind: "new_once"; name?: string; prompt: string; afterMs?: number; at?: string }
   | { kind: "new_repeat"; name?: string; prompt: string; intervalMs: number; afterMs?: number; at?: string }
+  | { kind: "new_trigger"; name?: string; prompt: string; triggerEvent: "session_idle" | "after_compression" }
   | { kind: "delete"; name: string };
 
-const TIMER_KNOWN = new Set(["op", "prompt", "name", "mode", "after_ms", "at", "interval_ms"]);
+const TIMER_AFTER_KEYS = new Set(["prompt", "name", "delay_ms", "at"]);
+const TIMER_EVERY_KEYS = new Set(["prompt", "name", "interval_ms"]);
+const TIMER_ON_KEYS = new Set(["prompt", "name", "event"]);
+const TIMER_CANCEL_KEYS = new Set(["name"]);
+
+function timerName(input: Record<string, unknown>): string | undefined | null {
+  if (input.name === undefined || input.name === "") return undefined;
+  if (typeof input.name !== "string" || !input.name.trim()) return null;
+  return input.name.trim();
+}
+
+function timerPrompt(input: Record<string, unknown>): string | undefined {
+  return typeof input.prompt === "string" && input.prompt.trim()
+    ? input.prompt
+    : undefined;
+}
+
+function timerMs(value: unknown, min: number): number | undefined | null {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value)
+    || value < min || value > 3.2e12) return null;
+  return value;
+}
+
+function timerAt(value: unknown): string | undefined | null {
+  if (value === undefined || value === "") return undefined;
+  return typeof value === "string" && !Number.isNaN(new Date(value).getTime())
+    ? value
+    : null;
+}
+
+function knownKeys(input: Record<string, unknown>, allowed: Set<string>): boolean {
+  return Object.keys(input).every(key => allowed.has(key));
+}
 
 export function timerPresentation(
   action: string,
   input: unknown,
 ): TimerPresentation | undefined {
-  if (action !== "timer" || !record(input) || typeof input.op !== "string") return;
-  if (Object.keys(input).some(key => !TIMER_KNOWN.has(key))) return;
-  const name =
-    typeof input.name === "string" && input.name.trim() ? input.name.trim()
-    : undefined;
-  if (input.name !== undefined && name === undefined) return;
-  if (input.prompt !== undefined && (typeof input.prompt !== "string" || !input.prompt.trim())) return;
-  const parseMs = (value: unknown, min: number):
-    { valid: true; ms?: number } | { valid: false } => {
-    if (value === undefined) return { valid: true };
-    if (typeof value !== "number" || !Number.isSafeInteger(value)
-      || value < min || value > 3.2e12) return { valid: false };
-    return { valid: true, ms: value };
-  };
-  const after = parseMs(input.after_ms, 0);
-  if (!after.valid) return;
-  const interval = parseMs(input.interval_ms, 1);
-  if (!interval.valid) return;
-  const afterMs = after.ms;
-  const intervalMs = interval.ms;
-  const at =
-    input.at === undefined ? undefined
-    : typeof input.at === "string" && !Number.isNaN(new Date(input.at).getTime()) ? input.at
-    : undefined;
-  if (input.at !== undefined && at === undefined) return;
-  if (input.op === "del") {
-    if (!name || input.prompt !== undefined || input.mode !== undefined
-      || afterMs !== undefined || at !== undefined || intervalMs !== undefined) return;
+  if (!record(input)) return;
+  const name = timerName(input);
+  if (name === null) return;
+
+  if (action === "timer_cancel") {
+    if (!knownKeys(input, TIMER_CANCEL_KEYS) || name === undefined) return;
     return { kind: "delete", name };
   }
-  if (input.op !== "new" || !input.prompt) return;
-  if ((afterMs === undefined) === (at === undefined)) return; // exactly one
-  const mode = input.mode === undefined ? "once" : input.mode;
-  if (mode === "once") {
-    if (intervalMs !== undefined) return;
-    return { kind: "new_once", name, prompt: input.prompt, afterMs, at };
+
+  if (action === "timer_after") {
+    if (!knownKeys(input, TIMER_AFTER_KEYS)) return;
+    const prompt = timerPrompt(input);
+    if (!prompt) return;
+    const afterMs = timerMs(input.delay_ms, 1);
+    const at = timerAt(input.at);
+    if (afterMs === null || at === null) return;
+    if ((afterMs === undefined) === (at === undefined)) return; // exactly one
+    return { kind: "new_once", name, prompt, afterMs, at };
   }
-  if (mode !== "repeat" || intervalMs === undefined) return;
-  return { kind: "new_repeat", name, prompt: input.prompt, intervalMs, afterMs, at };
+
+  if (action === "timer_every") {
+    if (!knownKeys(input, TIMER_EVERY_KEYS)) return;
+    const prompt = timerPrompt(input);
+    if (!prompt) return;
+    const intervalMs = timerMs(input.interval_ms, 1);
+    if (intervalMs === undefined || intervalMs === null) return;
+    return { kind: "new_repeat", name, prompt, intervalMs };
+  }
+
+  if (action === "timer_on") {
+    if (!knownKeys(input, TIMER_ON_KEYS)) return;
+    const prompt = timerPrompt(input);
+    if (!prompt) return;
+    const triggerEvent = input.event;
+    if (triggerEvent !== "session_idle" && triggerEvent !== "after_compression") return;
+    return { kind: "new_trigger", name, prompt, triggerEvent };
+  }
+
+  return;
 }
 
 export function isTimerActivityInput(action: string, input: unknown): boolean {
@@ -247,4 +317,134 @@ export function mailboxPresentation(
     return { kind: "list" };
   }
   return;
+}
+
+export type FileEditOp = "created" | "modified" | "deleted" | "unchanged" | "skipped";
+export type FileEditPresentation = {
+  path: string;
+  op: FileEditOp;
+  diff: string | null;
+  added_lines: number;
+  removed_lines: number;
+  truncated: boolean;
+  skip_reason: string | null;
+  /** Size at capture time; the only evidence a non-text edit can show. */
+  size_bytes?: number | null;
+};
+export type FileEditsPresentation = FileEditPresentation[];
+
+const FILE_EDIT_OPS = new Set<FileEditOp>([
+  "created",
+  "modified",
+  "deleted",
+  "unchanged",
+  "skipped",
+]);
+const FILE_EDIT_SKIP_REASONS = new Set([
+  "binary",
+  "directory",
+  "too_large",
+  "missing",
+  "unreadable",
+  "not_captured",
+  "budget_exhausted",
+]);
+// Cards that show no human-actionable change stay out of the panel: a no-op
+// write ("unchanged") and the legacy "skipped" marker, which the runtime no
+// longer emits (every real capture now carries created/modified/deleted plus a
+// kind tag such as Binary or 文件夹).
+const MAX_FILE_EDIT_ENTRIES = 16;
+// The runtime clamps each file diff to 1 MiB; allow the truncation marker and
+// UTF-16 length rounding without rejecting the whole edit list.
+const MAX_FILE_EDIT_DIFF_CHARS = 1_100_000;
+
+// Parses the runtime-provided `edits` array from the core.action finish
+// payload. Strict all-or-nothing: any malformed entry rejects the whole
+// payload so the generic fallback never shows half-trusted diff data.
+export function fileEditsPresentation(
+  value: unknown,
+  options?: { maxEntries?: number },
+): FileEditsPresentation | undefined {
+  const maxEntries = options?.maxEntries ?? MAX_FILE_EDIT_ENTRIES;
+  if (!Array.isArray(value) || value.length === 0 || value.length > maxEntries) return;
+  const edits: FileEditsPresentation = [];
+  for (const item of value) {
+    if (!record(item)) return;
+    if (typeof item.path !== "string" || !item.path.trim() || item.path.length > 512) return;
+    if (typeof item.op !== "string" || !FILE_EDIT_OPS.has(item.op as FileEditOp)) return;
+    if (item.diff !== null && typeof item.diff !== "string") return;
+    if (typeof item.diff === "string" && item.diff.length > MAX_FILE_EDIT_DIFF_CHARS) return;
+    const added = item.added_lines;
+    if (typeof added !== "number" || !Number.isSafeInteger(added) || added < 0 || added > 1_000_000) return;
+    const removed = item.removed_lines;
+    if (typeof removed !== "number" || !Number.isSafeInteger(removed) || removed < 0 || removed > 1_000_000) return;
+    if (typeof item.truncated !== "boolean") return;
+    if (item.skip_reason !== null
+      && (typeof item.skip_reason !== "string" || !FILE_EDIT_SKIP_REASONS.has(item.skip_reason))) return;
+    if (item.size_bytes !== undefined
+      && item.size_bytes !== null
+      && (typeof item.size_bytes !== "number" || !Number.isSafeInteger(item.size_bytes) || item.size_bytes < 0)) return;
+    if (Object.keys(item).some(key => !["path", "op", "diff", "added_lines", "removed_lines", "truncated", "skip_reason", "size_bytes"].includes(key))) return;
+    if (item.op === "unchanged" || item.op === "skipped") continue;
+    edits.push({
+      path: item.path,
+      op: item.op as FileEditOp,
+      diff: item.diff,
+      added_lines: added,
+      removed_lines: removed,
+      truncated: item.truncated,
+      skip_reason: item.skip_reason,
+      ...(typeof item.size_bytes === "number" ? { size_bytes: item.size_bytes } : {}),
+    });
+  }
+  return edits;
+}
+
+export type DiffRowKind = "hunk" | "meta" | "add" | "del" | "ctx";
+export type DiffRow = {
+  kind: DiffRowKind;
+  oldNo?: number;
+  newNo?: number;
+  text: string;
+};
+
+// Parses bounded unified diff text (as produced by the runtime) into table
+// rows. Line numbers follow the standard 1-based numbering with 0 starts for
+// empty ranges; unknown lines degrade to dimmed meta rows.
+export function parseDiffRows(diff: string): DiffRow[] {
+  const rows: DiffRow[] = [];
+  let oldNo = 0;
+  let newNo = 0;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("@@")) {
+      const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (match) {
+        oldNo = Number(match[1]);
+        newNo = Number(match[3]);
+        rows.push({ kind: "hunk", text: line });
+        continue;
+      }
+      rows.push({ kind: "meta", text: line });
+      continue;
+    }
+    if (line.startsWith("--- ") || line.startsWith("+++ ") || line.startsWith("\\ ")) {
+      rows.push({ kind: "meta", text: line });
+      continue;
+    }
+    if (line.startsWith("+")) {
+      rows.push({ kind: "add", newNo: newNo++, text: line.slice(1) });
+      continue;
+    }
+    if (line.startsWith("-")) {
+      rows.push({ kind: "del", oldNo: oldNo++, text: line.slice(1) });
+      continue;
+    }
+    if (line.startsWith(" ")) {
+      rows.push({ kind: "ctx", oldNo: oldNo++, newNo: newNo++, text: line.slice(1) });
+      continue;
+    }
+    if (line === "") continue;
+    rows.push({ kind: "meta", text: line });
+  }
+  return rows;
 }

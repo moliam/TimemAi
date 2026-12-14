@@ -35,6 +35,7 @@ async function waitFor(check, message, timeout = 10000) {
 }
 
 const now = Date.now();
+const queuedTimerDeadlineMs = now + 180_000;
 const timers = () => [
   {
     timer_id: "timer-u1", name: "每日提醒",
@@ -74,7 +75,20 @@ const session = () => ({
   history_before_cursor: null, history_has_more: false,
   active_turn_id: null, cancelling_turn_id: null, pending_turn_id: null,
   message_queue: {
-    revision: 0, items: [], auto_send_enabled: true,
+    revision: 1,
+    items: [{
+      command_id: "timer_fire_queued",
+      enqueue_seq: 0,
+      payload: {
+        turn_id: "web_turn_timer_queued",
+        created_at_ms: now,
+        text: "[timer:每日提醒] 排队中的定时提醒",
+        attachments: [],
+        worker_roles: [],
+        dispatch_deadline_ms: queuedTimerDeadlineMs,
+      },
+    }],
+    auto_send_enabled: true,
     continuation: { state: "awaiting_normal_completion" },
     dispatching_command_id: null,
   },
@@ -198,10 +212,13 @@ async function startHost() {
             timer_id: `timer-created-${authoritativeTimers.length}`,
             name: command.name || `timer${authoritativeTimers.length}`,
             prompt: command.prompt, mode: command.mode || "once",
+            trigger: command.trigger ?? null,
             after_ms: command.after_ms ?? null, at: command.at ?? null,
             interval_ms: command.interval_ms ?? null, created_by: "user",
             created_at_ms: Date.now(), enabled: true,
-            next_fire_ms: Date.now() + (command.after_ms ?? 60000),
+            next_fire_ms: command.mode === "trigger"
+              ? Number.MAX_SAFE_INTEGER
+              : Date.now() + (command.after_ms ?? 60000),
             last_fired_ms: null,
           },
         ];
@@ -237,7 +254,7 @@ async function startBrowser(url) {
   const profile = await mkdtemp(join(tmpdir(), "timem-timer-ui-"));
   const child = spawn(chrome, [
     "--remote-debugging-port=0", `--user-data-dir=${profile}`,
-    "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
+    "--headless=new", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",  "--no-sandbox", "--disable-dev-shm-usage",
     "--lang=zh-CN", "--accept-lang=zh-CN",
     "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-component-update", "--disable-sync",
@@ -316,6 +333,45 @@ async function main() {
   const lastCommand = (type) => [...host.commands].reverse().find((c) => c.type === type);
   try {
     await waitFor(() => exists(".timer-header-button"), "timer header button missing");
+
+    // A queued timer row keeps the host's alarm identity, shows the timer
+    // name, strips the raw wire prefix from its body, and keeps a live
+    // countdown to the queue-wait deadline.
+    await waitFor(() => exists(".queued-message-timer"), "queued timer badge missing");
+    const queuedTimer = await browser.evaluate(`(() => {
+      const badge = document.querySelector('.queued-message-timer');
+      const countdown = badge?.querySelector('.queued-message-timer-countdown');
+      return {
+        name: badge?.querySelector('.queued-message-timer-name')?.textContent ?? "",
+        countdown: countdown?.getAttribute('aria-label') ?? "",
+        body: document.querySelector('.queued-message-preview p')?.textContent ?? "",
+        icon: Boolean(badge?.querySelector('.queued-message-timer-icon svg')),
+      };
+    })()`);
+    assert(queuedTimer.icon, "queued timer alarm logo missing");
+    assert(queuedTimer.name === "每日提醒", `queued timer name missing: ${JSON.stringify(queuedTimer)}`);
+    assert(queuedTimer.countdown.length > 0, `queued timer countdown missing: ${JSON.stringify(queuedTimer)}`);
+    assert(queuedTimer.body.includes("排队中的定时提醒"), `queued timer body missing: ${JSON.stringify(queuedTimer)}`);
+    assert(!queuedTimer.body.includes("[timer:"), `queued timer body leaked the raw prefix: ${JSON.stringify(queuedTimer)}`);
+    await waitFor(async () => {
+      const next = await browser.evaluate(
+        `document.querySelector('.queued-message-timer-countdown')?.getAttribute('aria-label')`,
+      );
+      return Boolean(next) && next !== queuedTimer.countdown;
+    }, "queued timer countdown did not advance");
+    // The collapsed one-line queue summary keeps the same timer identity.
+    await click(`document.querySelector('.queued-message-panel-toggle')?.click()`);
+    await waitFor(() => exists(".queued-message-summary .queued-message-timer"), "collapsed queued timer badge missing");
+    assert(
+      await browser.evaluate(`document.querySelector('.queued-message-summary .queued-message-timer-name')?.textContent === '每日提醒'`),
+      "collapsed queued timer name missing",
+    );
+    assert(
+      await browser.evaluate(`Boolean(document.querySelector('.queued-message-summary .queued-message-timer-countdown')?.getAttribute('aria-label'))`),
+      "collapsed queued timer countdown missing",
+    );
+    await click(`document.querySelector('.queued-message-panel-toggle')?.click()`);
+    await waitFor(() => exists(".queued-message-items .queued-message-timer"), "expanded queued timer badge missing");
     // Indicator: wait for the hello snapshot to hydrate the session, then the
     // count badge and highlight must appear for active timers.
     await waitFor(
@@ -463,6 +519,13 @@ async function main() {
       (await browser.evaluate(`document.querySelector('.timer-create-form label')?.textContent`)).includes("工作内容"),
       "work assignment label missing",
     );
+    assert(
+      await browser.evaluate(`(() => {
+        const box = document.querySelector('.timer-create-form input[type=checkbox]');
+        return Boolean(box) && box.checked === true;
+      })()`),
+      "agent-change permission must default to checked",
+    );
 
     // Create form validation: prompt required, delay required.
     assert(
@@ -556,12 +619,69 @@ async function main() {
     assert(repeatCreated.mode === "repeat" && repeatCreated.interval_ms === 900000,
       `repeat interval_ms wrong: ${JSON.stringify(repeatCreated)}`);
 
+    // Event-driven trigger mode: calendar fields collapse to an event select,
+    // and the command carries the event instead of a schedule.
+    await click(`document.querySelector('.timer-create-toggle').click()`);
+    await waitFor(() => exists(".timer-create-form"), "form must reopen for trigger mode");
+    await browser.evaluate(
+      `document.querySelector('.timer-create-form select').value = 'trigger';
+       document.querySelector('.timer-create-form select').dispatchEvent(new Event('change', { bubbles: true }));`,
+    );
+    await waitFor(() => browser.evaluate(
+      `[...document.querySelectorAll('.timer-create-form label')].some((node) => node.textContent?.includes('触发事件'))`,
+    ), "trigger mode must reveal the event select");
+    assert(
+      await browser.evaluate(
+        `![...document.querySelectorAll('.timer-create-form label')].some((node) => node.textContent?.includes('重复间隔'))`,
+      ),
+      "trigger mode must hide the interval field",
+    );
+    assert(
+      await browser.evaluate(
+        `![...document.querySelectorAll('.timer-create-form label')].some((node) => node.textContent?.includes('首次触发'))`,
+      ),
+      "trigger mode must hide the first-fire select",
+    );
+    await setNativeValue(".timer-create-form textarea", "压缩后核对工作文件");
+    await browser.evaluate(
+      `(() => { const selects = [...document.querySelectorAll('.timer-create-form select')];
+        const el = selects.find((node) => node.value === 'session_idle');
+        el.value = 'after_compression';
+        el.dispatchEvent(new Event('change', { bubbles: true })); })()`,
+    );
+    await waitFor(() => browser.evaluate(
+      `document.querySelector('.timer-create-submit')?.disabled === false`,
+    ), "trigger form should be submittable once the event is picked");
+    await click(`document.querySelector('.timer-create-submit').click()`);
+    await waitFor(() => (lastCommand("timer_create")?.prompt === "压缩后核对工作文件"), "trigger create not sent");
+    const triggerCreated = lastCommand("timer_create");
+    assert(
+      triggerCreated.mode === "trigger" && triggerCreated.trigger === "after_compression"
+        && triggerCreated.after_ms === undefined && triggerCreated.at === undefined
+        && triggerCreated.interval_ms === undefined,
+      `trigger create payload wrong: ${JSON.stringify(triggerCreated)}`,
+    );
+    await waitFor(() => browser.evaluate(
+      `[...document.querySelectorAll('.timer-item')].some((node) => node.textContent?.includes('压缩后核对工作文件'))`,
+    ), "trigger timer item did not render");
+    // Clean up the trigger timer so the delete section below keeps its
+    // first-button assumptions.
+    browser.setDialogAccept(true);
+    await click(`[...document.querySelectorAll('.timer-delete')].pop().click()`);
+    await waitFor(() => browser.evaluate(
+      `![...document.querySelectorAll('.timer-item')].some((node) => node.textContent?.includes('压缩后核对工作文件'))`,
+    ), "trigger timer item not removed after confirmed delete");
+
     // Delete: wait for the repeat timer to render before sampling, so the
     // before/after comparison cannot race the timers_updated round-trip.
     const contains = (selector, text) => browser.evaluate(
       `[...document.querySelectorAll(${JSON.stringify(selector)})].some((node) => node.textContent?.includes(${JSON.stringify(text)}) === true)`,
     );
     await waitFor(() => contains(".timer-item", "循环巡检"), "repeat timer item did not render");
+    // timer_delete may already exist from the trigger-scenario cleanup above, so
+    // assertions here must use a count baseline instead of lastCommand().
+    const deleteCommandCount = () => [...host.commands].filter((c) => c.type === "timer_delete").length;
+    const deletesBefore = deleteCommandCount();
     const beforeDelete = await browser.evaluate(`document.querySelectorAll('.timer-item').length`);
     // Dismissing the confirm must not delete nor send any command.
     browser.setDialogAccept(false);
@@ -572,7 +692,7 @@ async function main() {
       await browser.evaluate(`document.querySelectorAll('.timer-item').length === ${beforeDelete}`),
       "dismissed confirm must keep the timer",
     );
-    assert(lastCommand("timer_delete") == null, "dismissed confirm must not send timer_delete");
+    assert(deleteCommandCount() === deletesBefore, "dismissed confirm must not send timer_delete");
     const dismissedMessage = browser.dialogs[dismissedDialogCount] ?? "";
     assert(dismissedMessage.includes("每日提醒"), `confirm dialog must name the timer: ${JSON.stringify(dismissedMessage)}`);
     // Accepting the confirm deletes the same timer.
@@ -582,7 +702,7 @@ async function main() {
     await waitFor(() => browser.evaluate(
       `document.querySelectorAll('.timer-item').length === ${beforeDelete - 1}`,
     ), "timer item not removed after confirmed delete");
-    assert(lastCommand("timer_delete") !== null, "timer_delete command not sent after confirm");
+    assert(deleteCommandCount() === deletesBefore + 1, "timer_delete command not sent after confirm");
     const dialogMessage = browser.dialogs[dialogCountBefore] ?? "";
     assert(dialogMessage.includes("每日提醒"), `confirm dialog must name the timer: ${JSON.stringify(dialogMessage)}`);
 
@@ -621,6 +741,11 @@ async function main() {
       assert(timerBg === expectedTimerBg,
         `timer entry must use the neutral system card: theme=${theme} expected=${expectedTimerBg} got=${timerBg}`);
       assert(bubbleBg !== timerBg, "bubble and timer tint must differ");
+      const queuedTimerBg = await browser.evaluate(
+        `getComputedStyle(document.querySelector('.queued-message-timer')).backgroundColor`,
+      );
+      assert(queuedTimerBg && queuedTimerBg !== "rgba(0, 0, 0, 0)",
+        `queued timer badge must tint: theme=${theme} background=${queuedTimerBg}`);
     }
 
     // Layout acceptance across themes and widths (panel + create form).
@@ -637,6 +762,29 @@ async function main() {
              }).length; })()`,
         );
         assert(overflow === 0, `timer panel controls overflow at ${theme}/${width}`);
+        const queueBounds = await browser.evaluate(`(() => {
+          const list = document.querySelector('.queued-message-list');
+          const badge = list?.querySelector('.queued-message-timer');
+          if (!list || !badge) return null;
+          const listRect = list.getBoundingClientRect();
+          const badgeRect = badge.getBoundingClientRect();
+          return {
+            viewport: innerWidth,
+            listLeft: listRect.left,
+            listRight: listRect.right,
+            badgeLeft: badgeRect.left,
+            badgeRight: badgeRect.right,
+          };
+        })()`);
+        assert(queueBounds, `queued timer row missing at ${theme}/${width}`);
+        assert(
+          queueBounds.listLeft >= -1 && queueBounds.listRight <= queueBounds.viewport + 1,
+          `queued message panel overflow at ${theme}/${width}: ${JSON.stringify(queueBounds)}`,
+        );
+        assert(
+          queueBounds.badgeLeft >= queueBounds.listLeft - 1 && queueBounds.badgeRight <= queueBounds.listRight + 1,
+          `queued timer badge overflow at ${theme}/${width}: ${JSON.stringify(queueBounds)}`,
+        );
         console.log(`timer panel acceptance: ${theme} ${width}px passed`);
       }
     }

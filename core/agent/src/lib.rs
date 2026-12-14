@@ -46,6 +46,8 @@ pub mod context_compress;
 pub mod context_policy;
 pub mod data_layout;
 pub mod executor;
+#[path = "../../../resources/capabilities/tools/file_edits.rs"]
+pub mod file_edits;
 pub mod host;
 pub mod interaction;
 #[path = "../../../resources/capabilities/tools/memmgr.rs"]
@@ -54,6 +56,7 @@ pub mod memmgr;
 pub mod memo;
 pub mod model_api;
 pub mod model_catalog;
+pub mod model_error;
 mod model_payload;
 pub mod model_requirements;
 pub mod model_service_config;
@@ -62,8 +65,16 @@ pub mod model_transport;
 pub mod negotiation;
 mod notification;
 pub mod reasoning;
-#[path = "../../../resources/capabilities/tools/timer.rs"]
-pub mod timer;
+#[path = "../../../resources/capabilities/tools/timer_after.rs"]
+pub mod timer_after;
+#[path = "../../../resources/capabilities/tools/timer_cancel.rs"]
+pub mod timer_cancel;
+#[path = "../../../resources/capabilities/tools/timer_every.rs"]
+pub mod timer_every;
+#[path = "../../../resources/capabilities/tools/timer_on.rs"]
+pub mod timer_on;
+#[path = "../../../resources/capabilities/tools/timer_shared.rs"]
+pub(crate) mod timer_shared;
 pub use timem_platform as os;
 pub mod profiler;
 pub mod prompt_cache;
@@ -136,6 +147,7 @@ pub use data_layout::{
     web_instance_registry_dir, web_instance_registry_dir_from_default_memory,
     workspace_config_file, RuntimeDataLayout, WebInstanceRegistryRecord,
 };
+pub use file_edits::{FileEditEntry, FileEditOp, FileEditsEvidence};
 pub use host::{
     capability_negotiation_topic_event, context_compress_requested_topic_event,
     context_compress_topic_event, core_initialized_topic_event,
@@ -162,10 +174,10 @@ pub use host::{
     DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT, USER_SUPPLEMENT_MODEL_DISPATCH_TIMEOUT,
 };
 pub use interaction::{
-    parse_parallel_tool_calls, parse_tool_call_mode, CapabilityProbeIdentity,
-    CapabilityProbeSource, InteractionConfig, InteractionProfile, ModelImagePart,
-    ModelInteractionRequest, NativeExchange, NativeToolCall, NativeToolChoice, NativeToolResult,
-    ParallelToolCalls, PersistedCapabilityProbe, ToolCallMode, ToolDefinition,
+    parse_parallel_tool_calls, parse_tool_call_mode, AssistantContinuation,
+    CapabilityProbeIdentity, CapabilityProbeSource, InteractionConfig, InteractionProfile,
+    ModelImagePart, ModelInteractionRequest, NativeExchange, NativeToolCall, NativeToolChoice,
+    NativeToolResult, ParallelToolCalls, PersistedCapabilityProbe, ToolCallMode, ToolDefinition,
     DEFAULT_MAX_TOOL_CALLS_PER_RESPONSE,
 };
 pub use model_api::{
@@ -257,12 +269,18 @@ pub use turn_state::{
     TurnProjectionOutcome, TurnToken,
 };
 pub use work_instructions::{
-    combine_additional_contexts, discover_work_instruction_files, load_work_instruction_context,
-    parse_work_instruction_mode, work_instruction_load_report, work_instruction_load_request,
-    work_instruction_mode_from_sources, WorkInstructionContext, WorkInstructionFile,
+    combine_additional_contexts, discover_work_instruction_candidates,
+    discover_work_instruction_files, load_work_instruction_context,
+    load_work_instruction_context_selected, parse_work_instruction_mode,
+    validate_work_instruction_selection, work_instruction_home_from_env,
+    work_instruction_load_report, work_instruction_load_report_selected,
+    work_instruction_load_request, work_instruction_load_request_selected,
+    work_instruction_mode_from_sources, work_instructions_unavailable_note,
+    WorkInstructionCandidate, WorkInstructionContext, WorkInstructionFile,
     WorkInstructionLoadMessage, WorkInstructionLoadMessageKind, WorkInstructionLoadMode,
     WorkInstructionLoadReport, WorkInstructionLoadRequest, WorkInstructionLoadStatus,
-    WORK_INSTRUCTION_FILENAMES,
+    WorkInstructionSource, WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX, WORK_INSTRUCTION_FILENAMES,
+    WORK_INSTRUCTION_FILE_CONTENT_LIMIT,
 };
 pub use workspace::{
     apply_workspace_command_to_path, load_workspace_dirs_from_path, normalize_workspace_dir,
@@ -397,6 +415,7 @@ fn role_for_prompt_type(prompt_type: &str, assistant_speaker_name: &str) -> Prom
         "llm_response"
         | "llm_response_raw_xml"
         | "llm_free_talk"
+        | "model_reasoning"
         | "context_compression_summary" => {
             PromptComponentRole::assistant(assistant_speaker_name.to_string())
         }
@@ -567,6 +586,12 @@ where
     }
 }
 
+/// User-created timers default to allowing agent-side deletion and
+/// modification; the creating user may opt out per timer.
+fn default_allow_agent_edit() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TimerSpec {
     pub timer_id: String,
@@ -588,6 +613,12 @@ pub struct TimerSpec {
     /// Refire period in milliseconds; present only for mode "repeat".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_ms: Option<u64>,
+    /// Event that fires a mode "trigger" timer: "session_idle" (a primary
+    /// turn ended through task_finished) or "after_compression" (the
+    /// session's primary context compression completed). Absent for the
+    /// time-based modes, which forbid it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
     /// Maximum minutes a fired prompt may wait in the session message queue
     /// before being dispatched immediately out of queue order. 0 (also the
     /// serde default): never queue — deliver at once; an active turn
@@ -599,6 +630,12 @@ pub struct TimerSpec {
     pub queue_timeout_minutes: u64,
     /// Who created the timer: "model" (timer tool) or "user" (interface).
     pub created_by: String,
+    /// Whether agent-initiated timer tools may delete or modify this timer.
+    /// User-created timers default to true; the user may turn it off at
+    /// creation time to make the timer read-only for the agent. Timers the
+    /// agent created itself always allow agent changes.
+    #[serde(default = "default_allow_agent_edit")]
+    pub allow_agent_edit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -701,8 +738,6 @@ pub(crate) enum PendingApprovedAction {
         command: String,
         background: bool,
         timeout_ms: i64,
-        interval_ms: Option<u64>,
-        once_timeout_ms: u64,
         session_id: String,
         turn_id: String,
         tool_call_id: String,
@@ -736,8 +771,6 @@ impl PendingApprovedAction {
                 command,
                 background,
                 timeout_ms,
-                interval_ms,
-                once_timeout_ms,
                 session_id,
                 turn_id,
                 tool_call_id,
@@ -748,9 +781,6 @@ impl PendingApprovedAction {
                 "cmd": command,
                 "background": background,
                 "timeout_ms": timeout_ms,
-                "interval_ms": interval_ms,
-                "loop_timeout_ms": if interval_ms.is_some() { Some(*timeout_ms) } else { None },
-                "once_timeout_ms": if interval_ms.is_some() { Some(*once_timeout_ms) } else { None },
                 "session_id": session_id,
                 "turn_id": turn_id,
                 "tool_call_id": tool_call_id,
@@ -1194,6 +1224,7 @@ pub(crate) struct ActionOutcome {
     pub readfile_result: Option<ReadfileResultEvidence>,
     pub memmgr_result: Option<MemmgrResultEvidence>,
     pub self_tool_result: Option<SelfToolResultEvidence>,
+    pub edits: Option<crate::file_edits::FileEditsEvidence>,
 }
 
 impl ActionOutcome {
@@ -1207,6 +1238,7 @@ impl ActionOutcome {
             readfile_result: None,
             memmgr_result: None,
             self_tool_result: None,
+            edits: None,
         }
     }
 
@@ -1244,6 +1276,11 @@ impl ActionOutcome {
         self_tool_result: SelfToolResultEvidence,
     ) -> Self {
         self.self_tool_result = Some(self_tool_result);
+        self
+    }
+
+    pub(crate) fn with_edits(mut self, edits: crate::file_edits::FileEditsEvidence) -> Self {
+        self.edits = Some(edits);
         self
     }
 
@@ -1350,6 +1387,69 @@ fn elapsed_thread_cpu(start: Option<Duration>) -> Option<Duration> {
     thread_cpu_time().and_then(|end| end.checked_sub(start?))
 }
 
+/// Live preview budgets for interface projections (read-only result boxes):
+/// at most the last [`TOOL_OUTPUT_PREVIEW_LINES`] lines, never more than
+/// [`TOOL_OUTPUT_PREVIEW_BYTES`] bytes, tail retention. The model-facing
+/// tool-result budget is completely separate and stays untouched.
+pub(crate) const TOOL_OUTPUT_PREVIEW_LINES: usize = 16;
+pub(crate) const TOOL_OUTPUT_PREVIEW_BYTES: usize = 4 * 1024;
+/// Minimum wall-clock spacing between live `core.action` "output" events.
+pub(crate) const OUTPUT_PREVIEW_MIN_INTERVAL: Duration = Duration::from_secs(3);
+/// Hard per-action cap on live output events so a task that keeps producing
+/// output cannot accumulate events without bound; the finish event still
+/// delivers the final tail afterwards.
+pub(crate) const OUTPUT_PREVIEW_MAX_EVENTS_PER_ACTION: u32 = 240;
+
+/// Tail-bounded preview text: at most `max_lines` lines within `max_bytes`
+/// bytes. A leading ellipsis line marks dropped content; it stays
+/// language-neutral so interfaces localize around it.
+pub(crate) fn retain_tail_preview(text: &str, max_lines: usize, max_bytes: usize) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let fragment =
+        tool_result_gate::retain_fragment(trimmed, max_bytes, tool_result_gate::Retention::Tail);
+    let all_lines: Vec<&str> = fragment.text.lines().collect();
+    let line_truncated = all_lines.len() > max_lines;
+    let mut body = if line_truncated {
+        all_lines[all_lines.len() - max_lines..].join("\n")
+    } else {
+        fragment.text.clone()
+    };
+    if fragment.truncated || line_truncated {
+        body = format!("\u{2026}\n{body}");
+    }
+    body
+}
+
+/// Combines a tool payload's own text fields (stdout+stderr, else content)
+/// into the bounded preview text; None when the result carries no text.
+pub(crate) fn tool_output_preview_text(tool_output: &Value) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(text) = tool_output.get("stdout").and_then(Value::as_str) {
+        parts.push(text);
+    }
+    if let Some(text) = tool_output.get("stderr").and_then(Value::as_str) {
+        parts.push(text);
+    }
+    if parts.is_empty() {
+        if let Some(text) = tool_output.get("content").and_then(Value::as_str) {
+            parts.push(text);
+        }
+    }
+    let combined = parts.join("\n");
+    if combined.trim().is_empty() {
+        None
+    } else {
+        Some(retain_tail_preview(
+            &combined,
+            TOOL_OUTPUT_PREVIEW_LINES,
+            TOOL_OUTPUT_PREVIEW_BYTES,
+        ))
+    }
+}
+
 pub trait ActionRuntime {
     fn should_cancel(&mut self) -> bool;
 
@@ -1400,6 +1500,15 @@ pub trait ActionRuntime {
     fn take_model_tool_result_bytes_update(&mut self) -> Option<usize> {
         None
     }
+
+    /// Mid-execution bounded output snapshot of the running action (display
+    /// tail only). Implementations project it as an authoritative
+    /// `core.action` "output" event and return `true` while further snapshots
+    /// are still wanted; `false` tells the executor to stop offering them
+    /// (silent runtimes and exhausted caps both return `false`).
+    fn report_running_output(&mut self, _preview: &str) -> bool {
+        false
+    }
 }
 
 pub(crate) struct CancelOnlyActionRuntime<'a> {
@@ -1415,6 +1524,124 @@ impl<'a> CancelOnlyActionRuntime<'a> {
 impl ActionRuntime for CancelOnlyActionRuntime<'_> {
     fn should_cancel(&mut self) -> bool {
         (self.should_cancel)()
+    }
+}
+
+/// Wraps the turn runtime during local-shell execution so executor-side
+/// mid-run output snapshots become authoritative `core.action` "output"
+/// events correlated with the running start row. Suppressed unless the
+/// bounded tail actually changed and at least
+/// [`OUTPUT_PREVIEW_MIN_INTERVAL`] has passed since the previous emission;
+/// hard-capped at [`OUTPUT_PREVIEW_MAX_EVENTS_PER_ACTION`] per action.
+/// Every other runtime call forwards untouched.
+pub(crate) struct RunningOutputBridge<'a> {
+    inner: &'a mut dyn ActionRuntime,
+    session_id: String,
+    action: String,
+    action_id: String,
+    last_emitted: Option<(std::time::Instant, String)>,
+    emitted: u32,
+    min_interval: Duration,
+}
+
+impl<'a> RunningOutputBridge<'a> {
+    pub(crate) fn new(
+        inner: &'a mut dyn ActionRuntime,
+        session_id: impl Into<String>,
+        action: &str,
+        action_id: &str,
+    ) -> Self {
+        Self {
+            inner,
+            session_id: session_id.into(),
+            action: action.to_string(),
+            action_id: action_id.to_string(),
+            last_emitted: None,
+            emitted: 0,
+            min_interval: OUTPUT_PREVIEW_MIN_INTERVAL,
+        }
+    }
+
+    // 调用方（run_bash 输出桥接测试模块）是 all(test, unix)：方法 cfg 与之对齐，
+    // windows 的 lib test 才不会把无调用方法当 dead code 拒绝。
+    #[cfg(all(test, unix))]
+    fn with_min_interval(mut self, min_interval: Duration) -> Self {
+        self.min_interval = min_interval;
+        self
+    }
+
+    fn project_output(&mut self, preview: &str) -> bool {
+        if self.emitted >= OUTPUT_PREVIEW_MAX_EVENTS_PER_ACTION {
+            return false;
+        }
+        if preview.is_empty() {
+            return true;
+        }
+        if let Some((at, text)) = &self.last_emitted {
+            if *text == preview || at.elapsed() < self.min_interval {
+                return true;
+            }
+        }
+        let session_id = self.session_id.clone();
+        let action = self.action.clone();
+        let action_id = self.action_id.clone();
+        let event = host::action_output_topic_event(&session_id, &action, &action_id, preview);
+        self.last_emitted = Some((std::time::Instant::now(), preview.to_string()));
+        self.emitted += 1;
+        self.inner.on_core_topic_events(&[event]);
+        true
+    }
+}
+
+impl ActionRuntime for RunningOutputBridge<'_> {
+    fn should_cancel(&mut self) -> bool {
+        self.inner.should_cancel()
+    }
+
+    fn should_force_handoff(&mut self) -> bool {
+        self.inner.should_force_handoff()
+    }
+
+    fn on_core_topic_events(&mut self, events: &[host::CoreTopicEvent]) {
+        self.inner.on_core_topic_events(events);
+    }
+
+    fn request_mail_send(&mut self, event: &host::CoreTopicEvent) -> Option<host::MailSendReply> {
+        self.inner.request_mail_send(event)
+    }
+
+    fn on_model_response_validated(&mut self, accepted: bool, final_response: bool) {
+        self.inner
+            .on_model_response_validated(accepted, final_response);
+    }
+
+    fn on_model_response_parsed(
+        &mut self,
+        tool_count: usize,
+        has_free_talk: bool,
+        has_tool_call: bool,
+    ) {
+        self.inner
+            .on_model_response_parsed(tool_count, has_free_talk, has_tool_call);
+    }
+
+    fn on_long_running_command(
+        &mut self,
+        status: &LongRunningCommandStatus,
+    ) -> LongRunningCommandDecision {
+        self.inner.on_long_running_command(status)
+    }
+
+    fn take_bash_always_allow(&mut self) -> bool {
+        self.inner.take_bash_always_allow()
+    }
+
+    fn take_model_tool_result_bytes_update(&mut self) -> Option<usize> {
+        self.inner.take_model_tool_result_bytes_update()
+    }
+
+    fn report_running_output(&mut self, preview: &str) -> bool {
+        self.project_output(preview)
     }
 }
 
@@ -1942,6 +2169,31 @@ enum PostCompactionVerification {
     Followup,
 }
 
+/// One image the user attached to the current turn, tracked by Core so the
+/// model can decide at compaction time whether it stays on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnImageAttachment {
+    pub id: String,
+    pub media_type: String,
+    pub data: String,
+    pub anchor: TurnImageAnchor,
+    /// Set by `context_compress` when the model did not list this id in
+    /// `keep_attachments`; released images are no longer sent.
+    pub released: bool,
+}
+
+impl TurnImageAttachment {
+    fn to_part(&self) -> ModelImagePart {
+        ModelImagePart::with_id(&self.media_type, &self.data, &self.id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnImageAnchor {
+    TurnInput,
+    Supplement(String),
+}
+
 #[derive(Debug)]
 pub struct AgentCore {
     memory_dir: PathBuf,
@@ -1961,6 +2213,10 @@ pub struct AgentCore {
     pub(crate) scratch: FileScratchStore,
     pub(crate) chat_history: FileChatHistoryStore,
     pub(crate) shell_jobs: ShellJobManager,
+    /// Turn-scoped ledger of declared edit paths (see file_edits module):
+    /// first mention registers a baseline, each finished edit-carrying call
+    /// refreshes the net begin-to-end rows shipped as `turn_edits`.
+    pub(crate) file_edits_ledger: file_edits::TurnFileEditsLedger,
     pub(crate) disk_pressure: runtime_info::DiskPressureTracker,
     /// Test-only override for the disk sample (total free, total capacity)
     /// so disk pressure windows can be simulated without mutating a real
@@ -1978,6 +2234,17 @@ pub struct AgentCore {
     context_compress_threshold_percent: u8,
     last_observed_prompt_tokens: u32,
     context_compress_required: bool,
+    /// Runtime opt-in: when on, the captured provider reasoning of the latest
+    /// model response is replayed into the next prompt delta. Default on: the
+    /// reasoning strengthens the next request, at the cost of extra tokens.
+    context_include_reasoning: bool,
+    /// Captured provider reasoning of the latest model response, consumed by
+    /// the next deferred response-slice batch. `(text, truncated)`.
+    pending_model_reasoning: Option<(String, bool)>,
+    /// Provider accepted reasoning-continuation input so far. A runtime
+    /// rejection of the `reasoning_content` field flips this off so later
+    /// requests are built without it until the session restarts.
+    reasoning_input_supported: bool,
     /// Consecutive model responses that ignored the forced-compaction
     /// requirement. Reaching MAX_CONSECUTIVE_FORCED_COMPACTION_REFUSALS
     /// abandons the automatic requirement instead of looping forever.
@@ -2023,14 +2290,40 @@ pub struct AgentCore {
     #[cfg(test)]
     process_scope_snapshot_override: Option<os::ProcessAggregateScopeSnapshot>,
     current_action_user_question: String,
+    /// Delta id of the current turn's input block: set by the first
+    /// `flush_pending_prompt_components` after `begin_turn`. The turn's
+    /// images anchor to that block on every round so they never look like a
+    /// new trailing user message (see `ModelInteractionRequest::images_delta_id`).
+    turn_input_delta_id: Option<String>,
+    pending_turn_input_delta: bool,
+    /// Images of an accepted mid-turn supplement that are still waiting for
+    /// the user block they will be anchored to (the next flushed delta that
+    /// carries a `User` component, i.e. this supplement's own text).
+    pending_supplement_images: Option<Vec<ModelImagePart>>,
+    /// Anchored mid-turn supplement images: `(user delta id, images)`. Every
+    /// later round of the turn re-sends them at their own anchor so the model
+    /// keeps seeing the picture the user sent while it was working.
+    supplement_image_groups: Vec<(String, Vec<ModelImagePart>)>,
+    /// Images attached to this turn (turn input first, then supplements in
+    /// arrival order) with their live/released state. The model decides at
+    /// every compaction which ones stay visible (`keep_attachments`); the
+    /// rest are released, i.e. no longer sent on the wire but still listed
+    /// by path so the model can re-read them if needed. Empty between turns.
+    turn_image_attachments: Vec<TurnImageAttachment>,
     last_notifications: Vec<CoreNotification>,
-    loaded_work_instruction_fingerprints: HashSet<String>,
-    loaded_session_work_file_fingerprints: HashSet<String>,
     /// Last accepted work-instruction block: re-injected right after a
     /// compaction so the remainder of the turn keeps the project-level
     /// guidance before the next supporting context arrives.
     last_work_instruction_context: Option<String>,
     last_session_work_file_context: Option<String>,
+    /// Full worker-role instructions admitted in the latest supporting
+    /// context. Re-injected after compaction so a retained reference line
+    /// cannot point at a description that was just discarded.
+    last_worker_role_contexts: Vec<String>,
+    /// Tool-repository hint admitted in the latest supporting context.
+    /// Re-injected after compaction while keeping it one-time per visible
+    /// context.
+    last_tool_repo_hint_context: Option<String>,
     /// Absolute path of this session's persistent work file (Timem.md in
     /// the session's mem storage), synced from the Host. Durable, complex
     /// work assigned to the session records its guidance, plans, and
@@ -2086,6 +2379,7 @@ pub struct AgentCore {
     memo_deleted_this_turn: Option<String>,
     memo_deleted_trailer_shown: bool,
     pending_native_exchange: Option<(String, String, Vec<NativeToolCall>, Vec<String>)>,
+    rendered_native_mcp_section: Option<String>,
 }
 impl AgentCore {
     pub fn new(
@@ -2147,6 +2441,7 @@ impl AgentCore {
             scratch: FileScratchStore::new(memory_dir),
             chat_history: FileChatHistoryStore::new(memory_dir),
             shell_jobs: ShellJobManager::new(memory_dir),
+            file_edits_ledger: file_edits::TurnFileEditsLedger::default(),
             disk_pressure: runtime_info::DiskPressureTracker::new(),
             #[cfg(test)]
             disk_free_override: None,
@@ -2161,6 +2456,9 @@ impl AgentCore {
             context_compress_threshold_percent: DEFAULT_CONTEXT_COMPRESS_THRESHOLD_PERCENT,
             last_observed_prompt_tokens: 0,
             context_compress_required: false,
+            context_include_reasoning: true,
+            pending_model_reasoning: None,
+            reasoning_input_supported: true,
             forced_compaction_refusals: 0,
             threshold_compaction_reasoning_required: false,
             manual_compact_trailer_pending: false,
@@ -2184,11 +2482,16 @@ impl AgentCore {
             #[cfg(test)]
             process_scope_snapshot_override: None,
             current_action_user_question: String::new(),
+            turn_input_delta_id: None,
+            pending_turn_input_delta: false,
+            pending_supplement_images: None,
+            supplement_image_groups: Vec::new(),
+            turn_image_attachments: Vec::new(),
             last_notifications: Vec::new(),
-            loaded_work_instruction_fingerprints: HashSet::new(),
-            loaded_session_work_file_fingerprints: HashSet::new(),
             last_work_instruction_context: None,
             last_session_work_file_context: None,
+            last_worker_role_contexts: Vec::new(),
+            last_tool_repo_hint_context: None,
             session_work_file: None,
             pending_prompt_components: Vec::new(),
             pending_user_interruption_note: false,
@@ -2216,6 +2519,7 @@ impl AgentCore {
             memo_deleted_this_turn: None,
             memo_deleted_trailer_shown: false,
             pending_native_exchange: None,
+            rendered_native_mcp_section: None,
         };
         // Runtime startup: seed the disk pressure baseline from the real
         // sample immediately, so the first sampling window after a restart
@@ -2230,6 +2534,10 @@ impl AgentCore {
             && profile.resolved_mode != ToolCallMode::Native
         {
             self.materialize_native_exchanges();
+            // The native summary section rode the pre-materialization request
+            // tail, which the text replay does not preserve; force a fresh
+            // append if native mode returns.
+            self.rendered_native_mcp_section = None;
         }
         self.resolved_tool_call_mode = profile.resolved_mode;
         self.response_protocol = if profile.resolved_mode == ToolCallMode::Native {
@@ -2241,6 +2549,26 @@ impl AgentCore {
         self.send_native_parallel_tool_control =
             profile.reason != negotiation::PARALLEL_CONTROL_UNSUPPORTED_REASON;
         self.refresh_rendered_static_prompt();
+    }
+
+    /// Provider-replay view of the registered native exchanges. When the
+    /// provider rejected reasoning input, the continuation metadata is
+    /// stripped so later requests stay compliant while the textual reasoning
+    /// replay in the deltas is kept.
+    fn native_exchange_request_view(&self) -> Vec<NativeExchange> {
+        if self.reasoning_input_supported {
+            return self.native_exchanges.clone();
+        }
+        self.native_exchanges
+            .iter()
+            .map(|exchange| {
+                let mut exchange = exchange.clone();
+                for call in exchange.calls.iter_mut() {
+                    call.assistant_continuation = None;
+                }
+                exchange
+            })
+            .collect()
     }
 
     pub fn model_interaction_request(
@@ -2260,9 +2588,11 @@ impl AgentCore {
         ModelInteractionRequest {
             rendered_prompt: rendered_prompt.into(),
             images: Vec::new(),
+            images_delta_id: None,
+            supplement_image_groups: Vec::new(),
             static_tool_count,
             tools,
-            native_exchanges: self.native_exchanges.clone(),
+            native_exchanges: self.native_exchange_request_view(),
             resolved_mode: ToolCallMode::Native,
             parallel_tool_calls: self.native_parallel_tool_calls,
             send_parallel_tool_calls: self.send_native_parallel_tool_control,
@@ -2272,6 +2602,147 @@ impl AgentCore {
                 NativeToolChoice::Auto
             },
             critical_reasoning: self.reasoning_critical(),
+        }
+    }
+
+    /// Delta id of the current turn's input block once it has been flushed
+    /// into a delta (the first model request of the turn does that); `None`
+    /// before that or when the turn produced no textual input block.
+    pub fn turn_input_delta_id(&self) -> Option<&str> {
+        self.turn_input_delta_id.as_deref()
+    }
+
+    /// Mid-turn supplement image groups, each anchored to the user delta the
+    /// supplement rendered into.
+    pub fn supplement_image_groups(&self) -> &[(String, Vec<ModelImagePart>)] {
+        &self.supplement_image_groups
+    }
+
+    /// Register the turn's input images. Called once per turn before the
+    /// first request; later rounds read the attachment table instead of the
+    /// Host re-supplying the bytes.
+    pub fn set_turn_input_images(&mut self, images: &[ModelImagePart]) {
+        if images.is_empty() {
+            // Never clobber supplement rows bound before this call.
+            return;
+        }
+        if self
+            .turn_image_attachments
+            .iter()
+            .any(|attachment| attachment.anchor == TurnImageAnchor::TurnInput)
+        {
+            // Already registered for this turn.
+            return;
+        }
+        // The ids must be visible before the model decides to compact (a
+        // model-initiated compaction never sees a compaction trailer), so
+        // they ride in the same delta as the user's input.
+        let card = images
+            .iter()
+            .map(|image| format!("{}: {}", image.id, image.media_type))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.submit_prompt_component(
+            PromptComponentRole::system(),
+            "runtime_note",
+            format!(
+                "Image attachments of this turn (id: media type). The visual content is delivered as image parts of this request; to keep an image visible across a context compression list its id in `context_compress.keep_attachments`, otherwise it is released.\n{card}"
+            ),
+            "runtime_image_attachments",
+        );
+        self.turn_image_attachments = images
+            .iter()
+            .map(|image| TurnImageAttachment {
+                id: image.id.clone(),
+                media_type: image.media_type.clone(),
+                data: image.data.clone(),
+                anchor: TurnImageAnchor::TurnInput,
+                released: false,
+            })
+            .collect();
+    }
+
+    /// Images of the turn that are still live, as the protocol layer expects
+    /// them: turn input images first, then each supplement group in arrival
+    /// order.
+    pub fn live_turn_images(&self) -> (Vec<ModelImagePart>, Vec<(String, Vec<ModelImagePart>)>) {
+        let input = self
+            .turn_image_attachments
+            .iter()
+            .filter(|attachment| !attachment.released)
+            .filter(|attachment| attachment.anchor == TurnImageAnchor::TurnInput)
+            .map(TurnImageAttachment::to_part)
+            .collect();
+        let mut groups: Vec<(String, Vec<ModelImagePart>)> = Vec::new();
+        for attachment in self
+            .turn_image_attachments
+            .iter()
+            .filter(|attachment| !attachment.released)
+        {
+            if let TurnImageAnchor::Supplement(delta_id) = &attachment.anchor {
+                match groups.iter_mut().find(|(id, _)| id == delta_id) {
+                    Some((_, images)) => images.push(attachment.to_part()),
+                    None => groups.push((delta_id.clone(), vec![attachment.to_part()])),
+                }
+            }
+        }
+        (input, groups)
+    }
+
+    /// Apply a compaction's `keep_attachments` decision: live attachments
+    /// whose id is not listed are released (no longer sent). Unknown ids keep
+    /// nothing (fail closed). Returns the released ids for the Host/UI.
+    pub fn apply_attachment_keep_decision(&mut self, keep: &[String]) -> Vec<String> {
+        let keep: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
+        let mut released = Vec::new();
+        for attachment in &mut self.turn_image_attachments {
+            if !attachment.released && !keep.contains(attachment.id.as_str()) {
+                attachment.released = true;
+                released.push(attachment.id.clone());
+            }
+        }
+        released
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_repair_issue_for_test(&self) -> Option<String> {
+        self.last_repair_issue.clone()
+    }
+
+    /// Ids of attachments released so far in this turn (by any compaction).
+    pub fn released_image_attachment_ids(&self) -> Vec<String> {
+        self.turn_image_attachments
+            .iter()
+            .filter(|attachment| attachment.released)
+            .map(|attachment| attachment.id.clone())
+            .collect()
+    }
+
+    /// Model-visible listing of the attachments still on the wire, for the
+    /// compaction request (the model decides which ids to keep). Released
+    /// attachments are not listed. `None` when nothing is live.
+    pub fn live_attachment_card(&self) -> Option<String> {
+        let lines: Vec<String> = self
+            .turn_image_attachments
+            .iter()
+            .filter(|attachment| !attachment.released)
+            .map(|attachment| {
+                let origin = match &attachment.anchor {
+                    TurnImageAnchor::TurnInput => "attached with the turn input",
+                    TurnImageAnchor::Supplement(_) => "attached with a mid-turn supplement",
+                };
+                format!("{}: {}, {}", attachment.id, attachment.media_type, origin)
+            })
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// Prepend the live attachment card to a compaction request body so the
+    /// model can name the ids it wants to keep. No-op when no image is live.
+    fn push_live_attachment_card(&self, prompt: &mut String) {
+        if let Some(card) = self.live_attachment_card() {
+            prompt.push_str("\n\nImage attachments currently visible to you (id, media type, origin). After this compaction only the ones you list in `keep_attachments` stay visible; every other one is released and is no longer sent. Keep an image only when the remaining work still needs to look at it; otherwise rely on the file path in the uploaded-files list and read it again if needed:\n");
+            prompt.push_str(&card);
         }
     }
 
@@ -2446,6 +2917,32 @@ impl AgentCore {
         }
     }
 
+    /// Runtime opt-in toggling whether the captured provider reasoning of the
+    /// latest model response is replayed into the next prompt delta. Default on.
+    /// Latches that the provider rejected the provider-specific reasoning
+    /// continuation input (`reasoning_content`) after the catalog predicted
+    /// support. Later requests are built without the field; the visible
+    /// textual reasoning replay in deltas is unaffected. Session-scoped: a
+    /// restart re-probes according to the catalog.
+    pub fn note_reasoning_input_rejected(&mut self) {
+        self.reasoning_input_supported = false;
+    }
+
+    pub fn set_include_reasoning_in_context(&mut self, on: bool) {
+        self.context_include_reasoning = on;
+    }
+
+    /// Captures the provider reasoning of the latest model response so the
+    /// response slices can replay it into the prompt context when the runtime
+    /// opt-in is enabled. Empty or blank reasoning clears the pending capture.
+    pub fn set_model_reasoning(&mut self, reasoning: &str, truncated: bool) {
+        self.pending_model_reasoning = if reasoning.trim().is_empty() {
+            None
+        } else {
+            Some((reasoning.to_string(), truncated))
+        };
+    }
+
     pub fn set_bash_approval_mode(&mut self, mode: BashApprovalMode) {
         self.bash_approval_mode = mode;
     }
@@ -2549,7 +3046,18 @@ impl AgentCore {
                 // manager's exit listener must not emit a duplicate topic;
                 // the textual RUNNING_JOB_UPDATE below still goes to the model.
                 .filter(|update| !update.topic_published)
-                .map(host::running_shell_job_exit_topic_event)
+                .map(|update| {
+                    let mut event = host::running_shell_job_exit_topic_event(update);
+                    if update.edits.is_some() {
+                        if let Some(net) = self
+                            .file_edits_ledger
+                            .net_evidence_for_turn_metadata(&update.turn_id)
+                        {
+                            event.payload["turn_edits"] = crate::file_edits::edits_payload(&net);
+                        }
+                    }
+                    event
+                })
                 .collect::<Vec<_>>();
             if !events.is_empty() {
                 runtime.on_core_topic_events(&events);
@@ -2787,7 +3295,7 @@ impl AgentCore {
                 status: update.status.clone(),
             })
             .collect();
-        // RUNTIME_INFO is request-local. It is built only when a registered
+        // The RUNTIME observation is request-local. It is built only when a registered
         // reporter has important state and is never persisted into history.
         // Model API request observation point for disk pressure sampling.
         let api_disk_notice = self.observe_disk_pressure(&running_snapshot_for_info);
@@ -2836,7 +3344,18 @@ impl AgentCore {
                 // manager's exit listener must not emit a duplicate topic;
                 // the textual RUNNING_JOB_UPDATE below still goes to the model.
                 .filter(|update| !update.topic_published)
-                .map(host::running_shell_job_exit_topic_event)
+                .map(|update| {
+                    let mut event = host::running_shell_job_exit_topic_event(update);
+                    if update.edits.is_some() {
+                        if let Some(net) = self
+                            .file_edits_ledger
+                            .net_evidence_for_turn_metadata(&update.turn_id)
+                        {
+                            event.payload["turn_edits"] = crate::file_edits::edits_payload(&net);
+                        }
+                    }
+                    event
+                })
                 .collect::<Vec<_>>();
             if !events.is_empty() {
                 runtime.on_core_topic_events(&events);
@@ -2867,6 +3386,9 @@ impl AgentCore {
         }
         if let Some(trailer) = self.take_memo_deleted_trailer() {
             prompt.push_str(&trailer);
+        }
+        if self.context_compress_required {
+            self.push_live_attachment_card(&mut prompt);
         }
         prompt.push_str("\n\n");
         // The manual wording persists across retries (like the threshold
@@ -2932,15 +3454,18 @@ impl AgentCore {
         &mut self,
         config: &ModelServiceConfig,
         bash_approval_mode: BashApprovalMode,
+        include_reasoning_in_context: bool,
     ) {
         self.set_max_llm_input_tokens(config.max_llm_input_tokens);
         self.set_bash_approval_mode(bash_approval_mode);
+        self.set_include_reasoning_in_context(include_reasoning_in_context);
     }
     pub fn apply_runtime_config_update(
         &mut self,
         config: &mut ModelServiceConfig,
         bash_approval_mode: &mut BashApprovalMode,
         work_instruction_mode: &mut WorkInstructionLoadMode,
+        include_reasoning_in_context: &mut bool,
         field: RuntimeConfigField,
         value: &str,
     ) -> Result<RuntimeConfigApplyReport, RuntimeConfigApplyError> {
@@ -2948,6 +3473,7 @@ impl AgentCore {
             config,
             bash_approval_mode,
             work_instruction_mode,
+            include_reasoning_in_context,
             field,
             value,
         )?;
@@ -2956,11 +3482,15 @@ impl AgentCore {
             RuntimeConfigEffect::MaxInputChanged(tokens) => self.set_max_llm_input_tokens(tokens),
             RuntimeConfigEffect::BashApprovalChanged(mode) => self.set_bash_approval_mode(mode),
             RuntimeConfigEffect::WorkInstructionsChanged(_) => {}
+            RuntimeConfigEffect::IncludeReasoningInContextChanged(on) => {
+                self.set_include_reasoning_in_context(on);
+            }
         }
         let report = runtime_config_apply_report(
             config,
             *bash_approval_mode,
             *work_instruction_mode,
+            *include_reasoning_in_context,
             field,
             effect,
         );
@@ -3108,10 +3638,41 @@ impl AgentCore {
         )]);
     }
 
-    fn current_inline_mcp_section(&self) -> Option<String> {
-        if self.resolved_tool_call_mode == ToolCallMode::Native {
+    /// Native-mode compact MCP tool summary list. The full descriptions and
+    /// schemas already travel with the API tool definitions, so this section
+    /// is an in-band index only; `rendered_native_mcp_section` decides when
+    /// it rides a request (see `request_scoped_mcp_section`).
+    fn native_mcp_request_section(&self) -> Option<String> {
+        let summaries = self
+            .capabilities
+            .render_native_mcp_tool_summaries_markdown();
+        if summaries.trim().is_empty() {
             return None;
         }
+        Some(format!(
+            "## Current MCP Tools\n\nThese MCP tools are currently available in addition to the built-in tools. Their full descriptions and parameter schemas travel with the API tool definitions.\n\n{summaries}"
+        ))
+    }
+
+    /// The MCP section for one rendered request body. Native mode appends it
+    /// only while the MCP tool set differs from the last delivered request
+    /// (user feedback: the summary list must not re-appear on every round);
+    /// inline protocols ship no separate tool definitions, so their catalog
+    /// keeps following the registry state on every render.
+    fn request_scoped_mcp_section(&self) -> Option<String> {
+        if self.resolved_tool_call_mode == ToolCallMode::Native {
+            let current = self.native_mcp_request_section();
+            if current == self.rendered_native_mcp_section {
+                return None;
+            }
+            return current;
+        }
+        self.current_mcp_request_section()
+    }
+
+    fn current_mcp_request_section(&self) -> Option<String> {
+        // Inline protocol: the prompt itself carries the MCP catalog, so the
+        // per-request section follows the latest registry state.
         let tools = self
             .capabilities
             .render_mcp_tool_catalog_markdown_for_protocol(self.response_protocol.name());
@@ -3149,11 +3710,10 @@ impl AgentCore {
         let rendered = prompt_render::render_prompt_with_rendered_static_for_mode(
             &self.rendered_static_prompt,
             deltas,
-            &self.assistant_speaker_name,
             self.response_protocol.suite(),
             self.resolved_tool_call_mode,
         );
-        let Some(mcp_section) = self.current_inline_mcp_section() else {
+        let Some(mcp_section) = self.request_scoped_mcp_section() else {
             return rendered;
         };
         let (body, trailer) = prompt_render::split_formatted_response_trailer(&rendered);
@@ -3465,7 +4025,7 @@ impl AgentCore {
     pub fn export_dynamic_context(&self) -> DynamicContextSnapshot {
         DynamicContextSnapshot {
             deltas: self.deltas.clone(),
-            native_exchanges: self.native_exchanges.clone(),
+            native_exchanges: self.native_exchange_request_view(),
             last_observed_prompt_tokens: self.last_observed_prompt_tokens,
             active_memo: self.active_memo.clone(),
             pending_forcible_memo_note: self.pending_forcible_memo_note.clone(),
@@ -3539,6 +4099,11 @@ impl AgentCore {
         self.restart_notice_restate = None;
         self.last_work_instruction_context = None;
         self.last_session_work_file_context = None;
+        self.supplement_image_groups.clear();
+        self.pending_supplement_images = None;
+        self.turn_image_attachments.clear();
+        self.last_worker_role_contexts.clear();
+        self.last_tool_repo_hint_context = None;
         self.cwd_note_pending = true;
         self.deltas.clear();
         self.native_exchanges.clear();
@@ -3570,8 +4135,6 @@ impl AgentCore {
         self.current_action_user_question.clear();
         self.last_notifications.clear();
         self.turn_finished_summary = None;
-        self.loaded_session_work_file_fingerprints.clear();
-        self.loaded_work_instruction_fingerprints.clear();
         // The memo intentionally survives a plain clear: it is the long-task
         // anchor, the Host projection keeps it active, and the one-shot
         // runtime state restatement re-injects it on the next request.
@@ -3614,128 +4177,202 @@ impl AgentCore {
         if instruction.is_empty() {
             return true;
         }
-        if self.pending_prompt_components.iter().any(|component| {
-            Self::text_contains_complete_worker_role_instruction(&component.content, instruction)
-        }) {
-            return true;
-        }
-        self.deltas.iter().any(|delta| {
-            let hidden = delta.hidden_slice_ids.iter().collect::<HashSet<_>>();
-            let mut visible_component = String::new();
-            let mut current_component_id: Option<&str> = None;
-            for slice in &delta.slices {
-                let component_id = if slice.component_id.is_empty() {
-                    slice.slice_id.as_str()
-                } else {
-                    slice.component_id.as_str()
-                };
-                let component_changed = current_component_id
-                    .map(|current| current != component_id)
-                    .unwrap_or(false);
-                if component_changed || hidden.contains(&slice.slice_id) {
-                    if Self::text_contains_complete_worker_role_instruction(
-                        &visible_component,
-                        instruction,
-                    ) {
-                        return true;
-                    }
-                    visible_component.clear();
-                }
-                current_component_id = Some(component_id);
-                if hidden.contains(&slice.slice_id) {
-                    current_component_id = None;
-                } else {
-                    visible_component.push_str(&slice.text);
-                }
-            }
-            Self::text_contains_complete_worker_role_instruction(&visible_component, instruction)
+        self.visible_context_contains_matching(|text| {
+            Self::text_contains_complete_worker_role_instruction(text, instruction)
         })
     }
 
-    fn filter_repeated_worker_roles(&self, supporting_context: &str) -> String {
+    fn filter_repeated_worker_roles(
+        &mut self,
+        supporting_context: &str,
+        authoritative: bool,
+    ) -> String {
         let mut rendered_in_this_context = HashSet::new();
-        supporting_context
-            .lines()
-            .map(|line| {
-                let Some(payload) = line.strip_prefix(WORKER_ROLE_CONTEXT_PREFIX) else {
-                    return line.to_string();
-                };
-                let Ok(payload) = serde_json::from_str::<Value>(payload) else {
-                    return line.to_string();
-                };
-                let Some(name) = payload.get("name").and_then(Value::as_str) else {
-                    return line.to_string();
-                };
-                let Some(description) = payload.get("description").and_then(Value::as_str) else {
-                    return line.to_string();
-                };
-                let spec = self.response_protocol.suite().prompt_boundaries();
-                let full = worker_role_full_instruction(name, description, spec);
-                if self.current_visible_context_contains(&full)
-                    || rendered_in_this_context.contains(&full)
-                {
-                    worker_role_reference_instruction(name, spec)
-                } else {
-                    rendered_in_this_context.insert(full.clone());
-                    full
+        let mut rendered_lines = Vec::new();
+        let mut role_contexts = Vec::new();
+        for line in supporting_context.lines() {
+            let Some(payload) = line.strip_prefix(WORKER_ROLE_CONTEXT_PREFIX) else {
+                rendered_lines.push(line.to_string());
+                continue;
+            };
+            let Ok(payload) = serde_json::from_str::<Value>(payload) else {
+                rendered_lines.push(line.to_string());
+                continue;
+            };
+            let Some(name) = payload.get("name").and_then(Value::as_str) else {
+                rendered_lines.push(line.to_string());
+                continue;
+            };
+            let Some(description) = payload.get("description").and_then(Value::as_str) else {
+                rendered_lines.push(line.to_string());
+                continue;
+            };
+            let spec = self.response_protocol.suite().prompt_boundaries();
+            let full = worker_role_full_instruction(name, description, spec);
+            if !role_contexts.contains(&full) {
+                role_contexts.push(full.clone());
+            }
+            if self.current_visible_context_contains(&full)
+                || rendered_in_this_context.contains(&full)
+            {
+                rendered_lines.push(worker_role_reference_instruction(name, spec));
+            } else {
+                rendered_in_this_context.insert(full.clone());
+                rendered_lines.push(full);
+            }
+        }
+        // Worker roles are per-turn: the turn-start context decides the turn's
+        // roles, while a mid-turn supplement may add roles for a new
+        // subworker without erasing the ones the turn started with.
+        if authoritative {
+            self.last_worker_role_contexts = role_contexts;
+        } else {
+            for full in role_contexts {
+                if !self.last_worker_role_contexts.contains(&full) {
+                    self.last_worker_role_contexts.push(full);
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string()
+            }
+        }
+        rendered_lines.join("\n").trim().to_string()
     }
 
+    /// Turn-start semantics: the Host's supporting context is the complete,
+    /// authoritative statement of every resident anchor, so an anchor that is
+    /// absent here was removed on purpose (or, for work instructions, failed
+    /// to load and carries the unavailable marker).
     fn filter_supporting_context(&mut self, supporting_context: &str) -> String {
-        let context = self.filter_repeated_work_instructions(supporting_context);
+        let authoritative = true;
+        let context = self.filter_repeated_work_instructions(supporting_context, authoritative);
         let context = self.filter_repeated_session_work_file(&context);
-        self.filter_repeated_worker_roles(&context)
+        let context = self.filter_repeated_tool_repo_hint(&context, authoritative);
+        self.filter_repeated_worker_roles(&context, authoritative)
     }
 
-    fn filter_repeated_work_instructions(&mut self, supporting_context: &str) -> String {
+    /// Mid-turn supplement semantics: a supplement's context only carries what
+    /// that supplement adds (uploaded files, worker roles, a refreshed
+    /// instruction block). Anchors it does not mention keep their turn-start
+    /// value; only a turn-start context may clear them.
+    fn filter_supplement_context(&mut self, supporting_context: &str) -> String {
+        let authoritative = false;
+        let context = self.filter_repeated_work_instructions(supporting_context, authoritative);
+        let context = self.filter_repeated_session_work_file(&context);
+        let context = self.filter_repeated_tool_repo_hint(&context, authoritative);
+        self.filter_repeated_worker_roles(&context, authoritative)
+    }
+
+    fn filter_repeated_work_instructions(
+        &mut self,
+        supporting_context: &str,
+        authoritative: bool,
+    ) -> String {
         let Some((start, end, block)) = work_instruction_context_block(supporting_context) else {
+            // A failed load is not a removal decision: keep the last accepted
+            // block so compaction still re-injects it, and let the marker
+            // reach the model as the visible reason. Without the marker an
+            // authoritative turn-start context carries no project
+            // instructions by the Host's decision; do not resurrect an old
+            // block after a later compaction. A partial supplement context
+            // says nothing about the anchor either way.
+            if !authoritative || supporting_context.contains(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX) {
+                return supporting_context.trim().to_string();
+            }
+            self.last_work_instruction_context = None;
             return supporting_context.trim().to_string();
         };
-        let fingerprint = stable_text_fingerprint(block);
-        if self
-            .loaded_work_instruction_fingerprints
-            .insert(fingerprint)
-        {
-            self.last_work_instruction_context = Some(block.to_string());
-            return supporting_context.trim().to_string();
+        // Keep the latest block for compaction re-injection even when this
+        // copy is already visible; the exact visible copy decides whether the
+        // incoming duplicate is emitted.
+        self.last_work_instruction_context = Some(block.to_string());
+        if self.visible_context_contains(block) {
+            return remove_context_range(supporting_context, start, end);
         }
-
-        let mut filtered = String::new();
-        filtered.push_str(supporting_context[..start].trim_end());
-        let tail = supporting_context[end..].trim_start();
-        if !filtered.trim().is_empty() && !tail.is_empty() {
-            filtered.push_str("\n\n");
-        }
-        filtered.push_str(tail);
-        filtered.trim().to_string()
+        supporting_context.trim().to_string()
     }
 
+    /// Keeps the session work file pointer as a one-time anchor while still
+    /// admitting changed content. The pointer line is emitted once per visible
+    /// context; a changed content block is emitted without the pointer, so the
+    /// path is never repeated but the latest work state is available. Exact
+    /// visible-block checks make this survive a restored snapshot without
+    /// serializing filter bookkeeping.
     fn filter_repeated_session_work_file(&mut self, supporting_context: &str) -> String {
-        let Some((start, end, block)) = session_work_file_context_block(supporting_context) else {
-            return supporting_context.to_string();
-        };
-        let fingerprint = stable_text_fingerprint(block);
-        if self
-            .loaded_session_work_file_fingerprints
-            .insert(fingerprint)
-        {
-            self.last_session_work_file_context = Some(block.to_string());
+        let block_span = session_work_file_context_block(supporting_context);
+        let pointer_limit = block_span
+            .map(|(start, _, _)| start)
+            .unwrap_or(supporting_context.len());
+        let pointer_span = session_work_file_pointer_span(supporting_context, pointer_limit);
+        if pointer_span.is_none() && block_span.is_none() {
             return supporting_context.to_string();
         }
 
-        let mut filtered = String::new();
-        filtered.push_str(supporting_context[..start].trim_end());
-        let tail = supporting_context[end..].trim_start();
-        if !filtered.trim().is_empty() && !tail.is_empty() {
-            filtered.push_str("\n\n");
+        // Match the exact path rather than the generic prefix: project
+        // instructions or user text may mention “session work file” without
+        // being this session's Host pointer.
+        let pointer_path = pointer_span.and_then(|(start, end)| {
+            session_work_file_pointer_path(&supporting_context[start..end])
+        });
+        let pointer_visible = pointer_path
+            .map(|path| {
+                self.visible_context_contains(&format!("Session work file: {path}"))
+                    || self.visible_context_contains(&format!("session work file: {path}"))
+            })
+            .unwrap_or(false);
+        let block_visible = block_span
+            .map(|(_, _, block)| self.visible_context_contains(block))
+            .unwrap_or(false);
+
+        if let Some((block_start, block_end, _)) = block_span {
+            // Re-injection after compaction must carry the pointer as well as
+            // the content; the next supporting context may only be a turn away.
+            let start = pointer_span.map(|(start, _)| start).unwrap_or(block_start);
+            self.last_session_work_file_context =
+                Some(supporting_context[start..block_end].trim().to_string());
+        } else if self.last_session_work_file_context.is_none() {
+            if let Some((start, end)) = pointer_span {
+                self.last_session_work_file_context =
+                    Some(supporting_context[start..end].trim().to_string());
+            }
         }
-        filtered.push_str(tail);
-        filtered.trim().to_string()
+
+        if block_visible {
+            let start = pointer_span
+                .map(|(start, _)| start)
+                .or_else(|| block_span.map(|(start, _, _)| start))
+                .unwrap_or(0);
+            let end = block_span
+                .map(|(_, end, _)| end)
+                .or_else(|| pointer_span.map(|(_, end)| end))
+                .unwrap_or(supporting_context.len());
+            return remove_context_range(supporting_context, start, end);
+        }
+        if pointer_visible {
+            if let Some((start, end)) = pointer_span {
+                return remove_context_range(supporting_context, start, end);
+            }
+        }
+        supporting_context.to_string()
+    }
+
+    fn filter_repeated_tool_repo_hint(
+        &mut self,
+        supporting_context: &str,
+        authoritative: bool,
+    ) -> String {
+        let Some((start, end, block)) = tool_repo_hint_context_block(supporting_context) else {
+            // The tool repository hint is no longer present (for example the
+            // repository became empty); drop the stale compaction anchor. A
+            // partial supplement context never mentions the hint.
+            if authoritative {
+                self.last_tool_repo_hint_context = None;
+            }
+            return supporting_context.to_string();
+        };
+        self.last_tool_repo_hint_context = Some(block.to_string());
+        if self.visible_context_contains(block) {
+            remove_context_range(supporting_context, start, end)
+        } else {
+            supporting_context.to_string()
+        }
     }
 
     pub(crate) fn mark_user_interrupted_work(&mut self) {
@@ -3843,6 +4480,11 @@ impl AgentCore {
     /// Core: the compaction confirmation and the post-clear restatement
     /// carry it so durable work stays re-anchorable.
     pub fn update_session_work_file(&mut self, path: Option<String>) {
+        if self.session_work_file != path {
+            // A different (or removed) work file invalidates the compaction
+            // anchor recorded for the previous path.
+            self.last_session_work_file_context = None;
+        }
         self.session_work_file = path;
     }
 
@@ -3864,18 +4506,62 @@ impl AgentCore {
     }
 
     fn visible_context_contains_line(&self, line: &str) -> bool {
+        self.visible_context_contains(line)
+    }
+
+    /// Reconstructs each visible component before matching so markers that
+    /// straddle a prompt-slice boundary are still found. Hidden slices break
+    /// the component: a match must not bridge text the model cannot see.
+    fn visible_context_contains(&self, needle: &str) -> bool {
+        self.visible_context_contains_matching(|text| text.contains(needle))
+    }
+
+    fn visible_context_contains_matching(&self, mut matches: impl FnMut(&str) -> bool) -> bool {
         if self
             .pending_prompt_components
             .iter()
-            .any(|component| component.content.contains(line))
+            .any(|component| matches(&component.content))
         {
             return true;
         }
-        self.deltas.iter().any(|delta| {
-            delta.slices.iter().any(|slice| {
-                !delta.hidden_slice_ids.contains(&slice.slice_id) && slice.text.contains(line)
-            })
-        })
+        for delta in &self.deltas {
+            let hidden = delta
+                .hidden_slice_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<HashSet<_>>();
+            let mut visible_component = String::new();
+            let mut current_component_id: Option<&str> = None;
+            for slice in &delta.slices {
+                let component_id = if slice.component_id.is_empty() {
+                    slice.slice_id.as_str()
+                } else {
+                    slice.component_id.as_str()
+                };
+                let hidden_slice = hidden.contains(slice.slice_id.as_str());
+                let component_changed = current_component_id
+                    .map(|current| current != component_id)
+                    .unwrap_or(false);
+                if component_changed || hidden_slice {
+                    if matches(&visible_component) {
+                        return true;
+                    }
+                    visible_component.clear();
+                }
+                current_component_id = if hidden_slice {
+                    None
+                } else {
+                    Some(component_id)
+                };
+                if !hidden_slice {
+                    visible_component.push_str(&slice.text);
+                }
+            }
+            if matches(&visible_component) {
+                return true;
+            }
+        }
+        false
     }
 
     fn mailbox_reminder_line(&self) -> Option<String> {
@@ -3936,9 +4622,10 @@ impl AgentCore {
             lines.push(line);
         }
         if let Some(path) = self.session_work_file.as_ref() {
-            // The Host session context restates a one-line work-file pointer
-            // every turn, and the compaction confirmation carries the raw
-            // path too; only restate it here when the visible context does
+            // The Host session context carries a one-line work-file pointer
+            // every turn, but Core keeps the pointer + content only once per
+            // visible context; the compaction confirmation also carries the
+            // raw path. Only restate it here when the visible context does
             // not already carry it (mirrors the mailbox restatement rule).
             let carried = self.visible_context_contains_line(&format!("Session work file: {path}"))
                 || self.visible_context_contains_line(&format!("session work file: {path}"));
@@ -4014,6 +4701,11 @@ impl AgentCore {
         let action_turn_id = unique_id("action_turn");
         self.current_action_turn_id = Some(action_turn_id.clone());
         self.current_action_user_question = user_input.trim().to_string();
+        self.turn_input_delta_id = None;
+        self.pending_turn_input_delta = true;
+        self.pending_supplement_images = None;
+        self.supplement_image_groups.clear();
+        self.turn_image_attachments.clear();
         self.action_audit.begin_turn(
             &action_turn_id,
             now_ms(),
@@ -4054,6 +4746,14 @@ impl AgentCore {
             && supporting_context
                 .map(should_run_memory_precheck)
                 .unwrap_or(false);
+        if supporting_context.is_none() {
+            // A worker role is per-turn. With no supporting context there is
+            // no role for this turn, so a later compaction must not resurrect
+            // the previous turn's role description. Project-level anchors
+            // (work instructions, tool repository, work file) stay available
+            // because their absence here is not an explicit removal signal.
+            self.last_worker_role_contexts.clear();
+        }
         let filtered_supporting_context = supporting_context
             .map(|ctx| self.filter_supporting_context(ctx))
             .filter(|ctx| !ctx.trim().is_empty());
@@ -4214,7 +4914,7 @@ impl AgentCore {
             if let Some(context) = supplement
                 .additional_context
                 .as_deref()
-                .map(|context| self.filter_supporting_context(context))
+                .map(|context| self.filter_supplement_context(context))
                 .filter(|context| !context.trim().is_empty())
             {
                 self.submit_prompt_component(
@@ -4230,6 +4930,29 @@ impl AgentCore {
                 (PromptComponentRole::user(), "user_supplement", "user_input")
             };
             self.submit_prompt_component(role, kind, text, source);
+            if !supplement.images.is_empty() {
+                // Several supplements in one batch flush together; anchor all
+                // of their images to the same user block.
+                let pending = self.pending_supplement_images.get_or_insert_with(Vec::new);
+                pending.extend(supplement.images.iter().cloned());
+                // The ids ride in the same pending batch as the supplement
+                // text. Never submit them from inside a flush: that re-enters
+                // the flush loop.
+                self.submit_prompt_component(
+                    PromptComponentRole::system(),
+                    "runtime_note",
+                    format!(
+                        "Image attachments of the supplement above (id: media type): {}. Same rule as the turn's images: list an id in `context_compress.keep_attachments` to keep it visible across a compression, otherwise it is released.",
+                        supplement
+                            .images
+                            .iter()
+                            .map(|image| format!("{}: {}", image.id, image.media_type))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    "runtime_image_attachments",
+                );
+            }
             added = true;
         }
         added.then(|| CoreStep::NeedModel {
@@ -4289,10 +5012,11 @@ impl AgentCore {
                 || self.forced_compaction_refusals < MAX_CONSECUTIVE_FORCED_COMPACTION_REFUSALS
             {
                 self.current_round = self.current_round.saturating_sub(1);
-                let mut prompt = self.render_prompt();
+                let mut prompt = self.render_request_prompt();
                 let (body, response_trailer) =
                     prompt_render::split_formatted_response_trailer(&prompt);
                 prompt = body.trim_end().to_string();
+                self.push_live_attachment_card(&mut prompt);
                 prompt.push_str("\n\n");
                 if self.manual_compact_trailer_pending {
                     prompt.push_str(prompt_render::MANUAL_CONTEXT_COMPRESS_TRAILER);
@@ -4370,7 +5094,7 @@ impl AgentCore {
                 && protocol_suite.can_show_plain_text_after_repair_failure(&response.content)
             {
                 let final_text = response.content.trim().to_string();
-                slices.extend(self.assistant_replay_slices(
+                slices.extend(self.assistant_response_slices(
                     &raw_model_output,
                     None,
                     Some(&final_text),
@@ -4404,7 +5128,7 @@ impl AgentCore {
                     )),
                 }));
             }
-            slices.extend(self.assistant_replay_slices(
+            slices.extend(self.assistant_response_slices(
                 &raw_model_output,
                 Some(&parsed),
                 Some(&final_text),
@@ -4433,10 +5157,26 @@ impl AgentCore {
         }
         self.last_notifications = notification::notifications_from_envelope(&parsed);
         if !self.last_notifications.is_empty() {
-            let events = host::notification_topic_events(
+            let mut events = host::notification_topic_events(
                 &self.current_session_id(),
                 &self.last_notifications,
             );
+            // The final response carries the turn's net file-change summary
+            // once. Per-action events only carry metadata rows, so a large diff
+            // is not rewritten into every action record in the session log.
+            if !parsed.continue_work {
+                if let Some(net) = self
+                    .file_edits_ledger
+                    .net_evidence_for_turn(&self.current_action_turn_id())
+                {
+                    let turn_edits = file_edits::edits_payload(&net);
+                    for event in &mut events {
+                        if event.topic.name == CORE_TOPIC_MODEL_RESPONSE {
+                            event.payload["turn_edits"] = turn_edits.clone();
+                        }
+                    }
+                }
+            }
             runtime.on_core_topic_events(&events);
         }
         let deferred_compact_replay = parsed.continue_work
@@ -4446,7 +5186,7 @@ impl AgentCore {
             && self.resolved_tool_call_mode != ToolCallMode::Native
             && !deferred_compact_replay
         {
-            slices.extend(self.assistant_replay_slices(&raw_model_output, Some(&parsed), None));
+            slices.extend(self.assistant_response_slices(&raw_model_output, Some(&parsed), None));
         }
         let compact_result_slice_start = slices.len();
         let mut compacted_successfully = false;
@@ -4494,7 +5234,10 @@ impl AgentCore {
                                 Ok(record) => Some(record),
                                 Err(err) => {
                                     let outcome = ActionOutcome::failed(format!(
-                                        "scratch_offload_failed: {err}"
+                                        "The compression could not be completed: offloading \
+                                         the removed context into scratch storage failed \
+                                         (detail: scratch_offload_failed: {err}). Retry the \
+                                         compression."
                                     ))
                                     .with_runtime_metadata("error_type", "ScratchOffloadFailed");
                                     let result = self.format_context_compress_outcome(
@@ -4506,9 +5249,12 @@ impl AgentCore {
                             }
                         }
                         Err(err) => {
-                            let outcome =
-                                ActionOutcome::failed(format!("scratch_offload_failed: {err}"))
-                                    .with_runtime_metadata("error_type", "ScratchOffloadFailed");
+                            let outcome = ActionOutcome::failed(format!(
+                                "The compression could not be completed: offloading the \
+                                 removed context into scratch storage failed (detail: \
+                                 scratch_offload_failed: {err}). Retry the compression."
+                            ))
+                            .with_runtime_metadata("error_type", "ScratchOffloadFailed");
                             let result =
                                 self.format_context_compress_outcome(compact, &outcome, runtime);
                             slices.push(("result_of_llm_action".to_string(), result));
@@ -4522,6 +5268,10 @@ impl AgentCore {
                 // model; only an offload scratch id remains actionable afterward.
                 let _shrink_report =
                     self.apply_prompt_shrink(&discarded_delta_ids, &compact.slice_ids);
+                // Images are not deltas: the model names the ones it still
+                // needs by attachment id; everything else is released.
+                let _released_attachments =
+                    self.apply_attachment_keep_decision(&compact.keep_attachments);
                 if let Some(record) = offload_record.as_ref() {
                     slices.push((
                         "runtime_note".to_string(),
@@ -4590,7 +5340,10 @@ impl AgentCore {
                 compacted_successfully = true;
             } else {
                 let outcome = ActionOutcome::failed(format!(
-                    "invalid_prompt_refs\nmissing_ids: {}\ncurrent_live_delta_refs:\n{}",
+                    "The compression was rejected: some referenced delta ids no longer exist, \
+                     so nothing was removed. Re-run context_compress with `keep` limited to the \
+                     current live refs listed below (detail: invalid_prompt_refs).\nmissing_ids: \
+                     {}\ncurrent_live_delta_refs:\n{}",
                     missing.join(", "),
                     self.live_delta_refs_hint()
                 ))
@@ -4604,8 +5357,8 @@ impl AgentCore {
             // The request succeeded; superseded maintenance instructions and
             // past failure echoes would only pollute future compactions.
             self.hide_prompt_slices_matching("force_shrink_required");
-            self.hide_prompt_slices_matching("error: invalid_prompt_refs");
-            self.hide_prompt_slices_matching("error: scratch_offload_failed");
+            self.hide_prompt_slices_matching("invalid_prompt_refs");
+            self.hide_prompt_slices_matching("scratch_offload_failed");
         }
         if compacted_successfully {
             // A successful compaction is accepted as-is: shrink depth cannot
@@ -4620,24 +5373,30 @@ impl AgentCore {
             // The compacted context may have dropped the work-instruction
             // block. Re-inject the last accepted block right away so the
             // remainder of this turn keeps the project-level guidance (a
-            // new supporting context only arrives with the next turn), and
-            // re-register its fingerprint so that next supporting context
-            // stays filtered as a duplicate.
-            self.loaded_work_instruction_fingerprints.clear();
+            // new supporting context only arrives with the next turn).
+            // Re-inject only when compaction actually dropped the block; a
+            // retained copy is never duplicated.
             if let Some(block) = self.last_work_instruction_context.clone() {
-                self.loaded_work_instruction_fingerprints
-                    .insert(stable_text_fingerprint(&block));
-                slices.push(("runtime_note".to_string(), block));
+                if !self.visible_context_contains(&block) {
+                    slices.push(("runtime_note".to_string(), block));
+                }
             }
-            // The session work file follows the same survival rule: the
-            // compacted context may have dropped its content block, so
-            // re-inject the last accepted block right away and re-register
-            // its fingerprint so the next supporting context stays filtered.
-            self.loaded_session_work_file_fingerprints.clear();
-            if let Some(block) = self.last_session_work_file_context.clone() {
-                self.loaded_session_work_file_fingerprints
-                    .insert(stable_text_fingerprint(&block));
-                slices.push(("runtime_note".to_string(), block));
+            // The session work file follows the same survival rule.
+            if let Some(context) = self.last_session_work_file_context.clone() {
+                slices.push(("runtime_note".to_string(), context));
+            }
+            // Worker-role descriptions and the tool-repository hint are
+            // anchors too. Re-inject only when compaction actually dropped
+            // them, so a retained copy is never duplicated.
+            for context in self.last_worker_role_contexts.clone() {
+                if !self.visible_context_contains(&context) {
+                    slices.push(("runtime_note".to_string(), context));
+                }
+            }
+            if let Some(context) = self.last_tool_repo_hint_context.clone() {
+                if !self.visible_context_contains(&context) {
+                    slices.push(("runtime_note".to_string(), context));
+                }
             }
             if let Some(note) = self.take_process_aggregate_scopes_if_needed() {
                 slices.push(("runtime_note".to_string(), note));
@@ -4649,6 +5408,9 @@ impl AgentCore {
             }
         }
         if compacted_successfully {
+            // The compacted request history no longer carries the previously
+            // delivered MCP summary section; re-append the current set once.
+            self.rendered_native_mcp_section = None;
             // A successful compact gets a dedicated assistant checkpoint in both
             // native and protocol tool-call modes. Keep non-native user-visible
             // progress separate so only replacement context receives the summary
@@ -4683,7 +5445,7 @@ impl AgentCore {
             // Validation or offload failure must not erase the assistant request
             // that produced the runtime error evidence.
             let assistant_slices =
-                self.assistant_replay_slices(&raw_model_output, Some(&parsed), None);
+                self.assistant_response_slices(&raw_model_output, Some(&parsed), None);
             slices.splice(
                 compact_result_slice_start..compact_result_slice_start,
                 assistant_slices,
@@ -4717,11 +5479,16 @@ impl AgentCore {
                 .running_jobs_reminder_line()
                 .map(|line| format!("\n{line}"))
                 .unwrap_or_default();
-            let work_file_line = self
-                .session_work_file
-                .as_ref()
-                .map(|path| format!("\nsession work file: {path}"))
-                .unwrap_or_default();
+            // The re-injected work-file context already carries the pointer.
+            // Only fall back to the bare path when no context was accepted yet.
+            let work_file_line = if self.last_session_work_file_context.is_none() {
+                self.session_work_file
+                    .as_ref()
+                    .map(|path| format!("\nsession work file: {path}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             slices.push((
                 "context_compressed".to_string(),
                 format!(
@@ -4743,7 +5510,7 @@ impl AgentCore {
                 };
             }
             return CoreStep::NeedModel {
-                prompt: self.render_prompt(),
+                prompt: self.render_request_prompt(),
                 rounds_remaining: self.remaining_rounds(),
             };
         }
@@ -4771,7 +5538,7 @@ impl AgentCore {
                         &memo,
                         &final_text,
                     )]);
-                    slices.extend(self.assistant_replay_slices(
+                    slices.extend(self.assistant_response_slices(
                         &raw_model_output,
                         Some(&parsed),
                         Some(&final_text),
@@ -4782,7 +5549,7 @@ impl AgentCore {
                     ));
                     self.append_delta_with_action_output_budget(slices);
                     return CoreStep::NeedModel {
-                        prompt: self.render_prompt(),
+                        prompt: self.render_request_prompt(),
                         rounds_remaining: self.remaining_rounds(),
                     };
                 }
@@ -4792,7 +5559,7 @@ impl AgentCore {
             if self.active_memo.is_some() {
                 self.force_close_memo_on_finish(runtime);
             }
-            slices.extend(self.assistant_replay_slices(
+            slices.extend(self.assistant_response_slices(
                 &raw_model_output,
                 Some(&parsed),
                 Some(&final_text),
@@ -4879,7 +5646,7 @@ impl AgentCore {
                         // already carries it verbatim, so the delta text must
                         // not duplicate the model's own words.
                         if native_calls.is_empty() {
-                            slices.extend(self.assistant_replay_slices(
+                            slices.extend(self.assistant_response_slices(
                                 &raw_model_output,
                                 Some(&parsed),
                                 Some(&stop_summary),
@@ -4911,7 +5678,7 @@ impl AgentCore {
                             self.append_delta_with_action_output_budget(slices);
                         }
                         return CoreStep::NeedModel {
-                            prompt: self.render_prompt(),
+                            prompt: self.render_request_prompt(),
                             rounds_remaining: self.remaining_rounds(),
                         };
                     }
@@ -4928,7 +5695,7 @@ impl AgentCore {
                 // protocol replays the narrative as delta text; native mode
                 // carries it verbatim inside the structured exchange only.
                 if native_calls.is_empty() {
-                    slices.extend(self.assistant_replay_slices(
+                    slices.extend(self.assistant_response_slices(
                         &raw_model_output,
                         Some(&parsed),
                         Some(&stop_summary),
@@ -4999,7 +5766,7 @@ impl AgentCore {
                 };
             }
             return CoreStep::NeedModel {
-                prompt: self.render_prompt(),
+                prompt: self.render_request_prompt(),
                 rounds_remaining: self.remaining_rounds(),
             };
         }
@@ -5017,7 +5784,7 @@ impl AgentCore {
                 };
             }
             return CoreStep::NeedModel {
-                prompt: self.render_prompt(),
+                prompt: self.render_request_prompt(),
                 rounds_remaining: self.remaining_rounds(),
             };
         }
@@ -5025,7 +5792,7 @@ impl AgentCore {
             // Native mode: a plain-text response without tool calls no longer
             // finishes the turn. Keep the text as visible thought and ask the
             // model to either continue working or call task_finished.
-            slices.extend(self.assistant_replay_slices(
+            slices.extend(self.assistant_response_slices(
                 &raw_model_output,
                 Some(&parsed),
                 Some(&response.content),
@@ -5041,7 +5808,7 @@ impl AgentCore {
                 };
             }
             return CoreStep::NeedModel {
-                prompt: self.render_prompt(),
+                prompt: self.render_request_prompt(),
                 rounds_remaining: self.remaining_rounds(),
             };
         }
@@ -5057,7 +5824,7 @@ impl AgentCore {
         } else {
             final_text
         };
-        slices.extend(self.assistant_replay_slices(
+        slices.extend(self.assistant_response_slices(
             &raw_model_output,
             Some(&parsed),
             Some(&final_text),
@@ -5482,7 +6249,7 @@ impl AgentCore {
                 ),
             )]);
             return CoreStep::NeedModel {
-                prompt: self.render_prompt(),
+                prompt: self.render_request_prompt(),
                 rounds_remaining: self.remaining_rounds(),
             };
         };
@@ -5524,8 +6291,6 @@ impl AgentCore {
                     command,
                     background,
                     timeout_ms,
-                    interval_ms,
-                    once_timeout_ms,
                     session_id,
                     turn_id,
                     tool_call_id,
@@ -5537,12 +6302,9 @@ impl AgentCore {
                     cwd,
                     *background,
                     *timeout_ms,
-                    *interval_ms,
-                    *once_timeout_ms,
                     session_id,
                     turn_id,
                     tool_call_id,
-                    interval_ms.is_none(),
                     *tail_out,
                     edited_files,
                     &pending.request,
@@ -5582,7 +6344,7 @@ impl AgentCore {
             };
         }
         CoreStep::NeedModel {
-            prompt: self.render_prompt(),
+            prompt: self.render_request_prompt(),
             rounds_remaining: self.remaining_rounds(),
         }
     }
@@ -5783,7 +6545,7 @@ impl AgentCore {
             };
         }
         CoreStep::NeedModel {
-            prompt: self.render_prompt(),
+            prompt: self.render_request_prompt(),
             rounds_remaining: self.remaining_rounds(),
         }
     }
@@ -5846,7 +6608,7 @@ impl AgentCore {
             "Runtime round budget continued by user.".to_string(),
         )]);
         CoreStep::NeedModel {
-            prompt: self.render_prompt(),
+            prompt: self.render_request_prompt(),
             rounds_remaining: self.remaining_rounds(),
         }
     }
@@ -5910,6 +6672,11 @@ impl AgentCore {
     pub fn render_prompt(&self) -> String {
         self.render_prompt_from_deltas(&self.deltas)
     }
+
+    /// Runtime co-signal submitted right after every user supplement
+    /// component: late supplements must not erase earlier instructions or
+    /// tasks from the final answer's scope.
+    const USER_SUPPLEMENT_REMINDER: &str = "Don't forget the user's previous instructions and tasks. When providing the final response, ensure that it comprehensively addresses all of the user's requests and tasks in the current turn, consolidating and organizing them as appropriate.";
 
     pub fn submit_prompt_component(
         &mut self,
@@ -6004,12 +6771,22 @@ impl AgentCore {
         );
     }
 
+    /// Prompt for the next model request. Rendering marks the native MCP
+    /// summary section as delivered, so unchanged tool sets stop re-appending
+    /// it on every round: the section travels once and then rides the cached
+    /// request history until the tool set changes again.
+    pub fn render_request_prompt(&mut self) -> String {
+        let prompt = self.render_prompt();
+        self.rendered_native_mcp_section = self.native_mcp_request_section();
+        prompt
+    }
+
     pub fn build_next_prompt(&mut self) -> String {
         self.submit_process_aggregate_scopes_if_needed();
         self.submit_runtime_config_changed_notice_if_pending();
         self.guard_pending_action_output_budget();
         self.flush_pending_prompt_components();
-        let rendered = self.render_prompt();
+        let rendered = self.render_request_prompt();
         let mut prompt = rendered.clone();
         if let Some(trailer) = self.take_memo_deleted_trailer() {
             let (body, response_trailer) =
@@ -6033,6 +6810,7 @@ impl AgentCore {
                 prompt_render::CONTEXT_COMPRESS_REQUIRED_TRAILER
             };
             prompt = body.trim_end().to_string();
+            self.push_live_attachment_card(&mut prompt);
             prompt.push_str("\n\n");
             prompt.push_str(compact_trailer);
             if let Some(response_trailer) = response_trailer {
@@ -6192,10 +6970,12 @@ impl AgentCore {
         let delta_id = format!("temp_repair_{}_{}", time_ms, self.repair_attempts);
         let chunks = slice_texts
             .into_iter()
-            .flat_map(|(prompt_type, text)| {
+            .enumerate()
+            .flat_map(|(source_index, (prompt_type, text))| {
+                let component_id = format!("temp_component_{}", source_index + 1);
                 split_prompt_component_text(&prompt_type, &text, PROMPT_SLICE_TEXT_LIMIT)
                     .into_iter()
-                    .map(move |chunk| (prompt_type.clone(), chunk))
+                    .map(move |chunk| (component_id.clone(), prompt_type.clone(), chunk))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -6203,7 +6983,7 @@ impl AgentCore {
         let slices = chunks
             .into_iter()
             .enumerate()
-            .map(|(idx, (prompt_type, text))| {
+            .map(|(idx, (component_id, prompt_type, text))| {
                 let slice_index = idx + 1;
                 PromptSlice {
                     delta_id: delta_id.clone(),
@@ -6212,7 +6992,7 @@ impl AgentCore {
                         delta_id.trim_start_matches("pd_"),
                         slice_index
                     ),
-                    component_id: format!("temp_component_{slice_index}"),
+                    component_id,
                     prompt_type,
                     time_ms,
                     text,
@@ -6262,6 +7042,40 @@ Runtime tool_call ids:",
 - {call_id}: {action}"
             ));
         }
+    }
+
+    /// Drains the captured reasoning of the latest model response into a
+    /// prompt slice when the runtime opt-in is on. `take` semantics keep the
+    /// reasoning attached exactly once, next to the response it explains.
+    fn take_reasoning_slice(&mut self) -> Option<(String, String)> {
+        let (mut reasoning_text, truncated) = self.pending_model_reasoning.take()?;
+        if !self.context_include_reasoning {
+            return None;
+        }
+        if truncated {
+            reasoning_text.push_str("\n[reasoning truncated]");
+        }
+        if reasoning_text.trim().is_empty() {
+            return None;
+        }
+        Some(("model_reasoning".to_string(), reasoning_text))
+    }
+
+    /// Model-response replay slices plus, when enabled, the captured reasoning
+    /// of that same response. Every response path (mid-turn action
+    /// continuations included) funnels through here so the reasoning reaches
+    /// the very next prompt instead of only turn boundaries.
+    fn assistant_response_slices(
+        &mut self,
+        raw_response: &str,
+        parsed: Option<&ParsedEnvelope>,
+        final_text: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let mut slices = self.assistant_replay_slices(raw_response, parsed, final_text);
+        if let Some(reasoning) = self.take_reasoning_slice() {
+            slices.insert(0, reasoning);
+        }
+        slices
     }
 
     fn assistant_replay_slices(
@@ -6347,6 +7161,7 @@ Runtime tool_call ids:",
         logical_time_ms: i64,
     ) -> Option<String> {
         let kind = kind.into();
+        let is_user_supplement = role == PromptComponentRole::User && kind == "user_supplement";
         let mut content = content.into();
         let is_result_class = role.prompt_type_hint(&kind) == "result_of_llm_action";
         // Runtime sideband kinds (job exits, disk pressure, config notices,
@@ -6354,6 +7169,12 @@ Runtime tool_call ids:",
         // previously rode the result_of_llm_action fallback and are not all
         // bounded upstream (host-provided supplement context). Keep the byte
         // gate for them so the move cannot regress unbounded ingress.
+        // The host-injected supporting context (project instruction files and
+        // the session work file) rides the plain `runtime_note` kind on
+        // purpose: it is model-facing guidance, not tool output. Its bounds
+        // are the loader's per-file content cap and context dedupe — never
+        // this per-tool-output byte gate. Oversized components split into
+        // transport chunks that render contiguously byte-for-byte.
         if (is_result_class || prompt_components::is_runtime_sideband_kind(&kind))
             && !prompt_render::is_structured_action_result_envelope(&content)
         {
@@ -6384,9 +7205,29 @@ Runtime tool_call ids:",
             source: source.into(),
             created_at_ms: logical_time_ms,
             sequence,
-            batch_id,
+            batch_id: batch_id.clone(),
             cache_policy_hint: None,
         });
+        // A user supplement rides the user role, and the runtime co-signals
+        // one bounded reminder line right after it: long turns must still
+        // deliver every earlier instruction and task in the final response,
+        // not just the newest supplement text. The note shares the delta so
+        // discard, compression, and replay treat the pair as one unit.
+        if is_user_supplement {
+            self.prompt_component_sequence = self.prompt_component_sequence.saturating_add(1);
+            let reminder_sequence = self.prompt_component_sequence;
+            self.pending_prompt_components.push(PromptComponent {
+                id: format!("pc_{}_{}", logical_time_ms, reminder_sequence),
+                role: PromptComponentRole::System,
+                kind: "runtime_note".to_string(),
+                content: Self::USER_SUPPLEMENT_REMINDER.to_string(),
+                source: "runtime".to_string(),
+                created_at_ms: logical_time_ms,
+                sequence: reminder_sequence,
+                batch_id,
+                cache_policy_hint: None,
+            });
+        }
         Some(id)
     }
 
@@ -6416,6 +7257,14 @@ Runtime tool_call ids:",
         &mut self,
         mut slice_texts: Vec<(String, String)>,
     ) -> bool {
+        // Every model-response delta funnels through here (inline rounds,
+        // native tool rounds, and task_finished exchanges alike). Prepending
+        // the captured reasoning at this single choke point keeps the chain
+        // next to the response it explains without double-attaching it on
+        // paths that already took it via assistant_response_slices.
+        if let Some(reasoning) = self.take_reasoning_slice() {
+            slice_texts.insert(0, reasoning);
+        }
         let action_output_bytes = slice_texts
             .iter()
             .filter(|(prompt_type, _)| prompt_type == "result_of_llm_action")
@@ -6539,7 +7388,7 @@ Runtime tool_call ids:",
         )]);
         Some(ModelInputOverflowRecovery {
             step: CoreStep::NeedModel {
-                prompt: self.render_prompt(),
+                prompt: self.render_request_prompt(),
                 rounds_remaining: self.remaining_rounds(),
             },
             removed_delta_id,
@@ -6561,6 +7410,37 @@ Runtime tool_call ids:",
         let delta_sequence = self.next_delta_sequence;
         self.next_delta_sequence = self.next_delta_sequence.saturating_add(1);
         let delta_id = format!("pd_{delta_sequence}");
+        let carries_user_block = components
+            .iter()
+            .any(|component| component.role == PromptComponentRole::User);
+        if self.pending_turn_input_delta {
+            // Only a delta that carries the user's own text (the `## USER`
+            // block) may anchor the turn's images; a runtime-note-only delta
+            // must not, otherwise the images would land in a RUNTIME block.
+            if carries_user_block {
+                self.pending_turn_input_delta = false;
+                self.turn_input_delta_id = Some(delta_id.clone());
+            }
+        }
+        // A supplement's images anchor to the delta that carries that
+        // supplement's own text; the binding is consumed on that flush.
+        if carries_user_block {
+            if let Some(images) = self.pending_supplement_images.take() {
+                if !images.is_empty() {
+                    for image in &images {
+                        self.turn_image_attachments.push(TurnImageAttachment {
+                            id: image.id.clone(),
+                            media_type: image.media_type.clone(),
+                            data: image.data.clone(),
+                            anchor: TurnImageAnchor::Supplement(delta_id.clone()),
+                            released: false,
+                        });
+                    }
+                    self.supplement_image_groups
+                        .push((delta_id.clone(), images));
+                }
+            }
+        }
         let chunks = components
             .into_iter()
             .flat_map(|component| {
@@ -7461,6 +8341,19 @@ Runtime tool_call ids:",
         if action_counts_as_tool_call(&action.action) {
             self.current_stats.tool_calls += 1;
         }
+        // Baseline the declared edit paths before the worker thread runs the
+        // approved command; refresh happens when its outcome is emitted.
+        if let PendingApprovedAction::RunBash {
+            cwd,
+            turn_id,
+            edited_files,
+            ..
+        } = &pending.approved_action
+        {
+            if !edited_files.is_empty() {
+                self.file_edits_ledger.register(cwd, turn_id, edited_files);
+            }
+        }
         thread::spawn(move || {
             let wall_start = Instant::now();
             let result = match &pending_for_thread.approved_action {
@@ -7468,8 +8361,6 @@ Runtime tool_call ids:",
                     command,
                     background,
                     timeout_ms,
-                    interval_ms,
-                    once_timeout_ms,
                     session_id,
                     turn_id,
                     tool_call_id,
@@ -7484,12 +8375,9 @@ Runtime tool_call ids:",
                         cwd,
                         *background,
                         *timeout_ms,
-                        *interval_ms,
-                        *once_timeout_ms,
                         session_id,
                         turn_id,
                         tool_call_id,
-                        interval_ms.is_none(),
                         *tail_out,
                         edited_files,
                         &pending_for_thread.request,
@@ -7529,52 +8417,38 @@ Runtime tool_call ids:",
         }
         thread::spawn(move || {
             let wall_start = Instant::now();
-            let loop_command = action.input_str("loop_cmd");
-            let is_regular_command = loop_command.is_empty();
-            let cmd_command = action.input_str("cmd");
-            let command = if is_regular_command {
-                cmd_command.clone()
-            } else {
-                loop_command.clone()
-            };
-            let result = if !loop_command.is_empty() && !cmd_command.is_empty() {
-                ActionExecution::Completed(ActionOutcome::failed(
-                    format!(
-                        "Action result: {}\nThe command was not executed.\nReason: The action provided both cmd and loop_cmd. Use cmd for a normal/background command, or loop_cmd with interval_ms for polling.",
-                        action.action
-                    ),
+            let not_executed = |reason: String| {
+                ActionOutcome::failed(format!(
+                    "Action result: {}\nThe command was not executed.\nReason: {}",
+                    action.action, reason
                 ))
-            } else {
-                let mut should_cancel = || cancel_requested.load(Ordering::SeqCst);
-                let mut runtime = CancelOnlyActionRuntime::new(&mut should_cancel);
-                shell_exec::execute_run_bash_with_tail(
-                    &command,
-                    &cwd,
-                    action.background(),
-                    if is_regular_command {
-                        action.timeout_ms_i64(5000)
-                    } else {
-                        action
-                            .input_i64("loop_timeout_ms")
-                            .unwrap_or(shell_exec::DEFAULT_LOOP_TIMEOUT_MS)
-                    },
-                    action.input_u64("interval_ms"),
-                    action.input_u64("once_timeout_ms").unwrap_or(5000),
-                    action.input_list("edit"),
-                    BashApprovalMode::Approve,
-                    &shell_jobs,
-                    &session_id,
-                    &turn_id,
-                    action.call_id.as_str(),
-                    is_regular_command,
-                    action
-                        .raw_input
-                        .get("tail_out")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
-                    &mut runtime,
-                )
             };
+            let command = match shell_exec::regular_command_from_action(&action) {
+                Ok(command) => command,
+                Err(reason) => {
+                    return (idx, action_for_audit, not_executed(reason), None);
+                }
+            };
+            let mut should_cancel = || cancel_requested.load(Ordering::SeqCst);
+            let mut runtime = CancelOnlyActionRuntime::new(&mut should_cancel);
+            let result = shell_exec::execute_run_bash_with_tail(
+                &command,
+                &cwd,
+                action.background(),
+                action.timeout_ms_i64(5_000),
+                action.input_list("edit"),
+                BashApprovalMode::Approve,
+                &shell_jobs,
+                &session_id,
+                &turn_id,
+                action.call_id.as_str(),
+                action
+                    .raw_input
+                    .get("tail_out")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                &mut runtime,
+            );
             let outcome = match result {
                 ActionExecution::Completed(mut outcome) => {
                     if outcome.elapsed_ms.is_none() {
@@ -7779,9 +8653,12 @@ Runtime tool_call ids:",
         let executor_target = match executor::resolve_action(&self.capabilities, &action.action) {
             Ok(target) => target,
             Err(err) => {
+                let available = self.capabilities.available_tool_names().join(", ");
                 let outcome = ActionOutcome::failed(format!(
-                    "Action result: {}\nerror: {}",
-                    action.action, err
+                    "Action result: {}\nerror: The action \"{}\" was not executed: it is not \
+                     an available tool in this session (detail: {err}). Available tools: \
+                     {available}. Call one of the listed tools by its exact name.",
+                    action.action, action.action
                 ));
                 self.record_action_audit(
                     &action_for_audit,
@@ -7802,9 +8679,12 @@ Runtime tool_call ids:",
             .capabilities
             .validate_action_input(&action.action, &action.raw_input)
         {
+            let guidance = self
+                .capabilities
+                .invalid_input_guidance(&action.action, &issue);
             let outcome = ActionOutcome::failed(format!(
-                "Action result: {}\nerror: invalid_input\nmessage: {}",
-                action.action, issue
+                "Action result: {}\nerror: invalid_input\nmessage: {guidance}",
+                action.action
             ));
             self.record_action_audit(&action_for_audit, "invalid_input", Some(&outcome.text));
             self.emit_action_finish_topic(
@@ -7845,14 +8725,18 @@ Runtime tool_call ids:",
                     {
                         Ok(outcome) => outcome,
                         Err(error) => ActionOutcome::failed(format!(
-                            "Action result: {}\nstatus: failed\nerror: {}",
-                            action.action, error
+                            "Action result: {}\nstatus: failed\nerror: The MCP tool call \
+                             failed before producing a result (detail: {error}). Check the \
+                             server state and arguments, then retry or use a different tool.",
+                            action.action
                         )),
                     }
                 }
                 None => ActionOutcome::failed(format!(
-                    "Action result: {}\nstatus: failed\nerror: mcp_server_not_enabled",
-                    action.action
+                    "Action result: {}\nstatus: failed\nerror: The MCP server behind \"{}\" \
+                     is not enabled for this session (detail: mcp_server_not_enabled). Enable \
+                     the server in the session settings or use a different tool.",
+                    action.action, action.action
                 )),
             };
             self.record_action_audit(
@@ -7890,8 +8774,9 @@ Runtime tool_call ids:",
         ) {
             Ok(Some(execution)) => execution,
             Ok(None) => ActionExecution::Completed(ActionOutcome::failed(format!(
-                "Action result: {}\nunsupported native action",
-                dispatch_name
+                "Action result: {}\nerror: The tool \"{}\" has no executable binding in this \
+                 runtime build (unsupported native action). Use a different tool.",
+                dispatch_name, dispatch_name
             ))),
             Err(_) => {
                 let outcome = ActionOutcome::failed(format!(
@@ -7983,6 +8868,9 @@ Runtime tool_call ids:",
         if let Ok(serialized) = serde_json::to_string(&tool_output) {
             event.payload["tool_output_bytes"] = json!(serialized.len());
         }
+        if let Some(preview) = tool_output_preview_text(&tool_output) {
+            event.payload["tool_output_preview"] = json!(preview);
+        }
         match cpu_time {
             Some(duration) => {
                 event.payload["cpu_time_ns"] =
@@ -8004,6 +8892,19 @@ Runtime tool_call ids:",
         }
         if let Some(pid) = managed_running_bash_pid(outcome) {
             event.payload["pid"] = json!(pid);
+        }
+        if let Some(edits) = &outcome.edits {
+            event.payload["edits"] = file_edits::edits_payload(edits);
+            // The turn ledger owns the begin-to-end summary; ship its net
+            // rows alongside the per-call evidence so hosts render the
+            // authoritative fold instead of re-deriving one.
+            let turn_id = self.current_action_turn_id();
+            if let Some(net) = self
+                .file_edits_ledger
+                .net_evidence_for_turn_metadata(&turn_id)
+            {
+                event.payload["turn_edits"] = file_edits::edits_payload(&net);
+            }
         }
         runtime.on_core_topic_events(&[event]);
     }
@@ -9416,15 +10317,29 @@ fn split_text_for_prompt_slices(text: &str, limit: usize) -> Vec<String> {
 
 fn work_instruction_context_block(supporting_context: &str) -> Option<(usize, usize, &str)> {
     let start = supporting_context.find("work_directory_instructions:")?;
-    let relative_end_marker = supporting_context[start..].rfind("[END PROJECT INSTRUCTION")?;
-    let marker_start = start + relative_end_marker;
-    let after_marker = supporting_context[marker_start..]
-        .find(']')
-        .map(|idx| marker_start + idx + 1)?;
-    let end = supporting_context[after_marker..]
-        .find('\n')
-        .map(|idx| after_marker + idx + 1)
-        .unwrap_or(supporting_context.len());
+    // Walk the contiguous instruction blocks. Using `rfind` over the whole
+    // remaining context would swallow every later section when an uploaded
+    // file happens to contain the same end marker.
+    let mut cursor = start;
+    let end = loop {
+        let begin = supporting_context[cursor..].find("[BEGIN PROJECT INSTRUCTION")?;
+        let begin = cursor + begin;
+        let marker_start = begin + supporting_context[begin..].find("[END PROJECT INSTRUCTION")?;
+        let after_marker = supporting_context[marker_start..]
+            .find(']')
+            .map(|idx| marker_start + idx + 1)?;
+        let block_end = supporting_context[after_marker..]
+            .find('\n')
+            .map(|idx| after_marker + idx + 1)
+            .unwrap_or(supporting_context.len());
+        let rest = &supporting_context[block_end..];
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with("[BEGIN PROJECT INSTRUCTION") {
+            cursor = block_end + (rest.len() - trimmed.len());
+        } else {
+            break block_end;
+        }
+    };
     let block = supporting_context[start..end].trim();
     if block.contains("[BEGIN PROJECT INSTRUCTION") {
         Some((start, end, block))
@@ -9449,6 +10364,59 @@ fn session_work_file_context_block(supporting_context: &str) -> Option<(usize, u
         Some((start, end, block))
     } else {
         None
+    }
+}
+
+const TOOL_REPO_HINT_PREFIX: &str = "Previously accumulated reusable scripts are available at: ";
+
+fn tool_repo_hint_context_block(supporting_context: &str) -> Option<(usize, usize, &str)> {
+    let start = supporting_context.find(TOOL_REPO_HINT_PREFIX)?;
+    if start > 0 && !supporting_context[..start].ends_with('\n') {
+        return None;
+    }
+    let end = supporting_context[start..]
+        .find("\n\n")
+        .map(|idx| start + idx)
+        .unwrap_or(supporting_context.len());
+    let block = supporting_context[start..end].trim();
+    if block.starts_with(TOOL_REPO_HINT_PREFIX) {
+        Some((start, end, block))
+    } else {
+        None
+    }
+}
+
+fn session_work_file_pointer_path(pointer: &str) -> Option<&str> {
+    let rest = pointer.strip_prefix("Session work file: ")?;
+    let end = rest.find(". You SHOULD ")?;
+    Some(&rest[..end])
+}
+
+fn session_work_file_pointer_span(context: &str, limit: usize) -> Option<(usize, usize)> {
+    let region = &context[..limit.min(context.len())];
+    let start = region.rfind("Session work file: ")?;
+    if start > 0 && !region[..start].ends_with('\n') {
+        return None;
+    }
+    let line_end = context[start..]
+        .find('\n')
+        .map(|idx| start + idx)
+        .unwrap_or(context.len());
+    let mut end = line_end;
+    while end > start && context.as_bytes()[end - 1] == b'\r' {
+        end -= 1;
+    }
+    Some((start, end))
+}
+
+fn remove_context_range(context: &str, start: usize, end: usize) -> String {
+    let before = context[..start].trim_end();
+    let after = context[end..].trim_start();
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => after.to_string(),
+        (false, true) => before.to_string(),
+        (false, false) => format!("{before}\n\n{after}"),
     }
 }
 

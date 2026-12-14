@@ -32,6 +32,8 @@ import {
   coalesceActionLifecycle,
   completedModelEventsByRound,
   compareTurnTimelineItems,
+  isTimerEntryText,
+  mergeLoadedSessionTurns,
   parseMailboxEntryText,
   parseTimerEntryText,
   compareTurnStreamItems,
@@ -47,11 +49,15 @@ import {
   groupDecisionsBySessionTurn,
   hasOnlyFreeTalkActivity,
   manualToolGenCommand,
+  MAX_AUTO_HYDRATE_EVENTS,
+  MAX_CLIENT_TURN_EVENTS,
   MAX_CLIENT_TURNS,
   timelineEventsSignature,
   timelineOutlineShapeKey,
+  turnDefaultsToArchived,
   turnNeedsFullEventFetch,
   turnHistoryHydrationOrder,
+  turnsToAutoHydrate,
   streamProcessOutlineSections,
   messagesFromHistoryRecords,
   MAX_RENDERED_MESSAGES,
@@ -3098,6 +3104,62 @@ describe("web topic view model", () => {
     });
   });
 
+  it("moves the cache-hit recording window forward on telemetry_reset_at_ms", () => {
+    const restarted = session("session_cache_reset");
+    restarted.messages = [
+      {
+        id: "restart",
+        role: "system",
+        kind: "runtime_restart",
+        text: "runtime restarted",
+        created_at_ms: 200,
+      },
+    ];
+    restarted.turns = [
+      {
+        ...turn("t1", "working"),
+        created_at_ms: 150,
+        events: [
+          {
+            event_id: "cold_usage",
+            source: "worker_activity",
+            created_at_ms: 220,
+            payload: {
+              kind: "model_response",
+              usage: { prompt_tokens: 20_000, cached_tokens: 0 },
+            },
+          },
+          {
+            event_id: "warm_before_reset",
+            source: "worker_activity",
+            created_at_ms: 230,
+            payload: {
+              kind: "model_response",
+              usage: { prompt_tokens: 10_000, cached_tokens: 9_000 },
+            },
+          },
+          {
+            event_id: "warm_after_reset",
+            source: "worker_activity",
+            created_at_ms: 250,
+            payload: {
+              kind: "model_response",
+              usage: { prompt_tokens: 5_000, cached_tokens: 2_500 },
+            },
+          },
+        ],
+      },
+    ];
+    // Without the reset boundary the cold-start request is skipped and both
+    // warm requests contribute (11500/15000 ≈ 76.7%).
+    expect(sessionCacheHitPercent(restarted)).toBeCloseTo(76.666666, 5);
+    // After a mid-turn reset only post-reset requests count: 2500/5000 = 50%.
+    restarted.telemetry_reset_at_ms = 240;
+    expect(sessionCacheHitPercent(restarted)).toBeCloseTo(50, 8);
+    restarted.telemetry_reset_at_ms = 251;
+    expect(sessionCacheHitPercent(restarted)).toBeUndefined();
+  });
+
   it("resets session context usage at the latest runtime restart boundary", () => {
     const restarted = session("session_restarted");
     const oldTurn = turn("old", "finished");
@@ -3276,6 +3338,189 @@ describe("web topic view model", () => {
       created_at_ms: 4,
     });
     expect(activeModelRetryStatus(changingFailure)?.kind).toBe("retrying");
+  });
+
+  it("clears the retry pill as soon as the model returns normally", () => {
+    // 用户反馈：模型正常返回后，服务异常胶囊还挂着不消失。旧逻辑只认
+    // model_request / model_response 两类活动，而压缩抑制轮不发光
+    // model_response，流式内容也先于它到达——胶囊一直挂到下一轮请求。
+    const retryEvent = {
+      event_id: "retry",
+      source: "worker_activity" as const,
+      created_at_ms: 2,
+      payload: {
+        kind: "model_retry",
+        attempt: 2,
+        max_attempts: 100,
+        delay_ms: 4_000,
+        error: "model_http_503: upstream unavailable",
+      },
+    };
+    const workerEvent = (
+      event_id: string,
+      payload: Record<string, unknown>,
+      created_at_ms = 3,
+    ) => ({ event_id, source: "worker_activity" as const, created_at_ms, payload });
+    const coreEvent = (
+      event_id: string,
+      payload: Record<string, unknown>,
+      created_at_ms = 3,
+    ) => ({ event_id, source: "core_topic" as const, created_at_ms, payload });
+
+    // 场景一：重试成功进入压缩抑制轮——没有 model_response 活动，只有
+    // 仅在 Ok 路径发射的 model_request_completed。
+    const suppressed = turn("suppressed", "working");
+    suppressed.events = [
+      retryEvent,
+      workerEvent("completed", {
+        kind: "model_request_completed",
+        round: 3,
+        latency_ms: 5_100,
+        ttft_ms: 800,
+      }),
+    ];
+    expect(activeModelRetryStatus(suppressed)).toBeNull();
+
+    // 场景二：流式返回——内容（core.model.response 主题）先于解析响应到达。
+    const streaming = turn("streaming", "working");
+    streaming.events = [
+      retryEvent,
+      coreEvent(
+        "response-topic",
+        topic("core.model.response", {
+          status: "intermediate",
+          free_talk: "正在继续输出",
+        }),
+        4,
+      ),
+    ];
+    expect(activeModelRetryStatus(streaming)).toBeNull();
+
+    // 场景三：新一轮请求开始照旧清除（原语义回归保护）。
+    const nextRound = turn("next-round", "working");
+    nextRound.events = [retryEvent, workerEvent("req", { kind: "model_request", round: 4 })];
+    expect(activeModelRetryStatus(nextRound)).toBeNull();
+
+    // 修复不回退：协议修复（retrying）在等待其请求期间仍保持显示。
+    const repairKept = turn("repair-kept", "working");
+    repairKept.events = [
+      coreEvent(
+        "repair",
+        topic("core.model.repair", { attempt: 2, max_attempts: 20, issue: "missing_response_root" }),
+        1,
+      ),
+      workerEvent("req", { kind: "model_request", round: 2 }, 2),
+    ];
+    expect(activeModelRetryStatus(repairKept)).toMatchObject({ kind: "retrying" });
+  });
+
+  it("clears the retry pill once the streaming preview shows the model responding", () => {
+    // 用户反馈：thinking 先行的响应已在流式输出（thinking 指示器都亮了），
+    // 「模型服务异常 N/10」胶囊仍挂到整轮完成。core.model.preview 是流式
+    // 期间最早到达的信号，携带真实输出证据（流阶段/首 token/计词/正文）
+    // 即视为模型已在响应；失败尝试的尾部预览随后仍会被按时间序到达的
+    // model_retry 重新立起。
+    const retryEvent = {
+      event_id: "retry",
+      source: "worker_activity" as const,
+      created_at_ms: 2,
+      payload: {
+        kind: "model_retry",
+        attempt: 4,
+        max_attempts: 10,
+        delay_ms: 4_000,
+        error: "model_http_503: upstream unavailable",
+      },
+    };
+    const workerEvent = (
+      event_id: string,
+      payload: Record<string, unknown>,
+      created_at_ms = 3,
+    ) => ({ event_id, source: "worker_activity" as const, created_at_ms, payload });
+    const coreEvent = (
+      event_id: string,
+      payload: Record<string, unknown>,
+      created_at_ms = 3,
+    ) => ({ event_id, source: "core_topic" as const, created_at_ms, payload });
+    const previewTopic = (overrides: Record<string, unknown>) =>
+      topic("core.model.preview", {
+        attempt: 4,
+        revision: 1,
+        thinking_words: 0,
+        ttft_ms: null,
+        stream_phase: null,
+        response: null,
+        ...overrides,
+      });
+
+    // 场景一：thinking 先行——stream_phase 已进入 thinking（0 words 0s 状态）。
+    const thinkingFirst = turn("thinking-first", "working");
+    thinkingFirst.events = [
+      retryEvent,
+      coreEvent("preview", previewTopic({ stream_phase: "thinking" })),
+    ];
+    expect(activeModelRetryStatus(thinkingFirst)).toBeNull();
+
+    // 场景二：纯文本模型——首 token 计时到达（无流阶段标记，正文流式可见）。
+    const firstToken = turn("first-token", "working");
+    firstToken.events = [
+      retryEvent,
+      coreEvent(
+        "preview",
+        previewTopic({
+          ttft_ms: 900,
+          response: { attempt: 4, revision: 2, text: "Hel", status: "streaming" },
+        }),
+      ),
+    ];
+    expect(activeModelRetryStatus(firstToken)).toBeNull();
+
+    // 场景三：thinking 已计词同样成立。
+    const counted = turn("counted", "working");
+    counted.events = [
+      retryEvent,
+      coreEvent("preview", previewTopic({ thinking_words: 12 })),
+    ];
+    expect(activeModelRetryStatus(counted)).toBeNull();
+
+    // 场景四：协议修复（retrying）在其请求真正开始流式输出后同样清除。
+    const repaired = turn("repaired", "working");
+    repaired.events = [
+      coreEvent(
+        "repair",
+        topic("core.model.repair", { attempt: 2, max_attempts: 20, issue: "missing_response_root" }),
+        1,
+      ),
+      workerEvent("req", { kind: "model_request", round: 2 }, 2),
+      coreEvent("preview", previewTopic({ stream_phase: "responding" }), 4),
+    ];
+    expect(activeModelRetryStatus(repaired)).toBeNull();
+
+    // 场景五（回归保护）：无输出证据的预览不清除。
+    const noEvidence = turn("no-evidence", "working");
+    noEvidence.events = [retryEvent, coreEvent("preview", previewTopic({}))];
+    expect(activeModelRetryStatus(noEvidence)).toMatchObject({
+      kind: "service-error",
+      progress: "4/10",
+    });
+
+    // 场景六（回归保护）：带部分输出的失败尝试尾部预览清掉胶囊后，按时间
+    // 序到达的下一次 model_retry 重新立起（进度推进到 5/10）。
+    const reestablished = turn("reestablished", "working");
+    reestablished.events = [
+      retryEvent,
+      coreEvent("preview", previewTopic({ revision: 2, thinking_words: 3 })),
+      {
+        ...retryEvent,
+        event_id: "retry-2",
+        created_at_ms: 4,
+        payload: { ...retryEvent.payload, attempt: 5 },
+      },
+    ];
+    expect(activeModelRetryStatus(reestablished)).toMatchObject({
+      kind: "service-error",
+      progress: "5/10",
+    });
   });
 
   it("labels retryable model failures by their actual cause", () => {
@@ -3563,6 +3808,57 @@ describe("web topic view model", () => {
     });
   });
 
+  it("maps the four timer tools to the shared timer activity row", () => {
+    const repeat = activityFromTopic(
+      topic("core.action", {
+        action: "timer_every",
+        status: "running",
+        input: { name: "progress-watch", prompt: "继续任务", interval_ms: 900000 },
+      }),
+    );
+    expect(repeat).toMatchObject({
+      tone: "action",
+      title: "Timer · running",
+      tool_name: "timer_every",
+      timer: { kind: "new_repeat", name: "progress-watch", intervalMs: 900000 },
+    });
+
+    const once = activityFromTopic(
+      topic("core.action", {
+        action: "timer_after",
+        status: "completed",
+        input: { prompt: "提醒我", delay_ms: 60000 },
+      }),
+    );
+    expect(once.title).toContain("Timer");
+    expect(once).toMatchObject({
+      timer: { kind: "new_once", afterMs: 60000 },
+    });
+
+    const on = activityFromTopic(
+      topic("core.action", {
+        action: "timer_on",
+        status: "completed",
+        input: { prompt: "压缩后续读", event: "after_compression" },
+      }),
+    );
+    expect(on).toMatchObject({
+      timer: { kind: "new_trigger", triggerEvent: "after_compression" },
+    });
+
+    const cancel = activityFromTopic(
+      topic("core.action", {
+        action: "timer_cancel",
+        status: "completed",
+        input: { name: "progress-watch" },
+      }),
+    );
+    expect(cancel.title).toContain("Timer");
+    expect(cancel).toMatchObject({
+      timer: { kind: "delete", name: "progress-watch" },
+    });
+  });
+
   it("renders run_bash commands as Bash code and keeps the structured status", () => {
     const activity = activityFromTopic(
       topic("core.action", {
@@ -3604,29 +3900,40 @@ describe("web topic view model", () => {
       timeout_ms: 5000,
     });
 
-    const poll = activityFromTopic(
+    const repeat = activityFromTopic(
       topic("core.action", {
         action: "run_powershell",
         status: "running",
         input: {
-          loop_cmd: "if (Test-Path done) { exit 0 } else { exit 1 }",
+          cmd: "$null = 1",
+          repeat: 600,
+          interval_ms: 1000,
+          until: { command: "if (Test-Path done) { exit 0 } else { exit 1 }" },
         },
         kind: {
           kind: "bash",
-          command: "if (Test-Path done) { exit 0 } else { exit 1 }",
-          mode: "poll",
-          interval_ms: 1000,
-          loop_timeout_ms: 600000,
+          command: "$null = 1",
+          mode: "repeat",
+          repeat: {
+            max_attempts: 600,
+            interval_ms: 1000,
+            until: { command: "if (Test-Path done) { exit 0 } else { exit 1 }" },
+          },
+          timeout_ms: null,
         },
       }),
     );
-    expect(poll).toMatchObject({
-      title: "Poll · running",
+    expect(repeat).toMatchObject({
+      title: "Repeat · running",
       tool_name: "run_powershell",
-      tool_mode: "poll",
+      tool_mode: "repeat",
+      code: "$null = 1",
       code_language: "powershell",
-      interval_ms: 1000,
-      loop_timeout_ms: 600000,
+      repeat: {
+        max_attempts: 600,
+        interval_ms: 1000,
+        until: { command: "if (Test-Path done) { exit 0 } else { exit 1 }" },
+      },
     });
   });
 
@@ -3650,28 +3957,44 @@ describe("web topic view model", () => {
       timeout_ms: 5000,
     });
 
-    const poll = activityFromTopic(
+    const repeat = activityFromTopic(
       topic("core.action", {
         action: "run_bash",
         status: "running",
-        input: { loop_cmd: "test -f done" },
+        input: { cmd: "true", repeat: 600, interval_ms: 1000, until: { file_exists: "done" } },
         kind: {
           kind: "bash",
-          command: "test -f done",
-          mode: "poll",
-          interval_ms: 1000,
-          loop_timeout_ms: 600000,
+          command: "true",
+          mode: "repeat",
+          repeat: { max_attempts: 600, interval_ms: 1000, until: { file_exists: "done" } },
+          timeout_ms: null,
         },
       }),
     );
-    expect(poll).toMatchObject({
-      tool_mode: "poll",
-      interval_ms: 1000,
-      loop_timeout_ms: 600000,
+    expect(repeat).toMatchObject({
+      tool_mode: "repeat",
+      timeout_ms: undefined,
+      repeat: { max_attempts: 600, interval_ms: 1000, until: { file_exists: "done" } },
+    });
+
+    // Raw model input alone (records without a kind projection) still yields
+    // the repeat presentation used for the live countdown budget.
+    const rawInput = activityFromTopic(
+      topic("core.action", {
+        action: "run_bash",
+        status: "running",
+        input: { cmd: "true", repeat: 5, interval_ms: 200 },
+      }),
+    );
+    expect(rawInput).toMatchObject({
+      tool_mode: "repeat",
+      repeat: { max_attempts: 5, interval_ms: 200 },
     });
   });
 
-  it("renders polling run_bash as Poll and preserves its loop command", () => {
+  it("still renders historical loop_cmd polling records as Repeat", () => {
+    // Pre-repeat history: kind.mode === "poll" with loop_cmd input. Only the
+    // rendering path keeps this compatibility; model input no longer accepts it.
     const activity = activityFromTopic(
       topic("core.action", {
         action: "run_bash",
@@ -3682,16 +4005,58 @@ describe("web topic view model", () => {
           command: "test -f build/done",
           mode: "poll",
           interval_ms: 1000,
+          loop_timeout_ms: 600000,
         },
       }),
     );
     expect(activity).toMatchObject({
       tone: "action",
-      title: "Poll · running",
+      title: "Repeat · running",
       tool_name: "run_bash",
       tool_mode: "poll",
       code: "test -f build/done",
       code_language: "bash",
+    });
+    expect(activity.repeat).toBeUndefined();
+
+    // Even older records without a kind projection fall back to loop_cmd.
+    const legacy = activityFromTopic(
+      topic("core.action", {
+        action: "run_bash",
+        status: "running",
+        input: { loop_cmd: "test -f build/done" },
+      }),
+    );
+    expect(legacy).toMatchObject({
+      tool_mode: "poll",
+      title: "Repeat · running",
+      code: "test -f build/done",
+    });
+  });
+
+  it("renders repeat run_bash with its until condition", () => {
+    const activity = activityFromTopic(
+      topic("core.action", {
+        action: "run_bash",
+        status: "running",
+        input: { cmd: "true", repeat: 30, interval_ms: 2000, until: { file_exists: "/tmp/done.flag" } },
+        kind: {
+          kind: "bash",
+          command: "true",
+          mode: "repeat",
+          repeat: { max_attempts: 30, interval_ms: 2000, until: { file_exists: "/tmp/done.flag" } },
+          timeout_ms: null,
+        },
+      }),
+    );
+    expect(activity).toMatchObject({
+      tone: "action",
+      title: "Repeat · running",
+      tool_name: "run_bash",
+      tool_mode: "repeat",
+      code: "true",
+      code_language: "bash",
+      repeat: { max_attempts: 30, interval_ms: 2000, until: { file_exists: "/tmp/done.flag" } },
     });
   });
 
@@ -3866,28 +4231,17 @@ describe("web topic view model", () => {
     });
   });
 
-  it("keeps Poll mode and final duration after action lifecycle coalescing", () => {
-    const start = actionEvent(
-      "1000",
-      "start",
-      "running",
-      { loop_cmd: "test -f build/done" },
-      "poll",
-    );
-    const finish = actionEvent(
-      "19000",
-      "finish",
-      "completed",
-      { loop_cmd: "test -f build/done" },
-      "poll",
-    );
+  it("keeps repeat mode and final duration after action lifecycle coalescing", () => {
+    const input = { cmd: "true", repeat: 30, interval_ms: 2000, until: { file_exists: "/tmp/done.flag" } };
+    const start = actionEvent("1000", "start", "running", input);
+    const finish = actionEvent("19000", "finish", "completed", input);
     const [completed] = coalesceActionLifecycle([start, finish]);
     const completedTopic = completed.payload as unknown as CoreTopicEvent;
 
     expect(activityFromTopic(completedTopic)).toMatchObject({
-      title: "Poll · ✓",
-      tool_mode: "poll",
-      code: "test -f build/done",
+      title: "Repeat · ✓",
+      tool_mode: "repeat",
+      code: "true",
       elapsed_ms: 18000,
     });
   });
@@ -5094,6 +5448,13 @@ describe("parseTimerEntryText", () => {
     const text = "正文 [timer:late] 不是前缀";
     expect(parseTimerEntryText(text)).toEqual({ name: null, prompt: text });
   });
+
+  it("recognizes only a leading timer marker", () => {
+    expect(isTimerEntryText("[timer:name] prompt")).toBe(true);
+    expect(isTimerEntryText("[timer:] prompt")).toBe(true);
+    expect(isTimerEntryText("正文 [timer:late] 不是前缀")).toBe(false);
+    expect(isTimerEntryText("[timer:name")).toBe(false);
+  });
 });
 
 
@@ -5146,6 +5507,65 @@ describe("turnNeedsFullEventFetch", () => {
     expect(turnNeedsFullEventFetch(slimmed, { streamUiMode: true, streamArchive: false, timelineActive: false })).toBe(false);
     expect(turnNeedsFullEventFetch(full, { streamUiMode: true, streamArchive: false, timelineActive: true })).toBe(false);
     expect(turnNeedsFullEventFetch(unflagged, { streamUiMode: true, streamArchive: false, timelineActive: true })).toBe(false);
+  });
+
+  it("keeps very long restored turns on their bounded preview", () => {
+    const long = {
+      state: "completed",
+      events_slimmed: true,
+      history_event_count: MAX_AUTO_HYDRATE_EVENTS + 1,
+    } as unknown as WebTurn;
+    const atLimit = {
+      state: "completed",
+      events_slimmed: true,
+      history_event_count: MAX_AUTO_HYDRATE_EVENTS,
+    } as unknown as WebTurn;
+    expect(turnNeedsFullEventFetch(long, { streamUiMode: true, streamArchive: false, timelineActive: true })).toBe(false);
+    expect(turnNeedsFullEventFetch(atLimit, { streamUiMode: true, streamArchive: false, timelineActive: true })).toBe(true);
+  });
+});
+
+describe("restored history lightweight default", () => {
+  const restored = (turnId: string, count = 120) =>
+    ({
+      turn_id: turnId,
+      state: "completed",
+      events_slimmed: true,
+      history_event_count: count,
+    }) as unknown as WebTurn;
+  const live = { turn_id: "live", state: "completed", events_slimmed: false } as unknown as WebTurn;
+  const working = { turn_id: "working", state: "working", events_slimmed: true } as unknown as WebTurn;
+
+  it("keeps only the newest turn inline; older restored turns start compact", () => {
+    expect(turnDefaultsToArchived(restored("old"), false)).toBe(true);
+    expect(turnDefaultsToArchived(restored("new"), true)).toBe(false);
+    expect(turnDefaultsToArchived(live, false)).toBe(false);
+    expect(turnDefaultsToArchived(working, false)).toBe(false);
+  });
+
+  it("auto-hydrates only the newest turn so history never chains full pages", () => {
+    const options = { streamUiMode: true, streamArchive: false, timelineActive: true };
+    const ids = turnsToAutoHydrate([restored("old"), restored("middle"), restored("new")], options).map((turn) => turn.turn_id);
+    expect(ids).toEqual(["new"]);
+    expect(turnsToAutoHydrate([restored("old"), working], options)).toEqual([]);
+  });
+});
+
+describe("long-turn client retention", () => {
+  it("keeps only the newest events per turn so per-event work stays bounded", () => {
+    let current = upsertTurn(session("session_1"), turn("turn_1"));
+    for (let index = 0; index < MAX_CLIENT_TURN_EVENTS + 5; index += 1) {
+      current = appendTurnEvent(current, "turn_1", {
+        event_id: `event_${index}`,
+        source: "worker_activity",
+        payload: {},
+        created_at_ms: index + 1,
+      });
+    }
+    const events = current.turns[0].events;
+    expect(events.length).toBe(MAX_CLIENT_TURN_EVENTS);
+    expect(events[0]?.event_id).toBe("event_5");
+    expect(events.at(-1)?.event_id).toBe(`event_${MAX_CLIENT_TURN_EVENTS + 4}`);
   });
 });
 
@@ -5481,5 +5901,195 @@ describe("sessionRuntimeUsage", () => {
 
   it("returns undefined when no turn contributes usage", () => {
     expect(sessionRuntimeUsage(session("session_1"))).toBeUndefined();
+  });
+
+  const toolActionEvent = (
+    id: string,
+    action: string,
+    at: number,
+    lifecycle = "execution_start",
+  ): WebTurnEvent => ({
+    event_id: id,
+    source: "core_topic",
+    created_at_ms: at,
+    payload: {
+      topic: { name: "core.action" },
+      payload: { action, event: lifecycle },
+    },
+  });
+
+  it("keeps counting a working turn that straddles telemetry_reset_at_ms", () => {
+    // User report: clearing Session Insights while the model is working left
+    // token flow and LLM/Tools counts stuck at zero because the whole turn
+    // started before the reset boundary.
+    const working: WebTurn = {
+      ...turn("t-span", "working"),
+      created_at_ms: 1,
+      events: [
+        {
+          event_id: "u-before",
+          source: "worker_activity",
+          created_at_ms: 2,
+          payload: {
+            kind: "model_response",
+            usage: { llm_calls: 1, prompt_tokens: 100, completion_tokens: 10, cached_tokens: 40 },
+          },
+        },
+        toolActionEvent("tool-before", "run_bash", 3),
+        {
+          event_id: "u-after",
+          source: "worker_activity",
+          created_at_ms: 20,
+          payload: {
+            kind: "model_response",
+            usage: { llm_calls: 1, prompt_tokens: 50, completion_tokens: 5, cached_tokens: 20 },
+          },
+        },
+        toolActionEvent("tool-after", "readfile", 21),
+        toolActionEvent("finish-after", "task_finished", 22),
+      ],
+    };
+    const usage = sessionRuntimeUsage({
+      ...session("session_1"),
+      telemetry_reset_at_ms: 10,
+      turns: [working],
+    });
+    expect(usage).toEqual({
+      llm_calls: 1,
+      prompt_tokens: 50,
+      completion_tokens: 5,
+      cached_tokens: 20,
+      tool_calls: 1,
+    });
+  });
+
+  it("attributes only post-reset observations when the boundary turn later finishes", () => {
+    const finished: WebTurn = {
+      ...turn("t-span", "finished"),
+      created_at_ms: 1,
+      events: [
+        toolActionEvent("tool-before", "run_bash", 3),
+        {
+          event_id: "u-after",
+          source: "worker_activity",
+          created_at_ms: 20,
+          payload: {
+            kind: "model_response",
+            usage: { llm_calls: 1, prompt_tokens: 50, completion_tokens: 5 },
+          },
+        },
+        toolActionEvent("tool-after", "readfile", 21),
+      ],
+      // Whole-turn totals include the pre-reset work; they must not jump the
+      // recording window back up when the turn completes.
+      completion: {
+        stats: { llm_calls: 2, tool_calls: 2, prompt_tokens: 150, completion_tokens: 15 },
+      },
+    };
+    const usage = sessionRuntimeUsage({
+      ...session("session_1"),
+      telemetry_reset_at_ms: 10,
+      turns: [finished],
+    });
+    expect(usage).toEqual({
+      llm_calls: 1,
+      prompt_tokens: 50,
+      completion_tokens: 5,
+      tool_calls: 1,
+    });
+  });
+
+  it("counts live tool calls from timestamped action execution events", () => {
+    const working: WebTurn = {
+      ...turn("t-live-tools", "working"),
+      created_at_ms: 1,
+      events: [
+        {
+          event_id: "u1",
+          source: "worker_activity",
+          created_at_ms: 2,
+          payload: { kind: "model_response", usage: { llm_calls: 1, prompt_tokens: 10, completion_tokens: 5 } },
+        },
+        toolActionEvent("tool-1", "run_bash", 3),
+        toolActionEvent("tool-2", "readfile", 4),
+        toolActionEvent("control", "task_finished", 5),
+      ],
+    };
+    const usage = sessionRuntimeUsage({ ...session("session_1"), turns: [working] });
+    expect(usage?.llm_calls).toBe(1);
+    expect(usage?.tool_calls).toBe(2);
+  });
+
+  it("prefers authoritative completed-turn stats over action events inside the window", () => {
+    const finished: WebTurn = {
+      ...turn("t-finished", "finished"),
+      created_at_ms: 10,
+      events: [toolActionEvent("tool-1", "run_bash", 11)],
+      completion: { stats: { llm_calls: 1, tool_calls: 5 } },
+    };
+    const usage = sessionRuntimeUsage({
+      ...session("session_1"),
+      telemetry_reset_at_ms: 5,
+      turns: [finished],
+    });
+    expect(usage).toEqual({ llm_calls: 1, tool_calls: 5 });
+  });
+});
+
+describe("mergeLoadedSessionTurns", () => {
+  const omitted = (sessionId: string, turns: WebTurn[], active?: string, cancelling?: string): Session => ({
+    ...session(sessionId),
+    turns,
+    turns_omitted: true,
+    active_turn_id: active ?? null,
+    cancelling_turn_id: cancelling ?? null,
+  });
+  const loaded: WebTurn[] = [
+    { ...turn("t1", "completed"), final_answer: "a1" },
+    { ...turn("t2", "completed"), final_answer: "a2" },
+  ];
+
+  it("adopts the loaded history verbatim when nothing is live", () => {
+    const merged = mergeLoadedSessionTurns(omitted("s", []), loaded);
+    expect(merged.turns_omitted).toBe(false);
+    expect(merged.turns.map((item) => item.turn_id)).toEqual(["t1", "t2"]);
+  });
+
+  it("keeps the client's newer live turn instead of the snapshot's older copy", () => {
+    const live = { ...turn("t3", "working"), events: [{ kind: "text", text: "streaming…" }] as never[] };
+    const staleLive = { ...turn("t3", "working"), events: [] };
+    const merged = mergeLoadedSessionTurns(
+      omitted("s", [live], "t3"),
+      [...loaded, staleLive],
+    );
+    expect(merged.turns_omitted).toBe(false);
+    expect(merged.turns.map((item) => item.turn_id)).toEqual(["t1", "t2", "t3"]);
+    expect(merged.turns[2].events).toHaveLength(1);
+  });
+
+  it("appends a live turn that started after the Host snapshot was taken", () => {
+    const live = turn("t4", "working");
+    const merged = mergeLoadedSessionTurns(omitted("s", [live], "t4"), loaded);
+    expect(merged.turns.map((item) => item.turn_id)).toEqual(["t1", "t2", "t4"]);
+    expect(merged.active_turn_id).toBe("t4");
+  });
+
+  it("does not let a stale working copy reopen a turn the client already saw finish", () => {
+    const finished = { ...turn("t2", "finished"), final_answer: "final from client" };
+    const merged = mergeLoadedSessionTurns(omitted("s", [finished]), [
+      { ...turn("t2", "working"), events: [{ kind: "text", text: "half" }] as never[] },
+    ]);
+    // Turn state is monotonic (same rule as upsertTurn): the terminal client
+    // projection wins over the snapshot's older working copy.
+    expect(merged.turns.map((item) => item.turn_id)).toEqual(["t2"]);
+    expect(merged.turns[0].state).toBe("finished");
+    expect(merged.turns[0].final_answer).toBe("final from client");
+  });
+
+  it("keeps a cancelling turn live so a cancel in flight is not lost", () => {
+    const cancelling = turn("t5", "working");
+    const merged = mergeLoadedSessionTurns(omitted("s", [cancelling], null, "t5"), loaded);
+    expect(merged.turns.map((item) => item.turn_id)).toEqual(["t1", "t2", "t5"]);
+    expect(merged.cancelling_turn_id).toBe("t5");
   });
 });

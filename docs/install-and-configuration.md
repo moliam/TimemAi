@@ -63,7 +63,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 Every GitHub Release also carries prebuilt archives built by CI from the tagged
 commit: `timem-vX.Y.Z-<target>.zip` and `timem-vX.Y.Z-<target>.tar.gz` for
 `x86_64-pc-windows-msvc`, and `timem-vX.Y.Z-<target>.tar.gz` for
-`aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-unknown-linux-gnu`,
+`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and
+`aarch64-unknown-linux-gnu`,
 each with a `.sha256` sidecar.
 
 Extract the archive, add the extracted directory to PATH, and run `timem`. The
@@ -189,6 +190,10 @@ rather than reviving an old endpoint through legacy migration. Editing an
 endpoint preserves the rest of its chain. A deleted binding is shown as
 `接入点已删除` and blocks new requests until another endpoint is selected; cached
 credentials are not a fallback.
+Chain entries that reference an endpoint deleted after the chain was stored are
+pruned at the next chain application and the surviving chain is persisted, so a
+deleted standby cannot wedge new requests. A chain whose entries are all gone
+keeps failing closed until a valid endpoint is selected.
 
 Below the model ID, the Web header renders only `推理：` and a Session-scoped
 reasoning selector; it does not render the API protocol there. Its choices come
@@ -370,6 +375,13 @@ once with the field omitted, keeps native tools enabled, schedules sibling calls
 sequentially, and reuses that endpoint-specific result. Explicit `true` never silently
 downgrades.
 
+`TIMEM_TIMEOUT` sets the base inactivity budget in seconds for one model
+request (default `120`). Prompt prefill and provider reasoning queues grow with
+the input, so the effective budget adds ten seconds for every 20K estimated
+input tokens and stops at `300` seconds. A base configured above `300` is kept
+unchanged. The budget measures provider inactivity, not total request duration,
+so a response that keeps streaming is never cut off by it.
+
 `TIMEM_RESPONSE_PROTOCOL` chooses the inline response format parsed by the local
 runtime. Supported values are `xml` and `json`; default is `xml`. Native mode
 uses provider tool-call structures, does not inject this inline protocol, and
@@ -386,11 +398,46 @@ export TIMEM_BASH_APPROVAL=approve
 export TIMEM_WORK_INSTRUCTIONS=silent
 ```
 
-`TIMEM_WORK_INSTRUCTIONS` controls `AGENTS.md` / `CLAUDE.md` loading:
+`TIMEM_WORK_INSTRUCTIONS` controls Claude/Codex-compatible instruction loading:
 
 - `silent`: auto-load and notify
 - `ask`: ask the host UI
 - `off`: do not load
+
+Resident instruction candidates are discovered per session. Project scope
+covers `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, and `.codex/AGENTS.md`
+inside the session working directory, then plain `AGENTS.md`/`CLAUDE.md` from
+its ancestor directories (nearest first, like Claude Code's upward walk; the
+walk stops at the instruction home or the filesystem root and is bounded to 16
+levels); global scope covers `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`.
+`TIMEM_WORK_INSTRUCTION_HOME` relocates the global instruction home for
+sandboxes and containers. In the Web header popover
+(model button → 上下文管理), every discovered file gets a checkbox that decides
+whether it stays resident in context; the `Timem.md` session work file is
+always resident. Selections are per-session, validated against the current
+candidate set (unknown paths fail closed), persisted with the session, and each
+instruction file body is capped at 64 KiB. The combined injected delta travels
+as a dedicated runtime note and deliberately bypasses the per-tool-output byte
+budget, so selected files keep reaching the model in full; the per-file cap and
+context dedupe are its only bounds.
+
+When a `CLAUDE.md` is among the injected files, the prompt header names the scope
+it was found at (`project-level`, `user-level`, or both) and tells the model to
+keep following the Timem working guidance while also following that `CLAUDE.md`
+guidance as far as it does not conflict with it. Only `AGENTS.md` selections keep
+the plain header.
+
+Loading is per-file tolerant: a candidate that exists but cannot be read is
+named inside the injected block ("could not be read", with the OS error) while
+the other files still load. Only when every candidate is unreadable does the
+turn-start context carry a `work_directory_instructions_unavailable:` runtime
+note instead of the block, so the model sees why the guidance is missing.
+Either way a read failure is never a removal: the last accepted block stays
+anchored and keeps being re-injected after every context compaction, and when a
+compaction of the primary context completes the Host re-sends the freshly loaded
+block (or the unavailable note) through the runtime supplement shuttle. An
+explicit removal (no candidate files, mode `off`, deselected files, or `ask`
+without approval) still clears the block for the rest of the turn.
 
 `TIMEM_BASH_APPROVAL` controls model-requested command approval:
 
@@ -555,10 +602,13 @@ export TIMEM_SPACE=/absolute/path/to/project-mem
 Relative paths such as `--space .test_mem` are rejected.
 
 When the `timem` Web mode resolves the MEM directory to the system default
-`~/.timem/mem` and no `--port` is supplied, it tries port `13764` first. If that
-port is unavailable, it continues through the existing automatic port range
-(`12345`–`23456`). A custom MEM uses the rotating automatic selection order,
-and an explicit `--port` always has priority over either automatic strategy.
+`~/.timem/mem` and no `--port` is supplied, it tries port `13764` first. A custom
+MEM gets its own stable preferred port, derived from the workspace path inside
+the same range, so restarts keep serving the same `scheme://host:port` origin
+and browser-local UI state (collapse options, appearance, drafts) survives. If
+the preferred port is unavailable, the process continues through the automatic
+port range (`12345`–`23456`) in rotating order. An explicit `--port` always has
+priority over either automatic strategy.
 
 The selected MEM is the complete workspace root. Workspace configuration,
 capability overlays, Sessions, memory, audit files, and Web diagnostics all live

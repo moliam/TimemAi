@@ -1,3 +1,4 @@
+use serde_json::Value;
 use std::collections::VecDeque;
 use timem_in_process::agent_api::{CoreActionKind, CoreTopicEvent};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -63,9 +64,9 @@ pub enum ObservationLineStyle {
 pub struct ActionTimer {
     pub started_at_ms: u64,
     pub timeout_ms: Option<u64>,
-    pub loop_timeout_ms: Option<u64>,
-    pub interval_ms: Option<u64>,
-    pub once_timeout_ms: Option<u64>,
+    /// Historical repeat/poll records only: (max attempts, interval ms).
+    /// Drives the `⏱ ↻n/总` countdown; current run_bash has no repeat mode.
+    pub repeat_attempts: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,21 +388,19 @@ fn transient_label(transient: &TransientObservation) -> String {
 fn format_countdown(timer: &ActionTimer, now_ms: u64) -> String {
     let elapsed_ms = now_ms.saturating_sub(timer.started_at_ms);
 
-    if let (Some(loop_timeout), Some(interval_ms)) = (timer.loop_timeout_ms, timer.interval_ms) {
-        let total_remaining = loop_timeout.saturating_sub(elapsed_ms);
+    if let Some((max_attempts, interval_ms)) = timer.repeat_attempts {
         if interval_ms == 0 {
-            return format!(
-                "⏱ ↻{}",
-                format_duration_short_unpadded(total_remaining, true)
-            );
+            return String::new();
         }
-        let interval_remaining = interval_ms.saturating_sub(elapsed_ms % interval_ms);
+        let total_ms = max_attempts.saturating_mul(interval_ms);
+        let total_remaining = total_ms.saturating_sub(elapsed_ms);
         if interval_ms < 2000 {
             return format!(
                 "⏱ ↻{}",
                 format_duration_short_unpadded(total_remaining, true)
             );
         }
+        let interval_remaining = interval_ms.saturating_sub(elapsed_ms % interval_ms);
         return format!(
             "⏱ {}/{}",
             format_interval_countdown(interval_remaining),
@@ -452,6 +451,21 @@ fn format_interval_countdown(ms: u64) -> String {
     secs.saturating_sub(1).to_string()
 }
 
+fn format_duration_short_unpadded(ms: u64, suffix_seconds: bool) -> String {
+    let secs = ms.saturating_add(999) / 1000;
+    if secs < 60 {
+        if suffix_seconds {
+            format!("{secs}s")
+        } else {
+            secs.to_string()
+        }
+    } else if secs < 3600 {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    }
+}
+
 fn format_duration_short(ms: u64, suffix_seconds: bool) -> String {
     let mut secs = ms.saturating_add(999) / 1000;
     if ms > 0 && secs == 0 {
@@ -462,21 +476,6 @@ fn format_duration_short(ms: u64, suffix_seconds: bool) -> String {
             format!("{secs:02}s")
         } else {
             format!("{secs:02}")
-        }
-    } else if secs < 3600 {
-        format!("{:02}:{:02}", secs / 60, secs % 60)
-    } else {
-        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
-    }
-}
-
-fn format_duration_short_unpadded(ms: u64, suffix_seconds: bool) -> String {
-    let secs = ms.saturating_add(999) / 1000;
-    if secs < 60 {
-        if suffix_seconds {
-            format!("{secs}s")
-        } else {
-            secs.to_string()
         }
     } else if secs < 3600 {
         format!("{:02}:{:02}", secs / 60, secs % 60)
@@ -624,7 +623,8 @@ pub fn observation_events_from_core_topic_events(
             continue;
         }
         if let Some(action) = event.as_action() {
-            let (detail_text, timer) = action_detail_for_shell(&action.kind);
+            let (detail_text, timer) =
+                action_detail_for_shell(&action.kind, action.input.as_object());
             if action.event == "execution_start" {
                 if let Some(timer) = timer {
                     observations.push(ObservationEvent::StartActionTimer {
@@ -674,32 +674,53 @@ pub fn observation_events_from_core_topic_events(
     observations
 }
 
-fn action_detail_for_shell(kind: &CoreActionKind) -> (String, Option<ActionTimer>) {
+/// Historical repeat/poll records carry the attempt contract only in the raw
+/// model input (`repeat`/`interval_ms`, or legacy `loop_cmd` + `loop_timeout_ms`).
+/// Current run_bash has no repeat mode, so this is rendering compat only.
+fn legacy_repeat_attempts(input: Option<&serde_json::Map<String, Value>>) -> Option<(u64, u64)> {
+    let input = input?;
+    let number = |key: &str| input.get(key).and_then(Value::as_u64);
+    if let (Some(repeat), Some(interval_ms)) = (number("repeat"), number("interval_ms")) {
+        return Some((repeat, interval_ms));
+    }
+    if input.get("loop_cmd").is_some() {
+        let attempts = number("loop_timeout_ms")?;
+        let interval_ms = number("interval_ms").unwrap_or(1).max(1);
+        return Some((attempts / interval_ms, interval_ms));
+    }
+    None
+}
+
+fn action_detail_for_shell(
+    kind: &CoreActionKind,
+    input: Option<&serde_json::Map<String, Value>>,
+) -> (String, Option<ActionTimer>) {
     match kind {
         CoreActionKind::Bash {
             command,
             mode,
-            interval_ms,
             timeout_ms,
-            loop_timeout_ms,
-            once_timeout_ms,
         } => {
-            let timer =
-                if timeout_ms.is_some() || loop_timeout_ms.is_some() || once_timeout_ms.is_some() {
-                    Some(ActionTimer {
-                        started_at_ms: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64,
-                        timeout_ms: timeout_ms.map(|t| t as u64),
-                        loop_timeout_ms: loop_timeout_ms.map(|t| t as u64),
-                        interval_ms: *interval_ms,
-                        once_timeout_ms: *once_timeout_ms,
-                    })
-                } else {
-                    None
-                };
-            let text = if mode == "poll" {
+            let started_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let timer = if let Some(repeat_attempts) = legacy_repeat_attempts(input) {
+                Some(ActionTimer {
+                    started_at_ms,
+                    timeout_ms: None,
+                    repeat_attempts: Some(repeat_attempts),
+                })
+            } else if timeout_ms.is_some() {
+                Some(ActionTimer {
+                    started_at_ms,
+                    timeout_ms: timeout_ms.map(|t| t as u64),
+                    repeat_attempts: None,
+                })
+            } else {
+                None
+            };
+            let text = if mode == "repeat" || mode == "poll" {
                 format!("`{}`", command.trim())
             } else if mode == "background" {
                 format!("**(后台执行)** `{}`", command.trim())
@@ -750,9 +771,7 @@ fn action_status_detail_for_shell(kind: &CoreActionKind, status: &str, pid: Opti
     match kind {
         CoreActionKind::Bash { command, mode, .. } => {
             let label = action_status_label(status, pid);
-            if mode == "poll" {
-                format!("`[{label}] {}`", command.trim())
-            } else if status == "background_running" || mode == "background" {
+            if status == "background_running" || mode == "background" {
                 format!("**(后台执行)** `[{label}] {}`", command.trim())
             } else {
                 format!("`[{label}] {}`", command.trim())

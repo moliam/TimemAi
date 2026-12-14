@@ -47,18 +47,24 @@ describe("stream reveal integration", () => {
     expect(mainSource).not.toContain("stream-reading-hold");
     expect(mainSource).not.toContain("stream-thought-card");
     expect(mainSource).toContain('className={`stream-working-trailer${modelPhase ? " model-waiting" : " tool-active"}`}');
+    expect(mainSource).toContain("streamModelPhase(");
+    expect(mainSource).toContain('<span className="stream-working-calls">AI {countTurnModelRequests(turn)}</span>');
+    expect(mainSource).not.toContain('✦ {countTurnModelRequests(turn)}');
     expect(mainSource).toContain('turnProjection?.projection.state === "active" &&');
     expect(mainSource).toContain('turnProjection.projection.activity.kind === "waiting_model"');
     expect(mainSource).not.toContain('token.turn_id === turn.turn_id');
     expect(mainSource).toContain('previous.turnProjection !== next.turnProjection');
     expect(mainSource).not.toContain("isStreamToolRunning");
-    expect(mainSource).toContain('const previewText = intermediate ? ""');
+    expect(mainSource).toContain('const rawPreviewText = intermediate ? ""');
+    // A repeated free-talk paragraph is suppressed in the provisional preview
+    // (the process stream keeps the first copy; see repeatsRetainedFreeTalk).
+    expect(mainSource).toContain("repeatsRetainedFreeTalk(rawPreviewText, retainedFreeTalkTexts)");
     expect(mainSource).toContain("activity.detail && <UserText text={activity.detail}");
   });
 
   it("collapses completed and interrupted work independently of stream mode", () => {
     expect(mainSource).toContain(
-      'if (finalArrived || (wasWorking && turn.state !== "working"))\n      setShowWorkStream(false);',
+      'if (autoCollapseTurns && (finalArrived || (wasWorking && turn.state !== "working")))\n      setShowWorkStream(false);',
     );
     expect(mainSource).not.toContain("hasVisibleProcess && !onlyFreeTalk");
   });
@@ -81,7 +87,9 @@ describe("stream reveal integration", () => {
     expect(mainSource).toContain(
       'provisional ? `response-preview${streaming ? " streaming" : ""}` : "turn-final-delivery"',
     );
-    expect(mainSource.match(/<StreamText /g)?.length).toBe(2);
+    // 三处：provisional 预览、最终交付、以及工作流「领先文本」的纯文本回退
+    // （工具胶囊并入 remark 末尾后，多行 thought 续写在组内仍走 StreamText）。
+    expect(mainSource.match(/<StreamText /g)?.length).toBe(3);
   });
 
   it("marks actively streaming containers and drops the marker on interruption", () => {
@@ -190,7 +198,7 @@ describe("splitMarkdownBlocks incremental stability", () => {
    expect(mainSource).toContain("const runningStreamTools = useMemo(");
    expect(mainSource.match(/document.addEventListener\("selectionchange"/g)?.length).toBe(1);
    expect(mainSource).toContain("if (followBottom) frame = requestAnimationFrame(follow)");
-   expect(mainSource).toContain("completed.length > 0 && !expanded && !interactionHeld");
+   expect(mainSource).toContain("mergeableCount > 0 && !expanded && !interactionHeld");
    expect(mainSource).toContain("superseded || handoffIds.has(activity.id)");
    expect(mainSource).not.toContain("setMergeReady");
    expect(mainSource).toContain("const open = expanded || interactionHeld");
@@ -198,7 +206,7 @@ describe("splitMarkdownBlocks incremental stability", () => {
  });
 
 it("animates growing merged counts without remounting the toggle", () => {
-  expect(mainSource).toContain("merged && completed.length > previousMergedCount.current");
+  expect(mainSource).toContain("merged && mergeableCount > previousMergedCount.current");
   expect(mainSource).toContain('<span key={countRevision}');
   expect(mainSource).toContain("toolResultCountsLabel(succeededCount, failedCount)");
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");

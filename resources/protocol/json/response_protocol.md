@@ -58,10 +58,8 @@ Examples below are format examples ONLY:
     ],
     {
       "run_bash": {
-        "loop_cmd": "...",
-        "interval_ms": 10000,
-        "loop_timeout_ms": 600000,
-        "once_timeout_ms": 5000
+        "cmd": "while [ ! -f /tmp/job.done ]; do sleep 5; done",
+        "timeout_ms": 600000
       }
     }
   ]

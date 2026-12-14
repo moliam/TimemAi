@@ -31,13 +31,13 @@ pub(crate) const MANUAL_CONTEXT_COMPRESS_TRAILER: &str = concat!(
     context_compress_caution!(),
     "Your tool calls must start with context_compress:"
 );
-const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nCapabilities are provided through the model API. Call them through the API tool-call channel. You may request independent calls together. Text accompanying calls is a user-visible progress note. A response without tool calls does not finish the turn; explicitly call the task_finished tool with the final answer to end it. `context_compress` may be followed by other capability calls in the same response, but it must be the first call. Later calls run only after compression succeeds.";
-const NATIVE_RESPONSE_MODE_INSTRUCTION: &str = "Use the API tool-call channel for runtime capabilities. Ordinary response text is user-visible, you should report to user your progress often, or answer questions while working; text without tool calls keeps the loop running; call task_finished to end it.";
+const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nYou can respond with tool calls to collect supporting information for your work. You can issue multiple tools if possible. Text accompanying calls is a user-visible progress note. A response without tool calls does not finish the turn; explicitly call the task_finished tool with the final answer to end it.";
+const NATIVE_RESPONSE_MODE_INSTRUCTION: &str =
+    "Use the API tool-call channel for runtime capabilities; ordinary response text is user-visible progress or answers.";
 const INLINE_RESPONSE_MODE_INSTRUCTION: &str =
     "Your response MUST be exactly protocol-compliant in the response protocol below.";
 const INLINE_TOOL_CATALOG_SECTION_HEADING: &str = "## Actions\n\nGenerate actions to drive the runtime to do things for you. There are several builtin actions:\n\n### Available capabilities";
-const NATIVE_BUILTIN_TOOLS_HEADING: &str =
-    "## Built-in Tools\n\nBuilt-in tool parameter schemas and descriptions are provided separately through the model API. One response can reasonably contain multiple tool calls for better performance.";
+const NATIVE_BUILTIN_TOOLS_HEADING: &str = "## Built-in Tools\n\nEach built-in tool is listed with a one-line summary. Its full description and parameter schema are delivered with the API tool definitions.";
 pub(crate) const MAX_ACTION_RESULT_PROMPT_BYTES: usize =
     tool_result_gate::MAX_MODEL_TOOL_RESULT_BYTES;
 pub(crate) const REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Please continue the work and respond as protocol requires in user's language:";
@@ -84,19 +84,20 @@ pub(crate) fn truncate_action_result_for_prompt(text: &str) -> String {
     }
 }
 
-pub(crate) fn formatted_response_trailer(
-    _response_shape_hint: &str,
-    _assistant_heading: &str,
-) -> String {
+pub(crate) fn formatted_response_trailer() -> String {
     RESPONSE_TRAILER.to_string()
 }
 
-pub(crate) fn apply_reasoning_intensity_upgrade_trailer(rendered_prompt: &str) -> String {
+pub(crate) fn apply_reasoning_intensity_upgrade_trailer(
+    rendered_prompt: &str,
+    tool_call_mode: ToolCallMode,
+) -> String {
     let (body, trailer) = split_formatted_response_trailer(rendered_prompt);
     let upgraded_trailer = match trailer.as_deref() {
         Some(CONTEXT_COMPRESS_REQUIRED_TRAILER) => REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER,
         Some(MANUAL_CONTEXT_COMPRESS_TRAILER) => REASONING_UPGRADED_MANUAL_CONTEXT_COMPRESS_TRAILER,
         Some(NATIVE_RESPONSE_TRAILER) => NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER,
+        _ if tool_call_mode == ToolCallMode::Native => NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER,
         _ => REASONING_INTENSITY_UPGRADE_TRAILER,
     };
     format!("{}\n\n{}", body.trim_end(), upgraded_trailer)
@@ -129,6 +130,7 @@ enum VisiblePromptRole {
     UserSupplement,
     UserResumeDirectly,
     You,
+    Thinking,
     ContextCompressionSummary,
     Runtime,
 }
@@ -139,22 +141,14 @@ impl VisiblePromptRole {
             VisiblePromptRole::User
             | VisiblePromptRole::UserSupplement
             | VisiblePromptRole::UserResumeDirectly => spec.user_role,
-            VisiblePromptRole::You | VisiblePromptRole::ContextCompressionSummary => {
-                spec.assistant_role
-            }
+            VisiblePromptRole::You
+            | VisiblePromptRole::Thinking
+            | VisiblePromptRole::ContextCompressionSummary => spec.assistant_role,
             VisiblePromptRole::Runtime => spec.runtime_role,
         }
     }
 
-    fn assistant_id(self, assistant_heading: &str) -> Option<&str> {
-        matches!(
-            self,
-            VisiblePromptRole::You | VisiblePromptRole::ContextCompressionSummary
-        )
-        .then_some(assistant_heading)
-    }
-
-    fn render_open(self, spec: &PromptBoundarySpec, assistant_heading: &str) -> String {
+    fn render_open(self, spec: &PromptBoundarySpec) -> String {
         if self == VisiblePromptRole::UserResumeDirectly {
             if spec.uses_xml_role_elements() {
                 format!("<{} kind=\"user resume directly\">", spec.user_role)
@@ -167,6 +161,12 @@ impl VisiblePromptRole {
             } else {
                 format!("## {} (supplement)", spec.user_role)
             }
+        } else if self == VisiblePromptRole::Thinking {
+            if spec.uses_xml_role_elements() {
+                format!("<{} kind=\"thinking\">", spec.assistant_role)
+            } else {
+                format!("## {} (thinking)", spec.assistant_role)
+            }
         } else if self == VisiblePromptRole::ContextCompressionSummary {
             if spec.uses_xml_role_elements() {
                 format!(
@@ -174,10 +174,10 @@ impl VisiblePromptRole {
                     spec.assistant_role
                 )
             } else {
-                format!("## {} (context compression summary)", assistant_heading)
+                format!("## {} (context compression summary)", spec.assistant_role)
             }
         } else {
-            spec.render_role_open(self.label(spec), self.assistant_id(assistant_heading))
+            spec.render_role_open(self.label(spec))
         }
     }
 }
@@ -188,6 +188,7 @@ fn visible_role(prompt_type: &str) -> VisiblePromptRole {
         "user_supplement" => VisiblePromptRole::UserSupplement,
         "user_resume_directly" => VisiblePromptRole::UserResumeDirectly,
         "llm_response" | "llm_response_raw_xml" | "llm_free_talk" => VisiblePromptRole::You,
+        "model_reasoning" => VisiblePromptRole::Thinking,
         "context_compression_summary" => VisiblePromptRole::ContextCompressionSummary,
         "result_of_llm_action" | "response_repair" | "context_compressed" => {
             VisiblePromptRole::Runtime
@@ -212,21 +213,24 @@ fn escape_xml_text(text: &str) -> String {
 
 fn render_prompt_context_structure(
     boundaries: crate::response_protocol::PromptBoundarySpec,
-) -> &'static str {
+) -> String {
     if boundaries.uses_xml_role_elements() {
         "Each `<prompt_delta>` is an outer dynamic transport container that may wrap `<USER>`, \
 `<ASSISTANT>`, and `<RUNTIME>` entries in chronological order. Initial \
 user input uses `<USER>` and later input in the same turn uses \
-`<USER kind=\"supplement\">`. Explicit direct resume uses `<USER kind=\"user resume directly\">` with an empty body. User-kind attributes describe structured behavior, not user-authored text. Readable UTC input timestamps annotate non-empty user questions and supplements only, never synthetic transport messages. Restart/supporting context and admission-time runtime notes precede the user entry, which closes its delta; later runtime observations follow in subsequent deltas. Static system content is separate in `<Timem System Prompt>`."
+`<USER kind=\"supplement\">`. Explicit direct resume uses `<USER kind=\"user resume directly\">` with an empty body. Assistant entries may carry a `kind` attribute such as `thinking` or `context_compression_summary`. User-kind attributes describe structured behavior, not user-authored text. `<RUNTIME>` entries are notes the runtime system injects for you (feedback, tips, reminders, disk or job status); keep them in mind and act on them when relevant, but do not visibly respond to them in user-facing output unless the user asks. Readable UTC input timestamps annotate non-empty user questions and supplements only, never synthetic transport messages. Restart/supporting context and admission-time runtime notes precede the user entry, which closes its delta; later runtime observations follow in subsequent deltas. Static system content is separate in `<Timem System Prompt>`."
+            .to_string()
     } else {
-        "A dynamic delta starts with `[BEGIN DELTA delta_id: <id>]` and extends through every following provider-native message until the next BEGIN DELTA marker or the end of the current model input. Deltas are transport batches, not user turns. Initial user input uses `## USER`; later input in the same turn uses `## USER (supplement)`. Explicit direct resume uses the header `## USER (user resume directly)` with an empty body (XML: `<USER kind=\"user resume directly\">`). These annotations describe structured user behavior, not user-authored text. Readable UTC input timestamps annotate non-empty user questions and supplements only, never synthetic transport messages. Restart/supporting context and admission-time runtime notes precede the user entry, which closes its delta; later runtime observations follow in subsequent deltas. There is no END DELTA marker. Static system content is enclosed separately by the system-prompt boundaries."
+        format!(
+            "A dynamic delta starts with `[BEGIN DELTA delta_id: <id>]` and extends through every following provider-native message until the next BEGIN DELTA marker or the end of the current model input. Deltas are transport batches, not user turns. Initial user input uses `## {user_role}`; later input in the same turn uses `## {user_role} (supplement)`. Explicit direct resume uses the header `## {user_role} (user resume directly)` with an empty body. Assistant entries use the heading `## {assistant_role}`; its thinking and context compression checkpoints use `## {assistant_role} (thinking)` and `## {assistant_role} (context compression summary)`. Runtime entries use `## {runtime_role}`. These annotations describe structured behavior, not user-authored text. RUNTIME entries are notes the runtime system injects for you (feedback, tips, reminders, disk or job status); keep them in mind and act on them when relevant, but do not visibly respond to them in user-facing output unless the user asks. Readable UTC input timestamps annotate non-empty user questions and supplements only, never synthetic transport messages. Restart/supporting context and admission-time runtime notes precede the user entry, which closes its delta; later runtime observations follow in subsequent deltas. There is no END DELTA marker. Static system content is enclosed separately by the system-prompt boundaries.",
+            user_role = boundaries.user_role,
+            assistant_role = boundaries.assistant_role,
+            runtime_role = boundaries.runtime_role,
+        )
     }
 }
 
-fn render_prompt_delta_example(
-    boundaries: crate::response_protocol::PromptBoundarySpec,
-    assistant_heading: &str,
-) -> String {
+fn render_prompt_delta_example(boundaries: crate::response_protocol::PromptBoundarySpec) -> String {
     let mut example = boundaries.render_delta_open("pd_1", 123);
     let roles = [
         (
@@ -253,16 +257,10 @@ fn render_prompt_delta_example(
     example.push_str("\nUse the delta `id` for context maintenance when needed.\n");
     for (role, body) in roles {
         example.push('\n');
-        example.push_str(&boundaries.render_role_open(
-            role.label(&boundaries),
-            role.assistant_id(assistant_heading),
-        ));
+        example.push_str(&boundaries.render_role_open(role.label(&boundaries)));
         example.push('\n');
         example.push_str(body);
-        if let Some(close) = boundaries.render_role_close(
-            role.label(&boundaries),
-            role.assistant_id(assistant_heading),
-        ) {
+        if let Some(close) = boundaries.render_role_close(role.label(&boundaries)) {
             example.push('\n');
             example.push_str(&close);
         }
@@ -355,14 +353,11 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
         with_protocol.replace("{{CURRENT_PROTOCOL_LANG}}", protocol_suite.lang_format());
     let with_protocol = with_protocol.replace(
         "{{PROMPT_CONTEXT_STRUCTURE}}",
-        render_prompt_context_structure(*protocol_suite.prompt_boundaries()),
+        &render_prompt_context_structure(*protocol_suite.prompt_boundaries()),
     );
     let with_protocol = with_protocol.replace(
         "{{PROMPT_DELTA_EXAMPLE}}",
-        &render_prompt_delta_example(
-            *protocol_suite.prompt_boundaries(),
-            assistant_heading.trim(),
-        ),
+        &render_prompt_delta_example(*protocol_suite.prompt_boundaries()),
     );
     let assistant_heading = assistant_heading.trim();
     let with_protocol = with_protocol.replace("{{ASSSISTANT_ID}}", assistant_heading);
@@ -378,7 +373,7 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     let with_caps = if tool_call_mode == ToolCallMode::Native {
         with_protocol.replace(
             "{{TOOL_CATALOG}}",
-            &capabilities.render_native_builtin_tool_names_markdown(),
+            &capabilities.render_native_builtin_tool_summaries_markdown(),
         )
     } else {
         capabilities.enrich_static_prompt_for_protocol(&with_protocol, protocol_suite.lang_format())
@@ -395,6 +390,17 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
         &with_caps,
         protocol_suite.response_schema_summary(),
     );
+    // The everyday completion trailer is constant, so it belongs to the
+    // cacheable static prefix. Keeping it out of the dynamic tail makes each
+    // request a strict extension of the previous one, which is what
+    // prompt-prefix caches require; compression and reasoning-upgrade
+    // trailers stay request-local because they intentionally replace the
+    // prompt.
+    let static_prompt = if tool_call_mode == ToolCallMode::Native {
+        format!("{static_prompt}\n\n{NATIVE_RESPONSE_TRAILER}")
+    } else {
+        static_prompt
+    };
 
     protocol_suite
         .prompt_boundaries()
@@ -405,13 +411,11 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
 pub(crate) fn render_prompt_with_rendered_static(
     rendered_static_prompt: &str,
     deltas: &[PromptDelta],
-    assistant_heading: &str,
     protocol_suite: &dyn ResponseProtocolSuite,
 ) -> String {
     render_prompt_with_rendered_static_for_mode(
         rendered_static_prompt,
         deltas,
-        assistant_heading,
         protocol_suite,
         ToolCallMode::Inline,
     )
@@ -420,26 +424,14 @@ pub(crate) fn render_prompt_with_rendered_static(
 pub(crate) fn render_prompt_with_rendered_static_for_mode(
     rendered_static_prompt: &str,
     deltas: &[PromptDelta],
-    assistant_heading: &str,
     protocol_suite: &dyn ResponseProtocolSuite,
     tool_call_mode: ToolCallMode,
 ) -> String {
     let mut out = rendered_static_prompt.to_string();
-    append_rendered_deltas_for_mode(
-        &mut out,
-        deltas,
-        assistant_heading,
-        protocol_suite,
-        tool_call_mode,
-    );
-    out.push_str("\n\n");
-    if tool_call_mode == ToolCallMode::Native {
-        out.push_str(NATIVE_RESPONSE_TRAILER);
-    } else {
-        out.push_str(&formatted_response_trailer(
-            protocol_suite.response_shape_hint(),
-            assistant_heading,
-        ));
+    append_rendered_deltas_for_mode(&mut out, deltas, protocol_suite, tool_call_mode);
+    if tool_call_mode != ToolCallMode::Native {
+        out.push_str("\n\n");
+        out.push_str(&formatted_response_trailer());
     }
     out
 }
@@ -447,7 +439,6 @@ pub(crate) fn render_prompt_with_rendered_static_for_mode(
 pub(crate) fn append_rendered_deltas_for_mode(
     out: &mut String,
     deltas: &[PromptDelta],
-    assistant_heading: &str,
     protocol_suite: &dyn ResponseProtocolSuite,
     tool_call_mode: ToolCallMode,
 ) {
@@ -462,13 +453,31 @@ pub(crate) fn append_rendered_deltas_for_mode(
         let mut last_role: Option<VisiblePromptRole> = None;
         let mut last_was_action_result = false;
         let mut last_was_raw_xml = false;
-        for slice in slices {
+        let mut last_component_id = String::new();
+        let mut last_slice_index = 0usize;
+        for (index, slice) in slices.iter().enumerate() {
+            let next_joins = slices.get(index + 1).is_some_and(|next| {
+                !next.component_id.is_empty()
+                    && next.component_id == slice.component_id
+                    && next.slice_index == slice.slice_index + 1
+            });
+            // Slices produced by PROMPT_SLICE_TEXT_LIMIT splitting share the
+            // source component id. Adjacent slices continuing the same
+            // component must reassemble byte-for-byte, so they render without
+            // separators, trim, headings, or re-gating. A hidden slice breaks
+            // the adjacency and forces a fresh slice so a continuation can
+            // never bridge text the model cannot see.
+            let is_continuation = !slice.component_id.is_empty()
+                && slice.slice_index > 0
+                && last_component_id == slice.component_id
+                && last_slice_index + 1 == slice.slice_index;
+            last_component_id = slice.component_id.clone();
+            last_slice_index = slice.slice_index;
             if is_raw_xml_assistant_response(&slice.prompt_type, boundaries) {
                 if let Some(previous_role) = last_role.take() {
-                    if let Some(close) = boundaries.render_role_close(
-                        previous_role.label(boundaries),
-                        previous_role.assistant_id(assistant_heading),
-                    ) {
+                    if let Some(close) =
+                        boundaries.render_role_close(previous_role.label(boundaries))
+                    {
                         out.push_str(&close);
                         out.push('\n');
                     }
@@ -488,19 +497,27 @@ pub(crate) fn append_rendered_deltas_for_mode(
             let role = visible_role(&slice.prompt_type);
             if last_role != Some(role) {
                 if let Some(previous_role) = last_role {
-                    if let Some(close) = boundaries.render_role_close(
-                        previous_role.label(boundaries),
-                        previous_role.assistant_id(assistant_heading),
-                    ) {
+                    if let Some(close) =
+                        boundaries.render_role_close(previous_role.label(boundaries))
+                    {
                         out.push_str(&close);
                         out.push('\n');
                     }
                 }
                 out.push('\n');
-                out.push_str(&role.render_open(boundaries, assistant_heading));
+                out.push_str(&role.render_open(boundaries));
                 out.push('\n');
                 last_role = Some(role);
                 last_was_action_result = false;
+            }
+            if is_continuation {
+                if boundaries.uses_xml_role_elements() {
+                    out.push_str(&escape_xml_text(&slice.text));
+                } else {
+                    out.push_str(&slice.text);
+                }
+                last_was_action_result = is_action_result_prompt_type(&slice.prompt_type);
+                continue;
             }
             // Semantic input kinds, not provider message roles: native transport
             // uses user messages for synthetic delta separators too.
@@ -533,22 +550,38 @@ pub(crate) fn append_rendered_deltas_for_mode(
             }
             out.push('\n');
             if is_action_result {
-                out.push_str(truncate_action_result_for_prompt(&slice.text).trim());
+                let piece = truncate_action_result_for_prompt(&slice.text);
+                out.push_str(if next_joins {
+                    piece.as_str()
+                } else {
+                    piece.trim()
+                });
             } else if boundaries.uses_xml_role_elements() {
-                out.push_str(&escape_xml_text(slice.text.trim()));
+                out.push_str(&escape_xml_text(if next_joins {
+                    slice.text.as_str()
+                } else {
+                    slice.text.trim()
+                }));
             } else {
-                out.push_str(slice.text.trim());
+                out.push_str(if next_joins {
+                    slice.text.as_str()
+                } else {
+                    slice.text.trim()
+                });
             }
-            out.push('\n');
+            // A following same-component chunk reattaches verbatim, so this
+            // slice must not leave padding that would split the original
+            // content.
+            if !next_joins {
+                out.push('\n');
+            }
             last_was_action_result = is_action_result;
         }
         if last_was_raw_xml {
             out.push('\n');
         }
         if let Some(role) = last_role {
-            if let Some(close) = boundaries
-                .render_role_close(role.label(boundaries), role.assistant_id(assistant_heading))
-            {
+            if let Some(close) = boundaries.render_role_close(role.label(boundaries)) {
                 out.push_str(&close);
                 out.push('\n');
             }

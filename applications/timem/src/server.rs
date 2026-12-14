@@ -1,6 +1,7 @@
 mod command_dedup;
 mod command_lane;
 mod desktop_launch;
+mod file_preview;
 mod mem_maintenance;
 mod model_endpoint_import;
 mod model_endpoint_share;
@@ -57,14 +58,15 @@ use agent_core::session_store::{
 use agent_core::{
     apply_runtime_config_value, combine_additional_contexts,
     context_compress_requested_topic_event, create_memory_dir, default_memory_dir,
-    is_model_rate_limited_error, load_workspace_dirs_from_path,
-    model_service_config_from_sources_allow_missing_api_key, resolve_memory_dir,
-    runtime_config_menu_report, validate_api_key, work_instruction_load_report,
-    work_instruction_load_request, work_instruction_mode_from_sources, AgentCore, BashApprovalMode,
-    CoreSessionWorkerWorkspace, HostDecision, HostDecisionRequest, HttpModelClient,
-    InterfacePreferences, ModelClient, ModelServiceConfig, ModelServiceConfigSource,
-    ResponseProtocolKind, RuntimeDataLayout, SessionToolRepo, TimerSpec, ToolDetail, ToolSummary,
-    TopicReply, TurnProjection, WorkInstructionLoadMode, CORE_TOPIC_ACTION,
+    discover_work_instruction_candidates, is_model_rate_limited_error,
+    load_workspace_dirs_from_path, model_service_config_from_sources_allow_missing_api_key,
+    resolve_memory_dir, runtime_config_menu_report, validate_api_key,
+    work_instruction_load_report_selected, work_instruction_load_request_selected,
+    work_instruction_mode_from_sources, AgentCore, BashApprovalMode, CoreSessionWorkerWorkspace,
+    HostDecision, HostDecisionRequest, HttpModelClient, InterfacePreferences, ModelClient,
+    ModelServiceConfig, ModelServiceConfigSource, ResponseProtocolKind, RuntimeDataLayout,
+    SessionToolRepo, TimerSpec, ToolDetail, ToolSummary, TopicReply, TurnProjection,
+    WorkInstructionLoadMode, WorkInstructionLoadStatus, CORE_TOPIC_ACTION,
     CORE_TOPIC_CONTEXT_COMPRESS, CORE_TOPIC_MAILBOX, CORE_TOPIC_MODEL_ENDPOINT_FAILOVER,
     CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE, CORE_TOPIC_RUNTIME_ROOT_REPAIR_HELP,
     CORE_TOPIC_TIMER, CORE_TOPIC_TOOLGEN, CORE_TOPIC_USER_APPROVAL_REQUEST,
@@ -109,7 +111,8 @@ use timem_session::{
         MessageQueueBlockReason, MessageQueueProjection, SessionMessageQueue,
         SessionMessageQueueError,
     },
-    CoreSessionWorkerEvent, CoreSessionWorkerHandle, CoreSessionWorkerManager, ToolGenRequest,
+    CoreSessionWorkerEvent, CoreSessionWorkerHandle, CoreSessionWorkerLifecycleState,
+    CoreSessionWorkerManager, ToolGenRequest,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -143,6 +146,9 @@ const SESSION_RESTORE_WORKERS: usize = 3;
 // Restore only the most recent slice of history for the initial snapshot;
 // earlier turns load lazily via the history_page command while scrolling.
 const SESSION_HISTORY_PAGE_LIMIT: usize = 30;
+/// Turns per chat-library jump window (`session_turn_locate`); matches the
+/// Web client's stored-history page size so the merged page stays bounded.
+const STORED_HISTORY_PAGE_SIZE: usize = 50;
 const DEFAULT_MEM_TEMPORARY_RETENTION_DAYS: u16 = 5;
 const MEM_CAPACITY_32_MB: u64 = 32 * 1024 * 1024;
 const MEM_CAPACITY_64_MB: u64 = 64 * 1024 * 1024;
@@ -191,6 +197,10 @@ const ENDPOINT_OWNED_ENV_KEYS: [&str; 11] = [
     "TIMEM_REASONING_EFFORT",
     "TIMEM_STREAM",
 ];
+/// Route-affinity header. When an endpoint already carries this header, the
+/// Host replaces its value with a stable per-Session key so one conversation
+/// keeps the same upstream route across rounds and model upgrades.
+const SESSION_STICKY_HEADER: &str = "X-Sticky-Key";
 const WORK_INSTRUCTION_DECISION_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTANCE_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 const INSTANCE_HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -215,6 +225,9 @@ struct AppState {
     model_endpoint_health: Arc<Mutex<BTreeMap<String, ModelEndpointHealthState>>>,
     events: broadcast::Sender<WireEvent>,
     sessions: Arc<Mutex<BTreeMap<String, WebSession>>>,
+    /// 客户端上报的会话选中时间（ms）。仅视图排序元数据——供快照 LRU 排序与
+    /// turns 预算使用，绝不承载领域状态；持久化为 mem 目录下的有界 JSON。
+    session_view_focus: Arc<Mutex<BTreeMap<String, u64>>>,
     command_dedup: Arc<Mutex<CommandDedupCache>>,
     semantic_delivery: Arc<SemanticEventDelivery>,
     web_instance: Arc<Mutex<WebInstanceLease>>,
@@ -248,6 +261,12 @@ struct AppState {
     /// run in parallel (mailbox state files are per-session), while
     /// same-session sends stay serialized because they share one state file.
     mailbox_send_lane_locks: Arc<Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>>,
+    /// Latest monitor sweep shared by every `session_resource_usage_query`:
+    /// browser tabs (Insights panel, header chip) read one kernel-level
+    /// sample per 2s sweep instead of each re-reading cgroupfs and /proc.
+    resource_samples: Arc<session_resource_monitor::ResourceSampleCache>,
+    /// Short-lived capability links for read-only local-file previews.
+    file_previews: Arc<file_preview::FilePreviewLinks>,
 }
 
 #[derive(Default)]
@@ -377,6 +396,7 @@ impl WebMemState {
             claude_codex_tool_discovery: self.settings.claude_codex_tool_discovery,
             model_tool_result_bytes: self.settings.model_tool_result_bytes,
             context_compress_threshold_percent: self.settings.context_compress_threshold_percent,
+            include_reasoning_in_context: self.settings.include_reasoning_in_context,
             restore_prompt_context_on_startup: self.settings.restore_prompt_context_on_startup,
             system_cpu_cap_percent: self.settings.system_cpu_cap_percent,
             system_mem_cap_percent: self.settings.system_mem_cap_percent,
@@ -648,6 +668,7 @@ struct RuntimeSettings {
     config: ModelServiceConfig,
     bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
+    include_reasoning_in_context: bool,
     max_rounds: u32,
 }
 
@@ -684,6 +705,44 @@ struct WebTimer {
     parked_reason: Option<String>,
 }
 
+/// One discovered ecosystem instruction candidate in the resident-context
+/// picker. `path` is the authoritative selection key; `selected` mirrors the
+/// Host-side per-session selection.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct WebWorkInstructionFileView {
+    path: String,
+    filename: String,
+    directory: String,
+    source: String,
+    selected: bool,
+    /// Bytes of the file on disk at projection time; 0 when it cannot be read.
+    size_bytes: u64,
+}
+
+/// Host projection of the resident-context file list for one session:
+/// discovered Claude/Codex-compatible candidates plus the always-resident
+/// session work file pointer.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct WebWorkInstructionView {
+    mode: String,
+    files: Vec<WebWorkInstructionFileView>,
+    session_work_file: String,
+    /// Bytes of the always-resident session work file; 0 before it is created.
+    session_work_file_size_bytes: u64,
+}
+
+impl Default for WebWorkInstructionView {
+    fn default() -> Self {
+        Self {
+            mode: agent_core::work_instruction_mode_label(WorkInstructionLoadMode::Silent)
+                .to_string(),
+            files: Vec::new(),
+            session_work_file: String::new(),
+            session_work_file_size_bytes: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct WebSession {
     session_id: String,
@@ -717,6 +776,10 @@ struct WebSession {
     consumed_attachment_ids: BTreeSet<String>,
     messages: Vec<WebChatMessage>,
     turns: Vec<WebTurn>,
+    /// 仅快照投影：turns 被 hello 预算省略时为 true，可经 `session_turns_load`
+    /// 取回；权威内存会话中恒为 false。
+    #[serde(skip_serializing_if = "is_false")]
+    turns_omitted: bool,
     history_before_cursor: Option<String>,
     history_has_more: bool,
     #[serde(skip)]
@@ -760,11 +823,18 @@ struct WebSession {
     #[serde(skip_serializing_if = "Option::is_none")]
     restored_context_prompt_tokens: Option<u32>,
     #[serde(skip)]
-    work_instruction_mode: WorkInstructionLoadMode,
-    #[serde(skip)]
     work_instruction_allowed: Option<bool>,
     #[serde(skip)]
     pending_work_instruction_turn: Option<PendingWorkInstructionTurn>,
+    /// Host-authoritative per-file resident selection over discovered
+    /// ecosystem instruction candidates. `None` keeps every discovered file,
+    /// preserving the pre-selection loading behavior; an explicit selection
+    /// (including an empty one) is honored verbatim after validation.
+    work_instruction_selection: Option<BTreeSet<String>>,
+    /// Cached candidate projection, refreshed on create, restore, popover
+    /// refresh, selection updates, and loading-mode changes. Clients treat it
+    /// as display state and re-request it on demand.
+    work_instruction: WebWorkInstructionView,
     #[serde(skip)]
     runtime: WebSessionRuntime,
 }
@@ -842,6 +912,7 @@ struct WebSessionRuntimeProfile {
     max_rounds: String,
     bash_approval: String,
     work_instructions: String,
+    include_reasoning_in_context: bool,
     api_key_configured: bool,
 }
 
@@ -864,6 +935,283 @@ struct WebTurn {
     /// instead of rendering `…[truncated]` previews.
     #[serde(skip_serializing_if = "is_false")]
     events_slimmed: bool,
+    /// Total events this turn recorded before transport trimming. Lets clients
+    /// decide whether a restored turn is cheap enough to hydrate in full; 0
+    /// for live turns, whose projected events are already complete.
+    history_event_count: usize,
+    /// Authoritative begin-to-end file-change summary of the turn. The host
+    /// folds it as events arrive (and once from the full raw history when a
+    /// turn is restored), so the client renders it instead of re-deriving the
+    /// fact from an event stream that is trimmed for transport.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_changes: Option<WebTurnFileChanges>,
+    /// Folding state behind `file_changes`; transport-only, never serialized.
+    #[serde(skip)]
+    file_change_state: TurnFileChangeAccumulator,
+}
+
+/// Turn-level file-change summary. Bounded: at most `TURN_FILE_CHANGES_LIMIT`
+/// paths, one bounded diff per text path, metadata only for everything else.
+#[derive(Debug, Clone, Serialize, Default)]
+struct WebTurnFileChanges {
+    edits: Vec<WebTurnFileChange>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    overflow_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WebTurnFileChange {
+    path: String,
+    op: String,
+    /// Text files keep the final diff; non-text captures carry no diff at all.
+    diff: Option<String>,
+    added_lines: u32,
+    removed_lines: u32,
+    truncated: bool,
+    skip_reason: Option<String>,
+    /// Size at capture time: the only evidence for binary/oversized files.
+    size_bytes: Option<u64>,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Per-path folding state across one turn: the first non-skipped capture says
+/// whether the path existed when the turn started, the last one is the end
+/// state.
+#[derive(Debug, Clone, Default)]
+struct TurnFileChangeState {
+    start_op: Option<String>,
+    /// First comparable capture. When the path did not exist at the turn
+    /// boundary this is the creation itself, i.e. whole-file evidence.
+    opening: Option<WebTurnFileChange>,
+    display: Option<WebTurnFileChange>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TurnFileChangeAccumulator {
+    states: Vec<TurnFileChangeState>,
+    index: HashMap<String, usize>,
+    /// `turn_edits` rows observed on this turn's events: the ledger's
+    /// authoritative begin-to-end evidence. When present it replaces the
+    /// heuristic fold above (older archives have no ledger rows).
+    net: Option<WebTurnFileChanges>,
+}
+
+const TURN_FILE_CHANGES_LIMIT: usize = 128;
+const TURN_FILE_CHANGE_DIFF_BYTES: usize = 1024 * 1024;
+
+/// The `edits` array of a `core.action` topic payload, if it carries one.
+fn action_event_edits(payload: &Value) -> Vec<Value> {
+    if payload
+        .get("topic")
+        .and_then(|topic| topic.get("name"))
+        .and_then(Value::as_str)
+        != Some(CORE_TOPIC_ACTION)
+    {
+        return Vec::new();
+    }
+    payload
+        .get("payload")
+        .and_then(|inner| inner.get("edits"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+impl TurnFileChangeAccumulator {
+    /// Fold one `core.action` payload's `edits` array into the turn summary.
+    fn observe(&mut self, edits: &[Value]) {
+        for edit in edits {
+            let Some(change) = web_turn_file_change(edit) else {
+                continue;
+            };
+            let slot = match self.index.get(&change.path) {
+                Some(slot) => *slot,
+                None => {
+                    self.states.push(TurnFileChangeState::default());
+                    self.index
+                        .insert(change.path.clone(), self.states.len() - 1);
+                    self.states.len() - 1
+                }
+            };
+            let state = &mut self.states[slot];
+            if change.op == "skipped" || change.op == "unchanged" {
+                // Neither is a change worth summarizing: a skipped capture has
+                // no comparable baseline, and an unchanged capture would add a
+                // "no change" row next to real edits. The real edit recorded
+                // earlier for this path is not erased by a later no-op.
+                continue;
+            }
+            if state.start_op.is_none() {
+                state.start_op = Some(change.op.clone());
+            }
+            if state.opening.is_none() {
+                state.opening = Some(change.clone());
+            }
+            state.display = Some(change);
+        }
+    }
+
+    fn summary(&self) -> WebTurnFileChanges {
+        let mut edits = Vec::new();
+        let mut overflow_count = 0usize;
+        for state in &self.states {
+            let Some(change) = net_turn_file_change(state) else {
+                continue;
+            };
+            if edits.len() >= TURN_FILE_CHANGES_LIMIT {
+                overflow_count += 1;
+                continue;
+            }
+            edits.push(change);
+        }
+        WebTurnFileChanges {
+            edits,
+            overflow_count,
+        }
+    }
+
+    fn observe_net(&mut self, rows: &[Value]) {
+        let mut summary = web_turn_file_changes_from_rows(rows);
+        self.merge_net_diffs_into(&mut summary);
+        self.net = Some(summary);
+    }
+
+    /// Net ledger rows deliberately carry no diff text: the same large diff
+    /// would otherwise be persisted on every action event. Attach the evidence
+    /// collected from per-call `edits` so the summary card still shows it.
+    fn merge_net_diffs_into(&self, summary: &mut WebTurnFileChanges) {
+        for change in &mut summary.edits {
+            if change.diff.is_some() {
+                continue;
+            }
+            let Some(slot) = self.index.get(&change.path).copied() else {
+                continue;
+            };
+            let state = &self.states[slot];
+            let source = if change.op == "created" {
+                state.opening.as_ref().or(state.display.as_ref())
+            } else {
+                state.display.as_ref().or(state.opening.as_ref())
+            };
+            let Some(source) = source else {
+                continue;
+            };
+            if let Some(diff) = source.diff.as_ref() {
+                change.diff = Some(diff.clone());
+                change.truncated = source.truncated;
+            }
+        }
+    }
+
+    fn summary_if_any(&self) -> Option<WebTurnFileChanges> {
+        if self.net.is_some() {
+            return self.net.clone();
+        }
+        (!self.states.is_empty()).then(|| self.summary())
+    }
+}
+
+/// The `turn_edits` array of a `core.action` topic payload, when the event
+/// carries ledger rows. Presence (even empty) marks authoritative net
+/// evidence: a created-then-deleted file legitimately yields no row.
+fn action_event_turn_edits(payload: &Value) -> Option<Vec<Value>> {
+    let topic = payload
+        .get("topic")
+        .and_then(|topic| topic.get("name"))
+        .and_then(Value::as_str)?;
+    // Mid-turn action events carry metadata rows; the final model response
+    // carries the same net rows with the retained diff text exactly once.
+    if topic != CORE_TOPIC_ACTION && topic != CORE_TOPIC_MODEL_RESPONSE {
+        return None;
+    }
+    payload
+        .get("payload")
+        .and_then(|inner| inner.get("turn_edits"))
+        .and_then(Value::as_array)
+        .cloned()
+}
+
+/// Clamp ledger rows into the same bounded summary shape as the fold.
+fn web_turn_file_changes_from_rows(rows: &[Value]) -> WebTurnFileChanges {
+    let mut edits = Vec::new();
+    let mut overflow_count = 0usize;
+    for row in rows {
+        let Some(change) = web_turn_file_change(row) else {
+            continue;
+        };
+        if edits.len() >= TURN_FILE_CHANGES_LIMIT {
+            overflow_count += 1;
+            continue;
+        }
+        edits.push(change);
+    }
+    WebTurnFileChanges {
+        edits,
+        overflow_count,
+    }
+}
+
+fn web_turn_file_change(edit: &Value) -> Option<WebTurnFileChange> {
+    let path = edit.get("path").and_then(Value::as_str)?.to_string();
+    let op = edit.get("op").and_then(Value::as_str)?.to_string();
+    let diff = edit
+        .get("diff")
+        .and_then(Value::as_str)
+        .map(|text| clamp_restored_diff(text, TURN_FILE_CHANGE_DIFF_BYTES));
+    let truncated = edit
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || diff.as_ref().is_some_and(|(_, cut)| *cut);
+    Some(WebTurnFileChange {
+        path,
+        op,
+        diff: diff.map(|(text, _)| text),
+        added_lines: edit.get("added_lines").and_then(Value::as_u64).unwrap_or(0) as u32,
+        removed_lines: edit
+            .get("removed_lines")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
+        truncated,
+        skip_reason: edit
+            .get("skip_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        size_bytes: edit.get("size_bytes").and_then(Value::as_u64),
+    })
+}
+
+/// Net begin-to-end change of one path. A path created and deleted inside the
+/// same turn never existed at either boundary, so it is dropped instead of
+/// leaving a misleading row behind.
+fn net_turn_file_change(state: &TurnFileChangeState) -> Option<WebTurnFileChange> {
+    let mut change = state.display.clone()?;
+    let start_existed = state.start_op.as_deref() != Some("created");
+    let end_existed = change.op != "deleted";
+    if !start_existed && !end_existed {
+        return None;
+    }
+    if !start_existed {
+        // The row reads "created", so its +/− must describe the whole new file.
+        // The last capture can be a later in-turn touch (formatter, codemod) whose
+        // delta is meaningless next to a created file: a 428-line file formatted
+        // afterwards would otherwise claim "+9 −2". Keep the creation capture as
+        // the diff/count evidence.
+        if let Some(opening) = state.opening.as_ref() {
+            change.diff = opening.diff.clone();
+            change.added_lines = opening.added_lines;
+            change.removed_lines = opening.removed_lines;
+            change.truncated = opening.truncated;
+            change.size_bytes = opening.size_bytes;
+        }
+        change.op = "created".to_string();
+    } else if change.op == "created" {
+        change.op = "modified".to_string();
+    }
+    Some(change)
 }
 
 fn is_false(value: &bool) -> bool {
@@ -880,9 +1228,10 @@ struct WebNextTurnPayload {
     text: String,
     attachments: Vec<WebAttachment>,
     worker_roles: Vec<WorkerRole>,
-    /// Timer queue entry with queue_timeout_minutes > 0: once the wall clock
-    /// passes this deadline the entry is dispatched immediately out of queue
-    /// order instead of waiting behind pending messages.
+    /// Timer queue entry's wall-clock retry deadline. A positive
+    /// `queue_timeout_minutes` caps FIFO waiting; an immediate-delivery
+    /// fallback uses fire time so the scheduler retries it on its next tick.
+    /// Once reached, the entry is dispatched immediately out of queue order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch_deadline_ms: Option<u64>,
 }
@@ -960,9 +1309,97 @@ struct WebChatMessage {
     completion: Option<Value>,
 }
 
+/// Snapshot turns budget (8MiB, 用户反馈)：会话按 LRU 排序装进 hello，
+/// 瘦身后的 turns 在预算内随帧携带；超出预算的会话带 `turns_omitted` 置空，
+/// 由客户端选中时用 `session_turns_load` 按需拉取。
+const SNAPSHOT_TURNS_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
+/// 持久化 view-focus 条目硬上限；每次写入都先剪枝到存活会话。
+const SESSION_VIEW_FOCUS_ENTRY_LIMIT: usize = 512;
+
+fn session_view_focus_path(memory_dir: &std::path::Path) -> std::path::PathBuf {
+    memory_dir.join("session_view_focus.json")
+}
+
+fn load_session_view_focus(memory_dir: &std::path::Path) -> BTreeMap<String, u64> {
+    let Ok(text) = std::fs::read_to_string(session_view_focus_path(memory_dir)) else {
+        return BTreeMap::new();
+    };
+    match serde_json::from_str::<BTreeMap<String, u64>>(&text) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("[session_view_focus] ignoring unreadable file: {error}");
+            BTreeMap::new()
+        }
+    }
+}
+
+/// 剪枝到存活会话与条目上限，按时间新到旧排。
+fn prune_session_view_focus(
+    focus: &BTreeMap<String, u64>,
+    live: &BTreeSet<String>,
+) -> BTreeMap<String, u64> {
+    let mut entries: Vec<(String, u64)> = focus
+        .iter()
+        .filter(|(id, _)| live.contains(*id))
+        .map(|(id, ms)| (id.clone(), *ms))
+        .collect();
+    entries.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    entries.truncate(SESSION_VIEW_FOCUS_ENTRY_LIMIT);
+    entries.into_iter().collect()
+}
+
+fn save_session_view_focus(state: &AppState) {
+    let live: BTreeSet<String> = match state.sessions.lock() {
+        Ok(sessions) => sessions.keys().cloned().collect(),
+        Err(_) => return,
+    };
+    let pruned = match state.session_view_focus.lock() {
+        Ok(focus) => prune_session_view_focus(&focus, &live),
+        Err(_) => return,
+    };
+    let Ok(memory_dir) = state.mem.lock().map(|mem| mem.layout.memory_dir()) else {
+        return;
+    };
+    let payload = match serde_json::to_vec(&pruned) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("[session_view_focus] encode failed: {error}");
+            return;
+        }
+    };
+    let path = session_view_focus_path(&memory_dir);
+    let temp = path.with_extension("json.tmp");
+    if std::fs::write(&temp, payload)
+        .and_then(|_| std::fs::rename(&temp, &path))
+        .is_err()
+    {
+        eprintln!("[session_view_focus] persist failed: {}", path.display());
+    }
+}
+
+/// 快照 LRU 排序键：客户端上报的 view-focus 与最后 turn 活动时间的较大者。
+fn session_view_recency(view_focus: &BTreeMap<String, u64>, session: &WebSession) -> u128 {
+    let focus = view_focus
+        .get(&session.session_id)
+        .copied()
+        .map(u128::from)
+        .unwrap_or(0);
+    let last_turn_at = session
+        .turns
+        .last()
+        .map(|turn| turn.created_at_ms)
+        .unwrap_or(0);
+    focus.max(last_turn_at)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireEvent {
+    SessionTurns {
+        session_id: String,
+        turns: Vec<WebTurn>,
+    },
     MailboxUpdated {
         session_id: String,
         mailbox: MailboxSnapshot,
@@ -977,6 +1414,9 @@ enum WireEvent {
         event: Box<WireEvent>,
     },
     SessionCreated {
+        session: Box<WebSession>,
+    },
+    SessionUpdated {
         session: Box<WebSession>,
     },
     SessionRenamed {
@@ -1062,6 +1502,10 @@ enum WireEvent {
         value: String,
         runtime_profile: WebSessionRuntimeProfile,
     },
+    SessionWorkInstructionUpdated {
+        session_id: String,
+        work_instruction: WebWorkInstructionView,
+    },
     SessionApiKeyRevealed {
         session_id: String,
         api_key: String,
@@ -1140,6 +1584,7 @@ enum WireEvent {
         claude_codex_tool_discovery: bool,
         model_tool_result_bytes: usize,
         context_compress_threshold_percent: u8,
+        include_reasoning_in_context: bool,
         restore_prompt_context_on_startup: bool,
         system_cpu_cap_percent: f64,
         system_mem_cap_percent: f64,
@@ -1153,6 +1598,8 @@ enum WireEvent {
         mailbox_bytes: u64,
         mailbox_files: u64,
         favorite_bytes: u64,
+        dialogue_bytes: u64,
+        process_bytes: u64,
     },
     MemTemporaryItems {
         items: Vec<MemTemporaryItem>,
@@ -1176,6 +1623,19 @@ enum WireEvent {
     },
     HistoryPage {
         session_id: String,
+        records: Vec<ChatHistoryRecord>,
+        before_cursor: Option<String>,
+        has_more: bool,
+    },
+    /// One history page ending at the requested Turn (chat-library jump to a
+    /// Turn older than the restored window). `found: false` = the session has
+    /// no record of that Turn (deleted/rotated); the client drops the jump.
+    /// The requested `turn_id` is always echoed so the client can match the
+    /// answer to its pending request.
+    SessionTurnLocated {
+        session_id: String,
+        turn_id: String,
+        found: bool,
         records: Vec<ChatHistoryRecord>,
         before_cursor: Option<String>,
         has_more: bool,
@@ -1314,6 +1774,7 @@ struct WebMemInfo {
     claude_codex_tool_discovery: bool,
     model_tool_result_bytes: usize,
     context_compress_threshold_percent: u8,
+    include_reasoning_in_context: bool,
     restore_prompt_context_on_startup: bool,
     system_cpu_cap_percent: f64,
     system_mem_cap_percent: f64,
@@ -1456,6 +1917,15 @@ enum ClientCommand {
         #[serde(default)]
         env: BTreeMap<String, String>,
     },
+    /// 视图提示：用户在 WebUI 选中了某会话。仅参与快照 LRU 排序与 turns
+    /// 预算；不承载任何领域状态。
+    SessionFocus {
+        session_id: String,
+    },
+    /// 拉取被快照省略 turns 的会话的（瘦身）turns。
+    SessionTurnsLoad {
+        session_id: String,
+    },
     SessionRename {
         session_id: String,
         display_name: String,
@@ -1515,8 +1985,15 @@ enum ClientCommand {
         at: Option<String>,
         #[serde(default)]
         interval_ms: Option<u64>,
+        /// Event kind for mode "trigger": session_idle | after_compression.
+        #[serde(default)]
+        trigger: Option<String>,
         #[serde(default)]
         queue_timeout_minutes: u64,
+        /// Whether agent timer tools may later delete or modify this
+        /// user-created timer. Absent means true.
+        #[serde(default = "default_allow_agent_edit")]
+        allow_agent_edit: bool,
     },
     TimerDelete {
         session_id: String,
@@ -1541,6 +2018,9 @@ enum ClientCommand {
         at: Option<String>,
         #[serde(default)]
         interval_ms: Option<u64>,
+        /// Event kind for mode "trigger": session_idle | after_compression.
+        #[serde(default)]
+        trigger: Option<String>,
         #[serde(default)]
         queue_timeout_minutes: Option<u64>,
     },
@@ -1668,6 +2148,12 @@ enum ClientCommand {
         before_cursor: Option<String>,
         limit: Option<usize>,
     },
+    /// Load one history page ending at `turn_id` so the client can show a
+    /// Turn that is older than the restored window (chat-library jump).
+    SessionTurnLocate {
+        session_id: String,
+        turn_id: String,
+    },
     ToolRepoSearch {
         session_id: String,
         query: String,
@@ -1717,6 +2203,14 @@ enum ClientCommand {
         session_id: String,
         endpoint_id: String,
         max_input_tokens: Option<u32>,
+    },
+    SessionWorkInstructionRefresh {
+        session_id: String,
+    },
+    SessionWorkInstructionSelectionUpdate {
+        session_id: String,
+        path: String,
+        selected: bool,
     },
     SessionUsageReset {
         session_id: String,
@@ -1811,6 +2305,9 @@ enum ClientCommand {
     SystemContextCompressThresholdUpdate {
         percent: u8,
     },
+    SystemIncludeReasoningInContextUpdate {
+        enabled: bool,
+    },
     SystemRestorePromptContextOnStartupUpdate {
         enabled: bool,
     },
@@ -1838,6 +2335,7 @@ impl ClientCommand {
         match self {
             Self::TurnHistoryPage { .. }
             | Self::HistoryPage { .. }
+            | Self::SessionTurnLocate { .. }
             | Self::ChatSearch { .. }
             | Self::FavoritesList
             | Self::ToolRepoSearch { .. }
@@ -1847,7 +2345,8 @@ impl ClientCommand {
             | Self::McpServerSecretsReveal { .. }
             | Self::ModelEndpointSecretReveal { .. }
             | Self::ModelEndpointShareExport { .. }
-            | Self::MemTemporaryItemsList => None,
+            | Self::MemTemporaryItemsList
+            | Self::SessionTurnsLoad { .. } => None,
             Self::RuntimeUpdate { .. }
             | Self::MemSwitch { .. }
             | Self::MemTemporaryRetentionUpdate { .. }
@@ -1856,6 +2355,7 @@ impl ClientCommand {
             | Self::BetaClaudeCodexToolDiscoveryUpdate { .. }
             | Self::SystemModelToolResultBytesUpdate { .. }
             | Self::SystemContextCompressThresholdUpdate { .. }
+            | Self::SystemIncludeReasoningInContextUpdate { .. }
             | Self::SystemRestorePromptContextOnStartupUpdate { .. }
             | Self::SystemResourceCapsUpdate { .. }
             | Self::SystemResourceCapsEscalate { .. }
@@ -1874,7 +2374,8 @@ impl ClientCommand {
             | Self::WorkerRoleGroupCreate { .. }
             | Self::WorkerRoleGroupUpdate { .. }
             | Self::WorkerRoleGroupDelete { .. }
-            | Self::WorkerRoleLibraryReorder { .. } => Some("global".to_string()),
+            | Self::WorkerRoleLibraryReorder { .. }
+            | Self::SessionFocus { .. } => Some("global".to_string()),
             Self::FavoriteCreate { .. }
             | Self::FavoriteDelete { .. }
             | Self::FavoriteCapacityUpdate { .. } => Some("chat-library".to_string()),
@@ -1913,6 +2414,8 @@ impl ClientCommand {
             | Self::SessionReasoningEffortUpdate { session_id, .. }
             | Self::SessionEndpointReasoningEffortUpdate { session_id, .. }
             | Self::SessionEndpointMaxInputTokensUpdate { session_id, .. }
+            | Self::SessionWorkInstructionRefresh { session_id }
+            | Self::SessionWorkInstructionSelectionUpdate { session_id, .. }
             | Self::SessionUsageReset { session_id }
             | Self::SessionResourceUsageQuery { session_id }
             | Self::ModelEndpointApply { session_id, .. }
@@ -1939,6 +2442,7 @@ impl ClientCommand {
                 | Self::BetaClaudeCodexToolDiscoveryUpdate { .. }
                 | Self::SystemModelToolResultBytesUpdate { .. }
                 | Self::SystemContextCompressThresholdUpdate { .. }
+                | Self::SystemIncludeReasoningInContextUpdate { .. }
                 | Self::SystemRestorePromptContextOnStartupUpdate { .. }
                 | Self::SystemResourceCapsUpdate { .. }
                 | Self::SystemResourceCapsEscalate { .. }
@@ -1977,6 +2481,12 @@ impl ClientCommand {
             Self::ModelEndpointShareImport { .. }
                 | Self::TurnHistoryPage { .. }
                 | Self::HistoryPage { .. }
+                | Self::SessionTurnLocate { .. }
+                // Per-session on-demand turns payload for snapshot-omitted
+                // sessions. It is a request/response result like the history
+                // pages: without direct delivery the completion drops it and
+                // the timeline stays on "content did not load".
+                | Self::SessionTurnsLoad { .. }
                 | Self::ChatSearch { .. }
                 | Self::FavoritesList
                 | Self::FavoriteCreate { .. }
@@ -2004,6 +2514,7 @@ impl ClientCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WebExitReason {
     HelpRequested,
+    VersionRequested,
     CtrlC,
     #[cfg(unix)]
     Sigterm,
@@ -2020,6 +2531,7 @@ impl WebExitReason {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::HelpRequested => "help_requested",
+            Self::VersionRequested => "version_requested",
             Self::CtrlC => "ctrl_c",
             #[cfg(unix)]
             Self::Sigterm => "sigterm",
@@ -2040,6 +2552,10 @@ pub async fn run(
         print_help();
         return Ok(WebExitReason::HelpRequested);
     }
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        print_version();
+        return Ok(WebExitReason::VersionRequested);
+    }
 
     let launch = WebLaunchOptions::parse(args)?;
     // A replacement process spawned by the in-app upgrade must not watch its
@@ -2057,7 +2573,7 @@ pub async fn run(
         crate::os::LaunchParent::capture()
     };
     let template = WorkerTemplate::from_environment(&launch)?;
-    let prefer_default_mem_port = uses_system_default_mem(&template.initial_space);
+    let preferred_web_port = preferred_web_port(&template.initial_space);
     println!("Starting Timem Web and restoring the selected workspace...");
     let token = launch
         .public_access
@@ -2101,6 +2617,12 @@ pub async fn run(
             ));
         }
     };
+    // A persisted MEM setting outranks the launch-time default, so a system
+    // toggle survives restarts and new Sessions inherit it.
+    if let Ok(mut template_settings) = template.settings.lock() {
+        template_settings.include_reasoning_in_context =
+            initial_mem.settings.include_reasoning_in_context;
+    }
     let mem = Arc::new(Mutex::new(initial_mem));
     let diagnostic_root = if launch.debug {
         Some(Arc::new(TemporaryDebugRoot::create()?))
@@ -2135,6 +2657,10 @@ pub async fn run(
         runtime_log.record("process_started", json!({}));
         println!("Timem Web runtime log: {}", path.display());
     }
+    let session_view_focus_memory_dir = mem
+        .lock()
+        .map(|mem| mem.layout.memory_dir())
+        .unwrap_or_default();
     let state = AppState {
         token: token.clone().unwrap_or_default(),
         listen_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
@@ -2147,6 +2673,9 @@ pub async fn run(
         model_endpoint_health: Arc::new(Mutex::new(BTreeMap::new())),
         events: events.clone(),
         sessions,
+        session_view_focus: Arc::new(Mutex::new(load_session_view_focus(
+            &session_view_focus_memory_dir,
+        ))),
         command_dedup: Arc::new(Mutex::new(CommandDedupCache::default())),
         semantic_delivery: Arc::new(SemanticEventDelivery::new(events.clone())),
         web_instance: Arc::new(Mutex::new(web_instance)),
@@ -2166,6 +2695,8 @@ pub async fn run(
         mailbox_state_cache: Arc::new(Mutex::new(HashMap::new())),
         mailbox_send_receipt_watch: Arc::new(Mutex::new(BTreeSet::new())),
         mailbox_send_lane_locks: Arc::new(Mutex::new(HashMap::new())),
+        resource_samples: Arc::new(session_resource_monitor::ResourceSampleCache::new()),
+        file_previews: Arc::new(file_preview::FilePreviewLinks::default()),
     };
     // Best-effort removal of stale upgrade backups (older than one day)
     // left next to the executable by previous self upgrades.
@@ -2185,7 +2716,7 @@ pub async fn run(
     spawn_mailbox_scheduler(state.clone());
     spawn_conversation_rolling_loop(state.clone());
 
-    let listener = bind_web_listener(launch.port, launch.public_access, prefer_default_mem_port)
+    let listener = bind_web_listener(launch.port, launch.public_access, preferred_web_port)
         .await
         .map_err(|error| friendly_bind_error(error, launch.port))?;
     let port = listener
@@ -2457,6 +2988,11 @@ fn persist_prompt_context_snapshots(
     manager: &CoreSessionWorkerManager,
 ) -> Result<(), String> {
     let mut first_error = None;
+    let worker_states = manager
+        .statuses()
+        .into_iter()
+        .map(|status| (status.identity.worker_id, status.state))
+        .collect::<BTreeMap<_, _>>();
     // Match restore's authoritative owner, never BTreeMap worker ordering.
     let owners: Vec<_> = state
         .sessions
@@ -2466,6 +3002,18 @@ fn persist_prompt_context_snapshots(
         .map(|(id, session)| (id.clone(), session.primary_worker_id.clone()))
         .collect();
     for (session_id, primary) in owners {
+        // A stopped/stopping worker's context was already persisted by its
+        // explicit SessionStop. Invalidate-and-export would fail here and
+        // destroy that last usable snapshot during unrelated runtime shutdown.
+        if worker_states.get(&primary).is_some_and(|state| {
+            matches!(
+                state,
+                CoreSessionWorkerLifecycleState::Stopped
+                    | CoreSessionWorkerLifecycleState::Stopping
+            )
+        }) {
+            continue;
+        }
         let had_snapshot = current_session_store(state)?
             .prompt_context_path_for_session(&session_id)
             .try_exists()
@@ -2503,6 +3051,54 @@ fn persist_prompt_context_snapshots(
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+fn persist_prompt_context_snapshot_for_session(
+    state: &AppState,
+    session_id: &str,
+    handle: &CoreSessionWorkerHandle,
+) -> Result<(), String> {
+    remove_prompt_context_snapshot(state, session_id)?;
+    match handle.export_dynamic_context() {
+        Ok(Ok(snapshot)) => write_prompt_context_snapshot(state, session_id, &snapshot),
+        Ok(Err(error)) | Err(error) => {
+            Err(format!("prompt_context_export_failed:{session_id}:{error}"))
+        }
+    }
+}
+
+/// Persists the worker context before an explicit SessionStop tears the worker
+/// down. A repeated stop is a no-op: the previous stop snapshot is the last
+/// usable generation and must not be replaced by a failed export.
+fn persist_session_stop_context_snapshot(state: &AppState, session_id: &str) -> Result<(), String> {
+    let worker_id = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?
+        .get(session_id)
+        .map(|session| session.primary_worker_id.clone())
+        .ok_or_else(|| "session_not_found".to_string())?;
+    if worker_id.is_empty() {
+        return Ok(());
+    }
+    let lifecycle = state
+        .manager
+        .lock()
+        .map_err(|_| "worker_manager_poisoned")?
+        .statuses()
+        .into_iter()
+        .find(|status| status.identity.worker_id == worker_id)
+        .map(|status| status.state);
+    if !matches!(lifecycle, Some(CoreSessionWorkerLifecycleState::Running)) {
+        return Ok(());
+    }
+    let handle = state
+        .manager
+        .lock()
+        .map_err(|_| "worker_manager_poisoned")?
+        .handle(&worker_id)
+        .ok_or_else(|| "session_worker_not_found".to_string())?;
+    persist_prompt_context_snapshot_for_session(state, session_id, &handle)
 }
 
 fn remove_prompt_context_snapshot(state: &AppState, session_id: &str) -> Result<(), String> {
@@ -2725,18 +3321,52 @@ fn debug_browse_listing(session_id: &str, sub_path: &str, dir: &Path) -> String 
 }
 
 fn debug_browse_file(session_id: &str, sub_path: &str, file: &Path) -> String {
-    let body = match std::fs::metadata(file) {
-        Ok(meta) if meta.len() > MAX_DEBUG_FILE_PREVIEW_BYTES => format!(
-            "<p class=\"err\">File is {} bytes; preview is capped at {} bytes. <a href=\"?session_id={session}&amp;path={path}&amp;download=1\">Download the file</a> instead.</p>",
-            meta.len(),
-            MAX_DEBUG_FILE_PREVIEW_BYTES,
-            session = html_escape(session_id),
-            path = html_escape(sub_path),
-        ),
-        _ => match std::fs::read(file) {
-            Ok(bytes) => format!("<pre>{}</pre>", html_escape(&String::from_utf8_lossy(&bytes))),
-            Err(_) => "<p class=\"err\">debug_file_read_failed</p>".to_string(),
-        },
+    let total_bytes = std::fs::metadata(file).map(|meta| meta.len()).unwrap_or(0);
+    // Oversized files still preview their head, cut at a line boundary:
+    // dump files append records newest-first, so the head already shows
+    // the freshest entries a reader is looking for, and the full file
+    // stays one click away through the download link.
+    let truncated = total_bytes > MAX_DEBUG_FILE_PREVIEW_BYTES;
+    let mut head: Vec<u8> = Vec::new();
+    let mut read_failed = false;
+    match std::fs::File::open(file) {
+        Ok(opened) => {
+            let mut limited = std::io::Read::take(opened, MAX_DEBUG_FILE_PREVIEW_BYTES);
+            if std::io::Read::read_to_end(&mut limited, &mut head).is_err() {
+                read_failed = true;
+            }
+        }
+        Err(_) => read_failed = true,
+    }
+    let mut cut_note = String::new();
+    if truncated {
+        cut_note = match head.iter().rposition(|byte| *byte == b'\n') {
+            Some(line_end) => {
+                head.truncate(line_end + 1);
+                " (truncated at a line boundary)".to_string()
+            }
+            None => " (truncated)".to_string(),
+        };
+    }
+    let body = if read_failed {
+        "<p class=\"err\">debug_file_read_failed</p>".to_string()
+    } else {
+        let notice = if truncated {
+            format!(
+                "<p class=\"err\">File is {total} bytes; showing the first {shown} bytes{cut}. <a href=\"?session_id={session}&amp;path={path}&amp;download=true\">Download the full file</a>.</p>",
+                total = total_bytes,
+                shown = head.len(),
+                cut = cut_note,
+                session = html_escape(session_id),
+                path = html_escape(sub_path),
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "{notice}<pre>{}</pre>",
+            html_escape(&String::from_utf8_lossy(&head))
+        )
     };
     debug_browse_page(session_id, sub_path, &body)
 }
@@ -2906,6 +3536,21 @@ async fn debug_reset_statistics(
         Ok(()) => StatusCode::OK,
         Err(_) => StatusCode::BAD_REQUEST,
     }
+}
+
+async fn debug_stats_version(
+    State((state, _)): State<(AppState, u16)>,
+    Query(auth): Query<AuthQuery>,
+    headers: HeaderMap,
+    connect_info: ConnectInfo<SocketAddr>,
+) -> Response {
+    if !authorized_api_request(&state, auth.token.as_deref(), &headers, *connect_info) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(debug) = state.debug.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(json!({ "version": debug.stats_version() })).into_response()
 }
 
 async fn upgrade_status(
@@ -3244,7 +3889,10 @@ fn build_router(state: AppState, port: u16) -> Router {
             upload: post(upload_file),
             performance_trace: post(performance_trace),
             debug_browse: get(debug_browse),
+            file_preview_link: post(file_preview::create_file_preview_link),
+            file_preview: get(file_preview::serve_file_preview),
             debug_reset_statistics: post(debug_reset_statistics),
+            debug_stats_version: get(debug_stats_version),
             upgrade_status: get(upgrade_status),
             upgrade_check: post(upgrade_check),
             upgrade_apply: post(upgrade_apply),
@@ -4420,6 +5068,20 @@ fn handle_command_with_id(
             }));
         }
         ClientCommand::SessionStop { session_id } => {
+            // Full stop still tears the worker down, but an explicit Web turn
+            // submission will resurrect it. Preserve the dynamic context now:
+            // once the worker exits there is no second chance to export it.
+            if let Err(error) = persist_session_stop_context_snapshot(state, &session_id) {
+                if error != "session_not_found" {
+                    state.runtime_log.record(
+                        "session_stop_context_snapshot_failed",
+                        json!({ "session_id": session_id, "reason": error }),
+                    );
+                    eprintln!(
+                        "[timem_web_warning] session_stop_context_snapshot_failed session_id={session_id:?} reason={error}"
+                    );
+                }
+            }
             {
                 let mut sessions = state
                     .sessions
@@ -4457,7 +5119,9 @@ fn handle_command_with_id(
             after_ms,
             at,
             interval_ms,
+            trigger,
             queue_timeout_minutes,
+            allow_agent_edit,
         } => {
             create_session_timer(
                 state,
@@ -4468,7 +5132,9 @@ fn handle_command_with_id(
                 after_ms,
                 at,
                 interval_ms,
+                trigger,
                 queue_timeout_minutes,
+                allow_agent_edit,
             )?;
         }
         ClientCommand::TimerDelete {
@@ -4537,6 +5203,7 @@ fn handle_command_with_id(
             after_ms,
             at,
             interval_ms,
+            trigger,
             queue_timeout_minutes,
         } => {
             update_session_timer(
@@ -4549,6 +5216,7 @@ fn handle_command_with_id(
                 after_ms,
                 at,
                 interval_ms,
+                trigger,
                 queue_timeout_minutes,
             )?;
         }
@@ -5244,6 +5912,53 @@ fn handle_command_with_id(
             let capacity = ChatLibrary::new(memory_dir).update_capacity_limit(max_bytes)?;
             return Ok(Some(WireEvent::FavoriteCapacityUpdated { capacity }));
         }
+        ClientCommand::SessionFocus { session_id } => {
+            let known = state
+                .sessions
+                .lock()
+                .map(|sessions| sessions.contains_key(&session_id))
+                .unwrap_or(false);
+            if known {
+                if let Ok(mut focus) = state.session_view_focus.lock() {
+                    focus.insert(session_id, u64::try_from(now_ms()).unwrap_or(u64::MAX));
+                    drop(focus);
+                    save_session_view_focus(state);
+                }
+            }
+            return Ok(None);
+        }
+        ClientCommand::SessionTurnsLoad { session_id } => {
+            let turns = state
+                .sessions
+                .lock()
+                .map(|sessions| {
+                    sessions
+                        .get(&session_id)
+                        .map(|session| {
+                            let active_turn_id = session.active_turn_id.clone();
+                            let cancelling = session.cancelling_turn_id.clone();
+                            session
+                                .turns
+                                .iter()
+                                .map(|turn| {
+                                    let is_live = Some(turn.turn_id.clone()) == active_turn_id
+                                        || Some(turn.turn_id.clone()) == cancelling
+                                        || turn.state == "working";
+                                    let mut projected = if is_live {
+                                        turn.clone()
+                                    } else {
+                                        slim_restored_turn_for_snapshot(turn)
+                                    };
+                                    slim_turn_for_snapshot_transport(&mut projected);
+                                    projected
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            return Ok(Some(WireEvent::SessionTurns { session_id, turns }));
+        }
         ClientCommand::TurnHistoryPage {
             session_id,
             turn_id,
@@ -5283,6 +5998,37 @@ fn handle_command_with_id(
                 records: page.records,
                 before_cursor: page.before_cursor,
                 has_more: page.has_more,
+            }));
+        }
+        ClientCommand::SessionTurnLocate {
+            session_id,
+            turn_id,
+        } => {
+            // Same page shape as HistoryPage (records/before_cursor/has_more)
+            // so the client merges it through the same prepend path; the
+            // window ends at the requested Turn instead of the session tail.
+            let page = current_session_store(state)?.read_history_page_ending_at_turn(
+                &session_id,
+                &turn_id,
+                STORED_HISTORY_PAGE_SIZE,
+            )?;
+            return Ok(Some(match page {
+                Some(page) => WireEvent::SessionTurnLocated {
+                    session_id,
+                    turn_id,
+                    found: true,
+                    records: page.records,
+                    before_cursor: page.before_cursor,
+                    has_more: page.has_more,
+                },
+                None => WireEvent::SessionTurnLocated {
+                    session_id,
+                    turn_id,
+                    found: false,
+                    records: Vec::new(),
+                    before_cursor: None,
+                    has_more: false,
+                },
             }));
         }
         ClientCommand::ToolRepoSearch {
@@ -5428,6 +6174,37 @@ fn handle_command_with_id(
                 },
             );
         }
+        ClientCommand::SessionWorkInstructionRefresh { session_id } => {
+            let work_instruction = refresh_session_work_instruction(state, &session_id)?;
+            publish_semantic(
+                state,
+                WireEvent::SessionWorkInstructionUpdated {
+                    session_id,
+                    work_instruction,
+                },
+            );
+        }
+        ClientCommand::SessionWorkInstructionSelectionUpdate {
+            session_id,
+            path,
+            selected,
+        } => {
+            let path = nonempty_text(path, "work instruction path")?;
+            let work_instruction =
+                update_work_instruction_selection(state, &session_id, &path, selected)?;
+            // The timeline keeps showing which resident files actually load
+            // with the next turn, so a selection change refreshes the notice.
+            if let Some(event) = work_instruction_notice_event(state, &session_id) {
+                publish_semantic(state, event);
+            }
+            publish_semantic(
+                state,
+                WireEvent::SessionWorkInstructionUpdated {
+                    session_id,
+                    work_instruction,
+                },
+            );
+        }
         ClientCommand::SessionReasoningEffortUpdate {
             session_id,
             reasoning_effort,
@@ -5509,19 +6286,32 @@ fn handle_command_with_id(
         }
         ClientCommand::SessionResourceUsageQuery { session_id } => {
             ensure_session_exists(state, &session_id)?;
-            let usage = agent_core::resource_caps::session_resource_usage(&session_id)
-                .map_err(|error| format!("session_resource_usage_failed:{error}"))?;
-            let system = agent_core::resource_caps::system_resource_usage()
-                .map_err(|error| format!("system_resource_usage_failed:{error}"))?
-                .map(|usage| WebSystemResourceUsage {
-                    cpu_busy_ticks: usage.cpu_busy_ticks,
-                    cpu_total_ticks: usage.cpu_total_ticks,
-                    memory_total_bytes: usage.memory_total_bytes,
-                    memory_available_bytes: usage.memory_available_bytes,
-                });
+            // Fast path: share the monitor's latest 2s sweep, so every
+            // connected browser tab (Insights panel, header chip) reads one
+            // kernel-level sample instead of each re-reading cgroupfs and
+            // /proc. A cache miss (restore in progress, monitor between
+            // sweeps, no accounting scope, or a transient read error) falls
+            // back to the direct probe below with unchanged semantics.
+            let sweep = state.resource_samples.lookup_sweep(&session_id);
+            let (sampled_at_ms, usage, system) = match sweep {
+                Some((sampled_at_ms, usage, system)) => (sampled_at_ms, Some(usage), Some(system)),
+                _ => {
+                    let usage = agent_core::resource_caps::session_resource_usage(&session_id)
+                        .map_err(|error| format!("session_resource_usage_failed:{error}"))?;
+                    let system = agent_core::resource_caps::system_resource_usage()
+                        .map_err(|error| format!("system_resource_usage_failed:{error}"))?;
+                    (now_ms(), usage, system)
+                }
+            };
+            let system = system.map(|usage| WebSystemResourceUsage {
+                cpu_busy_ticks: usage.cpu_busy_ticks,
+                cpu_total_ticks: usage.cpu_total_ticks,
+                memory_total_bytes: usage.memory_total_bytes,
+                memory_available_bytes: usage.memory_available_bytes,
+            });
             return Ok(Some(WireEvent::SessionResourceUsage {
                 session_id,
-                sampled_at_ms: now_ms(),
+                sampled_at_ms,
                 usage: usage.map(|usage| WebSessionResourceUsage {
                     cpu_usage_usec: usage.cpu_usage_usec,
                     cpu_quota_cores: usage.cpu_quota_cores,
@@ -5812,6 +6602,7 @@ fn handle_command_with_id(
                 claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
+                include_reasoning_in_context: settings.include_reasoning_in_context,
                 restore_prompt_context_on_startup: settings.restore_prompt_context_on_startup,
                 system_cpu_cap_percent: settings.system_cpu_cap_percent,
                 system_mem_cap_percent: settings.system_mem_cap_percent,
@@ -5866,6 +6657,7 @@ fn handle_command_with_id(
                 claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
+                include_reasoning_in_context: settings.include_reasoning_in_context,
                 restore_prompt_context_on_startup: settings.restore_prompt_context_on_startup,
                 system_cpu_cap_percent: settings.system_cpu_cap_percent,
                 system_mem_cap_percent: settings.system_mem_cap_percent,
@@ -5910,6 +6702,7 @@ fn handle_command_with_id(
                 claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
+                include_reasoning_in_context: settings.include_reasoning_in_context,
                 restore_prompt_context_on_startup: settings.restore_prompt_context_on_startup,
                 system_cpu_cap_percent: settings.system_cpu_cap_percent,
                 system_mem_cap_percent: settings.system_mem_cap_percent,
@@ -5926,6 +6719,7 @@ fn handle_command_with_id(
             let favorite_bytes = ChatLibrary::new(&memory_dir).capacity()?.used_bytes;
             let store = current_session_store(state)?;
             let conversation_bytes = conversation_history_usage(&store)?;
+            let (dialogue_bytes, process_bytes) = conversation_tier_usage(&store)?;
             let dir = mem_mail_dir(state)?;
             let _guard = state
                 .mem_mail_runtime
@@ -5940,6 +6734,8 @@ fn handle_command_with_id(
                 mailbox_bytes,
                 mailbox_files,
                 favorite_bytes,
+                dialogue_bytes,
+                process_bytes,
             }));
         }
         ClientCommand::BetaClaudeCodexToolDiscoveryUpdate { enabled } => {
@@ -5967,6 +6763,7 @@ fn handle_command_with_id(
                 claude_codex_tool_discovery: enabled,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
+                include_reasoning_in_context: settings.include_reasoning_in_context,
                 restore_prompt_context_on_startup: settings.restore_prompt_context_on_startup,
                 system_cpu_cap_percent: settings.system_cpu_cap_percent,
                 system_mem_cap_percent: settings.system_mem_cap_percent,
@@ -6003,6 +6800,7 @@ fn handle_command_with_id(
                 claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: max_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
+                include_reasoning_in_context: settings.include_reasoning_in_context,
                 restore_prompt_context_on_startup: settings.restore_prompt_context_on_startup,
                 system_cpu_cap_percent: settings.system_cpu_cap_percent,
                 system_mem_cap_percent: settings.system_mem_cap_percent,
@@ -6039,6 +6837,48 @@ fn handle_command_with_id(
                 claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: percent,
+                include_reasoning_in_context: settings.include_reasoning_in_context,
+                restore_prompt_context_on_startup: settings.restore_prompt_context_on_startup,
+                system_cpu_cap_percent: settings.system_cpu_cap_percent,
+                system_mem_cap_percent: settings.system_mem_cap_percent,
+                system_cpu_cap_enabled: settings.system_cpu_cap_enabled,
+                system_mem_cap_enabled: settings.system_mem_cap_enabled,
+                resource_caps: resource_caps_projection(&settings),
+            };
+            publish_semantic(state, event.clone());
+            return Ok(Some(event));
+        }
+        ClientCommand::SystemIncludeReasoningInContextUpdate { enabled } => {
+            let (memory_dir, settings) = {
+                let mem = state
+                    .mem
+                    .lock()
+                    .map_err(|_| "mem_state_poisoned".to_string())?;
+                let mut settings = mem.settings.clone();
+                settings.include_reasoning_in_context = enabled;
+                (mem.layout.memory_dir(), settings)
+            };
+            save_web_mem_settings(&memory_dir, &settings)?;
+            state
+                .mem
+                .lock()
+                .map_err(|_| "mem_state_poisoned".to_string())?
+                .settings = settings.clone();
+            // The persisted system setting outranks the launch default so new
+            // and restored Sessions inherit it.
+            if let Ok(mut template_settings) = state.template.settings.lock() {
+                template_settings.include_reasoning_in_context = enabled;
+            }
+            update_all_worker_include_reasoning_in_context(state, enabled)?;
+            let event = WireEvent::MemSettingsUpdated {
+                temporary_retention_days: settings.temporary_retention_days,
+                temporary_capacity_bytes: settings.temporary_capacity_bytes,
+                conversation_capacity_bytes: settings.conversation_capacity_bytes,
+                mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
+                claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
+                model_tool_result_bytes: settings.model_tool_result_bytes,
+                context_compress_threshold_percent: settings.context_compress_threshold_percent,
+                include_reasoning_in_context: enabled,
                 restore_prompt_context_on_startup: settings.restore_prompt_context_on_startup,
                 system_cpu_cap_percent: settings.system_cpu_cap_percent,
                 system_mem_cap_percent: settings.system_mem_cap_percent,
@@ -6073,6 +6913,7 @@ fn handle_command_with_id(
                 claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
+                include_reasoning_in_context: settings.include_reasoning_in_context,
                 restore_prompt_context_on_startup: enabled,
                 system_cpu_cap_percent: settings.system_cpu_cap_percent,
                 system_mem_cap_percent: settings.system_mem_cap_percent,
@@ -6125,6 +6966,7 @@ fn handle_command_with_id(
                 claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
+                include_reasoning_in_context: settings.include_reasoning_in_context,
                 restore_prompt_context_on_startup: settings.restore_prompt_context_on_startup,
                 system_cpu_cap_percent: settings.system_cpu_cap_percent,
                 system_mem_cap_percent: settings.system_mem_cap_percent,
@@ -6202,6 +7044,7 @@ fn handle_command_with_id(
                 claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
+                include_reasoning_in_context: settings.include_reasoning_in_context,
                 restore_prompt_context_on_startup: settings.restore_prompt_context_on_startup,
                 system_cpu_cap_percent: settings.system_cpu_cap_percent,
                 system_mem_cap_percent: settings.system_mem_cap_percent,
@@ -7030,7 +7873,8 @@ fn create_session_in_group(
     let current_dir = state
         .template
         .resolve_workspace(requested_workspace.as_deref())?;
-    let settings = state.template.session_settings(&env_overrides)?;
+    let mut settings = state.template.session_settings(&env_overrides)?;
+    apply_session_sticky_key(&mut settings.config, &session_id);
     let session_env = state.template.session_env(&settings, &env_overrides);
     let runtime = WebSessionRuntime {
         model_endpoint_id: None,
@@ -7047,6 +7891,13 @@ fn create_session_in_group(
     let max_llm_input_tokens = runtime.settings.config.max_llm_input_tokens;
     let runtime_profile = WebSessionRuntimeProfile::from_runtime(&runtime);
     let global_roles = current_mem_state(state)?.role_library.roles;
+    let work_instruction = build_work_instruction_view(
+        state,
+        &session_id,
+        &current_dir,
+        runtime.settings.work_instruction_mode,
+        None,
+    )?;
     {
         let mut sessions = state
             .sessions
@@ -7080,6 +7931,7 @@ fn create_session_in_group(
             WebSession {
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: session_id.clone(),
+                turns_omitted: false,
                 group_id,
                 display_name: session_display_name,
                 ordinal,
@@ -7123,10 +7975,11 @@ fn create_session_in_group(
                 pending_completion_message_id: None,
                 pending_unconsumed_supplements: Vec::new(),
                 reported_session_working_worker_count: None,
-                work_instruction_mode: runtime.settings.work_instruction_mode,
                 restored_context_prompt_tokens: None,
                 work_instruction_allowed: None,
                 pending_work_instruction_turn: None,
+                work_instruction_selection: None,
+                work_instruction,
                 runtime,
             },
         );
@@ -7881,6 +8734,10 @@ fn interrupted_turn_from_queued_message(
             final_answer: None,
             completion: None,
             events_slimmed: false,
+            history_event_count: 0,
+
+            file_changes: None,
+            file_change_state: TurnFileChangeAccumulator::default(),
         },
     )
 }
@@ -7938,7 +8795,8 @@ fn restore_stored_session(
     let forward_compatible_cache =
         forward_compatible_session_cache(&stored_env, &explicit_overrides);
     let cached_env = sanitize_restored_session_env(stored_env, &explicit_overrides);
-    let settings = state.template.restored_session_settings(&cached_env)?;
+    let mut settings = state.template.restored_session_settings(&cached_env)?;
+    apply_session_sticky_key(&mut settings.config, &stored.session_id);
     let session_env = state.template.session_env(&settings, &cached_env);
     let runtime = WebSessionRuntime {
         model_endpoint_id: stored.model_endpoint_id.clone(),
@@ -8050,11 +8908,23 @@ fn restore_stored_session(
             session.roles = roles.clone();
         }
         let ordinal = stored.ordinal;
+        let work_instruction = build_work_instruction_view(
+            state,
+            &stored.session_id,
+            &current_dir,
+            runtime.settings.work_instruction_mode,
+            stored
+                .work_instruction_selected_files
+                .as_ref()
+                .map(|files| files.iter().cloned().collect::<BTreeSet<String>>())
+                .as_ref(),
+        )?;
         sessions.insert(
             stored.session_id.clone(),
             WebSession {
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: stored.session_id.clone(),
+                turns_omitted: false,
                 group_id: stored.group_id.clone(),
                 display_name: stored.display_name.clone(),
                 ordinal,
@@ -8106,10 +8976,14 @@ fn restore_stored_session(
                 pending_completion_message_id: None,
                 pending_unconsumed_supplements: Vec::new(),
                 reported_session_working_worker_count: None,
-                work_instruction_mode: runtime.settings.work_instruction_mode,
                 restored_context_prompt_tokens: None,
                 work_instruction_allowed: None,
                 pending_work_instruction_turn: None,
+                work_instruction_selection: stored
+                    .work_instruction_selected_files
+                    .as_ref()
+                    .map(|files| files.iter().cloned().collect()),
+                work_instruction,
                 runtime,
             },
         );
@@ -8389,7 +9263,7 @@ fn truncate_restored_event_value(value: Value, depth: usize) -> Value {
 /// and result text stays on disk and loads via turn_history_page when the user
 /// expands details, so drop everything else from restored core.action
 /// events before they enter the initial snapshot.
-fn slim_restored_action_event(payload: Value) -> Value {
+fn slim_restored_action_event(payload: Value, raw_payload: &Value) -> Value {
     let topic = match payload.get("topic") {
         Some(topic) => topic.clone(),
         None => return payload,
@@ -8447,11 +9321,68 @@ fn slim_restored_action_event(payload: Value) -> Value {
     if let Some(command) = slim_attributes.get("command") {
         inner.insert("command".to_string(), command.clone());
     }
+    // 用户反馈：重启（或刷新）后「本轮文件修改」总结卡整块消失，只剩折叠的
+    // Thought/Action——恢复时 core.action 被精简成白名单字段，edits（文件修改证据的
+    // 唯一来源）被丢掉了。这里按恢复预算重建一份：文件、op、行数、skip 全留，
+    // diff 单独裁剪（通用截断的 256 字节会把 diff 切成碎片）。
+    if let Some(edits) = restored_file_edits_payload(raw_payload) {
+        inner.insert("edits".to_string(), edits);
+    }
     json!({
         "context_id": payload.get("context_id").cloned().unwrap_or(Value::Null),
         "payload": Value::Object(inner),
         "topic": json!({ "name": "core.action", "attributes": Value::Object(slim_attributes) }),
     })
+}
+
+const RESTORED_EDITS_LIMIT: usize = 8;
+const RESTORED_EDIT_DIFF_BYTES: usize = 8 * 1024;
+const RESTORED_EDITS_BYTES: usize = 32 * 1024;
+
+/// Rebuild the bounded file-edit evidence carried by a restored action event.
+/// The array is read from the untouched payload because the generic restore
+/// truncation collapses every string to 256 bytes, which would shred diffs.
+fn restored_file_edits_payload(raw_payload: &Value) -> Option<Value> {
+    let entries = raw_payload.get("payload")?.get("edits")?.as_array()?;
+    let mut kept = Vec::new();
+    let mut used = 2usize; // "[]"
+    for entry in entries.iter().take(RESTORED_EDITS_LIMIT) {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let mut copy = object.clone();
+        copy.remove("diff");
+        if let Some(diff) = object.get("diff").and_then(Value::as_str) {
+            let (text, cut) = clamp_restored_diff(diff, RESTORED_EDIT_DIFF_BYTES);
+            if cut {
+                copy.insert("truncated".to_string(), json!(true));
+            }
+            copy.insert("diff".to_string(), Value::String(text));
+        }
+        let len = Value::Object(copy.clone()).to_string().len() + 1;
+        if used + len > RESTORED_EDITS_BYTES {
+            break;
+        }
+        used += len;
+        kept.push(Value::Object(copy));
+    }
+    (!kept.is_empty()).then_some(Value::Array(kept))
+}
+
+fn clamp_restored_diff(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text.to_string(), false);
+    }
+    // Cut on a char boundary at or before the byte limit.
+    let cut = text
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .take_while(|idx| *idx <= limit)
+        .last()
+        .unwrap_or(0);
+    let mut prefix = String::from(&text[..cut]);
+    prefix.push_str("…[truncated]");
+    (prefix, true)
 }
 
 fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<WebTurn> {
@@ -8481,6 +9412,10 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                     final_answer: None,
                     completion: None,
                     events_slimmed: false,
+                    history_event_count: 0,
+
+                    file_changes: None,
+                    file_change_state: TurnFileChangeAccumulator::default(),
                 });
                 turn.created_at_ms = turn.created_at_ms.min(created_at_ms as u128);
                 // Older builds recorded the work-file notice as a user entry.
@@ -8580,13 +9515,19 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                 let completion = (kind == ChatHistoryEventKind::Stats)
                     .then(|| extra.get("completion").cloned())
                     .flatten();
-                let raw_payload = extra
+                let mut raw_payload = extra
                     .remove("payload")
                     .unwrap_or_else(|| json!({"kind": format!("{kind:?}")}));
-                let payload = slim_restored_action_event(truncate_restored_event_value(
-                    raw_payload.clone(),
-                    0,
-                ));
+                let folded_edits = action_event_edits(&raw_payload);
+                let net_edits = action_event_turn_edits(&raw_payload);
+                let mut transport_payload = truncate_restored_event_value(raw_payload.clone(), 0);
+                strip_model_response_turn_edits_for_transport(&mut transport_payload);
+                let payload = slim_restored_action_event(transport_payload, &raw_payload);
+                // Removing the redundant `turn_edits` from transport is not a
+                // lossy trim: the full summary lives in `file_changes`. Compare
+                // against the raw event with that same field removed so a large
+                // final diff does not falsely trigger full-history hydration.
+                strip_model_response_turn_edits_for_transport(&mut raw_payload);
                 let events_slimmed = payload != raw_payload;
                 let source = extra
                     .remove("source")
@@ -8603,6 +9544,10 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                     final_answer: None,
                     completion: None,
                     events_slimmed: false,
+                    history_event_count: 0,
+
+                    file_changes: None,
+                    file_change_state: TurnFileChangeAccumulator::default(),
                 });
                 turn.created_at_ms = turn.created_at_ms.min(created_at_ms as u128);
                 if let Some(completion) = completion {
@@ -8610,6 +9555,12 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                     turn.completion = Some(completion);
                 }
                 turn.events_slimmed = turn.events_slimmed || events_slimmed;
+                if !folded_edits.is_empty() {
+                    turn.file_change_state.observe(&folded_edits);
+                }
+                if let Some(rows) = net_edits {
+                    turn.file_change_state.observe_net(&rows);
+                }
                 turn.events.push(WebTurnEvent {
                     event_id: format!(
                         "history_event_{turn_id}_{created_at_ms}_{}",
@@ -8623,12 +9574,15 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
             }
         }
     }
-    const RESTORED_TURN_EVENT_LIMIT: usize = 40;
     for turn in turns.values_mut() {
-        if turn.events.len() > RESTORED_TURN_EVENT_LIMIT {
-            let excess = turn.events.len() - RESTORED_TURN_EVENT_LIMIT;
-            turn.events.drain(0..excess);
-        }
+        // Record the pre-trim size first: clients use it to avoid eagerly
+        // hydrating a turn whose full process would be tens of thousands of
+        // rows. The transport window below stays bounded either way.
+        turn.history_event_count = turn.events.len();
+        // The summary is folded from the complete history above, so trimming
+        // the transport window can never shrink the reported file set.
+        turn.file_changes = turn.file_change_state.summary_if_any();
+        trim_restored_turn_events(&mut turn.events);
     }
     let mut restored = turns.into_values().collect::<Vec<_>>();
     restored.sort_by_key(|turn| turn.created_at_ms);
@@ -8799,6 +9753,12 @@ fn load_session_timers(state: &AppState, session_id: &str) -> Vec<WebTimer> {
 /// Concrete first-fire instant from a spec. The Host owns the clock, so the
 /// ISO `at` string is parsed here (chrono), never inside Core.
 fn compute_next_fire_ms(spec: &TimerSpec, now_ms_value: u128) -> Result<u64, String> {
+    if spec.mode == "trigger" {
+        // Trigger timers fire from system events, never from the wall clock.
+        // The far-future value keeps the persisted shape intact while making
+        // the time-based scheduler a no-op for them.
+        return Ok(u64::MAX);
+    }
     if let Some(after_ms) = spec.after_ms {
         return Ok(now_ms_value as u64 + after_ms);
     }
@@ -8835,6 +9795,8 @@ fn merge_session_timers_from_core(
     state: &AppState,
     session_id: &str,
     specs: &[TimerSpec],
+    op: &str,
+    target: Option<&TimerSpec>,
 ) -> Result<(), String> {
     {
         let mut sessions = state
@@ -8878,16 +9840,30 @@ fn merge_session_timers_from_core(
             };
             merged.push(web_timer);
         }
-        // Race guard: a user timer created while a turn is in flight may not
-        // have reached Core's projection yet (TimerSync is queued behind the
-        // turn). Core is authoritative for model timers only; keep host-side
-        // user timers missing from the reported set instead of dropping them.
+        // An explicit agent deletion is the one case where a user timer's
+        // absence from Core's set means removal. A timer the user disabled
+        // agent changes for is never removed here, even if a stale Core
+        // projection reports it missing.
+        let deleted_target_id = (op == "deleted")
+            .then(|| {
+                target
+                    .filter(|timer| timer.created_by != "user" || timer.allow_agent_edit)
+                    .map(|timer| timer.timer_id.as_str())
+            })
+            .flatten();
+        // Race guard: any other absence means a user timer created while a
+        // turn is in flight has not reached Core's projection yet (TimerSync
+        // is queued behind the turn). Core is authoritative for model timers
+        // only; keep host-side user timers missing from the reported set.
         for timer in &session.timers {
             if timer.spec.created_by == "user"
                 && !merged
                     .iter()
                     .any(|candidate| candidate.spec.timer_id == timer.spec.timer_id)
             {
+                if Some(timer.spec.timer_id.as_str()) == deleted_target_id {
+                    continue;
+                }
                 merged.push(timer.clone());
             }
         }
@@ -8932,7 +9908,8 @@ fn publish_timer_topic_notice(state: &AppState, session_id: &str, op: &str) {
             })
         })
         .unwrap_or_default();
-    let wire_payload = agent_core::host::timer_topic_event(session_id, op, &specs).wire_payload();
+    let wire_payload =
+        agent_core::host::timer_topic_event(session_id, op, &specs, None).wire_payload();
     let turn_ref = append_active_turn_event(state, session_id, "core_topic", wire_payload.clone());
     publish_core_semantic(
         state,
@@ -8975,11 +9952,18 @@ fn sync_worker_timers(state: &AppState, session_id: &str) {
     }
 }
 
+/// User-created timers default to allowing agent-side changes; a user may
+/// turn it off per timer at creation time.
+fn default_allow_agent_edit() -> bool {
+    true
+}
+
 fn validate_user_timer_input(
     mode: &str,
     after_ms: Option<u64>,
     at: Option<&str>,
     interval_ms: Option<u64>,
+    trigger: Option<&str>,
 ) -> Result<(), String> {
     match mode {
         "once" => {
@@ -8995,7 +9979,22 @@ fn validate_user_timer_input(
                 return Err("interval_invalid".to_string());
             }
         }
+        "trigger" => {
+            // Event-driven timers carry no calendar; the event kind is the
+            // whole schedule and must be a known event.
+            match trigger {
+                Some("session_idle") | Some("after_compression") => {}
+                _ => return Err("trigger_invalid".to_string()),
+            }
+            if after_ms.is_some() || at.is_some() || interval_ms.is_some() {
+                return Err("schedule_not_allowed_for_trigger".to_string());
+            }
+            return Ok(());
+        }
         _ => return Err("mode_invalid".to_string()),
+    }
+    if trigger.is_some() {
+        return Err("trigger_requires_trigger_mode".to_string());
     }
     if after_ms.is_some() == at.is_some() {
         return Err("schedule_invalid".to_string());
@@ -9016,7 +10015,9 @@ fn create_session_timer(
     after_ms: Option<u64>,
     at: Option<String>,
     interval_ms: Option<u64>,
+    trigger: Option<String>,
     queue_timeout_minutes: u64,
+    allow_agent_edit: bool,
 ) -> Result<(), String> {
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
@@ -9026,7 +10027,16 @@ fn create_session_timer(
     let at = at
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    validate_user_timer_input(&mode, after_ms, at.as_deref(), interval_ms)?;
+    let trigger = trigger
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    validate_user_timer_input(
+        &mode,
+        after_ms,
+        at.as_deref(),
+        interval_ms,
+        trigger.as_deref(),
+    )?;
     let now = now_ms();
     let mut spec = TimerSpec {
         timer_id: unique_web_id("timer"),
@@ -9039,8 +10049,10 @@ fn create_session_timer(
         after_ms,
         at,
         interval_ms,
+        trigger,
         queue_timeout_minutes,
         created_by: "user".to_string(),
+        allow_agent_edit,
     };
     let next_fire_ms = compute_next_fire_ms(&spec, now)?;
     {
@@ -9139,7 +10151,7 @@ fn toggle_session_timer(
 }
 
 /// Edits keep unspecified fields untouched, so a prompt-only client keeps the
-/// old contract. Providing any schedule field (mode/after_ms/at/interval_ms)
+/// old contract. Providing any schedule field (mode/after_ms/at/interval_ms/trigger)
 /// replaces the whole schedule: omitted members are cleared, the combined
 /// input is validated before anything mutates, and the next fire is
 /// recomputed from now. Name and delivery changes never touch the calendar;
@@ -9156,6 +10168,7 @@ fn update_session_timer(
     after_ms: Option<u64>,
     at: Option<String>,
     interval_ms: Option<u64>,
+    trigger: Option<String>,
     queue_timeout_minutes: Option<u64>,
 ) -> Result<(), String> {
     let prompt = prompt.trim().to_string();
@@ -9165,9 +10178,15 @@ fn update_session_timer(
     if prompt.len() > 8000 {
         return Err("timer_prompt_too_long".to_string());
     }
-    let schedule_update =
-        mode.is_some() || after_ms.is_some() || at.is_some() || interval_ms.is_some();
+    let schedule_update = mode.is_some()
+        || after_ms.is_some()
+        || at.is_some()
+        || interval_ms.is_some()
+        || trigger.is_some();
     let at = at
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let trigger = trigger
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
     {
@@ -9200,7 +10219,13 @@ fn update_session_timer(
         if schedule_update {
             // Validate before mutating so a rejected edit leaves no partial
             // in-memory change behind.
-            validate_user_timer_input(&new_mode, after_ms, at.as_deref(), interval_ms)?;
+            validate_user_timer_input(
+                &new_mode,
+                after_ms,
+                at.as_deref(),
+                interval_ms,
+                trigger.as_deref(),
+            )?;
         }
         let mut changed = false;
         if timer.spec.prompt != prompt {
@@ -9223,12 +10248,14 @@ fn update_session_timer(
             && (timer.spec.mode != new_mode
                 || timer.spec.after_ms != after_ms
                 || timer.spec.at != at
-                || timer.spec.interval_ms != interval_ms)
+                || timer.spec.interval_ms != interval_ms
+                || timer.spec.trigger != trigger)
         {
             timer.spec.mode = new_mode;
             timer.spec.after_ms = after_ms;
             timer.spec.at = at;
             timer.spec.interval_ms = interval_ms;
+            timer.spec.trigger = trigger;
             timer.next_fire_ms = compute_next_fire_ms(&timer.spec, now_ms())?;
             changed = true;
         }
@@ -9243,6 +10270,73 @@ fn update_session_timer(
     Ok(())
 }
 
+/// Fires every armed trigger timer matching `trigger` right now. Trigger
+/// timers stay armed: the next occurrence of the event fires them again, so
+/// only an explicit delete (or session deletion) removes them. A failed
+/// delivery parks the timer exactly like the wall-clock scheduler does.
+fn fire_trigger_timers(state: &AppState, session_id: &str, trigger: &str) {
+    let due: Vec<(String, String, u64)> = {
+        let Ok(sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(session) = sessions.get(session_id) else {
+            return;
+        };
+        session
+            .timers
+            .iter()
+            .filter(|timer| {
+                timer.enabled
+                    && timer.spec.mode == "trigger"
+                    && timer.spec.trigger.as_deref() == Some(trigger)
+            })
+            .map(|timer| {
+                (
+                    timer.spec.timer_id.clone(),
+                    format!("[timer:{}] {}", timer.spec.name, timer.spec.prompt),
+                    timer.spec.queue_timeout_minutes,
+                )
+            })
+            .collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    for (timer_id, fire_text, queue_timeout_minutes) in due {
+        let delivered = deliver_timer_fire(
+            state,
+            session_id,
+            &timer_id,
+            &fire_text,
+            queue_timeout_minutes,
+        );
+        {
+            let Ok(mut sessions) = state.sessions.lock() else {
+                continue;
+            };
+            let Some(session) = sessions.get_mut(session_id) else {
+                continue;
+            };
+            let Some(index) = session
+                .timers
+                .iter()
+                .position(|timer| timer.spec.timer_id == timer_id)
+            else {
+                continue;
+            };
+            if delivered {
+                session.timers[index].last_fired_ms = Some(now_ms());
+            } else {
+                session.timers[index].enabled = false;
+                session.timers[index].parked_reason = Some("delivery_failed".to_string());
+            }
+        }
+        let _ = persist_timers(state, session_id);
+        sync_worker_timers(state, session_id);
+        publish_timers_updated(state, session_id);
+    }
+}
+
 /// Fires due timers every TIMER_SCHEDULER_INTERVAL. Idle sessions start a
 /// new "timer" turn; busy sessions enqueue the prompt into the next
 /// interaction batch. A failed delivery parks the timer (disabled) instead
@@ -9251,6 +10345,7 @@ fn spawn_timer_scheduler(state: AppState) {
     tokio::spawn(async move {
         loop {
             fire_due_timers(&state);
+            dispatch_timed_out_queue_intents(&state);
             sleep(TIMER_SCHEDULER_INTERVAL).await;
         }
     });
@@ -9276,7 +10371,11 @@ fn fire_due_timers(state: &AppState) {
                 session
                     .timers
                     .iter()
-                    .filter(|timer| timer.enabled && u128::from(timer.next_fire_ms) <= now)
+                    .filter(|timer| {
+                        timer.enabled
+                            && timer.spec.mode != "trigger"
+                            && u128::from(timer.next_fire_ms) <= now
+                    })
                     .map(|timer| {
                         (
                             session.session_id.clone(),
@@ -9336,6 +10435,83 @@ fn fire_due_timers(state: &AppState) {
         sync_worker_timers(state, &session_id);
         publish_timers_updated(state, &session_id);
     }
+}
+
+/// The timer scheduler is also the wall-clock owner for queued timer prompts.
+/// Turn completion normally pumps the queue, but a long-running turn may never
+/// produce that boundary. Re-check deadlines every tick so an expired wait cap
+/// is honored even while the current turn is still running.
+fn dispatch_timed_out_queue_intents(state: &AppState) {
+    if state
+        .session_restore_in_progress
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let now = now_ms();
+    let due = {
+        let Ok(sessions) = state.sessions.lock() else {
+            return;
+        };
+        sessions
+            .values()
+            .filter(|session| !session.workers.is_empty())
+            .filter_map(|session| {
+                let timed_out = session
+                    .message_queue
+                    .projection()
+                    .items
+                    .iter()
+                    .filter(|item| payload_dispatch_deadline_reached(&item.payload, now))
+                    .map(|item| item.command_id.clone())
+                    .collect::<Vec<_>>();
+                if timed_out.is_empty() {
+                    return None;
+                }
+                Some((
+                    session.session_id.clone(),
+                    current_turn_id(session).map(str::to_string),
+                    timed_out,
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    for (session_id, turn_id, command_ids) in due {
+        if turn_id.is_none() {
+            // The ordinary pump already prefers timed-out entries over FIFO
+            // order; this call is the missing wall-clock trigger while idle.
+            dispatch_next_turn_intent_if_ready(state, &session_id);
+            continue;
+        }
+        // `pending_turn_id` is set before Core emits TurnStarted. Only append
+        // to a Core-authoritative active turn; otherwise the next tick retries.
+        if !session_has_active_turn(state, &session_id).unwrap_or(false) {
+            continue;
+        }
+        for command_id in command_ids {
+            if let Err(error) = send_queued_message_now(state, &session_id, &command_id) {
+                if !is_transient_queue_timeout_dispatch_error(&error) {
+                    state.runtime_log.record(
+                        "timer_queue_timeout_dispatch_failed",
+                        json!({
+                            "session_id": session_id,
+                            "command_id": command_id,
+                            "error": error,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn is_transient_queue_timeout_dispatch_error(error: &str) -> bool {
+    matches!(
+        error,
+        "message_queue_item_not_found"
+            | "message_queue_dispatch_in_progress"
+            | "message_queue_supplement_rejected"
+    )
 }
 
 /// One received mail in a session's mailbox, as surfaced to the WebUI.
@@ -9627,6 +10803,63 @@ fn mem_mail_index_usage(state: &AppState) -> Result<u64, String> {
         }
     }
     Ok(bytes)
+}
+
+static CONVERSATION_TIER_USAGE_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (u64, u64)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Splits conversation usage into dialogue bytes (user submissions and
+/// assistant final answers) and everything else (the process trail). Scans
+/// are cached per file length, so repeated settings opens stay cheap.
+fn conversation_tier_usage(store: &SessionStore) -> Result<(u64, u64), String> {
+    let sessions = store.list_sessions_resilient()?.sessions;
+    let mut total = 0u64;
+    let mut dialogue = 0u64;
+    for session in &sessions {
+        let path = store.history_path_for_session(&session.session_id);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let file_len = metadata.len();
+        total = total.saturating_add(file_len);
+        {
+            let cache = CONVERSATION_TIER_USAGE_CACHE
+                .lock()
+                .map_err(|_| "conversation_tier_usage_cache_poisoned".to_string())?;
+            if let Some((cached_len, cached_dialogue)) = cache.get(&path) {
+                if *cached_len == file_len {
+                    dialogue = dialogue.saturating_add(*cached_dialogue);
+                    continue;
+                }
+            }
+        }
+        let scanned = scan_dialogue_bytes(&path)
+            .map_err(|_| "conversation_tier_usage_scan_failed".to_string())?;
+        let mut cache = CONVERSATION_TIER_USAGE_CACHE
+            .lock()
+            .map_err(|_| "conversation_tier_usage_cache_poisoned".to_string())?;
+        cache.insert(path.clone(), (file_len, scanned));
+        dialogue = dialogue.saturating_add(scanned);
+    }
+    Ok((dialogue, total.saturating_sub(dialogue)))
+}
+
+fn scan_dialogue_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    let mut dialogue = 0u64;
+    loop {
+        line.clear();
+        if std::io::BufRead::read_line(&mut reader, &mut line)? == 0 {
+            break;
+        }
+        if agent_core::session_store::chat_history_line_is_dialogue(line.trim_end()) {
+            dialogue = dialogue.saturating_add(line.len() as u64);
+        }
+    }
+    Ok(dialogue)
 }
 
 fn mem_mail_storage_usage(state: &AppState) -> Result<(u64, u64, u64), String> {
@@ -11501,14 +12734,14 @@ fn enqueue_timer_fire(
 ) -> bool {
     let command_id = unique_web_id("timer_fire");
     // The wait cap is anchored at fire time: once the wall clock passes the
-    // deadline the queued entry is dispatched immediately out of order.
-    let dispatch_deadline_ms = if queue_timeout_minutes == 0 {
-        None
-    } else {
-        let deadline =
-            now_ms().saturating_add(u128::from(queue_timeout_minutes).saturating_mul(60_000));
-        u64::try_from(deadline).ok()
-    };
+    // deadline the queued entry is dispatched immediately out of order. Even
+    // immediate delivery can fall back here when the active turn closes at the
+    // append boundary; use fire time as the deadline so the scheduler retries
+    // on its next tick instead of waiting for a turn boundary that may never
+    // come.
+    let deadline =
+        now_ms().saturating_add(u128::from(queue_timeout_minutes).saturating_mul(60_000));
+    let dispatch_deadline_ms = u64::try_from(deadline).ok();
     match enqueue_next_turn_intent(
         state,
         session_id,
@@ -11598,12 +12831,21 @@ fn send_queued_message_now(
         persist_message_queue(state, session_id)?;
         publish_message_queue(state, session_id);
         let payload = item.payload.clone();
-        let context = session_context_with_roles(
+        // The item is already reserved (`dispatching_command_id`); every
+        // failure below must release the reservation, otherwise the queue
+        // refuses every later mutation with `DispatchInProgress`.
+        let context = match session_context_with_roles(
             state,
             session_id,
             &payload.attachments,
             &payload.worker_roles,
-        )?;
+        ) {
+            Ok(context) => context,
+            Err(error) => {
+                reject_queued_dispatch(state, session_id, &item.command_id, &payload.turn_id);
+                return Err(error);
+            }
+        };
         let images = match turn_image_parts(&payload.attachments) {
             Ok(images) => images,
             Err(error) => {
@@ -11652,12 +12894,18 @@ fn send_queued_message_now(
     };
     let uploaded_context = uploaded_files_context(&item.payload.attachments, spec);
     let role_context = worker_roles_context(&item.payload.worker_roles);
-    let additional_context =
-        combine_additional_contexts([uploaded_context.as_deref(), role_context.as_deref()]);
+    let image_context = image_attachments_note(&item.payload.attachments);
+    let supplement_images = turn_image_parts(&item.payload.attachments)?;
+    let additional_context = combine_additional_contexts([
+        uploaded_context.as_deref(),
+        image_context.as_deref(),
+        role_context.as_deref(),
+    ]);
     let mut appended = None;
-    let accepted = worker.try_add_user_supplement_with_context_and_command_id_after(
+    let accepted = worker.try_add_user_supplement_with_context_images_and_command_id_after(
         item.payload.text.clone(),
         additional_context,
+        supplement_images,
         Some(item.command_id.clone()),
         || {
             let previous;
@@ -11937,6 +13185,12 @@ fn enqueue_next_turn_intent(
     message_queue_projection(state, session_id)
 }
 
+fn payload_dispatch_deadline_reached(payload: &WebNextTurnPayload, now: u128) -> bool {
+    payload
+        .dispatch_deadline_ms
+        .is_some_and(|deadline| now >= u128::from(deadline))
+}
+
 fn dispatch_next_turn_intent_if_ready(state: &AppState, session_id: &str) {
     let intent = state.sessions.lock().ok().and_then(|mut sessions| {
         let session = sessions.get_mut(session_id)?;
@@ -11957,11 +13211,7 @@ fn dispatch_next_turn_intent_if_ready(state: &AppState, session_id: &str) {
             .projection()
             .items
             .iter()
-            .find(|item| {
-                item.payload
-                    .dispatch_deadline_ms
-                    .is_some_and(|deadline| now_ms() >= u128::from(deadline))
-            })
+            .find(|item| payload_dispatch_deadline_reached(&item.payload, now_ms()))
             .map(|item| item.command_id.clone());
         let item = if let Some(command_id) = explicit_after_stop {
             session
@@ -12144,6 +13394,10 @@ fn stored_session_from_web_session_with_store(
             .to_string(),
         group_id: session.group_id.clone(),
         ordinal: session.ordinal,
+        work_instruction_selected_files: session
+            .work_instruction_selection
+            .as_ref()
+            .map(|selection| selection.iter().cloned().collect()),
     }
 }
 
@@ -12333,8 +13587,16 @@ fn try_append_turn_supplement_with_kind(
     };
     let uploaded_context = uploaded_files_context(&selected_attachments, spec);
     let role_context = worker_roles_context(&worker_roles);
-    let additional_context =
-        combine_additional_contexts([uploaded_context.as_deref(), role_context.as_deref()]);
+    // Images sent while the model is working reach the model as image parts
+    // anchored to this supplement's user block; before this they only rode as
+    // a filename and the model had to guess it could not see them.
+    let image_context = image_attachments_note(&selected_attachments);
+    let supplement_images = turn_image_parts(&selected_attachments)?;
+    let additional_context = combine_additional_contexts([
+        uploaded_context.as_deref(),
+        image_context.as_deref(),
+        role_context.as_deref(),
+    ]);
     let mut appended_turn = None;
     let system_input = entry_kind_is_system_input(entry_kind);
     let before_enqueue = || {
@@ -12357,9 +13619,10 @@ fn try_append_turn_supplement_with_kind(
             before_enqueue,
         )?
     } else {
-        worker_handle.try_add_user_supplement_with_context_and_command_id_after(
+        worker_handle.try_add_user_supplement_with_context_images_and_command_id_after(
             text.clone(),
             additional_context,
+            supplement_images,
             command_id.map(str::to_string),
             before_enqueue,
         )?
@@ -12493,22 +13756,43 @@ fn create_context_with_worker(
 /// model context instead of starting from an empty one. A missing, oversized,
 /// or corrupt snapshot is not an error: the session simply starts fresh.
 fn restore_prompt_context_snapshot(state: &AppState, session_id: &str) -> Result<(), String> {
+    restore_prompt_context_snapshot_with_policy(state, session_id, true, true).map(|_| ())
+}
+
+/// Restores the snapshot written by an explicit SessionStop into the newly
+/// revived worker. Explicit user input is an authoritative resume request, so
+/// this path does not require the restart-only MEM opt-in.
+fn restore_revived_session_prompt_context(
+    state: &AppState,
+    session_id: &str,
+) -> Result<bool, String> {
+    restore_prompt_context_snapshot_with_policy(state, session_id, false, false)
+}
+
+fn restore_prompt_context_snapshot_with_policy(
+    state: &AppState,
+    session_id: &str,
+    require_restore_enabled: bool,
+    restart_semantics: bool,
+) -> Result<bool, String> {
     // MEM-scoped opt-in: shutdown snapshots always stay on disk (they reflect
     // the last exit), but auto-restore after a runtime restart only runs when
     // the user enabled it. Disabling must not consume or delete snapshots.
-    let restore_enabled = state
-        .mem
-        .lock()
-        .map(|mem| mem.settings.restore_prompt_context_on_startup)
-        .unwrap_or(false);
-    if !restore_enabled {
-        return Ok(());
+    if require_restore_enabled {
+        let restore_enabled = state
+            .mem
+            .lock()
+            .map(|mem| mem.settings.restore_prompt_context_on_startup)
+            .unwrap_or(false);
+        if !restore_enabled {
+            return Ok(false);
+        }
     }
     let store = current_session_store(state)?;
     let path = store.prompt_context_path_for_session(session_id);
     let metadata = match std::fs::metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("prompt_context_stat_failed:{error}")),
     };
     if metadata.len() > MAX_PROMPT_CONTEXT_SNAPSHOT_BYTES {
@@ -12517,7 +13801,7 @@ fn restore_prompt_context_snapshot(state: &AppState, session_id: &str) -> Result
     }
     let payload =
         std::fs::read(&path).map_err(|error| format!("prompt_context_read_failed:{error}"))?;
-    // A shutdown snapshot is a single-use handoff. Consume before importing:
+    // A stop/restart snapshot is a single-use handoff. Consume before importing:
     // a crash after subsequent compaction must never resurrect this generation.
     // Failure to invalidate fails closed, before any worker sees the snapshot.
     remove_prompt_context_snapshot(state, session_id)?;
@@ -12527,7 +13811,7 @@ fn restore_prompt_context_snapshot(state: &AppState, session_id: &str) -> Result
             eprintln!(
                 "[timem_web_warning] prompt_context_restore_failed session_id={session_id:?} reason={error}"
             );
-            return Ok(());
+            return Ok(false);
         }
     };
     let session = state
@@ -12554,14 +13838,20 @@ fn restore_prompt_context_snapshot(state: &AppState, session_id: &str) -> Result
         .map_err(|_| "session_store_poisoned")?;
     if let Some(session) = sessions.get_mut(session_id) {
         session.restored_context_prompt_tokens = Some(baseline);
-        // A restart makes the memo inactive by design. The snapshot value is
-        // kept as the authoritative "previous active memo" for the resume
-        // notice; the WebUI indicator stays hidden until the model recreates
-        // the memo.
-        session.active_memo = None;
-        session.previous_memo_for_notice = previous_memo;
+        if restart_semantics {
+            // A restart makes the memo inactive by design. The snapshot value
+            // is kept as the authoritative "previous active memo" for the
+            // resume notice; the WebUI indicator stays hidden until the model
+            // recreates the memo.
+            session.active_memo = None;
+            session.previous_memo_for_notice = previous_memo;
+        } else {
+            // A stop/revive is an explicit continuation; the imported memo is
+            // live again, so expose it instead of pretending it was deleted.
+            session.active_memo = previous_memo;
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Authoritative context reset: drops the worker's dynamic prompt context and
@@ -12918,6 +14208,12 @@ fn submit_turn_with_selected_attachments_and_kind(
     entry_kind: &str,
 ) -> Result<WebTurn, String> {
     validate_session_model_service_config(state, session_id)?;
+    // Only an explicit user Turn revives a fully stopped Session. Timer,
+    // mailbox and other Host-generated system turns keep the pre-existing
+    // fallback behavior: a stopped Session must not be woken implicitly.
+    if !entry_kind_is_system_input(entry_kind) {
+        ensure_session_primary_worker(state, session_id)?;
+    }
     apply_pending_session_mcp(state, session_id)?;
     let request = {
         let sessions = state
@@ -12927,10 +14223,14 @@ fn submit_turn_with_selected_attachments_and_kind(
         let session = sessions
             .get(session_id)
             .ok_or_else(|| "session_not_found".to_string())?;
-        if session.work_instruction_mode == WorkInstructionLoadMode::Ask
+        if session.runtime.settings.work_instruction_mode == WorkInstructionLoadMode::Ask
             && session.work_instruction_allowed.is_none()
         {
-            work_instruction_load_request(Path::new(&session.current_dir))
+            work_instruction_load_request_selected(
+                Path::new(&session.current_dir),
+                work_instruction_home().as_deref(),
+                session.work_instruction_selection.as_ref(),
+            )
         } else {
             None
         }
@@ -13264,6 +14564,42 @@ fn update_all_worker_context_compress_threshold_percent(
     Ok(())
 }
 
+fn update_all_worker_include_reasoning_in_context(
+    state: &AppState,
+    enabled: bool,
+) -> Result<(), String> {
+    let worker_ids = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned".to_string())?
+        .values()
+        .flat_map(|session| {
+            session
+                .workers
+                .iter()
+                .map(|worker| worker.worker_id.clone())
+        })
+        .collect::<Vec<_>>();
+    let manager = state
+        .manager
+        .lock()
+        .map_err(|_| "worker_manager_poisoned".to_string())?;
+    let value = if enabled { "on" } else { "off" }.to_string();
+    for worker_id in worker_ids {
+        if let Some(handle) = manager.handle(&worker_id) {
+            match handle.update_runtime_config(
+                agent_core::RuntimeConfigField::IncludeReasoningInContext,
+                value.clone(),
+            ) {
+                Ok(()) => {}
+                Err(error) if error == "core_session_worker_stopped" => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn update_all_worker_model_tool_result_bytes(
     state: &AppState,
     max_bytes: usize,
@@ -13325,6 +14661,233 @@ fn update_all_worker_tool_discovery_preferences(
             }
         }
     }
+    Ok(())
+}
+
+/// Ensures a user-initiated Turn has a live primary worker. Stopped workers
+/// are intentionally retained in the manager so diagnostics can still see
+/// their final state; they are not usable for execution and must be replaced
+/// before a new Turn can be admitted.
+fn ensure_session_primary_worker(state: &AppState, session_id: &str) -> Result<(), String> {
+    let worker_id = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?
+        .get(session_id)
+        .map(|session| session.primary_worker_id.clone())
+        .ok_or_else(|| "session_not_found".to_string())?;
+    let lifecycle = state
+        .manager
+        .lock()
+        .map_err(|_| "worker_manager_poisoned")?
+        .statuses()
+        .into_iter()
+        .find(|status| status.identity.worker_id == worker_id)
+        .map(|status| status.state);
+    if matches!(lifecycle, Some(CoreSessionWorkerLifecycleState::Running)) {
+        return Ok(());
+    }
+    revive_session_primary_worker(state, session_id)
+}
+
+/// Replaces a missing/stopped primary worker in the same context. Session
+/// history, roles, timers, cwd and runtime profile stay Host-owned; only the
+/// execution worker is new. A context snapshot captured by SessionStop is
+/// imported before the next Turn, preserving the model's dynamic context.
+fn revive_session_primary_worker(state: &AppState, session_id: &str) -> Result<(), String> {
+    let (old_worker_id, context_id, display_name, parent_worker_id, current_dir, context_exists) = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        let session = sessions
+            .get(session_id)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        let old_worker_id = session.primary_worker_id.clone();
+        let old_worker = session
+            .workers
+            .iter()
+            .find(|worker| worker.worker_id == old_worker_id)
+            .cloned();
+        let context_id = old_worker
+            .as_ref()
+            .map(|worker| worker.context_id.clone())
+            .filter(|context_id| !context_id.is_empty())
+            .or_else(|| {
+                (!session.active_context_id.is_empty()).then(|| session.active_context_id.clone())
+            })
+            .unwrap_or_default();
+        let context_exists = !context_id.is_empty()
+            && session
+                .contexts
+                .iter()
+                .any(|context| context.context_id == context_id);
+        let display_name = old_worker
+            .as_ref()
+            .map(|worker| worker.display_name.clone());
+        let parent_worker_id = old_worker
+            .as_ref()
+            .and_then(|worker| worker.parent_worker_id.clone());
+        let current_dir = if session.current_dir.trim().is_empty() {
+            state.template.current_dir.clone()
+        } else {
+            PathBuf::from(&session.current_dir)
+        };
+        (
+            old_worker_id,
+            context_id,
+            display_name,
+            parent_worker_id,
+            current_dir,
+            context_exists,
+        )
+    };
+
+    if !old_worker_id.is_empty() {
+        let shutdown_error = {
+            let mut manager = state
+                .manager
+                .lock()
+                .map_err(|_| "worker_manager_poisoned")?;
+            if manager.handle(&old_worker_id).is_some() {
+                manager.shutdown_worker(&old_worker_id).err()
+            } else {
+                None
+            }
+        };
+        if let Some(error) = shutdown_error {
+            state.runtime_log.record(
+                "session_worker_revival_old_shutdown_failed",
+                json!({
+                    "session_id": session_id,
+                    "worker_id": old_worker_id,
+                    "reason": error,
+                }),
+            );
+            eprintln!(
+                "[timem_web_warning] session_worker_revival_old_shutdown_failed session_id={session_id:?} worker_id={old_worker_id:?} reason={error}"
+            );
+        }
+    }
+
+    // Remove the stale projection before spawning. Otherwise the manager's
+    // new worker and the dead worker would both be visible to the WebUI.
+    {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        session
+            .workers
+            .retain(|worker| worker.worker_id != old_worker_id);
+        if !context_id.is_empty() {
+            if let Some(context) = session
+                .contexts
+                .iter_mut()
+                .find(|context| context.context_id == context_id)
+            {
+                context
+                    .worker_ids
+                    .retain(|worker_id| worker_id != &old_worker_id);
+            }
+        }
+        if session.primary_worker_id == old_worker_id {
+            session.primary_worker_id.clear();
+        }
+        session.state = aggregate_web_session_state(&session.workers, "ready");
+    }
+
+    let new_context_id = if context_exists {
+        attach_worker_to_session_context(
+            state,
+            session_id,
+            &context_id,
+            display_name,
+            parent_worker_id,
+            true,
+        )?;
+        context_id
+    } else {
+        create_context_with_worker(
+            state,
+            session_id,
+            current_dir,
+            display_name,
+            parent_worker_id,
+            true,
+        )?
+        .0
+    };
+
+    {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        session.active_context_id = new_context_id.clone();
+        session.state = aggregate_web_session_state(&session.workers, "ready");
+    }
+
+    let restored = match restore_revived_session_prompt_context(state, session_id) {
+        Ok(restored) => restored,
+        Err(error) => {
+            state.runtime_log.record(
+                "session_worker_revival_context_restore_failed",
+                json!({
+                    "session_id": session_id,
+                    "reason": error,
+                }),
+            );
+            eprintln!(
+                "[timem_web_warning] session_worker_revival_context_restore_failed session_id={session_id:?} reason={error}"
+            );
+            false
+        }
+    };
+    if !restored {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.resume_notice_pending = true;
+            if session.previous_memo_for_notice.is_none() {
+                session.previous_memo_for_notice = session.active_memo.take();
+            }
+            session.state = aggregate_web_session_state(&session.workers, "ready");
+        }
+    }
+
+    sync_worker_timers(state, session_id);
+    let session_snapshot = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?
+        .get(session_id)
+        .cloned()
+        .ok_or_else(|| "session_not_found".to_string())?;
+    persist_web_session(state, session_id)?;
+    publish_semantic(
+        state,
+        WireEvent::SessionUpdated {
+            session: Box::new(session_snapshot),
+        },
+    );
+    state.runtime_log.record(
+        "session_worker_revived",
+        json!({
+            "session_id": session_id,
+            "old_worker_id": old_worker_id,
+            "context_id": new_context_id,
+            "context_restored": restored,
+        }),
+    );
     Ok(())
 }
 
@@ -13521,6 +15084,7 @@ fn normalize_model_endpoint_input(
             &mut settings.config,
             &mut settings.bash_approval_mode,
             &mut settings.work_instruction_mode,
+            &mut settings.include_reasoning_in_context,
             field,
             value,
         )
@@ -13591,6 +15155,7 @@ fn testable_endpoint_validation_settings() -> RuntimeSettings {
         },
         bash_approval_mode: BashApprovalMode::Ask,
         work_instruction_mode: WorkInstructionLoadMode::Silent,
+        include_reasoning_in_context: false,
         max_rounds: 50,
     }
 }
@@ -13811,7 +15376,11 @@ fn session_uses_model_endpoint(session: &WebSession, endpoint: &ModelEndpointCon
         && config.openai_compatible.enable_thinking.is_none()
         && config.openai_compatible.reasoning_effort == expected_reasoning
         && config.api_key == endpoint.api_key
-        && config.http_headers == endpoint.http_headers
+        && {
+            let mut expected_headers = endpoint.http_headers.clone();
+            apply_session_sticky_key_to_headers(&mut expected_headers, &session.session_id);
+            config.http_headers == expected_headers
+        }
         && config.request_fields == endpoint.request_fields
         && config.http_transport.allow_cross_origin_redirects
             == endpoint.allow_cross_origin_redirects
@@ -14166,6 +15735,25 @@ fn project_endpoint_onto_config(
     Ok(())
 }
 
+fn session_sticky_key(session_id: &str) -> String {
+    format!("timem-{session_id}")
+}
+
+fn apply_session_sticky_key_to_headers(headers: &mut BTreeMap<String, String>, session_id: &str) {
+    let Some(name) = headers
+        .keys()
+        .find(|name| name.eq_ignore_ascii_case(SESSION_STICKY_HEADER))
+        .cloned()
+    else {
+        return;
+    };
+    headers.insert(name, session_sticky_key(session_id));
+}
+
+fn apply_session_sticky_key(config: &mut ModelServiceConfig, session_id: &str) {
+    apply_session_sticky_key_to_headers(&mut config.http_headers, session_id);
+}
+
 fn supported_reasoning_levels(config: &ModelServiceConfig) -> Vec<String> {
     if let Some(levels) = &config.openai_compatible.requirements.allowed_reasoning {
         return levels.clone();
@@ -14222,6 +15810,10 @@ fn model_endpoint_session_candidate(
 ) -> Result<WebSession, String> {
     let mut candidate = session.clone();
     project_endpoint_onto_config(&mut candidate.runtime.settings.config, endpoint)?;
+    apply_session_sticky_key(
+        &mut candidate.runtime.settings.config,
+        &candidate.session_id,
+    );
     let max_input_override = candidate
         .runtime
         .endpoint_max_input_tokens
@@ -14270,7 +15862,8 @@ fn worker_model_service_route_for_session(
     state: &AppState,
     session: &WebSession,
 ) -> Result<WorkerModelServiceRoute, String> {
-    let config = session.runtime.settings.config.clone();
+    let mut config = session.runtime.settings.config.clone();
+    apply_session_sticky_key(&mut config, &session.session_id);
     let active_endpoint_id = config.interaction.model_endpoint_id.as_deref();
     let endpoints = state
         .mem
@@ -14283,12 +15876,18 @@ fn worker_model_service_route_for_session(
         if active_endpoint_id == Some(endpoint_id.as_str()) {
             continue;
         }
-        let endpoint = endpoints
+        // A stored chain can reference an endpoint deleted after it was set.
+        // A vanished standby must not poison the whole route: skip it so the
+        // active config keeps working and failover stays available.
+        let Some(endpoint) = endpoints
             .iter()
             .find(|endpoint| endpoint.id == *endpoint_id)
-            .ok_or_else(|| "model_endpoint_not_found".to_string())?;
+        else {
+            continue;
+        };
         let mut fallback = config.clone();
         project_endpoint_onto_config(&mut fallback, endpoint)?;
+        apply_session_sticky_key(&mut fallback, &session.session_id);
         apply_session_endpoint_input_override(&mut fallback, &session.runtime, endpoint_id);
         apply_session_reasoning_override(
             &mut fallback,
@@ -14436,29 +16035,39 @@ fn apply_model_endpoint_chain(
     {
         return Err("model_endpoint_chain_invalid".to_string());
     }
-    let endpoints = {
+    // Stored chains can reference endpoints that were deleted after the
+    // session persisted them. Prune stale references so a deleted standby
+    // cannot wedge every later submission, and persist the surviving chain so
+    // the session self-heals. Fail closed only when nothing resolves.
+    let (pruned_ids, endpoints) = {
         let mem = state
             .mem
             .lock()
             .map_err(|_| "mem_state_poisoned".to_string())?;
-        endpoint_ids
-            .iter()
-            .map(|endpoint_id| {
-                mem.model_endpoints
-                    .iter()
-                    .find(|item| &item.id == endpoint_id)
-                    .cloned()
-                    .ok_or_else(|| "model_endpoint_not_found".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?
+        let mut pruned_ids = Vec::with_capacity(endpoint_ids.len());
+        let mut endpoints = Vec::with_capacity(endpoint_ids.len());
+        for endpoint_id in endpoint_ids {
+            if let Some(endpoint) = mem
+                .model_endpoints
+                .iter()
+                .find(|item| &item.id == endpoint_id)
+            {
+                pruned_ids.push(endpoint_id.clone());
+                endpoints.push(endpoint.clone());
+            }
+        }
+        (pruned_ids, endpoints)
     };
+    if endpoints.is_empty() {
+        return Err("model_endpoint_not_found".to_string());
+    }
     let active = {
         let health = state
             .model_endpoint_health
             .lock()
             .map_err(|_| "model_endpoint_health_poisoned".to_string())?;
         let Some(active) =
-            first_available_chain_endpoint(endpoint_ids, &endpoints, &health, now_ms())
+            first_available_chain_endpoint(&pruned_ids, &endpoints, &health, now_ms())
         else {
             return Err("model_endpoint_not_found".to_string());
         };
@@ -14476,7 +16085,7 @@ fn apply_model_endpoint_chain(
             session.runtime.settings.config.clone(),
         )
     };
-    candidate.runtime.model_endpoint_ids = endpoint_ids.to_vec();
+    candidate.runtime.model_endpoint_ids = pruned_ids;
     candidate.runtime_profile = WebSessionRuntimeProfile::from_runtime(&candidate.runtime);
     let mut failover = Vec::new();
     for endpoint in &endpoints {
@@ -14485,6 +16094,7 @@ fn apply_model_endpoint_chain(
         }
         let mut config = base_config.clone();
         project_endpoint_onto_config(&mut config, endpoint)?;
+        apply_session_sticky_key(&mut config, &candidate.session_id);
         apply_session_endpoint_input_override(&mut config, &candidate.runtime, &endpoint.id);
         apply_session_reasoning_override(
             &mut config,
@@ -14560,6 +16170,7 @@ fn update_session_reasoning_effort(
 
     let mut active_config = candidate.runtime.settings.config.clone();
     project_endpoint_onto_config(&mut active_config, &active_endpoint)?;
+    apply_session_sticky_key(&mut active_config, session_id);
     // An empty selection means "follow the model default": drop the session
     // override instead of validating it as a concrete level. Re-projecting
     // above already restored the endpoint's own reasoning configuration.
@@ -14673,6 +16284,7 @@ fn update_session_endpoint_override(
     if active_id == Some(endpoint_id.as_str()) {
         let mut active_config = candidate.runtime.settings.config.clone();
         project_endpoint_onto_config(&mut active_config, &active_endpoint)?;
+        apply_session_sticky_key(&mut active_config, session_id);
         apply_session_endpoint_input_override(&mut active_config, &candidate.runtime, &endpoint_id);
         apply_session_reasoning_override(
             &mut active_config,
@@ -14818,7 +16430,8 @@ fn unbind_session_model_endpoint(
     for key in ENDPOINT_OWNED_ENV_KEYS {
         filtered_overrides.remove(key);
     }
-    let settings = state.template.session_settings(&filtered_overrides)?;
+    let mut settings = state.template.session_settings(&filtered_overrides)?;
+    apply_session_sticky_key(&mut settings.config, session_id);
     let session_env = state.template.session_env(&settings, &filtered_overrides);
     candidate.runtime.settings = settings;
     candidate.runtime.env = session_env;
@@ -15331,6 +16944,7 @@ fn update_session_runtime_setting(
         &mut settings.config,
         &mut settings.bash_approval_mode,
         &mut settings.work_instruction_mode,
+        &mut settings.include_reasoning_in_context,
         field,
         value,
     )
@@ -15339,6 +16953,7 @@ fn update_session_runtime_setting(
         &settings.config,
         settings.bash_approval_mode,
         settings.work_instruction_mode,
+        settings.include_reasoning_in_context,
         field,
         effect,
     );
@@ -15371,6 +16986,15 @@ fn update_session_runtime_setting(
             .extend(session_cached_env_values(&session.runtime.settings));
         session.runtime_profile = WebSessionRuntimeProfile::from_runtime(&session.runtime);
         session.max_llm_input_tokens = session.runtime.settings.config.max_llm_input_tokens;
+        if field == agent_core::RuntimeConfigField::WorkInstructions {
+            session.work_instruction = build_work_instruction_view(
+                state,
+                session_id,
+                Path::new(&session.current_dir),
+                session.runtime.settings.work_instruction_mode,
+                session.work_instruction_selection.as_ref(),
+            )?;
+        }
         session.runtime_profile.clone()
     };
     persist_web_session(state, session_id)?;
@@ -15412,6 +17036,7 @@ fn propagate_runtime_config_to_sessions(
                     &mut settings.config,
                     &mut settings.bash_approval_mode,
                     &mut settings.work_instruction_mode,
+                    &mut settings.include_reasoning_in_context,
                     field,
                     value,
                 );
@@ -15741,6 +17366,10 @@ fn start_web_turn_with_selected_attachments_and_roles(
         final_answer: None,
         completion: None,
         events_slimmed: false,
+        history_event_count: 0,
+
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
     };
     session.pending_turn_id = Some(turn.turn_id.clone());
     session.turns.push(turn.clone());
@@ -15828,6 +17457,7 @@ fn submit_toolgen_turn(
     let user_instruction = user_instruction
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    ensure_session_primary_worker(state, session_id)?;
     apply_pending_session_mcp(state, session_id)?;
     let turn = start_web_toolgen_turn(
         state,
@@ -15913,6 +17543,10 @@ fn start_web_toolgen_turn(
         final_answer: None,
         completion: None,
         events_slimmed: false,
+        history_event_count: 0,
+
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
     };
     session.pending_turn_id = Some(turn.turn_id.clone());
     session.pending_completion_message_id = None;
@@ -16229,17 +17863,34 @@ fn append_turn_event(
         next_turn_timeline_seq(turn)
     };
     let created_at_ms = now_ms();
+    // Fold file-change evidence in the same step the event enters the turn, so
+    // the client renders an authoritative summary instead of re-deriving it.
+    let folded_edits = action_event_edits(&payload);
+    let net_edits = action_event_turn_edits(&payload);
+    let is_transient_action_output = is_transient_action_output_event(&payload);
+    let history_event =
+        (!is_transient_action_output).then(|| (created_at_ms as i64, payload.clone()));
+    let mut event_payload = payload;
+    strip_model_response_turn_edits_for_transport(&mut event_payload);
     turn.events.push(WebTurnEvent {
         event_id: event_id.clone(),
         source: source.to_string(),
-        payload,
+        payload: event_payload,
         created_at_ms,
         timeline_seq: Some(timeline_seq),
     });
-    let history_event = turn
-        .events
-        .last()
-        .map(|event| (event.created_at_ms as i64, event.payload.clone()));
+    if !folded_edits.is_empty() {
+        turn.file_change_state.observe(&folded_edits);
+    }
+    if let Some(rows) = net_edits {
+        turn.file_change_state.observe_net(&rows);
+        turn.file_changes = turn.file_change_state.summary_if_any();
+    } else if !folded_edits.is_empty() {
+        turn.file_changes = turn.file_change_state.summary_if_any();
+    }
+    // Mid-run `core.action` "output" snapshots are live-only projection
+    // events (capped per action): the authoritative finish event carries the
+    // final bounded preview into history, so streaming updates stay transient.
     let turn_id = active_turn_id.clone();
     drop(sessions);
     if let Some((created_at_ms, payload)) = history_event {
@@ -16261,7 +17912,37 @@ fn append_turn_event(
     })
 }
 
+/// The one-time net diff on the final model response is stored in the session
+/// log for restore, but the live event only needs the `file_changes` summary.
+fn strip_model_response_turn_edits_for_transport(payload: &mut Value) {
+    if payload
+        .get("topic")
+        .and_then(|topic| topic.get("name"))
+        .and_then(Value::as_str)
+        != Some(CORE_TOPIC_MODEL_RESPONSE)
+    {
+        return;
+    }
+    if let Some(inner) = payload.get_mut("payload").and_then(Value::as_object_mut) {
+        inner.remove("turn_edits");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
+/// True for the live-only mid-run `core.action` "output" projection events.
+fn is_transient_action_output_event(payload: &Value) -> bool {
+    payload
+        .get("topic")
+        .and_then(|topic| topic.get("name"))
+        .and_then(Value::as_str)
+        == Some(CORE_TOPIC_ACTION)
+        && payload
+            .get("payload")
+            .and_then(|inner| inner.get("event"))
+            .and_then(Value::as_str)
+            == Some("output")
+}
+
 fn append_chat_history_message(
     state: &AppState,
     session_id: &str,
@@ -16428,6 +18109,300 @@ fn session_context(
     session_context_with_roles(state, session_id, attachments, &[])
 }
 
+fn work_instruction_home() -> Option<PathBuf> {
+    agent_core::work_instruction_home_from_env()
+}
+
+/// Whether resident instructions are loaded for this session right now.
+fn work_instruction_mode_allows(mode: WorkInstructionLoadMode, allowed: Option<bool>) -> bool {
+    match mode {
+        WorkInstructionLoadMode::Silent => true,
+        WorkInstructionLoadMode::Ask => allowed == Some(true),
+        WorkInstructionLoadMode::Off => false,
+    }
+}
+
+/// Compaction may have dropped the resident instruction block while the turn
+/// keeps running for hours without another turn-start context. Re-send the
+/// freshly loaded block (or its load-failure marker) through the runtime
+/// supplement shuttle: Core strips a still-visible duplicate, re-anchors on
+/// the latest content, and restores the block when it was the only loss.
+/// Bounded: one supplement per completed compaction of the primary context,
+/// silently dropped when no turn is running (the next turn-start context
+/// carries the block anyway).
+fn refresh_resident_instructions_after_compaction(state: &AppState, session_id: &str) {
+    let context = {
+        let Ok(sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(session) = sessions.get(session_id) else {
+            return;
+        };
+        work_instruction_mode_allows(
+            session.runtime.settings.work_instruction_mode,
+            session.work_instruction_allowed,
+        )
+        .then(|| {
+            let (status, context) = work_instruction_resident_context(
+                Path::new(&session.current_dir),
+                session.work_instruction_selection.as_ref(),
+            )?;
+            let text = match status {
+                WorkInstructionLoadStatus::Loaded => {
+                    "Context compaction finished; the resident work instructions were re-loaded and follow."
+                }
+                // `NotFound` is an explicit removal and sends nothing.
+                _ => {
+                    "Context compaction finished; the resident work instructions could not be re-loaded (see the note)."
+                }
+            };
+            Some((text, context))
+        })
+        .flatten()
+    };
+    let Some((text, context)) = context else {
+        return;
+    };
+    let Ok(worker_handle) = primary_worker_handle(state, session_id) else {
+        return;
+    };
+    match worker_handle.try_add_system_supplement_with_context_and_command_id_after(
+        text,
+        Some(context),
+        None,
+        || Ok(()),
+    ) {
+        Ok(true) => state.runtime_log.record(
+            "work_instruction_refreshed_after_compaction",
+            json!({ "session_id": session_id }),
+        ),
+        Ok(false) => {}
+        Err(error) => state.runtime_log.record(
+            "work_instruction_refresh_after_compaction_failed",
+            json!({ "session_id": session_id, "error": error }),
+        ),
+    }
+}
+
+/// Compaction replaces the block that listed the files the user attached to
+/// the running turn, so the model loses the paths it needs for `readfile`
+/// and the note that explains the image parts. The turn's own record keeps
+/// every attachment, so re-list them once per completed compaction through the
+/// same runtime shuttle as the instruction refresh. Images are not re-sent
+/// here: Core still carries the turn's image parts on every request and
+/// labels them when their anchor was compacted away.
+fn refresh_turn_attachments_after_compaction(state: &AppState, session_id: &str) {
+    let context = {
+        let Ok(sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(session) = sessions.get(session_id) else {
+            return;
+        };
+        let Some(turn_id) = current_turn_id(session) else {
+            return;
+        };
+        let Some(turn) = session.turns.iter().find(|turn| turn.turn_id == turn_id) else {
+            return;
+        };
+        let mut attachments: Vec<WebAttachment> = Vec::new();
+        for entry in &turn.user_entries {
+            for file in &entry.attachments {
+                if !attachments.iter().any(|known| known.id == file.id) {
+                    attachments.push(file.clone());
+                }
+            }
+        }
+        if attachments.is_empty() {
+            return;
+        }
+        let spec = session
+            .runtime
+            .settings
+            .config
+            .response_protocol
+            .suite()
+            .prompt_boundaries();
+        let mut parts = Vec::new();
+        if let Some(listing) = uploaded_files_context(&attachments, spec) {
+            parts.push(listing);
+        }
+        if let Some(note) = image_attachments_note(&attachments) {
+            parts.push(format!("{}\n{}", spec.runtime_heading_line(), note));
+        }
+        parts.push(format!(
+            "{}\nContext compaction finished; the file list above was re-sent because the block that carried it was compacted away. Paths are unchanged.",
+            spec.runtime_heading_line()
+        ));
+        Some(parts.join("\n\n"))
+    };
+    let Some(context) = context else {
+        return;
+    };
+    let Ok(worker_handle) = primary_worker_handle(state, session_id) else {
+        return;
+    };
+    match worker_handle.try_add_system_supplement_with_context_and_command_id_after(
+        "Context compaction finished; the user's uploaded files for this turn are re-listed below."
+            .to_string(),
+        Some(context),
+        None,
+        || Ok(()),
+    ) {
+        Ok(true) => state.runtime_log.record(
+            "turn_attachments_refreshed_after_compaction",
+            json!({ "session_id": session_id }),
+        ),
+        Ok(false) => {}
+        Err(error) => state.runtime_log.record(
+            "turn_attachments_refresh_after_compaction_failed",
+            json!({ "session_id": session_id, "error": error }),
+        ),
+    }
+}
+
+/// Resident instruction context for a supporting context, with its load
+/// status. `Loaded` yields the block (partial read failures are named inside
+/// it); `Failed` yields the unavailable marker so the model sees why the block
+/// is missing and Core keeps the last accepted anchor; `NotFound` yields
+/// nothing (an explicit removal).
+fn work_instruction_resident_context(
+    work_dir: &Path,
+    selection: Option<&BTreeSet<String>>,
+) -> Option<(WorkInstructionLoadStatus, String)> {
+    let report = work_instruction_load_report_selected(
+        work_dir,
+        work_instruction_home().as_deref(),
+        selection,
+    );
+    match report.status {
+        WorkInstructionLoadStatus::Loaded => report.context.map(|context| (report.status, context)),
+        WorkInstructionLoadStatus::Failed => Some((
+            report.status,
+            agent_core::work_instructions_unavailable_note(
+                report.error.as_deref().unwrap_or("unknown"),
+            ),
+        )),
+        WorkInstructionLoadStatus::NotFound => None,
+    }
+}
+
+/// Best-effort file size for display; a missing or unreadable file counts as 0
+/// so the resident-context projection never fails on stat errors.
+fn file_size_bytes(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// Rebuilds the resident-instruction candidate projection for one session.
+/// Discovery runs against the current filesystem so the picker always offers
+/// files that exist right now; the selection filters which entries load.
+fn build_work_instruction_view(
+    state: &AppState,
+    session_id: &str,
+    work_dir: &Path,
+    mode: WorkInstructionLoadMode,
+    selection: Option<&BTreeSet<String>>,
+) -> Result<WebWorkInstructionView, String> {
+    let home = work_instruction_home();
+    let candidates = discover_work_instruction_candidates(work_dir, home.as_deref());
+    let files = candidates
+        .iter()
+        .map(|candidate| {
+            let selected = selection
+                .map(|set| set.contains(&candidate.path.display().to_string()))
+                .unwrap_or(true);
+            WebWorkInstructionFileView {
+                path: candidate.path.display().to_string(),
+                filename: candidate.filename.clone(),
+                directory: candidate
+                    .path
+                    .parent()
+                    .map(|parent| parent.display().to_string())
+                    .unwrap_or_default(),
+                source: candidate.source.label().to_string(),
+                selected,
+                size_bytes: file_size_bytes(&candidate.path),
+            }
+        })
+        .collect();
+    let session_work_file = session_work_file_path(state, session_id)?;
+    Ok(WebWorkInstructionView {
+        mode: agent_core::work_instruction_mode_label(mode).to_string(),
+        files,
+        session_work_file_size_bytes: file_size_bytes(&session_work_file),
+        session_work_file: session_work_file.display().to_string(),
+    })
+}
+
+/// Recomputes and stores the cached resident-instruction projection.
+fn refresh_session_work_instruction(
+    state: &AppState,
+    session_id: &str,
+) -> Result<WebWorkInstructionView, String> {
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned".to_string())?;
+    let session = sessions
+        .get_mut(session_id)
+        .ok_or_else(|| "session_not_found".to_string())?;
+    let view = build_work_instruction_view(
+        state,
+        session_id,
+        Path::new(&session.current_dir),
+        session.runtime.settings.work_instruction_mode,
+        session.work_instruction_selection.as_ref(),
+    )?;
+    session.work_instruction = view.clone();
+    Ok(view)
+}
+
+/// Applies one selection patch (check/uncheck) on top of the current
+/// effective selection, validated against freshly discovered candidates.
+/// Unknown paths fail closed; the effective selection always stays a subset
+/// of the current candidate set.
+fn update_work_instruction_selection(
+    state: &AppState,
+    session_id: &str,
+    requested_path: &str,
+    selected: bool,
+) -> Result<WebWorkInstructionView, String> {
+    let home = work_instruction_home();
+    {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned".to_string())?;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        let candidates =
+            discover_work_instruction_candidates(Path::new(&session.current_dir), home.as_deref());
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.path.display().to_string() == requested_path)
+            .ok_or_else(|| "work_instruction_selection_invalid".to_string())?;
+        let mut next = session
+            .work_instruction_selection
+            .clone()
+            .unwrap_or_else(|| {
+                candidates
+                    .iter()
+                    .map(|candidate| candidate.path.display().to_string())
+                    .collect()
+            });
+        if selected {
+            next.insert(candidate.path.display().to_string());
+        } else {
+            next.remove(&candidate.path.display().to_string());
+        }
+        session.work_instruction_selection = Some(next);
+    }
+    let view = refresh_session_work_instruction(state, session_id)?;
+    persist_web_session(state, session_id)?;
+    Ok(view)
+}
+
 /// Pointer to this session's persistent work file plus its bounded current
 /// content: durable, complex work assigned to this session records its
 /// guidance, plans, and progress there, so a compaction or a context clear
@@ -16437,7 +18412,7 @@ fn session_work_file_context(state: &AppState, session_id: &str) -> Result<Optio
     const SESSION_WORK_FILE_CONTEXT_CONTENT_LIMIT: usize = 16 * 1024;
     let path = session_work_file_path(state, session_id)?;
     let pointer = format!(
-        "Session work file: {}. You SHOULD update this file occasionally to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.",
+        "Session work file: {}. You SHOULD update/condense this file iteratively and keep only valid info, to maintain your long-task ability, avoid deviating from user's goal or other requirement, etc. This file MUST be focused on active, up-to-date task, and avoid piling up old legacy content.",
         path.display()
     );
     // Content injection is best-effort: a missing or unreadable work file
@@ -16526,29 +18501,24 @@ fn session_context_with_roles(
             agent_core::os::local_shell_tool_name()
         ))
     };
-    let instructions = match session.work_instruction_mode {
-        WorkInstructionLoadMode::Silent => {
-            work_instruction_load_report(Path::new(&current_dir)).context
-        }
-        WorkInstructionLoadMode::Ask if session.work_instruction_allowed == Some(true) => {
-            work_instruction_load_report(Path::new(&current_dir)).context
-        }
-        WorkInstructionLoadMode::Ask | WorkInstructionLoadMode::Off => None,
-    };
+    // Silent mode (or an approved Ask) loads the resident instructions. A
+    // load failure is never silent: the marker reaches the model and tells
+    // Core this is not a removal, so the last accepted block stays anchored
+    // for compaction re-injection. Off / unapproved Ask are explicit removals.
+    let instructions = work_instruction_mode_allows(
+        session.runtime.settings.work_instruction_mode,
+        session.work_instruction_allowed,
+    )
+    .then(|| {
+        work_instruction_resident_context(
+            Path::new(&current_dir),
+            session.work_instruction_selection.as_ref(),
+        )
+    })
+    .flatten()
+    .map(|(_, context)| context);
     let uploaded_files = uploaded_files_context(attachments, spec);
-    let image_note = attachments
-        .iter()
-        .filter(|file| image_media_type(&file.name).is_some())
-        .map(|file| file.name.as_str())
-        .collect::<Vec<_>>();
-    let image_note = if image_note.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "The user attached image file(s) to this message: {}. Their visual content is delivered as image parts of this request.",
-            image_note.join(", ")
-        ))
-    };
+    let image_note = image_attachments_note(attachments);
     let worker_roles = worker_roles_context(worker_roles);
     let session_work_file = session_work_file_context(state, session_id)?;
     Ok(combine_additional_contexts([
@@ -16646,6 +18616,24 @@ fn image_media_type(name: &str) -> Option<&'static str> {
         "webp" => Some("image/webp"),
         "gif" => Some("image/gif"),
         _ => None,
+    }
+}
+
+/// Image note for a message that carries images: names the files and tells the
+/// model their visual content arrives as image parts of the same request.
+fn image_attachments_note(attachments: &[WebAttachment]) -> Option<String> {
+    let names = attachments
+        .iter()
+        .filter(|file| image_media_type(&file.name).is_some())
+        .map(|file| file.name.as_str())
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "The user attached image file(s) to this message: {}. Their visual content is delivered as image parts of this request.",
+            names.join(", ")
+        ))
     }
 }
 
@@ -16877,15 +18865,25 @@ fn mark_attachment_consumed(state: &AppState, session_id: &str, attachment_id: &
 }
 
 fn work_instruction_notice_event(state: &AppState, session_id: &str) -> Option<WireEvent> {
-    let current_dir = {
+    let (current_dir, selection) = {
         let sessions = state.sessions.lock().ok()?;
         let session = sessions.get(session_id)?;
-        let loaded = session.work_instruction_mode == WorkInstructionLoadMode::Silent
-            || (session.work_instruction_mode == WorkInstructionLoadMode::Ask
-                && session.work_instruction_allowed == Some(true));
-        loaded.then(|| PathBuf::from(&session.current_dir))?
+        work_instruction_mode_allows(
+            session.runtime.settings.work_instruction_mode,
+            session.work_instruction_allowed,
+        )
+        .then(|| {
+            (
+                PathBuf::from(&session.current_dir),
+                session.work_instruction_selection.clone(),
+            )
+        })?
     };
-    let report = work_instruction_load_report(&current_dir);
+    let report = work_instruction_load_report_selected(
+        &current_dir,
+        work_instruction_home().as_deref(),
+        selection.as_ref(),
+    );
     if report.file_names.is_empty() && report.error.is_none() {
         return None;
     }
@@ -16971,6 +18969,7 @@ fn spawn_event_bridge(state: AppState) {
             for (session_id, context_id, worker_id, event) in pending {
                 dispatch_mailbox_send_event(&state, &session_id, &context_id, &worker_id, event);
             }
+            response_preview::flush_due_previews(&state);
             sleep(EVENT_POLL_INTERVAL).await;
         }
     });
@@ -17190,6 +19189,10 @@ fn activate_core_started_turn(
                 final_answer: None,
                 completion: None,
                 events_slimmed: false,
+                history_event_count: 0,
+
+                file_changes: None,
+                file_change_state: TurnFileChangeAccumulator::default(),
             };
             session.turns.push(turn);
             if session.turns.len() > MAX_SESSION_TURNS {
@@ -17459,6 +19462,17 @@ fn handle_scoped_worker_event(
         }
         CoreSessionWorkerEvent::Topics(events) => {
             for event in events {
+                // The session's primary context compression just completed:
+                // this is the after_compression trigger boundary. Subworker
+                // contexts compress independently and must not fire it.
+                if event.topic.name == CORE_TOPIC_CONTEXT_COMPRESS
+                    && event.payload.get("phase").and_then(Value::as_str) == Some("completed")
+                    && is_primary_worker(state, session_id, worker_id)
+                {
+                    fire_trigger_timers(state, session_id, "after_compression");
+                    refresh_resident_instructions_after_compaction(state, session_id);
+                    refresh_turn_attachments_after_compaction(state, session_id);
+                }
                 if event.topic.name == CORE_TOPIC_MODEL_REPAIR {
                     if let Some(issue) = event.payload.get("issue").and_then(Value::as_str) {
                         if let Some(debug) = state.debug.as_ref() {
@@ -17727,7 +19741,23 @@ fn handle_scoped_worker_event(
                     if let Ok(topic_timers) =
                         serde_json::from_value::<Vec<TimerSpec>>(event.payload["timers"].clone())
                     {
-                        let _ = merge_session_timers_from_core(state, session_id, &topic_timers);
+                        let op = event
+                            .payload
+                            .get("op")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let target = event
+                            .payload
+                            .get("target")
+                            .cloned()
+                            .and_then(|value| serde_json::from_value::<TimerSpec>(value).ok());
+                        let _ = merge_session_timers_from_core(
+                            state,
+                            session_id,
+                            &topic_timers,
+                            op,
+                            target.as_ref(),
+                        );
                     }
                 }
                 if event.topic.name == CORE_TOPIC_MAILBOX {
@@ -17937,7 +19967,9 @@ fn handle_scoped_worker_event(
             ttft,
         } => {
             if let Some(debug) = state.debug.as_ref() {
-                if let Err(error) = debug.record_llm_latency(session_id, worker_id, latency, ttft) {
+                if let Err(error) =
+                    debug.record_llm_latency(session_id, worker_id, round, latency, ttft)
+                {
                     eprintln!("[timem_web_debug_error] session_id={session_id:?} reason={error}");
                 }
             }
@@ -18217,6 +20249,14 @@ fn handle_scoped_worker_event(
             if priority_handoff_ready {
                 dispatch_next_turn_intent_if_ready(state, session_id);
             }
+            // The model ended the turn through task_finished: this is the
+            // session_idle trigger boundary. Fires nothing unless an armed
+            // session_idle trigger timer exists; delivery rides the normal
+            // timer path (new turn when idle, supplement when a queued intent
+            // already opened the next turn).
+            if finished_by_task_summary {
+                fire_trigger_timers(state, session_id, "session_idle");
+            }
         }
         CoreSessionWorkerEvent::WorkerStopped => {
             set_worker_state(state, session_id, worker_id, "stopped");
@@ -18384,6 +20424,10 @@ fn submit_unconsumed_supplement_handoff(
             final_answer: None,
             completion: None,
             events_slimmed: false,
+            history_event_count: 0,
+
+            file_changes: None,
+            file_change_state: TurnFileChangeAccumulator::default(),
         };
         session.pending_turn_id = Some(turn.turn_id.clone());
         session.turns.push(turn.clone());
@@ -18538,6 +20582,72 @@ fn set_worker_state(state: &AppState, session_id: &str, worker_id: &str, worker_
     }
 }
 
+/// Restored turns and terminal snapshot turns ship a bounded event window.
+/// The window only feeds the collapsed Thought/Action preview: the turn's file
+/// changes travel as their own projection (`WebTurn::file_changes`), folded from
+/// the complete history before this trim, so dropping old events can never
+/// shrink the reported file set.
+const RESTORED_TURN_EVENT_LIMIT: usize = 40;
+
+/// Keep the newest `RESTORED_TURN_EVENT_LIMIT` events and report whether
+/// anything was dropped.
+fn trim_restored_turn_events(events: &mut Vec<WebTurnEvent>) -> bool {
+    let excess = events.len().saturating_sub(RESTORED_TURN_EVENT_LIMIT);
+    if excess == 0 {
+        return false;
+    }
+    events.drain(0..excess);
+    true
+}
+
+/// A turn's file-change summary is what the client draws as file rows, and a
+/// reader looks at one expanded diff at a time. Restored turns already bound
+/// each event's diff, but the folded summary did not: one generated bundle or
+/// JSON dump diff can reach a megabyte, and the hello frame ships every turn of
+/// every session. Oversized diffs therefore degrade to the static "diff too
+/// large" row instead of inflating the connect payload.
+const SNAPSHOT_FILE_CHANGE_DIFF_BYTES: usize = 32 * 1024;
+
+/// `turn_edits` rows are the ledger's authoritative net evidence. The host
+/// folds them into `WebTurn::file_changes` the moment they arrive (and again
+/// from raw history on restore), so the snapshot copy is pure duplication — and
+/// every mid-turn action event carries the whole cumulative ledger, which makes
+/// that duplication the dominant cost of a long turn's snapshot.
+fn strip_snapshot_turn_edits(payload: &mut Value) {
+    let topic = payload
+        .get("topic")
+        .and_then(|topic| topic.get("name"))
+        .and_then(Value::as_str);
+    if topic != Some(CORE_TOPIC_ACTION) && topic != Some(CORE_TOPIC_MODEL_RESPONSE) {
+        return;
+    }
+    if let Some(inner) = payload.get_mut("payload").and_then(Value::as_object_mut) {
+        inner.remove("turn_edits");
+    }
+}
+
+/// Snapshot-only trim of data that exists for the live wire alone: the
+/// duplicated ledger rows and full-size diffs. It runs on the session clone
+/// taken by `snapshot_for`, so live delivery and the in-memory turn keep full
+/// fidelity.
+fn slim_turn_for_snapshot_transport(turn: &mut WebTurn) {
+    for event in turn.events.iter_mut() {
+        strip_snapshot_turn_edits(&mut event.payload);
+    }
+    let Some(summary) = turn.file_changes.as_mut() else {
+        return;
+    };
+    for edit in summary.edits.iter_mut() {
+        let Some(diff) = edit.diff.as_ref() else {
+            continue;
+        };
+        if diff.len() > SNAPSHOT_FILE_CHANGE_DIFF_BYTES {
+            edit.diff = None;
+            edit.truncated = true;
+        }
+    }
+}
+
 /// Snapshot-only projection: terminal (non-working) turns are rendered
 /// collapsed first, so their events only need the preview skeleton. The
 /// in-memory WebSession keeps full events for live delivery; this clone is
@@ -18550,8 +20660,10 @@ fn slim_restored_turn_for_snapshot(turn: &WebTurn) -> WebTurn {
         .events
         .iter()
         .map(|event| {
-            let payload =
-                slim_restored_action_event(truncate_restored_event_value(event.payload.clone(), 0));
+            let payload = slim_restored_action_event(
+                truncate_restored_event_value(event.payload.clone(), 0),
+                &event.payload,
+            );
             events_slimmed = events_slimmed || payload != event.payload;
             WebTurnEvent {
                 event_id: event.event_id.clone(),
@@ -18562,10 +20674,7 @@ fn slim_restored_turn_for_snapshot(turn: &WebTurn) -> WebTurn {
             }
         })
         .collect();
-    const SNAPSHOT_TURN_EVENT_LIMIT: usize = 40;
-    if slim.events.len() > SNAPSHOT_TURN_EVENT_LIMIT {
-        let excess = slim.events.len() - SNAPSHOT_TURN_EVENT_LIMIT;
-        slim.events.drain(0..excess);
+    if trim_restored_turn_events(&mut slim.events) {
         events_slimmed = true;
     }
     slim.events_slimmed = events_slimmed;
@@ -18578,12 +20687,35 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
         .lock()
         .map(|sessions| sessions.values().cloned().collect())
         .unwrap_or_default();
+    // LRU 排序（用户反馈）：view-focus / 最后 turn 活动新到旧，同刻按新会话优先。
+    // 正在工作的会话优先于 LRU（用户反馈）：刷新后多个会话并行工作时，用户
+    // 最可能切过去看的就是它们；若按 LRU 让当前选中的会话先吃掉预算，其他
+    // 活跃会话的 turns 会被省略，切换时只能按需拉取，而拉取又会被 Hello/
+    // 事件重放占满的 socket 背压拒绝，表现为"切过去没有内容"。
+    let view_focus = state
+        .session_view_focus
+        .lock()
+        .map(|focus| focus.clone())
+        .unwrap_or_default();
     sessions.sort_by(|left, right| {
-        left.ordinal
-            .cmp(&right.ordinal)
-            .then_with(|| left.session_id.cmp(&right.session_id))
+        let left_working = left.state == "working";
+        let right_working = right.state == "working";
+        right_working
+            .cmp(&left_working)
+            .then_with(|| {
+                session_view_recency(&view_focus, right)
+                    .cmp(&session_view_recency(&view_focus, left))
+            })
+            .then_with(|| right.ordinal.cmp(&left.ordinal))
     });
+    // 8MB turns 预算：LRU 头号会话始终完整携带（落地视图可用），其余在预算内
+    // 依次携带；超限会话置空 turns 并标记 `turns_omitted`，选中时按需拉取。
+    // 用户反馈："一旦超限后面全省略"会让排在大会话后面的小会话也被截掉，
+    // 明明装得下却要点击后再加载。现在每个会话独立判断装不装得下：装得下就装，
+    // 预算总量不变。
+    let mut turns_budget_bytes = 0usize;
     for session in sessions.iter_mut() {
+        session.turns_omitted = false;
         let active_turn_id = session.active_turn_id.clone();
         let cancelling = session.cancelling_turn_id.clone();
         for turn in session.turns.iter_mut() {
@@ -18593,6 +20725,20 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             if !is_live {
                 *turn = slim_restored_turn_for_snapshot(turn);
             }
+            slim_turn_for_snapshot_transport(turn);
+        }
+        let turns_bytes = serde_json::to_vec(&session.turns)
+            .map(|bytes| bytes.len())
+            .unwrap_or(usize::MAX);
+        // 预算尚未使用时会话总能装下（保证头号会话落地视图可用）；之后逐个判断，
+        // 装不下的会话只省略自己，不再连累其后的会话。
+        let within_budget = turns_budget_bytes == 0
+            || turns_budget_bytes.saturating_add(turns_bytes) <= SNAPSHOT_TURNS_BUDGET_BYTES;
+        if within_budget {
+            turns_budget_bytes = turns_budget_bytes.saturating_add(turns_bytes);
+        } else {
+            session.turns = Vec::new();
+            session.turns_omitted = true;
         }
     }
     let runtime_options = state
@@ -18604,6 +20750,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
                 &settings.config,
                 settings.bash_approval_mode,
                 settings.work_instruction_mode,
+                settings.include_reasoning_in_context,
             )
             .items
             .into_iter()
@@ -18650,6 +20797,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             system_mem_cap_enabled: true,
             resource_caps: resource_caps_projection(&WebMemSettings::default()),
             context_compress_threshold_percent: default_context_compress_threshold_percent(),
+            include_reasoning_in_context: default_include_reasoning_in_context(),
             restore_prompt_context_on_startup: default_restore_prompt_context_on_startup(),
         });
     let (role_library, session_groups) = current_mem_state(state)
@@ -18761,12 +20909,14 @@ fn update_runtime_setting(
         config,
         bash_approval_mode,
         work_instruction_mode,
+        include_reasoning_in_context,
         ..
     } = &mut *settings;
     let effect = apply_runtime_config_value(
         config,
         bash_approval_mode,
         work_instruction_mode,
+        include_reasoning_in_context,
         field,
         value,
     )
@@ -18775,6 +20925,7 @@ fn update_runtime_setting(
         config,
         *bash_approval_mode,
         *work_instruction_mode,
+        *include_reasoning_in_context,
         field,
         effect,
     ))
@@ -18790,6 +20941,9 @@ fn runtime_config_field_from_key(key: &str) -> Result<agent_core::RuntimeConfigF
         "TIMEM_MAX_LLM_OUTPUT" => agent_core::RuntimeConfigField::MaxOutput,
         "TIMEM_BASH_APPROVAL" => agent_core::RuntimeConfigField::BashApproval,
         "TIMEM_WORK_INSTRUCTIONS" => agent_core::RuntimeConfigField::WorkInstructions,
+        "TIMEM_INCLUDE_REASONING_IN_CONTEXT" => {
+            agent_core::RuntimeConfigField::IncludeReasoningInContext
+        }
         _ => return Err("unsupported_runtime_config_key".to_string()),
     })
 }
@@ -18854,6 +21008,20 @@ impl WorkerTemplate {
                     launch.work_instructions.as_deref(),
                     &env,
                 ),
+                include_reasoning_in_context: launch
+                    .include_reasoning_in_context
+                    .as_deref()
+                    .or_else(|| {
+                        env.get("TIMEM_INCLUDE_REASONING_IN_CONTEXT")
+                            .map(String::as_str)
+                    })
+                    .map(|value| {
+                        matches!(
+                            value.trim().to_ascii_lowercase().as_str(),
+                            "on" | "true" | "1" | "enabled"
+                        )
+                    })
+                    .unwrap_or(true),
                 max_rounds: env
                     .get("TIMEM_MAX_ROUNDS")
                     .and_then(|value| parse_round_budget(value).ok())
@@ -18894,7 +21062,11 @@ impl WorkerTemplate {
         core.set_context_compress_threshold_percent(
             mem.settings.context_compress_threshold_percent,
         )?;
-        core.configure_runtime_from_host(&settings.config, settings.bash_approval_mode);
+        core.configure_runtime_from_host(
+            &settings.config,
+            settings.bash_approval_mode,
+            settings.include_reasoning_in_context,
+        );
         core.set_max_rounds(settings.max_rounds);
         core.set_reminder_tips_config(self.reminder_tips_config.clone());
         core.configure_self_tool_runtime(
@@ -19012,6 +21184,7 @@ impl WorkerTemplate {
             "TIMEM_MAX_LLM_OUTPUT",
             "TIMEM_BASH_APPROVAL",
             "TIMEM_WORK_INSTRUCTIONS",
+            "TIMEM_INCLUDE_REASONING_IN_CONTEXT",
         ] {
             if let Some(value) = env_overrides.get(key) {
                 apply_session_runtime_field(
@@ -19254,6 +21427,7 @@ const SESSION_ENV_KEYS: &[&str] = &[
     "TIMEM_MAX_ROUNDS",
     "TIMEM_BASH_APPROVAL",
     "TIMEM_WORK_INSTRUCTIONS",
+    "TIMEM_INCLUDE_REASONING_IN_CONTEXT",
     "TIMEM_MODEL_CATALOG_ID",
     "TIMEM_MODEL_REQUIREMENTS",
     "TIMEM_ENABLE_THINKING",
@@ -19349,6 +21523,7 @@ fn apply_session_runtime_field(
         &mut settings.config,
         &mut settings.bash_approval_mode,
         &mut settings.work_instruction_mode,
+        &mut settings.include_reasoning_in_context,
         field,
         value,
     )
@@ -19390,6 +21565,7 @@ impl WebSessionRuntimeProfile {
                 settings.work_instruction_mode,
             )
             .to_string(),
+            include_reasoning_in_context: settings.include_reasoning_in_context,
             api_key_configured: !settings.config.api_key.is_empty(),
         }
     }
@@ -19433,6 +21609,14 @@ fn session_env_values(settings: &RuntimeSettings) -> BTreeMap<String, String> {
         (
             "TIMEM_WORK_INSTRUCTIONS".to_string(),
             agent_core::work_instruction_mode_label(settings.work_instruction_mode).to_string(),
+        ),
+        (
+            "TIMEM_INCLUDE_REASONING_IN_CONTEXT".to_string(),
+            if settings.include_reasoning_in_context {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            },
         ),
         (
             "TIMEM_TOOL_CALL_MODE".to_string(),
@@ -19556,6 +21740,7 @@ struct WebLaunchOptions {
     max_llm_output_tokens: Option<u32>,
     bash_approval: Option<String>,
     work_instructions: Option<String>,
+    include_reasoning_in_context: Option<String>,
     debug: bool,
     open_browser: bool,
 }
@@ -19577,14 +21762,39 @@ impl Default for WebLaunchOptions {
             max_llm_output_tokens: None,
             bash_approval: None,
             work_instructions: None,
+            include_reasoning_in_context: None,
             debug: false,
             open_browser: true,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WebPreflight {
+    Help,
+    Version,
+    Run,
+}
+
+pub(crate) fn preflight_web_args(args: &[String]) -> Result<WebPreflight, String> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(WebPreflight::Help);
+    }
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        return Ok(WebPreflight::Version);
+    }
+    WebLaunchOptions::parse_syntax(args)?;
+    Ok(WebPreflight::Run)
+}
+
 impl WebLaunchOptions {
     fn parse(args: &[String]) -> Result<Self, String> {
+        let options = Self::parse_syntax(args)?;
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn parse_syntax(args: &[String]) -> Result<Self, String> {
         let mut options = Self::default();
         let mut index = 0;
         while index < args.len() {
@@ -19615,6 +21825,10 @@ impl WebLaunchOptions {
                 }
                 "--public-host" => string(&mut options.public_host)?,
                 "--space" => string(&mut options.space)?,
+                argument if argument.starts_with("--space=") => {
+                    options.space = Some(argument["--space=".len()..].to_string());
+                    index += 1;
+                }
                 "--api-protocol" => string(&mut options.api_protocol)?,
                 "--response-protocol" => string(&mut options.response_protocol)?,
                 "--api-key" => string(&mut options.api_key)?,
@@ -19622,6 +21836,9 @@ impl WebLaunchOptions {
                 "--base-url" => string(&mut options.base_url)?,
                 "--bash-approval" => string(&mut options.bash_approval)?,
                 "--work-instructions" => string(&mut options.work_instructions)?,
+                "--include-reasoning-in-context" => {
+                    string(&mut options.include_reasoning_in_context)?
+                }
                 "--debug" => {
                     options.debug = true;
                     index += 1;
@@ -19630,7 +21847,7 @@ impl WebLaunchOptions {
                     options.open_browser = false;
                     index += 1;
                 }
-                "--data-dir" => {
+                argument if argument == "--data-dir" || argument.starts_with("--data-dir=") => {
                     return Err(
                         "unsupported_option:--data-dir; MEM is the complete workspace".to_string(),
                     );
@@ -19674,14 +21891,18 @@ impl WebLaunchOptions {
                 _ => index += 1,
             }
         }
-        if let Some(port) = options.port {
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if let Some(port) = self.port {
             if !(PORT_START..=PORT_END).contains(&port) {
                 return Err(format!(
                     "port_out_of_range:{port}; expected {PORT_START}..={PORT_END}"
                 ));
             }
         }
-        Ok(options)
+        Ok(())
     }
 
     fn model_service_source(&self) -> ModelServiceConfigSource {
@@ -19716,16 +21937,35 @@ fn uses_system_default_mem(memory_dir: &str) -> bool {
     default_memory_dir().is_ok_and(|default| Path::new(memory_dir) == default)
 }
 
-fn automatic_web_port_candidates(prefer_default_mem_port: bool, offset: u16) -> Vec<u16> {
+/// 每个 MEM 自己的首选端口。浏览器按 `scheme://host:port` 隔离 localStorage 与
+/// cookie，自动端口每次漂移会让折叠、外观、草稿等界面偏好在重启后像是被重置；
+/// 因此非默认 MEM 也用由空间路径决定的稳定端口（被占用时仍回落到扫描顺序）。
+fn per_mem_preferred_port(memory_dir: &str) -> u16 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in memory_dir.trim_end_matches('/').as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let span = u64::from(PORT_END - PORT_START + 1);
+    PORT_START + (hash % span) as u16
+}
+
+fn preferred_web_port(memory_dir: &str) -> u16 {
+    if uses_system_default_mem(memory_dir) {
+        DEFAULT_MEM_PREFERRED_PORT
+    } else {
+        per_mem_preferred_port(memory_dir)
+    }
+}
+
+fn automatic_web_port_candidates(preferred_port: u16, offset: u16) -> Vec<u16> {
     let port_count = PORT_END - PORT_START + 1;
     let mut ports = Vec::with_capacity(usize::from(port_count));
-    if prefer_default_mem_port {
-        ports.push(DEFAULT_MEM_PREFERRED_PORT);
-    }
+    ports.push(preferred_port);
     ports.extend(
         (0..port_count)
             .map(|index| PORT_START + ((offset + index) % port_count))
-            .filter(|port| !prefer_default_mem_port || *port != DEFAULT_MEM_PREFERRED_PORT),
+            .filter(|port| *port != preferred_port),
     );
     ports
 }
@@ -19733,7 +21973,7 @@ fn automatic_web_port_candidates(prefer_default_mem_port: bool, offset: u16) -> 
 async fn bind_web_listener(
     requested_port: Option<u16>,
     public_access: bool,
-    prefer_default_mem_port: bool,
+    preferred_port: u16,
 ) -> Result<TcpListener, String> {
     let explicitly_requested = requested_port.is_some();
     let ports = match requested_port {
@@ -19741,7 +21981,7 @@ async fn bind_web_listener(
         None => {
             let port_count = PORT_END - PORT_START + 1;
             let offset = (now_ms() % u128::from(port_count)) as u16;
-            automatic_web_port_candidates(prefer_default_mem_port, offset)
+            automatic_web_port_candidates(preferred_port, offset)
         }
     };
     let bind_ip = if public_access {
@@ -19839,8 +22079,12 @@ fn highlighted_browser_url(browser_url: &str, use_color: bool) -> String {
     }
 }
 
+pub(crate) fn print_version() {
+    println!("Timem Web {}", env!("CARGO_PKG_VERSION"));
+}
+
 fn print_help() {
-    println!("Timem Web\n\nUsage: timem [options]\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model connect/inactivity timeout\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n");
+    println!("Timem Web\n\nUsage: timem [options]\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
 }
 
 fn public_access_url(configured_host: Option<&str>, port: u16, token: &str) -> Option<String> {

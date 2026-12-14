@@ -16,7 +16,7 @@ validation, protocols, and historical release material. The top-level
 
 ## Architecture and protocols
 
-- [Architecture](architecture.md) — current 2.0 system overview and invariants.
+- [Architecture](architecture.md) — current system overview and invariants.
 - [Semantic project layout](semantic-project-layout.md) — physical ownership and
   compile-time dependency direction.
 - [Core/UI topic protocol](core-ui-topic-protocol.md) — typed Core-to-Interface topics.
@@ -46,6 +46,8 @@ validation, protocols, and historical release material. The top-level
 Release notes and audits describe the state of a particular release; they are
 not the current architecture contract:
 
+- [Release notes v3.1.0](release-notes-v3.1.0.md)
+- [Release notes v3.0.0](release-notes-v3.0.0.md)
 - [Release notes v2.0.0](release-notes-v2.0.0.md)
 - [Release notes v1.3.0](release-notes-v1.3.0.md)
 - [Release notes v1.2.0](release-notes-v1.2.0.md)

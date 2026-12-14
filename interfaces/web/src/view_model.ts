@@ -1,4 +1,5 @@
-import { mailboxPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation } from "./tool_presentation";
+import { parseModelError } from "./model_error";
+import { fileEditsPresentation, mailboxPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation } from "./tool_presentation";
 import type { MarkdownOutlineItem } from "./markdown_outline";
 import {
   Activity,
@@ -106,6 +107,23 @@ export type TurnTimelinePlacement = {
  * turn_history_page. Classic folded mode keeps previews until the user
  * expands, and hidden timeline panes wait until they become active.
  */
+/// Restored turns above this pre-trim event count keep their bounded preview
+/// instead of auto-hydrating: a genuinely long turn (thousands of steps) must
+/// not stall the UI by pulling and rendering tens of megabytes on open.
+export const MAX_AUTO_HYDRATE_EVENTS = 2000;
+
+/// Client-side retention window for one turn's live event list. The complete
+/// history stays on the Host; keeping only the tail bounds the per-event array
+/// copy and derived projections, so a long-running Turn cannot slow down
+/// quadratically as its event list grows.
+export const MAX_CLIENT_TURN_EVENTS = 2000;
+
+function boundedTurnEvents(events: WebTurnEvent[]): WebTurnEvent[] {
+  return events.length > MAX_CLIENT_TURN_EVENTS
+    ? events.slice(-MAX_CLIENT_TURN_EVENTS)
+    : events;
+}
+
 export function turnNeedsFullEventFetch(
   turn: WebTurn,
   options: { streamUiMode: boolean; streamArchive: boolean; timelineActive: boolean },
@@ -113,6 +131,7 @@ export function turnNeedsFullEventFetch(
   if (!options.streamUiMode || options.streamArchive) return false;
   if (!options.timelineActive) return false;
   if (turn.state === "working") return false;
+  if ((turn.history_event_count ?? 0) > MAX_AUTO_HYDRATE_EVENTS) return false;
   return turn.events_slimmed === true;
 }
 
@@ -132,6 +151,35 @@ export function turnHistoryHydrationOrder(
     if (turnNeedsFullEventFetch(turn, options)) ordered.push(turn);
   }
   return ordered;
+}
+
+/**
+ * Auto-hydration budget: only the newest visible turn streams its full process
+ * on open. Older restored turns stay in their compact Thought/Action frame and
+ * hydrate on demand when the reader expands them, so opening a long session
+ * never chains full-history pages (and full DOM) for every historical turn.
+ */
+export function turnsToAutoHydrate(
+  turns: readonly WebTurn[],
+  options: { streamUiMode: boolean; streamArchive: boolean; timelineActive: boolean },
+): WebTurn[] {
+  const newest = turns[turns.length - 1];
+  return newest ? turnHistoryHydrationOrder([newest], options) : [];
+}
+
+/**
+ * Restored history defaults to the compact process frame. The newest turn
+ * keeps its inline stream (the landing view), live turns always expand, and a
+ * restored turn the user explicitly expanded stays expanded in TurnInteraction
+ * state. `history_event_count` is only populated for restored turns.
+ */
+export function turnDefaultsToArchived(
+  turn: WebTurn,
+  isNewestTurn: boolean,
+): boolean {
+  if (isNewestTurn) return false;
+  if (turn.state === "working") return false;
+  return (turn.history_event_count ?? 0) > 0;
 }
 
 /**
@@ -979,6 +1027,30 @@ export function coalesceActionLifecycle(events: WebTurnEvent[]) {
       typeof topicEvent.payload.event === "string"
         ? topicEvent.payload.event
         : topicEvent.topic.attributes?.event;
+    if (lifecycle === "output") {
+      // Live-only mid-run preview snapshots ride on the running start row:
+      // they never create standalone rows and are dropped when their start
+      // is missing (e.g. trimmed history). The authoritative finish event
+      // later replaces the preview with the final bounded tail.
+      const startIndexes = pendingStarts.get(key);
+      const startIndex = startIndexes?.[0];
+      const preview =
+        typeof topicEvent.payload.tool_output_preview === "string"
+          ? topicEvent.payload.tool_output_preview
+          : undefined;
+      if (startIndex !== undefined && preview !== undefined) {
+        const started = visible[startIndex];
+        const startedTopic = started.payload as unknown as CoreTopicEvent;
+        visible[startIndex] = {
+          ...started,
+          payload: {
+            ...started.payload,
+            payload: { ...startedTopic.payload, tool_output_preview: preview },
+          },
+        };
+      }
+      continue;
+    }
     if (lifecycle === "start") {
       const index = visible.push(event) - 1;
       pendingStarts.set(key, [...(pendingStarts.get(key) ?? []), index]);
@@ -1126,7 +1198,9 @@ export function upsertTurn(session: Session, incoming: WebTurn): Session {
     incoming.state === "completed" ||
     !!incoming.completion;
   const boundedIncoming =
-    previousIsTerminal && !incomingIsTerminal ? previous : incoming;
+    previousIsTerminal && !incomingIsTerminal
+      ? previous
+      : { ...incoming, events: boundedTurnEvents(incoming.events) };
   const turns = trimTurns(
     previous
       ? session.turns.map((turn) =>
@@ -1294,15 +1368,21 @@ export function turnsFromHistoryRecords(
     .sort((left, right) => left.created_at_ms - right.created_at_ms);
 }
 
+const TIMER_ENTRY_PREFIX = /^\[timer:([^\]]*)\]\s*/;
+
 /**
  * Timer-fired turns carry the Host-authored "[timer:name] prompt" prefix in
  * their entry text. Presentation splits it into the timer name and the bare
  * prompt without rewriting the stored history text.
  */
+export function isTimerEntryText(text: string): boolean {
+  return TIMER_ENTRY_PREFIX.test(text);
+}
+
 export function parseTimerEntryText(
   text: string,
 ): { name: string | null; prompt: string } {
-  const match = /^\[timer:([^\]]*)\]\s*/.exec(text);
+  const match = TIMER_ENTRY_PREFIX.exec(text);
   if (!match) return { name: null, prompt: text };
   const name = match[1].trim();
   return { name: name.length > 0 ? name : null, prompt: text.slice(match[0].length) };
@@ -1415,7 +1495,7 @@ export function appendTurnEvent(
     ...target,
     final_answer:
       finalAnswerFromTurnEvent(session, event) ?? target.final_answer,
-    events: [...target.events, event],
+    events: boundedTurnEvents([...target.events, event]),
   };
   return {
     ...session,
@@ -1602,6 +1682,27 @@ function turnLiveUsageSince(
   return latest ? { total, latest } : undefined;
 }
 
+// `stats.tool_calls` counts one per executed tool action, excluding the
+// `task_finished` / `turn_finished` control actions. Each executed action
+// emits exactly one timestamped `core.action` `execution_start` topic, so the
+// count can also be attributed to a time window while the turn is still
+// running (or when the turn straddles the dashboard reset boundary).
+function turnToolCallsSince(turn: WebTurn, createdAtOrAfterMs?: number): number {
+  let count = 0;
+  for (const event of turn.events) {
+    if (createdAtOrAfterMs !== undefined && event.created_at_ms < createdAtOrAfterMs) continue;
+    if (event.source !== "core_topic") continue;
+    const topicEvent = event.payload as unknown as CoreTopicEvent;
+    if (topicEvent.topic?.name !== "core.action") continue;
+    const payload = topicEvent.payload as { event?: unknown; action?: unknown } | undefined;
+    if (!payload || payload.event !== "execution_start") continue;
+    const action = typeof payload.action === "string" ? payload.action : "";
+    if (!action || action === "task_finished" || action === "turn_finished") continue;
+    count += 1;
+  }
+  return count;
+}
+
 export function turnLiveUsage(turn: WebTurn):
   | {
       total: import("./protocol").UsageStats;
@@ -1745,8 +1846,26 @@ export function sessionRuntimeUsage(
     }
   };
 
+  const addLive = (turn: WebTurn, createdAtOrAfterMs?: number) => {
+    const live = turnLiveUsageSince(turn, createdAtOrAfterMs);
+    add(live?.total);
+    // Per-request model usage never carries tool calls; the timestamped
+    // action lifecycle events supply them for turns that are still running
+    // or that straddle the reset boundary.
+    const toolCalls = turnToolCallsSince(turn, createdAtOrAfterMs);
+    if (toolCalls > 0) add({ tool_calls: toolCalls });
+  };
+
   for (const turn of session.turns) {
-    if (resetAtMs !== undefined && turn.created_at_ms < resetAtMs) continue;
+    if (resetAtMs !== undefined && turn.created_at_ms < resetAtMs) {
+      // The turn began before the recording window. Whole-turn completion
+      // stats would drag pre-reset work back into the totals, so attribute
+      // only the timestamped observations at/after the reset: a turn that
+      // was running when the dashboard was cleared keeps adding token flow,
+      // LLM calls, tool calls and cache figures instead of staying at zero.
+      addLive(turn, resetAtMs);
+      continue;
+    }
     // Completed turns carry the authoritative whole-turn stats: per-request
     // model usage never tracks tool_calls, so the live feed alone would
     // always report zero tools. Live aggregation only bridges working turns.
@@ -1757,6 +1876,8 @@ export function sessionRuntimeUsage(
     const live = turnLiveUsageSince(turn, resetAtMs);
     if (live) {
       add(live.total);
+      const toolCalls = turnToolCallsSince(turn, resetAtMs);
+      if (toolCalls > 0) add({ tool_calls: toolCalls });
       continue;
     }
     add(turn.completion?.stats);
@@ -1822,10 +1943,17 @@ function sessionCacheRateUsage(
       left.createdAtMs - right.createdAtMs || left.eventId.localeCompare(right.eventId),
   );
   if (runtimeRestartAtMs !== undefined && usages.length > 0) usages.shift();
-  if (usages.length === 0) return undefined;
+  // The dashboard reset moves the recording window forward exactly like the
+  // speed/TTFT telemetry: keep only per-request observations at/after it.
+  const resetAtMs = session.telemetry_reset_at_ms ?? undefined;
+  const windowed =
+    resetAtMs === undefined
+      ? usages
+      : usages.filter((entry) => entry.createdAtMs >= resetAtMs);
+  if (windowed.length === 0) return undefined;
 
   const total: import("./protocol").UsageStats = {};
-  for (const entry of usages) {
+  for (const entry of windowed) {
     const usage = entry.usage;
     for (const field of USAGE_FIELDS) {
       const value = usage[field];
@@ -1930,6 +2058,32 @@ export function clearDecisionsForWorker(
  * between agents. This reducer is intentionally strict: an event can mutate
  * only the session named by the canonical core topic envelope.
  */
+/**
+ * Streaming preview frames are pure deltas after the first one: a frame that
+ * carries `text` becomes the new base, every later frame carries only
+ * `text_delta` plus the UTF-16 offset it continues from. Normalize here so all
+ * downstream consumers keep reading one cumulative `text`.
+ *
+ * Returns null when a delta does not continue the local copy (this client
+ * missed the base). The caller drops that frame rather than rendering a
+ * corrupted prefix; the next base frame, or the turn snapshot, resynchronizes.
+ */
+export function resolvePreviewDelta(
+  incoming: NonNullable<WebTurn["preview"]>,
+  previous: WebTurn["preview"] | undefined,
+): NonNullable<WebTurn["preview"]> | null {
+  const response = incoming.response;
+  if (!response) return incoming;
+  if (typeof response.text === "string") return incoming;
+  const delta = response.text_delta;
+  if (typeof delta !== "string") return null;
+  const previousResponse =
+    previous && previous.attempt === response.attempt ? previous.response : null;
+  const base = previousResponse?.text;
+  if (typeof base !== "string" || base.length !== response.text_base_len) return null;
+  return { ...incoming, response: { ...response, text: base + delta } };
+}
+
 export function applyCoreTopicToSession(
   session: Session,
   event: CoreTopicEvent,
@@ -1966,8 +2120,12 @@ export function applyCoreTopicToSession(
     if (turnIndex < 0) return session;
     const target = session.turns[turnIndex];
     if (preview.revision <= (target.preview?.revision ?? 0)) return session;
+    const resolved = resolvePreviewDelta(preview, target.preview);
+    // A delta that does not continue the local copy means frames were missed;
+    // the next snapshot frame resynchronizes instead of a corrupted prefix.
+    if (!resolved) return session;
     const turns = [...session.turns];
-    turns[turnIndex] = { ...target, preview };
+    turns[turnIndex] = { ...target, preview: resolved };
     return { ...session, turns };
   }
   const contextState = event.payload.context_state;
@@ -2464,6 +2622,37 @@ type ModelSystemRetryDisplay = Pick<
 
 function modelSystemRetryDisplay(error: string): ModelSystemRetryDisplay {
   const normalized = error.toLowerCase();
+  // Read the class Core wrote into the canonical error header first; the text
+  // fallbacks below only cover records written before the header existed.
+  const { class: errorClass } = parseModelError(error);
+  if (errorClass === "timeout") {
+    return {
+      kind: "response-timeout",
+      label: t("retry.responseTimeout"),
+      summary: t("retry.responseTimeoutSummary"),
+    };
+  }
+  if (errorClass === "rate_limited" || errorClass === "quota") {
+    return {
+      kind: "rate-limited",
+      label: t("retry.rateLimited"),
+      summary: t("retry.rateLimitedSummary"),
+    };
+  }
+  if (errorClass === "transport") {
+    return {
+      kind: "network-error",
+      label: t("retry.networkError"),
+      summary: t("retry.networkErrorSummary"),
+    };
+  }
+  if (errorClass === "overloaded" || errorClass === "server_error") {
+    return {
+      kind: "service-error",
+      label: t("retry.upstreamError"),
+      summary: t("retry.upstreamErrorSummary"),
+    };
+  }
   if (
     normalized.startsWith("model_timeout") ||
     normalized.includes("operation timed out") ||
@@ -2530,12 +2719,20 @@ export function activeModelRetryStatus(
   for (const event of turn.events) {
     if (event.source === "worker_activity") {
       const kind = event.payload.kind;
-      if (kind === "model_request" || kind === "model_response") {
+      if (kind === "model_response" || kind === "model_request_completed") {
+        // `model_request_completed` 只在请求成功（Ok）路径发射（带 ttft），
+        // 是「模型已正常返回」的最早信号；解析响应到达同理。两者都说明重试
+        // 等待已结束，必须立刻清掉胶囊——否则被压缩抑制的响应轮（不发光
+        // `model_response` 活动）会让错误胶囊一直挂到下一轮请求。
+        status = null;
+        continue;
+      }
+      if (kind === "model_request") {
         // A protocol-repair retry IS the following model request: keep the
         // repair status visible while that (often long) wait runs, and clear
         // it only when a response or a newer failure supersedes it. Transport
         // `model_retry` status still clears on the next request as before.
-        if (kind === "model_response" || status?.kind !== "retrying") {
+        if (status?.kind !== "retrying") {
           status = null;
         }
         continue;
@@ -2574,6 +2771,29 @@ export function activeModelRetryStatus(
 
     if (event.source !== "core_topic") continue;
     const topic = event.payload as unknown as CoreTopicEvent;
+    if (topic.topic?.name === "core.model.response") {
+      // 流式内容/最终答案开始到达：即使该轮解析响应被压缩抑制（不发光
+      // model_response 活动），这也是「模型已正常返回」的权威信号。
+      status = null;
+      continue;
+    }
+    if (topic.topic?.name === "core.model.preview") {
+      // 流式预览是「模型正在响应」的最早信号：thinking/responding 阶段、
+      // 首 token 计时、已计词或正文可见——重试与协议修复的等待此时都已
+      // 结束，胶囊必须立刻清掉（否则 thinking 先行的响应会挂着错误胶囊
+      // 直到整轮完成）。失败尝试的尾部预览也可能携带部分输出，但其后
+      // 的 model_retry 事件会按时间序重新立起胶囊。
+      const preview = topic.payload as Record<string, unknown>;
+      const previewResponse = preview.response as { text?: unknown } | undefined;
+      const responding =
+        preview.stream_phase === "thinking" ||
+        preview.stream_phase === "responding" ||
+        typeof preview.ttft_ms === "number" ||
+        (typeof preview.thinking_words === "number" && preview.thinking_words > 0) ||
+        (typeof previewResponse?.text === "string" && previewResponse.text.trim().length > 0);
+      if (responding) status = null;
+      continue;
+    }
     if (topic.topic?.name !== "core.model.repair") continue;
 
     const progress = retryProgress(topic.payload);
@@ -2636,9 +2856,12 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
       const toolMode =
         typeof kind?.mode === "string"
           ? kind.mode
-          : typeof input?.loop_cmd === "string"
+          : // Legacy polling record without a kind projection.
+            typeof input?.loop_cmd === "string"
             ? "poll"
-            : undefined;
+            : typeof input?.repeat === "number"
+              ? "repeat"
+              : undefined;
       const localShellAction =
         action === "run_bash" || action === "run_powershell";
       const command = localShellAction
@@ -2662,6 +2885,7 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
         self_tool: selfToolPresentation(action, redactedInput),
         readfile: readFilePresentation(action, redactedInput),
         run_bash_edit: runBashEditPresentation(action, redactedInput),
+        edits: fileEditsPresentation(payload.edits),
         timer: timerPresentation(action, redactedInput),
         mailbox: mailboxPresentation(action, redactedInput),
         tool_status: status,
@@ -2675,7 +2899,14 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
           Number.isFinite(payload.tool_output_bytes)
             ? payload.tool_output_bytes
             : undefined,
+        result_preview:
+          typeof payload.tool_output_preview === "string" &&
+          payload.tool_output_preview.trim().length > 0
+            ? payload.tool_output_preview
+            : undefined,
         timeout_ms: numericKindValue("timeout_ms"),
+        repeat: repeatPresentation(kind?.repeat ?? input?.repeat, input),
+        // Legacy polling records only.
         loop_timeout_ms: numericKindValue("loop_timeout_ms"),
         interval_ms: numericKindValue("interval_ms"),
         pid:
@@ -2860,9 +3091,48 @@ export function hasOnlyFreeTalkActivity(
   );
 }
 
+function repeatPresentation(
+  kindRepeat: unknown,
+  input: Record<string, unknown> | undefined,
+): import("./protocol").BashRepeatPresentation | undefined {
+  // Authoritative projection from the host kind payload.
+  if (kindRepeat && typeof kindRepeat === "object") {
+    const repeat = kindRepeat as Record<string, unknown>;
+    const maxAttempts = repeat.max_attempts;
+    const intervalMs = repeat.interval_ms;
+    if (typeof maxAttempts !== "number" || typeof intervalMs !== "number")
+      return undefined;
+    const until =
+      repeat.until && typeof repeat.until === "object"
+        ? (repeat.until as Record<string, unknown>)
+        : undefined;
+    return until
+      ? { max_attempts: maxAttempts, interval_ms: intervalMs, until }
+      : { max_attempts: maxAttempts, interval_ms: intervalMs };
+  }
+  // Fallback for records that only carry the raw model input.
+  if (
+    input &&
+    typeof input.repeat === "number" &&
+    typeof input.interval_ms === "number"
+  ) {
+    const until =
+      input.until && typeof input.until === "object"
+        ? (input.until as Record<string, unknown>)
+        : undefined;
+    return until
+      ? { max_attempts: input.repeat, interval_ms: input.interval_ms, until }
+      : { max_attempts: input.repeat, interval_ms: input.interval_ms };
+  }
+  return undefined;
+}
+
 export function toolActivityDisplayName(name: string, mode?: string) {
-  if ((name === "run_bash" || name === "run_powershell") && mode === "poll")
-    return "Poll";
+  if (
+    (name === "run_bash" || name === "run_powershell") &&
+    (mode === "repeat" || mode === "poll")
+  )
+    return "Repeat";
   return toolDisplayName(name);
 }
 
@@ -2872,6 +3142,7 @@ export function toolDisplayName(name: string) {
   if (name === "memmgr") return "MemMgr";
   if (name === "capmgr") return "CapMgr";
   if (name === "self_tool") return "Self Tool";
+  if (name === "timer_after" || name === "timer_every" || name === "timer_on" || name === "timer_cancel") return "Timer";
   return name;
 }
 
@@ -3014,4 +3285,39 @@ function formatDecisionDuration(milliseconds: number): string {
   const seconds = Math.max(0, Math.floor(milliseconds / 1000));
   if (seconds < 60) return `${seconds}s`;
   return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
+}
+
+// 按需拉取的 turns（Host 发送时刻的快照）到达时，流式输出可能已通过
+// turn_started/turn_updated 事件把更新的 live turn 投影到了 UI。命令响应与语义
+// 事件不是同一通道，顺序没有保证；整体替换会让正在阅读的流式内容"倒退"
+// （文本变短、状态回退）。以响应为基底，但 live turn（working / 取消中 / 活动中）
+// 保留客户端已收到的更新版本。非 live 的历史 turn 以 Host 响应为准。
+export function mergeLoadedSessionTurns(
+  session: Session,
+  loadedTurns: WebTurn[],
+): Session {
+  const liveIds = new Set<string>();
+  if (session.active_turn_id) liveIds.add(session.active_turn_id);
+  if (session.cancelling_turn_id) liveIds.add(session.cancelling_turn_id);
+  const keepTurns = new Map<string, WebTurn>();
+  for (const turn of session.turns) {
+    // Live: the client copy is ahead of the snapshot. Terminal: turn state is
+    // monotonic (same rule as upsertTurn) — a stale working copy from the
+    // snapshot must not reopen a turn the user already saw finish.
+    const terminal =
+      turn.state === "finished" || turn.state === "completed" || !!turn.completion;
+    if (terminal || turn.state === "working" || liveIds.has(turn.turn_id))
+      keepTurns.set(turn.turn_id, turn);
+  }
+  if (keepTurns.size === 0) {
+    return { ...session, turns: loadedTurns, turns_omitted: false };
+  }
+  const merged = loadedTurns.map((turn) => keepTurns.get(turn.turn_id) ?? turn);
+  const carried = new Set(loadedTurns.map((turn) => turn.turn_id));
+  // A live turn that started after the Host snapshot was taken is appended in
+  // its authoritative creation order (trimTurns in the caller bounds history).
+  for (const turn of keepTurns.values()) {
+    if (!carried.has(turn.turn_id)) merged.push(turn);
+  }
+  return { ...session, turns: trimTurns(merged), turns_omitted: false };
 }

@@ -6,7 +6,7 @@ use agent_core::{
     CoreTopic, CoreTopicEvent, LlmResponse, TurnOutcome, UsageStats, CORE_TOPIC_ACTION,
     CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE,
 };
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Condvar;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -349,6 +349,721 @@ fn worker_role_snapshots_survive_raw_history_reconstruction() {
         .and_then(|candidate| candidate.user_entries.first())
         .unwrap();
     assert_eq!(restored_entry.worker_roles, selected_roles);
+}
+
+#[test]
+fn turn_file_change_summary_folds_net_begin_to_end_change() {
+    // 净变化规则从浏览器搬到了 Host：这一轮改了哪些文件、最终是新建/修改/删除，
+    // 只由这一处决定。
+    let edit = |path: &str, op: &str, diff: Option<&str>, removed: u32| {
+        json!([{
+            "path": path,
+            "op": op,
+            "diff": diff,
+            "added_lines": if diff.is_some() { 1 } else { 0 },
+            "removed_lines": removed,
+            "truncated": false,
+            "skip_reason": if op == "skipped" { json!("binary") } else { Value::Null },
+            "size_bytes": if op == "skipped" { json!(4096) } else { Value::Null },
+        }])
+    };
+    let fold = |groups: &[Value]| {
+        let mut state = TurnFileChangeAccumulator::default();
+        for group in groups {
+            state.observe(group.as_array().unwrap());
+        }
+        state.summary()
+    };
+
+    // 同一个文件多次修改：保留末态 diff。
+    let first = fold(&[
+        edit("src/a.rs", "modified", Some("--- a\n+x\n"), 0),
+        edit("src/a.rs", "modified", Some("--- a\n+y\n"), 2),
+    ]);
+    assert_eq!(first.edits.len(), 1);
+    assert_eq!(first.edits[0].removed_lines, 2);
+    assert!(first.edits[0].diff.as_deref().unwrap().contains("+y"));
+
+    // 轮内新建后继续修改：最终仍算新建。
+    let created = fold(&[
+        edit("new.txt", "created", Some("--- /dev/null\n+x\n"), 0),
+        edit("new.txt", "modified", Some("--- a\n+y\n"), 0),
+    ]);
+    assert_eq!(created.edits[0].op, "created");
+    // 轮内新建后再被格式化：新建行数取整文件证据，而不是末次差异（否则一个
+    // 428 行的新文件会显示成 +9 −2）。
+    let created_then_formatted = fold(&[
+        json!([{
+            "path": "gen.rs",
+            "op": "created",
+            "diff": "--- /dev/null\n+++ b/gen.rs\n@@ -0,0 +1,2 @@\n+fn a() {}\n+fn b() {}\n",
+            "added_lines": 428,
+            "removed_lines": 0,
+            "truncated": false,
+            "skip_reason": Value::Null,
+            "size_bytes": 9123,
+        }]),
+        json!([{
+            "path": "gen.rs",
+            "op": "modified",
+            "diff": "--- a/gen.rs\n+++ b/gen.rs\n+a\n-b\n",
+            "added_lines": 9,
+            "removed_lines": 2,
+            "truncated": false,
+            "skip_reason": Value::Null,
+            "size_bytes": 9140,
+        }]),
+    ]);
+    assert_eq!(created_then_formatted.edits[0].op, "created");
+    assert_eq!(created_then_formatted.edits[0].added_lines, 428);
+    assert_eq!(created_then_formatted.edits[0].removed_lines, 0);
+    assert_eq!(created_then_formatted.edits[0].size_bytes, Some(9123));
+    assert!(created_then_formatted.edits[0]
+        .diff
+        .as_deref()
+        .unwrap()
+        .starts_with("--- /dev/null"));
+
+    // 轮内新建又删除：整轮边界上都不存在，不出现在总结里。
+    let vanished = fold(&[
+        edit("gone.txt", "created", Some("--- /dev/null\n+x\n"), 0),
+        edit("gone.txt", "deleted", None, 4),
+    ]);
+    assert!(vanished.edits.is_empty());
+
+    // 删除后重建：对使用者而言是一次修改。
+    let rebuilt = fold(&[
+        edit("b.txt", "modified", Some("--- a\n+x\n"), 0),
+        edit("b.txt", "deleted", None, 2),
+        edit("b.txt", "created", Some("--- /dev/null\n+y\n"), 0),
+    ]);
+    assert_eq!(rebuilt.edits[0].op, "modified");
+
+    // 非文本：op 仍是修改，类型作为标签，只保留路径/大小，没有 diff。
+    let binary = fold(&[json!([{
+        "path": "assets/logo.png",
+        "op": "modified",
+        "diff": null,
+        "added_lines": 0,
+        "removed_lines": 0,
+        "truncated": false,
+        "skip_reason": "binary",
+        "size_bytes": 4096,
+    }])]);
+    assert_eq!(binary.edits[0].op, "modified");
+    assert_eq!(binary.edits[0].skip_reason.as_deref(), Some("binary"));
+    assert_eq!(binary.edits[0].size_bytes, Some(4096));
+    assert!(binary.edits[0].diff.is_none());
+
+    // 旧记录里的 skipped 捕获（没有基线）不会再形成总结行。
+    let legacy_skipped = fold(&[edit("old.bin", "skipped", None, 0)]);
+    assert!(legacy_skipped.edits.is_empty());
+
+    // 先有文本 diff、后来只有一次无法对比的捕获：保留上一次的 diff。
+    let kept = fold(&[
+        edit("keep.txt", "modified", Some("--- a\n+x\n"), 0),
+        edit("keep.txt", "skipped", None, 0),
+    ]);
+    assert_eq!(kept.edits[0].op, "modified");
+    assert!(kept.edits[0].diff.is_some());
+
+    // 只捕获到「无变化」：不进总结，总结只列真正的改动。
+    let untouched = fold(&[edit("same.txt", "unchanged", None, 0)]);
+    assert!(untouched.edits.is_empty());
+
+    // 修改后再「无变化」：保留那次修改，不被 no-op 覆盖。
+    let modified_then_untouched = fold(&[
+        edit("edited.txt", "modified", Some("--- a\n+x\n"), 1),
+        edit("edited.txt", "unchanged", None, 0),
+    ]);
+    assert_eq!(modified_then_untouched.edits[0].op, "modified");
+    assert!(modified_then_untouched.edits[0].diff.is_some());
+
+    // 上限 128 个文件，其余计入 overflow。
+    let many: Vec<Value> = (0..130)
+        .map(|index| edit(&format!("f{index}.txt"), "modified", Some("--- a\n+x\n"), 0))
+        .collect();
+    let capped = fold(&many);
+    assert_eq!(capped.edits.len(), 128);
+    assert_eq!(capped.overflow_count, 2);
+}
+
+#[test]
+fn ledger_turn_edits_rows_replace_the_heuristic_fold() {
+    // `turn_edits` 出现（含空数组）即代表维护表的权威净结果：宿主整体替换，
+    // 不与启发式折叠叠加；后续只有 per-call edits 的事件也不能把折叠「复活」，
+    // 否则新建后又删除的文件会重新以「新建」出现在总结里。
+    let edit = |path: &str, op: &str| {
+        json!([{
+            "path": path,
+            "op": op,
+            "diff": Some("--- a\n+x\n"),
+            "added_lines": 1,
+            "removed_lines": 0,
+            "truncated": false,
+            "skip_reason": Value::Null,
+            "size_bytes": Value::Null,
+        }])
+    };
+    let mut state = TurnFileChangeAccumulator::default();
+    state.observe(edit("tmp/tree/src/main.rs", "created").as_array().unwrap());
+    assert_eq!(state.summary_if_any().unwrap().edits.len(), 1);
+
+    // 维护表事件：整树轮末已删除，净结果为空。
+    let payload = json!({
+        "topic": {"name": CORE_TOPIC_ACTION},
+        "payload": {"edits": [], "turn_edits": []},
+    });
+    let rows = action_event_turn_edits(&payload).unwrap();
+    assert!(rows.is_empty());
+    state.observe_net(&rows);
+    let summary = state.summary_if_any().unwrap();
+    assert!(summary.edits.is_empty());
+
+    // 之后只带 per-call edits 的收尾事件不再改变总结。
+    state.observe(edit("tmp/tree/src/main.rs", "modified").as_array().unwrap());
+    assert!(state.summary_if_any().unwrap().edits.is_empty());
+}
+
+#[test]
+fn ledger_turn_edits_rows_carry_net_ops_with_kind_tags() {
+    let payload = json!({
+        "topic": {"name": CORE_TOPIC_ACTION},
+        "payload": {
+            "turn_edits": [
+                {
+                    "path": "src/lib.rs",
+                    "op": "modified",
+                    "diff": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@\n+a\n",
+                    "added_lines": 1,
+                    "removed_lines": 0,
+                    "truncated": false,
+                    "skip_reason": Value::Null,
+                    "size_bytes": Value::Null,
+                },
+                {
+                    "path": "assets/logo.png",
+                    "op": "deleted",
+                    "diff": Value::Null,
+                    "added_lines": 0,
+                    "removed_lines": 0,
+                    "truncated": false,
+                    "skip_reason": "binary",
+                    "size_bytes": 4096,
+                },
+            ],
+        },
+    });
+    let rows = action_event_turn_edits(&payload).unwrap();
+    let summary = web_turn_file_changes_from_rows(&rows);
+    assert_eq!(summary.edits.len(), 2);
+    assert_eq!(summary.edits[0].op, "modified");
+    assert_eq!(summary.edits[1].op, "deleted");
+    assert_eq!(summary.edits[1].skip_reason.as_deref(), Some("binary"));
+    assert_eq!(summary.edits[1].size_bytes, Some(4096));
+
+    // 行数上限与折叠路径一致：128 行进总结，其余计 overflow。
+    let many: Vec<Value> = (0..130)
+        .map(|index| {
+            json!({
+                "path": format!("f{index}.txt"),
+                "op": "created",
+                "diff": Value::Null,
+                "added_lines": 0,
+                "removed_lines": 0,
+                "truncated": false,
+                "skip_reason": Value::Null,
+                "size_bytes": Value::Null,
+            })
+        })
+        .collect();
+    let capped = web_turn_file_changes_from_rows(&many);
+    assert_eq!(capped.edits.len(), 128);
+    assert_eq!(capped.overflow_count, 2);
+}
+
+#[test]
+fn action_event_turn_edits_accepts_action_and_final_model_response_topics() {
+    let missing = json!({"topic": {"name": CORE_TOPIC_ACTION}, "payload": {"edits": []}});
+    assert!(action_event_turn_edits(&missing).is_none());
+    let wrong_topic = json!({
+        "topic": {"name": CORE_TOPIC_MODEL_REPAIR},
+        "payload": {"turn_edits": []},
+    });
+    assert!(action_event_turn_edits(&wrong_topic).is_none());
+    let action = json!({
+        "topic": {"name": CORE_TOPIC_ACTION},
+        "payload": {"turn_edits": []},
+    });
+    assert!(action_event_turn_edits(&action).unwrap().is_empty());
+    let final_response = json!({
+        "topic": {"name": CORE_TOPIC_MODEL_RESPONSE},
+        "payload": {"turn_edits": []},
+    });
+    assert!(action_event_turn_edits(&final_response).unwrap().is_empty());
+}
+
+#[test]
+fn net_metadata_rows_borrow_the_per_call_diff_evidence() {
+    let mut state = TurnFileChangeAccumulator::default();
+    state.observe(
+        json!([{
+            "path": "src/main.rs",
+            "op": "modified",
+            "diff": "--- a/src/main.rs\n+++ b/src/main.rs\n-old\n+new\n",
+            "added_lines": 1,
+            "removed_lines": 1,
+            "truncated": false,
+            "skip_reason": Value::Null,
+            "size_bytes": 12,
+        }])
+        .as_array()
+        .unwrap(),
+    );
+    state.observe_net(&[json!({
+        "path": "src/main.rs",
+        "op": "modified",
+        "diff": Value::Null,
+        "added_lines": 1,
+        "removed_lines": 1,
+        "truncated": false,
+        "skip_reason": Value::Null,
+        "size_bytes": 12,
+    })]);
+    let summary = state.summary_if_any().unwrap();
+    assert_eq!(summary.edits.len(), 1);
+    assert!(summary.edits[0]
+        .diff
+        .as_deref()
+        .is_some_and(|diff| diff.contains("+new")));
+}
+
+#[test]
+fn final_model_response_turn_edits_ship_the_net_diff_once() {
+    let mut state = TurnFileChangeAccumulator::default();
+    state.observe(
+        json!([{
+            "path": "src/lib.rs",
+            "op": "modified",
+            "diff": "last-hop-only",
+            "added_lines": 1,
+            "removed_lines": 0,
+            "truncated": false,
+            "skip_reason": Value::Null,
+            "size_bytes": 10,
+        }])
+        .as_array()
+        .unwrap(),
+    );
+    let payload = json!({
+        "topic": {"name": CORE_TOPIC_MODEL_RESPONSE},
+        "payload": {"turn_edits": [{
+            "path": "src/lib.rs",
+            "op": "modified",
+            "diff": "full-baseline-to-final",
+            "added_lines": 3,
+            "removed_lines": 2,
+            "truncated": false,
+            "skip_reason": Value::Null,
+            "size_bytes": 10,
+        }]},
+    });
+    let rows = action_event_turn_edits(&payload).unwrap();
+    state.observe_net(&rows);
+    let summary = state.summary_if_any().unwrap();
+    assert_eq!(
+        summary.edits[0].diff.as_deref(),
+        Some("full-baseline-to-final")
+    );
+    assert_eq!(
+        (summary.edits[0].added_lines, summary.edits[0].removed_lines),
+        (3, 2)
+    );
+}
+
+#[test]
+fn snapshot_trimming_keeps_the_turn_file_change_summary() {
+    // 终态 turn 的快照只保留最新 40 个事件；「本轮文件修改」是 turn 自己的投影，
+    // 不在事件窗口里推导，所以截断不能改变它列出的文件。
+    let action_event = |index: usize, path: Option<&str>| WebTurnEvent {
+        event_id: format!("event_{index}"),
+        source: "core_topic".to_string(),
+        payload: json!({
+            "payload": match path {
+                Some(path) => json!({
+                    "action": "run_bash",
+                    "edits": [{
+                        "path": path,
+                        "op": "modified",
+                        "diff": "--- a/file\n+++ b/file\n",
+                        "added_lines": 1,
+                        "removed_lines": 0,
+                        "truncated": false,
+                        "skip_reason": null,
+                        "size_bytes": 12,
+                    }],
+                }),
+                None => json!({ "action": "run_bash" }),
+            },
+            "topic": { "name": "core.action", "attributes": {} },
+        }),
+        created_at_ms: index as u128,
+        timeline_seq: None,
+    };
+    let mut events: Vec<WebTurnEvent> = (0..5)
+        .map(|index| action_event(index, Some(&format!("src/{index}.rs"))))
+        .collect();
+    events.extend((5..60).map(|index| action_event(index, None)));
+    let mut state = TurnFileChangeAccumulator::default();
+    for event in &events {
+        state.observe(&action_event_edits(&event.payload));
+    }
+    let turn = WebTurn {
+        preview: None,
+        turn_id: "turn_long".to_string(),
+        state: "completed".to_string(),
+        created_at_ms: 1,
+        interrupted_at_ms: None,
+        user_entries: Vec::new(),
+        events,
+        final_answer: None,
+        completion: None,
+        events_slimmed: false,
+        history_event_count: 0,
+        file_changes: state.summary_if_any(),
+        file_change_state: state,
+    };
+
+    let slim = slim_restored_turn_for_snapshot(&turn);
+
+    assert_eq!(slim.events.len(), 40);
+    let summary = slim
+        .file_changes
+        .expect("the turn file-change summary must survive the snapshot trim");
+    assert_eq!(summary.edits.len(), 5);
+    assert_eq!(summary.edits[4].path, "src/4.rs");
+}
+
+#[test]
+fn snapshot_transport_trim_keeps_duplicated_ledger_and_huge_diffs_out_of_hello() {
+    // 首屏 hello 帧只用于渲染：`turn_edits` 已经被折叠进 turn 的
+    // `file_changes`，打包产物/JSON 转储的整份 diff 也只会显示成静态摘要行。
+    // 两者都必须在快照投影里裁掉，而内存里的实时 turn 必须原样保留。
+    let ledger_row = json!({
+        "path": "src/lib.rs",
+        "op": "modified",
+        "diff": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-let a = 1;\n+let a = 2;\n",
+    });
+    let action_payload = json!({
+        "context_id": "context_1",
+        "payload": {
+            "action": "run_bash",
+            "turn_edits": [ledger_row.clone()],
+        },
+        "topic": { "name": "core.action", "attributes": { "name": "run_bash" } },
+    });
+    let oversized = "x".repeat(SNAPSHOT_FILE_CHANGE_DIFF_BYTES + 1);
+    let small_diff = "--- a/small.rs\n+++ b/small.rs\n@@ -1 +1 @@\n-1\n+2\n".to_string();
+    let file_changes = WebTurnFileChanges {
+        edits: vec![
+            WebTurnFileChange {
+                path: "dist/bundle.js".to_string(),
+                op: "modified".to_string(),
+                diff: Some(oversized.clone()),
+                added_lines: 1,
+                removed_lines: 0,
+                truncated: false,
+                skip_reason: None,
+                size_bytes: None,
+            },
+            WebTurnFileChange {
+                path: "src/small.rs".to_string(),
+                op: "modified".to_string(),
+                diff: Some(small_diff.clone()),
+                added_lines: 1,
+                removed_lines: 1,
+                truncated: false,
+                skip_reason: None,
+                size_bytes: None,
+            },
+        ],
+        overflow_count: 0,
+    };
+    let live_turn = WebTurn {
+        preview: None,
+        turn_id: "turn_live".to_string(),
+        state: "working".to_string(),
+        created_at_ms: 1,
+        interrupted_at_ms: None,
+        user_entries: Vec::new(),
+        events: vec![WebTurnEvent {
+            event_id: "event_1".to_string(),
+            source: "core_topic".to_string(),
+            payload: action_payload.clone(),
+            created_at_ms: 1,
+            timeline_seq: Some(1),
+        }],
+        final_answer: None,
+        completion: None,
+        events_slimmed: false,
+        history_event_count: 0,
+        file_changes: Some(file_changes),
+        file_change_state: TurnFileChangeAccumulator::default(),
+    };
+    let state = routing_test_state();
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut("session_a").unwrap();
+        session.state = "working".to_string();
+        session.active_turn_id = Some("turn_live".to_string());
+        session.turns = vec![live_turn];
+    }
+
+    let snapshot = snapshot_for(&state, TEST_PORT);
+    let shipped = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.session_id == "session_a")
+        .and_then(|session| session.turns.first())
+        .expect("the live turn must be part of the snapshot");
+    assert!(
+        shipped.events[0].payload["payload"]
+            .get("turn_edits")
+            .is_none(),
+        "the folded ledger rows must not be duplicated into the hello frame"
+    );
+    let edits = &shipped
+        .file_changes
+        .as_ref()
+        .expect("the file-change summary stays a projection of its own")
+        .edits;
+    assert_eq!(edits.len(), 2);
+    assert!(
+        edits[0].diff.is_none(),
+        "an oversized diff ships as metadata"
+    );
+    assert!(
+        edits[0].truncated,
+        "the client renders its static summary row"
+    );
+    assert_eq!(edits[1].diff.as_deref(), Some(small_diff.as_str()));
+    assert!(!edits[1].truncated);
+
+    // Live delivery and every later snapshot build again start from the full
+    // in-memory turn: the trim belongs to the projection, not the session.
+    let memory = state.sessions.lock().unwrap();
+    let turn = &memory.get("session_a").unwrap().turns[0];
+    assert_eq!(
+        turn.events[0].payload["payload"]["turn_edits"],
+        json!([ledger_row])
+    );
+    let memory_edits = &turn.file_changes.as_ref().unwrap().edits;
+    assert_eq!(memory_edits[0].diff.as_deref(), Some(oversized.as_str()));
+    assert!(!memory_edits[0].truncated);
+}
+
+#[test]
+fn restored_long_turns_keep_every_file_in_the_turn_summary() {
+    // 用户反馈：重启后「本轮文件修改」只剩最后一个文件。恢复时先在完整历史上折叠出
+    // turn 级总结，再裁剪事件窗口，所以窗口变短不会让早改过的文件消失；非文本修改
+    // 只保留路径/op/大小这组元信息，不带 diff。
+    let event_record = |index: i64, edits: Option<Value>| {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "payload".to_string(),
+            json!({
+                "context_id": "context_1",
+                "payload": match edits {
+                    Some(edits) => json!({ "action": "run_bash", "edits": edits }),
+                    None => json!({ "action": "run_bash" }),
+                },
+                "topic": { "name": "core.action", "attributes": {} },
+            }),
+        );
+        ChatHistoryRecord::Event {
+            role: ChatHistoryRole::System,
+            turn_id: "turn_long".to_string(),
+            created_at_ms: index,
+            kind: ChatHistoryEventKind::Action,
+            content: "core.action".to_string(),
+            extra,
+        }
+    };
+    let text_edit = |path: &str| {
+        json!([{
+            "path": path,
+            "op": "modified",
+            "diff": "--- a/file\n+++ b/file\n",
+            "added_lines": 1,
+            "removed_lines": 0,
+            "truncated": false,
+            "skip_reason": null,
+            "size_bytes": 10,
+        }])
+    };
+    let mut records = vec![ChatHistoryRecord::Message {
+        role: ChatHistoryRole::User,
+        turn_id: "turn_long".to_string(),
+        created_at_ms: 0,
+        kind: Some("task".to_string()),
+        command_id: None,
+        delivery_state: None,
+        content: "edit many files".to_string(),
+    }];
+    let edited_paths = [
+        "src/first.rs",
+        "src/second.rs",
+        "src/third.rs",
+        "src/fourth.rs",
+        "src/fifth.rs",
+    ];
+    for (offset, path) in edited_paths.iter().enumerate() {
+        records.push(event_record(1 + offset as i64, Some(text_edit(path))));
+    }
+    // 二进制修改：op 仍是「修改」，只有类型标签与元信息，没有 diff。
+    records.push(event_record(
+        6,
+        Some(json!([{
+            "path": "assets/logo.png",
+            "op": "modified",
+            "diff": null,
+            "added_lines": 0,
+            "removed_lines": 0,
+            "truncated": false,
+            "skip_reason": "binary",
+            "size_bytes": 4096,
+        }])),
+    ));
+    // 长轮次：再堆 90 条不带修改的事件，事件窗口只剩最新的 40 条。
+    records.extend((7..97).map(|index| event_record(index, None)));
+
+    let turns = restored_turns_from_history_records(&records);
+
+    assert_eq!(turns[0].events.len(), 40, "event window stays bounded");
+    let summary = turns[0]
+        .file_changes
+        .as_ref()
+        .expect("restored turn must carry its file-change summary");
+    let paths: Vec<&str> = summary
+        .edits
+        .iter()
+        .map(|edit| edit.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "src/first.rs",
+            "src/second.rs",
+            "src/third.rs",
+            "src/fourth.rs",
+            "src/fifth.rs",
+            "assets/logo.png",
+        ]
+    );
+    assert_eq!(summary.overflow_count, 0);
+    let text = &summary.edits[0];
+    assert_eq!(text.op, "modified");
+    assert!(text
+        .diff
+        .as_deref()
+        .is_some_and(|diff| diff.contains("+++ b/file")));
+    let binary = &summary.edits[5];
+    assert_eq!(binary.op, "modified");
+    assert_eq!(binary.skip_reason.as_deref(), Some("binary"));
+    assert_eq!(binary.size_bytes, Some(4096));
+    assert!(binary.diff.is_none(), "non-text edits keep no diff");
+}
+
+#[test]
+fn restored_action_events_keep_the_file_edit_evidence() {
+    // 用户反馈：重启（或刷新）后「本轮文件修改」总结卡整块消失，只剩折叠的
+    // Thought/Action。恢复路径把 core.action 精简成白名单字段，edits（文件修改证据
+    // 的唯一来源）被丢掉了。文件名、op、行数、diff 都必须跟着恢复，超长 diff 按
+    // 恢复预算裁剪并标记 truncated。
+    let long_diff = format!(
+        "--- a/src/main.rs\n+++ b/src/main.rs\n{}",
+        "+added line\n".repeat(2000)
+    );
+    let payload = json!({
+        "context_id": "context_1",
+        "payload": {
+            "action": "run_bash",
+            "action_id": "call_1",
+            "event": "finish",
+            "status": "completed",
+            "edits": [
+                {
+                    "path": "src/main.rs",
+                    "op": "modified",
+                    "diff": long_diff,
+                    "added_lines": 2000,
+                    "removed_lines": 0,
+                    "truncated": false,
+                    "skip_reason": null,
+                    "size_bytes": 40960,
+                },
+                {
+                    "path": "src/other.rs",
+                    "op": "created",
+                    "diff": "--- /dev/null\n+++ b/src/other.rs\n",
+                    "added_lines": 2,
+                    "removed_lines": 0,
+                    "truncated": false,
+                    "skip_reason": null,
+                    "size_bytes": 20,
+                }
+            ],
+        },
+        "topic": { "name": "core.action", "attributes": {} },
+    });
+    let mut extra = BTreeMap::new();
+    extra.insert("payload".to_string(), payload);
+    let records = vec![
+        ChatHistoryRecord::Message {
+            role: ChatHistoryRole::User,
+            turn_id: "turn_edits".to_string(),
+            created_at_ms: 10,
+            kind: Some("task".to_string()),
+            command_id: None,
+            delivery_state: None,
+            content: "edit files".to_string(),
+        },
+        ChatHistoryRecord::Event {
+            role: ChatHistoryRole::System,
+            turn_id: "turn_edits".to_string(),
+            created_at_ms: 11,
+            kind: ChatHistoryEventKind::Action,
+            content: "core.action".to_string(),
+            extra,
+        },
+    ];
+
+    let turns = restored_turns_from_history_records(&records);
+    let entries = turns[0]
+        .events
+        .iter()
+        .find_map(|event| {
+            event
+                .payload
+                .get("payload")
+                .and_then(|inner| inner.get("edits"))
+        })
+        .and_then(Value::as_array)
+        .expect("restored action event must keep the file edit evidence");
+
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1]["path"], "src/other.rs");
+    assert_eq!(entries[1]["op"], "created");
+    assert_eq!(entries[1]["added_lines"], 2);
+    assert_eq!(entries[1]["size_bytes"], 20);
+    let diff = entries[0]["diff"].as_str().unwrap();
+    assert!(
+        diff.len() <= 8 * 1024 + 64,
+        "restored diff must stay bounded, got {} bytes",
+        diff.len()
+    );
+    assert!(diff.ends_with("[truncated]"));
+    assert_eq!(entries[0]["truncated"], true);
 }
 
 #[test]
@@ -834,6 +1549,7 @@ fn corrupt_session_index_record_is_backed_up_while_valid_sessions_remain_usable(
             .to_string(),
         group_id: None,
         ordinal: 0,
+        work_instruction_selected_files: None,
     };
     let valid_line = serde_json::to_string(&valid).unwrap();
     let original = format!("{valid_line}\nnot-json\n");
@@ -1563,6 +2279,10 @@ fn restored_interrupted_session_marks_every_unfinished_turn() {
             final_answer: None,
             completion: None,
             events_slimmed: false,
+            history_event_count: 0,
+
+            file_changes: None,
+            file_change_state: TurnFileChangeAccumulator::default(),
         },
         WebTurn {
             preview: None,
@@ -1575,6 +2295,10 @@ fn restored_interrupted_session_marks_every_unfinished_turn() {
             final_answer: None,
             completion: None,
             events_slimmed: false,
+            history_event_count: 0,
+
+            file_changes: None,
+            file_change_state: TurnFileChangeAccumulator::default(),
         },
     ];
 
@@ -1602,6 +2326,10 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         final_answer: None,
         completion: Some(json!({"stop_reason": "model_error"})),
         events_slimmed: false,
+        history_event_count: 0,
+
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
     };
     let unfinished = WebTurn {
         preview: None,
@@ -1614,6 +2342,10 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         final_answer: None,
         completion: None,
         events_slimmed: false,
+        history_event_count: 0,
+
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
     };
     let mut turns = vec![unfinished, terminal];
 
@@ -1633,6 +2365,10 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         final_answer: None,
         completion: None,
         events_slimmed: false,
+        history_event_count: 0,
+
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
     }];
     mark_restored_interrupted_turn(
         &mut ready_turns,
@@ -1708,11 +2444,219 @@ fn interrupted_session_persists_without_an_active_or_pending_turn() {
         final_answer: None,
         completion: None,
         events_slimmed: false,
+        history_event_count: 0,
+
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
     });
 
     let stored = stored_session_from_web_session(&state, &session);
     assert_eq!(stored.state, StoredSessionState::Interrupted);
     assert_eq!(stored.last_turn_id.as_deref(), Some("interrupted_turn"));
+}
+
+#[test]
+fn web_turn_submit_revives_a_stopped_primary_worker_in_place() {
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "revive-stopped");
+    let (old_worker_id, old_context_id) = {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&session_id];
+        (
+            session.primary_worker_id.clone(),
+            session.active_context_id.clone(),
+        )
+    };
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&session_id).unwrap();
+        // The revived worker gets a fresh default HTTP model client. Keep it
+        // local and fail-fast so this test exercises admission, not networking.
+        session.runtime.settings.config.base_url = "http://127.0.0.1:9".to_string();
+    }
+
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("stop-before-revive"),
+        ClientCommand::SessionStop {
+            session_id: session_id.clone(),
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    while state
+        .manager
+        .lock()
+        .unwrap()
+        .statuses()
+        .iter()
+        .any(|status| status.state == CoreSessionWorkerLifecycleState::Running)
+    {
+        assert!(started.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let event = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("submit-after-revive"),
+        ClientCommand::TurnSubmit {
+            session_id: session_id.clone(),
+            text: "continue after stop".to_string(),
+            attachment_ids: None,
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap()
+    .expect("turn submit must return the authoritative turn");
+    let WireEvent::TurnUpdated {
+        session_id: event_session_id,
+        turn,
+    } = event
+    else {
+        panic!("turn submit must publish TurnUpdated");
+    };
+    assert_eq!(event_session_id, session_id);
+    assert_eq!(turn.state, "pending");
+    assert_eq!(turn.user_entries[0].text, "continue after stop");
+
+    let sessions = state.sessions.lock().unwrap();
+    let session = &sessions[&session_id];
+    assert_eq!(session.workers.len(), 1);
+    assert_ne!(session.primary_worker_id, old_worker_id);
+    assert_eq!(session.contexts.len(), 1);
+    assert_eq!(session.contexts[0].context_id, old_context_id);
+    assert_eq!(
+        session.contexts[0].worker_ids,
+        vec![session.primary_worker_id.clone()]
+    );
+    assert_eq!(session.active_context_id, old_context_id);
+    assert!(matches!(session.state.as_str(), "ready" | "working"));
+    drop(sessions);
+
+    let manager = std::mem::take(&mut *state.manager.lock().unwrap());
+    manager.shutdown_all().unwrap();
+}
+
+#[test]
+fn stopped_session_revival_restores_the_saved_dynamic_context() {
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "revive-with-context");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&session_id).unwrap();
+        session.runtime.settings.config.base_url = "http://127.0.0.1:9".to_string();
+    }
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("stop-with-context"),
+        ClientCommand::SessionStop {
+            session_id: session_id.clone(),
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    while state
+        .manager
+        .lock()
+        .unwrap()
+        .statuses()
+        .iter()
+        .any(|status| status.state == CoreSessionWorkerLifecycleState::Running)
+    {
+        assert!(started.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let snapshot = agent_core::DynamicContextSnapshot {
+        deltas: Vec::new(),
+        native_exchanges: Vec::new(),
+        last_observed_prompt_tokens: 4321,
+        active_memo: Some("snapshot memo".to_string()),
+        pending_forcible_memo_note: None,
+        pending_interrupted_memo_note: None,
+        active_timers: Vec::new(),
+    };
+    write_prompt_context_snapshot(&state, &session_id, &snapshot).unwrap();
+    let path = current_session_store(&state)
+        .unwrap()
+        .prompt_context_path_for_session(&session_id);
+    assert!(path.exists());
+
+    let event = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("submit-with-context"),
+        ClientCommand::TurnSubmit {
+            session_id: session_id.clone(),
+            text: "resume with context".to_string(),
+            attachment_ids: None,
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap()
+    .expect("turn submit must revive the worker");
+    assert!(matches!(event, WireEvent::TurnUpdated { .. }));
+
+    let sessions = state.sessions.lock().unwrap();
+    let session = &sessions[&session_id];
+    assert_eq!(session.restored_context_prompt_tokens, Some(4321));
+    assert_eq!(session.active_memo.as_deref(), Some("snapshot memo"));
+    assert!(!path.exists());
+    drop(sessions);
+
+    let manager = std::mem::take(&mut *state.manager.lock().unwrap());
+    manager.shutdown_all().unwrap();
+}
+
+#[test]
+fn runtime_shutdown_preserves_a_stopped_sessions_context_snapshot() {
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "snapshot-preserved");
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("stop-for-snapshot"),
+        ClientCommand::SessionStop {
+            session_id: session_id.clone(),
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    while state
+        .manager
+        .lock()
+        .unwrap()
+        .statuses()
+        .iter()
+        .any(|status| status.state == CoreSessionWorkerLifecycleState::Running)
+    {
+        assert!(started.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let path = current_session_store(&state)
+        .unwrap()
+        .prompt_context_path_for_session(&session_id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"last stop snapshot").unwrap();
+    {
+        let manager = state.manager.lock().unwrap();
+        persist_prompt_context_snapshots(&state, &manager).unwrap();
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"last stop snapshot");
+    std::fs::remove_file(&path).unwrap();
+
+    let manager = std::mem::take(&mut *state.manager.lock().unwrap());
+    manager.shutdown_all().unwrap();
 }
 
 #[test]
@@ -1739,6 +2683,10 @@ fn stale_turn_started_without_command_id_cannot_revive_an_interrupted_session() 
             final_answer: None,
             completion: None,
             events_slimmed: false,
+            history_event_count: 0,
+
+            file_changes: None,
+            file_change_state: TurnFileChangeAccumulator::default(),
         });
     }
 
@@ -1810,6 +2758,10 @@ fn stale_turn_started_cannot_revive_an_interrupted_turn_but_new_pending_turn_can
             final_answer: None,
             completion: None,
             events_slimmed: false,
+            history_event_count: 0,
+
+            file_changes: None,
+            file_change_state: TurnFileChangeAccumulator::default(),
         });
     }
 
@@ -2444,6 +3396,55 @@ fn parses_basic_web_launch_options() {
     let debug = WebLaunchOptions::parse(&["--debug".to_string(), "--no-open".to_string()]).unwrap();
     assert!(debug.debug);
     assert!(!debug.open_browser);
+}
+
+#[test]
+fn parses_space_option_with_equals_form() {
+    let options = WebLaunchOptions::parse(&["--space=/tmp/timem-equals".to_string()]).unwrap();
+    assert_eq!(options.space.as_deref(), Some("/tmp/timem-equals"));
+}
+
+#[test]
+fn preflight_classifies_help_version_and_run_without_eager_value_validation() {
+    assert_eq!(
+        preflight_web_args(&["--help".to_string()]).unwrap(),
+        WebPreflight::Help
+    );
+    assert_eq!(
+        preflight_web_args(&["-V".to_string()]).unwrap(),
+        WebPreflight::Version
+    );
+    assert_eq!(
+        preflight_web_args(&["--public".to_string()]).unwrap(),
+        WebPreflight::Run
+    );
+    // Port range is checked after diagnostics are installed so a startup
+    // configuration failure can still be recorded.
+    assert_eq!(
+        preflight_web_args(&["--port".to_string(), "1".to_string()]).unwrap(),
+        WebPreflight::Run
+    );
+    assert!(WebLaunchOptions::parse(&["--port".to_string(), "1".to_string()]).is_err());
+}
+
+#[test]
+fn preflight_rejects_usage_errors_before_memory_side_effects() {
+    assert_eq!(
+        preflight_web_args(&["--space".to_string()]).unwrap_err(),
+        "missing_value:--space"
+    );
+    assert_eq!(
+        preflight_web_args(&["--bogus".to_string()]).unwrap_err(),
+        "unknown_option:--bogus"
+    );
+    for args in [
+        vec!["--data-dir".to_string(), "/tmp/x".to_string()],
+        vec!["--data-dir=/tmp/x".to_string()],
+    ] {
+        assert!(preflight_web_args(&args)
+            .unwrap_err()
+            .contains("unsupported_option:--data-dir"));
+    }
 }
 
 #[test]
@@ -3959,6 +4960,7 @@ fn workspace_snapshot_deduplicates_registered_current_directory() {
             },
             bash_approval_mode: BashApprovalMode::Ask,
             work_instruction_mode: WorkInstructionLoadMode::Off,
+            include_reasoning_in_context: true,
             max_rounds: agent_core::UNLIMITED_ROUND_BUDGET,
         })),
         data_dir: PathBuf::from("/tmp/data"),
@@ -4454,6 +5456,10 @@ fn session_runtime_update_is_allowed_during_an_active_turn() {
             final_answer: None,
             completion: None,
             events_slimmed: false,
+            history_event_count: 0,
+
+            file_changes: None,
+            file_change_state: TurnFileChangeAccumulator::default(),
         });
     }
 
@@ -4519,6 +5525,10 @@ fn session_api_key_update_is_rejected_during_an_active_turn() {
         final_answer: None,
         completion: None,
         events_slimmed: false,
+        history_event_count: 0,
+
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
     });
     drop(sessions);
     let error = update_session_api_key(&state, "session_a", "new-secret".to_string()).unwrap_err();
@@ -4778,6 +5788,7 @@ fn missing_workspace_session_restores_with_silent_fallback_without_losing_metada
             raw_chat_history_path: history_path.display().to_string(),
             group_id: None,
             ordinal: 0,
+            work_instruction_selected_files: None,
         })
         .unwrap();
 
@@ -6058,6 +7069,148 @@ fn runtime_restart_preserves_never_dispatched_queue_items_in_message_queue() {
         .any(|record| matches!(record, ChatHistoryRecord::Message { role: ChatHistoryRole::User, kind: Some(kind), .. } if kind == "queued_interrupted")));
 }
 
+// 回归（用户反馈：收藏的回答点击跳不过去——会话 285MB，收藏的 Turn 之后还有
+// 9 万条记录）：Host 恢复只装载最近 SESSION_HISTORY_PAGE_LIMIT 个 turn，
+// `session_turns_load` 返回的也是这批，目标 Turn 永远不在其中；而「加载更早」
+// 只能从尾部按游标翻页，到不了几天前的 Turn。`session_turn_locate` 用索引直接
+// 定位目标 Turn，返回以它结尾的一页（与 history_page 同形，客户端走同一条
+// prepend 合并路径）。与 SessionTurnsLoad 一样：结果必须 direct 投递，且
+// WebUI 不带 command_id，两条路径都要覆盖。
+#[test]
+fn session_turn_locate_loads_one_page_ending_at_the_requested_turn_directly() {
+    let command = |turn_id: &str| ClientCommand::SessionTurnLocate {
+        session_id: "session_a".to_string(),
+        turn_id: turn_id.to_string(),
+    };
+    assert!(command("turn_100").result_is_direct());
+    assert!(!command("turn_100").result_is_sensitive());
+
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let store = current_session_store(&state).unwrap();
+    for index in 0..450 {
+        store
+            .append_history_record(
+                session_id,
+                &ChatHistoryRecord::Message {
+                    role: ChatHistoryRole::User,
+                    turn_id: format!("turn_{index}"),
+                    created_at_ms: index,
+                    kind: None,
+                    command_id: None,
+                    delivery_state: None,
+                    content: format!("line {index}"),
+                },
+            )
+            .unwrap();
+    }
+
+    // Correlated request: result rides on the completion event plus a Committed ack.
+    let command_id = "session_turn_locate_correlated";
+    assert!(reserve_command_dedup(&state, command_id).unwrap().is_none());
+    let correlated = execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: Some(command_id.to_string()),
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: command("turn_100"),
+        },
+    );
+    assert!(matches!(
+        correlated.ack,
+        Some(WireEvent::CommandAck {
+            status: CommandAckStatus::Committed,
+            ..
+        })
+    ));
+    let Some(WireEvent::SessionTurnLocated {
+        session_id: located_session,
+        turn_id: located_turn,
+        found,
+        records,
+        before_cursor,
+        has_more,
+    }) = correlated.event
+    else {
+        panic!("session_turn_locate must deliver its result directly");
+    };
+    assert_eq!(located_session, session_id);
+    assert_eq!(located_turn, "turn_100");
+    assert!(found);
+    // STORED_HISTORY_PAGE_SIZE turns ending at the requested one — far older
+    // than anything the restored window (30 turns) or a tail page could reach.
+    let turn_ids = records
+        .iter()
+        .map(ChatHistoryRecord::turn_id)
+        .collect::<Vec<_>>();
+    assert_eq!(turn_ids.len(), 50);
+    assert_eq!(turn_ids.first(), Some(&"turn_51"));
+    assert_eq!(turn_ids.last(), Some(&"turn_100"));
+    assert_eq!(before_cursor.as_deref(), Some("51"));
+    assert!(has_more);
+
+    // Uncorrelated request (exactly what the WebUI sends): no ack, payload
+    // still delivered.
+    let uncorrelated = execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: None,
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: command("turn_7"),
+        },
+    );
+    assert!(uncorrelated.ack.is_none());
+    let Some(WireEvent::SessionTurnLocated {
+        turn_id: located_turn,
+        records,
+        before_cursor,
+        has_more,
+        ..
+    }) = uncorrelated.event
+    else {
+        panic!("uncorrelated session_turn_locate must still deliver its result");
+    };
+    assert_eq!(located_turn, "turn_7");
+    let turn_ids = records
+        .iter()
+        .map(ChatHistoryRecord::turn_id)
+        .collect::<Vec<_>>();
+    assert_eq!(turn_ids.first(), Some(&"turn_0"));
+    assert_eq!(turn_ids.last(), Some(&"turn_7"));
+    // Nothing before turn_0: the client must not think an older page exists.
+    assert!(before_cursor.is_none());
+    assert!(!has_more);
+
+    // A favorite can point at deleted/rotated content: report a miss instead
+    // of an empty page so the client drops the jump instead of merging nothing.
+    let missing = handle_command(&state, TEST_PORT, command("turn_missing"))
+        .unwrap()
+        .unwrap();
+    let WireEvent::SessionTurnLocated {
+        turn_id: located_turn,
+        found,
+        records,
+        has_more,
+        ..
+    } = missing
+    else {
+        panic!("expected session turn located");
+    };
+    // The requested id is echoed so the client can match the miss.
+    assert_eq!(located_turn, "turn_missing");
+    assert!(!found);
+    assert!(records.is_empty());
+    assert!(!has_more);
+}
+
 #[test]
 fn history_page_command_loads_older_records_by_cursor() {
     let state = routing_test_state();
@@ -6740,11 +7893,11 @@ fn context_compress_threshold_is_authoritative_mem_persistent_and_validated() {
 }
 
 #[test]
-fn restore_prompt_context_on_startup_defaults_off_and_persists_via_command() {
+fn restore_prompt_context_on_startup_defaults_on_and_persists_via_command() {
     let state = routing_test_state();
-    // The default must be opt-in: legacy behavior restores nothing.
+    // The default keeps continuity: restarts restore the kept snapshot.
     assert!(
-        !state
+        state
             .mem
             .lock()
             .unwrap()
@@ -6752,7 +7905,7 @@ fn restore_prompt_context_on_startup_defaults_off_and_persists_via_command() {
             .restore_prompt_context_on_startup
     );
     assert!(
-        !snapshot_for(&state, TEST_PORT)
+        snapshot_for(&state, TEST_PORT)
             .server
             .mem
             .restore_prompt_context_on_startup
@@ -6816,6 +7969,13 @@ fn restore_prompt_context_on_startup_defaults_off_and_persists_via_command() {
 #[test]
 fn restore_prompt_context_on_startup_off_keeps_snapshot_without_importing() {
     let state = routing_test_state();
+    // The default is on now; opt out explicitly to cover the off path.
+    state
+        .mem
+        .lock()
+        .unwrap()
+        .settings
+        .restore_prompt_context_on_startup = false;
     let id = register_real_worker(&state, "handoff-gate-off");
     write_prompt_context_snapshot(&state, &id, &context_handoff_fixture("pd_gate_off")).unwrap();
     let path = current_session_store(&state)
@@ -6855,6 +8015,13 @@ fn restore_prompt_context_on_startup_off_keeps_snapshot_without_importing() {
 #[test]
 fn restore_prompt_context_on_startup_covers_off_on_off_toggle_cycle() {
     let state = routing_test_state();
+    // Phase 0: opt out explicitly; the cycle below starts from off.
+    state
+        .mem
+        .lock()
+        .unwrap()
+        .settings
+        .restore_prompt_context_on_startup = false;
     let id = register_real_worker(&state, "handoff-toggle");
     let handle = session_worker_handle(&state, &id, None).unwrap();
     let path = current_session_store(&state)
@@ -7000,6 +8167,7 @@ fn corrupt_snapshot_degrades_to_history_only_restore_without_blocking_session() 
             raw_chat_history_path: history_path.display().to_string(),
             group_id: None,
             ordinal: 0,
+            work_instruction_selected_files: None,
         })
         .unwrap();
 
@@ -8260,7 +9428,7 @@ fn ask_mode_does_not_announce_work_instructions_before_user_acceptance() {
     {
         let mut sessions = state.sessions.lock().unwrap();
         let session = sessions.get_mut(session_id).unwrap();
-        session.work_instruction_mode = WorkInstructionLoadMode::Ask;
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
         session.current_dir = current_dir.display().to_string();
     }
     std::fs::write(current_dir.join("AGENTS.md"), "Wait for approval.").unwrap();
@@ -8297,6 +9465,7 @@ fn routing_test_state() -> AppState {
             config,
             bash_approval_mode: BashApprovalMode::Ask,
             work_instruction_mode: WorkInstructionLoadMode::Off,
+            include_reasoning_in_context: true,
             max_rounds: agent_core::UNLIMITED_ROUND_BUDGET,
         })),
         data_dir: std::env::temp_dir().join(unique_web_id("timem_web_data_test")),
@@ -8326,6 +9495,7 @@ fn routing_test_state() -> AppState {
         mem: Arc::new(Mutex::new(
             WebMemState::new(template.data_dir.clone(), template.initial_space.clone()).unwrap(),
         )),
+        session_view_focus: Arc::new(Mutex::new(BTreeMap::new())),
         template: Arc::new(template),
         model_endpoint_imports: Arc::new(Mutex::new(Vec::new())),
         model_endpoint_health: Arc::new(Mutex::new(BTreeMap::new())),
@@ -8355,7 +9525,89 @@ fn routing_test_state() -> AppState {
         mailbox_state_cache: Arc::new(Mutex::new(HashMap::new())),
         mailbox_send_receipt_watch: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
         mailbox_send_lane_locks: Arc::new(Mutex::new(HashMap::new())),
+        resource_samples: Arc::new(session_resource_monitor::ResourceSampleCache::new()),
+        file_previews: Arc::new(file_preview::FilePreviewLinks::default()),
     }
+}
+
+#[tokio::test]
+async fn file_preview_link_endpoint_is_session_scoped_and_serves_text() {
+    let mut state = routing_test_state();
+    let dir = std::env::temp_dir().join(unique_web_id("file_preview_endpoint_test"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("note.txt"),
+        "hello from preview <script>alert(1)</script>\n",
+    )
+    .unwrap();
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut("session_a").unwrap();
+        session.current_dir = dir.display().to_string();
+    }
+
+    let issued = file_preview::create_file_preview_link(
+        State((state.clone(), TEST_PORT)),
+        Query(AuthQuery { token: None }),
+        HeaderMap::new(),
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41000))),
+        Json(file_preview::FilePreviewLinkRequest {
+            session_id: "session_a".to_string(),
+            path: "note.txt".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(issued.status(), StatusCode::OK);
+    let issued_body = axum::body::to_bytes(issued.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let issued_json: Value = serde_json::from_slice(&issued_body).unwrap();
+    let url = issued_json["url"].as_str().unwrap();
+    let token = url.strip_prefix("/api/file-preview/").unwrap().to_string();
+
+    let preview = file_preview::serve_file_preview(
+        State((state.clone(), TEST_PORT)),
+        axum::extract::Path(token),
+        Query(file_preview::FilePreviewQuery::default()),
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview_body = axum::body::to_bytes(preview.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let preview_html = String::from_utf8(preview_body.to_vec()).unwrap();
+    assert!(preview_html.contains("hello from preview"));
+    assert!(!preview_html.contains("<script>alert(1)</script>"));
+    assert!(preview_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(preview_html.contains("note.txt"));
+
+    let escaped = file_preview::create_file_preview_link(
+        State((state.clone(), TEST_PORT)),
+        Query(AuthQuery { token: None }),
+        HeaderMap::new(),
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41000))),
+        Json(file_preview::FilePreviewLinkRequest {
+            session_id: "session_a".to_string(),
+            path: "../outside.txt".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(escaped.status(), StatusCode::BAD_REQUEST);
+
+    state.public_access = true;
+    let unauthorized = file_preview::create_file_preview_link(
+        State((state.clone(), TEST_PORT)),
+        Query(AuthQuery { token: None }),
+        HeaderMap::new(),
+        ConnectInfo(SocketAddr::from(([192, 168, 0, 10], 41000))),
+        Json(file_preview::FilePreviewLinkRequest {
+            session_id: "session_a".to_string(),
+            path: "note.txt".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -8439,6 +9691,128 @@ fn mem_temporary_commands_return_correlated_results_without_background_broadcast
     assert!(!memory_dir.join("listed.tmp").exists());
 }
 
+// 回归（用户反馈：巨型会话选中后一直"会话内容未加载，点击重试"，只剩"加载更早"
+// 能翻到几天前的内容）：`session_turns_load` 的结果此前没被列入 direct 投递，
+// handler 返回的 `SessionTurns` 在 `execute_browser_command` 完成路径被静默丢弃，
+// 而它又不 publish 语义事件，前端永远等不到 turns。WebUI 对该命令不带
+// command_id（见 command_outbox.ts UNCORRELATED_REQUESTS），所以必须同时覆盖
+// 有关联 id 和无关联 id 两条路径。
+#[test]
+fn session_turns_load_delivers_turns_directly_with_or_without_command_id() {
+    assert!(ClientCommand::SessionTurnsLoad {
+        session_id: "session_a".to_string()
+    }
+    .result_is_direct());
+    assert!(!ClientCommand::SessionTurnsLoad {
+        session_id: "session_a".to_string()
+    }
+    .result_is_sensitive());
+
+    let state = routing_test_state();
+    let records = vec![
+        ChatHistoryRecord::Message {
+            role: ChatHistoryRole::User,
+            turn_id: "turn_recent".to_string(),
+            created_at_ms: 20,
+            kind: Some("task".to_string()),
+            command_id: None,
+            delivery_state: None,
+            content: "most recent task".to_string(),
+        },
+        ChatHistoryRecord::Message {
+            role: ChatHistoryRole::User,
+            turn_id: "turn_older".to_string(),
+            created_at_ms: 10,
+            kind: Some("task".to_string()),
+            command_id: None,
+            delivery_state: None,
+            content: "older task".to_string(),
+        },
+    ];
+    let turns = restored_turns_from_history_records(&records);
+    assert_eq!(turns.len(), 2);
+    // Simulate a snapshot-omitted session: turns live in the Host, the client
+    // only holds the `turns_omitted` marker and must fetch them on selection.
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("session_a")
+        .unwrap()
+        .turns = turns;
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("session_a")
+        .unwrap()
+        .turns_omitted = true;
+
+    // Correlated request: result rides on the completion event plus a Committed ack.
+    let command_id = "session_turns_load_correlated";
+    assert!(reserve_command_dedup(&state, command_id).unwrap().is_none());
+    let correlated = execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: Some(command_id.to_string()),
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: ClientCommand::SessionTurnsLoad {
+                session_id: "session_a".to_string(),
+            },
+        },
+    );
+    assert!(matches!(
+        correlated.ack,
+        Some(WireEvent::CommandAck {
+            status: CommandAckStatus::Committed,
+            ..
+        })
+    ));
+    let Some(WireEvent::SessionTurns { session_id, turns }) = correlated.event else {
+        panic!("session_turns_load must deliver its result directly");
+    };
+    assert_eq!(session_id, "session_a");
+    let turn_ids = turns
+        .iter()
+        .map(|turn| turn.turn_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(turn_ids, ["turn_older", "turn_recent"]);
+    assert!(matches!(
+        reserve_command_dedup(&state, command_id).unwrap(),
+        Some(CommandDedupState::Committed {
+            serialized_event: Some(_),
+            ..
+        })
+    ));
+
+    // Uncorrelated request (exactly what the WebUI sends): no ack, but the
+    // payload must still be returned to the delivery layer.
+    let uncorrelated = execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: None,
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: ClientCommand::SessionTurnsLoad {
+                session_id: "session_a".to_string(),
+            },
+        },
+    );
+    assert!(uncorrelated.ack.is_none());
+    let Some(WireEvent::SessionTurns { session_id, turns }) = uncorrelated.event else {
+        panic!("uncorrelated session_turns_load must still deliver its result");
+    };
+    assert_eq!(session_id, "session_a");
+    assert_eq!(turns.len(), 2);
+}
+
 fn set_test_mem(state: &AppState, data_dir: PathBuf, space: &str) {
     *state.mem.lock().unwrap() = WebMemState::new(data_dir, space.to_string()).unwrap();
 }
@@ -8447,8 +9821,15 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
     let context_id = test_context_id(session_id);
     let worker_id = test_worker_id(session_id);
     let settings = test_runtime_settings();
+    let work_instruction = WebWorkInstructionView {
+        mode: agent_core::work_instruction_mode_label(settings.work_instruction_mode).to_string(),
+        files: Vec::new(),
+        session_work_file: String::new(),
+        session_work_file_size_bytes: 0,
+    };
     WebSession {
         session_id: session_id.to_string(),
+        turns_omitted: false,
         group_id: None,
         display_name,
         ordinal,
@@ -8499,10 +9880,11 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
         pending_completion_message_id: None,
         pending_unconsumed_supplements: Vec::new(),
         reported_session_working_worker_count: None,
-        work_instruction_mode: WorkInstructionLoadMode::Off,
         restored_context_prompt_tokens: None,
         work_instruction_allowed: None,
         pending_work_instruction_turn: None,
+        work_instruction_selection: None,
+        work_instruction,
         runtime: WebSessionRuntime {
             model_endpoint_id: None,
             active_model_endpoint_id: None,
@@ -8545,6 +9927,7 @@ fn test_runtime_settings() -> RuntimeSettings {
         },
         bash_approval_mode: BashApprovalMode::Ask,
         work_instruction_mode: WorkInstructionLoadMode::Off,
+        include_reasoning_in_context: true,
         max_rounds: agent_core::UNLIMITED_ROUND_BUDGET,
     }
 }
@@ -8568,6 +9951,7 @@ fn test_runtime_profile() -> WebSessionRuntimeProfile {
         max_rounds: "unlimited".to_string(),
         bash_approval: "ask".to_string(),
         work_instructions: "off".to_string(),
+        include_reasoning_in_context: true,
         api_key_configured: true,
     }
 }
@@ -11066,6 +12450,8 @@ fn debug_worker_event_pipeline_persists_native_dumps_metrics_and_repair_history(
             }),
             interaction_request: Some(Box::new(agent_core::ModelInteractionRequest {
                 images: Vec::new(),
+                images_delta_id: None,
+                supplement_image_groups: Vec::new(),
                 rendered_prompt: "debug prompt".to_string(),
                 static_tool_count: 1,
                 tools: vec![agent_core::ToolDefinition {
@@ -11137,7 +12523,10 @@ fn debug_worker_event_pipeline_persists_native_dumps_metrics_and_repair_history(
         session_id,
         CoreSessionWorkerEvent::ModelResponse {
             round: 1,
-            usage: UsageStats::zero(),
+            usage: UsageStats {
+                completion_tokens: 100,
+                ..UsageStats::zero()
+            },
             content: "I will inspect the workspace.".to_string(),
             reasoning: String::new(),
             reasoning_truncated: false,
@@ -11252,6 +12641,14 @@ fn debug_worker_event_pipeline_persists_native_dumps_metrics_and_repair_history(
     );
     assert!(
         statistics.contains("<span>TTFT Samples</span><strong>1</strong>"),
+        "{statistics}"
+    );
+    assert!(
+        statistics.contains("<span>Speed Mean</span><strong>235 t/s</strong>"),
+        "{statistics}"
+    );
+    assert!(
+        statistics.contains("<span>Speed Samples</span><strong>1</strong>"),
         "{statistics}"
     );
     assert!(statistics.contains("Finish reason: length"), "{statistics}");
@@ -12421,6 +13818,98 @@ fn runtime_restart_preserves_persisted_message_queue_without_dispatch_grant() {
 }
 
 #[test]
+fn send_now_rejects_the_dispatch_reservation_when_context_building_fails() {
+    // Regression: `send_queued_message_now` built the turn context before
+    // loading images, but only the image step released the dispatch
+    // reservation on failure. A context failure (here: the session tool repo
+    // root is unreadable) left `dispatching_command_id` and `pending_turn_id`
+    // set, so every later queue mutation answered `DispatchInProgress` and the
+    // queue was stuck for the rest of the session.
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "SEND_NOW_CONTEXT_FAILURE");
+    start_web_turn(&state, &session_id, "active turn").unwrap();
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("queue-ctx"),
+        ClientCommand::TurnSubmit {
+            session_id: session_id.clone(),
+            text: "queued".to_string(),
+            attachment_ids: None,
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap()
+    .expect("enqueue returns the Host projection");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&session_id).unwrap();
+        session.active_turn_id = None;
+        session.pending_turn_id = None;
+        session.state = "ready".to_string();
+    }
+    // Make the tool repo root exist as a plain file: `SessionToolRepo::list`
+    // then fails with `toolrepo_read_failed`.
+    let tool_repo_root = {
+        let mem = state.mem.lock().unwrap();
+        agent_core::tool_repo::SessionToolRepo::new(mem.layout.memory_dir(), &session_id).root()
+    };
+    std::fs::create_dir_all(tool_repo_root.parent().unwrap()).unwrap();
+    std::fs::write(&tool_repo_root, b"not a directory").unwrap();
+
+    let error = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::MessageQueueSendNow {
+            session_id: session_id.clone(),
+            queued_command_id: "queue-ctx".to_string(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("toolrepo_read_failed"),
+        "the context failure must surface: {error}"
+    );
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&session_id];
+        let queue = session.message_queue.projection();
+        assert_eq!(
+            queue.dispatching_command_id, None,
+            "a failed send-now must release the dispatch reservation"
+        );
+        assert!(
+            session.pending_turn_id.is_none(),
+            "a failed send-now must not leave a pending turn: {:?}",
+            session.pending_turn_id
+        );
+        assert_eq!(session.message_queue.len(), 1, "the item stays queued");
+    }
+    // The queue must accept mutations again.
+    std::fs::remove_file(&tool_repo_root).unwrap();
+    let event = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::MessageQueueRemove {
+            session_id: session_id.clone(),
+            queued_command_id: "queue-ctx".to_string(),
+        },
+    )
+    .unwrap()
+    .expect("queue accepts mutations after the failed send-now");
+    assert!(matches!(event, WireEvent::MessageQueueUpdated { .. }));
+    assert_eq!(
+        state.sessions.lock().unwrap()[&session_id]
+            .message_queue
+            .len(),
+        0
+    );
+}
+
+#[test]
 fn message_queue_commands_return_authoritative_projection_and_started_confirms_removal() {
     let state = routing_test_state();
     let session_id = register_real_worker(&state, "MESSAGE_QUEUE_COMMANDS");
@@ -12963,6 +14452,10 @@ fn background_exit_event_is_appended_to_its_original_turn() {
             final_answer: None,
             completion: None,
             events_slimmed: false,
+            history_event_count: 0,
+
+            file_changes: None,
+            file_change_state: TurnFileChangeAccumulator::default(),
         });
         session.active_turn_id = Some("turn_newer".to_string());
     }
@@ -13022,54 +14515,46 @@ fn background_exit_event_is_appended_to_its_original_turn() {
 
 #[cfg(unix)]
 #[test]
-fn polling_action_progress_reaches_web_event_stream_before_loop_finishes() {
+fn blocking_action_progress_reaches_web_event_stream_before_command_finishes() {
     let state = routing_test_state();
-    let marker = std::env::temp_dir().join(unique_web_id("polling_progress_marker"));
-    let _ = std::fs::remove_file(&marker);
-    let session_id = register_polling_progress_worker(&state, marker.clone());
+    let session_id = register_blocking_progress_worker(&state);
     let mut wire_events = state.events.subscribe();
-    submit_turn(&state, &session_id, "wait for marker".to_string()).unwrap();
+    submit_turn(&state, &session_id, "run blocking command".to_string()).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut saw_thought_while_polling = false;
-    let mut saw_action_start_while_polling = false;
+    let mut saw_thought_while_blocked = false;
+    let mut saw_action_start_while_blocked = false;
     while Instant::now() < deadline
-        && !(saw_thought_while_polling && saw_action_start_while_polling)
+        && !(saw_thought_while_blocked && saw_action_start_while_blocked)
     {
         for (event_session_id, context_id, worker_id, event) in drain_worker_events(&state) {
             handle_scoped_worker_event(&state, &event_session_id, &context_id, &worker_id, event);
         }
-        let loop_finished = marker.exists();
         for event in drain_wire_events(&mut wire_events) {
             if let WireEvent::CoreTopic { event, .. } = event {
                 if event["topic"]["name"] == CORE_TOPIC_MODEL_RESPONSE
-                    && event["payload"]["free_talk"] == "Waiting for the polling marker."
-                    && !loop_finished
+                    && event["payload"]["free_talk"] == "Waiting for the blocking command."
                 {
-                    saw_thought_while_polling = true;
+                    saw_thought_while_blocked = true;
                 }
                 if event["topic"]["name"] == CORE_TOPIC_ACTION
                     && event["payload"]["event"] == "start"
-                    && event["payload"]["kind"]["mode"] == "poll"
-                    && !loop_finished
+                    && event["payload"]["kind"]["mode"] == "normal"
                 {
-                    saw_action_start_while_polling = true;
+                    saw_action_start_while_blocked = true;
                 }
             }
         }
         thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        saw_thought_while_polling,
-        "free-talk should reach Web while the polling action is still blocked"
+        saw_thought_while_blocked,
+        "free-talk should reach Web while the command is still blocked"
     );
     assert!(
-        saw_action_start_while_polling,
-        "poll action start should reach Web while polling is still blocked"
+        saw_action_start_while_blocked,
+        "action start should reach Web while the command is still blocked"
     );
-    // Release the polling action only after both progress events were observed.
-    // This makes the ordering deterministic instead of racing a fixed-delay writer.
-    std::fs::write(&marker, b"ready").unwrap();
 }
 
 #[test]
@@ -13153,13 +14638,12 @@ fn active_turn_user_entries_drop_only_the_oldest_entries_at_the_bound() {
 }
 
 #[cfg(unix)]
-struct PollingProgressModel {
+struct BlockingProgressModel {
     calls: u8,
-    marker: PathBuf,
 }
 
 #[cfg(unix)]
-impl ModelClient for PollingProgressModel {
+impl ModelClient for BlockingProgressModel {
     fn call_model(
         &mut self,
         _config: &ModelServiceConfig,
@@ -13169,12 +14653,9 @@ impl ModelClient for PollingProgressModel {
     ) -> Result<LlmResponse, String> {
         self.calls += 1;
         let content = if self.calls == 1 {
-            format!(
-                "<ASSISTANT><free_talk>Waiting for the polling marker.</free_talk><actions><run_bash name=\"wait for polling marker\" interval_ms=\"20\" loop_timeout_ms=\"2000\" once_timeout_ms=\"500\"><loop_cmd>test -f {}</loop_cmd></run_bash></actions></ASSISTANT>",
-                self.marker.display()
-            )
+            "<ASSISTANT><free_talk>Waiting for the blocking command.</free_talk><actions><run_bash name=\"blocking sleep\" timeout_ms=\"10000\"><cmd>sleep 4</cmd></run_bash></actions></ASSISTANT>".to_string()
         } else {
-            confirmed_xml_response("<final_answer>Polling complete.</final_answer>")
+            confirmed_xml_response("<final_answer>Blocking command complete.</final_answer>")
         };
         Ok(LlmResponse {
             tool_calls: Vec::new(),
@@ -13381,9 +14862,9 @@ impl ModelClient for InspectPathModel {
 }
 
 #[cfg(unix)]
-fn register_polling_progress_worker(state: &AppState, marker: PathBuf) -> String {
+fn register_blocking_progress_worker(state: &AppState) -> String {
     let ordinal = state.sessions.lock().unwrap().len() as u32;
-    let session_id = unique_web_id("polling_progress_session");
+    let session_id = unique_web_id("blocking_progress_session");
     let context_id = test_context_id(&session_id);
     let worker_dir = std::env::temp_dir().join(format!("timem_web_polling_progress_{}", now_ms()));
     std::fs::create_dir_all(&worker_dir).unwrap();
@@ -13413,7 +14894,7 @@ fn register_polling_progress_worker(state: &AppState, marker: PathBuf) -> String
             context_id.clone(),
             Some("Polling progress test".to_string()),
             None,
-            PollingProgressModel { calls: 0, marker },
+            BlockingProgressModel { calls: 0 },
         )
         .unwrap();
     let mut session = test_web_session(&session_id, ordinal, "Polling progress test".to_string());
@@ -13959,7 +15440,7 @@ async fn direct_resume_survives_work_instruction_confirmation_as_shared_input() 
     let current_dir = {
         let mut sessions = state.sessions.lock().unwrap();
         let session = sessions.get_mut(&session_id).unwrap();
-        session.work_instruction_mode = WorkInstructionLoadMode::Ask;
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
         PathBuf::from(&session.current_dir)
     };
     std::fs::write(
@@ -14423,7 +15904,7 @@ async fn targeted_cancel_finishes_a_turn_waiting_for_work_instruction_permission
     let current_dir = {
         let mut sessions = state.sessions.lock().unwrap();
         let session = sessions.get_mut(&session_id).unwrap();
-        session.work_instruction_mode = WorkInstructionLoadMode::Ask;
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
         PathBuf::from(&session.current_dir)
     };
     std::fs::write(
@@ -14502,7 +15983,7 @@ async fn ask_mode_queues_the_first_turn_then_loads_work_instructions_after_match
     let current_dir = {
         let mut sessions = state.sessions.lock().unwrap();
         let session = sessions.get_mut(&session_id).unwrap();
-        session.work_instruction_mode = WorkInstructionLoadMode::Ask;
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
         PathBuf::from(&session.current_dir)
     };
     std::fs::write(
@@ -14580,7 +16061,7 @@ async fn ask_mode_rejects_a_mismatched_reply_without_releasing_the_pending_turn(
     let current_dir = {
         let mut sessions = state.sessions.lock().unwrap();
         let session = sessions.get_mut(&session_id).unwrap();
-        session.work_instruction_mode = WorkInstructionLoadMode::Ask;
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
         PathBuf::from(&session.current_dir)
     };
     std::fs::write(current_dir.join("AGENTS.md"), "Apply this guide.").unwrap();
@@ -14609,7 +16090,7 @@ async fn ask_mode_decline_continues_the_turn_without_loading_work_instructions()
     let current_dir = {
         let mut sessions = state.sessions.lock().unwrap();
         let session = sessions.get_mut(&session_id).unwrap();
-        session.work_instruction_mode = WorkInstructionLoadMode::Ask;
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
         PathBuf::from(&session.current_dir)
     };
     std::fs::write(current_dir.join("AGENTS.md"), "MUST_NOT_REACH_MODEL").unwrap();
@@ -16985,6 +18466,116 @@ fn rate_limit_failover_projects_the_committed_current_endpoint() {
 }
 
 #[test]
+fn deleted_standby_endpoint_is_pruned_from_the_chain_and_route() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_web_chain_prune"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let worker_dir = root.join("worker");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (entered_tx, _entered_rx) = std::sync::mpsc::channel();
+    let (_release_tx, release_rx) = std::sync::mpsc::channel();
+    let session_id = register_endpoint_boundary_worker(
+        &state,
+        Arc::clone(&captured),
+        entered_tx,
+        release_rx,
+        &worker_dir,
+    );
+    for endpoint in [
+        endpoint_boundary_input("endpoint-boundary-a", "medium"),
+        endpoint_boundary_input("endpoint-boundary-b", "low"),
+    ] {
+        upsert_model_endpoint(&state, endpoint).unwrap();
+    }
+    let chain = [
+        "endpoint-boundary-a".to_string(),
+        "endpoint-boundary-b".to_string(),
+    ];
+    apply_model_endpoint_chain(&state, &session_id, &chain).unwrap();
+    delete_model_endpoints(&state, &["endpoint-boundary-b".to_string()]).unwrap();
+
+    // The stored chain still references the deleted standby. Route building
+    // must skip the vanished entry instead of failing the whole session.
+    let session = state.sessions.lock().unwrap()[&session_id].clone();
+    let route = worker_model_service_route_for_session(&state, &session).unwrap();
+    assert!(route.failover.is_empty());
+
+    // The submit path refreshes the bound chain: the stale id is pruned and
+    // the surviving chain is persisted so the session self-heals.
+    apply_model_endpoint_chain(&state, &session_id, &chain).unwrap();
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&session_id];
+        assert_eq!(
+            session.runtime.model_endpoint_ids,
+            vec!["endpoint-boundary-a".to_string()]
+        );
+        assert_eq!(
+            session.runtime_profile.model_endpoint_ids,
+            vec!["endpoint-boundary-a".to_string()]
+        );
+    }
+
+    let manager = {
+        let mut guard = state.manager.lock().unwrap();
+        std::mem::replace(&mut *guard, CoreSessionWorkerManager::new())
+    };
+    manager.shutdown_all().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn endpoint_chain_apply_fails_closed_when_no_chain_endpoint_exists() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_web_chain_fail_closed"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let worker_dir = root.join("worker");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (entered_tx, _entered_rx) = std::sync::mpsc::channel();
+    let (_release_tx, release_rx) = std::sync::mpsc::channel();
+    let session_id = register_endpoint_boundary_worker(
+        &state,
+        Arc::clone(&captured),
+        entered_tx,
+        release_rx,
+        &worker_dir,
+    );
+    upsert_model_endpoint(
+        &state,
+        endpoint_boundary_input("endpoint-boundary-a", "medium"),
+    )
+    .unwrap();
+    apply_model_endpoint_chain(&state, &session_id, &["endpoint-boundary-a".to_string()]).unwrap();
+
+    assert_eq!(
+        apply_model_endpoint_chain(
+            &state,
+            &session_id,
+            &[
+                "endpoint-missing-x".to_string(),
+                "endpoint-missing-y".to_string()
+            ],
+        )
+        .unwrap_err(),
+        "model_endpoint_not_found"
+    );
+    // The failed apply must not touch the stored chain.
+    assert_eq!(
+        state.sessions.lock().unwrap()[&session_id]
+            .runtime
+            .model_endpoint_ids,
+        vec!["endpoint-boundary-a".to_string()]
+    );
+
+    let manager = {
+        let mut guard = state.manager.lock().unwrap();
+        std::mem::replace(&mut *guard, CoreSessionWorkerManager::new())
+    };
+    manager.shutdown_all().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn endpoint_auto_probe_waits_for_the_bounded_retry_interval() {
     let now = 1_800_000_000_000u128;
     let threshold = MODEL_ENDPOINT_AUTO_PROBE_AFTER.as_millis();
@@ -17415,6 +19006,151 @@ fn model_endpoint_apply_persistence_failure_rolls_back_worker_memory_and_disk() 
 }
 
 #[test]
+fn session_sticky_key_is_scoped_per_session_and_shared_across_failover() {
+    let sticky_endpoint = |id: &str, model: &str, static_key: &str| ModelEndpointConfig {
+        catalog_id: None,
+        requirements: Default::default(),
+        id: id.to_string(),
+        name: id.to_string(),
+        model: model.to_string(),
+        api_protocol: "openai-compatible".to_string(),
+        response_protocol: "xml".to_string(),
+        base_url: "https://sticky.example.test/v1".to_string(),
+        max_llm_input_tokens: 32_000,
+        max_llm_output_tokens: 4_000,
+        stream: false,
+        api_key: "secret".to_string(),
+        http_headers: BTreeMap::from([
+            ("X-Sticky-Key".to_string(), static_key.to_string()),
+            ("X-Tenant".to_string(), "shared-tenant".to_string()),
+        ]),
+        request_fields: Default::default(),
+        allow_cross_origin_redirects: false,
+        private_ca_pem: String::new(),
+        reasoning_effort: None,
+        function_calling: true,
+        capability_probe: None,
+    };
+    let endpoint = sticky_endpoint("endpoint-sticky-a", "sticky-model-a", "endpoint-static-a");
+    let session_a = test_web_session("abc123", 0, "A".to_string());
+    let session_b = test_web_session("def456", 1, "B".to_string());
+    let candidate_a = model_endpoint_session_candidate(&session_a, &endpoint).unwrap();
+    let candidate_b = model_endpoint_session_candidate(&session_b, &endpoint).unwrap();
+    assert_eq!(
+        candidate_a
+            .runtime
+            .settings
+            .config
+            .http_headers
+            .get("X-Sticky-Key")
+            .map(String::as_str),
+        Some("timem-abc123")
+    );
+    assert_eq!(
+        candidate_b
+            .runtime
+            .settings
+            .config
+            .http_headers
+            .get("X-Sticky-Key")
+            .map(String::as_str),
+        Some("timem-def456")
+    );
+    assert_eq!(
+        candidate_a
+            .runtime
+            .settings
+            .config
+            .http_headers
+            .get("X-Tenant")
+            .map(String::as_str),
+        Some("shared-tenant")
+    );
+    assert_eq!(
+        endpoint
+            .http_headers
+            .get("X-Sticky-Key")
+            .map(String::as_str),
+        Some("endpoint-static-a")
+    );
+    assert!(session_uses_model_endpoint(&candidate_a, &endpoint));
+
+    // A stale endpoint-wide key must not count as the current Session route:
+    // the next refresh reapplies the Session-scoped key.
+    let mut stale = candidate_a.clone();
+    stale
+        .runtime
+        .settings
+        .config
+        .http_headers
+        .insert("X-Sticky-Key".to_string(), "endpoint-static-a".to_string());
+    assert!(!session_uses_model_endpoint(&stale, &endpoint));
+
+    // Active and failover routes in one Session must carry the same key.
+    let state = routing_test_state();
+    let failover_endpoint =
+        sticky_endpoint("endpoint-sticky-b", "sticky-model-b", "endpoint-static-b");
+    {
+        let mut mem = state.mem.lock().unwrap();
+        mem.model_endpoints = vec![endpoint.clone(), failover_endpoint.clone()];
+    }
+    let session_id = "session_a";
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(session_id).unwrap();
+        session.runtime.model_endpoint_id = Some(endpoint.id.clone());
+        session.runtime.active_model_endpoint_id = Some(endpoint.id.clone());
+        session.runtime.model_endpoint_ids =
+            vec![endpoint.id.clone(), failover_endpoint.id.clone()];
+        session.runtime.settings.config = model_endpoint_session_candidate(session, &endpoint)
+            .unwrap()
+            .runtime
+            .settings
+            .config;
+    }
+    let route =
+        worker_model_service_route_for_session(&state, &state.sessions.lock().unwrap()[session_id])
+            .unwrap();
+    assert_eq!(
+        route
+            .config
+            .http_headers
+            .get("X-Sticky-Key")
+            .map(String::as_str),
+        Some("timem-session_a")
+    );
+    assert_eq!(route.failover.len(), 1);
+    assert_eq!(
+        route.failover[0]
+            .http_headers
+            .get("X-Sticky-Key")
+            .map(String::as_str),
+        Some("timem-session_a")
+    );
+
+    // Endpoints without the header must stay untouched.
+    let mut plain = sticky_endpoint("endpoint-plain", "plain-model", "unused");
+    plain.http_headers = BTreeMap::from([("X-Tenant".to_string(), "plain".to_string())]);
+    let plain_candidate = model_endpoint_session_candidate(&session_a, &plain).unwrap();
+    assert!(!plain_candidate
+        .runtime
+        .settings
+        .config
+        .http_headers
+        .contains_key("X-Sticky-Key"));
+    assert_eq!(
+        plain_candidate
+            .runtime
+            .settings
+            .config
+            .http_headers
+            .get("X-Tenant")
+            .map(String::as_str),
+        Some("plain")
+    );
+}
+
+#[test]
 fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
     let state = routing_test_state();
     let root = std::env::temp_dir().join(unique_web_id("timem_web_model_endpoints"));
@@ -17676,6 +19412,10 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
             preview: None,
             completion: None,
             events_slimmed: false,
+            history_event_count: 0,
+
+            file_changes: None,
+            file_change_state: TurnFileChangeAccumulator::default(),
         });
     }
     let mut updated = previous.clone();
@@ -17748,32 +19488,43 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
 }
 
 #[test]
-fn default_mem_auto_port_candidates_prefer_13764_once() {
+fn auto_port_candidates_prefer_the_mem_port_once() {
     let offset = 777;
-    let candidates = automatic_web_port_candidates(true, offset);
+    let preferred = DEFAULT_MEM_PREFERRED_PORT;
+    let candidates = automatic_web_port_candidates(preferred, offset);
+    assert_eq!(candidates.first().copied(), Some(preferred));
     assert_eq!(
-        candidates.first().copied(),
-        Some(DEFAULT_MEM_PREFERRED_PORT)
-    );
-    assert_eq!(
-        candidates
-            .iter()
-            .filter(|port| **port == DEFAULT_MEM_PREFERRED_PORT)
-            .count(),
+        candidates.iter().filter(|port| **port == preferred).count(),
         1
     );
     assert_eq!(candidates.len(), usize::from(PORT_END - PORT_START + 1));
     assert!(candidates
         .iter()
         .all(|port| (PORT_START..=PORT_END).contains(port)));
+    // 首选端口被占用时才轮到扫描顺序，扫描仍覆盖整个区间。
+    assert_eq!(candidates[1], PORT_START + offset);
 }
 
 #[test]
-fn non_default_mem_auto_port_candidates_keep_rotating_pool_order() {
-    let offset = 777;
-    let candidates = automatic_web_port_candidates(false, offset);
-    assert_eq!(candidates.first().copied(), Some(PORT_START + offset));
-    assert_eq!(candidates.len(), usize::from(PORT_END - PORT_START + 1));
+fn every_mem_gets_a_stable_preferred_port() {
+    // 端口决定浏览器 origin。同一 MEM 每次启动必须解析到同一个首选端口，
+    // 否则 localStorage 里的界面偏好（折叠、外观、草稿）会随重启像是被重置。
+    let default = agent_core::default_memory_dir().unwrap();
+    assert_eq!(
+        preferred_web_port(default.to_str().unwrap()),
+        DEFAULT_MEM_PREFERRED_PORT
+    );
+    for space in ["/spaces/one", "/spaces/two", "/home/user/repo/.test_mem"] {
+        let port = preferred_web_port(space);
+        assert_eq!(port, preferred_web_port(space));
+        // 尾随斜杠不算另一个 MEM。
+        assert_eq!(port, preferred_web_port(&format!("{space}/")));
+        assert!((PORT_START..=PORT_END).contains(&port));
+        let candidates = automatic_web_port_candidates(port, 777);
+        assert_eq!(candidates.first().copied(), Some(port));
+        assert_eq!(candidates.iter().filter(|value| **value == port).count(), 1);
+        assert_eq!(candidates.len(), usize::from(PORT_END - PORT_START + 1));
+    }
 }
 
 #[test]
@@ -17786,16 +19537,16 @@ fn system_default_mem_detection_uses_the_resolved_path() {
 }
 
 #[tokio::test]
-async fn occupied_default_mem_preferred_port_falls_back_to_another_supported_port() {
-    let occupied = match TcpListener::bind((Ipv4Addr::LOCALHOST, DEFAULT_MEM_PREFERRED_PORT)).await
-    {
+async fn occupied_preferred_port_falls_back_to_another_supported_port() {
+    let preferred = preferred_web_port("/spaces/occupied-preferred-port");
+    let occupied = match TcpListener::bind((Ipv4Addr::LOCALHOST, preferred)).await {
         Ok(listener) => Some(listener),
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
         Err(error) => panic!("failed to occupy preferred port: {error}"),
     };
-    let selected = bind_web_listener(None, false, true).await.unwrap();
+    let selected = bind_web_listener(None, false, preferred).await.unwrap();
     let selected_port = selected.local_addr().unwrap().port();
-    assert_ne!(selected_port, DEFAULT_MEM_PREFERRED_PORT);
+    assert_ne!(selected_port, preferred);
     assert!((PORT_START..=PORT_END).contains(&selected_port));
     drop(selected);
     drop(occupied);
@@ -17809,7 +19560,7 @@ async fn explicit_port_remains_higher_priority_than_default_mem_preference() {
     if !(PORT_START..=PORT_END).contains(&explicit_port) {
         return;
     }
-    let selected = bind_web_listener(Some(explicit_port), false, true)
+    let selected = bind_web_listener(Some(explicit_port), false, DEFAULT_MEM_PREFERRED_PORT)
         .await
         .unwrap();
     assert_eq!(selected.local_addr().unwrap().port(), explicit_port);
@@ -17957,6 +19708,106 @@ fn debug_browse_listing_renders_links_and_parent() {
     let nested = debug_browse_listing("session_1", "audit", &dir.join("audit"));
     assert!(nested.contains("../"));
     assert!(nested.contains("api.json"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_browse_file_previews_head_of_oversized_file_with_download_link() {
+    let dir = std::env::temp_dir().join("timem_debug_browse_oversize_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut oversized = String::from("record newest received_at\n");
+    while (oversized.len() as u64) <= MAX_DEBUG_FILE_PREVIEW_BYTES {
+        oversized.push_str("padding line 0123456789abcdef\n");
+    }
+    oversized.push_str("record tail beyond_preview_marker\n");
+    let oversized_path = dir.join("llm_response.dump");
+    std::fs::write(&oversized_path, &oversized).unwrap();
+    let html = debug_browse_file("session_1", "llm_response.dump", &oversized_path);
+    assert!(html.contains("record newest received_at"));
+    assert!(html.contains("truncated at a line boundary"));
+    assert!(html.contains(&format!("File is {} bytes", oversized.len())));
+    assert!(html.contains("download=true"));
+    assert!(!html.contains("beyond_preview_marker"));
+
+    let small_path = dir.join("small.txt");
+    std::fs::write(&small_path, "small body\n").unwrap();
+    let full = debug_browse_file("session_1", "small.txt", &small_path);
+    assert!(full.contains("<pre>small body\n</pre>"));
+    assert!(!full.contains("truncated"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_browse_file_boundary_cases_stay_well_formed() {
+    let dir = std::env::temp_dir().join("timem_debug_browse_boundary_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Exactly at the cap: full render, no truncation notice.
+    let exact = "x".repeat(MAX_DEBUG_FILE_PREVIEW_BYTES as usize);
+    let exact_path = dir.join("exact.txt");
+    std::fs::write(&exact_path, &exact).unwrap();
+    let html = debug_browse_file("session_1", "exact.txt", &exact_path);
+    assert!(html.contains("<pre>xxx"));
+    assert!(!html.contains("truncated"));
+
+    // One byte over the cap: head preview plus notice, tail not shown.
+    let over = format!(
+        "{}tail\n",
+        "y".repeat(MAX_DEBUG_FILE_PREVIEW_BYTES as usize)
+    );
+    let over_path = dir.join("over.txt");
+    std::fs::write(&over_path, &over).unwrap();
+    let html = debug_browse_file("session_1", "over.txt", &over_path);
+    assert!(html.contains("showing the first"));
+    assert!(html.contains("truncated"));
+    assert!(!html.contains(">tail"));
+
+    // Single line larger than the cap (no newline inside the head): the
+    // notice must not claim a line-boundary cut.
+    let single = "z".repeat(MAX_DEBUG_FILE_PREVIEW_BYTES as usize + 4096);
+    let single_path = dir.join("single.txt");
+    std::fs::write(&single_path, &single).unwrap();
+    let html = debug_browse_file("session_1", "single.txt", &single_path);
+    assert!(html.contains("truncated"));
+    assert!(!html.contains("truncated at a line boundary"));
+
+    // Multi-byte UTF-8 content cut at a line boundary stays char-clean.
+    let mut utf8 = String::new();
+    let line = "思维链思考记录一行中文内容用于边界测试\n";
+    while utf8.len() <= MAX_DEBUG_FILE_PREVIEW_BYTES as usize {
+        utf8.push_str(line);
+    }
+    utf8.push_str("final tail line beyond_preview\n");
+    let utf8_path = dir.join("utf8.txt");
+    std::fs::write(&utf8_path, &utf8).unwrap();
+    let html = debug_browse_file("session_1", "utf8.txt", &utf8_path);
+    assert!(!html.contains('\u{FFFD}'));
+    assert!(!html.contains("beyond_preview"));
+    assert!(html.contains("思维链思考记录一行中文内容用于边界测试"));
+
+    // Binary bytes neither panic nor break the page structure.
+    let mut binary = vec![0u8; 1024];
+    binary.extend_from_slice([0xFF, 0xFE, 0x00, 0x01].as_slice());
+    let binary_path = dir.join("binary.bin");
+    std::fs::write(&binary_path, &binary).unwrap();
+    let html = debug_browse_file("session_1", "binary.bin", &binary_path);
+    assert!(html.contains("<pre>"));
+
+    // Empty file renders an empty preview block.
+    let empty_path = dir.join("empty.txt");
+    std::fs::write(&empty_path, b"").unwrap();
+    let html = debug_browse_file("session_1", "empty.txt", &empty_path);
+    assert!(html.contains("<pre></pre>"));
+
+    // Markup in file content stays escaped inside the text preview.
+    let evil_path = dir.join("evil.txt");
+    std::fs::write(&evil_path, "<script>alert(1)</script>\n").unwrap();
+    let html = debug_browse_file("session_1", "evil.txt", &evil_path);
+    assert!(!html.contains("<script>alert"));
+    assert!(html.contains("&lt;script&gt;"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -18522,6 +20373,89 @@ fn restored_history_events_mark_events_slimmed_only_when_slimmed() {
 }
 
 #[test]
+fn restored_final_response_turn_edits_do_not_mark_events_slimmed() {
+    let state = routing_test_state();
+    let turn = start_web_turn(&state, "session_a", "edit one file").unwrap();
+    append_turn_event(
+        &state,
+        "session_a",
+        Some(&turn.turn_id),
+        "core_topic",
+        json!({
+            "topic": {"name": "core.model.response"},
+            "payload": {
+                "free_talk": "done",
+                "final_answer": "done",
+                "turn_edits": [{
+                    "path": "src/main.rs",
+                    "op": "modified",
+                    "diff": "--- a/src/main.rs\n+++ b/src/main.rs\n-old\n+new\n",
+                    "added_lines": 1,
+                    "removed_lines": 1,
+                    "truncated": false,
+                    "skip_reason": null,
+                    "size_bytes": 12
+                }]
+            }
+        }),
+    )
+    .unwrap();
+    let store = current_session_store(&state).unwrap();
+    let restored = restored_turns_from_history_records(
+        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
+    );
+    let restored_turn = restored
+        .iter()
+        .find(|item| item.turn_id == turn.turn_id)
+        .unwrap();
+    assert!(
+        !restored_turn.events_slimmed,
+        "stripping the redundant turn_edits is not a lossy event trim"
+    );
+    let summary = restored_turn
+        .file_changes
+        .as_ref()
+        .expect("restored summary");
+    assert!(summary.edits[0]
+        .diff
+        .as_deref()
+        .is_some_and(|diff| diff.contains("+new")));
+}
+
+#[test]
+fn restored_turns_report_the_pre_trim_event_count() {
+    let state = routing_test_state();
+    let turn = start_web_turn(&state, "session_a", "long turn").unwrap();
+    for index in 0..60 {
+        append_turn_event(
+            &state,
+            "session_a",
+            Some(&turn.turn_id),
+            "core_topic",
+            json!({"payload": {"free_talk": format!("step-{index}")}}),
+        )
+        .unwrap();
+    }
+    let store = current_session_store(&state).unwrap();
+    let restored = restored_turns_from_history_records(
+        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
+    );
+    let restored_turn = restored
+        .iter()
+        .find(|item| item.turn_id == turn.turn_id)
+        .unwrap();
+    assert_eq!(
+        restored_turn.events.len(),
+        40,
+        "transport window stays bounded"
+    );
+    assert_eq!(
+        restored_turn.history_event_count, 60,
+        "clients need the untrimmed size to decide whether to hydrate"
+    );
+}
+
+#[test]
 fn turn_history_detail_rejects_unsafe_session_and_oversized_record() {
     let state = routing_test_state();
     let store = current_session_store(&state).unwrap();
@@ -19071,7 +21005,7 @@ fn zhipu_catalog_endpoints_roundtrip_and_reject_forbidden_efforts() {
     let root = std::env::temp_dir().join(unique_web_id("zhipu_catalog"));
     std::fs::create_dir_all(&root).unwrap();
     let mut endpoints = Vec::new();
-    for suffix in ["5.2", "5.3", "5.3-flash"] {
+    for suffix in ["5.2", "5.3", "5.3-flash", "5.4"] {
         let value = json!({"name":format!("z-glm{suffix}"),"catalog_id":format!("z-glm{suffix}"),
             "model":format!("glm-{suffix}"),"api_protocol":"openai-compatible","response_protocol":"xml",
             "base_url":"https://open.bigmodel.cn/api/paas/v4","max_llm_input_tokens":200000,
@@ -19091,7 +21025,7 @@ fn zhipu_catalog_endpoints_roundtrip_and_reject_forbidden_efforts() {
         );
         let mut switched = input.clone();
         switched.api_protocol = "openai-responses".into();
-        if suffix == "5.3" {
+        if suffix.ends_with("5.3") || suffix == "5.4" {
             switched.base_url = "https://open.bigmodel.cn/api/v1".into();
             let admitted = normalize_model_endpoint_input(None, switched.clone()).unwrap();
             assert_eq!(admitted.api_protocol, "openai-responses");
@@ -19965,8 +21899,10 @@ fn web_timer_fixture(name: &str, mode: &str, next_fire_ms: u64) -> WebTimer {
             after_ms: Some(1000),
             at: None,
             interval_ms: if mode == "repeat" { Some(60_000) } else { None },
+            trigger: None,
             queue_timeout_minutes: u64::MAX,
             created_by: "user".to_string(),
+            allow_agent_edit: true,
         },
         created_at_ms: now_ms(),
         enabled: true,
@@ -19986,8 +21922,10 @@ fn web_timer_compute_next_fire_ms_parses_at_and_rejects_invalid() {
         after_ms: Some(1500),
         at: None,
         interval_ms: None,
+        trigger: None,
         queue_timeout_minutes: 0,
         created_by: "user".into(),
+        allow_agent_edit: true,
     };
     assert_eq!(compute_next_fire_ms(&spec, 10_000).unwrap(), 11_500);
     let spec = TimerSpec {
@@ -20009,35 +21947,637 @@ fn web_timer_compute_next_fire_ms_parses_at_and_rejects_invalid() {
 
 #[test]
 fn web_timer_user_input_validation() {
-    assert!(validate_user_timer_input("once", Some(1000), None, None).is_ok());
-    assert!(validate_user_timer_input("once", None, Some("2026-01-01T00:00:00Z"), None).is_ok());
+    assert!(validate_user_timer_input("once", Some(1000), None, None, None).is_ok());
     assert!(
-        validate_user_timer_input("once", Some(1000), None, Some(50))
+        validate_user_timer_input("once", None, Some("2026-01-01T00:00:00Z"), None, None).is_ok()
+    );
+    assert!(
+        validate_user_timer_input("once", Some(1000), None, Some(50), None)
             .unwrap_err()
             .contains("interval_requires_repeat")
     );
-    assert!(validate_user_timer_input("repeat", Some(1000), None, None)
-        .unwrap_err()
-        .contains("interval_required"));
     assert!(
-        validate_user_timer_input("repeat", Some(1000), None, Some(0))
+        validate_user_timer_input("repeat", Some(1000), None, None, None)
+            .unwrap_err()
+            .contains("interval_required")
+    );
+    assert!(
+        validate_user_timer_input("repeat", Some(1000), None, Some(0), None)
             .unwrap_err()
             .contains("interval_invalid")
     );
-    assert!(validate_user_timer_input("hourly", Some(1000), None, None)
-        .unwrap_err()
-        .contains("mode_invalid"));
-    assert!(validate_user_timer_input("once", None, None, None)
+    assert!(
+        validate_user_timer_input("hourly", Some(1000), None, None, None)
+            .unwrap_err()
+            .contains("mode_invalid")
+    );
+    assert!(validate_user_timer_input("once", None, None, None, None)
         .unwrap_err()
         .contains("schedule_invalid"));
-    assert!(
-        validate_user_timer_input("once", Some(1000), Some("2026-01-01T00:00:00Z"), None)
-            .unwrap_err()
-            .contains("schedule_invalid")
-    );
-    assert!(validate_user_timer_input("once", Some(0), None, None)
+    assert!(validate_user_timer_input(
+        "once",
+        Some(1000),
+        Some("2026-01-01T00:00:00Z"),
+        None,
+        None
+    )
+    .unwrap_err()
+    .contains("schedule_invalid"));
+    assert!(validate_user_timer_input("once", Some(0), None, None, None)
         .unwrap_err()
         .contains("after_ms_invalid"));
+}
+
+#[test]
+fn web_timer_trigger_input_validation() {
+    // Valid event-driven specs.
+    assert!(validate_user_timer_input("trigger", None, None, None, Some("session_idle")).is_ok());
+    assert!(
+        validate_user_timer_input("trigger", None, None, None, Some("after_compression")).is_ok()
+    );
+    // The event kind is mandatory and must be a known event.
+    assert!(validate_user_timer_input("trigger", None, None, None, None)
+        .unwrap_err()
+        .contains("trigger_invalid"));
+    assert!(
+        validate_user_timer_input("trigger", None, None, None, Some("whenever"))
+            .unwrap_err()
+            .contains("trigger_invalid")
+    );
+    // Trigger timers carry no calendar.
+    assert!(
+        validate_user_timer_input("trigger", Some(1000), None, None, Some("session_idle"))
+            .unwrap_err()
+            .contains("schedule_not_allowed_for_trigger")
+    );
+    assert!(validate_user_timer_input(
+        "trigger",
+        None,
+        Some("2030-01-01T00:00:00Z"),
+        None,
+        Some("session_idle")
+    )
+    .unwrap_err()
+    .contains("schedule_not_allowed_for_trigger"));
+    assert!(
+        validate_user_timer_input("trigger", None, None, Some(50), Some("session_idle"))
+            .unwrap_err()
+            .contains("schedule_not_allowed_for_trigger")
+    );
+    // An event kind on a time-based mode is rejected.
+    assert!(
+        validate_user_timer_input("once", Some(1000), None, None, Some("session_idle"))
+            .unwrap_err()
+            .contains("trigger_requires_trigger_mode")
+    );
+    assert!(validate_user_timer_input(
+        "repeat",
+        Some(1000),
+        None,
+        Some(60_000),
+        Some("session_idle")
+    )
+    .unwrap_err()
+    .contains("trigger_requires_trigger_mode"));
+}
+
+#[test]
+fn web_timer_trigger_timer_scheduling_is_event_owned() {
+    let state = routing_test_state();
+    create_session_timer(
+        &state,
+        "session_a",
+        Some("idle-watch".into()),
+        "wake".into(),
+        Some("trigger".into()),
+        None,
+        None,
+        None,
+        Some("session_idle".into()),
+        u64::MAX,
+        true,
+    )
+    .unwrap();
+    let timer_id = state.sessions.lock().unwrap()["session_a"].timers[0]
+        .spec
+        .timer_id
+        .clone();
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let timer = &sessions["session_a"].timers[0];
+        assert_eq!(timer.spec.mode, "trigger");
+        assert_eq!(timer.spec.trigger.as_deref(), Some("session_idle"));
+        assert_eq!(timer.spec.after_ms, None);
+        assert_eq!(timer.spec.at, None);
+        assert_eq!(timer.spec.interval_ms, None);
+        assert_eq!(timer.next_fire_ms, u64::MAX);
+        assert!(timer.enabled);
+    }
+    // compute_next_fire_ms keeps trigger mode permanently non-schedulable.
+    let spec = state.sessions.lock().unwrap()["session_a"].timers[0]
+        .spec
+        .clone();
+    assert_eq!(compute_next_fire_ms(&spec, 1_000).unwrap(), u64::MAX);
+    // The wall-clock scheduler must never fire a trigger timer, even when an
+    // old snapshot or resume path clamped next_fire_ms to the past.
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.get_mut("session_a").unwrap().timers[0].next_fire_ms = 0;
+    }
+    fire_due_timers(&state);
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let timer = &sessions["session_a"].timers[0];
+        assert!(timer.enabled);
+        assert_eq!(timer.last_fired_ms, None);
+        assert_eq!(timer.parked_reason, None);
+    }
+    // A schedule replacement clears the event kind and restores a calendar.
+    update_session_timer(
+        &state,
+        "session_a",
+        &timer_id,
+        "wake",
+        None,
+        Some("once".into()),
+        Some(60_000),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let timer = &sessions["session_a"].timers[0];
+        assert_eq!(timer.spec.mode, "once");
+        assert_eq!(timer.spec.trigger, None);
+        assert!(timer.next_fire_ms > now_ms() as u64);
+    }
+    // Deleting a trigger timer works like any other timer.
+    delete_session_timer(&state, "session_a", &timer_id).unwrap();
+    assert!(state.sessions.lock().unwrap()["session_a"]
+        .timers
+        .is_empty());
+}
+
+#[test]
+fn fire_trigger_timers_matches_event_and_parks_failed_delivery() {
+    let state = routing_test_state();
+    create_session_timer(
+        &state,
+        "session_a",
+        Some("idle-watch".into()),
+        "wake".into(),
+        Some("trigger".into()),
+        None,
+        None,
+        None,
+        Some("session_idle".into()),
+        u64::MAX,
+        true,
+    )
+    .unwrap();
+    create_session_timer(
+        &state,
+        "session_a",
+        Some("compress-watch".into()),
+        "check".into(),
+        Some("trigger".into()),
+        None,
+        None,
+        None,
+        Some("after_compression".into()),
+        u64::MAX,
+        true,
+    )
+    .unwrap();
+    // A disabled timer is invisible to its event: it stays parked-free.
+    create_session_timer(
+        &state,
+        "session_a",
+        Some("idle-off".into()),
+        "quiet".into(),
+        Some("trigger".into()),
+        None,
+        None,
+        None,
+        Some("session_idle".into()),
+        u64::MAX,
+        true,
+    )
+    .unwrap();
+    let idle_off_id = state.sessions.lock().unwrap()["session_a"].timers[2]
+        .spec
+        .timer_id
+        .clone();
+    toggle_session_timer(&state, "session_a", &idle_off_id, false).unwrap();
+
+    // A session_idle event selects only the armed session_idle timer: it
+    // fires (delivery is recorded), stays armed for the next occurrence, and
+    // is never parked by a successful delivery.
+    fire_trigger_timers(&state, "session_a", "session_idle");
+    let idle_fired_at = {
+        let sessions = state.sessions.lock().unwrap();
+        let idle = &sessions["session_a"].timers[0];
+        assert!(idle.enabled, "a trigger timer stays armed after firing");
+        assert_eq!(idle.parked_reason, None);
+        assert!(idle.last_fired_ms.is_some(), "the matching timer fired");
+        let compress = &sessions["session_a"].timers[1];
+        assert!(compress.enabled);
+        assert_eq!(compress.last_fired_ms, None);
+        assert_eq!(compress.parked_reason, None);
+        let idle_off = &sessions["session_a"].timers[2];
+        assert!(!idle_off.enabled);
+        assert_eq!(idle_off.last_fired_ms, None);
+        assert_eq!(idle_off.parked_reason, None);
+        idle.last_fired_ms
+    };
+    // An after_compression event fires only its own timer; the session_idle
+    // timer keeps its fire history and stays armed for the next idle event.
+    fire_trigger_timers(&state, "session_a", "after_compression");
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let idle = &sessions["session_a"].timers[0];
+        assert!(idle.enabled);
+        assert_eq!(idle.last_fired_ms, idle_fired_at);
+        let compress = &sessions["session_a"].timers[1];
+        assert!(compress.enabled);
+        assert!(compress.last_fired_ms.is_some());
+        assert_eq!(compress.parked_reason, None);
+        let idle_off = &sessions["session_a"].timers[2];
+        assert_eq!(idle_off.last_fired_ms, None);
+    }
+}
+
+#[test]
+fn timer_commands_accept_trigger_fields_on_the_wire() {
+    let state = routing_test_state();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TimerCreate {
+            session_id: "session_a".into(),
+            name: Some("c-watch".into()),
+            prompt: "after every compression, continue the work file".into(),
+            mode: Some("trigger".into()),
+            after_ms: None,
+            at: None,
+            interval_ms: None,
+            trigger: Some("after_compression".into()),
+            queue_timeout_minutes: 0,
+            allow_agent_edit: false,
+        },
+    )
+    .unwrap();
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let timer = &sessions["session_a"].timers[0];
+        assert_eq!(timer.spec.mode, "trigger");
+        assert_eq!(timer.spec.trigger.as_deref(), Some("after_compression"));
+        assert!(!timer.spec.allow_agent_edit, "wire flag must be persisted");
+    }
+    // A trigger schedule mixed with calendar fields is rejected over the wire.
+    let error = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TimerCreate {
+            session_id: "session_a".into(),
+            name: Some("bad".into()),
+            prompt: "p".into(),
+            mode: Some("trigger".into()),
+            after_ms: Some(1000),
+            at: None,
+            interval_ms: None,
+            trigger: Some("session_idle".into()),
+            queue_timeout_minutes: 0,
+            allow_agent_edit: true,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("schedule_not_allowed_for_trigger"),
+        "{error}"
+    );
+    // TimerUpdate can move an existing timer into trigger mode.
+    let timer_id = state.sessions.lock().unwrap()["session_a"].timers[0]
+        .spec
+        .timer_id
+        .clone();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TimerUpdate {
+            session_id: "session_a".into(),
+            timer_id,
+            prompt: "after every compression, continue the work file".into(),
+            name: None,
+            mode: Some("trigger".into()),
+            after_ms: None,
+            at: None,
+            interval_ms: None,
+            trigger: Some("session_idle".into()),
+            queue_timeout_minutes: None,
+        },
+    )
+    .unwrap();
+    let sessions = state.sessions.lock().unwrap();
+    let timer = &sessions["session_a"].timers[0];
+    assert_eq!(timer.spec.mode, "trigger");
+    assert_eq!(timer.spec.trigger.as_deref(), Some("session_idle"));
+    assert_eq!(timer.next_fire_ms, u64::MAX);
+}
+
+fn context_compress_completed_topic(session_id: &str, worker_id: &str) -> CoreTopicEvent {
+    CoreTopicEvent::new(
+        session_id,
+        CoreTopic::new(
+            CORE_TOPIC_CONTEXT_COMPRESS,
+            json!({"name": CORE_TOPIC_CONTEXT_COMPRESS}),
+        ),
+        CoreSessionState::Running,
+        json!({
+            "phase": "completed",
+            "estimated_before_tokens": 200_000_u64,
+            "estimated_after_tokens": 80_000_u64,
+        }),
+    )
+    .with_worker_scope(test_context_id(session_id), worker_id.to_string())
+}
+
+fn primary_worker_id_of(state: &AppState, session_id: &str) -> String {
+    state.sessions.lock().unwrap()[session_id]
+        .primary_worker_id
+        .clone()
+}
+
+fn turn_finished_outcome(summary: &str, finished: bool) -> TurnOutcome {
+    let mut outcome =
+        TurnOutcome::final_response(summary, UsageStats::zero(), None, None, Duration::ZERO);
+    outcome.stop_reason = if finished {
+        Some(agent_core::TurnStopReason::TurnFinished)
+    } else {
+        Some(agent_core::TurnStopReason::CancelledByUser)
+    };
+    outcome
+}
+
+#[test]
+fn real_worker_turn_finished_fires_session_idle_trigger_timer() {
+    let state = routing_test_state();
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let session_id = register_timer_model_worker(
+        &state,
+        TimerPromptCaptureModel {
+            prompts: Arc::clone(&prompts),
+        },
+        "idle_trig",
+    );
+    create_session_timer(
+        &state,
+        &session_id,
+        Some("idle-watch".into()),
+        "session idle wake job".into(),
+        Some("trigger".into()),
+        None,
+        None,
+        None,
+        Some("session_idle".into()),
+        u64::MAX,
+        true,
+    )
+    .unwrap();
+    // A user turn is in flight when the model ends it through task_finished:
+    // the TurnFinished boundary (dispatched with the real worker scope) must
+    // fire the trigger timer.
+    start_web_turn(&state, &session_id, "long task").unwrap();
+    let worker_id = primary_worker_id_of(&state, &session_id);
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        &test_context_id(&session_id),
+        &worker_id,
+        CoreSessionWorkerEvent::TurnFinished {
+            outcome: turn_finished_outcome("task_finished summary as final answer", true),
+        },
+    );
+
+    // A session_idle timer stays armed by design (every idle boundary fires
+    // it again), so once the fired turn has run and reached the model the
+    // test deletes the timer - the documented way to end the wake chain.
+    drain_until(
+        &state,
+        20_000,
+        || {
+            let sessions = state.sessions.lock().unwrap();
+            let session = &sessions[&session_id];
+            session
+                .timers
+                .first()
+                .map(|timer| timer.last_fired_ms.is_some())
+                .unwrap_or(false)
+                && session
+                    .messages
+                    .iter()
+                    .any(|message| message.text == "timer turn done")
+        },
+        "session_idle-fired turn to finish",
+    );
+    let timer_id = state.sessions.lock().unwrap()[&session_id].timers[0]
+        .spec
+        .timer_id
+        .clone();
+    delete_session_timer(&state, &session_id, &timer_id).unwrap();
+    drain_until(
+        &state,
+        20_000,
+        || {
+            let sessions = state.sessions.lock().unwrap();
+            let session = &sessions[&session_id];
+            session.state == "ready" && session.timers.is_empty()
+        },
+        "session to settle after the timer is deleted",
+    );
+    let sessions = state.sessions.lock().unwrap();
+    assert!(sessions[&session_id].timers.is_empty());
+    assert!(
+        prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|prompt| prompt.contains("session idle wake job")),
+        "the trigger prompt must reach the model"
+    );
+}
+
+#[test]
+fn cancelled_turn_does_not_fire_session_idle_trigger_timer() {
+    let state = routing_test_state();
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let session_id = register_timer_model_worker(
+        &state,
+        TimerPromptCaptureModel {
+            prompts: Arc::clone(&prompts),
+        },
+        "idle_cancel",
+    );
+    create_session_timer(
+        &state,
+        &session_id,
+        Some("idle-watch".into()),
+        "session idle wake job".into(),
+        Some("trigger".into()),
+        None,
+        None,
+        None,
+        Some("session_idle".into()),
+        u64::MAX,
+        true,
+    )
+    .unwrap();
+    start_web_turn(&state, &session_id, "long task").unwrap();
+    handle_worker_event(
+        &state,
+        &session_id,
+        CoreSessionWorkerEvent::TurnFinished {
+            outcome: turn_finished_outcome("cancelled run", false),
+        },
+    );
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let timer = &sessions[&session_id].timers[0];
+        assert!(timer.enabled);
+        assert_eq!(timer.last_fired_ms, None);
+        assert_eq!(timer.parked_reason, None);
+    }
+    assert!(prompts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn real_worker_compression_completed_fires_after_compression_trigger_timer() {
+    let state = routing_test_state();
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let session_id = register_timer_model_worker(
+        &state,
+        TimerPromptCaptureModel {
+            prompts: Arc::clone(&prompts),
+        },
+        "compress_trig",
+    );
+    create_session_timer(
+        &state,
+        &session_id,
+        Some("compress-watch".into()),
+        "post compression continuation job".into(),
+        Some("trigger".into()),
+        None,
+        None,
+        None,
+        Some("after_compression".into()),
+        u64::MAX,
+        true,
+    )
+    .unwrap();
+    let worker_id = primary_worker_id_of(&state, &session_id);
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        &test_context_id(&session_id),
+        &worker_id,
+        CoreSessionWorkerEvent::Topics(vec![context_compress_completed_topic(
+            &session_id,
+            &worker_id,
+        )]),
+    );
+
+    // The primary worker's compression boundary fires the timer; the fired
+    // turn reaches the model. The test then deletes the timer so no further
+    // compression can re-fire it.
+    drain_until(
+        &state,
+        20_000,
+        || {
+            let sessions = state.sessions.lock().unwrap();
+            let session = &sessions[&session_id];
+            session
+                .timers
+                .first()
+                .map(|timer| timer.last_fired_ms.is_some())
+                .unwrap_or(false)
+                && session
+                    .messages
+                    .iter()
+                    .any(|message| message.text == "timer turn done")
+        },
+        "after_compression-fired turn to finish",
+    );
+    assert!(
+        prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|prompt| prompt.contains("post compression continuation job")),
+        "the trigger prompt must reach the model"
+    );
+    let timer_id = state.sessions.lock().unwrap()[&session_id].timers[0]
+        .spec
+        .timer_id
+        .clone();
+    delete_session_timer(&state, &session_id, &timer_id).unwrap();
+    drain_until(
+        &state,
+        20_000,
+        || {
+            let sessions = state.sessions.lock().unwrap();
+            let session = &sessions[&session_id];
+            session.state == "ready" && session.timers.is_empty()
+        },
+        "session to settle after the timer is deleted",
+    );
+}
+
+#[test]
+fn child_worker_compression_does_not_fire_after_compression_trigger_timer() {
+    let state = routing_test_state();
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let session_id = register_timer_model_worker(
+        &state,
+        TimerPromptCaptureModel {
+            prompts: Arc::clone(&prompts),
+        },
+        "compress_child",
+    );
+    create_session_timer(
+        &state,
+        &session_id,
+        Some("compress-watch".into()),
+        "post compression continuation job".into(),
+        Some("trigger".into()),
+        None,
+        None,
+        None,
+        Some("after_compression".into()),
+        u64::MAX,
+        true,
+    )
+    .unwrap();
+    let child_worker_id = format!("worker_child_{}", session_id);
+    let topic = context_compress_completed_topic(&session_id, &child_worker_id);
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        &test_context_id(&session_id),
+        &child_worker_id,
+        CoreSessionWorkerEvent::Topics(vec![topic]),
+    );
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let timer = &sessions[&session_id].timers[0];
+        assert!(timer.enabled);
+        assert_eq!(timer.last_fired_ms, None);
+        assert_eq!(timer.parked_reason, None);
+    }
+    assert!(prompts.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -20053,7 +22593,9 @@ fn web_timer_create_auto_names_rejects_duplicates_and_persists() {
         Some(1000),
         None,
         None,
-        0
+        None,
+        0,
+        true
     )
     .unwrap_err()
     .contains("prompt_required"));
@@ -20067,7 +22609,9 @@ fn web_timer_create_auto_names_rejects_duplicates_and_persists() {
         Some(1000),
         None,
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     create_session_timer(
@@ -20079,7 +22623,9 @@ fn web_timer_create_auto_names_rejects_duplicates_and_persists() {
         None,
         Some("2030-01-01T00:00:00Z".to_string()),
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     {
@@ -20101,7 +22647,9 @@ fn web_timer_create_auto_names_rejects_duplicates_and_persists() {
         Some(1000),
         None,
         None,
-        0
+        None,
+        0,
+        true
     )
     .unwrap_err()
     .contains("name_exists"));
@@ -20124,7 +22672,9 @@ fn web_timer_update_edits_prompt_schedule_name_and_delivery() {
         Some(60_000),
         None,
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     create_session_timer(
@@ -20136,7 +22686,9 @@ fn web_timer_update_edits_prompt_schedule_name_and_delivery() {
         Some(1000),
         None,
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     let timer_id = state.sessions.lock().unwrap()["session_a"].timers[0]
@@ -20151,6 +22703,7 @@ fn web_timer_update_edits_prompt_schedule_name_and_delivery() {
         "session_a",
         &timer_id,
         "work2",
+        None,
         None,
         None,
         None,
@@ -20179,6 +22732,7 @@ fn web_timer_update_edits_prompt_schedule_name_and_delivery() {
         None,
         None,
         None,
+        None,
     )
     .unwrap_err()
     .contains("name_exists"));
@@ -20196,6 +22750,7 @@ fn web_timer_update_edits_prompt_schedule_name_and_delivery() {
         Some(30_000),
         None,
         Some(120_000),
+        None,
         Some(5),
     )
     .unwrap();
@@ -20227,6 +22782,7 @@ fn web_timer_update_edits_prompt_schedule_name_and_delivery() {
         None,
         None,
         None,
+        None,
     )
     .unwrap_err()
     .contains("schedule_invalid"));
@@ -20250,7 +22806,9 @@ fn web_timer_toggle_and_delete() {
         Some(1000),
         None,
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     let timer_id = state.sessions.lock().unwrap()["session_a"].timers[0]
@@ -20305,10 +22863,13 @@ fn web_timer_merge_from_core_preserves_host_metadata() {
         after_ms: Some(2000),
         at: None,
         interval_ms: None,
+        trigger: None,
         queue_timeout_minutes: u64::MAX,
         created_by: "model".into(),
+        allow_agent_edit: true,
     };
-    merge_session_timers_from_core(&state, "session_a", &[stale, model_timer]).unwrap();
+    merge_session_timers_from_core(&state, "session_a", &[stale, model_timer], "created", None)
+        .unwrap();
     let timers = state.sessions.lock().unwrap()["session_a"].timers.clone();
     assert_eq!(timers.len(), 2);
     let kept = timers
@@ -20349,7 +22910,9 @@ fn web_timer_merge_from_core_never_reverts_user_edited_prompt() {
         Some(60_000),
         None,
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     let timer_id = state.sessions.lock().unwrap()["session_a"].timers[0]
@@ -20361,6 +22924,7 @@ fn web_timer_merge_from_core_never_reverts_user_edited_prompt() {
         "session_a",
         &timer_id,
         "edited prompt",
+        None,
         None,
         None,
         None,
@@ -20384,10 +22948,13 @@ fn web_timer_merge_from_core_never_reverts_user_edited_prompt() {
         after_ms: Some(2000),
         at: None,
         interval_ms: None,
+        trigger: None,
         queue_timeout_minutes: u64::MAX,
         created_by: "model".into(),
+        allow_agent_edit: true,
     };
-    merge_session_timers_from_core(&state, "session_a", &[stale, model_timer]).unwrap();
+    merge_session_timers_from_core(&state, "session_a", &[stale, model_timer], "created", None)
+        .unwrap();
 
     let timers = state.sessions.lock().unwrap()["session_a"].timers.clone();
     let kept = timers.iter().find(|t| t.spec.timer_id == timer_id).unwrap();
@@ -20403,6 +22970,69 @@ fn web_timer_merge_from_core_never_reverts_user_edited_prompt() {
 }
 
 #[test]
+fn web_timer_core_deletion_honors_user_agent_permission() {
+    let state = routing_test_state();
+    create_session_timer(
+        &state,
+        "session_a",
+        Some("open".into()),
+        "open prompt".into(),
+        Some("once".into()),
+        Some(60_000),
+        None,
+        None,
+        None,
+        0,
+        true,
+    )
+    .unwrap();
+    let open_spec = state.sessions.lock().unwrap()["session_a"].timers[0]
+        .spec
+        .clone();
+    // An explicit agent deletion removes the user timer instead of being
+    // mistaken for a creation whose TimerSync is still queued.
+    merge_session_timers_from_core(&state, "session_a", &[], "deleted", Some(&open_spec)).unwrap();
+    assert!(state.sessions.lock().unwrap()["session_a"]
+        .timers
+        .is_empty());
+
+    create_session_timer(
+        &state,
+        "session_a",
+        Some("locked".into()),
+        "locked prompt".into(),
+        Some("once".into()),
+        Some(60_000),
+        None,
+        None,
+        None,
+        0,
+        false,
+    )
+    .unwrap();
+    let locked_spec = state.sessions.lock().unwrap()["session_a"].timers[0]
+        .spec
+        .clone();
+    assert!(!locked_spec.allow_agent_edit);
+    // Defense in depth: even a stray deletion event cannot remove a timer the
+    // user made read-only for the agent.
+    merge_session_timers_from_core(&state, "session_a", &[], "deleted", Some(&locked_spec))
+        .unwrap();
+    let timers = state.sessions.lock().unwrap()["session_a"].timers.clone();
+    assert_eq!(
+        timers.len(),
+        1,
+        "agent changes disabled must keep the timer"
+    );
+    assert_eq!(timers[0].spec.name, "locked");
+
+    // Any non-deletion event still keeps user timers missing from Core's
+    // reported set (in-flight creation race guard).
+    merge_session_timers_from_core(&state, "session_a", &[], "created", None).unwrap();
+    assert_eq!(state.sessions.lock().unwrap()["session_a"].timers.len(), 1);
+}
+
+#[test]
 fn web_timer_fire_due_enqueues_into_active_turn() {
     let state = routing_test_state();
     create_session_timer(
@@ -20414,7 +23044,9 @@ fn web_timer_fire_due_enqueues_into_active_turn() {
         Some(1000),
         None,
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     // Simulate a turn in flight: pending_turn_id alone satisfies the
@@ -20447,7 +23079,9 @@ fn web_timer_fire_due_enqueues_into_active_turn() {
         Some(1000),
         None,
         Some(60_000),
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     {
@@ -20467,6 +23101,29 @@ fn web_timer_fire_due_enqueues_into_active_turn() {
 }
 
 #[test]
+fn timer_immediate_delivery_queue_fallback_has_retry_deadline() {
+    let state = routing_test_state();
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.get_mut("session_a").unwrap().pending_turn_id = Some("turn_fake_active".into());
+    }
+    assert!(enqueue_timer_fire(
+        &state,
+        "session_a",
+        "timer_immediate",
+        "[timer:immediate] retry me".to_string(),
+        0,
+    ));
+    let sessions = state.sessions.lock().unwrap();
+    let item = &sessions["session_a"].message_queue.projection().items[0];
+    let deadline = item
+        .payload
+        .dispatch_deadline_ms
+        .expect("immediate fallback must not wait for a turn boundary");
+    assert!(deadline <= now_ms() as u64 + 1_000);
+}
+
+#[test]
 fn web_timer_fire_due_idle_session_starts_new_timer_turn() {
     let state = routing_test_state();
     create_session_timer(
@@ -20478,7 +23135,9 @@ fn web_timer_fire_due_idle_session_starts_new_timer_turn() {
         Some(1000),
         None,
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     {
@@ -20552,6 +23211,44 @@ impl ModelClient for TimerPromptCaptureModel {
     }
 }
 
+struct BlockingTimerQueueModel {
+    calls: Arc<AtomicUsize>,
+    prompts: Arc<Mutex<Vec<String>>>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ModelClient for BlockingTimerQueueModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let (lock, release) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = release.wait(released).unwrap();
+            }
+        }
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            content: confirmed_xml_response("<final_answer>timer queue delivered</final_answer>"),
+            model_name: "test-model".to_string(),
+            usage: UsageStats {
+                llm_calls: 1,
+                prompt_tokens: 10,
+                completion_tokens: 2,
+                total_tokens: 12,
+                ..UsageStats::zero()
+            },
+            truncated: false,
+        })
+    }
+}
+
 struct TimerToolCallModel {
     calls: u8,
 }
@@ -20568,7 +23265,7 @@ impl ModelClient for TimerToolCallModel {
         // Round 1: call the timer tool through the XML protocol. The child
         // element text form exercises the same parsing a real model uses.
         let content = if self.calls == 1 {
-            "<ASSISTANT><free_talk>Scheduling a reminder.</free_talk><actions><timer name=\"schedule reminder\"><op>new</op><name>build-watch</name><prompt>check the long build</prompt><after_ms>60000</after_ms></timer></actions></ASSISTANT>".to_string()
+            "<ASSISTANT><free_talk>Scheduling a reminder.</free_talk><actions><timer_after name=\"schedule reminder\"><name>build-watch</name><prompt>check the long build</prompt><delay_ms>60000</delay_ms></timer_after></actions></ASSISTANT>".to_string()
         } else {
             confirmed_xml_response("<final_answer>Reminder scheduled.</final_answer>")
         };
@@ -20687,7 +23384,9 @@ fn real_worker_timer_fire_delivers_prompt_and_completes_turn() {
         Some(1000),
         None,
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     // Force the timer due on the next scheduler tick.
@@ -20734,6 +23433,146 @@ fn real_worker_timer_fire_delivers_prompt_and_completes_turn() {
             .iter()
             .any(|turn| { turn.user_entries.iter().any(|entry| entry.kind == "timer") }));
     }
+    shutdown_timer_workers(&state);
+}
+
+#[test]
+fn real_worker_timer_queue_timeout_appends_to_active_turn_without_turn_boundary() {
+    let state = routing_test_state();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let session_id = register_timer_model_worker(
+        &state,
+        BlockingTimerQueueModel {
+            calls: Arc::clone(&calls),
+            prompts: Arc::clone(&prompts),
+            release: Arc::clone(&release),
+        },
+        "queue_timeout",
+    );
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TurnSubmit {
+            session_id: session_id.clone(),
+            text: "hold the turn".to_string(),
+            input_kind: None,
+            source_turn_id: None,
+            attachment_ids: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap();
+    drain_until(
+        &state,
+        20_000,
+        || {
+            let sessions = state.sessions.lock().unwrap();
+            sessions[&session_id].active_turn_id.is_some() && calls.load(Ordering::SeqCst) > 0
+        },
+        "blocking active turn",
+    );
+
+    create_session_timer(
+        &state,
+        &session_id,
+        Some("deadline".into()),
+        "deliver at deadline".into(),
+        None,
+        Some(60_000),
+        None,
+        None,
+        None,
+        1,
+        true,
+    )
+    .unwrap();
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.get_mut(&session_id).unwrap().timers[0].next_fire_ms = 0;
+    }
+    fire_due_timers(&state);
+    let (command_id, mut payload) = {
+        let sessions = state.sessions.lock().unwrap();
+        let queue = &sessions[&session_id].message_queue;
+        assert_eq!(queue.len(), 1, "active timer must wait in the queue");
+        let item = &queue.projection().items[0];
+        assert!(
+            item.payload.dispatch_deadline_ms.is_some(),
+            "positive queue timeout must carry a wall-clock deadline"
+        );
+        (item.command_id.clone(), item.payload.clone())
+    };
+    payload.dispatch_deadline_ms = Some(1);
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions
+            .get_mut(&session_id)
+            .unwrap()
+            .message_queue
+            .update_payload(&command_id, payload)
+            .unwrap();
+    }
+    dispatch_timed_out_queue_intents(&state);
+    // The scheduler runs repeatedly; a delivered entry must not be appended twice.
+    dispatch_timed_out_queue_intents(&state);
+    let (queue_empty, timer_entry_count) = {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&session_id];
+        let active_turn_id = session.active_turn_id.as_deref().unwrap_or_default();
+        let count = session
+            .turns
+            .iter()
+            .find(|turn| turn.turn_id == active_turn_id)
+            .map(|turn| {
+                turn.user_entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.kind == "supplement"
+                            && entry.text == "[timer:deadline] deliver at deadline"
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        (session.message_queue.is_empty(), count)
+    };
+    {
+        let (lock, release) = &*release;
+        *lock.lock().unwrap() = true;
+        release.notify_all();
+    }
+    assert!(
+        queue_empty,
+        "expired timer must leave the queue without waiting for turn completion"
+    );
+    assert_eq!(
+        timer_entry_count, 1,
+        "expired timer must enter the active turn immediately exactly once"
+    );
+    drain_until(
+        &state,
+        20_000,
+        || {
+            let sessions = state.sessions.lock().unwrap();
+            let session = &sessions[&session_id];
+            session.state == "ready"
+                && session
+                    .turns
+                    .iter()
+                    .any(|turn| turn.final_answer.as_deref() == Some("timer queue delivered"))
+        },
+        "timer queue supplement to finish",
+    );
+    assert!(
+        prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|prompt| prompt.contains("[timer:deadline] deliver at deadline")),
+        "the supplement must reach a model request"
+    );
     shutdown_timer_workers(&state);
 }
 
@@ -20839,6 +23678,14 @@ fn web_snapshot_serializes_documented_input_modalities_for_every_catalog_model()
         flash["input_modalities"],
         serde_json::json!(["text", "image", "video", "file"])
     );
+    let latest = catalog
+        .iter()
+        .find(|m| m["id"] == "z-glm5.4")
+        .expect("z-glm5.4 entry");
+    assert_eq!(
+        latest["input_modalities"],
+        serde_json::json!(["text", "image"])
+    );
 }
 
 #[test]
@@ -20853,7 +23700,9 @@ fn web_timer_update_prompt_preserves_schedule_and_persists() {
         Some(1000),
         None,
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     let (timer_id, next_fire, enabled) = {
@@ -20876,6 +23725,7 @@ fn web_timer_update_prompt_preserves_schedule_and_persists() {
         None,
         None,
         None,
+        None,
         None
     )
     .unwrap_err()
@@ -20886,6 +23736,7 @@ fn web_timer_update_prompt_preserves_schedule_and_persists() {
         "session_a",
         &timer_id,
         &"x".repeat(8001),
+        None,
         None,
         None,
         None,
@@ -20906,12 +23757,13 @@ fn web_timer_update_prompt_preserves_schedule_and_persists() {
         None,
         None,
         None,
+        None,
         None
     )
     .unwrap_err()
     .contains("timer_not_found"));
     assert!(update_session_timer(
-        &state, "missing", &timer_id, "p", None, None, None, None, None, None
+        &state, "missing", &timer_id, "p", None, None, None, None, None, None, None,
     )
     .unwrap_err()
     .contains("session_not_found"));
@@ -20921,6 +23773,7 @@ fn web_timer_update_prompt_preserves_schedule_and_persists() {
         "session_a",
         &timer_id,
         "  revised prompt  ",
+        None,
         None,
         None,
         None,
@@ -20942,6 +23795,7 @@ fn web_timer_update_prompt_preserves_schedule_and_persists() {
         "session_a",
         &timer_id,
         "revised prompt",
+        None,
         None,
         None,
         None,
@@ -20972,7 +23826,9 @@ fn web_timer_fire_immediate_contrasts_with_queue_delivery() {
         Some(1000),
         None,
         None,
+        None,
         0,
+        true,
     )
     .unwrap();
     {
@@ -21018,7 +23874,9 @@ fn web_timer_fire_immediate_contrasts_with_queue_delivery() {
         Some(1000),
         None,
         None,
+        None,
         u64::MAX,
+        true,
     )
     .unwrap();
     {
@@ -23019,6 +25877,8 @@ fn storage_usage_query_reports_temporary_conversation_mailbox_and_favorite() {
         mailbox_bytes,
         mailbox_files,
         favorite_bytes,
+        dialogue_bytes,
+        process_bytes,
     } = event
     else {
         panic!("expected storage usage event")
@@ -23028,6 +25888,93 @@ fn storage_usage_query_reports_temporary_conversation_mailbox_and_favorite() {
     assert_eq!(mailbox_bytes, expected_mailbox);
     assert_eq!(mailbox_files, 1);
     assert_eq!(favorite_bytes, expected_favorite);
+    // The sparse fixture holds no parseable dialogue lines, so every byte is
+    // reported as the process trail and the two tiers sum to the total.
+    assert_eq!(dialogue_bytes, 0);
+    assert_eq!(process_bytes, 3 * 1024 * 1024);
+    assert_eq!(dialogue_bytes + process_bytes, conversation_bytes);
+}
+
+#[test]
+fn storage_usage_query_splits_dialogue_and_process_tiers() {
+    let (_guard, state, _session_id) = mailbox_e2e_setup("mailbox_e2e_tier_usage");
+    let store = current_session_store(&state).unwrap();
+    let session_id = "tier_usage_session";
+    let stored = agent_core::session_store::new_stored_session(
+        session_id,
+        session_id,
+        "/work",
+        StoredSessionProfile::default(),
+        store.history_path_for_session(session_id),
+    );
+    store.upsert_session(&stored).unwrap();
+    store
+        .append_history_record(
+            session_id,
+            &ChatHistoryRecord::Message {
+                role: ChatHistoryRole::User,
+                turn_id: "t-1".to_string(),
+                created_at_ms: 1,
+                kind: Some("task".to_string()),
+                command_id: None,
+                delivery_state: None,
+                content: "user input".to_string(),
+            },
+        )
+        .unwrap();
+    store
+        .append_history_record(
+            session_id,
+            &ChatHistoryRecord::Message {
+                role: ChatHistoryRole::Assistant,
+                turn_id: "t-1".to_string(),
+                created_at_ms: 2,
+                kind: None,
+                command_id: None,
+                delivery_state: None,
+                content: "final answer".to_string(),
+            },
+        )
+        .unwrap();
+    store
+        .append_history_record(
+            session_id,
+            &ChatHistoryRecord::Event {
+                role: ChatHistoryRole::System,
+                turn_id: "t-1".to_string(),
+                created_at_ms: 3,
+                kind: agent_core::session_store::ChatHistoryEventKind::Progress,
+                content: "p".repeat(5000),
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+
+    let event = handle_command(&state, TEST_PORT, ClientCommand::MemStorageUsageQuery)
+        .unwrap()
+        .unwrap();
+    let WireEvent::MemStorageUsage {
+        conversation_bytes,
+        dialogue_bytes,
+        process_bytes,
+        ..
+    } = event
+    else {
+        panic!("expected storage usage event")
+    };
+    assert!(
+        dialogue_bytes > 0,
+        "user/assistant lines must be counted as dialogue bytes"
+    );
+    assert!(
+        process_bytes > 0,
+        "process lines must count toward the process trail"
+    );
+    assert_eq!(
+        dialogue_bytes + process_bytes,
+        conversation_bytes,
+        "tiers must sum to the total conversation usage"
+    );
 }
 
 #[test]
@@ -23148,7 +26095,7 @@ fn mailbox_body_is_admitted_when_conversation_history_budget_is_exhausted() {
 }
 
 #[test]
-fn conversation_rolling_eviction_deletes_oldest_blocks_first() {
+fn conversation_rolling_eviction_reclaims_process_first_and_spares_dormant_dialogue() {
     let (_guard, state, _session_id) = mailbox_e2e_setup("mailbox_e2e_rolling_history");
     let store = current_session_store(&state).unwrap();
     // The settings command only accepts preset capacities, so the rolling
@@ -23159,58 +26106,108 @@ fn conversation_rolling_eviction_deletes_oldest_blocks_first() {
         .stable_bytes;
     assert_eq!(stable, 4 * 1024 * 1024);
 
-    for (session_id, turns) in [
-        ("roll_old", [("old-1", 1_000_i64), ("old-2", 1_100_i64)]),
-        ("roll_mid", [("mid-1", 2_000_i64), ("mid-2", 2_100_i64)]),
-        ("roll_new", [("new-1", 3_000_i64), ("new-2", 3_100_i64)]),
-    ] {
-        let stored = agent_core::session_store::new_stored_session(
-            session_id,
-            session_id,
-            "/work",
-            StoredSessionProfile::default(),
-            store.history_path_for_session(session_id),
-        );
-        store.upsert_session(&stored).unwrap();
-        for (turn_id, created_at_ms) in turns {
-            store
-                .append_history_record(
-                    session_id,
-                    &ChatHistoryRecord::Message {
-                        role: ChatHistoryRole::User,
-                        turn_id: turn_id.to_string(),
-                        created_at_ms,
-                        kind: None,
-                        command_id: None,
-                        delivery_state: None,
-                        content: "x".repeat(1024 * 1024),
-                    },
-                )
-                .unwrap();
-        }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let dormant_updated_at = now_ms - 20 * 24 * 60 * 60 * 1000;
+
+    // Dormant archive holding only dialogue: tiered eviction must never
+    // drain it, no matter how much pressure the active side generates.
+    let mut dormant = agent_core::session_store::new_stored_session(
+        "roll_dormant",
+        "roll_dormant",
+        "/work",
+        StoredSessionProfile::default(),
+        store.history_path_for_session("roll_dormant"),
+    );
+    dormant.updated_at_ms = dormant_updated_at;
+    store.upsert_session(&dormant).unwrap();
+    for (turn_id, created_at_ms) in [("d-1", now_ms - 100_000), ("d-2", now_ms - 90_000)] {
+        store
+            .append_history_record(
+                "roll_dormant",
+                &ChatHistoryRecord::Message {
+                    role: ChatHistoryRole::User,
+                    turn_id: turn_id.to_string(),
+                    created_at_ms,
+                    kind: None,
+                    command_id: None,
+                    delivery_state: None,
+                    content: "x".repeat(1024 * 1024),
+                },
+            )
+            .unwrap();
     }
 
-    assert!(mem_maintenance::conversation_history_usage(&store).unwrap() > stable);
+    // Active session dominated by one large process record plus its dialogue.
+    let active = agent_core::session_store::new_stored_session(
+        "roll_active",
+        "roll_active",
+        "/work",
+        StoredSessionProfile::default(),
+        store.history_path_for_session("roll_active"),
+    );
+    store.upsert_session(&active).unwrap();
+    store
+        .append_history_record(
+            "roll_active",
+            &ChatHistoryRecord::Event {
+                role: ChatHistoryRole::System,
+                turn_id: "a-1".to_string(),
+                created_at_ms: now_ms - 1_000,
+                kind: agent_core::session_store::ChatHistoryEventKind::Progress,
+                content: "p".repeat(2 * 1024 * 1024 + 500_000),
+                extra: std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    store
+        .append_history_record(
+            "roll_active",
+            &ChatHistoryRecord::Message {
+                role: ChatHistoryRole::User,
+                turn_id: "a-1".to_string(),
+                created_at_ms: now_ms,
+                kind: None,
+                command_id: None,
+                delivery_state: None,
+                content: "x".repeat(1024 * 1024),
+            },
+        )
+        .unwrap();
+
+    assert!(
+        mem_maintenance::conversation_history_usage(&store).unwrap() > stable,
+        "fixture must exceed the shared stable budget"
+    );
+
     let reclaimed =
         mem_maintenance::apply_conversation_rolling_eviction(&state, &store, Some(budget)).unwrap();
     assert!(reclaimed > 0);
-    assert!(
-        read_all_history_records(&store.history_path_for_session("roll_old"))
-            .unwrap()
-            .is_empty(),
-        "the archive holding the globally oldest block must be drained first"
+
+    // Phase A reclaimed the process record; the dormant dialogue is intact.
+    let dormant_records =
+        read_all_history_records(&store.history_path_for_session("roll_dormant")).unwrap();
+    assert_eq!(
+        dormant_records.len(),
+        2,
+        "dormant dialogue must never be drained by rolling eviction"
     );
-    assert!(
-        read_all_history_records(&store.history_path_for_session("roll_mid"))
-            .unwrap()
-            .is_empty(),
-        "the middle archive follows once the oldest one is exhausted"
+    let active_records =
+        read_all_history_records(&store.history_path_for_session("roll_active")).unwrap();
+    assert_eq!(
+        active_records.len(),
+        1,
+        "the process record goes first while the dialogue record stays"
     );
-    let newest = read_all_history_records(&store.history_path_for_session("roll_new")).unwrap();
-    assert_eq!(newest.len(), 2, "the newest blocks must survive");
-    assert!(newest
-        .iter()
-        .all(|record| record.turn_id().starts_with("new-")));
+    assert!(matches!(
+        &active_records[0],
+        ChatHistoryRecord::Message {
+            role: ChatHistoryRole::User,
+            ..
+        }
+    ));
     assert!(mem_maintenance::conversation_history_usage(&store).unwrap() <= stable);
 }
 
@@ -23423,7 +26420,7 @@ fn streaming_preview_broadcasts_are_throttled_and_terminal_answer_drops_pending(
                     "attempt": attempt,
                     "revision": revision,
                     "text": text,
-                    "status": "intermediate"
+                    "status": "streaming"
                 }
             }),
         )
@@ -23507,6 +26504,275 @@ fn streaming_preview_broadcasts_are_throttled_and_terminal_answer_drops_pending(
 }
 
 #[test]
+fn retracted_preview_bypasses_throttle_and_is_not_overwritten_by_next_attempt() {
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let _web_turn = start_web_turn(&state, session_id, "retract a failed attempt").unwrap();
+    let worker_id = test_worker_id(session_id);
+    let core_turn_id = "core_turn_retracted_preview";
+    handle_worker_event(
+        &state,
+        session_id,
+        CoreSessionWorkerEvent::TurnProjection(agent_core::TurnProjection::Active(
+            agent_core::ActiveTurnProjection {
+                token: agent_core::TurnToken {
+                    session_id: session_id.to_string(),
+                    turn_id: core_turn_id.to_string(),
+                    epoch: 1,
+                },
+                stop_requested: false,
+                input_admission: agent_core::TurnInputAdmission::Open,
+                activity: agent_core::TurnActivity::Running,
+            },
+        )),
+    );
+    let mut receiver = state.events.subscribe();
+    let preview = |attempt: u64, revision: u64, response: Value| {
+        CoreTopicEvent::new(
+            session_id,
+            CoreTopic::new("core.model.preview", json!({})),
+            CoreSessionState::WaitingModel,
+            json!({
+                "turn_id": core_turn_id,
+                "attempt": attempt,
+                "revision": revision,
+                "interruption": null,
+                "response": response
+            }),
+        )
+        .with_worker_scope(test_context_id(session_id), worker_id.clone())
+    };
+
+    // The first streaming frame broadcasts and opens the throttle window.
+    response_preview::publish(
+        &state,
+        session_id,
+        &worker_id,
+        &preview(
+            1,
+            1,
+            json!({
+                "attempt": 1,
+                "revision": 1,
+                "text": "HTTP early response",
+                "status": "streaming"
+            }),
+        ),
+    );
+    assert_eq!(drain_wire_events(&mut receiver).len(), 1);
+
+    // Invalid XML retracts attempt 1 inside the throttle window. The retraction
+    // is a one-shot state transition; it must reach the wire immediately
+    // instead of sitting in pending where the next attempt's frame could
+    // overwrite it.
+    response_preview::publish(&state, session_id, &worker_id, &preview(1, 2, Value::Null));
+    let drained = drain_wire_events(&mut receiver);
+    assert_eq!(
+        drained.len(),
+        1,
+        "retraction must bypass the throttle window: {drained:?}"
+    );
+    match &drained[0] {
+        WireEvent::CoreTopic { event, .. } => {
+            assert_eq!(event["payload"]["attempt"], json!(1));
+            assert_eq!(event["payload"]["response"], Value::Null);
+        }
+        other => panic!("expected preview topic, got {other:?}"),
+    }
+
+    // The repair attempt's streaming frame lands right after. It is a regular
+    // streaming frame and may be withheld, but the retraction is already on the
+    // wire and can no longer be overwritten.
+    response_preview::publish(
+        &state,
+        session_id,
+        &worker_id,
+        &preview(
+            2,
+            3,
+            json!({
+                "attempt": 2,
+                "revision": 3,
+                "text": "HTTP final",
+                "status": "streaming"
+            }),
+        ),
+    );
+    assert_eq!(drain_wire_events(&mut receiver).len(), 0);
+    assert!(state.sessions.lock().unwrap()[session_id]
+        .preview_throttle
+        .pending
+        .is_some());
+}
+
+#[test]
+fn periodic_flush_broadcasts_withheld_preview_without_next_worker_event() {
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let _web_turn = start_web_turn(&state, session_id, "flush a quiet stream").unwrap();
+    let worker_id = test_worker_id(session_id);
+    let core_turn_id = "core_turn_quiet_preview";
+    handle_worker_event(
+        &state,
+        session_id,
+        CoreSessionWorkerEvent::TurnProjection(agent_core::TurnProjection::Active(
+            agent_core::ActiveTurnProjection {
+                token: agent_core::TurnToken {
+                    session_id: session_id.to_string(),
+                    turn_id: core_turn_id.to_string(),
+                    epoch: 1,
+                },
+                stop_requested: false,
+                input_admission: agent_core::TurnInputAdmission::Open,
+                activity: agent_core::TurnActivity::Running,
+            },
+        )),
+    );
+    let mut receiver = state.events.subscribe();
+    let preview = |revision: u64, text: &str| {
+        CoreTopicEvent::new(
+            session_id,
+            CoreTopic::new("core.model.preview", json!({})),
+            CoreSessionState::WaitingModel,
+            json!({
+                "turn_id": core_turn_id,
+                "attempt": 1,
+                "revision": revision,
+                "interruption": null,
+                "response": {
+                    "attempt": 1,
+                    "revision": revision,
+                    "text": text,
+                    "status": "streaming"
+                }
+            }),
+        )
+        .with_worker_scope(test_context_id(session_id), worker_id.clone())
+    };
+
+    // First frame broadcasts immediately; the next lands inside the throttle
+    // window and is withheld.
+    response_preview::publish(&state, session_id, &worker_id, &preview(1, "alpha"));
+    assert_eq!(drain_wire_events(&mut receiver).len(), 1);
+    response_preview::publish(&state, session_id, &worker_id, &preview(2, "alpha beta"));
+    assert_eq!(drain_wire_events(&mut receiver).len(), 0);
+    assert!(state.sessions.lock().unwrap()[session_id]
+        .preview_throttle
+        .pending
+        .is_some());
+
+    // The stream goes quiet: no further worker event arrives to trigger the
+    // per-event flush, so the periodic bridge tick must release the withheld
+    // frame once its window elapses.
+    std::thread::sleep(std::time::Duration::from_millis(160));
+    response_preview::flush_due_previews(&state);
+    let drained = drain_wire_events(&mut receiver);
+    assert_eq!(drained.len(), 1, "withheld preview must flush on the tick");
+    // The withheld frame is delta-encoded against the already broadcast base.
+    assert!(drained.iter().any(|event| match event {
+        WireEvent::CoreTopic { event, .. } => {
+            event["payload"]["response"]["text_delta"] == json!(" beta")
+                && event["payload"]["response"]["text_base_len"] == json!(5)
+        }
+        _ => false,
+    }));
+    assert!(state.sessions.lock().unwrap()[session_id]
+        .preview_throttle
+        .pending
+        .is_none());
+}
+
+#[test]
+fn settled_intermediate_preview_bypasses_broadcast_throttle_without_later_events() {
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let _web_turn = start_web_turn(&state, session_id, "settle the intermediate preview").unwrap();
+    let worker_id = test_worker_id(session_id);
+    let core_turn_id = "core_turn_intermediate_preview";
+    handle_worker_event(
+        &state,
+        session_id,
+        CoreSessionWorkerEvent::TurnProjection(agent_core::TurnProjection::Active(
+            agent_core::ActiveTurnProjection {
+                token: agent_core::TurnToken {
+                    session_id: session_id.to_string(),
+                    turn_id: core_turn_id.to_string(),
+                    epoch: 1,
+                },
+                stop_requested: false,
+                input_admission: agent_core::TurnInputAdmission::Open,
+                activity: agent_core::TurnActivity::Running,
+            },
+        )),
+    );
+    let mut receiver = state.events.subscribe();
+    let preview = |revision: u64, status: &str| {
+        CoreTopicEvent::new(
+            session_id,
+            CoreTopic::new("core.model.preview", json!({})),
+            CoreSessionState::WaitingModel,
+            json!({
+                "turn_id": core_turn_id,
+                "attempt": 1,
+                "revision": revision,
+                "interruption": null,
+                "response": {
+                    "attempt": 1,
+                    "revision": revision,
+                    "text": "partial answer",
+                    "status": status
+                }
+            }),
+        )
+        .with_worker_scope(test_context_id(session_id), worker_id.clone())
+    };
+
+    // A streaming frame opens the throttle window and broadcasts at once.
+    response_preview::publish(&state, session_id, &worker_id, &preview(1, "streaming"));
+    assert_eq!(drain_wire_events(&mut receiver).len(), 1);
+
+    // The parser settles the attempt as intermediate. This is a one-shot state
+    // transition, not another streaming tick; it must not wait for a later
+    // topic event, because the next event may be a long-running foreground tool
+    // with no preview traffic until it finishes.
+    response_preview::publish(&state, session_id, &worker_id, &preview(2, "intermediate"));
+    let drained = drain_wire_events(&mut receiver);
+    assert_eq!(
+        drained.len(),
+        1,
+        "settled intermediate frame must broadcast immediately: {drained:?}"
+    );
+    assert!(state.sessions.lock().unwrap()[session_id]
+        .preview_throttle
+        .pending
+        .is_none());
+    let status = match &drained[0] {
+        WireEvent::CoreTopic { event, .. } => event["payload"]["response"]["status"].clone(),
+        _ => json!(null),
+    };
+    assert_eq!(status, json!("intermediate"));
+
+    // If a streaming frame is already withheld, the settled frame must flush it
+    // first so wire order remains monotonic.
+    response_preview::publish(&state, session_id, &worker_id, &preview(3, "streaming"));
+    assert!(state.sessions.lock().unwrap()[session_id]
+        .preview_throttle
+        .pending
+        .is_some());
+    response_preview::publish(&state, session_id, &worker_id, &preview(4, "intermediate"));
+    let drained = drain_wire_events(&mut receiver);
+    assert_eq!(drained.len(), 2);
+    let statuses = drained
+        .iter()
+        .map(|event| match event {
+            WireEvent::CoreTopic { event, .. } => event["payload"]["response"]["status"].clone(),
+            _ => json!(null),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(statuses, vec![json!("streaming"), json!("intermediate")]);
+}
+
+#[test]
 fn streaming_preview_interruption_frame_survives_terminal_flush() {
     let state = routing_test_state();
     let session_id = "session_a";
@@ -23549,7 +26815,7 @@ fn streaming_preview_interruption_frame_survives_terminal_flush() {
                     "attempt": attempt,
                     "revision": revision,
                     "text": "HTTP early response",
-                    "status": "intermediate"
+                    "status": "streaming"
                 }
             }),
         )
@@ -23793,11 +27059,12 @@ fn settled_final_preview_bypasses_broadcast_throttle_and_keeps_wire_order() {
 }
 
 mod session_resource_observation_tests {
+    use super::{handle_command, routing_test_state, ClientCommand, WireEvent, TEST_PORT};
     use crate::server::session_resource_monitor::{
-        dominant_memory_session, dominant_share_suffix, render_observation, ResourceObservation,
-        SessionObservationState,
+        dominant_memory_session, dominant_share_suffix, render_observation, CachedResourceSweep,
+        ResourceObservation, ResourceSampleCache, SessionObservationState,
     };
-    use agent_core::resource_caps::{JobResourceUsage, SessionResourceUsage};
+    use agent_core::resource_caps::{JobResourceUsage, SessionResourceUsage, SystemResourceUsage};
 
     fn usage(
         cpu_usage_usec: u64,
@@ -23848,6 +27115,104 @@ mod session_resource_observation_tests {
             oom_kill_count,
             memory_current_bytes: Some(1024),
         }
+    }
+
+    #[test]
+    fn resource_usage_query_shares_the_monitor_sweep_across_tabs() {
+        let state = routing_test_state();
+        let cached = SessionResourceUsage {
+            memory_current_bytes: Some(4_000),
+            memory_anon_bytes: Some(3_000),
+            cpu_usage_usec: Some(1_000_000),
+            ..Default::default()
+        };
+        let mut sessions = std::collections::HashMap::new();
+        sessions.insert("session_a".to_string(), cached);
+        state.resource_samples.publish_sweep(CachedResourceSweep {
+            sampled_at_ms: 12345,
+            system: Some(SystemResourceUsage {
+                cpu_busy_ticks: Some(10),
+                cpu_total_ticks: Some(20),
+                memory_total_bytes: Some(32 * 1024 * 1024 * 1024),
+                memory_available_bytes: Some(16 * 1024 * 1024 * 1024),
+            }),
+            sessions,
+        });
+
+        let event = handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionResourceUsageQuery {
+                session_id: "session_a".to_string(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let WireEvent::SessionResourceUsage {
+            sampled_at_ms,
+            usage,
+            system,
+            ..
+        } = event
+        else {
+            panic!("expected a session resource usage event")
+        };
+        // The cached sweep timestamp, not a fresh wall-clock sample: every
+        // tab reads the same monitor sweep.
+        assert_eq!(sampled_at_ms, 12345);
+        let usage = usage.expect("cached session sample must surface");
+        assert_eq!(usage.memory_current_bytes, Some(4_000));
+        assert_eq!(usage.memory_anon_bytes, Some(3_000));
+        let system = system.expect("cached system sample must surface");
+        assert_eq!(system.cpu_total_ticks, Some(20));
+    }
+
+    #[test]
+    fn resource_sample_cache_replaces_the_whole_sweep_atomically() {
+        let cache = ResourceSampleCache::new();
+        let mut sessions = std::collections::HashMap::new();
+        sessions.insert("a".to_string(), SessionResourceUsage::default());
+        sessions.insert("b".to_string(), SessionResourceUsage::default());
+        // A sweep without a usable machine-wide snapshot is never served:
+        // queries keep their direct-probe fallback.
+        cache.publish_sweep(CachedResourceSweep {
+            sampled_at_ms: 1,
+            system: None,
+            sessions,
+        });
+        assert!(cache.lookup_sweep("a").is_none());
+
+        let mut sessions = std::collections::HashMap::new();
+        sessions.insert("a".to_string(), SessionResourceUsage::default());
+        sessions.insert("b".to_string(), SessionResourceUsage::default());
+        cache.publish_sweep(CachedResourceSweep {
+            sampled_at_ms: 2,
+            system: Some(SystemResourceUsage {
+                cpu_busy_ticks: Some(1),
+                cpu_total_ticks: Some(2),
+                memory_total_bytes: Some(8),
+                memory_available_bytes: Some(4),
+            }),
+            sessions,
+        });
+        assert!(cache.lookup_sweep("a").is_some());
+        assert!(cache.lookup_sweep("b").is_some());
+
+        // A later sweep only contains sessions still in the live set, so
+        // replacing it drops everything that left — atomically, with no
+        // per-session bookkeeping and no way for the cache to grow.
+        cache.publish_sweep(CachedResourceSweep {
+            sampled_at_ms: 3,
+            system: Some(SystemResourceUsage {
+                cpu_busy_ticks: Some(1),
+                cpu_total_ticks: Some(2),
+                memory_total_bytes: Some(8),
+                memory_available_bytes: Some(4),
+            }),
+            sessions: std::collections::HashMap::new(),
+        });
+        assert!(cache.lookup_sweep("a").is_none());
+        assert!(cache.lookup_sweep("b").is_none());
     }
 
     #[test]
@@ -24207,6 +27572,10 @@ mod session_work_file_update_persistence_tests {
                 final_answer: Some("done".to_string()),
                 completion: Some(serde_json::json!({ "stop_reason": "Completed" })),
                 events_slimmed: false,
+                history_event_count: 0,
+
+                file_changes: None,
+                file_change_state: TurnFileChangeAccumulator::default(),
             });
         }
 
@@ -24428,4 +27797,1219 @@ fn resource_caps_startup_summary_humanizes_applied_limits() {
     assert_eq!(format_memory_limit("524288000"), "500 MB");
     assert_eq!(format_memory_limit("28310351872"), "26.37 GB");
     assert_eq!(format_cpu_cores("100000 100000").as_deref(), Some("1 core"));
+}
+
+fn work_instruction_env_guard() -> std::sync::MutexGuard<'static, ()> {
+    static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    ENV_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap()
+}
+
+fn work_instruction_fixture_root(prefix: &str) -> PathBuf {
+    std::env::temp_dir().join(unique_web_id(prefix))
+}
+
+#[test]
+fn work_instruction_selection_updates_are_authoritative_and_persisted() {
+    let _env = work_instruction_env_guard();
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let root = work_instruction_fixture_root("timem_web_wi_sel");
+    let workspace = root.join("workspace");
+    let home = root.join("home");
+    std::fs::create_dir_all(workspace.join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "project agents rules").unwrap();
+    std::fs::write(workspace.join(".claude/CLAUDE.md"), "nested claude rules").unwrap();
+    std::fs::write(home.join(".codex/AGENTS.md"), "global codex rules").unwrap();
+    std::env::set_var("TIMEM_WORK_INSTRUCTION_HOME", &home);
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(session_id).unwrap();
+        session.current_dir = workspace.display().to_string();
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Silent;
+    }
+
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionWorkInstructionRefresh {
+            session_id: session_id.to_string(),
+        },
+    )
+    .unwrap();
+
+    let agents_path = workspace.join("AGENTS.md").display().to_string();
+    let claude_path = workspace.join(".claude/CLAUDE.md").display().to_string();
+    let codex_path = home.join(".codex/AGENTS.md").display().to_string();
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let view = &sessions[session_id].work_instruction;
+        assert_eq!(view.mode, "silent");
+        let paths: Vec<_> = view.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                agents_path.as_str(),
+                claude_path.as_str(),
+                codex_path.as_str()
+            ]
+        );
+        assert!(view.files.iter().all(|file| file.selected));
+        assert_eq!(view.files[0].source, "project");
+        assert_eq!(view.files[2].source, "global");
+        assert_eq!(
+            view.files[0].size_bytes,
+            "project agents rules".len() as u64
+        );
+        assert_eq!(view.files[1].size_bytes, "nested claude rules".len() as u64);
+        assert_eq!(view.files[2].size_bytes, "global codex rules".len() as u64);
+        assert!(view.session_work_file.ends_with("Timem.md"));
+    }
+
+    // The always-resident session work file reports its live byte size, so the
+    // picker can show size and token estimates without a separate read path.
+    let work_file_path = {
+        let sessions = state.sessions.lock().unwrap();
+        PathBuf::from(&sessions[session_id].work_instruction.session_work_file)
+    };
+    std::fs::create_dir_all(work_file_path.parent().unwrap()).unwrap();
+    std::fs::write(&work_file_path, "work state").unwrap();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionWorkInstructionRefresh {
+            session_id: session_id.to_string(),
+        },
+    )
+    .unwrap();
+    {
+        let sessions = state.sessions.lock().unwrap();
+        assert_eq!(
+            sessions[session_id]
+                .work_instruction
+                .session_work_file_size_bytes,
+            "work state".len() as u64
+        );
+    }
+
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionWorkInstructionSelectionUpdate {
+            session_id: session_id.to_string(),
+            path: agents_path.clone(),
+            selected: false,
+        },
+    )
+    .unwrap();
+
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[session_id];
+        let selection = session.work_instruction_selection.as_ref().unwrap();
+        assert!(!selection.contains(&agents_path));
+        let deselected = session
+            .work_instruction
+            .files
+            .iter()
+            .find(|file| file.path == agents_path)
+            .unwrap();
+        assert!(!deselected.selected);
+        assert!(session
+            .work_instruction
+            .files
+            .iter()
+            .filter(|file| file.path != agents_path)
+            .all(|file| file.selected));
+    }
+    let stored = current_session_store(&state)
+        .unwrap()
+        .load_session(session_id)
+        .unwrap()
+        .unwrap();
+    // The selection persists in stable sorted order, independent of the
+    // project-first discovery order used for context injection.
+    let mut expected_selection = vec![claude_path.clone(), codex_path.clone()];
+    expected_selection.sort();
+    assert_eq!(
+        stored.work_instruction_selected_files,
+        Some(expected_selection.clone())
+    );
+
+    let rejected = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionWorkInstructionSelectionUpdate {
+            session_id: session_id.to_string(),
+            path: root.join("escape.md").display().to_string(),
+            selected: true,
+        },
+    );
+    assert_eq!(rejected.unwrap_err(), "work_instruction_selection_invalid");
+    // The rejected patch must not have mutated the persisted selection.
+    let stored = current_session_store(&state)
+        .unwrap()
+        .load_session(session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.work_instruction_selected_files,
+        Some(expected_selection.clone())
+    );
+
+    std::env::remove_var("TIMEM_WORK_INSTRUCTION_HOME");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn session_context_includes_only_selected_work_instructions() {
+    let _env = work_instruction_env_guard();
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let root = work_instruction_fixture_root("timem_web_wi_ctx");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(workspace.join(".claude")).unwrap();
+    std::fs::write(
+        workspace.join("AGENTS.md"),
+        "project agents unique_wi_agents",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".claude/CLAUDE.md"),
+        "nested claude unique_wi_claude",
+    )
+    .unwrap();
+    std::env::remove_var("TIMEM_WORK_INSTRUCTION_HOME");
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(session_id).unwrap();
+        session.current_dir = workspace.display().to_string();
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Silent;
+    }
+
+    let default_context = session_context(&state, session_id, &[]).unwrap().unwrap();
+    assert!(default_context.contains("unique_wi_agents"));
+    assert!(default_context.contains("unique_wi_claude"));
+
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionWorkInstructionSelectionUpdate {
+            session_id: session_id.to_string(),
+            path: workspace.join("AGENTS.md").display().to_string(),
+            selected: false,
+        },
+    )
+    .unwrap();
+    let filtered = session_context(&state, session_id, &[]).unwrap().unwrap();
+    assert!(!filtered.contains("unique_wi_agents"));
+    assert!(filtered.contains("unique_wi_claude"));
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn restored_sessions_keep_work_instruction_selection() {
+    let _env = work_instruction_env_guard();
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let root = work_instruction_fixture_root("timem_web_wi_restore");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "keep selection rules").unwrap();
+    // The fixture home contains no instruction files, so the only candidate
+    // is the project AGENTS.md.
+    std::env::set_var("TIMEM_WORK_INSTRUCTION_HOME", root.join("home"));
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(session_id).unwrap();
+        session.current_dir = workspace.display().to_string();
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Silent;
+    }
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionWorkInstructionSelectionUpdate {
+            session_id: session_id.to_string(),
+            path: workspace.join("AGENTS.md").display().to_string(),
+            selected: true,
+        },
+    )
+    .unwrap();
+
+    state.sessions.lock().unwrap().clear();
+    assert_eq!(
+        restore_stored_sessions_after_runtime_restart(&state).unwrap(),
+        1
+    );
+    let sessions = state.sessions.lock().unwrap();
+    let selection = sessions[session_id]
+        .work_instruction_selection
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        selection,
+        &BTreeSet::from([workspace.join("AGENTS.md").display().to_string()])
+    );
+    let view = &sessions[session_id].work_instruction;
+    assert_eq!(view.files.len(), 1);
+    assert!(view.files[0].selected);
+
+    std::env::remove_var("TIMEM_WORK_INSTRUCTION_HOME");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn snapshot_orders_sessions_by_lru_and_fits_each_turns_independently() {
+    // 用户反馈：hello 按 session LRU 排序装载，8MiB turns 预算内的随帧携带，
+    // 超限会话置空 turns 并标记 `turns_omitted`，客户端选中时按需拉取。
+    // LRU 头号会话永远完整携带，保证落地视图可用。
+    // 用户反馈：每个会话独立判断装不装得下——装不下的只省略自己，不再把其后
+    // 的小会话一并截掉。
+    let state = routing_test_state();
+    let big_answer = "x".repeat(3 * 1024 * 1024);
+    let mk_turn = |turn_id: &str, created_at_ms: u128, answer: Option<String>| WebTurn {
+        preview: None,
+        turn_id: turn_id.to_string(),
+        state: "finished".to_string(),
+        created_at_ms,
+        interrupted_at_ms: None,
+        user_entries: Vec::new(),
+        events: Vec::new(),
+        final_answer: answer,
+        completion: None,
+        events_slimmed: false,
+        history_event_count: 0,
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
+    };
+    let mk_session = |id: &str, ordinal: u32, created_at_ms: u128, answer: Option<String>| {
+        let mut session = test_web_session(id, ordinal, format!("Session {id}"));
+        session.turns = vec![mk_turn(&format!("turn_{id}"), created_at_ms, answer)];
+        session
+    };
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        // ordinal 越大越"新"，但 focus 才是 LRU 头：focus_top 必须排最前。
+        sessions.insert(
+            "zz_ordinal_top".to_string(),
+            mk_session("zz_ordinal_top", 900, 9_000, Some(big_answer.clone())),
+        );
+        sessions.insert(
+            "zz_big_keep".to_string(),
+            mk_session("zz_big_keep", 800, 8_000, Some(big_answer.clone())),
+        );
+        sessions.insert(
+            "zz_big_omit".to_string(),
+            mk_session("zz_big_omit", 700, 7_000, Some(big_answer)),
+        );
+        sessions.insert(
+            "zz_empty".to_string(),
+            mk_session("zz_empty", 600, 6_000, None),
+        );
+    }
+    state
+        .session_view_focus
+        .lock()
+        .unwrap()
+        .insert("zz_empty".to_string(), 10_000);
+
+    let snapshot = snapshot_for(&state, TEST_PORT);
+    let ids: Vec<&str> = snapshot
+        .sessions
+        .iter()
+        .map(|session| session.session_id.as_str())
+        .collect();
+    assert_eq!(ids.first(), Some(&"zz_empty"), "view-focus 必须排到 LRU 头");
+    let find = |id: &str| {
+        snapshot
+            .sessions
+            .iter()
+            .find(|session| session.session_id == id)
+            .expect("session must ship in the snapshot")
+    };
+    assert!(
+        !find("zz_empty").turns_omitted,
+        "LRU 头号会话永远携带完整（瘦身）turns"
+    );
+    assert!(
+        !find("zz_big_keep").turns_omitted && !find("zz_big_keep").turns.is_empty(),
+        "预算内的后续会话照常携带 turns"
+    );
+    // 实际 LRU：empty(focus 10000) → ordinal_top(turn 9000) → big_keep(8000) → big_omit(7000)。
+    // empty(161B) + ordinal_top(3M) + big_keep(3M) ≈ 6M 在预算内：三个都带。
+    assert!(
+        !find("zz_ordinal_top").turns_omitted && !find("zz_big_keep").turns_omitted,
+        "预算内的第二、三个会话照常携带 turns"
+    );
+    // 第四个 3M 会把总量推到 9.4M，超出 8MiB：只省略它自己。
+    let omitted = find("zz_big_omit");
+    assert!(
+        omitted.turns_omitted && omitted.turns.is_empty(),
+        "超预算会话置空 turns 并标记 turns_omitted"
+    );
+    // 夹具里另有两个 2 字节的小会话排在后面：装得下就装，不被大会话连累。
+    assert!(
+        !find("session_a").turns_omitted && !find("session_b").turns_omitted,
+        "排在超预算会话后面的小会话随帧携带"
+    );
+    // 权威内存态不被投影污染：省略只发生在快照克隆里。
+    let memory = state.sessions.lock().unwrap();
+    assert!(!memory.get("zz_big_omit").unwrap().turns_omitted);
+    assert_eq!(memory.get("zz_big_omit").unwrap().turns.len(), 1);
+}
+
+#[test]
+fn snapshot_ships_working_sessions_before_lru_within_turns_budget() {
+    // 用户反馈：刷新时多个会话并行工作，若按 LRU 让当前选中的会话先吃掉
+    // 8MiB 预算，其他活跃会话的 turns 会被省略，切换时只能按需拉取，而拉取
+    // 又会被 Hello/事件重放占满的 socket 背压拒绝，表现为"切过去没有内容"。
+    // 正在工作的会话必须排在 LRU 之前装进预算。
+    let state = routing_test_state();
+    let big_answer = "x".repeat(3 * 1024 * 1024);
+    let mk_turn = |turn_id: &str, created_at_ms: u128, answer: Option<String>| WebTurn {
+        preview: None,
+        turn_id: turn_id.to_string(),
+        state: "finished".to_string(),
+        created_at_ms,
+        interrupted_at_ms: None,
+        user_entries: Vec::new(),
+        events: Vec::new(),
+        final_answer: answer,
+        completion: None,
+        events_slimmed: false,
+        history_event_count: 0,
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
+    };
+    let mk_session = |id: &str, ordinal: u32, created_at_ms: u128, answer: Option<String>| {
+        let mut session = test_web_session(id, ordinal, format!("Session {id}"));
+        session.turns = vec![mk_turn(&format!("turn_{id}"), created_at_ms, answer)];
+        session
+    };
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.insert(
+            "zz_lru_big".to_string(),
+            mk_session("zz_lru_big", 900, 9_000, Some(big_answer.clone())),
+        );
+        sessions.insert(
+            "zz_working".to_string(),
+            mk_session("zz_working", 100, 1_000, Some(big_answer.clone())),
+        );
+        sessions.insert(
+            "zz_idle_small".to_string(),
+            mk_session("zz_idle_small", 800, 8_000, Some("small".to_string())),
+        );
+        sessions.insert(
+            "zz_lru_big_2".to_string(),
+            mk_session("zz_lru_big_2", 700, 7_000, Some(big_answer)),
+        );
+        // 只有 zz_working 在工作；LRU 头是 zz_lru_big（view-focus 最新）。
+        sessions.get_mut("zz_working").unwrap().state = "working".to_string();
+    }
+    state
+        .session_view_focus
+        .lock()
+        .unwrap()
+        .insert("zz_lru_big".to_string(), 10_000);
+    state
+        .session_view_focus
+        .lock()
+        .unwrap()
+        .insert("zz_lru_big_2".to_string(), 9_500);
+
+    let snapshot = snapshot_for(&state, TEST_PORT);
+    let ids: Vec<&str> = snapshot
+        .sessions
+        .iter()
+        .map(|session| session.session_id.as_str())
+        .collect();
+    assert_eq!(
+        ids.first(),
+        Some(&"zz_working"),
+        "正在工作的会话必须排在 LRU 头之前：{:?}",
+        ids
+    );
+    let find = |id: &str| {
+        snapshot
+            .sessions
+            .iter()
+            .find(|session| session.session_id == id)
+            .expect("session must ship in the snapshot")
+    };
+    assert!(
+        !find("zz_working").turns_omitted && !find("zz_working").turns.is_empty(),
+        "活跃会话的 turns 必须随 Hello 携带，不能依赖选中后按需拉取"
+    );
+    assert!(
+        !find("zz_lru_big").turns_omitted,
+        "LRU 头在 working 之后仍完整携带"
+    );
+    // 排序 working(3M) → lru_big(3M) → lru_big_2(3M, 超出 8MiB) → idle_small(小)。
+    assert!(find("zz_lru_big_2").turns_omitted, "超预算的会话只省略自己");
+    assert!(
+        !find("zz_idle_small").turns_omitted && !find("zz_idle_small").turns.is_empty(),
+        "排在超预算大会话后面的小会话装得下就装，不再被连累"
+    );
+}
+
+#[test]
+fn session_view_recency_prefers_the_latest_of_focus_and_turn_activity() {
+    let mut focus = BTreeMap::new();
+    focus.insert("a".to_string(), 300u64);
+    focus.insert("b".to_string(), 9_000u64);
+    let mut session = test_web_session("a", 0, "Session a".to_string());
+    session.turns = vec![WebTurn {
+        preview: None,
+        turn_id: "turn_a".to_string(),
+        state: "finished".to_string(),
+        created_at_ms: 5_000,
+        interrupted_at_ms: None,
+        user_entries: Vec::new(),
+        events: Vec::new(),
+        final_answer: None,
+        completion: None,
+        events_slimmed: false,
+        history_event_count: 0,
+        file_changes: None,
+        file_change_state: TurnFileChangeAccumulator::default(),
+    }];
+    assert_eq!(session_view_recency(&focus, &session), 5_000);
+    let mut session_b = test_web_session("b", 1, "Session b".to_string());
+    session_b.turns = session.turns.clone();
+    assert_eq!(session_view_recency(&focus, &session_b), 9_000);
+    let silent = test_web_session("c", 2, "Session c".to_string());
+    assert_eq!(session_view_recency(&focus, &silent), 0);
+}
+
+#[test]
+fn prune_session_view_focus_drops_dead_sessions_and_caps_entries() {
+    let mut focus = BTreeMap::new();
+    focus.insert("live_new".to_string(), 3_000u64);
+    focus.insert("dead".to_string(), 9_999u64);
+    focus.insert("live_old".to_string(), 1_000u64);
+    let mut live = BTreeSet::new();
+    live.insert("live_new".to_string());
+    live.insert("live_old".to_string());
+    let pruned = prune_session_view_focus(&focus, &live);
+    assert_eq!(pruned.len(), 2);
+    assert_eq!(pruned.get("live_new"), Some(&3_000));
+    assert_eq!(pruned.get("live_old"), Some(&1_000));
+}
+
+#[cfg(unix)]
+#[test]
+fn session_context_surfaces_unreadable_instruction_files_and_ancestors() {
+    use std::os::unix::fs::PermissionsExt;
+    let _env = work_instruction_env_guard();
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let root = work_instruction_fixture_root("timem_web_wi_unreadable");
+    let repo = root.join("repo");
+    let workspace = repo.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::write(repo.join("CLAUDE.md"), "parent claude unique_wi_parent").unwrap();
+    let agents = workspace.join("AGENTS.md");
+    std::fs::write(&agents, "project agents unique_wi_agents").unwrap();
+    let claude = workspace.join("CLAUDE.md");
+    std::fs::write(&claude, "secret unique_wi_claude").unwrap();
+    std::env::set_var("TIMEM_WORK_INSTRUCTION_HOME", root.join("home"));
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(session_id).unwrap();
+        session.current_dir = workspace.display().to_string();
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Silent;
+    }
+
+    // One unreadable file: the others still load and the gap is named.
+    let mut permissions = std::fs::metadata(&claude).unwrap().permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(&claude, permissions).unwrap();
+    let partial = session_context(&state, session_id, &[]).unwrap().unwrap();
+    assert!(partial.contains("unique_wi_agents"), "{partial}");
+    assert!(partial.contains("unique_wi_parent"), "{partial}");
+    assert!(partial.contains("could not be read"), "{partial}");
+    assert!(partial.contains("CLAUDE.md"), "{partial}");
+    assert!(!partial.contains("secret unique_wi_claude"));
+    assert!(
+        !partial.contains(agent_core::WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX),
+        "{partial}"
+    );
+
+    // Every file unreadable: the marker replaces the block instead of a
+    // silent None, so Core keeps the previous anchor and the model sees why.
+    let mut permissions = std::fs::metadata(&agents).unwrap().permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(&agents, permissions).unwrap();
+    let mut permissions = std::fs::metadata(repo.join("CLAUDE.md"))
+        .unwrap()
+        .permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(repo.join("CLAUDE.md"), permissions).unwrap();
+    let failed = session_context(&state, session_id, &[]).unwrap().unwrap();
+    assert!(
+        failed.contains(agent_core::WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX),
+        "{failed}"
+    );
+    assert!(failed.contains("read_work_instruction_failed"), "{failed}");
+    assert!(!failed.contains("[BEGIN PROJECT INSTRUCTION"), "{failed}");
+
+    for path in [&agents, &claude, &repo.join("CLAUDE.md")] {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o644);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// JSON-protocol scripted model. The first call compacts and only returns once
+/// the test releases it; later calls keep working until the test sets
+/// `finish`, so the Host's completed-compression hook always has a model
+/// round left to receive the refreshed block. Every prompt is captured.
+struct CompactionRefreshCaptureModel {
+    prompts: Arc<Mutex<Vec<String>>>,
+    compact_released: Arc<AtomicBool>,
+    finish: Arc<AtomicBool>,
+}
+
+impl ModelClient for CompactionRefreshCaptureModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        let call = {
+            let mut prompts = self.prompts.lock().unwrap();
+            prompts.push(prompt.to_string());
+            prompts.len()
+        };
+        let response = |content: &str| LlmResponse {
+            tool_calls: Vec::new(),
+            content: content.to_string(),
+            model_name: "test-model".to_string(),
+            usage: UsageStats {
+                llm_calls: 1,
+                ..UsageStats::zero()
+            },
+            truncated: false,
+        };
+        if call == 1 {
+            let started = std::time::Instant::now();
+            while !self.compact_released.load(Ordering::SeqCst) {
+                if should_cancel() || started.elapsed() > Duration::from_secs(10) {
+                    return Err("compact_wait_timeout".to_string());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            return Ok(response(
+                r#"{"free_talk":"compact","context_compress":{"summary":"checkpoint","keywords":"k"}}"#,
+            ));
+        }
+        if self.finish.load(Ordering::SeqCst) {
+            Ok(response(
+                r#"{"status":"ALL_FINISHED","final_answer":"done"}"#,
+            ))
+        } else {
+            Ok(response(r#"{"free_talk":"still working"}"#))
+        }
+    }
+}
+
+#[test]
+fn compaction_completion_refreshes_resident_instructions_through_the_supplement_shuttle() {
+    let _env = work_instruction_env_guard();
+    let mut state = routing_test_state();
+    let ordinal = state.sessions.lock().unwrap().len() as u32;
+    let session_id = unique_web_id("wi_refresh_session");
+    let context_id = test_context_id(&session_id);
+    let root = work_instruction_fixture_root("timem_web_wi_refresh");
+    let workspace = root.join("workspace");
+    let home = root.join("home");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::env::set_var("TIMEM_WORK_INSTRUCTION_HOME", &home);
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let compact_released = Arc::new(AtomicBool::new(false));
+    let finish = Arc::new(AtomicBool::new(false));
+    let runtime_log_path = root.join("runtime.log");
+    state.runtime_log = RuntimeLog::with_path_and_limit(runtime_log_path.clone(), 64 * 1024);
+    let core = AgentCore::new(
+        STATIC_PROMPT,
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &root,
+    );
+    let mut config = state.template.settings.lock().unwrap().config.clone();
+    config.response_protocol = ResponseProtocolKind::Json;
+    let worker_id = state
+        .manager
+        .lock()
+        .unwrap()
+        .spawn_worker_in_session_with_model_client(
+            core,
+            config,
+            CoreSessionWorkerWorkspace::new(&root, root.join("audit.json"), "test-web", "local"),
+            session_id.clone(),
+            context_id.clone(),
+            Some("WI refresh test".to_string()),
+            None,
+            CompactionRefreshCaptureModel {
+                prompts: prompts.clone(),
+                compact_released: compact_released.clone(),
+                finish: finish.clone(),
+            },
+        )
+        .unwrap();
+    let mut session = test_web_session(&session_id, ordinal, "WI refresh test".to_string());
+    session.current_dir = workspace.display().to_string();
+    session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Silent;
+    session.contexts[0] = WebContext {
+        context_id: context_id.clone(),
+        current_dir: workspace.display().to_string(),
+        worker_ids: vec![worker_id.clone()],
+    };
+    session.workers[0].worker_id = worker_id.clone();
+    session.workers[0].context_id = context_id;
+    session.active_context_id = session.contexts[0].context_id.clone();
+    session.primary_worker_id = worker_id;
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), session);
+
+    // The turn starts with no instruction files at all: the turn-start
+    // context is empty and Core has no anchor to re-inject after compaction.
+    submit_turn(&state, &session_id, "long running task".to_string()).unwrap();
+    let started = std::time::Instant::now();
+    while prompts.lock().unwrap().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "model not called"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!prompts.lock().unwrap()[0].contains("work_directory_instructions"));
+
+    // The instruction file appears mid-turn; the compaction completes while
+    // the turn keeps running. The Host's completed-compression hook must push
+    // the fresh block through the supplement shuttle on its own (no direct
+    // call from the test).
+    std::fs::write(workspace.join("AGENTS.md"), "unique_wi_refresh_rules").unwrap();
+    compact_released.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let mut hook_fired = false;
+    loop {
+        for (event_session_id, event_context_id, event_worker_id, event) in
+            drain_worker_events(&state)
+        {
+            handle_scoped_worker_event(
+                &state,
+                &event_session_id,
+                &event_context_id,
+                &event_worker_id,
+                event,
+            );
+        }
+        if !hook_fired
+            && std::fs::read_to_string(&runtime_log_path)
+                .map(|log| log.contains("work_instruction_refreshed_after_compaction"))
+                .unwrap_or(false)
+        {
+            hook_fired = true;
+            finish.store(true, Ordering::SeqCst);
+        }
+        let done = state.sessions.lock().unwrap()[&session_id]
+            .messages
+            .iter()
+            .any(|message| message.text == "done");
+        if done || started.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(hook_fired, "the Host hook must refresh after compaction");
+    let captured = prompts.lock().unwrap().clone();
+    assert!(captured.len() >= 3, "prompts: {captured:?}");
+    assert!(
+        captured[captured.len() - 1].contains("unique_wi_refresh_rules"),
+        "the post-compaction prompt must carry the refreshed block: {}",
+        captured[captured.len() - 1]
+    );
+    assert!(state.sessions.lock().unwrap()[&session_id]
+        .messages
+        .iter()
+        .any(|message| message.text == "done"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// JSON-protocol scripted model for the mid-turn screenshot path: the first
+/// call blocks until released, later calls finish once `finish` is set. Every
+/// rendered prompt is captured.
+#[test]
+fn compaction_completion_relists_the_turn_attachments_through_the_supplement_shuttle() {
+    // e2e finding (isolated Host): a mid-turn compaction replaced the block
+    // that listed the user's uploads, so the model lost every attachment
+    // path (`readfile` targets) and the image note for the rest of the turn.
+    // The Host must re-list the running turn's attachments once per completed
+    // compaction, through the same runtime shuttle as the instruction refresh.
+    let _env = work_instruction_env_guard();
+    let mut state = routing_test_state();
+    let ordinal = state.sessions.lock().unwrap().len() as u32;
+    let session_id = unique_web_id("attach_refresh_session");
+    let context_id = test_context_id(&session_id);
+    let root = work_instruction_fixture_root("timem_web_attach_refresh");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::env::set_var("TIMEM_WORK_INSTRUCTION_HOME", root.join("home"));
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let compact_released = Arc::new(AtomicBool::new(false));
+    let finish = Arc::new(AtomicBool::new(false));
+    let runtime_log_path = root.join("runtime.log");
+    state.runtime_log = RuntimeLog::with_path_and_limit(runtime_log_path.clone(), 64 * 1024);
+    let core = AgentCore::new(
+        STATIC_PROMPT,
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &root,
+    );
+    let mut config = state.template.settings.lock().unwrap().config.clone();
+    config.response_protocol = ResponseProtocolKind::Json;
+    let worker_id = state
+        .manager
+        .lock()
+        .unwrap()
+        .spawn_worker_in_session_with_model_client(
+            core,
+            config,
+            CoreSessionWorkerWorkspace::new(&root, root.join("audit.json"), "test-web", "local"),
+            session_id.clone(),
+            context_id.clone(),
+            Some("Attachment refresh test".to_string()),
+            None,
+            CompactionRefreshCaptureModel {
+                prompts: prompts.clone(),
+                compact_released: compact_released.clone(),
+                finish: finish.clone(),
+            },
+        )
+        .unwrap();
+    let mut session = test_web_session(&session_id, ordinal, "Attachment refresh test".to_string());
+    session.current_dir = workspace.display().to_string();
+    session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Off;
+    session.contexts[0] = WebContext {
+        context_id: context_id.clone(),
+        current_dir: workspace.display().to_string(),
+        worker_ids: vec![worker_id.clone()],
+    };
+    session.workers[0].worker_id = worker_id.clone();
+    session.workers[0].context_id = context_id;
+    session.active_context_id = session.contexts[0].context_id.clone();
+    session.primary_worker_id = worker_id;
+    let notes_path = root.join("notes.txt");
+    std::fs::write(&notes_path, "attached notes").unwrap();
+    let notes = WebAttachment {
+        id: unique_web_id("upload"),
+        name: "notes.txt".to_string(),
+        path: notes_path.display().to_string(),
+        bytes: 15,
+    };
+    session.attachments.push(notes.clone());
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), session);
+
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("attach-refresh-cmd"),
+        ClientCommand::TurnSubmit {
+            session_id: session_id.clone(),
+            text: "use the attached notes".to_string(),
+            attachment_ids: Some(vec![notes.id.clone()]),
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap()
+    .expect("turn starts");
+    let started = std::time::Instant::now();
+    while prompts.lock().unwrap().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "model not called"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(prompts.lock().unwrap()[0].contains("- notes.txt ("));
+    compact_released.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let mut hook_fired = false;
+    loop {
+        for (event_session_id, event_context_id, event_worker_id, event) in
+            drain_worker_events(&state)
+        {
+            handle_scoped_worker_event(
+                &state,
+                &event_session_id,
+                &event_context_id,
+                &event_worker_id,
+                event,
+            );
+        }
+        if !hook_fired
+            && std::fs::read_to_string(&runtime_log_path)
+                .map(|log| log.contains("turn_attachments_refreshed_after_compaction"))
+                .unwrap_or(false)
+        {
+            hook_fired = true;
+            finish.store(true, Ordering::SeqCst);
+        }
+        let done = state.sessions.lock().unwrap()[&session_id]
+            .messages
+            .iter()
+            .any(|message| message.text == "done");
+        if done || started.elapsed() > Duration::from_secs(20) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        hook_fired,
+        "the Host hook must re-list attachments after compaction"
+    );
+    let captured = prompts.lock().unwrap().clone();
+    let last = captured.last().unwrap();
+    assert!(
+        last.contains("- notes.txt (") && last.contains("attach_refresh"),
+        "the post-compaction prompt must re-list the attachment path: {last}"
+    );
+    assert!(
+        last.contains("checkpoint"),
+        "sanity: the compaction summary is in the same prompt: {last}"
+    );
+    assert_eq!(
+        captured
+            .iter()
+            .filter(|prompt| prompt.matches("- notes.txt (").count() > 1)
+            .count(),
+        0,
+        "the re-listed block must not duplicate a still-visible listing"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+struct SupplementImageCaptureModel {
+    prompts: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+    released: Arc<AtomicBool>,
+    finish: Arc<AtomicBool>,
+}
+
+impl ModelClient for SupplementImageCaptureModel {
+    fn call_model_interaction(
+        &mut self,
+        config: &ModelServiceConfig,
+        request: &agent_core::ModelInteractionRequest,
+        audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        // Render the real wire body so the test sees what the provider sees.
+        let body = agent_core::prepare_model_interaction_http_request(config, request)
+            .model_request
+            .body;
+        self.bodies.lock().unwrap().push(body);
+        self.call_model(config, &request.rendered_prompt, audit_file, should_cancel)
+    }
+
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        let response = |content: &str| LlmResponse {
+            tool_calls: Vec::new(),
+            content: content.to_string(),
+            model_name: "test-model".to_string(),
+            usage: UsageStats {
+                llm_calls: 1,
+                ..UsageStats::zero()
+            },
+            truncated: false,
+        };
+        let started = std::time::Instant::now();
+        while !self.released.load(Ordering::SeqCst) {
+            if should_cancel() || started.elapsed() > Duration::from_secs(10) {
+                return Err("release_wait_timeout".to_string());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        if self.finish.load(Ordering::SeqCst) {
+            Ok(response(
+                r#"{"status":"ALL_FINISHED","final_answer":"SUPPLEMENT_IMAGE_DONE"}"#,
+            ))
+        } else {
+            // A working round needs an action under the Json protocol; a
+            // trivial shell command keeps the turn alive until the
+            // supplement has been consumed.
+            Ok(response(
+                r#"{"free_talk":"still working","working_still_action":[{"run_bash":{"cmd":"printf ok"}}]}"#,
+            ))
+        }
+    }
+}
+
+#[test]
+fn mid_turn_screenshot_supplement_reaches_the_model_as_an_image_part() {
+    // User feedback (session nkm3jo): a .jpg sent while the model was working
+    // only produced an "uploaded files" line; the model called readfile on the
+    // binary, got InvalidEncoding and fell back to OCR. The Host must hand
+    // the picture to the supplement shuttle (image parts are asserted at the
+    // Core wire level by
+    // `mid_turn_supplement_images_reach_the_model_anchored_to_their_own_user_block`)
+    // and tell the model in the same block that the visual content arrives.
+    let state = routing_test_state();
+    let ordinal = state.sessions.lock().unwrap().len() as u32;
+    let session_id = unique_web_id("wi_supplement_image_session");
+    let context_id = test_context_id(&session_id);
+    let root = work_instruction_fixture_root("timem_web_supplement_image");
+    std::fs::create_dir_all(&root).unwrap();
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let released = Arc::new(AtomicBool::new(false));
+    let finish = Arc::new(AtomicBool::new(false));
+    let core = AgentCore::new(
+        STATIC_PROMPT,
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &root,
+    );
+    let mut config = state.template.settings.lock().unwrap().config.clone();
+    config.response_protocol = ResponseProtocolKind::Json;
+    // Same protocol family as the user's real session (openai-responses).
+    config.api_protocol = agent_core::ApiProtocol::OpenAiResponses;
+    let worker_id = state
+        .manager
+        .lock()
+        .unwrap()
+        .spawn_worker_in_session_with_model_client(
+            core,
+            config,
+            CoreSessionWorkerWorkspace::new(&root, root.join("audit.json"), "test-web", "local"),
+            session_id.clone(),
+            context_id.clone(),
+            Some("Supplement image test".to_string()),
+            None,
+            SupplementImageCaptureModel {
+                prompts: prompts.clone(),
+                bodies: bodies.clone(),
+                released: released.clone(),
+                finish: finish.clone(),
+            },
+        )
+        .unwrap();
+    let mut session = test_web_session(&session_id, ordinal, "Supplement image test".to_string());
+    session.current_dir = root.display().to_string();
+    session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Off;
+    session.runtime.settings.bash_approval_mode = BashApprovalMode::Approve;
+    session.contexts[0] = WebContext {
+        context_id: context_id.clone(),
+        current_dir: root.display().to_string(),
+        worker_ids: vec![worker_id.clone()],
+    };
+    session.workers[0].worker_id = worker_id.clone();
+    session.workers[0].context_id = context_id;
+    session.active_context_id = session.contexts[0].context_id.clone();
+    session.primary_worker_id = worker_id;
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), session);
+
+    submit_turn(
+        &state,
+        &session_id,
+        "inspect the measurement chart".to_string(),
+    )
+    .unwrap();
+    // Round one is blocked inside the model while the screenshot arrives as a
+    // pending upload and is sent as a mid-turn supplement.
+    let started = std::time::Instant::now();
+    while !session_has_active_turn(&state, &session_id).unwrap() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "turn not active"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let image_path = root.join("chart.png");
+    std::fs::write(
+        &image_path,
+        [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3],
+    )
+    .unwrap();
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&session_id)
+        .unwrap()
+        .attachments
+        .push(WebAttachment {
+            id: "upload_chart".to_string(),
+            name: "chart.png".to_string(),
+            path: image_path.display().to_string(),
+            bytes: 12,
+        });
+    // Same entry the browser uses (Send while a turn is running).
+    let updated = append_supplement_or_submit_turn(
+        &state,
+        &session_id,
+        "compare the D column in this screenshot".to_string(),
+        Some(&["upload_chart".to_string()]),
+        Some("cmd_supplement_chart"),
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        updated.user_entries.len(),
+        2,
+        "must stay in the active turn"
+    );
+    assert_eq!(updated.user_entries[1].attachments[0].name, "chart.png");
+    assert!(state.sessions.lock().unwrap()[&session_id]
+        .attachments
+        .is_empty());
+    released.store(true, Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    let mut seen_supplement = false;
+    while !seen_supplement && started.elapsed() < Duration::from_secs(15) {
+        for (event_session_id, event_context_id, event_worker_id, event) in
+            drain_worker_events(&state)
+        {
+            handle_scoped_worker_event(
+                &state,
+                &event_session_id,
+                &event_context_id,
+                &event_worker_id,
+                event,
+            );
+        }
+        seen_supplement = prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|prompt| prompt.contains("compare the D column in this screenshot"));
+        if !seen_supplement {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    finish.store(true, Ordering::SeqCst);
+    assert!(seen_supplement, "the supplement must reach the model");
+    let started = std::time::Instant::now();
+    loop {
+        for (event_session_id, event_context_id, event_worker_id, event) in
+            drain_worker_events(&state)
+        {
+            handle_scoped_worker_event(
+                &state,
+                &event_session_id,
+                &event_context_id,
+                &event_worker_id,
+                event,
+            );
+        }
+        let done = state.sessions.lock().unwrap()[&session_id]
+            .messages
+            .iter()
+            .any(|message| message.text == "SUPPLEMENT_IMAGE_DONE");
+        if done || started.elapsed() > Duration::from_secs(15) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let captured = prompts.lock().unwrap().clone();
+    assert!(
+        state.sessions.lock().unwrap()[&session_id]
+            .messages
+            .iter()
+            .any(|message| message.text == "SUPPLEMENT_IMAGE_DONE"),
+        "turn must finish"
+    );
+    let with_supplement = captured
+        .iter()
+        .find(|prompt| prompt.contains("compare the D column in this screenshot"))
+        .expect("the supplement must reach the model");
+    assert!(
+        with_supplement.contains("The user attached image file(s) to this message: chart.png"),
+        "the image note rides with the supplement: {with_supplement}"
+    );
+    assert!(with_supplement.contains("chart.png ("), "{with_supplement}");
+    // The wire body the provider receives: the supplement's user item carries
+    // one image part with the real bytes, next to its own text.
+    use base64::Engine as _;
+    let bodies = bodies.lock().unwrap().clone();
+    let with_image = bodies
+        .iter()
+        .rev()
+        .find_map(|body| {
+            let input = body.get("input")?.as_array()?;
+            input.iter().find_map(|item| {
+                let parts = item.get("content")?.as_array()?;
+                let text = parts
+                    .iter()
+                    .filter(|part| part["type"] == "input_text")
+                    .map(|part| part["text"].as_str().unwrap_or(""))
+                    .collect::<String>();
+                let images = parts
+                    .iter()
+                    .filter(|part| part["type"] == "input_image")
+                    .count();
+                if text.contains("compare the D column") && images == 1 {
+                    parts
+                        .iter()
+                        .find(|part| part["type"] == "input_image")
+                        .and_then(|part| part["image_url"].as_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        })
+        .expect("the supplement's user item must carry exactly one image part");
+    let expected_png = base64::engine::general_purpose::STANDARD
+        .encode([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3]);
+    assert_eq!(
+        with_image,
+        format!("data:image/png;base64,{expected_png}"),
+        "the image part must carry the attachment's bytes"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

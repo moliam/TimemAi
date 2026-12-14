@@ -1,23 +1,27 @@
 import { useThrottledValue } from "./use_throttled_value";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon } from "./tool_invocation";
+import { EMPTY_TURN_EDITS_SUMMARY, FileEditsChip, FileEditsPanel, TurnEditsSummaryBox, turnFileChangesSummary } from "./file_edits_view";
+import { insideMergeableStreamRow, useSelectionGestureGuard } from "./selection_gesture";
 import { EndpointSharePanel, type ShareTransport, type ShareResult } from "./endpoint_share";
 import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, type ProviderSpec } from "./model_endpoints";
 import { persistComposerDraftTexts, readComposerDraftTexts } from "./composer_drafts";
+import { SESSION_CREATE_CONFIRM_TIMEOUT_MS, sessionCreateFailure, sessionCreateUnconfirmed } from "./session_create_guard";
 import { createComposerWriteThrough, type ComposerWriteThrough } from "./composer_input";
 import type { CatalogModel } from "./model_endpoints";
-import { applyBetaDebugDefault } from "./beta_preferences";
-import { StreamUiModeSetting, useStreamArchive, useStreamUiMode, ToolResultStatusSetting, useToolResultStatus } from "./stream_ui_mode";
+import { applyBetaDebugDefault, setBetaPreference, useBetaPreference } from "./beta_preferences";
+import { FileEditsDuringWorkSetting, StreamUiModeSetting, ToolPreviewDuringWorkSetting, useStreamArchive, useStreamUiMode, useToolPreviewDuringWork, ToolResultStatusSetting, useToolResultStatus } from "./stream_ui_mode";
+import { StreamWorkProvider } from "./stream_work_context";
 import { SelfUpgradeSetting } from "./self_upgrade";
 import { StreamText } from "./stream_reveal";
 import { FlippingTime } from "./flipping_time";
 import { UserText } from "./user_text";
 import { CollapsibleSystemEntryText } from "./collapsible_system_entry";
 import { formatUserEntryTime } from "./user_entry_time";
+import { userMessageHistoryItems } from "./user_message_history";
 import {
   AssistantRuntimeProvider,
   ThreadMessageLike,
-  ThreadPrimitive,
   useExternalStoreRuntime,
 } from "@assistant-ui/react";
 import {
@@ -74,7 +78,9 @@ import {
   Gauge,
   Infinity as InfinityIcon,
   GripVertical,
+  Info,
   KeyRound,
+  Layers,
   LoaderCircle,
   Maximize2,
   Menu,
@@ -94,6 +100,7 @@ import {
   Send,
   Share2,
   Settings,
+  Shield,
   Sparkles,
   Star,
   Terminal,
@@ -187,13 +194,18 @@ import {
 import {
   adjacentUserMessageIndex,
   anchorScrollDelta,
+  classifyPinnedScrollChange,
   canScrollInDirection,
   isNearScrollBottom,
   pickViewportTurnAnchor,
   preservePrependScrollTop,
+  resolveFollowLatest,
+  resolveTurnJumpState,
   restoreSessionScrollTop,
   scrollEdgeFades,
   ScrollMetrics,
+  TurnJumpRequest,
+  turnJumpTargetScrollTop,
   ViewportTurnAnchor,
   SessionScrollPosition,
   UserMessageNavigationDirection,
@@ -205,6 +217,7 @@ import {
   activeModelRetryStatus,
   activitiesFromTopic,
   activityFromTopic,
+  redactSensitiveDisplayText,
   applySessionRuntimeProfile,
   appendActivityToCurrentTurn,
   appendTurnEvent,
@@ -230,6 +243,7 @@ import {
   finishTurn,
   groupDecisionsBySessionTurn,
   manualToolGenCommand,
+  MAX_CLIENT_TURN_EVENTS,
   parseMailboxEntryText,
   parseTimerEntryText,
   prependHistoryRecords,
@@ -242,9 +256,6 @@ import {
   reserveSessionDraftSubmission,
   resolveActiveSessionId,
   runtimeConnectionLabel,
-  sessionCacheHitPercent,
-  sessionRuntimeUsage,
-  sessionModelTelemetry,
   sessionCancellationApplies,
   shouldRenderTurnWorkFrame,
   sessionContextUsage,
@@ -262,7 +273,9 @@ import {
   toolActivityDisplayName,
   toolDisplayName,
   turnElapsedMs,
+  turnDefaultsToArchived,
   turnHistoryHydrationOrder,
+  turnsToAutoHydrate,
   turnWorkPhaseBoundary,
   turnLiveUsage,
   timelineEventsSignature,
@@ -271,6 +284,7 @@ import {
   turnTimelinePlacement,
   updateSessionWorkerState,
   visibleRuntimeRestartMarkers,
+  mergeLoadedSessionTurns,
   upsertSession,
   upsertTurn,
 } from "./view_model";
@@ -331,6 +345,8 @@ import {
 } from "./model_endpoints";
 import { createFrameEventQueue } from "./frame_event_queue";
 import {
+  estimateTokensFromBytes,
+  formatKilobytes,
   formatOutputWithThink,
   formatTokens,
   formatTokensCoarse,
@@ -338,12 +354,15 @@ import {
 import {
   computeStreamRetention,
   dedupeFreeTalkItems,
+  repeatsRetainedFreeTalk,
+  streamModelPhase,
   streamToolHandoffIds,
   summarizeConsecutiveToolActivities,
   ToolActivitySummary,
 } from "./activity_groups";
 import {
   QueuedMessage,
+  queuedMessageTimer,
   reorderQueuedMessages,
   reservedQueuedAttachmentIds,
 } from "./queued_messages";
@@ -369,14 +388,21 @@ import {
   formatLiveElapsed,
 } from "./tool_status";
 import { MarkdownContent } from "./markdown_render";
+import { FileLinkProvider } from "./file_links";
 import { BrowserPerformanceTrace } from "./performance_trace";
 import { createFrameTask, FrameTask } from "./frame_task";
 import { reconcileSessionTimelineCache } from "./session_timeline_cache";
 import { requestTimelineNavigationWork } from "./timeline_navigation_work";
 import { selectedUserMessageText, useTimedClipboardCopy } from "./clipboard_copy";
+import { resultTailLines } from "./result_preview";
 import "./styles.css";
 
 const STORED_HISTORY_PAGE_SIZE = 50;
+// 按需拉取被 socket 背压拒绝时的重试上限与间隔。
+const SESSION_TURNS_LOAD_MAX_ATTEMPTS = 8;
+const SESSION_TURNS_LOAD_RETRY_MS = 400;
+// 省略态会话的加载宽限期：超过后仍未拿到 turns 就提示失败并允许手动重试。
+const TURNS_LOAD_GRACE_MS = 10_000;
 const MAX_MOUNTED_SESSION_TIMELINES = 2;
 const TOKEN_STORAGE_KEY = "timem-web-access-token";
 const EMPTY_CHAT_MESSAGES: ChatMessage[] = [];
@@ -452,6 +478,47 @@ function useDialogFocusTrap() {
   }, []);
 }
 
+function readStoredActiveSessionId(): string {
+  try {
+    return window.localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function storeActiveSessionId(sessionId: string): void {
+  try {
+    if (sessionId) {
+      window.localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, sessionId);
+    } else {
+      window.localStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    /* Storage unavailable: per-device restore stays best-effort. */
+  }
+}
+
+const WIRE_FRAME_GZIP_PREFIX = "GZ1\n";
+
+/** ≥64KiB 的大帧（hello/session_turns）由服务端发成 GZ1\n 前缀的 gzip 二进制帧
+ * （axum ws 无 permessage-deflate），用原生 DecompressionStream 解码。 */
+async function parseGzipWireEvent(data: Blob | ArrayBuffer): Promise<WireEvent> {
+  const bytes =
+    data instanceof Blob
+      ? new Uint8Array(await data.arrayBuffer())
+      : new Uint8Array(data);
+  const codec = String.fromCharCode(...bytes.subarray(0, WIRE_FRAME_GZIP_PREFIX.length));
+  if (codec !== WIRE_FRAME_GZIP_PREFIX) {
+    throw new Error("unknown binary wire frame");
+  }
+  const text = await new Response(
+    new Blob([bytes.subarray(WIRE_FRAME_GZIP_PREFIX.length)])
+      .stream()
+      .pipeThrough(new DecompressionStream("gzip")),
+  ).text();
+  return JSON.parse(text) as WireEvent;
+}
+
 function initialAccessToken() {
   const query = new URLSearchParams(window.location.search).get("token") ?? "";
   if (query) {
@@ -516,12 +583,14 @@ function makeMessage(
 
 const SIDEBAR_LAYOUT_STORAGE_KEY = "timem.sidebar-layout.v1";
 const THINKING_CHAIN_STORAGE_KEY = "timem.thinking-chain.v1";
+const ACTIVE_SESSION_STORAGE_KEY = "timem.active-session.v1";
 const THINKING_CHAIN_CHANGE_EVENT = "timem:thinking-chain-change";
 
 // Instance-wide display preference: whether the inline thinking window is
 // rendered while a model round streams. Pure UI preference persisted in the
 // browser like the sidebar layout; every session in this web UI follows it.
 function thinkingChainVisible(): boolean {
+  // Instance-wide display preference; defaults on (explicit "0" opts out).
   try {
     return window.localStorage.getItem(THINKING_CHAIN_STORAGE_KEY) !== "0";
   } catch {
@@ -677,6 +746,13 @@ function TimemApp() {
   const [chatLibraryMode, setChatLibraryMode] = useState<
     "search" | "favorites" | null
   >(null);
+  // 跳转到某个 Turn（检索库的收藏/搜索结果）：只记录请求，由时间线在目标
+  // Turn 真正渲染后再滚动——跨会话时目标会话的 turns 可能还在异步加载。
+  const [turnJumpRequest, setTurnJumpRequest] = useState<TurnJumpRequest | null>(null);
+  // session_turn_locate 的「目标 Turn 不存在于历史」应答（session\u0000turn）；
+  // revision 让状态机在应答到达时重新判定。
+  const turnJumpLocatedMissingRef = useRef<Set<string>>(new Set());
+  const [turnJumpLocateRevision, setTurnJumpLocateRevision] = useState(0);
   const [chatSearchQuery, setChatSearchQuery] = useState("");
   const [chatSearchScope, setChatSearchScope] = useState<
     "all" | "session" | "favorites"
@@ -860,6 +936,8 @@ function TimemApp() {
     useState(false);
   const [pendingContextCompressThreshold, setPendingContextCompressThreshold] =
     useState(false);
+  const [pendingIncludeReasoningInContext, setPendingIncludeReasoningInContext] =
+    useState(false);
   const [pendingResourceCaps, setPendingResourceCaps] = useState(false);
   const [pendingRestorePromptContext, setPendingRestorePromptContext] =
     useState(false);
@@ -880,6 +958,7 @@ function TimemApp() {
   const eventCursorRef = useRef(0);
   const semanticDeliveryRef = useRef(false);
   const creatingSessionRef = useRef(false);
+  const sessionCreateTimerRef = useRef<number | undefined>(undefined);
   const pendingAttachmentRemoveIdsRef = useRef<Set<string>>(new Set());
   const pendingDecisionKeysRef = useRef<Set<string>>(new Set());
   const pendingRenameSessionIdsRef = useRef<Set<string>>(new Set());
@@ -898,6 +977,7 @@ function TimemApp() {
   const pendingEndpointDeleteIdsRef = useRef<Set<string>>(new Set());
   const pendingEndpointDeleteCommandRef = useRef("");
   const turnHistoryPagesRef = useRef(new Map<string, { records: ChatHistoryRecord[]; offset: number }>());
+  const sessionTurnsLoadInFlightRef = useRef(new Set<string>());
   const turnHydrationQueueRef = useRef(createTurnHistoryHydrationQueue());
   const turnHydrationMissingRef = useRef(new Set<string>());
   const pendingHistorySessionIdsRef = useRef<Set<string>>(new Set());
@@ -921,6 +1001,10 @@ function TimemApp() {
   const chatLibraryPanelRef = useRef<HTMLElement | null>(null);
   const chatLibraryTriggerRef = useRef<HTMLButtonElement | null>(null);
   const settingsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const sessionIdsForLibrary = useMemo(
+    () => new Set(sessions.map((session) => session.session_id)),
+    [sessions],
+  );
   const activeSession =
     sessions.find((session) => session.session_id === activeSessionId) ??
     sessions[0];
@@ -1375,7 +1459,7 @@ function TimemApp() {
   ]);
   const openResourceCapsSettings = useCallback(() => {
     setChatLibraryMode(null);
-    setSettingsSection("system");
+    setSettingsSection("governance");
     setShowAppearance(true);
     setResourceCapsPulse((current) => current + 1);
   }, []);
@@ -1597,6 +1681,25 @@ function TimemApp() {
         reportUiError(
           "System setting failed",
           "Reconnect to Timem Web before changing the context compression threshold.",
+          "system",
+        );
+      }
+    },
+    [reportUiError, sendCommand],
+  );
+  const saveIncludeReasoningInContext = useCallback(
+    (enabled: boolean) => {
+      setPendingIncludeReasoningInContext(true);
+      if (
+        !sendCommand({
+          type: "system_include_reasoning_in_context_update",
+          enabled,
+        })
+      ) {
+        setPendingIncludeReasoningInContext(false);
+        reportUiError(
+          "System setting failed",
+          "Reconnect to Timem Web before changing the thinking-chain context setting.",
           "system",
         );
       }
@@ -2055,9 +2158,80 @@ function TimemApp() {
       ),
     );
     setActiveSessionId((current) =>
-      resolveActiveSessionId(current, snapshot.sessions),
+      resolveActiveSessionId(
+        // 用户反馈：重开 WebUI 保持上次查看的 session（每设备 localStorage）。
+        current || readStoredActiveSessionId(),
+        snapshot.sessions,
+      ),
     );
   }, []);
+
+  // 用户反馈：选中即持久化（localStorage）并上报 view-focus，供 Host 的快照
+  // LRU 排序与 8MB turns 预算使用；纯视图元数据，不承载领域状态。
+  useEffect(() => {
+    if (!activeSessionId) return;
+    storeActiveSessionId(activeSessionId);
+    sendCommandRef.current({ type: "session_focus", session_id: activeSessionId });
+  }, [activeSessionId]);
+
+  // 用户反馈：超出 8MB 预算的 session 在快照里省略 turns，选中时按需拉取。
+  // 发送可能被拒绝（快照尚未就绪、socket 缓冲区被 Hello/事件重放占满）。
+  // 先标记再发送会让失败的请求永久占用 in-flight 槽位，此后该会话再也不
+  // 重拉，表现为"切换过去一直空白"。只有确认受理才标记；被拒绝则短延迟
+  // 后直接重试同一个请求（不借道 React 渲染），退避有上限，断线期间不空转。
+  const sessionTurnsLoadRetryRef = useRef<Map<string, number>>(new Map());
+  // 被拒绝后的重试 timer 按 session 记录：Hello/卸载时清掉，避免挂起的重试
+  // 在新连接上对旧会话再发请求（或反复排队直到耗尽预算）。
+  const sessionTurnsLoadRetryTimerRef = useRef<Map<string, number>>(new Map());
+  const clearSessionTurnsLoadRetryTimers = useCallback(() => {
+    for (const timer of sessionTurnsLoadRetryTimerRef.current.values())
+      window.clearTimeout(timer);
+    sessionTurnsLoadRetryTimerRef.current.clear();
+  }, []);
+  useEffect(() => clearSessionTurnsLoadRetryTimers, [clearSessionTurnsLoadRetryTimers]);
+  const requestSessionTurns = useCallback((sessionId: string, force = false) => {
+    // 用户显式重试不受在途标记约束：响应可能在断线时丢失，若仍按在途直接
+    // return，"点击重试"会静默无效，会话看起来永久停在占位上。
+    if (force) sessionTurnsLoadInFlightRef.current.delete(sessionId);
+    if (sessionTurnsLoadInFlightRef.current.has(sessionId)) return;
+    const pendingTimer = sessionTurnsLoadRetryTimerRef.current.get(sessionId);
+    if (pendingTimer !== undefined) {
+      window.clearTimeout(pendingTimer);
+      sessionTurnsLoadRetryTimerRef.current.delete(sessionId);
+    }
+    if (force) sessionTurnsLoadRetryRef.current.delete(sessionId);
+    const attempts = sessionTurnsLoadRetryRef.current.get(sessionId) ?? 0;
+    if (attempts >= SESSION_TURNS_LOAD_MAX_ATTEMPTS) return;
+    sessionTurnsLoadRetryRef.current.set(sessionId, attempts + 1);
+    if (
+      sendCommandRef.current({
+        type: "session_turns_load",
+        session_id: sessionId,
+      })
+    ) {
+      sessionTurnsLoadInFlightRef.current.add(sessionId);
+      return;
+    }
+    sessionTurnsLoadRetryTimerRef.current.set(
+      sessionId,
+      window.setTimeout(() => {
+        sessionTurnsLoadRetryTimerRef.current.delete(sessionId);
+        requestSessionTurns(sessionId);
+      }, SESSION_TURNS_LOAD_RETRY_MS),
+    );
+  }, []);
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const session = sessionsRef.current.find(
+      (item) => item.session_id === activeSessionId,
+    );
+    if (!session?.turns_omitted) return;
+    requestSessionTurns(activeSessionId);
+  }, [activeSessionId, sessions, requestSessionTurns]);
+  const retrySessionTurns = useCallback((sessionId: string) => {
+    requestSessionTurns(sessionId, true);
+  }, [requestSessionTurns]);
+  // Hello resets the attempt budget so a reload gets a clean slate.
 
   const receive = useCallback(
     function receiveWireEvent(event: WireEvent, fromSemantic = false) {
@@ -2145,6 +2319,14 @@ function TimemApp() {
           );
         }
         if (event.status === "rejected") {
+          if (completed?.type === "session_create") {
+            window.clearTimeout(sessionCreateTimerRef.current);
+            sessionCreateTimerRef.current = undefined;
+            creatingSessionRef.current = false;
+            setCreatingSession(false);
+            const failure = sessionCreateFailure(event.error);
+            reportUiError(failure.title, failure.detail, "system");
+          }
           if (completed?.type === "turn_submit") {
             setRejectedSubmitCommandIds((current) => {
               const next = new Set(current);
@@ -2208,6 +2390,8 @@ function TimemApp() {
             setPendingModelToolResultBytes(false);
           if (completed?.type === "system_context_compress_threshold_update")
             setPendingContextCompressThreshold(false);
+          if (completed?.type === "system_include_reasoning_in_context_update")
+            setPendingIncludeReasoningInContext(false);
           if (completed?.type === "system_restore_prompt_context_on_startup_update")
             setPendingRestorePromptContext(false);
           if (completed?.type === "system_resource_caps_update")
@@ -2325,6 +2509,7 @@ function TimemApp() {
         setPendingClaudeCodexToolDiscovery(false);
         setPendingModelToolResultBytes(false);
         setPendingContextCompressThreshold(false);
+        setPendingIncludeReasoningInContext(false);
         setPendingRestorePromptContext(false);
         setPendingResourceCaps(false);
         setServer((current) =>
@@ -2343,6 +2528,8 @@ function TimemApp() {
                   model_tool_result_bytes: event.model_tool_result_bytes,
                   context_compress_threshold_percent:
                     event.context_compress_threshold_percent,
+                  include_reasoning_in_context:
+                    event.include_reasoning_in_context,
                   restore_prompt_context_on_startup:
                     event.restore_prompt_context_on_startup,
                   system_cpu_cap_percent: event.system_cpu_cap_percent,
@@ -2364,6 +2551,8 @@ function TimemApp() {
           mailbox_bytes: event.mailbox_bytes,
           mailbox_files: event.mailbox_files,
           favorite_bytes: event.favorite_bytes,
+          dialogue_bytes: event.dialogue_bytes,
+          process_bytes: event.process_bytes,
         });
         return;
       }
@@ -2378,6 +2567,11 @@ function TimemApp() {
       if (event.type === "hello") {
         turnHistoryPagesRef.current.clear();
         turnHydrationQueueRef.current = createTurnHistoryHydrationQueue();
+        // 重连即新基线：在途的按需拉取作废清空，否则断线时丢失的
+        // session_turns 响应会让该会话永远不再重拉（选中后空白）。
+        sessionTurnsLoadInFlightRef.current.clear();
+        sessionTurnsLoadRetryRef.current.clear();
+        clearSessionTurnsLoadRetryTimers();
         // Hello carries the complete authoritative baseline. Adopt its exact
         // sequence before any later semantic event is reduced; reconnecting to
         // a Host that has already emitted events must not look like a gap from
@@ -2410,6 +2604,8 @@ function TimemApp() {
         // A user-initiated creation takes over the view; background restore
         // publications only fill the list progressively without stealing
         // the user's current selection.
+        window.clearTimeout(sessionCreateTimerRef.current);
+        sessionCreateTimerRef.current = undefined;
         const userInitiated = creatingSessionRef.current;
         creatingSessionRef.current = false;
         setCreatingSession(false);
@@ -2425,6 +2621,14 @@ function TimemApp() {
         // Hello; the first restored (newest) session is enough to replace the
         // loading placeholder instead of masking the list until restore ends.
         setSnapshotReady(true);
+        return;
+      }
+      if (event.type === "session_updated") {
+        toolCountBySessionRef.current.set(
+          event.session.session_id,
+          event.session.tools.length,
+        );
+        setSessions((current) => upsertSession(current, event.session));
         return;
       }
       if (event.type === "session_restart_cwd_resolved") {
@@ -2772,6 +2976,16 @@ function TimemApp() {
         pushActivity(activity);
         return;
       }
+      if (event.type === "session_work_instruction_updated") {
+        setSessions((current) =>
+          current.map((session) =>
+            session.session_id === event.session_id
+              ? { ...session, work_instruction: event.work_instruction }
+              : session,
+          ),
+        );
+        return;
+      }
       if (event.type === "session_api_key_revealed") {
         removePendingKey(
           pendingSessionCredentialIdsRef,
@@ -3045,6 +3259,17 @@ function TimemApp() {
         );
         return;
       }
+      if (event.type === "session_turns") {
+        sessionTurnsLoadInFlightRef.current.delete(event.session_id);
+        setSessions((current) =>
+          current.map((session) =>
+            session.session_id === event.session_id
+              ? mergeLoadedSessionTurns(session, event.turns)
+              : session,
+          ),
+        );
+        return;
+      }
       if (event.type === "turn_history_page") {
         const key = sessionTurnKey(event.session_id, event.turn_id);
         const pending = turnHistoryPagesRef.current.get(key);
@@ -3072,7 +3297,7 @@ function TimemApp() {
           turnHistoryPagesRef.current.delete(key);
           if (restored) setSessions((current) => current.map((session) => session.session_id !== event.session_id ? session : {
             ...session, turns: session.turns.map((turn) => turn.turn_id === event.turn_id && turn.state !== "working"
-              ? { ...turn, events: restored.events, events_slimmed: false, user_entries: turn.user_entries.map((entry) => ({ ...entry, timeline_seq: undefined })) } : turn),
+              ? { ...turn, events: restored.events.length > MAX_CLIENT_TURN_EVENTS ? restored.events.slice(-MAX_CLIENT_TURN_EVENTS) : restored.events, events_slimmed: false, user_entries: turn.user_entries.map((entry) => ({ ...entry, timeline_seq: undefined })) } : turn),
           }));
           else {
             // No stored records survived retention rotation for this turn; it
@@ -3082,6 +3307,23 @@ function TimemApp() {
           }
           finishTurnHistoryHydrationChain(turnHydrationQueueRef.current, key, startTurnHistoryChain);
         }
+        return;
+      }
+      if (event.type === "session_turn_located") {
+        if (!event.found) {
+          // 收藏指向已删除/轮转的内容：记录为缺失，跳转状态机据此放弃。
+          turnJumpLocatedMissingRef.current.add(`${event.session_id}\u0000${event.turn_id}`);
+          setTurnJumpLocateRevision((value) => value + 1);
+          return;
+        }
+        turnJumpLocatedMissingRef.current.delete(`${event.session_id}\u0000${event.turn_id}`);
+        setSessions((current) =>
+          current.map((session) =>
+            session.session_id === event.session_id
+              ? prependHistoryRecords(session, event.records)
+              : session,
+          ),
+        );
         return;
       }
       if (event.type === "history_page") {
@@ -3492,13 +3734,21 @@ function TimemApp() {
         retryTimer = window.setTimeout(connect, delay);
       };
       ws.onerror = () => setConnected(false);
+      let inboundChain: Promise<void> = Promise.resolve();
       ws.onmessage = (message) => {
-        try {
-          const event = JSON.parse(String(message.data)) as WireEvent;
-          inboundEvents.enqueue(event, isLiveTurnProgressEvent(event));
-        } catch {
-          /* Ignore malformed transport data. */
-        }
+        // 大帧异步解压也要保持到达顺序：串行 promise 链保证语义事件不乱序。
+        inboundChain = inboundChain
+          .then(async () => {
+            const data: unknown = message.data;
+            const event =
+              typeof data === "string"
+                ? (JSON.parse(data) as WireEvent)
+                : await parseGzipWireEvent(data as Blob | ArrayBuffer);
+            inboundEvents.enqueue(event, isLiveTurnProgressEvent(event));
+          })
+          .catch(() => {
+            /* Ignore malformed transport data. */
+          });
       };
     };
     connect();
@@ -3965,7 +4215,20 @@ function TimemApp() {
     headerModelEndpoint,
     server?.model_catalog ?? [],
   );
-  const headerReasoningValue = activeSession?.runtime_profile?.reasoning_effort ?? "";
+  // The active endpoint's own selection wins over the session-wide effort, so
+  // the header must show and write the same value the next request will use.
+  const headerActiveEndpointId =
+    activeSession?.runtime_profile?.active_model_endpoint_id ??
+    activeSession?.runtime_profile?.model_endpoint_id ??
+    null;
+  const headerReasoningValue =
+    (headerActiveEndpointId
+      ? activeSession?.runtime_profile?.endpoint_reasoning_efforts?.[
+          headerActiveEndpointId
+        ]
+      : undefined) ??
+    activeSession?.runtime_profile?.reasoning_effort ??
+    "";
   const headerDefaultEffort =
     endpointCatalogModel(headerModelEndpoint, server?.model_catalog ?? [])
       ?.default_effort ?? "";
@@ -3980,8 +4243,10 @@ function TimemApp() {
       headerModelEndpoint.id,
     );
   const headerReasoningBound =
-    !!activeSession?.runtime_profile?.active_model_endpoint_id ||
-    !!activeSession?.runtime_profile?.model_endpoint_id;
+    !!headerActiveEndpointId &&
+    (activeSession?.runtime_profile?.model_endpoint_ids ?? []).includes(
+      headerActiveEndpointId,
+    );
   const headerContextOverride =
     !!headerModelEndpoint &&
     Object.hasOwn(
@@ -4798,9 +5063,15 @@ function TimemApp() {
                                         );
                                       const visuallyWorking =
                                         sessionVisuallyWorking(session);
-                                      const sessionActiveEndpointId = session.state === "working"
-                                        ? session.runtime_profile?.active_model_endpoint_id
-                                        : session.runtime_profile?.model_endpoint_id;
+                                      // The Host keeps `active_model_endpoint_id`
+                                      // on the failover target after the turn
+                                      // settles (until the user re-applies an
+                                      // endpoint), so the list must show it in
+                                      // every state — the header selector made
+                                      // the same mistake once.
+                                      const sessionActiveEndpointId =
+                                        session.runtime_profile?.active_model_endpoint_id ??
+                                        session.runtime_profile?.model_endpoint_id;
                                       const sessionEndpointName = sessionActiveEndpointId
                                         ? (server?.model_endpoints ?? []).find(
                                             (endpoint) => endpoint.id === sessionActiveEndpointId,
@@ -5292,12 +5563,14 @@ function TimemApp() {
                     buttonRef={runtimeButtonRef}
                     onReasoningChange={(effort) => {
                       if (!activeSession) return;
-                      const accepted = headerReasoningBound
-                        ? sendCommand({
-                            type: "session_reasoning_effort_update",
-                            session_id: activeSession.session_id,
-                            reasoning_effort: effort,
-                          })
+                      const accepted =
+                        headerReasoningBound && headerActiveEndpointId
+                          ? sendCommand({
+                              type: "session_endpoint_reasoning_effort_update",
+                              session_id: activeSession.session_id,
+                              endpoint_id: headerActiveEndpointId,
+                              reasoning_effort: effort,
+                            })
                         : sendCommand({
                             type: "session_runtime_update",
                             session_id: activeSession.session_id,
@@ -5379,6 +5652,37 @@ function TimemApp() {
                       setShowToolRepo(false);
                       setShowRuntime(true);
                     }}
+                    workInstruction={activeSession?.work_instruction}
+                    onWorkInstructionRefresh={
+                      activeSession
+                        ? () => {
+                            sendCommand({
+                              type: "session_work_instruction_refresh",
+                              session_id: activeSession.session_id,
+                            });
+                          }
+                        : null
+                    }
+                    onWorkInstructionToggle={
+                      activeSession
+                        ? (path, selected) => {
+                            const accepted = sendCommand({
+                              type: "session_work_instruction_selection_update",
+                              session_id: activeSession.session_id,
+                              path,
+                              selected,
+                            });
+                            if (!accepted) {
+                              reportUiError(
+                                "Work instruction update failed",
+                                t("errors.checkConnection"),
+                                activeSession.session_id,
+                              );
+                            }
+                            return accepted;
+                          }
+                        : null
+                    }
                   />
                   {modelEndpointsUnavailable && !showRuntime && (
                     <div className="endpoint-guide-bubble" role="status">
@@ -5552,6 +5856,11 @@ function TimemApp() {
               }
               contextCompressThresholdPending={pendingContextCompressThreshold}
               onContextCompressThresholdChange={saveContextCompressThreshold}
+              includeReasoningInContext={
+                server?.mem?.include_reasoning_in_context ?? true
+              }
+              includeReasoningInContextPending={pendingIncludeReasoningInContext}
+              onIncludeReasoningInContextChange={saveIncludeReasoningInContext}
               systemCpuCapPercent={
                 server?.mem?.system_cpu_cap_percent ?? 85
               }
@@ -5570,7 +5879,7 @@ function TimemApp() {
               onResourceCapsChange={saveResourceCaps}
               onResourceCapsEscalate={escalateResourceCaps}
               restorePromptContextOnStartup={
-                server?.mem?.restore_prompt_context_on_startup ?? false
+                server?.mem?.restore_prompt_context_on_startup ?? true
               }
               restorePromptContextPending={pendingRestorePromptContext}
               onRestorePromptContextChange={saveRestorePromptContextOnStartup}
@@ -5696,9 +6005,26 @@ function TimemApp() {
               onClose={() => closeRuntimePanel()}
             />
           )}
+          <FileLinkProvider
+            sessionId={activeSession?.session_id ?? ""}
+            cwd={activeSession?.current_dir}
+            token={queryToken()}
+          >
           <TimemThread
             activeSession={activeSession}
             sessions={sessions}
+            turnJumpRequest={turnJumpRequest}
+            turnJumpLocateRevision={turnJumpLocateRevision}
+            turnJumpLocatedMissing={
+              turnJumpRequest !== null &&
+              turnJumpLocatedMissingRef.current.has(
+                `${turnJumpRequest.sessionId}\u0000${turnJumpRequest.turnId}`,
+              )
+            }
+            onTurnJumpLocate={(sessionId, turnId) =>
+              sendCommand({ type: "session_turn_locate", session_id: sessionId, turn_id: turnId })}
+            onTurnJumpConsumed={() => setTurnJumpRequest(null)}
+            onRetrySessionTurns={retrySessionTurns}
             rejectedSubmitCommandIds={rejectedSubmitCommandIds}
             onConsumeRejectedSubmitCommandIds={consumeRejectedSubmitCommandIds}
             sessionIds={sessions.map((session) => session.session_id)}
@@ -5806,6 +6132,7 @@ function TimemApp() {
             }}
             onDecisionReply={replyToDecision}
           />
+          </FileLinkProvider>
         </main>
         {!showToolRepo && showRoles && (
           <button
@@ -5939,22 +6266,16 @@ function TimemApp() {
             }}
             pendingFavoriteSourceKeys={pendingFavoriteSourceKeys}
             onToggleFavorite={toggleFavorite}
+            knownSessionIds={sessionIdsForLibrary}
             onOpen={(sessionId, turnId) => {
+              // 收藏/搜索结果可能指向已删除（或尚未恢复）的会话：不能把用户
+              // 带到一个空白时间线；面板保持打开并说明原因。
+              if (!sessionIdsForLibrary.has(sessionId)) return false;
               setActiveSessionId(sessionId);
               closeMobileSidebar(false);
               closeChatLibrary();
-              window.setTimeout(
-                () =>
-                  document
-                    .querySelector<HTMLElement>(
-                      `[data-turn-id="${globalThis.CSS.escape(turnId)}"]`,
-                    )
-                    ?.scrollIntoView({
-                      behavior: prefersReducedMotion() ? "auto" : "smooth",
-                      block: "center",
-                    }),
-                80,
-              );
+              setTurnJumpRequest({ sessionId, turnId, nonce: Date.now() });
+              return true;
             }}
             onClose={closeChatLibrary}
           />
@@ -6127,6 +6448,18 @@ function TimemApp() {
               setCreatingSession(true);
               if (sendCommand(command)) {
                 closeNewSessionDialog();
+                // Fault tolerance: a create command that never gets confirmed
+                // (host rejection lost, transport died) must not leave the
+                // dialog locked in `creating`; the close button is disabled
+                // while it is set.
+                window.clearTimeout(sessionCreateTimerRef.current);
+                sessionCreateTimerRef.current = window.setTimeout(() => {
+                  if (!creatingSessionRef.current) return;
+                  creatingSessionRef.current = false;
+                  setCreatingSession(false);
+                  const failure = sessionCreateUnconfirmed();
+                  reportUiError(failure.title, failure.detail, "system");
+                }, SESSION_CREATE_CONFIRM_TIMEOUT_MS);
               } else {
                 creatingSessionRef.current = false;
                 setCreatingSession(false);
@@ -7425,6 +7758,8 @@ type ChatLibraryFavoriteItem = {
   sourceKey: string;
   sessionId: string;
   sessionName: string;
+  /** The session is not in the client's list (deleted or not restored). */
+  sessionMissing: boolean;
   turnId: string;
   title: string;
   content: string;
@@ -7481,7 +7816,8 @@ const ChatLibraryFavoriteRow = memo(function ChatLibraryFavoriteRow({
   deleteMode: boolean;
   selected: boolean;
   pending: boolean;
-  onOpen: (sessionId: string, turnId: string) => void;
+  /** Default click: read the saved snapshot in the panel's reading view. */
+  onOpen: (favoriteId: string) => void;
   onToggleSelection: (favoriteId: string) => void;
 }) {
   return (
@@ -7498,17 +7834,22 @@ const ChatLibraryFavoriteRow = memo(function ChatLibraryFavoriteRow({
             ? selected
               ? "Deselect favorite"
               : "Select favorite"
-            : `Open ${item.sessionName}`
+            : item.sessionMissing
+              ? t("chatLibrary.sessionMissing")
+              : `Open ${item.sessionName}`
         }
         onClick={() =>
-          deleteMode
-            ? onToggleSelection(item.id)
-            : onOpen(item.sessionId, item.turnId)
+          deleteMode ? onToggleSelection(item.id) : onOpen(item.id)
         }
       >
         {deleteMode && (
           <span className="chat-library-favorite-check" aria-hidden="true">
             {selected && <Check size={13} strokeWidth={2.25} />}
+          </span>
+        )}
+        {item.sessionMissing && (
+          <span className="chat-library-favorite-missing" title={t("chatLibrary.sessionMissing")}>
+            {t("chatLibrary.sessionDeleted")}
           </span>
         )}
         <span className="chat-library-favorite-copy">
@@ -7561,6 +7902,7 @@ function ChatLibraryPanel({
   onQueryChange,
   onScopeChange,
   onSearch,
+  knownSessionIds,
   onToggleFavorite,
   onOpen,
   onClose,
@@ -7569,6 +7911,10 @@ function ChatLibraryPanel({
   query: string;
   scope: "all" | "session" | "favorites";
   activeSession: Session | undefined;
+  /** Sessions currently known to the client; favorites/search hits of other
+   * sessions belong to deleted (or not yet restored) sessions and cannot be
+   * opened in the timeline. */
+  knownSessionIds: ReadonlySet<string>;
   results: ChatSearchHit[];
   favorites: ChatFavorite[];
   searchPending: boolean;
@@ -7583,9 +7929,17 @@ function ChatLibraryPanel({
     favoriteId?: string,
     sourceKey?: string,
   ) => boolean;
-  onOpen: (sessionId: string, turnId: string) => void;
+  /** Returns false when the target session is not openable (deleted); the
+   * panel then stays open and explains instead of leaving the user on a blank
+   * timeline. */
+  onOpen: (sessionId: string, turnId: string) => boolean;
   onClose: () => void;
 }) {
+  const [openNotice, setOpenNotice] = useState<string | null>(null);
+  // 阅读视图：默认点击一条收藏就在面板内单独渲染它的快照（Markdown 全文），
+  // 用户大多只想看收藏的那段文字；「跳转到聊天上下文」是显式的第二步。
+  const [readingFavoriteId, setReadingFavoriteId] = useState<string | null>(null);
+  const [readingNotice, setReadingNotice] = useState<string | null>(null);
   const [favoriteSort, setFavoriteSort] = useState<
     "time-desc" | "time-asc" | "size-desc" | "size-asc"
   >("time-desc");
@@ -7601,16 +7955,27 @@ function ChatLibraryPanel({
   );
   const onOpenRef = useRef(onOpen);
   onOpenRef.current = onOpen;
-  const openLibraryItem = useCallback(
-    (sessionId: string, turnId: string) => onOpenRef.current(sessionId, turnId),
-    [],
-  );
+  const openLibraryItem = useCallback((sessionId: string, turnId: string) => {
+    if (!onOpenRef.current(sessionId, turnId)) setOpenNotice(t("chatLibrary.sessionMissing"));
+  }, []);
   useEffect(() => {
     if (scope !== "favorites") {
       setFavoriteDeleteMode(false);
       setSelectedFavoriteIds(new Set());
+      setReadingFavoriteId(null);
     }
   }, [scope]);
+  // Escape 在阅读视图里先返回列表，而不是直接关掉整个面板。
+  useEffect(() => {
+    if (!readingFavoriteId) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setReadingFavoriteId(null);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [readingFavoriteId]);
   useEffect(() => {
     setVisibleSearchCount(CHAT_LIBRARY_INITIAL_ROWS);
   }, [results, scope]);
@@ -7649,6 +8014,7 @@ function ChatLibraryPanel({
           sourceKey: favorite.source_key,
           sessionId: favorite.session_id,
           sessionName: favorite.session_display_name,
+          sessionMissing: !knownSessionIds.has(favorite.session_id),
           turnId: favorite.turn_id,
           title: favorite.title,
           content: favorite.content_snapshot,
@@ -7666,8 +8032,32 @@ function ChatLibraryPanel({
             return right.bytes - left.bytes || right.createdAt - left.createdAt;
           return left.bytes - right.bytes || right.createdAt - left.createdAt;
         }),
-    [favorites, favoriteSort],
+    [favorites, favoriteSort, knownSessionIds],
   );
+  const readingFavorite = readingFavoriteId
+    ? favoriteItems.find((item) => item.id === readingFavoriteId) ?? null
+    : null;
+  // 跳转到聊天上下文（阅读视图的第二个按钮）。会话已不存在时留在阅读视图并说明。
+  const jumpFromReading = useCallback(() => {
+    if (!readingFavorite) return;
+    if (!onOpenRef.current(readingFavorite.sessionId, readingFavorite.turnId)) {
+      setReadingNotice(t("chatLibrary.sessionMissing"));
+      readingFooterRef.current?.focus({ preventScroll: true });
+    }
+  }, [readingFavorite]);
+  const readingFooterRef = useRef<HTMLElement | null>(null);
+  const readingBodyRef = useRef<HTMLElement | null>(null);
+  // 进入阅读视图：正文滚回顶部并把焦点交给正文，键盘/读屏用户直接落在内容上。
+  useEffect(() => {
+    if (!readingFavoriteId) return;
+    setReadingNotice(null);
+    const body = readingBodyRef.current;
+    if (body) {
+      body.scrollTop = 0;
+      body.focus({ preventScroll: true });
+    }
+  }, [readingFavoriteId]);
+
   const normalizedFavoriteQuery = query.trim().toLocaleLowerCase();
   const filteredFavoriteItems = normalizedFavoriteQuery
     ? favoriteItems.filter((item) =>
@@ -7760,234 +8150,307 @@ function ChatLibraryPanel({
             <X size={16} />
           </button>
         </header>
-        <form
-          className="chat-library-search"
-          onSubmit={(event) => {
-            event.preventDefault();
-            onSearch();
-          }}
-        >
-          <label>
-            <Search size={14} />
-            <input
-              autoFocus
-              value={query}
-              maxLength={256}
-              placeholder={showingFavorites ? t("chatLibrary.filterFavorites") : t("chatLibrary.keywords")}
-              aria-label={
-                showingFavorites
-                  ? t("chatLibrary.filterFavoritesAria")
-                  : t("chatLibrary.searchHistory")
-              }
-              onChange={(event) => onQueryChange(event.target.value)}
-            />
-            {query && (
+        {readingFavorite ? (
+          <div className="chat-library-reading" data-favorite-reading={readingFavorite.id}>
+            <div className="chat-library-reading-head">
               <button
                 type="button"
-                title={t("chatLibrary.clearSearch")}
-                aria-label={t("chatLibrary.clearSearch")}
-                onClick={() => onQueryChange("")}
+                className="chat-library-reading-back"
+                onClick={() => { setReadingFavoriteId(null); setReadingNotice(null); }}
+                title={t("chatLibrary.backToFavorites")}
               >
-                <X size={12} />
+                <ChevronLeft size={14} />
+                <span>{t("chatLibrary.backToFavorites")}</span>
               </button>
-            )}
-          </label>
-          <div className="chat-library-scope">
-            <label>
-              <span>{t("nav.searchScope")}</span>
-              <select
-                aria-label={t("nav.searchScope")}
-                value={scope}
-                onChange={(event) =>
-                  onScopeChange(
-                    event.target.value as "all" | "session" | "favorites",
-                  )
-                }
-              >
-                <option value="all">{t("nav.scopeAll")}</option>
-                <option value="session" disabled={!activeSession}>
-                  {t("chatLibrary.scopeSession")}
-                </option>
-                <option value="favorites">{t("nav.scopeFavorites")}</option>
-              </select>
-            </label>
-            {!showingFavorites && (
-              <button
-                type="submit"
-                className="chat-library-submit"
-                disabled={!query.trim() || searchPending}
-              >
-                {searchPending ? (
-                  <LoaderCircle size={13} />
-                ) : (
-                  <ArrowDown className="chat-library-submit-arrow" size={13} />
+              <div className="chat-library-reading-meta">
+                <strong title={readingFavorite.sessionName}>{readingFavorite.sessionName}</strong>
+                <time dateTime={new Date(readingFavorite.createdAt).toISOString()}>{readingFavorite.formattedDate}</time>
+                {readingFavorite.sessionMissing && (
+                  <span className="chat-library-favorite-missing" title={t("chatLibrary.sessionMissing")}>
+                    {t("chatLibrary.sessionDeleted")}
+                  </span>
                 )}
-                <span>{t("chatLibrary.submit")}</span>
-              </button>
-            )}
-          </div>
-        </form>
-        <div
-          className={`chat-library-summary ${showingFavorites ? "favorites" : ""}`}
-        >
-          <span>
-            {showingFavorites
-              ? `${itemCount} saved`
-              : `${itemCount} result${itemCount === 1 ? "" : "s"}`}
-          </span>
-          {scope === "session" && activeSession && (
-            <small title={activeSession.display_name}>
-              {activeSession.display_name}
-            </small>
-          )}
-          {showingFavorites && (
-            <div className="chat-library-favorite-tools">
-              {!favoriteDeleteMode && (
-                <label>
-                  Sort{" "}
-                  <select
-                    aria-label="Sort favorites"
-                    value={favoriteSort}
-                    onChange={(event) =>
-                      setFavoriteSort(event.target.value as typeof favoriteSort)
-                    }
-                  >
-                    <option value="time-desc">{t("nav.sortNewest")}</option>
-                    <option value="time-asc">{t("nav.sortOldest")}</option>
-                    <option value="size-desc">{t("nav.sortLargest")}</option>
-                    <option value="size-asc">{t("nav.sortSmallest")}</option>
-                  </select>
-                </label>
+              </div>
+            </div>
+            <article
+              className="chat-library-reading-body markdown-body"
+              data-favorite-snapshot={readingFavorite.id}
+              tabIndex={-1}
+              ref={readingBodyRef}
+            >
+              <MarkdownContent text={readingFavorite.content} headingIdPrefix={`favorite-${readingFavorite.id}`} />
+            </article>
+            <footer className="chat-library-reading-foot" ref={readingFooterRef} tabIndex={-1}>
+              {readingNotice && (
+                <div className="chat-library-notice" role="status">
+                  <span>{readingNotice}</span>
+                </div>
               )}
-              {favoriteDeleteMode && (
+              <button
+                type="button"
+                className="chat-library-reading-back"
+                onClick={() => { setReadingFavoriteId(null); setReadingNotice(null); }}
+              >
+                <ChevronLeft size={14} />
+                <span>{t("chatLibrary.backToFavorites")}</span>
+              </button>
+              <button
+                type="button"
+                className="chat-library-reading-jump"
+                disabled={readingFavorite.sessionMissing}
+                title={readingFavorite.sessionMissing ? t("chatLibrary.sessionMissing") : t("chatLibrary.jumpToContext")}
+                onClick={jumpFromReading}
+              >
+                <MessageSquareText size={14} />
+                <span>{t("chatLibrary.jumpToContext")}</span>
+              </button>
+            </footer>
+          </div>
+        ) : (
+          <>
+          <form
+            className="chat-library-search"
+            onSubmit={(event) => {
+              event.preventDefault();
+              onSearch();
+            }}
+          >
+            <label>
+              <Search size={14} />
+              <input
+                autoFocus
+                value={query}
+                maxLength={256}
+                placeholder={showingFavorites ? t("chatLibrary.filterFavorites") : t("chatLibrary.keywords")}
+                aria-label={
+                  showingFavorites
+                    ? t("chatLibrary.filterFavoritesAria")
+                    : t("chatLibrary.searchHistory")
+                }
+                onChange={(event) => onQueryChange(event.target.value)}
+              />
+              {query && (
                 <button
                   type="button"
-                  className="chat-library-delete-cancel"
-                  onClick={cancelFavoriteDelete}
+                  title={t("chatLibrary.clearSearch")}
+                  aria-label={t("chatLibrary.clearSearch")}
+                  onClick={() => onQueryChange("")}
                 >
-                  Cancel
+                  <X size={12} />
                 </button>
               )}
+            </label>
+            <div className="chat-library-scope">
+              <label>
+                <span>{t("nav.searchScope")}</span>
+                <select
+                  aria-label={t("nav.searchScope")}
+                  value={scope}
+                  onChange={(event) =>
+                    onScopeChange(
+                      event.target.value as "all" | "session" | "favorites",
+                    )
+                  }
+                >
+                  <option value="all">{t("nav.scopeAll")}</option>
+                  <option value="session" disabled={!activeSession}>
+                    {t("chatLibrary.scopeSession")}
+                  </option>
+                  <option value="favorites">{t("nav.scopeFavorites")}</option>
+                </select>
+              </label>
+              {!showingFavorites && (
+                <button
+                  type="submit"
+                  className="chat-library-submit"
+                  disabled={!query.trim() || searchPending}
+                >
+                  {searchPending ? (
+                    <LoaderCircle size={13} />
+                  ) : (
+                    <ArrowDown className="chat-library-submit-arrow" size={13} />
+                  )}
+                  <span>{t("chatLibrary.submit")}</span>
+                </button>
+              )}
+            </div>
+          </form>
+          <div
+            className={`chat-library-summary ${showingFavorites ? "favorites" : ""}`}
+          >
+            <span>
+              {showingFavorites
+                ? `${itemCount} saved`
+                : `${itemCount} result${itemCount === 1 ? "" : "s"}`}
+            </span>
+            {scope === "session" && activeSession && (
+              <small title={activeSession.display_name}>
+                {activeSession.display_name}
+              </small>
+            )}
+            {showingFavorites && (
+              <div className="chat-library-favorite-tools">
+                {!favoriteDeleteMode && (
+                  <label>
+                    Sort{" "}
+                    <select
+                      aria-label="Sort favorites"
+                      value={favoriteSort}
+                      onChange={(event) =>
+                        setFavoriteSort(event.target.value as typeof favoriteSort)
+                      }
+                    >
+                      <option value="time-desc">{t("nav.sortNewest")}</option>
+                      <option value="time-asc">{t("nav.sortOldest")}</option>
+                      <option value="size-desc">{t("nav.sortLargest")}</option>
+                      <option value="size-asc">{t("nav.sortSmallest")}</option>
+                    </select>
+                  </label>
+                )}
+                {favoriteDeleteMode && (
+                  <button
+                    type="button"
+                    className="chat-library-delete-cancel"
+                    onClick={cancelFavoriteDelete}
+                  >
+                    Cancel
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`chat-library-delete ${favoriteDeleteMode ? "confirm" : ""}`}
+                  disabled={
+                    favoriteItems.length === 0 ||
+                    (favoriteDeleteMode && selectedFavoriteIds.size === 0)
+                  }
+                  onClick={() =>
+                    favoriteDeleteMode
+                      ? deleteSelectedFavorites()
+                      : setFavoriteDeleteMode(true)
+                  }
+                >
+                  {favoriteDeleteMode ? (
+                    <>
+                      <Trash2 size={12} /> Delete {selectedFavoriteIds.size}
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 size={12} /> Delete
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+          {openNotice && (
+            <div className="chat-library-notice" role="status">
+              <span>{openNotice}</span>
               <button
                 type="button"
-                className={`chat-library-delete ${favoriteDeleteMode ? "confirm" : ""}`}
-                disabled={
-                  favoriteItems.length === 0 ||
-                  (favoriteDeleteMode && selectedFavoriteIds.size === 0)
-                }
-                onClick={() =>
-                  favoriteDeleteMode
-                    ? deleteSelectedFavorites()
-                    : setFavoriteDeleteMode(true)
-                }
+                className="icon-button"
+                aria-label={t("chatLibrary.dismissNotice")}
+                onClick={() => setOpenNotice(null)}
               >
-                {favoriteDeleteMode ? (
-                  <>
-                    <Trash2 size={12} /> Delete {selectedFavoriteIds.size}
-                  </>
-                ) : (
-                  <>
-                    <Trash2 size={12} /> Delete
-                  </>
-                )}
+                <X size={13} />
               </button>
             </div>
           )}
-        </div>
-        {!showingFavorites ? (
-          <div
-            className="chat-library-list search-results"
-            aria-busy={loading || undefined}
-          >
-            {loading && searchItems.length === 0 ? (
-              <div className="chat-library-empty">
-                <LoaderCircle size={16} />
-                <span>Loading…</span>
-              </div>
-            ) : searchItems.length === 0 ? (
-              <div className="chat-library-empty">
-                <span>{emptyLabel}</span>
-              </div>
-            ) : (
-              visibleSearchItems.map((item) => (
-                <ChatLibrarySearchRow
-                  item={item}
-                  onOpen={openLibraryItem}
-                  key={item.id}
-                />
-              ))
-            )}
-            {visibleSearchCount < searchItems.length && (
-              <button
-                type="button"
-                className="chat-library-load-more"
-                onClick={() =>
-                  setVisibleSearchCount((current) =>
-                    Math.min(
-                      current + CHAT_LIBRARY_MORE_ROWS,
-                      searchItems.length,
-                    ),
-                  )
-                }
-              >
-                Show{" "}
-                {Math.min(
-                  CHAT_LIBRARY_MORE_ROWS,
-                  searchItems.length - visibleSearchCount,
-                )}{" "}
-                more
-              </button>
-            )}
-          </div>
-        ) : (
-          <div
-            className={`chat-library-list favorites ${favoriteDeleteMode ? "selecting" : ""}`}
-            aria-busy={loading || undefined}
-          >
-            {loading && favoriteItems.length === 0 ? (
-              <div className="chat-library-empty">
-                <LoaderCircle size={16} />
-                <span>Loading…</span>
-              </div>
-            ) : favoriteItems.length === 0 ? (
-              <div className="chat-library-empty">
-                <span>{emptyLabel}</span>
-              </div>
-            ) : (
-              visibleFavoriteItems.map((item) => (
-                <ChatLibraryFavoriteRow
-                  item={item}
-                  deleteMode={favoriteDeleteMode}
-                  selected={selectedFavoriteIds.has(item.id)}
-                  pending={pendingFavoriteSourceKeys.has(item.sourceKey)}
-                  onOpen={openLibraryItem}
-                  onToggleSelection={toggleFavoriteSelection}
-                  key={item.id}
-                />
-              ))
-            )}
-            {visibleFavoriteCount < filteredFavoriteItems.length && (
-              <button
-                type="button"
-                className="chat-library-load-more"
-                onClick={() =>
-                  setVisibleFavoriteCount((current) =>
-                    Math.min(
-                      current + CHAT_LIBRARY_MORE_ROWS,
-                      filteredFavoriteItems.length,
-                    ),
-                  )
-                }
-              >
-                Show{" "}
-                {Math.min(
-                  CHAT_LIBRARY_MORE_ROWS,
-                  filteredFavoriteItems.length - visibleFavoriteCount,
-                )}{" "}
-                more
-              </button>
-            )}
-          </div>
+          {!showingFavorites ? (
+            <div
+              className="chat-library-list search-results"
+              aria-busy={loading || undefined}
+            >
+              {loading && searchItems.length === 0 ? (
+                <div className="chat-library-empty">
+                  <LoaderCircle size={16} />
+                  <span>Loading…</span>
+                </div>
+              ) : searchItems.length === 0 ? (
+                <div className="chat-library-empty">
+                  <span>{emptyLabel}</span>
+                </div>
+              ) : (
+                visibleSearchItems.map((item) => (
+                  <ChatLibrarySearchRow
+                    item={item}
+                    onOpen={(sessionId, turnId) => openLibraryItem(sessionId, turnId)}
+                    key={item.id}
+                  />
+                ))
+              )}
+              {visibleSearchCount < searchItems.length && (
+                <button
+                  type="button"
+                  className="chat-library-load-more"
+                  onClick={() =>
+                    setVisibleSearchCount((current) =>
+                      Math.min(
+                        current + CHAT_LIBRARY_MORE_ROWS,
+                        searchItems.length,
+                      ),
+                    )
+                  }
+                >
+                  Show{" "}
+                  {Math.min(
+                    CHAT_LIBRARY_MORE_ROWS,
+                    searchItems.length - visibleSearchCount,
+                  )}{" "}
+                  more
+                </button>
+              )}
+            </div>
+          ) : (
+            <div
+              className={`chat-library-list favorites ${favoriteDeleteMode ? "selecting" : ""}`}
+              aria-busy={loading || undefined}
+            >
+              {loading && favoriteItems.length === 0 ? (
+                <div className="chat-library-empty">
+                  <LoaderCircle size={16} />
+                  <span>Loading…</span>
+                </div>
+              ) : favoriteItems.length === 0 ? (
+                <div className="chat-library-empty">
+                  <span>{emptyLabel}</span>
+                </div>
+              ) : (
+                visibleFavoriteItems.map((item) => (
+                  <ChatLibraryFavoriteRow
+                    item={item}
+                    deleteMode={favoriteDeleteMode}
+                    selected={selectedFavoriteIds.has(item.id)}
+                    pending={pendingFavoriteSourceKeys.has(item.sourceKey)}
+                    onOpen={setReadingFavoriteId}
+                    onToggleSelection={toggleFavoriteSelection}
+                    key={item.id}
+                  />
+                ))
+              )}
+              {visibleFavoriteCount < filteredFavoriteItems.length && (
+                <button
+                  type="button"
+                  className="chat-library-load-more"
+                  onClick={() =>
+                    setVisibleFavoriteCount((current) =>
+                      Math.min(
+                        current + CHAT_LIBRARY_MORE_ROWS,
+                        filteredFavoriteItems.length,
+                      ),
+                    )
+                  }
+                >
+                  Show{" "}
+                  {Math.min(
+                    CHAT_LIBRARY_MORE_ROWS,
+                    filteredFavoriteItems.length - visibleFavoriteCount,
+                  )}{" "}
+                  more
+                </button>
+              )}
+            </div>
+          )}
+          </>
         )}
       </section>
     </div>,
@@ -8054,8 +8517,9 @@ function timerRelativeTime(targetMs: number): string {
 type TimerEditForm = {
   prompt: string;
   name: string;
-  mode: "once" | "repeat";
+  mode: "once" | "repeat" | "trigger";
   trigger: "delay" | "at";
+  eventKind: "session_idle" | "after_compression";
   delayMinutes: string;
   atValue: string;
   intervalMinutes: string;
@@ -8076,8 +8540,14 @@ function timerToEditForm(timer: TimerInfo): TimerEditForm {
   return {
     prompt: timer.prompt,
     name: timer.name,
-    mode: timer.mode === "repeat" ? "repeat" : "once",
+    mode:
+      timer.mode === "repeat"
+        ? "repeat"
+        : timer.mode === "trigger"
+          ? "trigger"
+          : "once",
     trigger: timer.after_ms != null ? "delay" : "at",
+    eventKind: timer.trigger === "after_compression" ? "after_compression" : "session_idle",
     delayMinutes:
       timer.after_ms != null
         ? String(Math.max(1, Math.round(timer.after_ms / 60_000)))
@@ -8364,22 +8834,28 @@ function TimerPanel({
   const workFieldRef = useRef<HTMLTextAreaElement | null>(null);
   const [prompt, setPrompt] = useState("");
   const [name, setName] = useState("");
-  const [mode, setMode] = useState<"once" | "repeat">("once");
+  const [mode, setMode] = useState<"once" | "repeat" | "trigger">("once");
   const [trigger, setTrigger] = useState<"delay" | "at">("delay");
+  const [eventKind, setEventKind] = useState<
+    "session_idle" | "after_compression"
+  >("session_idle");
   const [delayMinutes, setDelayMinutes] = useState("");
   const [atValue, setAtValue] = useState("");
   const [intervalMinutes, setIntervalMinutes] = useState("");
   const [queueTimeoutMinutes, setQueueTimeoutMinutes] = useState("");
+  const [allowAgentEdit, setAllowAgentEdit] = useState(true);
   useEffect(() => {
     setCreateOpen(false);
     setPrompt("");
     setName("");
     setMode("once");
     setTrigger("delay");
+    setEventKind("session_idle");
     setDelayMinutes("");
     setAtValue("");
     setIntervalMinutes("");
     setQueueTimeoutMinutes("");
+    setAllowAgentEdit(true);
     setEditingTimerId(null);
     setEditForm(null);
     setExpandedPrompts(new Set());
@@ -8396,22 +8872,24 @@ function TimerPanel({
     else createToggleRef.current?.focus({ preventScroll: true });
   }, [createOpen]);
   const triggerValid =
-    trigger === "delay"
+    mode === "trigger" ||
+    (trigger === "delay"
       ? Number(delayMinutes) > 0
-      : !!atValue && !Number.isNaN(new Date(atValue).getTime());
-  const intervalValid = mode === "once" || Number(intervalMinutes) > 0;
+      : !!atValue && !Number.isNaN(new Date(atValue).getTime()));
+  const intervalValid = mode !== "repeat" || Number(intervalMinutes) > 0;
   const canCreate =
     !!session && !!prompt.trim() && triggerValid && intervalValid;
   const editTriggerValid =
     editForm == null
       ? false
-      : editForm.trigger === "delay"
-        ? Number(editForm.delayMinutes) > 0
-        : !!editForm.atValue &&
-          !Number.isNaN(new Date(editForm.atValue).getTime());
+      : editForm.mode === "trigger" ||
+        (editForm.trigger === "delay"
+          ? Number(editForm.delayMinutes) > 0
+          : !!editForm.atValue &&
+            !Number.isNaN(new Date(editForm.atValue).getTime()));
   const editIntervalValid =
     editForm == null ||
-    editForm.mode === "once" ||
+    editForm.mode !== "repeat" ||
     Number(editForm.intervalMinutes) > 0;
   const canEditSave =
     editForm != null &&
@@ -8429,15 +8907,24 @@ function TimerPanel({
       prompt: editForm.prompt.trim(),
       name: editForm.name.trim(),
       mode: editForm.mode,
-      ...(editForm.trigger === "delay"
+      ...(editForm.mode === "trigger"
         ? {
-            after_ms: Math.round(Number(editForm.delayMinutes) * 60_000),
+            trigger: editForm.eventKind,
+            after_ms: null,
             at: null,
+            interval_ms: null,
           }
-        : { after_ms: null, at: new Date(editForm.atValue).toISOString() }),
-      ...(editForm.mode === "repeat"
-        ? { interval_ms: Math.round(Number(editForm.intervalMinutes) * 60_000) }
-        : { interval_ms: null }),
+        : {
+            ...(editForm.trigger === "delay"
+              ? {
+                  after_ms: Math.round(Number(editForm.delayMinutes) * 60_000),
+                  at: null,
+                }
+              : { after_ms: null, at: new Date(editForm.atValue).toISOString() }),
+            ...(editForm.mode === "repeat"
+              ? { interval_ms: Math.round(Number(editForm.intervalMinutes) * 60_000) }
+              : { interval_ms: null }),
+          }),
       queue_timeout_minutes: queueTimeoutMinutesFromInput(editForm.queueTimeoutMinutes),
     };
     if (!sendCommand.current(command)) return;
@@ -8457,6 +8944,7 @@ function TimerPanel({
     setAtValue("");
     setIntervalMinutes("");
     setQueueTimeoutMinutes("");
+    setAllowAgentEdit(true);
   };
   const submitCreate = (event: React.FormEvent) => {
     event.preventDefault();
@@ -8467,13 +8955,18 @@ function TimerPanel({
       prompt: prompt.trim(),
       mode,
       ...(name.trim() ? { name: name.trim() } : {}),
-      ...(trigger === "delay"
-        ? { after_ms: Math.round(Number(delayMinutes) * 60_000) }
-        : { at: new Date(atValue).toISOString() }),
-      ...(mode === "repeat"
-        ? { interval_ms: Math.round(Number(intervalMinutes) * 60_000) }
-        : {}),
+      ...(mode === "trigger"
+        ? { trigger: eventKind }
+        : {
+            ...(trigger === "delay"
+              ? { after_ms: Math.round(Number(delayMinutes) * 60_000) }
+              : { at: new Date(atValue).toISOString() }),
+            ...(mode === "repeat"
+              ? { interval_ms: Math.round(Number(intervalMinutes) * 60_000) }
+              : {}),
+          }),
       queue_timeout_minutes: queueTimeoutMinutesFromInput(queueTimeoutMinutes),
+      allow_agent_edit: allowAgentEdit,
     };
     if (!sendCommand.current(command)) return;
     setCreateOpen(false);
@@ -8526,10 +9019,20 @@ function TimerPanel({
                     ? t("timer.createdByUser")
                     : t("timer.createdByModel")}
                 </span>
+                {timer.created_by === "user" && timer.allow_agent_edit === false && (
+                  <span
+                    className="timer-item-origin agent-readonly"
+                    title={t("timer.agentReadOnlyHint")}
+                  >
+                    {t("timer.agentReadOnly")}
+                  </span>
+                )}
                 <span className="timer-item-meta">
                   {timer.mode === "repeat"
                     ? t("timer.modeRepeat")
-                    : t("timer.modeOnce")}
+                    : timer.mode === "trigger"
+                      ? t("timer.modeTrigger")
+                      : t("timer.modeOnce")}
                 </span>
                 {(timer.queue_timeout_minutes ?? 0) > 0 && (
                   <span className="timer-item-origin queued" title={t("timer.queueHint")}>
@@ -8569,30 +9072,65 @@ function TimerPanel({
                         onChange={(event) =>
                           setEditForm({
                             ...editForm,
-                            mode: event.target.value as "once" | "repeat",
+                            mode: event.target.value as
+                              | "once"
+                              | "repeat"
+                              | "trigger",
                           })
                         }
                       >
                         <option value="once">{t("timer.modeOnce")}</option>
                         <option value="repeat">{t("timer.modeRepeat")}</option>
+                        <option value="trigger">
+                          {t("timer.modeTrigger")}
+                        </option>
                       </select>
                     </label>
-                    <label>
-                      {t("timer.triggerLabel")}
-                      <select
-                        value={editForm.trigger}
-                        onChange={(event) =>
-                          setEditForm({
-                            ...editForm,
-                            trigger: event.target.value as "delay" | "at",
-                          })
-                        }
-                      >
-                        <option value="delay">{t("timer.triggerDelay")}</option>
-                        <option value="at">{t("timer.triggerAt")}</option>
-                      </select>
-                    </label>
+                    {editForm.mode !== "trigger" && (
+                      <label>
+                        {t("timer.triggerLabel")}
+                        <select
+                          value={editForm.trigger}
+                          onChange={(event) =>
+                            setEditForm({
+                              ...editForm,
+                              trigger: event.target.value as "delay" | "at",
+                            })
+                          }
+                        >
+                          <option value="delay">
+                            {t("timer.triggerDelay")}
+                          </option>
+                          <option value="at">{t("timer.triggerAt")}</option>
+                        </select>
+                      </label>
+                    )}
                   </div>
+                  {editForm.mode === "trigger" ? (
+                    <div className="timer-create-row">
+                      <label>
+                        {t("timer.eventLabel")}
+                        <select
+                          value={editForm.eventKind}
+                          onChange={(event) =>
+                            setEditForm({
+                              ...editForm,
+                              eventKind: event.target.value as
+                                | "session_idle"
+                                | "after_compression",
+                            })
+                          }
+                        >
+                          <option value="session_idle">
+                            {t("timer.eventSessionIdle")}
+                          </option>
+                          <option value="after_compression">
+                            {t("timer.eventAfterCompression")}
+                          </option>
+                        </select>
+                      </label>
+                    </div>
+                  ) : (
                   <div className="timer-create-row">
                     {editForm.trigger === "delay" ? (
                       <label>
@@ -8643,6 +9181,7 @@ function TimerPanel({
                       </label>
                     )}
                   </div>
+                  )}
                   <label className="timer-queue-field">
                     <input
                       type="number"
@@ -8724,24 +9263,38 @@ function TimerPanel({
               )}
               <div
                 className={`timer-item-schedule${timer.parked_reason ? " parked" : ""}`}
-                title={new Date(timer.next_fire_ms).toLocaleString()}
+                title={
+                  timer.mode === "trigger"
+                    ? t("timer.triggerArmed")
+                    : new Date(timer.next_fire_ms).toLocaleString()
+                }
               >
                 {timer.mode === "repeat"
                   ? t("timer.modeRepeat")
-                  : t("timer.modeOnce")}
-                {timer.mode === "repeat" && timer.interval_ms
-                  ? ` · ${t("timer.everyMinutes", {
-                      minutes: Math.max(
-                        1,
-                        Math.round(timer.interval_ms / 60_000),
-                      ),
-                    })}`
-                  : ""}
+                  : timer.mode === "trigger"
+                    ? t("timer.modeTrigger")
+                    : t("timer.modeOnce")}
+                {timer.mode === "trigger"
+                  ? ` · ${
+                      timer.trigger === "after_compression"
+                        ? t("timer.eventAfterCompression")
+                        : t("timer.eventSessionIdle")
+                    }`
+                  : timer.mode === "repeat" && timer.interval_ms
+                    ? ` · ${t("timer.everyMinutes", {
+                        minutes: Math.max(
+                          1,
+                          Math.round(timer.interval_ms / 60_000),
+                        ),
+                      })}`
+                    : ""}
                 {" · "}
                 {timer.enabled
-                  ? t("timer.nextFire", {
-                      time: timerRelativeTime(timer.next_fire_ms),
-                    })
+                  ? timer.mode === "trigger"
+                    ? t("timer.triggerArmed")
+                    : t("timer.nextFire", {
+                        time: timerRelativeTime(timer.next_fire_ms),
+                      })
                   : timer.parked_reason
                     ? t("timer.parked")
                     : t("timer.paused")}
@@ -8846,13 +9399,15 @@ function TimerPanel({
             <select
               value={mode}
               onChange={(event) =>
-                setMode(event.target.value as "once" | "repeat")
+                setMode(event.target.value as "once" | "repeat" | "trigger")
               }
             >
               <option value="once">{t("timer.modeOnce")}</option>
               <option value="repeat">{t("timer.modeRepeat")}</option>
+              <option value="trigger">{t("timer.modeTrigger")}</option>
             </select>
           </label>
+          {mode !== "trigger" && (
           <label>
             {t("timer.triggerLabel")}
             <select
@@ -8865,7 +9420,30 @@ function TimerPanel({
               <option value="at">{t("timer.triggerAt")}</option>
             </select>
           </label>
+          )}
         </div>
+        {mode === "trigger" ? (
+          <div className="timer-create-row">
+            <label>
+              {t("timer.eventLabel")}
+              <select
+                value={eventKind}
+                onChange={(event) =>
+                  setEventKind(
+                    event.target.value as "session_idle" | "after_compression",
+                  )
+                }
+              >
+                <option value="session_idle">
+                  {t("timer.eventSessionIdle")}
+                </option>
+                <option value="after_compression">
+                  {t("timer.eventAfterCompression")}
+                </option>
+              </select>
+            </label>
+          </div>
+        ) : (
         <div className="timer-create-row">
           {trigger === "delay" ? (
             <label>
@@ -8901,6 +9479,7 @@ function TimerPanel({
             </label>
           )}
         </div>
+        )}
         <label className="timer-queue-field">
           <input
             type="number"
@@ -8912,12 +9491,23 @@ function TimerPanel({
           />
           <span>{t("timer.queueLabel")}</span>
         </label>
+        <label className="timer-allow-agent">
+          <input
+            type="checkbox"
+            checked={allowAgentEdit}
+            onChange={(event) => setAllowAgentEdit(event.target.checked)}
+          />
+          <span>{t("timer.allowAgentEdit")}</span>
+        </label>
         {showInvalidHint && (
           <div className="timer-form-hint error">
             {t("timer.invalidInput")}
           </div>
         )}
         <div className="timer-form-hint">{t("timer.scheduleHint")}</div>
+        {mode === "trigger" && (
+          <div className="timer-form-hint">{t("timer.triggerHint")}</div>
+        )}
         <div className="timer-create-actions">
           <button
             type="submit"
@@ -9500,7 +10090,7 @@ const MemoCopyButton = memo(function MemoCopyButton({ text }: { text: string }) 
  * the left of the button, flips to the right when the left side is too
  * narrow (sidebar), and clamps vertically inside the viewport.
  */
-const WorkingMemoTooltip = memo(function WorkingMemoTooltip({
+const MemoTooltip = memo(function MemoTooltip({
   anchor,
   caption,
   text,
@@ -9515,31 +10105,31 @@ const WorkingMemoTooltip = memo(function WorkingMemoTooltip({
   onPointerEnter: () => void;
   onPointerLeave: () => void;
 }) {
-  const [placement, setPlacement] = useState<{ left: number; top: number } | null>(
-    null,
-  );
+  // 气泡固定贴着触发它的 memo 图标：优先向上展开（盖在对话区上方，绝不压在输入框
+  // 上），上方空间不够时翻到下方；左右对齐图标的左缘并按视口夹取，整体永远留在
+  // WebUI 视口内。高度按可用空间收缩，正文自己滚动。
+  const [placement, setPlacement] = useState<
+    | { left: number; above: boolean; offset: number; maxHeight: number }
+    | null
+  >(null);
   useEffect(() => {
     const GAP = 8;
     const MAX_WIDTH = 320;
+    const MIN_HEIGHT = 120;
+    const MIN_SPACE_ABOVE = 160;
     const update = () => {
       const rect = anchor.getBoundingClientRect();
       const viewportWidth = window.innerWidth;
-      const leftSpace = rect.left - GAP;
-      let left: number;
-      if (leftSpace >= MAX_WIDTH) {
-        // Open to the left: right edge of the tooltip at GAP from the button.
-        left = Math.max(GAP, rect.left - GAP - MAX_WIDTH);
-      } else if (viewportWidth - rect.right - GAP >= 120) {
-        // Not enough room on the left (sidebar): open to the right.
-        left = Math.min(rect.right + GAP, viewportWidth - MAX_WIDTH - GAP);
-      } else {
-        // Narrow viewport: clamp inside the viewport, still preferring left.
-        const width = Math.max(160, Math.min(MAX_WIDTH, viewportWidth - 2 * GAP));
-        left = Math.max(GAP, Math.min(rect.left - GAP - width, viewportWidth - GAP - width));
-      }
-      // Vertical: center on the button, clamped into the viewport.
-      const top = Math.max(GAP, Math.min(rect.top + rect.height / 2, window.innerHeight - GAP));
-      setPlacement({ left, top });
+      const viewportHeight = window.innerHeight;
+      const width = Math.max(180, Math.min(MAX_WIDTH, viewportWidth - 2 * GAP));
+      const left = Math.max(GAP, Math.min(rect.left, viewportWidth - GAP - width));
+      const spaceAbove = rect.top - GAP;
+      const spaceBelow = viewportHeight - rect.bottom - GAP;
+      const above = spaceAbove >= MIN_SPACE_ABOVE || spaceAbove >= spaceBelow;
+      const maxHeight = Math.max(MIN_HEIGHT, above ? spaceAbove : spaceBelow);
+      // `offset` is the distance from the viewport edge the bubble anchors to.
+      const offset = above ? viewportHeight - rect.top + GAP : rect.bottom + GAP;
+      setPlacement({ left, above, offset, maxHeight });
     };
     update();
     window.addEventListener("resize", update);
@@ -9551,14 +10141,21 @@ const WorkingMemoTooltip = memo(function WorkingMemoTooltip({
   }, [anchor]);
   return createPortal(
     <span
-      className="thread-working-memo-tooltip is-portal"
+      className={`thread-working-memo-tooltip is-portal${placement?.above ? " is-above" : " is-below"}${visible ? " is-visible" : ""}`}
       role="tooltip"
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
       style={
         placement && visible
-          ? { left: `${placement.left}px`, top: `${placement.top}px`, visibility: "visible" }
-          : { visibility: "hidden" }
+          ? {
+              left: `${placement.left}px`,
+              ...(placement.above
+                ? { bottom: `${placement.offset}px` }
+                : { top: `${placement.offset}px` }),
+              maxHeight: `${placement.maxHeight}px`,
+              visibility: "visible" as const,
+            }
+          : { visibility: "hidden" as const }
       }
     >
       <span className="thread-memo-caption-row">
@@ -9613,6 +10210,7 @@ const VisibleTurnList = memo(function VisibleTurnList({
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 }) {
+  const newestTurnId = turns[turns.length - 1]?.turn_id;
   const timeline = [
     ...turns.map((turn) => {
       const placement = turnTimelinePlacement(turn, restartMarkers);
@@ -9643,6 +10241,7 @@ const VisibleTurnList = memo(function VisibleTurnList({
         sessionId={sessionId}
         turn={turn}
         turnProjection={turnProjection}
+        defaultArchived={turnDefaultsToArchived(turn, turn.turn_id === newestTurnId)}
         isCancelling={isCancelling && turn.state === "working"}
         decisions={
           decisionsByTurn.get(sessionTurnKey(sessionId, turn.turn_id)) ??
@@ -9735,7 +10334,7 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
     // belong to the newest turn, and each request chains further pages on
     // the Host; oldest-first order made the directory the user is looking
     // at wait behind every older turn's chained history pages.
-    for (const turn of turnHistoryHydrationOrder(visibleTurns, { streamUiMode, streamArchive, timelineActive: true })) {
+    for (const turn of turnsToAutoHydrate(visibleTurns, { streamUiMode, streamArchive, timelineActive: true })) {
       requestTurnHistoryRef.current(sessionId, turn.turn_id);
     }
   }, [streamUiMode, streamArchive, active, visibleTurns, sessionId]);
@@ -9846,9 +10445,66 @@ function SortableQueuedMessage({
   });
 }
 
+function QueuedMessageTimerBadge({
+  timer,
+}: {
+  timer: NonNullable<QueuedMessage["timer"]>;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (timer.deadlineMs === undefined) return;
+    setNowMs(Date.now());
+    const interval = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(interval);
+  }, [timer.deadlineMs]);
+  const time =
+    timer.deadlineMs === undefined
+      ? undefined
+      : formatRemainingDuration(Math.max(0, timer.deadlineMs - nowMs));
+  const countdownLabel =
+    time === undefined ? undefined : t("tools.remaining", { time });
+  return (
+    <small className="queued-message-timer" title={t("timer.queueHint")}>
+      <span className="queued-message-timer-icon" aria-hidden="true">
+        <AlarmClock size={11} />
+      </span>
+      <span className="queued-message-timer-kind">{t("timer.timerTag")}</span>
+      {timer.name && (
+        <b className="queued-message-timer-name" title={timer.name}>
+          {timer.name}
+        </b>
+      )}
+      {time === undefined ? (
+        <span className="queued-message-timer-countdown">
+          {t("timer.queueNoDeadline")}
+        </span>
+      ) : (
+        <span
+          className="queued-message-timer-countdown"
+          aria-label={countdownLabel}
+        >
+          <LocalizedFlippingTime message="tools.remaining" time={time} />
+        </span>
+      )}
+    </small>
+  );
+}
+
+/** 输入框左侧上下箭头：悬停 1s 才展开用户输入历史（避免划过就打扰），
+ *  移入面板或离开时留一点宽限期，指针跨过按钮与面板之间的间隙不会闪断。 */
+const USER_MESSAGE_HISTORY_HOVER_DELAY_MS = 1000;
+const USER_MESSAGE_HISTORY_CLOSE_DELAY_MS = 240;
+const USER_MESSAGE_HISTORY_PANEL_ID = "user-message-history-panel";
+
 function TimemThread({
   activeSession,
   sessions,
+  turnJumpRequest,
+  turnJumpLocateRevision,
+  turnJumpLocatedMissing,
+  onTurnJumpLocate,
+  onTurnJumpConsumed,
+  onRetrySessionTurns,
   rejectedSubmitCommandIds,
   onConsumeRejectedSubmitCommandIds,
   sessionIds,
@@ -9887,6 +10543,12 @@ function TimemThread({
 }: {
   activeSession: Session | undefined;
   sessions: Session[];
+  turnJumpRequest: TurnJumpRequest | null;
+  turnJumpLocateRevision: number;
+  turnJumpLocatedMissing: boolean;
+  onTurnJumpLocate: (sessionId: string, turnId: string) => boolean;
+  onTurnJumpConsumed: () => void;
+  onRetrySessionTurns: (sessionId: string) => void;
   rejectedSubmitCommandIds: ReadonlySet<string>;
   onConsumeRejectedSubmitCommandIds: (commandIds: ReadonlySet<string>) => void;
   sessionIds: string[];
@@ -9942,7 +10604,25 @@ function TimemThread({
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 }) {
+  useT();
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const scrollGapHostRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    streamScrollGapHost = scrollGapHostRef.current;
+    if (streamScrollGapHost) streamScrollGapHost.style.height = `${streamScrollGap}px`;
+    return () => {
+      if (streamScrollGapHost === scrollGapHostRef.current) streamScrollGapHost = null;
+    };
+  }, []);
+  // 每次提交后让新内容吃掉底部空槽；切会话时把空槽清掉（滚动位置由既有恢复逻辑重设）。
+  // 只在真正的内容提交后读取布局：草稿节流提交、输入框局部更新等与时间线无关的
+  // Thread 重渲染不能触发整条（可能 20 万像素）时间线的强制布局。
+  const streamContentVersion = `${activeSession?.turns.at(-1)?.turn_id ?? ""}:${timelineEventsSignature(activeSession?.turns ?? [])}`;
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || streamScrollGap <= 0) return;
+    consumeStreamScrollGap(viewport);
+  }, [streamContentVersion]);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const attachComposerTextarea = useCallback(
     (textarea: HTMLTextAreaElement | null) => {
@@ -9974,17 +10654,178 @@ function TimemThread({
   );
   const renderedSessionIdRef = useRef<string | undefined>(undefined);
   const restoredSessionIdRef = useRef<string | undefined>(undefined);
+  const restoredFollowFrameRef = useRef<number | null>(null);
+  const restoredFollowWatchRef = useRef<{ mutation: MutationObserver | { disconnect(): void }; resize: ResizeObserver | { disconnect(): void }; deadline: number } | null>(null);
   // Set by the history-prepend restore effect; the timeline-signature follow
   // effect consumes it so a prepend commit keeps its restored scroll position.
   const preservedPrependFrameRef = useRef(false);
   const hydrationAnchorRef = useRef<{ sessionId: string; anchor: ViewportTurnAnchor } | null>(null);
   const followThreadLatest = useRef(true);
+  // 用户反馈：收拢时整页仍在上下抖动（幅度小了，但方向来回）。跟随状态下只允许
+  // 单向向上——任何一次提交若让浏览器把 scrollTop 夹小了（上方内容变矮），就用
+  // 底部空槽把这段高度补回来并还原位置；这样滚动位置单调不减，正在读的内容只会
+  // 往上走，不会先掉下去再弹回来。
+  const pinnedScrollTopRef = useRef(0);
+  // 与 pinnedScrollTopRef 同帧的 scrollHeight：用来区分「浏览器把 scrollTop 夹小
+  // （上方内容变矮）」和「用户自己往上滚（高度没变）」。
+  const pinnedScrollHeightRef = useRef(0);
+  // 最近一次 scroll 事件后的视口几何。onScroll 需要它来判断 scrollTop 变小是
+  // 用户上滚还是布局收缩；滚动条拖动、辅助技术滚动不会经过 wheel/touch/key。
+  const lastScrollMetricsRef = useRef<ScrollMetrics | null>(null);
+  // 用户主动上滚后置位：回到底部或点“跳到最新”之前，不再自动贴底。
+  const followHoldOffRef = useRef(false);
+  const turns = activeSession?.turns ?? [];
+  // 空槽清零会把内容底边下移恰好一个空槽高度：贴底跟随者必须在同一任务里
+  // 重新钉住，否则视口停在差 gap 像素处，而 UI 已显示“当前已是最新内容”
+  // （切会话、任务结束两条路径都会清槽；用户已上滚脱钩时不动）。
+  const resetStreamScrollGapFollowed = useCallback(() => {
+    if (streamScrollGap <= 0) return;
+    const viewport = viewportRef.current;
+    if (!viewport) {
+      resetStreamScrollGap();
+      return;
+    }
+    const pinned = followThreadLatest.current && !followHoldOffRef.current && !previousScrollMetrics.current;
+    resetStreamScrollGap();
+    if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
+  }, []);
+  useEffect(() => {
+    resetStreamScrollGapFollowed();
+  }, [activeSession?.session_id, resetStreamScrollGapFollowed]);
+  // 任务结束就把工作期间攒下的空槽清干净，别让归档后的视图停在空白里。
+  useEffect(() => {
+    if (activeSession?.state !== "working") resetStreamScrollGapFollowed();
+  }, [activeSession?.state, resetStreamScrollGapFollowed]);
+  const streamLayoutVersion = `${turns.at(-1)?.turn_id ?? ""}:${timelineEventsSignature(turns)}`;
+  const streamFollowing = activeSession?.state === "working";
+  const lastStreamFollowingRef = useRef(false);
   const [threadAwayFromBottom, setThreadAwayFromBottom] = useState(false);
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    // Idle draft commits and unrelated background session events must not
+    // force a synchronous layout of the whole (potentially huge) timeline.
+    // The compensation below only matters while work is streaming or while a
+    // reserved bottom gap is active.
+    if (!streamFollowing && streamScrollGap <= 0) {
+      lastStreamFollowingRef.current = false;
+      return;
+    }
+    syncStreamScrollGapLimit(viewport);
+    // On the first streaming frame, establish the baseline without trying to
+    // classify a shrink: the previous baseline may be stale from an earlier
+    // turn or from before the session switch.
+    if (lastStreamFollowingRef.current !== streamFollowing) {
+      lastStreamFollowingRef.current = streamFollowing;
+      // 工作态切换帧（归档折叠 / 切回一个刚结束的会话）会改变时间线高度，
+      // 但 turn 签名不变、底部跟随 effect 不会再跑。跟随者必须在这里钉住内容
+      // 底边，否则视口停在差几十像素处而 UI 已显示“当前已是最新内容”。
+      // 只读视口几何，O(1)，不触碰时间线布局。
+      if (
+        followThreadLatest.current
+        && !followHoldOffRef.current
+        && !previousScrollMetrics.current
+      ) {
+        const target = streamContentScrollTop(viewport);
+        if (target > viewport.scrollTop) viewport.scrollTop = target;
+      }
+      pinnedScrollTopRef.current = viewport.scrollTop;
+      pinnedScrollHeightRef.current = viewport.scrollHeight;
+      return;
+    }
+    // 只吸收「工作过程中」的变矮：任务结束时归档会一次性收起大段过程内容，
+    // 那时补偿会留下整屏空白（验收里就抓到过），结束态由归档布局自己接管。
+    if (!followThreadLatest.current || !streamFollowing) {
+      pinnedScrollTopRef.current = viewport.scrollTop;
+      pinnedScrollHeightRef.current = viewport.scrollHeight;
+      return;
+    }
+    const previous = pinnedScrollTopRef.current;
+    const previousHeight = pinnedScrollHeightRef.current;
+    const movedUp = previous - viewport.scrollTop;
+    const shrank = previousHeight - viewport.scrollHeight;
+    const change = classifyPinnedScrollChange(
+      { scrollTop: previous, scrollHeight: previousHeight },
+      { scrollTop: viewport.scrollTop, scrollHeight: viewport.scrollHeight },
+    );
+    if (change === "user-scroll-up") {
+      // 用户反馈：工作时空槽把画面往下拉。根因是这段补偿分不清「浏览器夹取」和
+      // 「用户自己上滚」——慢滚的每一小步都会被当成夹取还原，只有快速滚出贴底
+      // 邻域才能脱身。内容没有变矮却上移了，只能是用户主动上滚：立刻脱钩。
+      followHoldOffRef.current = true;
+      followThreadLatest.current = false;
+      setThreadAwayFromBottom(true);
+    } else if (change === "layout-shrink") {
+      // 用户反馈：空槽不能越滚越大——补偿同样走 applyStreamScrollGap 的上限夹取，
+      // 不随提交次数累加成整屏空白；补偿高度不超过真实收拢高度。
+      applyStreamScrollGap(streamScrollGap + Math.min(movedUp, shrank));
+      viewport.scrollTop = previous;
+    }
+    pinnedScrollTopRef.current = viewport.scrollTop;
+    pinnedScrollHeightRef.current = viewport.scrollHeight;
+  }, [activeSession?.session_id, activeSession?.state, streamLayoutVersion, threadAwayFromBottom]);
+  // 滚轮/触控板/触摸/翻页键的“向上”意图在滚动发生前就脱钩：贴底跟随只在真正
+  // 回到底部时恢复。否则流式内容每帧变高，用户慢滚的那几像素会被一次次拉回底部。
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const detachFromLatest = () => {
+      if (followHoldOffRef.current) return;
+      if (!canScrollInDirection(viewport, -1)) return;
+      followHoldOffRef.current = true;
+      followThreadLatest.current = false;
+      setThreadAwayFromBottom(true);
+    };
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0) detachFromLatest();
+    };
+    let touchStartY: number | null = null;
+    const onTouchStart = (event: TouchEvent) => {
+      touchStartY = event.touches[0]?.clientY ?? null;
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      const y = event.touches[0]?.clientY;
+      // 手指下滑 = 内容上滚。
+      if (y !== undefined && touchStartY !== null && y - touchStartY > 6)
+        detachFromLatest();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!["PageUp", "ArrowUp", "Home"].includes(event.key)) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable='true']"))
+        return;
+      detachFromLatest();
+    };
+    viewport.addEventListener("wheel", onWheel, { passive: true });
+    viewport.addEventListener("touchstart", onTouchStart, { passive: true });
+    viewport.addEventListener("touchmove", onTouchMove, { passive: true });
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      viewport.removeEventListener("wheel", onWheel);
+      viewport.removeEventListener("touchstart", onTouchStart);
+      viewport.removeEventListener("touchmove", onTouchMove);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+    // 滚动容器在会话切换时复用同一个节点，监听一次即可。
+  }, []);
+
   const workingAwayButtonRef = useRef<HTMLButtonElement | null>(null);
   const workingMemoHideTimerRef = useRef<number | null>(null);
   const workingMemoPointerInsideRef = useRef(false);
   const [workingMemoPinned, setWorkingMemoPinned] = useState(false);
   const [workingMemoVisible, setWorkingMemoVisible] = useState(false);
+  // Idle memo chip anchor: the tooltip is portalled and viewport-clamped, so it
+  // escapes the composer's overflow clip instead of hanging off the edges.
+  const [memoIndicatorEl, setMemoIndicatorEl] = useState<HTMLElement | null>(null);
+  // 键盘焦点落在气泡里的复制按钮上时不能把气泡收掉（portal 在 indicator 子树外，
+  // 所以按激活元素判断而不是 relatedTarget）。
+  const hideMemoTooltipUnlessFocusInside = () => {
+    window.setTimeout(() => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active.closest(".thread-working-memo-tooltip.is-portal")) return;
+      hideWorkingMemoTooltip();
+    }, 0);
+  };
   const showWorkingMemoTooltip = () => {
     if (workingMemoHideTimerRef.current !== null) {
       window.clearTimeout(workingMemoHideTimerRef.current);
@@ -10050,7 +10891,6 @@ function TimemThread({
       }
     >
   >(new Map());
-  const turns = activeSession?.turns ?? [];
   const activeSessionId = activeSession?.session_id;
   const queuedMessagesPaused =
     !!activeSession && !activeSession.message_queue.auto_send_enabled;
@@ -10093,6 +10933,12 @@ function TimemThread({
     // overwrite the very text the panel was seeded from, so a stale draft
     // racing the expand click can no longer blank it.
     if (composerExpanded) return;
+    // Uncommitted typing is always newer than any store draft. Adopting while
+    // typing is in flight desyncs the live-text ref from the visible field:
+    // Enter then submits the stale ref (ghost "empty continue" prompts) or
+    // silently no-ops while the field still shows text. Skip adoption until
+    // the write-through commits; it re-runs this effect on the commit.
+    if (composerWriteThroughRef.current?.hasPending()) return;
     // Adopt authoritative draft changes (restore, rejection refill, submit
     // clear) into the live-text ref, but skip our own write-through echo: the
     // local field may already hold newer keystrokes than the committed copy.
@@ -10127,15 +10973,22 @@ function TimemThread({
     applyAuthoritativeComposerText(composerExpandedBaseRef.current);
   }, [applyAuthoritativeComposerText]);
   const queuedMessages: QueuedMessage[] =
-    activeSession?.message_queue.items.map((item) => ({
-      id: item.command_id,
-      text: item.payload.text,
-      createdAtMs: item.payload.created_at_ms,
-      attachmentIds: item.payload.attachments.map(
-        (attachment) => attachment.id,
-      ),
-      roleIds: item.payload.worker_roles.map((role) => role.id),
-    })) ?? [];
+    activeSession?.message_queue.items.map((item) => {
+      const timer = queuedMessageTimer(
+        item.payload.text,
+        item.payload.dispatch_deadline_ms,
+      );
+      return {
+        id: item.command_id,
+        text: item.payload.text,
+        createdAtMs: item.payload.created_at_ms,
+        attachmentIds: item.payload.attachments.map(
+          (attachment) => attachment.id,
+        ),
+        roleIds: item.payload.worker_roles.map((role) => role.id),
+        ...(timer ? { timer } : {}),
+      };
+    }) ?? [];
   const displayQueuedMessages = queuedMessages;
   const queuePanelCollapsed =
     !!activeSessionId && collapsedQueuePanelSessionIds.has(activeSessionId);
@@ -10235,7 +11088,7 @@ function TimemThread({
   // The version must see restored-turn hydration (events_slimmed -> full
   // events): count-stable growth otherwise strands the bottom follower
   // mid-history after a restart.
-  const latestTurnVersion = `${latestTurn?.turn_id ?? ""}:${timelineEventsSignature(turns)}`;
+  const latestTurnVersion = streamLayoutVersion;
   const liveSessionKey = sessionIds.join("\u0000");
   const liveSessionIds = useMemo(() => new Set(sessionIds), [liveSessionKey]);
   const [recentTimelineSessionIds, setRecentTimelineSessionIds] = useState<
@@ -10277,6 +11130,18 @@ function TimemThread({
   const welcomeTitle = activeSession
     ? "Ready when you are."
     : "Create a session to start.";
+  // 省略 turns 的会话正在按需拉取：Hello 快照到达后给拉取一个宽限期；宽限期
+  // 内仍为空就显示"加载失败 + 重试"，而不是让时间线看起来像"内容被删了"。
+  // 宽限按"会话变为省略态"起算，不依赖拉取内部实现。
+  const turnsOmittedKey = activeSession?.turns_omitted ? activeSession.session_id : null;
+  const [turnsLoadExhaustedKey, setTurnsLoadExhaustedKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (!turnsOmittedKey) return;
+    setTurnsLoadExhaustedKey(null);
+    const timer = window.setTimeout(() => setTurnsLoadExhaustedKey(turnsOmittedKey), TURNS_LOAD_GRACE_MS);
+    return () => window.clearTimeout(timer);
+  }, [turnsOmittedKey]);
+  const turnsLoadExhausted = turnsOmittedKey !== null && turnsLoadExhaustedKey === turnsOmittedKey;
   const welcomeText = activeSession
     ? "Ask Timem to investigate, write, or work with you."
     : "Use New session to choose a workspace and runtime profile.";
@@ -10308,6 +11173,21 @@ function TimemThread({
   const userMessageNavigationTaskRef = useRef<FrameTask | null>(null);
   const userMessageGeometryTaskRef = useRef<FrameTask | null>(null);
   const userMessageNavigationLayoutTaskRef = useRef<FrameTask | null>(null);
+  const [userMessageHistoryOpen, setUserMessageHistoryOpen] = useState(false);
+  const [userMessageHistoryPlacement, setUserMessageHistoryPlacement] =
+    useState<{ left: number; bottom: number } | null>(null);
+  const [userMessageHistoryActiveIndex, setUserMessageHistoryActiveIndex] =
+    useState(-1);
+  const userMessageHistoryOpenTimerRef = useRef<number | null>(null);
+  const userMessageHistoryCloseTimerRef = useRef<number | null>(null);
+  const userMessageHistoryDismissedRef = useRef(false);
+  const userMessageHistoryPanelRef = useRef<HTMLDivElement | null>(null);
+  // 列表只从权威 Turn 投影派生，顺序与 `[data-user-message-anchor]` 一一对应，
+  // 因此点击索引可以直接复用 anchor 滚动，不需要第二套导航状态。
+  const userMessageHistory = useMemo(
+    () => (activeSession ? userMessageHistoryItems(activeSession.turns) : []),
+    [activeSession],
+  );
 
   useLayoutEffect(() => {
     if (userMessageNavigationAnimationRef.current !== null) {
@@ -10320,6 +11200,18 @@ function TimemThread({
     setUserMessageNavigationHoverLocked(false);
     setUserMessageNavigation({ previous: false, next: false, bottom: false });
     setUserMessageNavigationLayout({ overlap: "none" });
+    if (userMessageHistoryOpenTimerRef.current !== null) {
+      window.clearTimeout(userMessageHistoryOpenTimerRef.current);
+      userMessageHistoryOpenTimerRef.current = null;
+    }
+    if (userMessageHistoryCloseTimerRef.current !== null) {
+      window.clearTimeout(userMessageHistoryCloseTimerRef.current);
+      userMessageHistoryCloseTimerRef.current = null;
+    }
+    userMessageHistoryDismissedRef.current = false;
+    setUserMessageHistoryOpen(false);
+    setUserMessageHistoryPlacement(null);
+    setUserMessageHistoryActiveIndex(-1);
     setComposerExpanded(false);
     setDraggedQueueMessageId(undefined);
     setQueuedMessageOverId(undefined);
@@ -10356,14 +11248,21 @@ function TimemThread({
     const viewport = viewportRef.current;
     const navigation = userMessageNavigationRef.current;
     if (!viewport || !navigation) return;
-    const viewportRect = viewport.getBoundingClientRect();
-    const navigationRect = navigation.getBoundingClientRect();
-    const navigationCenter = navigationRect.top + navigationRect.height / 2;
+    // Fast path: without an expanded reading outline there is nothing to
+    // position. Bail out before any rect read, otherwise every resize/mutation
+    // forces a full layout of a possibly very large timeline.
     const expandedOutlines = Array.from(
       viewport.querySelectorAll<HTMLElement>(
         '[data-session-timeline-active="true"] .final-answer-outline.expanded',
       ),
     );
+    if (expandedOutlines.length === 0) {
+      applyUserMessageNavigationLayout({ overlap: "none" });
+      return;
+    }
+    const viewportRect = viewport.getBoundingClientRect();
+    const navigationRect = navigation.getBoundingClientRect();
+    const navigationCenter = navigationRect.top + navigationRect.height / 2;
     const activeOutline = expandedOutlines.find((candidate) => {
       const rect = candidate.getBoundingClientRect();
       return rect.top <= navigationCenter && rect.bottom >= navigationCenter;
@@ -10444,7 +11343,7 @@ function TimemThread({
         !nextUserMessageAvailable &&
         !isNearScrollBottom({
           scrollTop: viewport.scrollTop,
-          scrollHeight: viewport.scrollHeight,
+          scrollHeight: viewport.scrollHeight - streamScrollGap,
           clientHeight: viewport.clientHeight,
         }),
     };
@@ -10464,29 +11363,29 @@ function TimemThread({
       updateUserMessageNavigation();
       return;
     }
+    const anchors = userMessageAnchors();
+    if (anchors.length === 0) {
+      userMessageAnchorOffsetsRef.current = [];
+      updateUserMessageNavigation();
+      return;
+    }
     const viewportTop = viewport.getBoundingClientRect().top;
     const scrollTop = viewport.scrollTop;
-    userMessageAnchorOffsetsRef.current = userMessageAnchors().map(
+    userMessageAnchorOffsetsRef.current = anchors.map(
       (anchor) => scrollTop + anchor.getBoundingClientRect().top - viewportTop,
     );
     updateUserMessageNavigation();
   }, [updateUserMessageNavigation, userMessageAnchors]);
 
-  const navigateUserMessage = useCallback(
-    (direction: UserMessageNavigationDirection) => {
+  const scrollToUserMessageIndex = useCallback(
+    (index: number) => {
       const viewport = viewportRef.current;
       if (!viewport) return;
       const anchors = userMessageAnchors();
       if (userMessageAnchorOffsetsRef.current.length !== anchors.length)
         refreshUserMessageGeometry();
       const anchorOffsets = userMessageAnchorOffsetsRef.current;
-      const navigationTop = viewport.scrollTop + userMessageNavigationOffset;
-      const index = adjacentUserMessageIndex(
-        anchorOffsets,
-        navigationTop,
-        direction,
-      );
-      if (!anchors[index]) return;
+      if (!anchors[index] || anchorOffsets[index] === undefined) return;
       followThreadLatest.current = false;
       const targetTop = anchorOffsets[index] - userMessageNavigationOffset;
       if (userMessageNavigationAnimationRef.current !== null)
@@ -10523,6 +11422,178 @@ function TimemThread({
     ],
   );
 
+  const navigateUserMessage = useCallback(
+    (direction: UserMessageNavigationDirection) => {
+      const viewport = viewportRef.current;
+      if (!viewport) return;
+      const anchors = userMessageAnchors();
+      if (userMessageAnchorOffsetsRef.current.length !== anchors.length)
+        refreshUserMessageGeometry();
+      const index = adjacentUserMessageIndex(
+        userMessageAnchorOffsetsRef.current,
+        viewport.scrollTop + userMessageNavigationOffset,
+        direction,
+      );
+      if (index < 0) return;
+      scrollToUserMessageIndex(index);
+    },
+    [
+      refreshUserMessageGeometry,
+      scrollToUserMessageIndex,
+      userMessageAnchors,
+      userMessageNavigationOffset,
+    ],
+  );
+
+  const userMessageHistoryPlacementForNavigation = useCallback(() => {
+    const navigation = userMessageNavigationRef.current;
+    if (!navigation) return null;
+    const rect = navigation.getBoundingClientRect();
+    const width = Math.min(360, window.innerWidth - 16);
+    return {
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+      bottom: Math.max(8, window.innerHeight - rect.top + 8),
+    };
+  }, []);
+
+  const clearUserMessageHistoryTimers = useCallback(() => {
+    if (userMessageHistoryOpenTimerRef.current !== null) {
+      window.clearTimeout(userMessageHistoryOpenTimerRef.current);
+      userMessageHistoryOpenTimerRef.current = null;
+    }
+    if (userMessageHistoryCloseTimerRef.current !== null) {
+      window.clearTimeout(userMessageHistoryCloseTimerRef.current);
+      userMessageHistoryCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const openUserMessageHistory = useCallback(() => {
+    refreshUserMessageGeometry();
+    const placement = userMessageHistoryPlacementForNavigation();
+    if (!placement) return;
+    const viewport = viewportRef.current;
+    let activeIndex = -1;
+    if (viewport) {
+      const index = adjacentUserMessageIndex(
+        userMessageAnchorOffsetsRef.current,
+        viewport.scrollTop + userMessageNavigationOffset,
+        "previous",
+      );
+      activeIndex = index >= 0 ? index : 0;
+    }
+    setUserMessageHistoryPlacement(placement);
+    setUserMessageHistoryActiveIndex(activeIndex);
+    setUserMessageHistoryOpen(true);
+  }, [
+    refreshUserMessageGeometry,
+    userMessageHistoryPlacementForNavigation,
+    userMessageNavigationOffset,
+  ]);
+
+  const scheduleUserMessageHistoryOpen = useCallback(() => {
+    if (
+      userMessageHistoryDismissedRef.current ||
+      userMessageHistoryOpen ||
+      userMessageHistoryOpenTimerRef.current !== null
+    )
+      return;
+    userMessageHistoryOpenTimerRef.current = window.setTimeout(() => {
+      userMessageHistoryOpenTimerRef.current = null;
+      openUserMessageHistory();
+    }, USER_MESSAGE_HISTORY_HOVER_DELAY_MS);
+  }, [openUserMessageHistory, userMessageHistoryOpen]);
+
+  const scheduleUserMessageHistoryClose = useCallback(() => {
+    if (userMessageHistoryOpenTimerRef.current !== null) {
+      window.clearTimeout(userMessageHistoryOpenTimerRef.current);
+      userMessageHistoryOpenTimerRef.current = null;
+    }
+    if (
+      !userMessageHistoryOpen ||
+      userMessageHistoryCloseTimerRef.current !== null
+    )
+      return;
+    userMessageHistoryCloseTimerRef.current = window.setTimeout(() => {
+      userMessageHistoryCloseTimerRef.current = null;
+      setUserMessageHistoryOpen(false);
+    }, USER_MESSAGE_HISTORY_CLOSE_DELAY_MS);
+  }, [userMessageHistoryOpen]);
+
+  const keepUserMessageHistoryOpen = useCallback(() => {
+    if (userMessageHistoryCloseTimerRef.current !== null) {
+      window.clearTimeout(userMessageHistoryCloseTimerRef.current);
+      userMessageHistoryCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const armUserMessageHistory = useCallback(() => {
+    userMessageHistoryDismissedRef.current = false;
+    keepUserMessageHistoryOpen();
+    scheduleUserMessageHistoryOpen();
+  }, [keepUserMessageHistoryOpen, scheduleUserMessageHistoryOpen]);
+
+  const selectUserMessageHistoryItem = useCallback(
+    (index: number) => {
+      clearUserMessageHistoryTimers();
+      // 选中后先收起，避免面板挡住刚跳到的内容；指针没离开箭头前不重新展开。
+      userMessageHistoryDismissedRef.current = true;
+      setUserMessageHistoryOpen(false);
+      setUserMessageHistoryActiveIndex(index);
+      scrollToUserMessageIndex(index);
+    },
+    [clearUserMessageHistoryTimers, scrollToUserMessageIndex],
+  );
+
+  useEffect(() => {
+    if (!userMessageHistoryOpen) return;
+    const reposition = () => {
+      const placement = userMessageHistoryPlacementForNavigation();
+      if (placement) setUserMessageHistoryPlacement(placement);
+    };
+    window.addEventListener("resize", reposition);
+    return () => window.removeEventListener("resize", reposition);
+  }, [userMessageHistoryOpen, userMessageHistoryPlacementForNavigation]);
+
+  useEffect(() => {
+    if (!userMessageHistoryOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      clearUserMessageHistoryTimers();
+      userMessageHistoryDismissedRef.current = true;
+      setUserMessageHistoryOpen(false);
+    };
+    window.addEventListener("keydown", closeOnEscape, true);
+    return () => window.removeEventListener("keydown", closeOnEscape, true);
+  }, [clearUserMessageHistoryTimers, userMessageHistoryOpen]);
+
+  useEffect(() => {
+    if (!userMessageHistoryOpen) return;
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    // 面板开着时用滚轮/触控板浏览会话，高亮跟着走，不落后于真实阅读位置。
+    const syncActive = () => {
+      const index = adjacentUserMessageIndex(
+        userMessageAnchorOffsetsRef.current,
+        viewport.scrollTop + userMessageNavigationOffset,
+        "previous",
+      );
+      const next = index >= 0 ? index : 0;
+      setUserMessageHistoryActiveIndex((current) =>
+        current === next ? current : next,
+      );
+    };
+    viewport.addEventListener("scroll", syncActive, { passive: true });
+    return () => viewport.removeEventListener("scroll", syncActive);
+  }, [userMessageHistoryOpen, userMessageNavigationOffset]);
+
+  useLayoutEffect(() => {
+    if (!userMessageHistoryOpen) return;
+    // 打开时把「当前读到哪条」滚进可视区，长会话里不必手动找。
+    userMessageHistoryPanelRef.current
+      ?.querySelector<HTMLElement>('[data-active="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [userMessageHistoryOpen, userMessageHistoryActiveIndex]);
+
   const navigateToThreadBottom = useCallback(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
@@ -10530,6 +11601,7 @@ function TimemThread({
       cancelAnimationFrame(userMessageNavigationAnimationRef.current);
       userMessageNavigationAnimationRef.current = null;
     }
+    followHoldOffRef.current = false;
     followThreadLatest.current = true;
     viewport.scrollTo({
       top: viewport.scrollHeight,
@@ -10542,6 +11614,7 @@ function TimemThread({
     if (!viewport) return;
     if (userMessageNavigationAnimationRef.current !== null)
       cancelAnimationFrame(userMessageNavigationAnimationRef.current);
+    followHoldOffRef.current = false;
     followThreadLatest.current = true;
     const targetTop = viewport.scrollHeight;
     if (prefersReducedMotion()) {
@@ -10696,9 +11769,19 @@ function TimemThread({
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     renderedSessionIdRef.current = activeSessionId;
+    if (restoredFollowFrameRef.current !== null) {
+      if (restoredFollowFrameRef.current !== -1)
+        window.cancelAnimationFrame(restoredFollowFrameRef.current);
+      window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);
+      restoredFollowWatchRef.current?.mutation.disconnect();
+      restoredFollowWatchRef.current?.resize.disconnect();
+      restoredFollowFrameRef.current = null;
+      restoredFollowWatchRef.current = null;
+    }
     if (!viewport || !activeSessionId) return;
     const position = sessionScrollPositionsRef.current.get(activeSessionId);
     followThreadLatest.current = position?.followLatest ?? true;
+    followHoldOffRef.current = !followThreadLatest.current;
     // Only a Session that already has a Turn needs the next turn-id effect to
     // treat this render as restoration. Leaving this marker on an empty Session
     // would incorrectly suppress its first real Turn's start scroll.
@@ -10712,7 +11795,119 @@ function TimemThread({
       viewport.scrollHeight,
     );
     viewport.style.scrollBehavior = previousBehavior;
+    // 后续 scroll 事件以恢复后的几何为基线，避免把切会话前的位置当成用户上滚。
+    lastScrollMetricsRef.current = {
+      scrollTop: viewport.scrollTop,
+      scrollHeight: viewport.scrollHeight,
+    };
+    // The restore lands on the first committed frame's height, but the
+    // activation keeps settling for a few hundred ms: the archive fold flips
+    // in later effects, the reserved bottom gap is cleared, the completed
+    // frame renders taller, fonts and images load. The bottom follower's
+    // version key does not change for most of that growth, so the viewport
+    // rests a few dozen pixels short while the UI already reports "at
+    // latest". While the restored position follows the tail, watch the active
+    // timeline pane for the settling window and re-pin after each DOM or size
+    // change (coalesced to one check per frame). Observers only fire on real
+    // changes (no polling), the watch observes one pane (no timeline
+    // traversal), and it always ends at the hard deadline, so large sessions
+    // pay a bounded constant cost.
+    if (followThreadLatest.current) {
+      const pane = viewport.querySelector<HTMLElement>(
+        '[data-session-timeline-active="true"]',
+      );
+      let scheduled = 0;
+      const rePin = () => {
+        scheduled = 0;
+        if (
+          renderedSessionIdRef.current !== activeSessionId
+          || !followThreadLatest.current
+          || followHoldOffRef.current
+          || previousScrollMetrics.current
+        ) return;
+        const target = streamContentScrollTop(viewport);
+        if (target > viewport.scrollTop) viewport.scrollTop = target;
+      };
+      const scheduleRePin = () => {
+        if (scheduled) return;
+        scheduled = window.requestAnimationFrame(rePin);
+      };
+      const mutation = typeof MutationObserver === "undefined"
+        ? null
+        : new MutationObserver(scheduleRePin);
+      const resize = typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(scheduleRePin);
+      const stop = () => {
+        window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);
+        restoredFollowWatchRef.current?.mutation.disconnect();
+        restoredFollowWatchRef.current?.resize.disconnect();
+        if (scheduled) window.cancelAnimationFrame(scheduled);
+        restoredFollowFrameRef.current = null;
+        restoredFollowWatchRef.current = null;
+      };
+      restoredFollowFrameRef.current = -1; // marks "watch armed"
+      restoredFollowWatchRef.current = {
+        mutation: mutation ?? { disconnect() {} },
+        resize: resize ?? { disconnect() {} },
+        deadline: window.setTimeout(stop, ACTIVATION_FOLLOW_SETTLE_MS),
+      };
+      if (pane) {
+        mutation?.observe(pane, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          characterData: true,
+        });
+        resize?.observe(pane);
+      }
+      // First correction after the whole activation commit (layout + passive).
+      restoredFollowFrameRef.current = window.requestAnimationFrame(rePin);
+    }
   }, [activeSessionId]);
+
+  // 跳转到检索库指定的 Turn（收藏/搜索结果）。请求只在目标 Turn 渲染后执行：
+  // 跨会话时目标会话的 turns 由 session_turns_load 异步回填，若在切换时一次性
+  // scrollIntoView 会落空，之后视口停在新会话底部。状态由纯函数判定，便于
+  // 测试；pending 时不消费请求，等 session_turns 到达后的提交再试；会话已无
+  // 省略 turns 却仍找不到目标，说明收藏指向已删除/轮转的内容，放弃请求。
+  const turnJumpRenderedTurnIds = useMemo(
+    () => new Set(turns.filter(turnShouldRenderInTimeline).map((turn) => turn.turn_id)),
+    [turns],
+  );
+  // turnJumpLocateRevision 只用于在 locate 应答到达时重新判定。
+  const turnJumpState = resolveTurnJumpState({
+    request: turnJumpRequest,
+    activeSessionId: activeSessionId ?? "",
+    turnsOmitted: activeSession?.turns_omitted === true,
+    renderedTurnIds: turnJumpRenderedTurnIds,
+    locatedMissing: turnJumpLocatedMissing,
+  });
+  void turnJumpLocateRevision;
+  // 兜底截止：Host 不回 session_turns / session_turn_located（或一直回不来）时
+  // 不能永远挂着请求。依赖里的 turnJumpRequest 保证新请求重新计时。
+  useEffect(() => {
+    if ((turnJumpState !== "pending" && turnJumpState !== "locate") || !turnJumpRequest) return;
+    const timer = window.setTimeout(() => onTurnJumpConsumed(), TURN_JUMP_PENDING_DEADLINE_MS);
+    return () => window.clearTimeout(timer);
+  }, [turnJumpState, turnJumpRequest, onTurnJumpConsumed]);
+  // 目标 Turn 比恢复窗口更早（大会话只恢复最近 30 个 turn）：请 Host 从索引定位
+  // 该 Turn 并返回以它结尾的一页；合并后下一次判定即为 consume。每个请求只发一次。
+  const turnJumpLocateSentRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (turnJumpState !== "locate" || !turnJumpRequest) return;
+    if (turnJumpLocateSentRef.current === turnJumpRequest.nonce) return;
+    turnJumpLocateSentRef.current = turnJumpRequest.nonce;
+    if (!onTurnJumpLocate(turnJumpRequest.sessionId, turnJumpRequest.turnId)) {
+      // 发送被拒（快照未就绪/缓冲满）：允许下次重试，截止计时器仍兜底。
+      turnJumpLocateSentRef.current = null;
+    }
+  }, [turnJumpState, turnJumpRequest, onTurnJumpLocate]);
+  // give-up：会话已加载且 Host 确认没有该 Turn，或请求属于别的会话；消费掉，
+  // 不能让它在用户之后手动切到该会话时突然跳转。
+  useEffect(() => {
+    if (turnJumpState === "give-up" && turnJumpRequest) onTurnJumpConsumed();
+  }, [turnJumpState, turnJumpRequest, onTurnJumpConsumed]);
 
   // Drafts restored from disk survive progressive session restore: the Host
   // fills the session list newest-first in the background, so a missing id is
@@ -10808,20 +12003,27 @@ function TimemThread({
       releaseSessionDraftSubmission(submittingDraftSessionIdsRef, sessionId);
     }
     if (rejectedDrafts.size > 0) {
+      // The refilled draft is authoritative for the active session: land it
+      // through the same path as other external drafts so pending typing is
+      // dropped and the live-text ref matches the store immediately. Waiting
+      // for the adoption effect would let a pending write-through commit
+      // overwrite the refilled text and desync the field again.
+      let refilledActiveText: string | null = null;
       setDraftsBySession((current) => {
         let next = current;
         for (const [sessionId, rejectedText] of rejectedDrafts) {
           const newerDraft = draftForSession(next, sessionId);
-          next = setSessionDraft(
-            next,
-            sessionId,
-            newerDraft.trim()
-              ? `${rejectedText}\n\n${newerDraft}`
-              : rejectedText,
-          );
+          const refilledText = newerDraft.trim()
+            ? `${rejectedText}\n\n${newerDraft}`
+            : rejectedText;
+          if (sessionId === activeSessionIdRef.current)
+            refilledActiveText = refilledText;
+          next = setSessionDraft(next, sessionId, refilledText);
         }
         return next;
       });
+      if (refilledActiveText !== null)
+        applyAuthoritativeComposerText(refilledActiveText);
     }
     // Consume unmatched ids too: they may belong to another mounted Thread.
     for (const commandId of rejectedSubmitCommandIds) consumed.add(commandId);
@@ -10866,13 +12068,59 @@ function TimemThread({
       return;
     }
     followThreadLatest.current = true;
-    viewport.scrollTop = viewport.scrollHeight;
+    viewport.scrollTop = streamContentScrollTop(viewport);
     const frame = window.requestAnimationFrame(() => {
       if (!followThreadLatest.current || previousScrollMetrics.current) return;
-      viewport.scrollTop = viewport.scrollHeight;
+      viewport.scrollTop = streamContentScrollTop(viewport);
     });
     return () => window.cancelAnimationFrame(frame);
   }, [activeSessionId, latestTurn?.turn_id]);
+
+  // 声明在「最新 Turn 变化 → 贴底」effect 之后：同一提交里若两者都触发（目前
+  // 真实数据下不可达——locate 页只 prepend 更旧的 Turn，latestTurn 不变），
+  // 后执行的 effect 赢，避免 reduced-motion 的同步滚动被贴底覆盖。
+  useLayoutEffect(() => {
+    if (turnJumpState !== "consume") return;
+    onTurnJumpConsumed();
+    const viewport = viewportRef.current;
+    if (!viewport || !activeSessionId) return;
+    const element = viewport.querySelector<HTMLElement>(
+      `[data-session-timeline-active="true"] article[data-turn-id="${globalThis.CSS.escape(turnJumpRequest?.turnId ?? "")}"]`,
+    );
+    if (!element) return;
+    // 跳转是明确的阅读意图：脱钩贴底跟随，之后新内容到达不再把视口拉回底部。
+    followHoldOffRef.current = true;
+    followThreadLatest.current = false;
+    if (userMessageNavigationAnimationRef.current !== null) {
+      cancelAnimationFrame(userMessageNavigationAnimationRef.current);
+      userMessageNavigationAnimationRef.current = null;
+    }
+    const targetTop = turnJumpTargetScrollTop({
+      scrollTop: viewport.scrollTop,
+      turnViewportTop: element.getBoundingClientRect().top,
+      viewportTop: viewport.getBoundingClientRect().top,
+      maxScrollTop: Math.max(0, viewport.scrollHeight - viewport.clientHeight),
+      offset: TURN_JUMP_SCROLL_OFFSET,
+    });
+    if (prefersReducedMotion()) {
+      viewport.scrollTop = targetTop;
+      updateUserMessageNavigation();
+      return;
+    }
+    const startTop = viewport.scrollTop;
+    const startedAt = performance.now();
+    const animate = (now: number) => {
+      const elapsedMs = now - startedAt;
+      viewport.scrollTop = markdownOutlineAnimationPosition(startTop, targetTop, elapsedMs, TURN_JUMP_SCROLL_DURATION_MS);
+      if (elapsedMs < TURN_JUMP_SCROLL_DURATION_MS) {
+        userMessageNavigationAnimationRef.current = requestAnimationFrame(animate);
+      } else {
+        userMessageNavigationAnimationRef.current = null;
+        updateUserMessageNavigation();
+      }
+    };
+    userMessageNavigationAnimationRef.current = requestAnimationFrame(animate);
+  }, [turnJumpState, turnJumpRequest, activeSessionId, onTurnJumpConsumed, updateUserMessageNavigation]);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
@@ -10886,7 +12134,10 @@ function TimemThread({
       previousScrollMetrics.current
     )
       return;
-    viewport.scrollTop = viewport.scrollHeight;
+    // 只跟随「变高」：变矮（工具收纳、工作过程归档）绝不能把内容整体推下去。
+    // 目标是最新内容的底边，底部预留空槽不算内容。
+    const target = streamContentScrollTop(viewport);
+    if (target > viewport.scrollTop) viewport.scrollTop = target;
   }, [latestTurnVersion]);
 
   // Pin the captured hydration anchor back to its viewport offset. Growth
@@ -10968,7 +12219,15 @@ function TimemThread({
   };
   const submitDraft = () => {
     if (uploadingAttachment || sessionInteractionLocked) return;
-    const liveDraft = composerLiveTextRef.current;
+    // The visible field is the submit-time source of truth: reads through the
+    // live-text ref can diverge from the DOM (stale adoption, dropped events),
+    // which produced ghost "empty continue" prompts and silent no-op submits.
+    // While the expanded editor is open its text is authoritative instead.
+    const visibleDraft = composerExpanded
+      ? composerLiveTextRef.current
+      : (composerTextareaRef.current?.value ?? composerLiveTextRef.current);
+    composerLiveTextRef.current = visibleDraft;
+    const liveDraft = visibleDraft;
     if (activeSession && activeSession.state !== "working" && !liveDraft.trim()) {
       if (!window.confirm(t("composer.emptyContinueConfirm"))) return;
       onSendForSession(
@@ -11029,10 +12288,14 @@ function TimemThread({
 
   const submitDraftAsSupplement = () => {
     if (uploadingAttachment || sessionInteractionLocked) return;
+    const visibleDraft = composerExpanded
+      ? composerLiveTextRef.current
+      : (composerTextareaRef.current?.value ?? composerLiveTextRef.current);
+    composerLiveTextRef.current = visibleDraft;
     const liveDrafts = setSessionDraft(
       draftsBySession,
       activeSessionId,
-      composerLiveTextRef.current,
+      visibleDraft,
     );
     const reserved = reserveSessionDraftSubmission(
       submittingDraftSessionIdsRef,
@@ -11125,8 +12388,8 @@ function TimemThread({
   };
 
   return (
-    <ThreadPrimitive.Root className="aui-thread">
-      <ThreadPrimitive.Viewport
+    <div className="aui-thread">
+      <div
         ref={viewportRef}
         className="chat-scroll aui-thread-viewport"
         onCopy={(event) => {
@@ -11136,18 +12399,71 @@ function TimemThread({
           event.clipboardData.setData("text/plain", text);
           event.preventDefault();
         }}
-        autoScroll={false}
-        scrollToBottomOnInitialize={false}
-        scrollToBottomOnRunStart={false}
-        scrollToBottomOnThreadSwitch={false}
         onScroll={(event) => {
           const nearBottom = isNearScrollBottom({
             scrollTop: event.currentTarget.scrollTop,
-            scrollHeight: event.currentTarget.scrollHeight,
+            scrollHeight: event.currentTarget.scrollHeight - streamScrollGap,
             clientHeight: event.currentTarget.clientHeight,
           });
-          followThreadLatest.current = nearBottom;
-          setThreadAwayFromBottom(!nearBottom);
+          // 用户反馈：工作时空槽会被滚成整屏空白，把聊天区顶出屏幕、滚回来还像在
+          // 刷新。空槽只是布局锚：存在时把滚动位置夹在内容底边，滚到底就是最新
+          // 内容，永远进不了那片空白；上滚超过空槽高度后（此时缩短总高度不会夹
+          // scrollTop）直接撤销，免得它一直占着滚动范围。
+          if (streamScrollGap > 0) {
+            const contentTop = streamContentScrollTop(event.currentTarget);
+            if (event.currentTarget.scrollTop > contentTop + 1) {
+              event.currentTarget.scrollTop = contentTop;
+              // 用户滚进内容底边的预留空槽就是「回到最新内容」。这里必须恢复
+              // 跟随：此前提前 return 会把 followThreadLatest 留在 false，之后
+              // 新内容到达时不再自动贴底（表现为滚到底也不跟）。
+              followHoldOffRef.current = false;
+              followThreadLatest.current = true;
+              setThreadAwayFromBottom(false);
+              lastScrollMetricsRef.current = {
+                scrollTop: event.currentTarget.scrollTop,
+                scrollHeight: event.currentTarget.scrollHeight,
+              };
+              if (activeSessionId)
+                sessionScrollPositionsRef.current.set(activeSessionId, {
+                  scrollTop: event.currentTarget.scrollTop,
+                  followLatest: true,
+                });
+              return;
+            }
+            if (
+              event.currentTarget.scrollTop + event.currentTarget.clientHeight <
+              contentTop - streamScrollGap
+            )
+              resetStreamScrollGap();
+          }
+          const currentMetrics = {
+            scrollTop: event.currentTarget.scrollTop,
+            scrollHeight: event.currentTarget.scrollHeight,
+          };
+          const previousMetrics = lastScrollMetricsRef.current;
+          const userScrollUp = previousMetrics
+            ? classifyPinnedScrollChange(previousMetrics, currentMetrics) === "user-scroll-up"
+            : false;
+          lastScrollMetricsRef.current = currentMetrics;
+          if (userScrollUp) {
+            // 滚动条拖动、辅助技术滚动等不会经过 wheel/touch/key；只要几何证明
+            // 是用户上滚，就在这里脱钩，避免下一条流式内容把视口拉回底部。
+            followHoldOffRef.current = true;
+            followThreadLatest.current = false;
+          }
+          const distanceToBottom =
+            event.currentTarget.scrollHeight -
+            streamScrollGap -
+            event.currentTarget.scrollTop -
+            event.currentTarget.clientHeight;
+          const follow = resolveFollowLatest({
+            holdOff: followHoldOffRef.current,
+            nearBottom,
+            distanceToBottom,
+          });
+          followHoldOffRef.current = follow.holdOff;
+          followThreadLatest.current = follow.follow;
+          setThreadAwayFromBottom(!follow.follow);
           if (activeSessionId)
             sessionScrollPositionsRef.current.set(activeSessionId, {
               scrollTop: event.currentTarget.scrollTop,
@@ -11163,11 +12479,32 @@ function TimemThread({
           });
         }}
       >
-        {(activeSession?.turns.length ?? 0) === 0 && (
+        {(activeSession?.turns.length ?? 0) === 0 && !activeSession?.turns_omitted && (
           <div className="welcome">
             <Sparkles size={24} />
             <h2>{welcomeTitle}</h2>
             <p>{welcomeText}</p>
+          </div>
+        )}
+        {activeSession?.turns_omitted && (activeSession.turns.length ?? 0) === 0 && (
+          <div className="timeline-pending" role="status" aria-live="polite">
+            {turnsLoadExhausted
+              ? <button type="button" className="timeline-pending-retry" onClick={() => { setTurnsLoadExhaustedKey(null); onRetrySessionTurns(activeSession.session_id); }}>
+                  {t("timeline.turnsLoadFailed")}
+                </button>
+              : <><LoaderCircle size={15} className="timeline-pending-spinner" aria-hidden="true" /><span>{t("timeline.turnsLoading")}</span></>}
+          </div>
+        )}
+        {/* 省略 turns 的会话若已收到 live turn（流式输出中切过来），时间线
+            显示的是最新输出而非完整历史：在顶部标明"更早的记录还在加载"，
+            而不是在输出下方挂一个居中 spinner 让人以为它停了。 */}
+        {activeSession?.turns_omitted && (activeSession.turns.length ?? 0) > 0 && (
+          <div className={`timeline-history-loading${turnsLoadExhausted ? " exhausted" : ""}`} role="status" aria-live="polite">
+            {turnsLoadExhausted
+              ? <button type="button" className="timeline-pending-retry" onClick={() => { setTurnsLoadExhaustedKey(null); onRetrySessionTurns(activeSession.session_id); }}>
+                  {t("timeline.turnsLoadFailed")}
+                </button>
+              : <><LoaderCircle size={13} className="timeline-pending-spinner" aria-hidden="true" /><span>{t("timeline.historyLoading")}</span></>}
           </div>
         )}
         {canLoadStoredHistory && (
@@ -11206,7 +12543,12 @@ function TimemThread({
             onRequestMessageDelete={onRequestMessageDelete}
           />
         ))}
-      </ThreadPrimitive.Viewport>
+        <div
+          className="chat-scroll-shrink-gap"
+          ref={scrollGapHostRef}
+          aria-hidden="true"
+        />
+      </div>
 
       <div className="composer-wrap aui-thread-footer">
           {!!activeSession && displayQueuedMessages.length > 0 && (
@@ -11222,10 +12564,14 @@ function TimemThread({
                     className={`queued-message-summary ${firstQueuedMessage?.deliveryError ? "delivery-error" : ""}`}
                     title={
                       firstQueuedMessage?.deliveryError ||
+                      firstQueuedMessage?.timer?.prompt ||
                       firstQueuedMessage?.text
                     }
                   >
-                    <p>{firstQueuedMessage?.text}</p>
+                    {firstQueuedMessage?.timer && (
+                      <QueuedMessageTimerBadge timer={firstQueuedMessage.timer} />
+                    )}
+                    <p>{firstQueuedMessage?.timer?.prompt ?? firstQueuedMessage?.text}</p>
                     {firstQueuedMessage &&
                       firstQueuedMessage.attachmentIds.length > 0 && (
                         <small className="queued-message-summary-attachments">
@@ -11375,6 +12721,9 @@ function TimemThread({
                                   {index + 1}
                                 </span>
                                 <div className="queued-message-preview">
+                                  {message.timer && (
+                                    <QueuedMessageTimerBadge timer={message.timer} />
+                                  )}
                                   {messageRoleNames.length > 0 && (
                                     <small
                                       className="queued-message-roles"
@@ -11432,10 +12781,12 @@ function TimemThread({
                                   ) : (
                                     <p
                                       title={
-                                        message.deliveryError || message.text
+                                        message.deliveryError ||
+                                        message.timer?.prompt ||
+                                        message.text
                                       }
                                     >
-                                      {message.text}
+                                      {message.timer?.prompt ?? message.text}
                                     </p>
                                   )}
                                   {message.attachmentIds.length > 0 && (
@@ -11568,7 +12919,10 @@ function TimemThread({
                           {draggedQueuedMessagePosition}
                         </span>
                         <div className="queued-message-preview">
-                          <p>{draggedQueuedMessage.text}</p>
+                          {draggedQueuedMessage.timer && (
+                            <QueuedMessageTimerBadge timer={draggedQueuedMessage.timer} />
+                          )}
+                          <p>{draggedQueuedMessage.timer?.prompt ?? draggedQueuedMessage.text}</p>
                           {draggedQueuedMessage.attachmentIds.length > 0 && (
                             <small className="queued-message-attachments">
                               <Paperclip size={11} />
@@ -11672,6 +13026,9 @@ function TimemThread({
                 )}
               </div>
             )}
+          {/* 用户反馈：把上下跳转与 working 按钮从左浮动轨道挪到输入框左侧；阅读列
+              因此可以对齐输入框左边缘，更宽、显示更多内容。 */}
+          <div className="composer-row">
           {activeSession && restartCwdDecision ? (
             <RestartCwdGate
               decision={restartCwdDecision}
@@ -11800,6 +13157,35 @@ function TimemThread({
                   {composerHint}
                 </span>
                 <div className="composer-buttons">
+                  {/* 导航列只保留上下箭头与圆钮三个控件，才可能整体矮于输入框；
+                      会话级 memo 指示器随输入区操作行走（悬停/聚焦看备忘录）。 */}
+                  {activeSession?.active_memo && activeSession.state !== "working" && (
+                    <span
+                      ref={setMemoIndicatorEl}
+                      className="thread-memo-indicator"
+                      role="status"
+                      tabIndex={0}
+                      aria-label={t("messageNav.memoIndicator")}
+                      onPointerEnter={showWorkingMemoTooltip}
+                      onPointerLeave={hideWorkingMemoTooltip}
+                      onFocus={showWorkingMemoTooltip}
+                      onBlur={hideWorkingMemoTooltip}
+                    >
+                      <span className="thread-memo-icon" aria-hidden="true">
+                        <MemoIcon size={12} />
+                      </span>
+                    </span>
+                  )}
+                  {memoIndicatorEl && activeSession?.active_memo && activeSession.state !== "working" && (
+                    <MemoTooltip
+                      anchor={memoIndicatorEl}
+                      caption={t("messageNav.memoIndicator")}
+                      text={activeSession.active_memo}
+                      visible={workingMemoVisible}
+                      onPointerEnter={handleWorkingMemoTooltipEnter}
+                      onPointerLeave={handleWorkingMemoTooltipLeave}
+                    />
+                  )}
                   <button
                     className={`attach-button ${uploadingAttachment ? "uploading" : ""}`}
                     type="button"
@@ -11875,31 +13261,39 @@ function TimemThread({
               </div>
             </form>
           )}
-      </div>
 
       <nav
         ref={userMessageNavigationRef}
         className={`user-message-navigation outline-overlap-${userMessageNavigationLayout.overlap}${userMessageNavigationHoverLocked ? " hover-locked" : ""}`}
-        style={
-          userMessageNavigationLayout.left === undefined
-            ? undefined
-            : { left: `${userMessageNavigationLayout.left}px` }
-        }
         aria-label={t("messageNav.userMessages")}
-        onPointerEnter={lockUserMessageNavigationLayout}
-        onPointerLeave={unlockUserMessageNavigationLayout}
+        onPointerEnter={() => {
+          lockUserMessageNavigationLayout();
+          keepUserMessageHistoryOpen();
+        }}
+        onPointerLeave={() => {
+          unlockUserMessageNavigationLayout();
+          userMessageHistoryDismissedRef.current = false;
+          scheduleUserMessageHistoryClose();
+        }}
       >
         <button
           type="button"
           title={t("messageNav.previousMessage")}
           aria-label={t("messageNav.previousMessage")}
+          aria-haspopup="dialog"
+          aria-expanded={userMessageHistoryOpen}
+          aria-controls={
+            userMessageHistoryOpen ? USER_MESSAGE_HISTORY_PANEL_ID : undefined
+          }
           disabled={!userMessageNavigation.previous}
+          onPointerEnter={armUserMessageHistory}
           onClick={() => navigateUserMessage("previous")}
         >
-          <ChevronUp size={14} strokeWidth={1.65} aria-hidden="true" />
+          <ChevronUp size={13} strokeWidth={1.7} aria-hidden="true" />
         </button>
         <button
           type="button"
+          onPointerEnter={armUserMessageHistory}
           title={
             userMessageNavigation.next ? t("messageNav.nextMessage") : t("messageNav.jumpToBottom")
           }
@@ -11914,7 +13308,7 @@ function TimemThread({
             else navigateToThreadBottom();
           }}
         >
-          <ChevronDown size={14} strokeWidth={1.65} aria-hidden="true" />
+          <ChevronDown size={13} strokeWidth={1.7} aria-hidden="true" />
         </button>
         {activeSession && (
           <button
@@ -11945,7 +13339,7 @@ function TimemThread({
             onPointerEnter={showWorkingMemoTooltip}
             onPointerLeave={hideWorkingMemoTooltip}
             onFocus={showWorkingMemoTooltip}
-            onBlur={hideWorkingMemoTooltip}
+            onBlur={hideMemoTooltipUnlessFocusInside}
           >
             <span className="thread-edge-symbol" aria-hidden="true">
               {activeSession.state === "working" ? (
@@ -11959,7 +13353,7 @@ function TimemThread({
                   </svg>
                   {activeSession.active_memo ? (
                     <span className="thread-working-pin" aria-hidden="true">
-                      <MemoIcon size={16.8} />
+                      <MemoIcon size={14} />
                     </span>
                   ) : (
                     <span className="thread-working-core" />
@@ -11968,8 +13362,8 @@ function TimemThread({
               ) : (
                 <ArrowDownToLine
                   className="thread-idle-bottom-icon"
-                  size={17}
-                  strokeWidth={1.7625}
+                  size={14}
+                  strokeWidth={1.76}
                 />
               )}
             </span>
@@ -11978,33 +13372,11 @@ function TimemThread({
             </span>
           </button>
         )}
-        {activeSession?.active_memo && activeSession.state !== "working" && (
-          <span
-            className="thread-memo-indicator"
-            role="status"
-            tabIndex={0}
-            title={t("messageNav.memoIndicator")}
-            aria-label={t("messageNav.memoIndicator")}
-          >
-            <span className="thread-memo-icon" aria-hidden="true">
-              <MemoIcon size={13} />
-            </span>
-            <span className="thread-memo-tooltip" role="tooltip">
-              <span className="thread-memo-caption-row">
-                <span className="thread-memo-caption">
-                  {t("messageNav.memoIndicator")}
-                </span>
-                <MemoCopyButton text={activeSession.active_memo} />
-              </span>
-              <span className="thread-memo-text">{activeSession.active_memo}</span>
-            </span>
-          </span>
-        )}
         {activeSession?.state === "working" &&
           activeSession.active_memo &&
           workingMemoPinned &&
           workingAwayButtonRef.current && (
-            <WorkingMemoTooltip
+            <MemoTooltip
               anchor={workingAwayButtonRef.current}
               caption={t("messageNav.memoIndicator")}
               text={activeSession.active_memo}
@@ -12014,7 +13386,68 @@ function TimemThread({
             />
           )}
       </nav>
-    </ThreadPrimitive.Root>
+      {userMessageHistoryOpen &&
+        userMessageHistoryPlacement &&
+        createPortal(
+          <div
+            id={USER_MESSAGE_HISTORY_PANEL_ID}
+            className="user-message-history"
+            role="dialog"
+            aria-label={t("messageNav.historyTitle")}
+            ref={userMessageHistoryPanelRef}
+            style={{
+              left: userMessageHistoryPlacement.left,
+              bottom: userMessageHistoryPlacement.bottom,
+            }}
+            onPointerEnter={keepUserMessageHistoryOpen}
+            onPointerLeave={scheduleUserMessageHistoryClose}
+          >
+            <div className="user-message-history-head">
+              <span>{t("messageNav.historyTitle")}</span>
+              <span className="user-message-history-count">
+                {t("messageNav.historyCount", {
+                  count: userMessageHistory.length,
+                })}
+              </span>
+            </div>
+            {userMessageHistory.length === 0 && (
+              <p className="user-message-history-empty">
+                {t("messageNav.historyEmpty")}
+              </p>
+            )}
+            <ol className="user-message-history-list">
+              {userMessageHistory.map((item, index) => (
+                <li key={item.turnId} className="user-message-history-row">
+                  <button
+                    type="button"
+                    className="user-message-history-item"
+                    data-active={index === userMessageHistoryActiveIndex}
+                    title={item.text}
+                    onClick={() => selectUserMessageHistoryItem(index)}
+                  >
+                    <span className="user-message-history-time">
+                      {formatUserEntryTime(item.createdAtMs)}
+                    </span>
+                    <span className="user-message-history-text">
+                      {item.preview}
+                    </span>
+                    {item.entryCount > 1 && (
+                      <span className="user-message-history-more">
+                        {t("messageNav.historyMore", {
+                          count: item.entryCount - 1,
+                        })}
+                      </span>
+                    )}
+                  </button>
+                </li>
+              ))}
+            </ol>
+          </div>,
+          document.body,
+        )}
+          </div>
+      </div>
+    </div>
   );
 }
 
@@ -12035,6 +13468,9 @@ function countTurnModelRequests(turn: WebTurn): number {
 type TurnInteractionProps = {
   sessionId: string;
   turn: WebTurn;
+  /// Restored historical turns start in the compact process frame; the newest
+  /// turn keeps its inline stream so the landing view is unchanged.
+  defaultArchived: boolean;
   turnProjection: VersionedTurnProjection | null | undefined;
   isCancelling: boolean;
   decisions: Decision[];
@@ -12099,10 +13535,14 @@ const WorkingElapsed = memo(function WorkingElapsed({
   );
 });
 
+/// Maximum process rows rendered per turn before the reader asks for more.
+const TURN_WORK_RENDER_LIMIT = 240;
+
 const TurnInteraction = memo(function TurnInteraction({
   sessionId,
   turn,
   turnProjection,
+  defaultArchived,
   isCancelling,
   decisions,
   sessionInteractionLocked,
@@ -12120,6 +13560,9 @@ const TurnInteraction = memo(function TurnInteraction({
   const workScrollRef = useRef<HTMLDivElement | null>(null);
   const workContentRef = useRef<HTMLDivElement | null>(null);
   const followLatest = useRef(true);
+  // 最近一次 scroll 事件后的工作面板几何。滚动条拖动、辅助技术滚动不会经过
+  // wheel/touch/key，必须靠几何区分用户上滚和内容收缩。
+  const lastWorkScrollMetricsRef = useRef<ScrollMetrics | null>(null);
   const previousUpdateCount = useRef(
     turn.events.length +
       turn.user_entries.filter((entry) => entry.kind === "supplement").length +
@@ -12164,6 +13607,13 @@ const TurnInteraction = memo(function TurnInteraction({
         })),
       ),
     [lifecycleEvents, sessionId],
+  );
+  // The host folds this summary from the full turn history and ships it on the
+  // turn; re-deriving it from the (trimmed) event window here is what made a
+  // long turn report only its last file after a restart.
+  const turnEditsSummary = useMemo(
+    () => turnFileChangesSummary(turn.file_changes) ?? EMPTY_TURN_EDITS_SUMMARY,
+    [turn.file_changes],
   );
   const supplementItems = useMemo(
     () =>
@@ -12256,7 +13706,9 @@ const TurnInteraction = memo(function TurnInteraction({
   // 必须在新逻辑时序进入时逐项收起旧工具。不可把单项折叠也绑定到 streamArchived，
   // 否则重新出现工具平铺积高、最终一次性大幅收起的问题。
   // Archive only after the authoritative working state ends, never at a round boundary.
-  const [streamArchived, setStreamArchived] = useState(turn.state !== "working" && streamArchive);
+  const [streamArchived, setStreamArchived] = useState(
+    (turn.state !== "working" && streamArchive) || defaultArchived,
+  );
   const archiveStream = useCallback(() => setStreamArchived(true), []);
   useEffect(() => { if (turn.state === "working") setStreamArchived(false); }, [turn.state]);
   // 偏好切换必须双向生效且与重载一致：重新打开时由 StreamProcess 的
@@ -12266,18 +13718,28 @@ const TurnInteraction = memo(function TurnInteraction({
   useEffect(() => {
     if (previousStreamArchiveRef.current === streamArchive) return;
     previousStreamArchiveRef.current = streamArchive;
-    if (!streamArchive) setStreamArchived(false);
-  }, [streamArchive]);
+    if (!streamArchive) setStreamArchived(defaultArchived);
+  }, [defaultArchived, streamArchive]);
   const streamRetentionActive = streamUiMode && !streamArchived;
   const latestThoughtTime = lifecycleItems.reduce((time, item) => item.activity?.kind === "free_talk" ? Math.max(time, item.createdAt) : time, -1);
   const streamRetention = useMemo(
     () => streamRetentionActive ? computeStreamRetention(scrollItems.map(({ activity }) => activity)) : null,
     [streamRetentionActive, scrollItems],
   );
-  const workItems = useMemo(
+  const workItemsAll = useMemo(
     () => streamRetention ? scrollItems.filter(item => streamRetention.isFramed(item.activity)) : scrollItems,
     [scrollItems, streamRetention],
   );
+  // A single turn can legitimately contain thousands of steps. Render a fixed
+  // sliding window instead of growing the list: paging back moves the window
+  // without adding DOM, so browsing older steps can never recreate the slow
+  // state, and "newer" always brings the reader back to the live tail.
+  const [workItemOffset, setWorkItemOffset] = useState(0);
+  const workItemEnd = Math.max(0, workItemsAll.length - workItemOffset);
+  const workItemStart = Math.max(0, workItemEnd - TURN_WORK_RENDER_LIMIT);
+  const workItems = workItemsAll.slice(workItemStart, workItemEnd);
+  const olderWorkItemCount = workItemStart;
+  const newerWorkItemCount = workItemsAll.length - workItemEnd;
   const toolActivityRuns = useMemo(
     () =>
       summarizeConsecutiveToolActivities(
@@ -12289,10 +13751,6 @@ const TurnInteraction = memo(function TurnInteraction({
   const framedToolCount = toolActivityRuns.reduce(
     (count, run) => count + run.summary.activities.length,
     0,
-  );
-  const toolActivityRunByStartIndex = useMemo(
-    () => new Map(toolActivityRuns.map((run) => [run.startIndex, run.summary])),
-    [toolActivityRuns],
   );
   const hasVisibleProcess =
     scrollItems.some((item) => item.activity !== null) || decisions.length > 0;
@@ -12329,6 +13787,7 @@ const TurnInteraction = memo(function TurnInteraction({
     turn.completion?.stop_reason?.toLowerCase() === "cancelledbyuser";
   const interrupted = cancelled || turn.state === "interrupted";
   const [showWorkStream, setShowWorkStream] = useState(() => !streamUiMode && isWorking);
+  const autoCollapseTurns = useBetaPreference("autoCollapse");
   const isToolGenTurn =
     turn.turn_id.startsWith("web_toolgen_turn_") ||
     turn.user_entries.some((entry) => entry.kind === "toolgen_instruction") ||
@@ -12344,15 +13803,26 @@ const TurnInteraction = memo(function TurnInteraction({
   const canDeleteConversationContent =
     turn.state !== "working" && !sessionInteractionLocked;
 
+  // 面板首次可见时记录几何基线：用户的第一次上滚就能被识别，不必等第二次
+  // scroll 事件，否则第一条新内容到达时仍会把面板拉到底。
+  useLayoutEffect(() => {
+    const scroll = workScrollRef.current;
+    if (!scroll) return;
+    lastWorkScrollMetricsRef.current = {
+      scrollTop: scroll.scrollTop,
+      scrollHeight: scroll.scrollHeight,
+    };
+  }, [workStreamVisible]);
+
   useEffect(() => {
     const wasWorking = previousTurnState.current === "working";
     const finalArrived = !previousFinalAnswer.current && !!turn.final_answer;
     previousTurnState.current = isWorking ? "working" : turn.state;
     previousFinalAnswer.current = !!turn.final_answer;
     if (!wasWorking && isWorking) setShowWorkStream(!streamUiMode);
-    if (finalArrived || (wasWorking && turn.state !== "working"))
+    if (autoCollapseTurns && (finalArrived || (wasWorking && turn.state !== "working")))
       setShowWorkStream(false);
-  }, [isWorking, turn.final_answer, turn.state, streamUiMode]);
+  }, [isWorking, turn.final_answer, turn.state, streamUiMode, autoCollapseTurns]);
 
   useLayoutEffect(() => {
     const scroll = workScrollRef.current;
@@ -12379,8 +13849,17 @@ const TurnInteraction = memo(function TurnInteraction({
     const content = workContentRef.current;
     if (!scroll || !content || typeof ResizeObserver === "undefined") return;
     let scrollFrame: number | undefined;
+    let lastHeight = scroll.scrollHeight;
     const observer = new ResizeObserver(() => {
-      if (!followLatest.current || scrollFrame !== undefined) return;
+      const nextHeight = scroll.scrollHeight;
+      // 只跟随「变高」：贴底时内容变矮，把 scrollTop 拉到新的 max 会把正在阅读的
+      // 内容整块推下去（用户反馈的「整个界面往下掉」就是这条路）。
+      if (!followLatest.current || nextHeight <= lastHeight) {
+        lastHeight = nextHeight;
+        return;
+      }
+      lastHeight = nextHeight;
+      if (scrollFrame !== undefined) return;
       scrollFrame = window.requestAnimationFrame(() => {
         scrollFrame = undefined;
         if (!followLatest.current) return;
@@ -12654,7 +14133,16 @@ const TurnInteraction = memo(function TurnInteraction({
                 ref={workScrollRef}
                 onScroll={(event) => {
                   updateWorkEdgeFades(event.currentTarget);
-                  followLatest.current = isNearScrollBottom(
+                  const currentMetrics = {
+                    scrollTop: event.currentTarget.scrollTop,
+                    scrollHeight: event.currentTarget.scrollHeight,
+                  };
+                  const previousMetrics = lastWorkScrollMetricsRef.current;
+                  const userScrollUp = previousMetrics
+                    ? classifyPinnedScrollChange(previousMetrics, currentMetrics) === "user-scroll-up"
+                    : false;
+                  lastWorkScrollMetricsRef.current = currentMetrics;
+                  followLatest.current = !userScrollUp && isNearScrollBottom(
                     {
                       scrollTop: event.currentTarget.scrollTop,
                       scrollHeight: event.currentTarget.scrollHeight,
@@ -12667,35 +14155,52 @@ const TurnInteraction = memo(function TurnInteraction({
               >
                 <div className="turn-work-content" ref={workContentRef}>
                   {" "}
-                  {workItems.map((item, index) => {
-                    const { activity } = item;
-                    if (activity?.tone === "action") {
-                      // Timer lifecycle rows are system-status lines: they stay
-                      // individually visible and never fold into tool groups.
-                      if (activity.timer)
-                        return (
-                          <ToolActivity
-                            key={`timer-row-${item.key}`}
-                            activity={activity}
-                          />
-                        );
-                      const summary = toolActivityRunByStartIndex.get(index);
-                      return summary ? (
-                        <ToolActivityGroup
-                          key={`tool-activity-group-${item.key}`}
-                          summary={summary}
-                          enterPulse={item.key === thoughtPulseKey}
-                        />
-                      ) : null;
-                    }
-                    return activity ? (
-                      <ActivityView
-                        key={item.key}
-                        activity={activity}
-                        enterPulse={item.key === thoughtPulseKey}
-                      />
-                    ) : null;
-                  })}{" "}
+                  {olderWorkItemCount > 0 && (
+                    <button
+                      type="button"
+                      className="turn-work-load-earlier"
+                      onClick={() =>
+                        setWorkItemOffset(
+                          (current) => current + TURN_WORK_RENDER_LIMIT,
+                        )
+                      }
+                    >
+                      {t("turn.loadEarlierWork", {
+                        count: Math.min(
+                          olderWorkItemCount,
+                          TURN_WORK_RENDER_LIMIT,
+                        ),
+                      })}
+                    </button>
+                  )}
+                  {/* 展开态复用流式呈现：折叠只是折叠，不换另一套行渲染。 */}
+                  <StreamWorkProvider value={isWorking}>
+                    <StreamActivityPresentation
+                      activities={workItems.flatMap(({ activity }) =>
+                        activity ? [activity] : [],
+                      )}
+                      thoughtText=""
+                      responseArriving={!!turn.final_answer || !!turn.preview}
+                    />
+                  </StreamWorkProvider>
+                  {newerWorkItemCount > 0 && (
+                    <button
+                      type="button"
+                      className="turn-work-load-earlier turn-work-load-newer"
+                      onClick={() =>
+                        setWorkItemOffset((current) =>
+                          Math.max(0, current - TURN_WORK_RENDER_LIMIT),
+                        )
+                      }
+                    >
+                      {t("turn.loadNewerWork", {
+                        count: Math.min(
+                          newerWorkItemCount,
+                          TURN_WORK_RENDER_LIMIT,
+                        ),
+                      })}
+                    </button>
+                  )}
                   {decisions.map((decision, index) => (
                     <InlineDecision
                       key={decisionKey(decision)}
@@ -12726,6 +14231,12 @@ const TurnInteraction = memo(function TurnInteraction({
             </div>
           )}
         </section>
+      )}
+      {/* 用户反馈：重启后「本轮文件修改」总结卡片不见了——它原来只在归档布局里
+          渲染，一旦「任务完成后收起中间对话」是关的就整块消失。总结是这一轮改了
+          哪些文件的独立信息，不该取决于过程区怎么展示，所以两种布局都渲染。 */}
+      {showWorkFrame && !isWorking && turnEditsSummary.edits.length > 0 && (
+        <TurnEditsSummaryBox summary={turnEditsSummary} />
       )}
       {persistentToolGenItems.length > 0 && (
         <div className="turn-persistent-toolgen" aria-label="ToolGen result">
@@ -12834,7 +14345,19 @@ function areTurnInteractionPropsEqual(
 
 // Shared interaction subscriptions avoid two document listeners per tool row/run.
 const streamInteractionSubscribers = new Set<() => void>();
-const notifyStreamInteraction = () => { for (const update of streamInteractionSubscribers) update(); };
+const notifyStreamInteraction = () => {
+  // Typing in the composer changes the selection on every keystroke. No tool
+  // row can contain that selection/focus, so skip the per-row notifications
+  // (and their DOM reads) entirely while an editor outside the timeline has
+  // focus. This keeps large sessions from doing per-keystroke work.
+  const focused = document.activeElement;
+  if (
+    focused instanceof Element &&
+    focused.closest(".composer-wrap, .expanded-text-editor, .modal, dialog")
+  )
+    return;
+  for (const update of streamInteractionSubscribers) update();
+};
 function subscribeStreamInteraction(update: () => void) {
   if (streamInteractionSubscribers.size === 0) {
     document.addEventListener("selectionchange", notifyStreamInteraction);
@@ -12848,6 +14371,86 @@ function subscribeStreamInteraction(update: () => void) {
       document.removeEventListener("focusin", notifyStreamInteraction);
     }
   };
+}
+
+// 用户反馈：工具结果收拢时整个界面还是会往下掉。根因不是位移快慢，而是「贴底
+// 跟随」这个状态本身：上方内容一变矮，浏览器就把 scrollTop 夹到新的 max，整列
+// 可见内容被迫下移（实测一次收拢下移 ~130px）。
+// 修法：在阅读区底部留一个临时空槽吸收这次变矮——收拢开始前按整块当前高度一次
+// 预留到位，变化期间总高度不缩水，浏览器就不会把 scrollTop 夹到新的 max，于是
+// 上方内容原地不动、下方内容被连续上推。随后新到达的内容再把空槽吃掉，归零后
+// 恢复原来的贴底跟随。
+let streamScrollGap = 0;
+let streamScrollGapHost: HTMLElement | null = null;
+let streamScrollGapContent = 0;
+
+// 用户反馈：工作时空槽能被滚成整屏空白，把聊天区顶出屏幕。空槽只是布局锚、不是
+// 可读内容，因此两层约束：预留仍按整块高度（收拢期间不跳动），但
+//   1) 空槽存在时滚动位置夹在「内容底边」，滚到底就是最新内容，进不了那片空白；
+//   2) 空槽总量最多两个视口高，避免重复收拢把它堆成无意义的滚动范围。
+const STREAM_SCROLL_GAP_VIEWPORTS = 2;
+
+// 激活后的贴底观察窗口：覆盖归档折叠翻转、字体/图片加载等异步稳定过程。
+// 到期即断开，保证观察者不常驻、不轮询。
+const ACTIVATION_FOLLOW_SETTLE_MS = 600;
+
+// 检索库跳转：等待目标会话 turns 异步回填的上限；滚动动画与阅读大纲导航一致。
+const TURN_JUMP_PENDING_DEADLINE_MS = 5000;
+const TURN_JUMP_SCROLL_OFFSET = 24;
+const TURN_JUMP_SCROLL_DURATION_MS = 180;
+
+// 空槽的硬上限：所有写入路径（收拢预留、提交级补偿）都从这里夹一次，避免重复
+// 收拢把总量堆成没有意义的滚动范围。
+let streamScrollGapLimit = Number.POSITIVE_INFINITY;
+
+function applyStreamScrollGap(value: number) {
+  const next = Math.max(0, Math.min(Math.round(value), streamScrollGapLimit));
+  streamScrollGap = next;
+  if (streamScrollGapHost) streamScrollGapHost.style.height = `${next}px`;
+}
+
+function syncStreamScrollGapLimit(viewport: HTMLElement) {
+  const limit = Math.round(viewport.clientHeight * STREAM_SCROLL_GAP_VIEWPORTS);
+  if (limit === streamScrollGapLimit) return;
+  streamScrollGapLimit = limit;
+  applyStreamScrollGap(streamScrollGap);
+}
+
+/** 内容底边对应的滚动位置；空槽属于布局锚，不算可读内容。 */
+function streamContentScrollTop(viewport: HTMLElement) {
+  return Math.max(
+    0,
+    viewport.scrollHeight - viewport.clientHeight - streamScrollGap,
+  );
+}
+
+function resetStreamScrollGap() {
+  applyStreamScrollGap(0);
+  streamScrollGapContent = 0;
+}
+
+// 新内容（流式文字等）长出来时优先吃掉空槽：总高度不变，滚动位置也不动。
+function consumeStreamScrollGap(viewport: HTMLElement) {
+  const content = viewport.scrollHeight - streamScrollGap;
+  const growth = content - streamScrollGapContent;
+  streamScrollGapContent = content;
+  if (growth > 0 && streamScrollGap > 0)
+    applyStreamScrollGap(streamScrollGap - growth);
+}
+
+// 收纳前先在底部预留同样高度的空槽。收拢期间整段变矮时，浏览器不会再因为新
+// max 变小而夹 scrollTop：上方内容原地不动，下方内容被连续上推；空槽随后被
+// 新到达的内容逐帧吃掉（consumeStreamScrollGap），归零后恢复原来的贴底跟随。
+function reserveStreamScrollGap(height: number, viewport: HTMLElement) {
+  syncStreamScrollGapLimit(viewport);
+  // 预留按整块高度：收拢期间总高度不缩水，贴底状态才不会被浏览器夹。
+  const reserved = Math.min(height, streamScrollGapLimit - streamScrollGap);
+  if (!(reserved > 0.5)) return;
+  const pinned =
+    viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 1;
+  applyStreamScrollGap(streamScrollGap + reserved);
+  if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
+  streamScrollGapContent = viewport.scrollHeight - streamScrollGap;
 }
 
 /** Height collapse keeps the live nodes mounted until the final handoff finishes. */
@@ -12880,9 +14483,14 @@ function StreamProcess({ closing, onArchived, hostId, children }: {
       { height: `${height}px`, opacity: 1 },
       { height: "0px", opacity: 0 },
     ], { duration, easing: "cubic-bezier(.22, 1, .36, 1)", fill: "forwards" });
+    let followedHeight = viewport?.scrollHeight ?? 0;
     const follow = () => {
       if (!followBottom || !viewport) return;
-      viewport.scrollTop = viewport.scrollHeight;
+      // 归档动画是在变矮；只有下方新内容让整体变高时才重新贴底，否则会把正在
+      // 阅读的内容整块推下去。
+      const height = viewport.scrollHeight;
+      if (height > followedHeight) viewport.scrollTop = height;
+      followedHeight = height;
       frame = requestAnimationFrame(follow);
     };
     if (followBottom) frame = requestAnimationFrame(follow);
@@ -12894,8 +14502,51 @@ function StreamProcess({ closing, onArchived, hostId, children }: {
 
 function ModelRetryStatusPill({ status }: { status: ActiveModelRetryStatus }) {
   useT();
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  // 用户反馈：贴底的错误胶囊向下展开会被输入框和阅读区一起裁掉——面板是绝对定位，
+  // 不进入滚动高度，所以页面也滚不上来看不全。展开时量一下上下余量，下面不够就
+  // 反向向上展开，并把高度收进剩余空间。
+  const placeDetail = useCallback(() => {
+    const node = detailsRef.current;
+    if (!node) return;
+    const detail = node.querySelector<HTMLElement>(".model-retry-detail");
+    node.classList.remove("is-above");
+    if (detail) detail.style.maxHeight = "";
+    if (!node.open || !detail) return;
+    const chat = node.closest<HTMLElement>(".chat-scroll");
+    const view = (chat ?? document.documentElement).getBoundingClientRect();
+    const box = node.getBoundingClientRect();
+    const gap = 12;
+    const above = Math.max(0, box.top - view.top - gap);
+    const below = Math.max(0, view.bottom - box.bottom - gap);
+    const needed = Math.min(detail.scrollHeight || 240, 240);
+    if (below >= needed || below >= above) return;
+    node.classList.add("is-above");
+    detail.style.maxHeight = `${Math.round(Math.max(96, Math.min(240, above)))}px`;
+  }, []);
+  useEffect(() => {
+    const node = detailsRef.current;
+    const chat = node?.closest<HTMLElement>(".chat-scroll");
+    if (!chat) return;
+    let frame = 0;
+    const onViewportChange = () => {
+      if (!node?.open || frame) return;
+      frame = requestAnimationFrame(() => { frame = 0; placeDetail(); });
+    };
+    chat.addEventListener("scroll", onViewportChange, { passive: true });
+    window.addEventListener("resize", onViewportChange);
+    return () => {
+      cancelAnimationFrame(frame);
+      chat.removeEventListener("scroll", onViewportChange);
+      window.removeEventListener("resize", onViewportChange);
+    };
+  }, [placeDetail]);
   return (
-    <details className={`model-retry-status ${status.kind}`}>
+    <details
+      ref={detailsRef}
+      className={`model-retry-status ${status.kind}`}
+      onToggle={placeDetail}
+    >
       <summary
         title={t("retry.detailExpand", { name: status.label })}
         aria-label={t("retry.detailExpand", { name: status.label })}
@@ -12948,6 +14599,9 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
     return true;
   });
   uniqueEntries.sort(compareTurnStreamItems);
+  // 非流式工作面板也复用这份呈现：空活动流必须不渲染 stream-only 的
+  // turn-stream-tools 容器，否则非流式验收会看到泄漏的 provisional UI。
+  if (uniqueEntries.length === 0) return null;
   const groups: (typeof entries)[] = [];
   // Timer lifecycle rows are standalone system-status lines in stream mode
   // too: they never merge into the foldable tool runs.
@@ -12958,10 +14612,58 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
     if (previous && foldable(entry) && foldable(previous[0])) previous.push(entry);
     else groups.push([entry]);
   }
+  // 用户反馈：工具胶囊不该独占一行——它是前面那段 remark 的收尾。
+  // 紧邻动作组的纯文本条目并进该动作组作「领先文本」，由 StreamToolRun 在
+  // 文本末尾内联渲染胶囊（同一按钮负责展开/收起）；多行或含标记的富文本
+  // 保持块级渲染，胶囊跟在最后一段后（阅读层级不变）。
+  const renderedGroups: { entries: typeof entries; lead?: (typeof entries)[number]; consumed?: boolean }[] =
+    groups.map(entries => ({ entries }));
+  // 用户反馈：工具胶囊必须跟在「最近的 remark」后面。thought 预览与系统行
+  // 不算 remark——从动作组向前回溯，优先取最近的有文本 free_talk 作 lead
+  // （消费该条目，回复位语义不变）；没有 remark 时退回最近的 thought 文本，
+  // 避免胶囊悬空。相邻动作本就并为一个组，一个 remark 只会被消费一次。
+  const groupHead = (group: (typeof renderedGroups)[number]) => group.entries[0];
+  const isRemarkGroup = (group: (typeof renderedGroups)[number]) => {
+    const head = groupHead(group);
+    return head?.activity?.kind === "free_talk" && !!(head.activity.detail ?? "").trim();
+  };
+  const isThoughtGroup = (group: (typeof renderedGroups)[number]) => {
+    const head = groupHead(group);
+    return !head?.activity && !!head?.thoughtText.trim();
+  };
+  const isFoldableActionGroup = (group: (typeof renderedGroups)[number]) => {
+    const head = groupHead(group);
+    return head?.activity?.tone === "action" && !head.activity.timer;
+  };
+  for (let index = 0; index < renderedGroups.length; index++) {
+    const next = renderedGroups[index];
+    if (next.lead || !isFoldableActionGroup(next)) continue;
+    let remarkSource = -1;
+    let thoughtSource = -1;
+    for (let back = index - 1; back >= 0; back--) {
+      const candidate = renderedGroups[back];
+      // 已消费的空组截断回溯：更早文本已配给前面动作组，再向前会重复消费、
+      // 同段文本渲染两遍（[remark1][remark2][动作][间隔][动作] 场景）。
+      if (candidate.consumed) break;
+      if (remarkSource === -1 && isRemarkGroup(candidate)) remarkSource = back;
+      if (thoughtSource === -1 && isThoughtGroup(candidate)) thoughtSource = back;
+      if (remarkSource !== -1) break;
+    }
+    const leadSource = remarkSource !== -1 ? remarkSource : thoughtSource;
+    if (leadSource === -1) continue;
+    const source = renderedGroups[leadSource];
+    next.lead = source.entries[source.entries.length - 1];
+    source.entries = source.entries.slice(0, -1);
+    if (source.entries.length === 0) source.consumed = true;
+  }
+  const visibleGroups = renderedGroups.filter(group => group.entries.length > 0);
   // One reverse scan, rather than rescanning the suffix for every tool group.
+  // 并入组内的 free_talk 章节同样算「回复位置」：随它到来的工具属于新时序。
   let lastReplyIndex = -1;
-  for (let index = groups.length - 1; index >= 0; index--) {
-    if (groups[index].some(entry => entry.activity?.kind === "free_talk" && !!entry.activity.detail)) {
+  for (let index = visibleGroups.length - 1; index >= 0; index--) {
+    const group = visibleGroups[index];
+    const leadChapter = group.lead?.activity?.kind === "free_talk" && !!(group.lead.activity.detail ?? "").trim();
+    if (leadChapter || group.entries.some(entry => entry.activity?.kind === "free_talk" && !!entry.activity.detail)) {
       lastReplyIndex = index;
       break;
     }
@@ -12971,8 +14673,8 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
   // blocks that carry text, so the index here matches streamProcessOutlineSections.
   let streamChapterIndex = 0;
   return <section className="turn-stream-tools" aria-label="Live model activity">
-    {groups.map((group, index) => {
-      const { key, activity } = group[0];
+    {visibleGroups.map((group, index) => {
+      const { key, activity } = group.entries[0];
       if (activity?.tone === "action") {
         if (activity.timer)
           return (
@@ -12984,9 +14686,17 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
         // 此处处理 AI 内容入口；串行 call 入口由 handoffIds 按执行事件顺序判定。
         // 工具完成、用户补充本身不推进时序，不得仅据此折叠旧结果。
         const superseded = responseArriving || !!thoughtText || index < lastReplyIndex;
-        return <StreamToolRun key={key} activities={group.map(entry => entry.activity!)} superseded={superseded} handoffIds={handoffIds} />;
+        const leadEntry = group.lead;
+        const leadText = leadEntry
+          ? (leadEntry.activity ? (leadEntry.activity.detail ?? "") : leadEntry.thoughtText)
+          : "";
+        const leadChapterIndex = leadEntry?.activity?.kind === "free_talk" && leadText.trim()
+          ? streamChapterIndex++
+          : -1;
+        return <StreamToolRun key={key} activities={group.entries.map(entry => entry.activity!)} superseded={superseded} handoffIds={handoffIds}
+          lead={leadEntry ? { text: leadText, markdown: !!leadEntry.activity, chapterIndex: leadChapterIndex } : undefined} />;
       }
-      const previewText = group[0].thoughtText;
+      const previewText = group.entries[0].thoughtText;
       if (previewText)
         return <div key={key} className="stream-thought-text" aria-label="Model thought preview"><StreamText text={previewText} /></div>;
       const isProcessChapter = activity?.kind === "free_talk" && !!(activity.detail ?? "").trim();
@@ -12998,7 +14708,12 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
   </section>;
 }
 
-function StreamToolRun({ activities, superseded, handoffIds }: { activities: Activity[]; superseded: boolean; handoffIds: Set<string> }) {
+function StreamToolRun({ activities, superseded, handoffIds, lead }: {
+  activities: Activity[];
+  superseded: boolean;
+  handoffIds: Set<string>;
+  lead?: { text: string; markdown: boolean; chapterIndex: number };
+}) {
   const showResults = useToolResultStatus();
   const [expanded, setExpanded] = useState(false);
   // 视觉契约：工具完成不立即折叠；逻辑时序 +1 才将旧的非 running 工具收起。
@@ -13011,7 +14726,10 @@ function StreamToolRun({ activities, superseded, handoffIds }: { activities: Act
   const completed = activities.filter(activity =>
     !isToolActivityRunning(activity.tool_status || TOOL_STATUS_RUNNING) &&
     (superseded || handoffIds.has(activity.id)));
-  const completedIds = new Set(completed.map(activity => activity.id));
+  // 用户反馈：带文件修改证据的行不并入折叠组，diff 卡片默认保持完整可见；
+  // 折叠开关、计数与脉冲只统计真正被收起的行。
+  const mergeableCount = completed.filter(activity => !activity.edits?.length).length;
+  const completedIds = new Set(completed.filter(activity => !activity.edits?.length).map(activity => activity.id));
   const succeededCount = completed.filter(activity => activity.tool_status === "completed").length;
   const failedCount = completed.length - succeededCount;
   const runRef = useRef<HTMLDivElement>(null);
@@ -13019,27 +14737,50 @@ function StreamToolRun({ activities, superseded, handoffIds }: { activities: Act
   useEffect(() => {
     const update = () => {
       const run = runRef.current;
+      if (!run) {
+        setInteractionHeld(false);
+        return;
+      }
       const selection = window.getSelection();
-      setInteractionHeld(!!run && (
-        (!!selection && !selection.isCollapsed && !!selection.anchorNode && run.contains(selection.anchorNode)) ||
-        (!!document.activeElement?.closest(".stream-tool-merged-item") && run.contains(document.activeElement))
-      ));
+      const anchor = selection?.anchorNode;
+      const anchorElement = anchor instanceof Element ? anchor : anchor?.parentElement ?? null;
+      const focused = document.activeElement;
+      setInteractionHeld(
+        (!!selection && !selection.isCollapsed && !!anchorElement &&
+          run.contains(anchorElement) && insideMergeableStreamRow(anchorElement)) ||
+        (!!focused && run.contains(focused) && insideMergeableStreamRow(focused)),
+      );
     };
     return subscribeStreamInteraction(update);
   }, []);
-  const merged = completed.length > 0 && !expanded && !interactionHeld;
+  const merged = mergeableCount > 0 && !expanded && !interactionHeld;
+  // 用户反馈：组里还有可见行（文件修改卡、运行中行）时界面很乱——容器一旦
+  // 收成零高度，可见行就从锚点向下溢出、叠印后续正文。零高度悬浮只允许出现
+  // 在「每一行都确实被收起」的组里；混合组保持正常流高度，徽章也回到流内。
+  // 用户反馈：徽章绝不能盖住任何内容，点击展开时也不许移位。因此徽章始终是
+  // 组内第一行（流内、靠右），展开只让下面的行向下长高，徽章位置不变；
+  // 容器也不再归零高度——折叠行本身 0fr 已无高度，容器就恰好只有徽章这一行。
+  const folded = merged && completedIds.size === activities.length;
+  // 收纳开始前按当前整块高度预留底部空槽，见 reserveStreamScrollGap：变化期间
+  // 总高度不缩水，贴底状态下的 scrollTop 就不会被夹、上方内容不会整体下移。
+  useLayoutEffect(() => {
+    const run = merged ? runRef.current : null;
+    const viewport = run?.closest<HTMLElement>(".chat-scroll");
+    if (!run || !viewport) return;
+    reserveStreamScrollGap(run.getBoundingClientRect().height, viewport);
+  }, [merged]);
   // Visual contract: pulse when NEW results actually enter collapsed Tools,
   // including deferred handoff after completion. Completion alone must not pulse.
   // Initial history, duplicate snapshots and manual reopen/reclose must not replay.
   // Keep the disclosure/rows mounted; animate only the count to avoid scroll jumps.
-  const previousMergedCount = useRef(merged ? completed.length : 0);
+  const previousMergedCount = useRef(merged ? mergeableCount : 0);
   const [countRevision, setCountRevision] = useState(0);
   useEffect(() => {
-    if (merged && completed.length > previousMergedCount.current) {
+    if (merged && mergeableCount > previousMergedCount.current) {
       setCountRevision(value => value + 1);
     }
-    if (merged) previousMergedCount.current = Math.max(previousMergedCount.current, completed.length);
-  }, [merged, completed.length]);
+    if (merged) previousMergedCount.current = Math.max(previousMergedCount.current, mergeableCount);
+  }, [merged, mergeableCount]);
   useLayoutEffect(() => {
     if (!merged) return;
     const focused = document.activeElement;
@@ -13051,13 +14792,34 @@ function StreamToolRun({ activities, superseded, handoffIds }: { activities: Act
   // 控件契约：视觉收起（含双击选中展开等交互保持）显示 + tools xN，
   // 视觉展开显示 − tools 及 ✓/✗ 结果计数，与 aria-expanded 一致。
   // 收起态只报数量 xN，不表达对错状态；保留按钮与行节点，仅新计数可重放反馈。
-  return <div ref={runRef} className="stream-tool-run">
-    {completed.length > 0 && <button className="stream-tool-run-toggle" type="button" aria-expanded={!merged} onClick={() => setExpanded(value => !value)}>
-      <span className="stream-tool-run-sign" aria-hidden="true">{merged ? <Plus size={11} strokeWidth={1.65} /> : <Minus size={11} strokeWidth={1.65} />}</span><Wrench size={13} strokeWidth={1.575} className="stream-tool-run-glyph" aria-hidden="true" /><span className="sr-only">{t("tools.toolsLabel")}</span> <span key={countRevision} aria-label={merged ? t("tools.doneCount", { count: completed.length }) : showResults ? t("tools.countAria", { succeeded: succeededCount, failed: failedCount }) : t("tools.doneCount", { count: completed.length })} className={`stream-tool-count${countRevision > 0 ? " incremented" : ""}`}>{merged ? `x${completed.length}` : showResults ? toolResultCountsLabel(succeededCount, failedCount) : t("tools.doneCount", { count: completed.length })}</span>
-    </button>}
-    {activities.map(activity => <div key={activity.id} className={`stream-tool-merged-item${merged && completedIds.has(activity.id) ? " merged" : ""}`} inert={merged && completedIds.has(activity.id)}>
-      <div><StreamToolRow activity={activity} /></div>
-    </div>)}
+  const toggleButton = mergeableCount > 0 ? (
+    <button className="stream-tool-run-toggle" type="button" aria-expanded={!merged} onClick={() => setExpanded(value => !value)}>
+      <span className="stream-tool-run-sign" aria-hidden="true">{merged ? <Plus size={9} strokeWidth={1.5} /> : <Minus size={9} strokeWidth={1.5} />}</span><Wrench size={10.5} strokeWidth={1.45} className="stream-tool-run-glyph" aria-hidden="true" /><span className="sr-only">{t("tools.toolsLabel")}</span> <span key={countRevision} aria-label={merged ? t("tools.doneCount", { count: mergeableCount }) : showResults ? t("tools.countAria", { succeeded: succeededCount, failed: failedCount }) : t("tools.doneCount", { count: completed.length })} className={`stream-tool-count${countRevision > 0 ? " incremented" : ""}`}>{merged ? `x${mergeableCount}` : showResults ? toolResultCountsLabel(succeededCount, failedCount) : t("tools.doneCount", { count: completed.length })}</span>
+    </button>
+  ) : null;
+  // 用户反馈：胶囊是 remark 的收尾、不是独立一行——单行纯文本才内联拼到句末；
+  // 含换行、列表、代码、表格或强调标记的富文本保持块级渲染（胶囊靠右另起一行），
+  // 避免把 markdown 段落结构压成一行。
+  const leadInline = !!lead && !/[\n*_\[\]`|]|^\s*(?:[-+]|\d+\.)\s/.test(lead.text.trim());
+  return <div ref={runRef} className={`stream-tool-run${folded ? " merged" : ""}`}>
+    {lead ? (
+      <div className={`stream-thought-text stream-tool-lead${leadInline ? " inline" : ""}`} {...(lead.chapterIndex >= 0 ? { "data-stream-chapter": lead.chapterIndex } : {})}>
+        {leadInline
+          ? <span className="stream-tool-lead-text">{lead.text}</span>
+          : lead.markdown ? <StreamMarkdown text={lead.text} /> : <StreamText text={lead.text} />}
+        {leadInline ? toggleButton : null}
+      </div>
+    ) : null}
+    {leadInline ? null : toggleButton}
+    {activities.map((activity, index) => {
+      const mergeable = completedIds.has(activity.id);
+      return <div key={activity.id} className={`stream-tool-merged-item${mergeable ? " stream-tool-mergeable" : ""}${merged && mergeable ? " merged" : ""}`} inert={merged && mergeable}>
+        {/* 一次性收缩：行一旦被收纳（完成且 handoff/superseded），命令预览永久单行 */}
+        {/* 用户反馈：多条命令的结果框同时展开再一起收起，是收拢幅度和跳动的大头。
+            只让最下面一条自动展开结果预览；上面几条保留行尾眼睛徽章可手动展开。 */}
+        <div><StreamToolRow activity={activity} previewLead={index === activities.length - 1} absorbed={!isToolActivityRunning(activity.tool_status || TOOL_STATUS_RUNNING) && (superseded || handoffIds.has(activity.id))} /></div>
+      </div>;
+    })}
   </div>;
 
 }
@@ -13096,7 +14858,7 @@ function ToolActivityIcon({
   return toolName;
 }
 
-const StreamToolRow = memo(function StreamToolRow({ activity }: { activity: Activity }) {
+const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewLead = true }: { activity: Activity; absorbed?: boolean; previewLead?: boolean }) {
   useT();
   const status = activity.tool_status || TOOL_STATUS_RUNNING;
   const running = isToolActivityRunning(status);
@@ -13106,7 +14868,24 @@ const StreamToolRow = memo(function StreamToolRow({ activity }: { activity: Acti
   );
   const structuredInvocation = !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
   const code = activity.code?.trim();
-  const invocationPreview = !structuredInvocation ? toolInvocationPreview(activity) : undefined;
+  // 收纳前（运行中或新近完成）命令体最多 5 行；收纳后永久单行。
+  // 用户反馈：收纳要连续、不能瞬移——先把整块平滑收拢，收拢结束再换成收纳后的
+  // 紧凑内容；否则内容在提交那一刻先变矮，过渡只能从更矮的起点开始，等于没动画。
+  const [settledAbsorbed, setSettledAbsorbed] = useState(absorbed);
+  useEffect(() => {
+    if (absorbed === settledAbsorbed) return;
+    if (!absorbed) {
+      setSettledAbsorbed(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSettledAbsorbed(true), STREAM_COLLAPSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [absorbed, settledAbsorbed]);
+  // 折叠行头保留单行预览与省略号；展开后的命令体始终展示完整代码。
+  const multilineCommand = commandHasMoreLines(activity);
+  // 用户反馈：run_bash 编辑行的标题曾只显示文件路径（与下方修改行重复），
+  // 看起来像「没有标题」。命令文本存在时优先作为横幅标题。
+  const invocationPreview = !structuredInvocation || !!activity.run_bash_edit ? toolInvocationPreview(activity) : undefined;
   const detail = activity.detail?.trim();
   const [liveElapsedMs, setLiveElapsedMs] = useState(() =>
     Math.max(0, Date.now() - activity.createdAt),
@@ -13119,9 +14898,27 @@ const StreamToolRow = memo(function StreamToolRow({ activity }: { activity: Acti
     const timer = window.setInterval(updateElapsed, 1_000);
     return () => window.clearInterval(timer);
   }, [activity.createdAt, running]);
-  const [expanded, setExpanded] = useState(false);
+  // 用户反馈：修改证据自动展开只呈现 diff 面板，命令保持单行缩略显示；
+  // 完整代码与输出仍由手动展开控制，手动收起后不再强制展开。
+  const hasEdits = !!activity.edits?.length;
+  const [expanded, setExpanded] = useState(() => hasEdits);
+  const [manuallyToggled, setManuallyToggled] = useState(false);
+  // 用户反馈：结果预览自动展开显示（运行中/未收纳常驻 tail，持续刷新）；不展示
+  // 「结果预览」标签；被收纳或手动收起后仅在工具行尾保留图标徽章可再展开。
+  const resultPreview = activity.result_preview;
+  const [previewReopened, setPreviewReopened] = useState(false);
+  const [previewDismissed, setPreviewDismissed] = useState(false);
+  // 用户反馈：带文件修改证据的命令优先显示 diff 框，不再默认展开结果预览；
+  // 预览只在用户主动点行尾眼睛徽章后出现。
+  // 只有组里最下面那条命令自动展开结果预览（previewLead）；其余行默认收起，
+  // 避免多条结果框同时占据高度、再一起收起时的整页跳动。
+  const previewDuringWork = useToolPreviewDuringWork();
+  const previewVisible = !!resultPreview && !previewDismissed && (previewReopened || (previewDuringWork && previewLead && !hasEdits && (running || !settledAbsorbed)));
   const rowRef = useRef<HTMLDivElement>(null);
   const [interactionHeld, setInteractionHeld] = useState(false);
+  useEffect(() => {
+    if (hasEdits) setExpanded(true);
+  }, [hasEdits]);
   useEffect(() => {
     const update = () => {
       const row = rowRef.current;
@@ -13134,11 +14931,28 @@ const StreamToolRow = memo(function StreamToolRow({ activity }: { activity: Acti
     return subscribeStreamInteraction(update);
   }, []);
   const open = expanded || interactionHeld;
-  const hasExpandableDetail = !!code || !!detail;
-  const toggle = () => {
-    const selection = window.getSelection();
-    if (selection && !selection.isCollapsed && rowRef.current?.contains(selection.anchorNode)) return;
+  const editsAutoOpen = hasEdits && !manuallyToggled;
+  const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length;
+  // 用户反馈：选中 diff / 输出里的文字时，不要顺带展开命令（会导致页面跳动）。
+  const { onPointerDown: trackSelectionGesture, ignoreToggle } = useSelectionGestureGuard();
+  const toggle = (event?: { clientX: number; clientY: number }) => {
+    if (event && ignoreToggle(event)) return;
+    if (editsAutoOpen) {
+      // From the diff-only auto state, clicking the row expands the full
+      // command view instead of collapsing the auto-opened evidence.
+      setManuallyToggled(true);
+      setExpanded(true);
+      return;
+    }
+    setManuallyToggled(true);
     setExpanded(current => !current);
+  };
+  const revealDiffOnly = () => {
+    // Back to the diff-only auto state while the fold stays open: used by the
+    // command block's own collapse control and by the diff chip, so clicking
+    // the diff summary shows the diff instead of the command view.
+    setManuallyToggled(false);
+    setExpanded(true);
   };
   return (
     <div ref={rowRef} className={`stream-tool-row${running ? " running" : ""}`}>
@@ -13146,7 +14960,8 @@ const StreamToolRow = memo(function StreamToolRow({ activity }: { activity: Acti
         role={hasExpandableDetail ? "button" : undefined} tabIndex={hasExpandableDetail ? 0 : undefined}
         aria-expanded={hasExpandableDetail ? open : undefined}
         aria-label={hasExpandableDetail ? (open ? t("tools.collapseOutput") : t("tools.expandOutput")) : undefined}
-        onClick={hasExpandableDetail ? toggle : undefined}
+        onPointerDown={hasExpandableDetail ? trackSelectionGesture : undefined}
+        onClick={hasExpandableDetail ? event => toggle(event) : undefined}
         onKeyDown={hasExpandableDetail ? event => {
           if (event.key !== "Enter" && event.key !== " ") return;
           event.preventDefault(); toggle();
@@ -13158,7 +14973,9 @@ const StreamToolRow = memo(function StreamToolRow({ activity }: { activity: Acti
         )}
         <b><ToolActivityIcon activity={activity} toolName={toolName} failed={isToolActivityFailed(status)} /></b>
         {status === "background_running" && <span className="stream-tool-background">(bg)</span>}
-        {activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : !open && invocationPreview && <span className="stream-tool-command-preview tool-invocation-preview" title={invocationPreview}>{invocationPreview.replace(/\s+/g, " ")}</span>}
+        {/* 标题层级：命令文本 > run_bash 编辑路径（无命令文本时）> 结构化调用 > 首个文件名回退。 */}
+        {(!open || editsAutoOpen) && invocationPreview ? <span className="stream-tool-command-preview tool-invocation-preview" title={invocationPreview}>{invocationPreview.replace(/\s+/g, " ")}{multilineCommand ? " …" : ""}</span> : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? <span className="stream-tool-command-preview tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</span> : null}
+        {!running && activity.edits?.length ? <FileEditsChip edits={activity.edits} onActivate={revealDiffOnly} /> : null}
         {((running
           ? liveElapsedMs
           : activity.elapsed_ms) !== undefined ||
@@ -13192,28 +15009,132 @@ const StreamToolRow = memo(function StreamToolRow({ activity }: { activity: Acti
             </span>
           );
         })()}
+        {!running && resultPreview && !previewVisible && (
+          <button
+            type="button"
+            className="stream-tool-result-reopen"
+            onClick={event => {
+              event.stopPropagation();
+              setPreviewReopened(true);
+            }}
+            aria-label={t("tools.resultPreview")}
+          >
+            <Eye size={12} aria-hidden="true" />
+          </button>
+        )}
       </div>
       <div className={`stream-tool-fold${open ? " expanded" : ""}`} inert={!open}>
         <div>
-          {code && <pre className="stream-tool-command">{code}</pre>}
-          {detail && <div className="stream-tool-detail">{detail}</div>}
+          {!editsAutoOpen && code && (
+            <div className="stream-tool-command-shell">
+              {hasEdits && (
+                <button type="button" className="stream-tool-code-collapse" onClick={revealDiffOnly}>
+                  {t("tools.collapseCommand")}
+                </button>
+              )}
+              <pre className="stream-tool-command">{code}</pre>
+            </div>
+          )}
+          {activity.edits?.length ? <FileEditsPanel edits={activity.edits} /> : null}
+          {!editsAutoOpen && detail && <div className="stream-tool-detail">{detail}</div>}
         </div>
       </div>
+      {previewVisible && (
+        <StreamToolResultPreview
+          text={resultPreview}
+          running={running}
+          onCollapse={() => setPreviewDismissed(true)}
+        />
+      )}
     </div>
   );
 }, (previous, next) => {
+  if (previous.absorbed !== next.absorbed) return false;
   const a = previous.activity;
   const b = next.activity;
   return a.id === b.id && a.tool_status === b.tool_status && a.tool_name === b.tool_name &&
     a.tool_mode === b.tool_mode && a.title === b.title && a.code === b.code && a.detail === b.detail &&
-    a.tool_output_bytes === b.tool_output_bytes && a.elapsed_ms === b.elapsed_ms && JSON.stringify(a.memory_search) === JSON.stringify(b.memory_search) &&
+    a.tool_output_bytes === b.tool_output_bytes && a.result_preview === b.result_preview && a.elapsed_ms === b.elapsed_ms && JSON.stringify(a.memory_search) === JSON.stringify(b.memory_search) &&
     JSON.stringify(a.self_tool) === JSON.stringify(b.self_tool) && JSON.stringify(a.readfile) === JSON.stringify(b.readfile) &&
-    JSON.stringify(a.run_bash_edit) === JSON.stringify(b.run_bash_edit);
+    JSON.stringify(a.run_bash_edit) === JSON.stringify(b.run_bash_edit) &&
+    JSON.stringify(a.edits) === JSON.stringify(b.edits);
 });
 
-function modelPhaseForStream(waitingModel: boolean, status?: string): boolean {
-  return waitingModel || status === "streaming";
-}
+// 结果预览框：内容优先（不渲染「结果预览」标题），运行中持续刷新 tail
+// （aria-live + 呼吸点），可随时手动收起；重新展开由工具行尾的图标徽章承担。
+// 仅展示 tail；文本允许复制，展示前逐行执行敏感信息脱敏，与 diff 行为一致。
+const StreamToolResultPreview = memo(function StreamToolResultPreview({
+  text,
+  running,
+  onCollapse,
+}: {
+  text: string;
+  running: boolean;
+  onCollapse: () => void;
+}) {
+  useT();
+  const lines = useMemo(() => resultTailLines(text), [text]);
+  const previewText = useMemo(
+    () => lines.map(line => redactSensitiveDisplayText(line) || line).join("\n"),
+    [lines],
+  );
+  const { copy, copyLabel, copyClass } = useTimedClipboardCopy(previewText, {
+    idle: t("tools.resultPreviewCopy"),
+    copied: t("tools.resultPreviewCopied"),
+    failed: t("tools.copyFailed"),
+  });
+  // 限高 4 行后溢出部分走内部滚动：预览要贴住最新输出，而不是停在最早几行；
+  // 用户自己往上翻过就不再抢滚动。
+  const bodyRef = useRef<HTMLPreElement | null>(null);
+  const followsTail = useRef(true);
+  useLayoutEffect(() => {
+    const node = bodyRef.current;
+    if (node && followsTail.current) node.scrollTop = node.scrollHeight;
+  }, [previewText]);
+  if (!lines.length) return null;
+  return (
+    <div
+      className={`stream-tool-result-preview${running ? " running" : ""}`}
+      role="log"
+      aria-live={running ? "polite" : undefined}
+      aria-label={t("tools.resultPreviewAria")}
+    >
+      <div className="stream-tool-result-preview-head">
+        {running && <span className="stream-tool-result-preview-pulse" aria-hidden="true" />}
+        <button
+          type="button"
+          className={`stream-tool-result-preview-copy ${copyClass}`}
+          onClick={event => {
+            event.stopPropagation();
+            void copy();
+          }}
+          aria-label={copyLabel}
+        >
+          {copyLabel}
+        </button>
+        <button
+          type="button"
+          className="stream-tool-result-preview-collapse"
+          onClick={event => {
+            event.stopPropagation();
+            onCollapse();
+          }}
+          aria-label={t("tools.resultPreviewCollapse")}
+        >
+          {t("tools.resultPreviewCollapse")}
+        </button>
+      </div>
+      <pre
+        className="stream-tool-result-preview-body"
+        ref={bodyRef}
+        onScroll={event => {
+          const node = event.currentTarget;
+          followsTail.current = node.scrollHeight - node.scrollTop - node.clientHeight <= 8;
+        }}
+      >{previewText}</pre>
+    </div>
+  );
+});
 
 const ThinkingPreviewWindow = memo(function ThinkingPreviewWindow({
   text,
@@ -13272,7 +15193,25 @@ function TurnAnswerDelivery({
   const preview = streamUiMode ? turn.preview : undefined;
   const retainedThought = [...streamTools].reverse().find((activity) => activity.kind === "free_talk");
   const intermediate = preview?.response?.status === "intermediate";
-  const previewText = intermediate ? "" : preview?.response?.text ?? "";
+  const rawPreviewText = intermediate ? "" : preview?.response?.text ?? "";
+  // The model occasionally re-states an earlier free-talk paragraph verbatim
+  // around a tool round. The process stream keeps the first copy and
+  // dedupeFreeTalkItems drops later ones, so surfacing the same text again in
+  // the provisional answer preview only shows a paragraph that is about to
+  // disappear once the response lands ("a duplicate that then retracts").
+  // Suppress the live preview while it repeats retained commentary.
+  const retainedFreeTalkTexts = useMemo(
+    () =>
+      new Set(
+        streamTools
+          .filter((activity) => activity.kind === "free_talk")
+          .map((activity) => (activity.detail ?? "").trim()),
+      ),
+    [streamTools],
+  );
+  const previewText = repeatsRetainedFreeTalk(rawPreviewText, retainedFreeTalkTexts)
+    ? ""
+    : rawPreviewText;
   // A response has one text home: live preview supersedes the retained thought.
   const thoughtText = previewText ? "" : retainedThought?.detail ??
     (streamWorking && intermediate ? preview?.response?.text ?? "" : "");
@@ -13290,10 +15229,12 @@ function TurnAnswerDelivery({
   );
   const thinkingTailShown = preview?.thinking_tail ?? "";
   const showThinkingChain = useShowThinkingChain();
-  const isThinking = modelPhaseForStream(waitingModel, preview?.response?.status) &&
-    preview?.stream_phase === "thinking";
-  const isWaiting = !!modelRetryStatus && waitingModel && !preview?.stream_phase;
-  const modelPhase = modelPhaseForStream(waitingModel, preview?.response?.status);
+  const modelPhase = streamModelPhase(
+    waitingModel,
+    preview?.response?.status,
+  );
+  const isThinking = modelPhase && preview?.stream_phase === "thinking";
+  const isWaiting = !!modelRetryStatus && modelPhase && !preview?.stream_phase;
   const phase = modelPhase ? "model" : "local";
   const phaseBoundary = turnWorkPhaseBoundary(turn, phase);
   const phaseStartedAt = useMemo(
@@ -13320,12 +15261,14 @@ function TurnAnswerDelivery({
   return (
     <section className="turn-answer-delivery">
       {streamRetained && <StreamProcess closing={turn.state !== "working" && streamArchive} onArchived={onStreamArchived} hostId={processHostId}>
-        <StreamActivityPresentation
-          thoughtText={intermediate && !retainedThought ? thoughtText : ""}
-          thoughtTimelineSeq={preview?.timeline_seq}
-          activities={streamTools}
-          responseArriving={!!previewText}
-        />
+        <StreamWorkProvider value={streamWorking}>
+          <StreamActivityPresentation
+            thoughtText={intermediate && !retainedThought ? thoughtText : ""}
+            thoughtTimelineSeq={preview?.timeline_seq}
+            activities={streamTools}
+            responseArriving={!!previewText}
+          />
+        </StreamWorkProvider>
       </StreamProcess>}
       {hasPreview && preview?.interruption && <div className="response-preview-interruption" role="status">{preview.interruption === "cancelled" ? t("interim.previewStopped") : preview.interruption === "network_error" ? t("interim.previewNetworkError") : t("interim.previewModelError")}</div>}
       {(hasFinal || !!previewText) && (
@@ -13401,7 +15344,7 @@ function TurnAnswerDelivery({
           <span className="stream-working-total" aria-hidden="true">
             <Clock8 size={12} />
             <WorkingElapsed createdAtMs={turn.created_at_ms} liveFormat className="stream-working-turn-elapsed" />
-            <span className="stream-working-calls">✦ {countTurnModelRequests(turn)}</span>
+            <span className="stream-working-calls">AI {countTurnModelRequests(turn)}</span>
           </span>
         </div>
       )}
@@ -14143,6 +16086,23 @@ function ContextDonut({
   );
 }
 
+/// One resident instruction file's size and rough token estimate. Renders
+/// nothing when the Host predates the size projection.
+function ResidentFileMeta({ sizeBytes }: { sizeBytes: number | undefined }) {
+  if (sizeBytes === undefined) return null;
+  const size = formatKilobytes(sizeBytes);
+  if (!size) return null;
+  const tokens = estimateTokensFromBytes(sizeBytes);
+  return (
+    <span className="header-model-popover-file-meta">
+      {t("headerModel.workInstructionMeta", {
+        size,
+        tokens: formatTokens(tokens) ?? "0",
+      })}
+    </span>
+  );
+}
+
 function HeaderModelControl({
   session,
   endpoint,
@@ -14161,6 +16121,9 @@ function HeaderModelControl({
   onCompact,
   onClear,
   onOpenModelPanel,
+  workInstruction,
+  onWorkInstructionRefresh,
+  onWorkInstructionToggle,
 }: {
   session: Session | undefined;
   endpoint: ModelEndpoint | undefined;
@@ -14179,6 +16142,10 @@ function HeaderModelControl({
   onCompact: (() => boolean) | null;
   onClear: (() => void) | null;
   onOpenModelPanel: () => void;
+  /** Host projection of the resident instruction file picker. */
+  workInstruction: Session["work_instruction"];
+  onWorkInstructionRefresh: (() => void) | null;
+  onWorkInstructionToggle: ((path: string, selected: boolean) => boolean) | null;
 }) {
   useT();
   const [open, setOpen] = useState(false);
@@ -14190,6 +16157,36 @@ function HeaderModelControl({
   const compactRequestedRef = useRef(false);
   const compactTimerRef = useRef<number | null>(null);
   const sessionIdRef = useRef(session?.session_id);
+  const [pendingWorkInstructionToggles, setPendingWorkInstructionToggles] = useState<
+    Map<string, boolean>
+  >(new Map());
+  useEffect(() => {
+    setPendingWorkInstructionToggles(new Map());
+  }, [session?.session_id]);
+  // In-flight checkboxes are transient UI state; the Host projection in
+  // `workInstruction` stays the single source of resident truth, so pending
+  // entries reconcile (or drop) whenever the projection changes.
+  useEffect(() => {
+    if (pendingWorkInstructionToggles.size === 0) return;
+    setPendingWorkInstructionToggles((current) => {
+      if (current.size === 0) return current;
+      const next = new Map(current);
+      for (const [path, selected] of current) {
+        const file = workInstruction?.files.find((item) => item.path === path);
+        if (!file || file.selected === selected) next.delete(path);
+      }
+      return next.size === current.size ? current : next;
+    });
+  }, [workInstruction, pendingWorkInstructionToggles]);
+  const toggleWorkInstructionFile = (path: string, selected: boolean) => {
+    if (!onWorkInstructionToggle || pendingWorkInstructionToggles.has(path)) return;
+    if (!onWorkInstructionToggle(path, selected)) return;
+    setPendingWorkInstructionToggles((current) => {
+      const next = new Map(current);
+      next.set(path, selected);
+      return next;
+    });
+  };
   const clearCompactTimer = () => {
     if (compactTimerRef.current === null) return;
     window.clearTimeout(compactTimerRef.current);
@@ -14332,6 +16329,7 @@ function HeaderModelControl({
           }
           resetDraft();
           setOpen(true);
+          onWorkInstructionRefresh?.();
         }}
       >
         <span className="header-model-control-name" title={endpointLabel}>
@@ -14461,6 +16459,63 @@ function HeaderModelControl({
                 </button>
               )}
             </span>
+          </div>
+          <div className="header-model-popover-row header-model-popover-files-row">
+            <span
+              className="header-model-popover-label"
+              title={t("headerModel.workInstructionsHint")}
+            >
+              {t("headerModel.workInstructions")}
+            </span>
+            <div className="header-model-popover-files">
+              <label
+                className="header-model-popover-file"
+                title={workInstruction?.session_work_file || session?.current_dir}
+              >
+                <input type="checkbox" checked disabled aria-hidden="true" tabIndex={-1} />
+                <span className="header-model-popover-file-body">
+                  <span className="header-model-popover-file-name">Timem.md</span>
+                  <ResidentFileMeta sizeBytes={workInstruction?.session_work_file_size_bytes} />
+                </span>
+                <span className="header-model-popover-file-tag header-model-popover-file-tag-always">
+                  {t("headerModel.workInstructionsAlways")}
+                </span>
+              </label>
+              {(workInstruction?.files ?? []).map((file) => (
+                <label
+                  key={file.path}
+                  className="header-model-popover-file"
+                  title={file.path}
+                >
+                  <input
+                    type="checkbox"
+                    checked={file.selected}
+                    disabled={pendingWorkInstructionToggles.has(file.path)}
+                    aria-label={file.path}
+                    onChange={() => toggleWorkInstructionFile(file.path, !file.selected)}
+                  />
+                  <span className="header-model-popover-file-body">
+                    <span className="header-model-popover-file-name">{file.filename}</span>
+                    <ResidentFileMeta sizeBytes={file.size_bytes} />
+                  </span>
+                  <span className="header-model-popover-file-tag">
+                    {file.source === "global"
+                      ? t("headerModel.workInstructionsGlobal")
+                      : t("headerModel.workInstructionsProject")}
+                  </span>
+                </label>
+              ))}
+              {workInstruction && workInstruction.files.length === 0 && (
+                <span className="header-model-popover-files-empty">
+                  {t("headerModel.workInstructionsEmpty")}
+                </span>
+              )}
+              {!workInstruction && (
+                <span className="header-model-popover-files-empty">
+                  {t("headerModel.workInstructionsLoading")}
+                </span>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -14647,60 +16702,6 @@ function toolActivityGroupStatusLabel(summary: ToolActivitySummary, showResults:
     : t("tools.running");
 }
 
-function ToolActivityGroup({ summary, enterPulse = false }: { summary: ToolActivitySummary; enterPulse?: boolean }) {
-  const showResults = useToolResultStatus();
-  const [open, setOpen] = useState(false);
-  const singleActivity =
-    summary.activities.length === 1 ? summary.activities[0] : undefined;
-  if (
-    (singleActivity?.tool_name === "run_bash" ||
-      singleActivity?.tool_name === "run_powershell") &&
-    singleActivity.tool_mode === "poll"
-  )
-    return <ToolActivity activity={singleActivity} />;
-  const running = summary.status === "running";
-  const groupStatusLabel = toolActivityGroupStatusLabel(summary, showResults);
-  const summaryLabel = t("tools.groupSummary", {
-    action: open ? t("tools.groupCollapse") : t("tools.groupExpand"),
-    label: summary.label,
-    status: groupStatusLabel,
-  });
-  return (
-    <details
-      className={`tool-activity-group ${!showResults && summary.status !== "running" ? "settled" : summary.status}${enterPulse ? " thought-run-enter" : ""}`}
-      open={open}
-      aria-busy={running || undefined}
-      onToggle={(event) => setOpen(event.currentTarget.open)}
-    >
-      <summary
-        aria-label={summaryLabel}
-        title={open ? t("tools.groupCollapse") : t("tools.groupExpand")}
-      >
-        <ChevronRight
-          className="tool-activity-group-icon tool-activity-chevron"
-          size={14}
-          aria-hidden="true"
-        />
-        {groupStatusLabel && <span className="tool-activity-group-status">{groupStatusLabel}</span>}
-        <span className="tool-activity-group-counts" aria-hidden="true">
-          {summary.counts.map(({ name, count }, index) => (
-            <span className="tool-activity-group-count" key={name}>
-              {index > 0 && <i>|</i>}
-              <span>{name}</span>
-              <strong>{count}</strong>
-            </span>
-          ))}
-        </span>
-      </summary>
-      <div className="tool-activity-group-body">
-        {summary.activities.map((activity, index) => (
-          <ToolActivity key={`${activity.id}-${index}`} activity={activity} />
-        ))}
-      </div>
-    </details>
-  );
-}
-
 function LocalizedFlippingTime({
   message,
   time,
@@ -14727,10 +16728,27 @@ function ToolActivity({ activity }: { activity: Activity }) {
   const bashActivity =
     activity.tool_name === "run_bash" ||
     activity.tool_name === "run_powershell";
-  const pollingActivity = bashActivity && activity.tool_mode === "poll";
-  const [open, setOpen] = useState(false);
+  // "poll" only appears in records produced before repeat/until existed.
+  const pollingActivity =
+    bashActivity &&
+    (activity.tool_mode === "repeat" || activity.tool_mode === "poll");
+  // 用户反馈：修改证据自动展开只呈现 diff 面板，命令保持单行缩略显示；
+  // 完整输出与代码仍由手动展开控制，手动收起后不再强制展开。
+  const hasEdits = !!activity.edits?.length;
+  const [open, setOpen] = useState(() => hasEdits);
+  const [manuallyToggled, setManuallyToggled] = useState(false);
+  // 选中文字（diff、命令、输出）只做选择，不翻转命令的展开状态。
+  const { onPointerDown: trackSelectionGesture, ignoreToggle } = useSelectionGestureGuard();
+  // 结果预览：运行中常驻实时 tail；结束自动收起（瞬时窗口），点击徽章可再次展开。
+  const resultPreview = activity.result_preview;
+  const [previewReopened, setPreviewReopened] = useState(false);
+  useEffect(() => {
+    if (hasEdits) setOpen(true);
+  }, [hasEdits]);
   const waitBudgetMs = pollingActivity
-    ? activity.loop_timeout_ms
+    ? activity.repeat
+      ? activity.repeat.max_attempts * activity.repeat.interval_ms
+      : activity.loop_timeout_ms
     : bashActivity && activity.tool_mode !== "background"
       ? activity.timeout_ms
       : undefined;
@@ -14746,10 +16764,20 @@ function ToolActivity({ activity }: { activity: Activity }) {
     return () => window.clearInterval(timer);
   }, [activity.createdAt, pollingActivity, running, waitBudgetMs]);
   const structuredInvocation = !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
-  const invocationPreview = activity.tool_name === "sub_answer" || structuredInvocation ? undefined : toolInvocationPreview(activity);
+  // 同流式行：run_bash 编辑行优先用命令文本作标题（路径仅在无命令文本时回退）。
+  const invocationPreview = activity.tool_name === "sub_answer" || (structuredInvocation && !activity.run_bash_edit) ? undefined : toolInvocationPreview(activity);
   const detail = activity.detail?.trim();
   const code = activity.code?.trim();
-  const hasExpandableDetail = !!detail || !!code;
+  // 折叠标题保留单行预览；展开后的命令体始终展示完整代码。
+  const multilineCommand = commandHasMoreLines(activity);
+  const hasExpandableDetail = !!detail || !!code || !!activity.edits?.length;
+  const editsAutoOpen = hasEdits && !manuallyToggled;
+  const collapseCommand = () => {
+    // Dedicated collapse for the expanded command block: back to the
+    // diff-only auto state while the details fold stays open.
+    setManuallyToggled(false);
+    setOpen(true);
+  };
   const toolName = toolActivityDisplayName(
     activity.tool_name || activity.title,
     activity.tool_mode,
@@ -14771,11 +16799,15 @@ function ToolActivity({ activity }: { activity: Activity }) {
         </span>
       )}
       <b><ToolActivityIcon activity={activity} toolName={toolName} failed={isToolActivityFailed(status)} /></b>
-      {activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : !open && invocationPreview && (
+      {/* 标题层级同流式行：命令文本 > 编辑路径 > 结构化调用 > 文件名回退。 */}
+        {(!open || editsAutoOpen) && invocationPreview ? (
         <code className="tool-activity-command tool-invocation-preview" title={invocationPreview}>
-          {invocationPreview}
+          {invocationPreview}{multilineCommand ? " …" : ""}
         </code>
-      )}
+      ) : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? (
+        <code className="tool-activity-command tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</code>
+      ) : null}
+      {!running && activity.edits?.length ? <FileEditsChip edits={activity.edits} /> : null}
       {(remainingWaitMs !== undefined || displayedElapsedMs !== undefined ||
         activity.tool_output_bytes !== undefined) && (
         <span className="tool-activity-timing">
@@ -14839,6 +16871,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
       </div>
     );
   return (
+    <>
     <details
       className={`tool-activity ${bashActivity ? "bash-activity" : ""}${pollingActivity ? " poll-activity" : ""} ${running ? "running" : status === "completed" ? "settled completed" : "settled terminal-status"}`}
       aria-busy={running || undefined}
@@ -14848,27 +16881,67 @@ function ToolActivity({ activity }: { activity: Activity }) {
       <summary
         title={open ? t("tools.detailCollapse") : t("tools.detailExpand")}
         aria-label={summaryLabel}
+        onPointerDown={trackSelectionGesture}
         onClick={event => {
-          const selection = window.getSelection();
-          if (selection && !selection.isCollapsed && event.currentTarget.contains(selection.anchorNode))
+          // 选中文字（拖拽、从文本区起手、或仍留选区）不是展开/收起命令的意图，
+          // 而且必须吞掉这次点击，否则 <details> 会按原生行为自己翻转。
+          if (ignoreToggle(event)) {
             event.preventDefault();
+            return;
+          }
+          if (editsAutoOpen) {
+            // From the diff-only auto state, clicking the summary expands the
+            // full command view instead of collapsing the auto-opened evidence.
+            event.preventDefault();
+            setManuallyToggled(true);
+            setOpen(true);
+            return;
+          }
+          setManuallyToggled(true);
         }}
       >
         {summaryContent}
       </summary>
       <div className="tool-activity-body">
-        {detail && (
+        {!editsAutoOpen && detail && (
           <div className="turn-work-detail">
             <MarkdownContent text={detail} />
           </div>
         )}
-        {code && (
-          <MarkdownContent
-            text={fencedCode(activity.code_language ?? "text", code)}
-          />
+        {!editsAutoOpen && code && (
+          <div className="tool-activity-code-shell">
+            {hasEdits && (
+              <button type="button" className="tool-activity-code-collapse" onClick={collapseCommand}>
+                {t("tools.collapseCommand")}
+              </button>
+            )}
+            <pre className="stream-tool-command">{code}</pre>
+          </div>
         )}
+        {activity.edits?.length ? <FileEditsPanel edits={activity.edits} /> : null}
       </div>
     </details>
+      {resultPreview && (running || previewReopened) && (
+        <StreamToolResultPreview
+          text={resultPreview}
+          running={running}
+          onCollapse={() => setPreviewReopened(false)}
+        />
+      )}
+      {!running && resultPreview && !previewReopened && (
+        <button
+          type="button"
+          className="stream-tool-result-reopen"
+          onClick={event => {
+            event.stopPropagation();
+            setPreviewReopened(true);
+          }}
+          aria-label={t("tools.resultPreview")}
+        >
+          <Eye size={12} aria-hidden="true" />
+        </button>
+      )}
+    </>
   );
 }
 
@@ -14922,6 +16995,17 @@ function toolInvocationPreview(activity: Activity) {
   const code = activity.code?.split("\n", 1)[0]?.trim();
   if (code) return code;
   return activity.detail?.split("\n", 1)[0]?.trim();
+}
+// 收纳的收拢时长（与 styles.css 的 .stream-tool-merged-item 过渡一致）：这段时间里
+// 行保持原有内容与高度平滑收拢，内容（预览、命令缩略）等收拢结束再切换。
+const STREAM_COLLAPSE_MS = 220;
+// 与 toolInvocationPreview 同源：优先命令首行，回退详情首行；判断源文本是否还有后续行。
+function commandHasMoreLines(activity: Activity): boolean {
+  const source = activity.code?.split("\n", 1)[0]?.trim() ? activity.code : activity.detail;
+  if (!source) return false;
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  while (lines.length > 1 && !lines[lines.length - 1].trim()) lines.pop();
+  return lines.length > 1;
 }
 
 function activitiesFromTurnEvent(
@@ -14996,6 +17080,11 @@ function activityFromTurnEvent(
       kind: "model_service_issue",
       createdAt: event.created_at_ms,
     };
+  }
+  if (kind === "unconsumed_supplements") {
+    // The worker re-submits pending supplements as a new turn right after
+    // TurnFinished; broadcasting the raw payload is transient technical noise.
+    return null;
   }
   const detail = Object.entries(event.payload)
     .filter(
@@ -15911,7 +18000,14 @@ function McpEditor({
   );
 }
 
-type SettingsSection = "appearance" | "endpoints" | "memory" | "system";
+type SettingsSection =
+  | "appearance"
+  | "endpoints"
+  | "memory"
+  | "context"
+  | "chat"
+  | "governance"
+  | "about";
 
 type SettingsCenterProps = {
   panelRef: MutableRefObject<HTMLElement | null>;
@@ -15930,6 +18026,9 @@ type SettingsCenterProps = {
   onContextCompressThresholdChange: (
     percent: ContextCompressThresholdPercent,
   ) => void;
+  includeReasoningInContext: boolean;
+  includeReasoningInContextPending: boolean;
+  onIncludeReasoningInContextChange: (enabled: boolean) => void;
   systemCpuCapPercent: number;
   systemMemCapPercent: number;
   systemCpuCapEnabled: boolean;
@@ -16010,6 +18109,8 @@ const SettingsCenter = memo(function SettingsCenter(
 ) {
   useT();
   const showThinkingChain = useShowThinkingChain();
+  const autoCollapsePref = useBetaPreference("autoCollapse");
+  const fileEditsWrapPref = useBetaPreference("fileEditsWrap");
   const {
     panelRef,
     section,
@@ -16025,6 +18126,9 @@ const SettingsCenter = memo(function SettingsCenter(
     contextCompressThresholdPercent,
     contextCompressThresholdPending,
     onContextCompressThresholdChange,
+    includeReasoningInContext,
+    includeReasoningInContextPending,
+    onIncludeReasoningInContextChange,
     systemCpuCapPercent,
     systemMemCapPercent,
     systemCpuCapEnabled,
@@ -16253,6 +18357,7 @@ const SettingsCenter = memo(function SettingsCenter(
     mailboxCapacityPending ||
     modelToolResultBytesPending ||
     contextCompressThresholdPending ||
+    includeReasoningInContextPending ||
     resourceCapsPending ||
     restorePromptContextPending ||
     claudeCodexToolDiscoveryPending ||
@@ -16298,7 +18403,7 @@ const SettingsCenter = memo(function SettingsCenter(
     setMemoryPage("overview");
   }, [memPath]);
   useEffect(() => {
-    if (section !== "system" || resourceCapsPulse === 0) return;
+    if (section !== "governance" || resourceCapsPulse === 0) return;
     const frame = requestAnimationFrame(() => {
       panelRef.current
         ?.querySelector(".system-resource-caps")
@@ -16424,14 +18529,50 @@ const SettingsCenter = memo(function SettingsCenter(
             </button>
             <button
               type="button"
-              className={section === "system" ? "active" : ""}
-              aria-current={section === "system" ? "page" : undefined}
+              className={section === "context" ? "active" : ""}
+              aria-current={section === "context" ? "page" : undefined}
               disabled={switchPending}
-              onClick={() => selectSettingsSection("system")}
+              onClick={() => selectSettingsSection("context")}
             >
-              <Settings size={16} />
+              <Layers size={16} />
               <span>
-                <strong>{t("settings.system")}</strong>
+                <strong>{t("settings.context")}</strong>
+              </span>
+            </button>
+            <button
+              type="button"
+              className={section === "chat" ? "active" : ""}
+              aria-current={section === "chat" ? "page" : undefined}
+              disabled={switchPending}
+              onClick={() => selectSettingsSection("chat")}
+            >
+              <MessagesSquare size={16} />
+              <span>
+                <strong>{t("settings.chatUi")}</strong>
+              </span>
+            </button>
+            <button
+              type="button"
+              className={section === "governance" ? "active" : ""}
+              aria-current={section === "governance" ? "page" : undefined}
+              disabled={switchPending}
+              onClick={() => selectSettingsSection("governance")}
+            >
+              <Shield size={16} />
+              <span>
+                <strong>{t("settings.governance")}</strong>
+              </span>
+            </button>
+            <button
+              type="button"
+              className={section === "about" ? "active" : ""}
+              aria-current={section === "about" ? "page" : undefined}
+              disabled={switchPending}
+              onClick={() => selectSettingsSection("about")}
+            >
+              <Info size={16} />
+              <span>
+                <strong>{t("settings.about")}</strong>
               </span>
             </button>
           </nav>
@@ -16639,16 +18780,16 @@ const SettingsCenter = memo(function SettingsCenter(
                 onSave={onSaveEndpoint}
               />
             )}
-            {section === "system" && (
+            {section === "context" && (
               <section
                 className="settings-pane toolgen-settings-pane"
-                aria-labelledby="system-settings-title"
+                aria-labelledby="context-settings-title"
               >
                 <div className="settings-pane-heading">
-                  <h3 id="system-settings-title">{t("system.title")}</h3>
-                  <Settings size={19} aria-hidden="true" />
+                  <h3 id="context-settings-title">{t("settings.contextTitle")}</h3>
+                  <Layers size={19} aria-hidden="true" />
                 </div>
-                <section className="settings-group system-runtime-tuning">
+<section className="settings-group system-runtime-tuning">
                   <div className="system-select-grid">
                     <label className="system-select-field">
                       <span className="system-select-title">
@@ -16716,7 +18857,117 @@ const SettingsCenter = memo(function SettingsCenter(
                   <div className="settings-group-heading">
                     <div>
                       <strong>{t("system.thinkingChainTitle")}</strong>
-                      <p>{t("system.thinkingChainDesc")}</p>
+                    </div>
+                  </div>
+<div className="thinking-chain-context-option">
+                    <label className="resource-cap-switch thinking-chain-switch">
+                      <input
+                        type="checkbox"
+                        role="switch"
+                        checked={includeReasoningInContext}
+                        aria-label={t("system.reasoningContextAria")}
+                        disabled={
+                          includeReasoningInContextPending || !connected
+                        }
+                        onChange={(event) =>
+                          onIncludeReasoningInContextChange(event.target.checked)
+                        }
+                      />
+                      <span
+                        className="resource-cap-slider"
+                        aria-hidden="true"
+                      />
+                      <span className="resource-cap-name">
+                        {t("system.reasoningContextToggle")}
+                      </span>
+                    </label>
+                    <p className="thinking-chain-context-desc">
+                      {t("system.reasoningContextDesc")}
+                    </p>
+                  </div>
+                </section>
+<section className="settings-group system-restore-prompt-context">
+                  <div className="settings-group-heading">
+                    <div>
+                      <strong>{t("system.restorePromptContextTitle")}</strong>
+                      <p>{t("system.restorePromptContextDesc")}</p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      className="settings-feature-switch"
+                      aria-checked={restorePromptContextOnStartup}
+                      aria-label={t("system.restorePromptContextAria")}
+                      disabled={restorePromptContextPending || !connected}
+                      onClick={() =>
+                        onRestorePromptContextChange(!restorePromptContextOnStartup)
+                      }
+                    >
+                      <span className="settings-feature-switch-thumb" />
+                    </button>
+                  </div>
+                  {restorePromptContextPending && (
+                    <small className="system-setting-status" role="status" aria-live="polite">
+                      {t("system.saving")}
+                    </small>
+                  )}
+                </section>
+              </section>
+            )}
+            {section === "chat" && (
+              <section
+                className="settings-pane toolgen-settings-pane"
+                aria-labelledby="chat-settings-title"
+              >
+                <div className="settings-pane-heading">
+                  <h3 id="chat-settings-title">{t("settings.chatUiTitle")}</h3>
+                  <MessagesSquare size={19} aria-hidden="true" />
+                </div>
+                <section className="settings-group system-feature-card">
+                  <div className="settings-group-heading">
+                    <div>
+                      <strong>{t("settings.autoCollapseTitle")}</strong>
+                      <p>{t("settings.autoCollapseDesc")}</p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      className="settings-feature-switch"
+                      aria-label={t("settings.autoCollapseAria")}
+                      aria-checked={autoCollapsePref}
+                      onClick={() =>
+                        setBetaPreference("autoCollapse", !autoCollapsePref)
+                      }
+                    >
+                      <span className="settings-feature-switch-thumb" />
+                    </button>
+                  </div>
+                </section>
+                <section className="settings-group system-feature-card">
+                  <div className="settings-group-heading">
+                    <div>
+                      <strong>{t("settings.fileEditsWrapTitle")}</strong>
+                      <p>{t("settings.fileEditsWrapDesc")}</p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      className="settings-feature-switch"
+                      aria-label={t("settings.fileEditsWrapAria")}
+                      aria-checked={fileEditsWrapPref}
+                      onClick={() =>
+                        setBetaPreference("fileEditsWrap", !fileEditsWrapPref)
+                      }
+                    >
+                      <span className="settings-feature-switch-thumb" />
+                    </button>
+                  </div>
+                </section>
+                <section className="settings-group system-thinking-chain">
+                  <div className="settings-group-heading">
+                    <div>
+                      <strong>{t("settings.thinkingDisplayTitle")}</strong>
+                      <p>{t("settings.thinkingDisplayDesc")}</p>
                     </div>
                   </div>
                   <label className="resource-cap-switch thinking-chain-switch">
@@ -16735,7 +18986,22 @@ const SettingsCenter = memo(function SettingsCenter(
                     </span>
                   </label>
                 </section>
-                <section className="settings-group system-resource-caps">
+                <StreamUiModeSetting />
+                <FileEditsDuringWorkSetting />
+                <ToolPreviewDuringWorkSetting />
+                <ToolResultStatusSetting />
+              </section>
+            )}
+            {section === "governance" && (
+              <section
+                className="settings-pane toolgen-settings-pane"
+                aria-labelledby="governance-settings-title"
+              >
+                <div className="settings-pane-heading">
+                  <h3 id="governance-settings-title">{t("settings.governanceTitle")}</h3>
+                  <Shield size={19} aria-hidden="true" />
+                </div>
+<section className="settings-group system-resource-caps">
                   <div className="settings-group-heading">
                     <div>
                       <strong>{t("system.resourceCapsTitle")}</strong>
@@ -16926,40 +19192,11 @@ const SettingsCenter = memo(function SettingsCenter(
                     </div>
                   )}
                 </section>
-                <section className="settings-group system-restore-prompt-context">
-                  <div className="settings-group-heading">
-                    <div>
-                      <strong>{t("system.restorePromptContextTitle")}</strong>
-                      <p>{t("system.restorePromptContextDesc")}</p>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      className="settings-feature-switch"
-                      aria-checked={restorePromptContextOnStartup}
-                      aria-label={t("system.restorePromptContextAria")}
-                      disabled={restorePromptContextPending || !connected}
-                      onClick={() =>
-                        onRestorePromptContextChange(!restorePromptContextOnStartup)
-                      }
-                    >
-                      <span className="settings-feature-switch-thumb" />
-                    </button>
-                  </div>
-                  {restorePromptContextPending && (
-                    <small className="system-setting-status" role="status" aria-live="polite">
-                      {t("system.saving")}
-                    </small>
-                  )}
-                </section>
-                <SelfUpgradeSetting />
-                <StreamUiModeSetting />
-                <div className="system-subsection-heading">
+<div className="system-subsection-heading">
                   <strong>{t("system.betaFeaturesTitle")}</strong>
                   <p>{t("system.betaFeaturesDesc")}</p>
                 </div>
-                <ToolResultStatusSetting />
-                <section className="settings-group toolgen-beta-card">
+<section className="settings-group toolgen-beta-card">
                   <div className="settings-group-heading">
                     <div>
                       <strong>{t("beta.enableToolGen")}</strong>
@@ -16995,7 +19232,7 @@ const SettingsCenter = memo(function SettingsCenter(
                     </small>
                   </div>
                 </section>
-                <section className="settings-group toolgen-beta-card">
+<section className="settings-group toolgen-beta-card">
                   <div className="settings-group-heading">
                     <div>
                       <strong>{t("beta.toolDiscovery")}</strong>
@@ -17018,13 +19255,43 @@ const SettingsCenter = memo(function SettingsCenter(
                     </button>
                   </div>
                 </section>
-                <section className="toolgen-beta-note">
+<section className="toolgen-beta-note">
                   <TriangleAlert size={16} />
                   <div>
                     <strong>{t("beta.capabilityTitle")}</strong>
                     <p>{t("beta.capabilityDesc")}</p>
                   </div>
                 </section>
+              </section>
+            )}
+            {section === "about" && (
+              <section
+                className="settings-pane toolgen-settings-pane"
+                aria-labelledby="about-settings-title"
+              >
+                <div className="settings-pane-heading">
+                  <h3 id="about-settings-title">{t("settings.aboutTitle")}</h3>
+                  <Info size={19} aria-hidden="true" />
+                </div>
+                <section className="settings-group system-feature-card">
+                  <div className="settings-group-heading">
+                    <div>
+                      <strong>{t("settings.aboutIntroTitle")}</strong>
+                      <p>{t("settings.aboutDesc")}</p>
+                    </div>
+                  </div>
+                  <div className="about-project-row">
+                    <span>{t("settings.projectLabel")}</span>
+                    <a
+                      href={t("settings.projectUrl")}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {t("settings.projectUrl")}
+                    </a>
+                  </div>
+                </section>
+                <SelfUpgradeSetting />
               </section>
             )}
             {section === "memory" && memoryPage === "overview" && (
@@ -17206,6 +19473,13 @@ const SettingsCenter = memo(function SettingsCenter(
                             memStorageUsage.conversation_bytes,
                           )
                         : "…"}
+                      {memStorageUsage
+                        ? ` — dialogue ${formatFavoriteCapacityUsed(
+                            memStorageUsage.dialogue_bytes,
+                          )}, process trail ${formatFavoriteCapacityUsed(
+                            memStorageUsage.process_bytes,
+                          )} (reclaimed first; dialogue is kept)`
+                        : ""}
                       ; conversations and Mailbox together use{" "}
                       {memStorageUsage
                         ? formatFavoriteCapacityUsed(
@@ -18852,6 +21126,11 @@ function ModelEndpointEditor({
   const allowed = draft.requirements?.allowed_reasoning;
   const daily = draft.reasoning_effort === "disabled" ? "none" : draft.reasoning_effort ?? selectedModel?.default_effort;
   const displayedAllowed = effectiveAllowedReasoning(allowed, selectedModel?.efforts, daily);
+  // Candidate chips mirror the model's declared range (or the generic list for
+  // unknown models). Only checked chips are enabled for this endpoint; unchecked
+  // ones stay visible but are marked disabled so the panel never suggests a
+  // level the session selector will not accept.
+  const reasoningLevelCandidates = selectedModel?.efforts ?? ["none", ...REASONING_EFFORT_OPTIONS];
   const updateAllowedReasoning = (level: string, checked: boolean) => setDraft((current) => {
     const model = catalog.find((candidate) => candidate.provider === current.requirements?.provider && candidate.model === current.model);
     const currentDaily = current.reasoning_effort === REASONING_EFFORT_DISABLED
@@ -19219,12 +21498,19 @@ function ModelEndpointEditor({
             <summary><strong>{t("endpoints.configureReasoningClick")}</strong><span>{t("endpoints.configureReasoningLevels")}</span></summary>
           <fieldset className="endpoint-allowed-reasoning">
             <legend className="endpoint-reasoning-legend">{t("endpoints.allowedReasoning")}</legend>
+            <p className="endpoint-reasoning-count" data-testid="endpoint-reasoning-count">
+              {t("endpoints.enabledReasoningCount", { enabled: displayedAllowed.length, total: reasoningLevelCandidates.length })}
+              <span>{t("endpoints.reasoningCountHint")}</span>
+            </p>
             <div className="endpoint-reasoning-levels">
-            {(selectedModel?.efforts ?? ["none", ...REASONING_EFFORT_OPTIONS]).map(level => <label className="endpoint-reasoning-chip" key={level}>
-              <input type="checkbox" checked={displayedAllowed.includes(level)} onChange={e =>
+            {reasoningLevelCandidates.map(level => {
+              const levelEnabled = displayedAllowed.includes(level);
+              return <label className="endpoint-reasoning-chip" key={level} data-enabled={levelEnabled ? "true" : "false"}
+                title={levelEnabled ? undefined : t("endpoints.reasoningLevelDisabled")}>
+              <input type="checkbox" checked={levelEnabled} onChange={e =>
                 updateAllowedReasoning(level, e.target.checked)
-              } /><span>{level}<Check className="endpoint-reasoning-check" size={11} strokeWidth={3} aria-hidden="true" /></span>
-            </label>)}
+              } /><span>{level}{!levelEnabled && <em className="endpoint-reasoning-chip-state">{t("endpoints.reasoningLevelDisabled")}</em>}<Check className="endpoint-reasoning-check" size={11} strokeWidth={3} aria-hidden="true" /></span>
+            </label>; })}
             </div>
             <button
               className="endpoint-reasoning-default"
@@ -19738,6 +22024,8 @@ function runtimeSelectOptions(key: string): readonly string[] | null {
       return ["approve", "ask"];
     case "TIMEM_WORK_INSTRUCTIONS":
       return ["silent", "ask", "off"];
+    case "TIMEM_INCLUDE_REASONING_IN_CONTEXT":
+      return ["off", "on"];
     case "TIMEM_MAX_ROUNDS":
       return ["50", "200", "500", "unlimited"];
     case "TIMEM_ENABLE_THINKING":
@@ -19759,6 +22047,7 @@ const SESSION_RUNTIME_FIELDS = [
   ["TIMEM_MAX_LLM_OUTPUT", "Max output tokens", "text"],
   ["TIMEM_BASH_APPROVAL", "Bash approval", "bash_approval"],
   ["TIMEM_WORK_INSTRUCTIONS", "AGENTS/CLAUDE loading", "work_instructions"],
+  ["TIMEM_INCLUDE_REASONING_IN_CONTEXT", "Replay reasoning in context", "include_reasoning"],
   ["TIMEM_ENABLE_THINKING", "Enable thinking", "boolean"],
   ["TIMEM_REASONING_EFFORT", "Reasoning effort", "text"],
   ["TIMEM_STREAM", "Stream response", "boolean"],
@@ -20166,6 +22455,18 @@ function NewSessionDialog({
                         </option>
                         <option value="silent">silent</option>
                         <option value="ask">ask</option>
+                        <option value="off">off</option>
+                      </select>
+                    ) : kind === "include_reasoning" ? (
+                      <select
+                        value={env[key] ?? ""}
+                        disabled={creating}
+                        onChange={(event) => updateEnv(key, event.target.value)}
+                      >
+                        <option value="">
+                          Inherit · {runtimeDefaults[key] ?? "off"}
+                        </option>
+                        <option value="on">on</option>
                         <option value="off">off</option>
                       </select>
                     ) : kind === "boolean" ? (
@@ -20807,6 +23108,7 @@ function GlobalTitleTip() {
   const [tip, setTip] = useState<{ text: string; rect: DOMRect } | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const activeRef = useRef<{ el: Element; title: string } | null>(null);
+  const pointerRef = useRef<{ x: number; y: number } | null>(null);
   const tipRef = useRef<HTMLDivElement | null>(null);
 
   const deactivate = useCallback(() => {
@@ -20837,8 +23139,12 @@ function GlobalTitleTip() {
   useEffect(() => {
     const titleHolder = (node: EventTarget | null): Element | null =>
       node instanceof Element ? node.closest("[title]") : null;
+    const rememberPointer = (event: PointerEvent) => {
+      pointerRef.current = { x: event.clientX, y: event.clientY };
+    };
 
     const onPointerOver = (event: PointerEvent) => {
+      rememberPointer(event);
       const active = activeRef.current;
       if (
         active &&
@@ -20861,10 +23167,22 @@ function GlobalTitleTip() {
       deactivate();
     };
     const onPointerMove = (event: PointerEvent) => {
-      const active = activeRef.current;
+      rememberPointer(event);
+      let active = activeRef.current;
+      if (!active) {
+        // `pointerover` can be missed when React replaces the node under a
+        // stationary pointer (for example during a streaming re-render).
+        // pointermove is the reliable fallback for entering a titled element,
+        // so hover must not depend on pointerover alone.
+        const el = titleHolder(event.target);
+        if (el) activate(el);
+        active = activeRef.current;
+      }
       if (!active) return;
       if (!active.el.isConnected) {
         deactivate();
+        const el = titleHolder(event.target);
+        if (el) activate(el);
         return;
       }
       const r = active.el.getBoundingClientRect();
@@ -20875,11 +23193,54 @@ function GlobalTitleTip() {
         event.clientY > r.bottom + 1
       ) {
         deactivate();
+        const el = titleHolder(event.target);
+        if (el) activate(el);
         return;
       }
       // React re-renders may rewrite `title` while hovering; keep it removed
       // so the delayed native bubble can never fight the instant one.
       if (active.el.hasAttribute("title")) active.el.removeAttribute("title");
+    };
+    const onScroll = () => {
+      const active = activeRef.current;
+      if (!active) return;
+      if (!active.el.isConnected) {
+        deactivate();
+        return;
+      }
+      const pointer = pointerRef.current;
+      if (!pointer) {
+        deactivate();
+        return;
+      }
+      // Hit testing can disagree with the hovered node (overlays, shadow
+      // roots, or a re-rendered subtree). The active element's live rect is
+      // the source of truth: a scroll elsewhere on the page must not dismiss
+      // a tooltip that is still anchored under the pointer. Close only when
+      // the active element actually moved away from the pointer.
+      const rect = active.el.getBoundingClientRect();
+      if (
+        pointer.x < rect.left - 1 ||
+        pointer.x > rect.right + 1 ||
+        pointer.y < rect.top - 1 ||
+        pointer.y > rect.bottom + 1
+      ) {
+        deactivate();
+        return;
+      }
+      setTip((current) => {
+        if (!current) return current;
+        const next = active.el.getBoundingClientRect();
+        if (
+          current.rect.left === next.left &&
+          current.rect.top === next.top &&
+          current.rect.width === next.width &&
+          current.rect.height === next.height
+        ) {
+          return current;
+        }
+        return { ...current, rect: next };
+      });
     };
     const onFocusIn = (event: FocusEvent) => {
       const el = titleHolder(event.target);
@@ -20906,7 +23267,7 @@ function GlobalTitleTip() {
     document.addEventListener("pointermove", onPointerMove, true);
     document.addEventListener("focusin", onFocusIn, true);
     document.addEventListener("focusout", onFocusOut, true);
-    document.addEventListener("scroll", hideForViewportChange, true);
+    document.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", hideForViewportChange);
     window.addEventListener("blur", hideForViewportChange);
     return () => {
@@ -20916,7 +23277,7 @@ function GlobalTitleTip() {
       document.removeEventListener("pointermove", onPointerMove, true);
       document.removeEventListener("focusin", onFocusIn, true);
       document.removeEventListener("focusout", onFocusOut, true);
-      document.removeEventListener("scroll", hideForViewportChange, true);
+      document.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", hideForViewportChange);
       window.removeEventListener("blur", hideForViewportChange);
     };

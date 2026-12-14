@@ -6,17 +6,41 @@ pub const DEFAULT_MAX_TOOL_CALLS_PER_RESPONSE: usize = 64;
 
 /// One image attached to this turn's model input. `data` is base64 without
 /// the data-URL prefix; the protocol layer wraps it per provider format.
+/// `id` is a stable content-derived handle (`img_<fingerprint>`) the model
+/// can name in `context_compress.keep_attachments` to keep this image live
+/// across a compaction; every other image is released (see
+/// `AgentCore::turn_image_attachments`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelImagePart {
     pub media_type: String,
     pub data: String,
+    pub id: String,
 }
 
 impl ModelImagePart {
     pub fn new(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        let data = data.into();
+        let id = format!("img_{}", &crate::stable_text_fingerprint(&data)[..8]);
+        Self::with_id(media_type, data, id)
+    }
+
+    /// Explicit id (restored state / tests). Empty ids are replaced by the
+    /// content-derived one so a persisted record can never be id-less.
+    pub fn with_id(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+        id: impl Into<String>,
+    ) -> Self {
+        let data = data.into();
+        let media_type = media_type.into();
+        let mut id = id.into();
+        if id.trim().is_empty() {
+            id = format!("img_{}", &crate::stable_text_fingerprint(&data)[..8]);
+        }
         Self {
-            media_type: media_type.into(),
-            data: data.into(),
+            media_type,
+            data,
+            id,
         }
     }
 }
@@ -196,9 +220,22 @@ pub struct ModelInteractionRequest {
     pub rendered_prompt: String,
     /// Images attached to this turn (typically pasted/uploaded screenshots).
     /// They ride outside the rendered prompt so prompt-cache planning and the
-    /// text pipeline stay unchanged; the protocol layer appends them to the
-    /// final user message of the request body.
+    /// text pipeline stay unchanged; the protocol layer places them inside the
+    /// user message that carries them (see `images_delta_id`).
     pub images: Vec<ModelImagePart>,
+    /// Delta id of the user block the images belong to (the turn's input
+    /// delta). Every round of the turn anchors the images to that same block,
+    /// so the provider sees one user message that carries the images at a
+    /// fixed position (stable cache prefix) instead of a fresh trailing
+    /// image-only user message per round, which read as "the user sent
+    /// another screenshot" to the model. `None` (inline mode or unknown
+    /// anchor) falls back to appending one trailing user message.
+    pub images_delta_id: Option<String>,
+    /// Images the user attached to mid-turn supplements, each anchored to the
+    /// user delta that supplement rendered into. Unlike the turn-start pair
+    /// above there can be several groups (one per supplement); each is placed
+    /// inside its own user block on every round.
+    pub supplement_image_groups: Vec<(String, Vec<ModelImagePart>)>,
     /// Number of leading tool definitions that are stable built-in
     /// capabilities. Any request-scoped tools follow this cacheable prefix.
     pub static_tool_count: usize,
@@ -222,6 +259,8 @@ impl ModelInteractionRequest {
         Self {
             rendered_prompt: rendered_prompt.into(),
             images: Vec::new(),
+            images_delta_id: None,
+            supplement_image_groups: Vec::new(),
             static_tool_count: 0,
             tools: Vec::new(),
             native_exchanges: Vec::new(),

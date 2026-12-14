@@ -1,6 +1,6 @@
 use super::*;
 use crate::reasoning::{ReasoningDemand, ReasoningPreference};
-use crate::{NativeExchange, NativeToolChoice, NativeToolResult, ToolCallMode};
+use crate::{ModelImagePart, NativeExchange, NativeToolChoice, NativeToolResult, ToolCallMode};
 
 fn config(api_protocol: ApiProtocol) -> ModelServiceConfig {
     ModelServiceConfig {
@@ -297,7 +297,7 @@ fn anthropic_request_maps_cache_strategy_blocks_to_content_blocks() {
     let mut config = config(ApiProtocol::Anthropic);
     config.model = "claude-sonnet-4-20250514".to_string();
     config.max_llm_output_tokens = 2048;
-    let prompt = "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n[BEGIN DELTA]\ndelta_id: pd_1\n\n## TIMEM_ASSISTANT\ndelta1\n[END DELTA]\n[BEGIN DELTA]\ndelta_id: pd_2\n\n## USER\ndelta2\n[END DELTA]";
+    let prompt = "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n[BEGIN DELTA]\ndelta_id: pd_1\n\n## ASSISTANT\ndelta1\n[END DELTA]\n[BEGIN DELTA]\ndelta_id: pd_2\n\n## USER\ndelta2\n[END DELTA]";
 
     let prepared = prepare_model_request(&config, prompt);
     let body = prepared.body;
@@ -465,7 +465,7 @@ fn openai_compatible_request_maps_cache_strategy_to_messages() {
     let mut prompt = "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n".to_string();
     for idx in 1..=5 {
         prompt.push_str(&format!(
-            "[BEGIN DELTA]\ndelta_id: pd_{idx}\n\n## TIMEM_ASSISTANT\ndelta {idx}\n[END DELTA]\n"
+            "[BEGIN DELTA]\ndelta_id: pd_{idx}\n\n## ASSISTANT\ndelta {idx}\n[END DELTA]\n"
         ));
     }
 
@@ -1030,7 +1030,7 @@ fn model_http_error_includes_sanitized_service_reason() {
     });
     assert_eq!(
         model_http_error_message(400, &openai_like),
-        "model_http_400: The model `missing-model` does not exist or you do not have access to it."
+        "model_http_400[invalid_request]: The model `missing-model` does not exist or you do not have access to it."
     );
 
     let anthropic_like = json!({
@@ -1042,12 +1042,12 @@ fn model_http_error_includes_sanitized_service_reason() {
     });
     assert_eq!(
         model_http_error_message(404, &anthropic_like),
-        "model_http_404: model: claude-missing not found"
+        "model_http_404[model_not_found]: model: claude-missing not found"
     );
 
     let raw_text = json!({"raw_text":"invalid Authorization Bearer sk-secret-token"});
     let rendered = model_http_error_message(401, &raw_text);
-    assert!(rendered.starts_with("model_http_401:"));
+    assert!(rendered.starts_with("model_http_401[authentication]:"));
     assert!(rendered.contains("***REDACTED***"));
     assert!(!rendered.contains("sk-secret-token"));
 
@@ -1083,6 +1083,8 @@ fn native_request() -> ModelInteractionRequest {
     ModelInteractionRequest {
         rendered_prompt: "SYSTEM PROMPT\n\n---USER---\ncount files".to_string(),
         images: Vec::new(),
+        images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         static_tool_count: 1,
         tools: vec![ToolDefinition {
             name: "count_lines".to_string(),
@@ -1110,6 +1112,8 @@ fn image_interaction_request(resolved_mode: ToolCallMode) -> ModelInteractionReq
 What is in this screenshot?"
             .to_string(),
         images: vec![ModelImagePart::new("image/png", "QUJD")],
+        images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         static_tool_count: 0,
         tools: Vec::new(),
         native_exchanges: Vec::new(),
@@ -1236,6 +1240,692 @@ fn attached_images_append_after_native_history_without_touching_cache_marks() {
 }
 
 #[test]
+fn inline_protocol_images_anchor_without_panic_and_keep_supplement_groups_distinct() {
+    // Regression (found while fixing mid-turn screenshots): the inline
+    // (JSON/XML response) OpenAI Responses body renders `input` as one string.
+    // Anchoring an image expected an array and panicked; inline-mode users
+    // with a screenshot never got a request at all. Both the turn-start image
+    // and a supplement image group must be placed inside their own user
+    // items, the string input becoming one user item first.
+    let prompt = concat!(
+        "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nfirst screenshot\n\n",
+        "[BEGIN DELTA delta_id: pd_2, time_ms: 2]\n\n## USER\nsupplement screenshot\n\n",
+        "Continue the work and express thought in the user's language:"
+    );
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let mut request = image_interaction_request(ToolCallMode::Inline);
+        request.rendered_prompt = prompt.to_string();
+        request.images_delta_id = Some("pd_1".to_string());
+        request.supplement_image_groups = vec![(
+            "pd_2".to_string(),
+            vec![ModelImagePart::new("image/jpeg", "U1VQ")],
+        )];
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        // (all text parts joined, image count) per item/message in wire order.
+        let items: Vec<(String, usize)> = match protocol {
+            ApiProtocol::OpenAiResponses => {
+                assert!(body["input"].is_array(), "string input must be normalized");
+                body["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        let text = item["content"]
+                            .as_array()
+                            .map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter(|part| part["type"] == "input_text")
+                                    .filter_map(|part| part["text"].as_str())
+                                    .collect::<String>()
+                            })
+                            .unwrap_or_default();
+                        let images = item["content"]
+                            .as_array()
+                            .map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter(|part| part["type"] == "input_image")
+                                    .count()
+                            })
+                            .unwrap_or(0);
+                        (text, images)
+                    })
+                    .collect()
+            }
+            _ => body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| {
+                    let text = message["content"]
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter_map(|part| part["text"].as_str())
+                                .collect::<String>()
+                        })
+                        .unwrap_or_default();
+                    let images = message["content"]
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter(|part| {
+                                    matches!(
+                                        part["type"].as_str(),
+                                        Some("image_url") | Some("image")
+                                    )
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    (text, images)
+                })
+                .collect(),
+        };
+        let image_items: Vec<&(String, usize)> =
+            items.iter().filter(|(_, images)| *images > 0).collect();
+        match protocol {
+            ApiProtocol::OpenAiResponses | ApiProtocol::Anthropic => {
+                // Inline renders the whole prompt as one user item/message,
+                // so both anchored groups land inside it after the text, in
+                // prompt order (turn-start first, supplement second).
+                assert_eq!(items.len(), 1, "{protocol:?}: {items:?}");
+                assert_eq!(image_items.len(), 1);
+                assert_eq!(image_items[0].1, 2, "{protocol:?}: {items:?}");
+                assert!(
+                    image_items[0].0.contains("first screenshot")
+                        && image_items[0].0.contains("supplement screenshot"),
+                    "{protocol:?}: {items:?}"
+                );
+            }
+            ApiProtocol::OpenAiCompatible => {
+                // Chat inline renders one message per delta, so each group
+                // anchors to its own message.
+                assert_eq!(image_items.len(), 2, "{protocol:?}: {items:?}");
+                assert!(
+                    image_items[0].0.contains("first screenshot"),
+                    "{protocol:?}: {items:?}"
+                );
+                assert_eq!(image_items[0].1, 1);
+                assert!(
+                    image_items[1].0.contains("supplement screenshot"),
+                    "{protocol:?}: {items:?}"
+                );
+                assert_eq!(image_items[1].1, 1);
+            }
+        }
+        // Nothing was dropped by the normalization.
+        let all_text: String = items.iter().map(|(text, _)| text.clone()).collect();
+        assert!(
+            all_text.contains("first screenshot") && all_text.contains("supplement screenshot")
+        );
+    }
+}
+
+#[test]
+fn turn_images_anchor_to_the_input_delta_user_message_on_every_protocol() {
+    // Regression (user feedback): every round of a long turn re-appended the
+    // turn's screenshot as a fresh trailing image-only user message, so the
+    // model read it as "another screenshot" and re-acknowledged it each round
+    // ("现在截图看清楚了" x20 in one turn). With `images_delta_id` set, the
+    // image parts must ride inside the user message that carries that delta,
+    // before the tool exchanges that follow it, and no extra user message
+    // may appear at the tail.
+    let prompt = concat!(
+        "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nWhat is in this screenshot?\n\n",
+    );
+    let exchange = NativeExchange {
+        delta_id: "pd_1".to_string(),
+        assistant_text: "looking".to_string(),
+        calls: vec![NativeToolCall {
+            assistant_continuation: None,
+            id: "call_1".to_string(),
+            name: "count_lines".to_string(),
+            arguments: json!({}),
+            raw_arguments: "{}".to_string(),
+        }],
+        results: vec![NativeToolResult {
+            call_id: "call_1".to_string(),
+            name: "count_lines".to_string(),
+            content: "42".to_string(),
+            is_error: false,
+        }],
+    };
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let mut request = image_interaction_request(ToolCallMode::Native);
+        request.rendered_prompt =
+            format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+        request.native_exchanges = vec![exchange.clone()];
+        request.images_delta_id = Some("pd_1".to_string());
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+
+        // Collect (role, text, has_image) per message/item in wire order.
+        let items: Vec<(String, String, bool)> = match protocol {
+            ApiProtocol::OpenAiResponses => body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    let text = item["content"]
+                        .as_array()
+                        .and_then(|parts| parts.first())
+                        .and_then(|part| part.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let has_image = item["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| part["type"] == "input_image")
+                    });
+                    (
+                        item["role"].as_str().unwrap_or("").to_string(),
+                        text,
+                        has_image,
+                    )
+                })
+                .collect(),
+            _ => body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| {
+                    let text = message["content"]
+                        .as_array()
+                        .and_then(|parts| parts.first())
+                        .and_then(|part| part.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let has_image = message["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            matches!(part["type"].as_str(), Some("image_url") | Some("image"))
+                        })
+                    });
+                    (
+                        message["role"].as_str().unwrap_or("").to_string(),
+                        text,
+                        has_image,
+                    )
+                })
+                .collect(),
+        };
+        let image_items: Vec<_> = items
+            .iter()
+            .filter(|(_, _, has_image)| *has_image)
+            .collect();
+        assert_eq!(
+            image_items.len(),
+            1,
+            "{protocol:?}: exactly one message carries the image: {items:?}"
+        );
+        let (role, text, _) = image_items[0];
+        assert_eq!(role, "user");
+        assert!(text.contains("What is in this screenshot?"), "{protocol:?}");
+        assert!(text.contains("delta_id: pd_1"), "{protocol:?}");
+        // No trailing image-only user message after the tool exchange.
+        assert!(
+            !items.last().unwrap().2,
+            "{protocol:?}: tail must not carry an image: {items:?}"
+        );
+        // Tool exchange stays after the anchored user message.
+        let tool_position = items
+            .iter()
+            .position(|(r, _, _)| r == "tool" || r == "function_call_output" || r.is_empty())
+            .unwrap_or(items.len());
+        let user_position = items.iter().position(|(r, _, _)| r == "user").unwrap();
+        assert!(user_position < tool_position, "{protocol:?}: {items:?}");
+    }
+
+    // An anchor that names a delta the body does not carry (compacted away,
+    // or simply unknown) still delivers the images as a labelled message at
+    // the stable re-attachment slot: right after the first user delta item
+    // when there is no compaction summary, and before the response trailer.
+    let mut request = image_interaction_request(ToolCallMode::Native);
+    request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+    request.images_delta_id = Some("pd_unknown".to_string());
+    let body =
+        prepare_model_interaction_http_request(&config(ApiProtocol::OpenAiCompatible), &request)
+            .model_request
+            .body;
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(
+        messages.len(),
+        4,
+        "system, delta, image, trailer: {messages:?}"
+    );
+    assert!(messages[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("delta_id: pd_1"));
+    let slot = &messages[2];
+    assert_eq!(slot["role"], "user");
+    let parts = slot["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(parts[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not a new upload"));
+    assert_eq!(parts[1]["type"], "image_url");
+    assert!(messages[3]["content"]
+        .as_str()
+        .is_some_and(|text| text.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER));
+    request.images_delta_id = None;
+    let body =
+        prepare_model_interaction_http_request(&config(ApiProtocol::OpenAiCompatible), &request)
+            .model_request
+            .body;
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(
+        messages.last().unwrap()["content"].as_array().unwrap()[0]["type"],
+        "image_url",
+        "inline anchor-less fallback stays bare"
+    );
+}
+
+#[test]
+fn turn_images_never_anchor_to_the_system_prompt_quoting_the_delta_example() {
+    // e2e finding (isolated Host, fresh session, turn 1 = pd_1): the system
+    // prompt carries a worked example line "[BEGIN DELTA delta_id: pd_1]"
+    // (prompt_render "Prompt delta example"), and the chat body's system
+    // message is a plain string, so the role-blind anchor search matched the
+    // system message first and the turn's image rode on the system prompt
+    // instead of the user input.
+    let prompt = concat!(
+        "[BEGIN SYSTEM PROMPT]\n",
+        "Prompt delta example:\n\n[BEGIN DELTA delta_id: pd_1]\n\nUse the delta `id`\n",
+        "[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nWhat is in this screenshot?\n\n",
+    );
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let mut request = image_interaction_request(ToolCallMode::Native);
+        request.rendered_prompt =
+            format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+        request.images_delta_id = Some("pd_1".to_string());
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let body_text = body.to_string();
+        assert!(
+            body_text.contains("QUJD"),
+            "{protocol:?}: image must still be sent"
+        );
+        match protocol {
+            ApiProtocol::OpenAiCompatible | ApiProtocol::Anthropic => {
+                let messages = body["messages"].as_array().unwrap();
+                let system = match protocol {
+                    ApiProtocol::Anthropic => body["system"].to_string(),
+                    _ => messages[0].to_string(),
+                };
+                assert!(
+                    !system.contains("QUJD") && !system.contains("image"),
+                    "{protocol:?}: system must not carry the image: {system}"
+                );
+                let carriers: Vec<&Value> = messages
+                    .iter()
+                    .filter(|m| m.to_string().contains("QUJD"))
+                    .collect();
+                assert_eq!(carriers.len(), 1, "{protocol:?}: {messages:?}");
+                assert_eq!(carriers[0]["role"], "user", "{protocol:?}");
+                assert!(
+                    carriers[0]
+                        .to_string()
+                        .contains("What is in this screenshot?"),
+                    "{protocol:?}: image must ride inside the user input"
+                );
+            }
+            ApiProtocol::OpenAiResponses => {
+                let input = body["input"].as_array().unwrap();
+                let carriers: Vec<&Value> = input
+                    .iter()
+                    .filter(|item| item.to_string().contains("QUJD"))
+                    .collect();
+                assert_eq!(carriers.len(), 1, "{input:?}");
+                assert_eq!(carriers[0]["role"], "user");
+                assert!(
+                    carriers[0]
+                        .to_string()
+                        .contains("What is in this screenshot?"),
+                    "{input:?}"
+                );
+                assert!(
+                    !body["instructions"].to_string().contains("QUJD"),
+                    "instructions must not carry the image"
+                );
+            }
+        }
+    }
+}
+
+/// Wire-order view of a native body: one entry per message / input item as
+/// `(role, text, image_payload_count)`. `text` concatenates every text part
+/// of the item, so labelled image messages read as their label. Items
+/// without a role (Responses `function_call` / `function_call_output`) keep
+/// an empty role.
+fn native_wire_items(protocol: ApiProtocol, body: &Value) -> Vec<(String, String, usize)> {
+    let raw: Vec<&Value> = match protocol {
+        ApiProtocol::OpenAiResponses => body["input"].as_array().unwrap().iter().collect(),
+        _ => body["messages"].as_array().unwrap().iter().collect(),
+    };
+    raw.iter()
+        .map(|item| {
+            let text = match item.get("content") {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Array(parts)) => parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            let images = item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter(|part| {
+                            matches!(
+                                part["type"].as_str(),
+                                Some("image_url") | Some("input_image") | Some("image")
+                            )
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            (
+                item["role"].as_str().unwrap_or("").to_string(),
+                text,
+                images,
+            )
+        })
+        .collect()
+}
+
+fn compacted_prompt(second_summary: bool) -> String {
+    let mut prompt = String::from("[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n");
+    prompt.push_str(
+        "[BEGIN DELTA delta_id: pd_9, time_ms: 1]\n\n## ASSISTANT (context compression summary)\nSUMMARY ONE\n\n## RUNTIME\nRe-injected work instructions.\n\n",
+    );
+    if second_summary {
+        prompt.push_str(
+            "[BEGIN DELTA delta_id: pd_20, time_ms: 2]\n\n## ASSISTANT (context compression summary)\nSUMMARY TWO\n\n",
+        );
+    }
+    prompt.push_str("[BEGIN DELTA delta_id: pd_21, time_ms: 3]\n\n## RUNTIME\nlive note\n\n");
+    prompt
+}
+
+/// Indices of the items that carry an image payload, in wire order.
+fn image_item_indexes(items: &[(String, String, usize)]) -> Vec<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, images))| *images > 0)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+#[test]
+fn images_whose_anchor_was_compacted_away_are_reattached_at_a_stable_slot() {
+    // Production finding (session nkm3jo, round 86): every round after the
+    // compaction appended the labelled image message after the whole live
+    // history, so the model saw a user image as the newest message on every
+    // round and re-acknowledged "the screenshot" again and again. The label
+    // says "not a new upload"; the position said the opposite, and position
+    // wins. The re-attachment must sit right after the compaction-summary
+    // delta (including the runtime notes re-injected into that delta) and in
+    // front of the live history, at the same index on every round.
+    let prompt = compacted_prompt(false);
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let mut request = image_interaction_request(ToolCallMode::Native);
+        request.rendered_prompt =
+            format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+        request.images_delta_id = Some("pd_1".to_string());
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let items = native_wire_items(protocol, &body);
+        let summary_index = items
+            .iter()
+            .position(|(_, text, _)| text.contains("SUMMARY ONE"))
+            .unwrap_or_else(|| panic!("{protocol:?}: {items:?}"));
+        let live_index = items
+            .iter()
+            .position(|(_, text, _)| text.contains("live note"))
+            .unwrap_or_else(|| panic!("{protocol:?}: {items:?}"));
+        assert_eq!(
+            image_item_indexes(&items),
+            vec![summary_index + 1],
+            "{protocol:?}: exactly one image item, right after the summary delta: {items:?}"
+        );
+        let slot = &items[summary_index + 1];
+        assert_eq!(slot.0, "user", "{protocol:?}");
+        assert!(
+            slot.1.contains("not a new upload"),
+            "{protocol:?}: the re-attached image must be labelled: {slot:?}"
+        );
+        assert!(
+            items[summary_index]
+                .1
+                .contains("Re-injected work instructions"),
+            "{protocol:?}: summary delta keeps its re-injected notes: {items:?}"
+        );
+        assert_eq!(
+            live_index,
+            summary_index + 2,
+            "{protocol:?}: live history follows the slot: {items:?}"
+        );
+        assert!(
+            items.last().unwrap().2 == 0,
+            "{protocol:?}: tail must not carry the image: {items:?}"
+        );
+        // The same index when the live history grows: the slot is stable
+        // across rounds, so it stays inside the cached prefix.
+        request.native_exchanges = vec![crate::NativeExchange {
+            delta_id: "pd_21".to_string(),
+            assistant_text: "working".to_string(),
+            calls: vec![crate::NativeToolCall {
+                assistant_continuation: None,
+                id: "call_1".to_string(),
+                name: "count_lines".to_string(),
+                arguments: json!({}),
+                raw_arguments: "{}".to_string(),
+            }],
+            results: vec![crate::NativeToolResult {
+                call_id: "call_1".to_string(),
+                name: "count_lines".to_string(),
+                content: "42".to_string(),
+                is_error: false,
+            }],
+        }];
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let items = native_wire_items(protocol, &body);
+        assert_eq!(
+            image_item_indexes(&items),
+            vec![summary_index + 1],
+            "{protocol:?}: slot must not move when the live history grows: {items:?}"
+        );
+    }
+    // A second compaction: the slot follows the latest summary, not the first.
+    let prompt = compacted_prompt(true);
+    let mut request = image_interaction_request(ToolCallMode::Native);
+    request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+    request.images_delta_id = Some("pd_1".to_string());
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let items = native_wire_items(protocol, &body);
+        let first = items
+            .iter()
+            .position(|(_, text, _)| text.contains("SUMMARY ONE"))
+            .unwrap();
+        let second = items
+            .iter()
+            .position(|(_, text, _)| text.contains("SUMMARY TWO"))
+            .unwrap();
+        assert_eq!(
+            image_item_indexes(&items),
+            vec![second + 1],
+            "{protocol:?}: second compaction moves the slot behind the latest summary: {items:?}"
+        );
+        assert!(first < second, "{protocol:?}");
+    }
+    // Anchor-less fallback (inline mode) is unchanged: bare image message.
+    let mut request = image_interaction_request(ToolCallMode::Inline);
+    request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+    request.images_delta_id = None;
+    let body =
+        prepare_model_interaction_http_request(&config(ApiProtocol::OpenAiCompatible), &request)
+            .model_request
+            .body;
+    let tail = body["messages"].as_array().unwrap().last().unwrap();
+    let parts = tail["content"].as_array().unwrap();
+    assert_eq!(parts[0]["type"], "image_url", "inline fallback stays bare");
+}
+
+#[test]
+fn every_image_group_compacted_away_keeps_its_own_slot_in_group_order() {
+    // Several groups can lose their anchor at once (the turn's input plus
+    // mid-turn supplements). Each must be re-attached once, in group order,
+    // directly after the summary delta and in front of the live history;
+    // none may trail, and a group's images stay inside one message.
+    let prompt = compacted_prompt(false);
+    let mut request = image_interaction_request(ToolCallMode::Native);
+    request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+    request.images_delta_id = Some("pd_1".to_string());
+    request.supplement_image_groups = vec![
+        (
+            "pd_5".to_string(),
+            vec![
+                ModelImagePart::new("image/png", "QUJD"),
+                ModelImagePart::new("image/webp", "V0VCUA=="),
+            ],
+        ),
+        (
+            "pd_7".to_string(),
+            vec![ModelImagePart::new("image/jpeg", "REVG")],
+        ),
+    ];
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let items = native_wire_items(protocol, &body);
+        let summary_index = items
+            .iter()
+            .position(|(_, text, _)| text.contains("SUMMARY ONE"))
+            .unwrap();
+        let live_index = items
+            .iter()
+            .position(|(_, text, _)| text.contains("live note"))
+            .unwrap();
+        assert_eq!(
+            image_item_indexes(&items),
+            vec![summary_index + 1, summary_index + 2, summary_index + 3],
+            "{protocol:?}: {items:?}"
+        );
+        assert_eq!(live_index, summary_index + 4, "{protocol:?}: {items:?}");
+        // turn input (1 image), pd_5 (2 images), pd_7 (1 image): group order.
+        let counts: Vec<usize> = items[summary_index + 1..=summary_index + 3]
+            .iter()
+            .map(|(_, _, images)| *images)
+            .collect();
+        assert_eq!(counts, vec![1, 2, 1], "{protocol:?}: {items:?}");
+        let slot_texts: Vec<&str> = items[summary_index + 1..=summary_index + 3]
+            .iter()
+            .map(|(_, text, _)| text.as_str())
+            .collect();
+        assert!(
+            slot_texts
+                .iter()
+                .all(|text| text.contains("not a new upload")),
+            "{protocol:?}: every re-attached group is labelled: {items:?}"
+        );
+        assert!(
+            items.last().unwrap().2 == 0,
+            "{protocol:?}: nothing at the tail: {items:?}"
+        );
+    }
+}
+
+#[test]
+fn a_compacted_anchor_without_any_summary_degrades_to_after_the_first_user_delta() {
+    // A lost anchor without a compaction summary is a programming error, not
+    // a flow the product reaches; still fail closed: deliver the image once,
+    // after the first user delta item and in front of the response trailer,
+    // never as the newest message.
+    let prompt = concat!(
+        "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: pd_30, time_ms: 1]\n\n## USER\nlater text\n\n",
+    );
+    let mut request = image_interaction_request(ToolCallMode::Native);
+    request.rendered_prompt = format!("{prompt}{}", crate::prompt_render::NATIVE_RESPONSE_TRAILER);
+    request.images_delta_id = Some("pd_1".to_string());
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let body = prepare_model_interaction_http_request(&config(protocol), &request)
+            .model_request
+            .body;
+        let items = native_wire_items(protocol, &body);
+        let delta_index = items
+            .iter()
+            .position(|(_, text, _)| text.contains("later text"))
+            .unwrap();
+        assert_eq!(
+            image_item_indexes(&items),
+            vec![delta_index + 1],
+            "{protocol:?}: {items:?}"
+        );
+        assert!(
+            items[delta_index + 1].1.contains("not a new upload"),
+            "{protocol:?}: {items:?}"
+        );
+        assert!(
+            items.last().unwrap().1.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER,
+            "{protocol:?}: the trailer stays the last item: {items:?}"
+        );
+    }
+}
+
+#[test]
 fn multimodal_audit_events_redact_image_payloads() {
     let request = image_interaction_request(ToolCallMode::Inline);
     let prepared =
@@ -1265,9 +1955,10 @@ fn native_tool_wires_are_provider_specific_and_parallel_is_explicit() {
             .body;
     assert_eq!(chat_body["parallel_tool_calls"], json!(true));
     assert_eq!(chat_body["tools"][0]["function"]["name"], "count_lines");
-    assert!(chat_body["tools"][0]["function"]
-        .get("description")
-        .is_none());
+    assert_eq!(
+        chat_body["tools"][0]["function"]["description"],
+        "Count source lines."
+    );
     assert!(chat_body["tools"][0]["function"]
         .get("parameters")
         .is_some());
@@ -1281,7 +1972,10 @@ fn native_tool_wires_are_provider_specific_and_parallel_is_explicit() {
             .model_request
             .body;
     assert_eq!(responses_body["tools"][0]["name"], "count_lines");
-    assert!(responses_body["tools"][0].get("description").is_none());
+    assert_eq!(
+        responses_body["tools"][0]["description"],
+        "Count source lines."
+    );
     assert!(responses_body["tools"][0].get("parameters").is_some());
     assert_eq!(
         responses_body["tools"][1]["description"],
@@ -1294,7 +1988,10 @@ fn native_tool_wires_are_provider_specific_and_parallel_is_explicit() {
             .model_request
             .body;
     assert_eq!(anthropic_body["tools"][0]["name"], "count_lines");
-    assert!(anthropic_body["tools"][0].get("description").is_none());
+    assert_eq!(
+        anthropic_body["tools"][0]["description"],
+        "Count source lines."
+    );
     assert!(anthropic_body["tools"][0].get("input_schema").is_some());
     assert_eq!(
         anthropic_body["tools"][1]["description"],
@@ -1357,6 +2054,8 @@ fn builtin_tool_schemas_render_per_protocol_without_weakening_registry_validatio
     let request = ModelInteractionRequest {
         rendered_prompt: "SYSTEM PROMPT\n\n---USER---\nuse tools".to_string(),
         images: Vec::new(),
+        images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         static_tool_count: original_tools.len(),
         tools: original_tools.clone(),
         native_exchanges: Vec::new(),
@@ -1429,7 +2128,7 @@ fn anthropic_native_cache_marks_never_exceed_bedrock_limit() {
     request.rendered_prompt = "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n".to_string();
     for idx in 1..=5 {
         request.rendered_prompt.push_str(&format!(
-            "[BEGIN DELTA]\ndelta_id: pd_{idx}\n\n## TIMEM_ASSISTANT\ndelta {idx}\n[END DELTA]\n"
+            "[BEGIN DELTA]\ndelta_id: pd_{idx}\n\n## ASSISTANT\ndelta {idx}\n[END DELTA]\n"
         ));
     }
 
@@ -1637,6 +2336,8 @@ fn native_exchange_can_be_owned_by_a_visible_delta_without_text_slices() {
     };
     let request = ModelInteractionRequest {
         images: Vec::new(),
+        images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         rendered_prompt,
         static_tool_count: 0,
         tools: Vec::new(),
@@ -1708,6 +2409,8 @@ fn native_exchanges_follow_owning_delta_order_for_all_providers() {
     };
     let request = ModelInteractionRequest {
         images: Vec::new(),
+        images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         rendered_prompt,
         static_tool_count: 0,
         tools: Vec::new(),
@@ -2411,6 +3114,64 @@ fn kimi_chat_stream_preserves_reasoning_content_in_tool_continuation() {
 }
 
 #[test]
+fn invalid_native_tool_names_are_sanitized_for_provider_replay() {
+    fn call(name: &str) -> crate::NativeToolCall {
+        crate::NativeToolCall {
+            assistant_continuation: None,
+            id: "call_bad".to_string(),
+            name: name.to_string(),
+            arguments: json!({"fields": "null", "mode": "continue"}),
+            raw_arguments: r#"{"fields": "null", "mode": "continue"}"#.to_string(),
+        }
+    }
+    let exchange = crate::NativeExchange {
+        delta_id: "pd_bad".to_string(),
+        assistant_text: String::new(),
+        calls: vec![call("bash-emulation>false\n"), call("readfile")],
+        results: Vec::new(),
+    };
+
+    // OpenAI Responses replay.
+    let items = openai_responses_exchange_items(&exchange);
+    assert_eq!(items[0]["name"], "unsupported_tool");
+    assert_eq!(items[1]["name"], "readfile");
+
+    // OpenAI chat-completions replay.
+    let cfg = config(ApiProtocol::OpenAiCompatible);
+    let messages = openai_chat_exchange_messages(&cfg, &exchange);
+    let tool_calls = messages[0]["tool_calls"].as_array().unwrap();
+    assert_eq!(tool_calls[0]["function"]["name"], "unsupported_tool");
+    assert_eq!(tool_calls[1]["function"]["name"], "readfile");
+
+    // Anthropic replay.
+    let blocks = anthropic_exchange_messages(&exchange);
+    let assistant = blocks[0]["content"].as_array().unwrap();
+    assert_eq!(assistant[0]["name"], "unsupported_tool");
+    assert_eq!(assistant[1]["name"], "readfile");
+
+    // Result text preserves the original invalid name for model guidance.
+    let results = vec![crate::NativeToolResult {
+        call_id: "call_bad".to_string(),
+        name: "bash-emulation>false\n".to_string(),
+        content: "Action result: bash-emulation>false\nerror: unsupported_action".to_string(),
+        is_error: true,
+    }];
+    let response_items = {
+        let mut exchange = exchange.clone();
+        exchange.results = results;
+        openai_responses_exchange_items(&exchange)
+    };
+    let output = response_items
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .expect("output item");
+    assert!(output["output"]
+        .as_str()
+        .unwrap()
+        .contains("bash-emulation>false"));
+}
+
+#[test]
 fn zhipu_reasoning_defaults_disable_and_final_wire_guards() {
     for suffix in ["5.2", "5.3", "5.3-flash"] {
         let mut cfg = zhipu_config(suffix);
@@ -2803,4 +3564,45 @@ fn deepseek_chat_sends_thinking_switch_and_effort() {
         assert!(body.get("reasoning_effort").is_none());
         crate::model_catalog::validate_request(&off, &body).unwrap();
     }
+}
+
+#[test]
+fn error_table_follows_the_endpoint_vendor_selection() {
+    // The endpoint's model-vendor selection decides which error table answers:
+    // an explicit vendor drives the business-code table, an explicit
+    // "generic / undeclared" vendor keeps only the public status table even when
+    // a catalog template is still bound, and legacy (version 0) endpoints keep
+    // resolving the vendor through the admitted catalog.
+    let _ = crate::model_catalog::ensure_loaded();
+    let body = r#"{"error":{"code":"1113","message":"your balance is insufficient"}}"#;
+
+    let mut selected = zhipu_config("5.3");
+    selected.openai_compatible.requirements.version = 1;
+    selected.openai_compatible.requirements.provider = Some("zhipu".to_string());
+    let error = interpret_model_http_response(&selected, 429, body, "")
+        .result
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "model_http_429[billing,zhipu/1113]: your balance is insufficient"
+    );
+
+    let mut generic = zhipu_config("5.3");
+    generic.openai_compatible.requirements.version = 1;
+    let error = interpret_model_http_response(&generic, 429, body, "")
+        .result
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "model_http_429[rate_limited,1113]: your balance is insufficient"
+    );
+
+    let legacy = zhipu_config("5.3");
+    let error = interpret_model_http_response(&legacy, 429, body, "")
+        .result
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "model_http_429[billing,zhipu/1113]: your balance is insufficient"
+    );
 }

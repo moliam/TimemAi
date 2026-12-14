@@ -16,10 +16,7 @@ pub enum CoreActionKind {
     Bash {
         command: String,
         mode: String,
-        interval_ms: Option<u64>,
         timeout_ms: Option<i64>,
-        loop_timeout_ms: Option<i64>,
-        once_timeout_ms: Option<u64>,
     },
     ShellJob {
         job_id: String,
@@ -118,35 +115,19 @@ pub fn notification_from_action(action: &ParsedAction) -> CoreNotification {
 
 fn action_kind(action: &ParsedAction) -> CoreActionKind {
     match action.action.as_str() {
-        "run_bash" | "run_powershell" => {
-            let interval_ms = action.input_u64("interval_ms");
-            let loop_command = action.input_str("loop_cmd");
-            let command = if loop_command.is_empty() {
-                action.input_str("cmd")
+        "run_bash" | "run_powershell" => CoreActionKind::Bash {
+            command: crate::shell_exec::display_regular_command(action),
+            mode: if action.background() {
+                "background".to_string()
             } else {
-                loop_command
-            };
-            CoreActionKind::Bash {
-                command,
-                mode: if interval_ms.is_some() {
-                    "poll".to_string()
-                } else if action.background() {
-                    "background".to_string()
-                } else {
-                    "normal".to_string()
-                },
-                interval_ms,
-                timeout_ms: if interval_ms.is_some() || action.background() {
-                    None
-                } else {
-                    Some(action.timeout_ms_i64(5000))
-                },
-                loop_timeout_ms: interval_ms
-                    .map(|_| action.input_i64("loop_timeout_ms").unwrap_or(600_000)),
-                once_timeout_ms: interval_ms
-                    .map(|_| action.input_u64("once_timeout_ms").unwrap_or(5000)),
-            }
-        }
+                "normal".to_string()
+            },
+            timeout_ms: if action.background() {
+                None
+            } else {
+                Some(action.timeout_ms_i64(5000))
+            },
+        },
         "memmgr" => CoreActionKind::Memory {
             surface: action.input_str("type"),
             operation: action.input_str("op"),
@@ -169,16 +150,20 @@ fn action_kind(action: &ParsedAction) -> CoreActionKind {
         "chat_history_query" => CoreActionKind::ChatHistory {
             operation: "query".to_string(),
         },
-        "timer" => CoreActionKind::Timer {
-            op: action.input_str("op"),
-            name: {
-                let name = action.input_str("name");
-                if name.is_empty() {
+        "timer_after" | "timer_every" | "timer_on" => {
+            let name = action.input_str("name");
+            CoreActionKind::Timer {
+                op: "new".to_string(),
+                name: if name.is_empty() {
                     action.input_str("prompt")
                 } else {
                     name
-                }
-            },
+                },
+            }
+        }
+        "timer_cancel" => CoreActionKind::Timer {
+            op: "del".to_string(),
+            name: action.input_str("name"),
         },
         other => CoreActionKind::Other {
             action: other.to_string(),

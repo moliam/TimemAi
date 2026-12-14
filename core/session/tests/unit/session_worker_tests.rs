@@ -97,6 +97,7 @@ fn manual_compact_marker_drains_into_flag_not_prompt_text() {
     let (mut ui, mailbox, manual_flag) = manual_compact_ui("session_manual_compact_drain");
     // Queue a real user supplement plus the manual compact marker.
     mailbox.lock().unwrap().queue.push(QueuedSupplement {
+        images: Vec::new(),
         text: "user follow-up".to_string(),
         additional_context: None,
         command_id: None,
@@ -105,6 +106,7 @@ fn manual_compact_marker_drains_into_flag_not_prompt_text() {
         manual_context_compress: false,
     });
     mailbox.lock().unwrap().queue.push(QueuedSupplement {
+        images: Vec::new(),
         text: String::new(),
         additional_context: None,
         command_id: None,
@@ -127,6 +129,7 @@ fn manual_compact_marker_uses_short_dispatch_timeout() {
     use agent_core::TurnUi as _;
     let (mut ui, mailbox, _flag) = manual_compact_ui("session_manual_compact_timeout");
     mailbox.lock().unwrap().queue.push(QueuedSupplement {
+        images: Vec::new(),
         text: String::new(),
         additional_context: None,
         command_id: None,
@@ -384,7 +387,7 @@ impl ModelClient for SupplementDispatchTimeoutModel {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             return Ok(LlmResponse {
                 tool_calls: Vec::new(),
-                content: r#"{"status":"working","free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"loop_cmd":"exit 1","interval_ms":20,"loop_timeout_ms":600000}}]}"#.to_string(),
+                content: r#"{"status":"working","free_talk":"开始长时间本地动作。","working_still_action":[{"run_bash":{"cmd":"sleep 3","timeout_ms":10000}}]}"#.to_string(),
                 model_name: "test-model".to_string(),
                 usage: UsageStats {
                     llm_calls: 1,
@@ -408,7 +411,7 @@ impl ModelClient for SupplementDispatchTimeoutModel {
             content: if has_dispatch_timeout {
                 r#"{"status":"ALL_FINISHED","final_answer":"WORKER_DISPATCH_TIMEOUT_OK"}"#
             } else {
-                r#"{"status":"working","free_talk":"continue.","working_still_action":[{"run_bash":{"loop_cmd":"exit 1","interval_ms":20,"loop_timeout_ms":600000}}]}"#
+                r#"{"status":"working","free_talk":"continue.","working_still_action":[{"run_bash":{"cmd":"sleep 3","timeout_ms":10000}}]}"#
             }
             .to_string(),
             model_name: "test-model".to_string(),
@@ -3302,13 +3305,13 @@ fn explicit_assistant_speaker_name_sets_prompt_identity_and_updates_on_rename() 
         "renamed prompt should use the updated Session-derived identity:\n{}",
         prompts[1]
     );
+    let second_system_end = prompts[1].find("[END SYSTEM PROMPT]").unwrap();
     assert!(
-        prompts[1].contains("## ASSISTANT_of_研发 会话"),
-        "assistant history should use the updated identity heading:\n{}",
+        prompts[1][second_system_end..].contains("\n## ASSISTANT\n"),
+        "assistant history should use the fixed protocol heading:\n{}",
         prompts[1]
     );
     let first_system_end = prompts[0].find("[END SYSTEM PROMPT]").unwrap();
-    let second_system_end = prompts[1].find("[END SYSTEM PROMPT]").unwrap();
     assert!(prompts[0][..first_system_end].contains("Current session name: ID4"));
     assert!(prompts[1][..second_system_end].contains("Current session name: Renamed worker"));
     assert!(!prompts[1][second_system_end..].contains("Current session name: Renamed worker"));
@@ -3389,7 +3392,7 @@ fn session_worker_identity_sets_prompt_assistant_heading() {
         test_config(),
         test_worker_config(&dir, "session_worker_heading", 4),
         AssistantHeadingModel {
-            expected_heading: "## ID4".to_string(),
+            expected_heading: "## ASSISTANT".to_string(),
             calls: 0,
         },
     );
@@ -6328,6 +6331,7 @@ fn manual_compact_at_finish_is_handed_off_without_waiting_for_user_input() {
             flag.store(true, Ordering::SeqCst);
         } else {
             mailbox.lock().unwrap().queue.push(QueuedSupplement {
+                images: Vec::new(),
                 text: String::new(),
                 additional_context: None,
                 command_id: None,

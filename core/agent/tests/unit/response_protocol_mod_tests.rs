@@ -18,6 +18,10 @@ fn json_string_list_parses_stringified_arrays_and_trims_brackets() {
         super::json_string_list(&json!("[\"/a/b.py\", \"/c/d.rs\"]")),
         vec!["/a/b.py", "/c/d.rs"]
     );
+    // A stringified EMPTY array is authoritative: zero real files means no
+    // edits at all, never a path literally named "[]".
+    assert_eq!(super::json_string_list(&json!("[]")), Vec::<String>::new());
+    assert_eq!(super::json_string_list(&json!("")), Vec::<String>::new());
     // Plain comma lists keep working, with stray brackets/quotes trimmed.
     assert_eq!(
         super::json_string_list(&json!("/a/b.py, /c/d.rs")),
@@ -192,6 +196,20 @@ fn json_xml_protocols_parse_same_context_compress() {
     assert_protocols_equivalent(
         r#"{"free_talk":"compact","context_compress":{"keep":["pd_a"],"offload":["pd_b"],"summary":"keep state","keywords":"checkpoint keywords"}}"#,
         "\x3cASSISTANT>\x3cfree_talk>compact\x3c/free_talk>\x3ccontext_compress>\x3ckeep>pd_a\x3c/keep>\x3coffload>pd_b\x3c/offload>\x3csummary>keep state\x3c/summary>\x3ckeywords>checkpoint keywords\x3c/keywords>\x3c/context_compress>\x3c/ASSISTANT>",
+    );
+}
+
+#[test]
+fn json_xml_protocols_parse_the_same_keep_attachments() {
+    assert_protocols_equivalent(
+        r#"{"free_talk":"compact","context_compress":{"keep_attachments":["img_1a2b3c4d","img_00000000"],"summary":"keep state","keywords":"checkpoint keywords"}}"#,
+        "\x3cASSISTANT>\x3cfree_talk>compact\x3c/free_talk>\x3ccontext_compress>\x3ckeep_attachments>img_1a2b3c4d, img_00000000\x3c/keep_attachments>\x3csummary>keep state\x3c/summary>\x3ckeywords>checkpoint keywords\x3c/keywords>\x3c/context_compress>\x3c/ASSISTANT>",
+    );
+    let xml = parse_xml("\x3cASSISTANT>\x3ccontext_compress>\x3ckeep_attachments>img_1a2b3c4d, img_00000000\x3c/keep_attachments>\x3csummary>keep state\x3c/summary>\x3ckeywords>checkpoint keywords\x3c/keywords>\x3c/context_compress>\x3c/ASSISTANT>");
+    assert!(xml.repair_issue.is_none(), "{:?}", xml.repair_issue);
+    assert_eq!(
+        xml.context_compresses[0].keep_attachments,
+        vec!["img_1a2b3c4d", "img_00000000"]
     );
 }
 

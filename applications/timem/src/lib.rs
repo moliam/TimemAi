@@ -63,6 +63,20 @@ fn exit_with_process_cleanup(code: i32) -> ! {
 }
 
 pub fn run_web(args: Vec<String>) {
+    // Validate CLI syntax before any process-wide or filesystem side effect.
+    // Otherwise a typo is masked by the workspace lock and can create an
+    // otherwise unused MEM/diagnostics directory before failing.
+    let preflight = match server::preflight_web_args(&args) {
+        Ok(preflight) => preflight,
+        Err(error) => {
+            eprintln!("[config_error] {error}");
+            exit_with_process_cleanup(2);
+        }
+    };
+    if preflight == server::WebPreflight::Version {
+        server::print_version();
+        exit_with_process_cleanup(0);
+    }
     // A login session cgroup is shared with unrelated processes, which makes
     // memory controllers structurally unusable. Relaunch into a private user
     // scope before any process-wide state is touched; a failed relaunch falls
@@ -71,6 +85,19 @@ pub fn run_web(args: Vec<String>) {
     // Best-effort orphan safety net. Exact ownership still requires a writable,
     // delegated resource-control subtree (cgroup v2 on Linux); unsupported
     // environments use process groups.
+    // A scope relocation, an inherited terminal, or a previously crashed
+    // instance can leave the terminal's foreground group owned by a dead
+    // process group; terminal Ctrl+C would never reach this process. Reclaim
+    // it once at startup so the advertised "Stop with Ctrl+C" contract holds.
+    match agent_core::os::restore_terminal_foreground_to_current_group() {
+        agent_core::os::TerminalForegroundRestore::Restored { from_pgid } => eprintln!(
+            "[timem] reclaimed the terminal foreground group from process group {from_pgid}; Ctrl+C reaches this process again"
+        ),
+        agent_core::os::TerminalForegroundRestore::Failed { error } => eprintln!(
+            "[timem] could not restore the terminal foreground group: {error}"
+        ),
+        agent_core::os::TerminalForegroundRestore::NotApplicable => {}
+    }
     let _process_safety_net = agent_core::os::ensure_process_safety_net();
     let memory_root = match lifecycle_diagnostics::memory_root_from_args(&args) {
         Ok(path) => path,
@@ -79,8 +106,11 @@ pub fn run_web(args: Vec<String>) {
             exit_with_process_cleanup(2);
         }
     };
-    let help_requested = args.iter().any(|arg| arg == "--help" || arg == "-h");
-    let workspace_lock = if help_requested {
+    let help_or_version_requested = matches!(
+        preflight,
+        server::WebPreflight::Help | server::WebPreflight::Version
+    );
+    let workspace_lock = if help_or_version_requested {
         None
     } else {
         if let Err(error) = agent_core::create_memory_dir(&memory_root) {

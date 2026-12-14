@@ -50,12 +50,7 @@ fn prompt_renderer_injects_protocol_and_visible_delta_roles() {
         &JsonSuiteV1,
         "TIMEM_ASSISTANT",
     );
-    let rendered = render_prompt_with_rendered_static(
-        &rendered_static,
-        &[delta],
-        "TIMEM_ASSISTANT",
-        &JsonSuiteV1,
-    );
+    let rendered = render_prompt_with_rendered_static(&rendered_static, &[delta], &JsonSuiteV1);
     assert!(rendered.contains("Response Protocol"));
     assert!(rendered.contains("memmgr"));
     assert!(rendered.contains("hello"));
@@ -109,7 +104,6 @@ fn user_supplement_has_an_explicit_visible_marker() {
     let json = render_prompt_with_rendered_static(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]",
         &[delta("user_supplement")],
-        "TIMEM_ASSISTANT",
         &JsonSuiteV1,
     );
     assert!(
@@ -124,7 +118,6 @@ fn user_supplement_has_an_explicit_visible_marker() {
     let xml = render_prompt_with_rendered_static(
         "<Timem System Prompt>\nSTATIC\n</Timem System Prompt>",
         &[delta("user_supplement")],
-        "TIMEM_ASSISTANT",
         &XmlSuiteV1,
     );
     assert!(
@@ -188,7 +181,6 @@ fn xml_protocol_uses_xml_style_prompt_delta_boundaries() {
     let rendered = render_prompt_with_rendered_static(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]",
         &[delta],
-        "TIMEM_ASSISTANT",
         &XmlSuiteV1,
     );
 
@@ -242,7 +234,6 @@ fn xml_dynamic_roles_are_elements_and_untrusted_text_cannot_inject_boundaries() 
     let rendered = render_prompt_with_rendered_static(
         "<Timem System Prompt>\nSTATIC\n</Timem System Prompt>",
         &[delta],
-        r#"ASSISTANT_of_研发 "A&B" <session>"#,
         &XmlSuiteV1,
     );
 
@@ -311,7 +302,6 @@ fn validated_xml_model_response_is_replayed_without_wrapper_or_entity_escaping()
     let rendered = render_prompt_with_rendered_static(
         "<Timem System Prompt>\nSTATIC\n</Timem System Prompt>",
         &[delta],
-        "ASSISTANT_of_Session0",
         &XmlSuiteV1,
     );
 
@@ -344,7 +334,6 @@ fn unvalidated_xml_shaped_llm_response_remains_wrapped_and_escaped() {
     let rendered = render_prompt_with_rendered_static(
         "<Timem System Prompt>\nSTATIC\n</Timem System Prompt>",
         &[delta],
-        "ASSISTANT_of_Session0",
         &XmlSuiteV1,
     );
 
@@ -376,7 +365,6 @@ fn json_dynamic_roles_and_text_remain_heading_based_and_unescaped() {
     let rendered = render_prompt_with_rendered_static(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]",
         &[delta],
-        "Ai7",
         &JsonSuiteV1,
     );
 
@@ -438,7 +426,6 @@ fn prompt_renderer_preserves_structured_action_result_envelopes() {
     let rendered = render_prompt_with_rendered_static(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]",
         &[delta],
-        "Ai7",
         &JsonSuiteV1,
     );
     assert!(rendered.contains(&envelope));
@@ -469,7 +456,6 @@ fn prompt_renderer_defensively_truncates_legacy_action_result_slices() {
     let rendered = render_prompt_with_rendered_static(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]",
         &[delta],
-        "Ai7",
         &JsonSuiteV1,
     );
     assert!(rendered.contains("words truncated. Generate more actions if necessary !!!"));
@@ -479,7 +465,7 @@ fn prompt_renderer_defensively_truncates_legacy_action_result_slices() {
 fn formatted_response_trailer_parser_extracts_heading_free_trailer() {
     let prompt = format!(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n\n{}",
-        formatted_response_trailer("one-root label <ASSISTANT>...</ASSISTANT>", "Ai7")
+        formatted_response_trailer()
     );
     let (prefix, trailer) = split_formatted_response_trailer(&prompt);
     assert_eq!(prefix, "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]");
@@ -492,15 +478,15 @@ fn formatted_response_trailer_parser_extracts_heading_free_trailer() {
 #[test]
 fn formatted_response_trailer_is_protocol_neutral_and_does_not_repeat_the_shape() {
     assert_eq!(
-        formatted_response_trailer("one-root label <ASSISTANT>...</ASSISTANT>", "Ai7"),
+        formatted_response_trailer(),
         "Please continue the work and respond as protocol requires in user's language:"
     );
     assert_eq!(
-        formatted_response_trailer("one JSON object {...}", "Ai7"),
+        formatted_response_trailer(),
         "Please continue the work and respond as protocol requires in user's language:"
     );
     assert_eq!(
-        formatted_response_trailer("one JSON object {...}", "Ai7"),
+        formatted_response_trailer(),
         "Please continue the work and respond as protocol requires in user's language:"
     );
 }
@@ -508,7 +494,7 @@ fn formatted_response_trailer_is_protocol_neutral_and_does_not_repeat_the_shape(
 #[test]
 fn higher_reasoning_intensity_trailer_replaces_the_normal_response_trailer() {
     let prompt = format!("body\n\n{RESPONSE_TRAILER}");
-    let upgraded = apply_reasoning_intensity_upgrade_trailer(&prompt);
+    let upgraded = apply_reasoning_intensity_upgrade_trailer(&prompt, ToolCallMode::Inline);
     assert_eq!(
         upgraded,
         format!("body\n\n{REASONING_INTENSITY_UPGRADE_TRAILER}")
@@ -521,7 +507,7 @@ fn higher_reasoning_intensity_trailer_replaces_the_normal_response_trailer() {
 #[test]
 fn higher_reasoning_intensity_native_trailer_preserves_finish_protocol() {
     let prompt = format!("body\n\n{NATIVE_RESPONSE_TRAILER}");
-    let upgraded = apply_reasoning_intensity_upgrade_trailer(&prompt);
+    let upgraded = apply_reasoning_intensity_upgrade_trailer(&prompt, ToolCallMode::Native);
     assert!(upgraded.ends_with(NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER));
     assert!(upgraded.contains("stronger reasoning than the normal H0 baseline"));
     assert!(upgraded.contains("call the task_finished tool"));
@@ -587,6 +573,16 @@ fn prompt_renderer_injects_only_the_active_protocol_context_structure() {
     assert!(!xml.contains("[BEGIN DELTA "));
     assert!(!json.contains("{{PROMPT_CONTEXT_STRUCTURE}}"));
     assert!(!xml.contains("{{PROMPT_CONTEXT_STRUCTURE}}"));
+    // Runtime-injected notes are for the model only: act on them, never echo
+    // them into user-facing output unless asked. Both protocols must say so.
+    let silent_note = "do not visibly respond to them in user-facing output";
+    assert!(json.contains("`## RUNTIME`"), "{json}");
+    assert!(json.contains(silent_note), "{json}");
+    assert!(
+        xml.contains("`<RUNTIME>` entries are notes the runtime system injects"),
+        "{xml}"
+    );
+    assert!(xml.contains(silent_note), "{xml}");
 }
 
 #[test]
@@ -615,7 +611,7 @@ fn prompt_renderer_injects_only_the_active_protocol_delta_example() {
     assert!(!json.contains("<prompt_delta "));
     assert!(!json.contains("</prompt_delta>"));
     assert!(json.contains("## USER"));
-    assert!(json.contains("## Ai7"));
+    assert!(json.contains("## ASSISTANT"));
     assert!(json.contains("## RUNTIME"));
     assert!(json.contains("RUNTIME's 'TIPS'"));
     assert!(!json.contains("## SYSTEM"));
@@ -689,14 +685,12 @@ fn empty_delta_boundary_is_visible_only_in_native_mode() {
     let native = render_prompt_with_rendered_static_for_mode(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]",
         std::slice::from_ref(&delta),
-        "TIMEM_ASSISTANT",
         &JsonSuiteV1,
         ToolCallMode::Native,
     );
     let inline = render_prompt_with_rendered_static_for_mode(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]",
         &[delta],
-        "TIMEM_ASSISTANT",
         &JsonSuiteV1,
         ToolCallMode::Inline,
     );
@@ -718,14 +712,12 @@ fn native_prompt_encourages_progress_updates_without_changing_finalization_seman
     );
 
     assert!(
-        rendered.contains(
-            "you should report to user your progress often, or answer questions while working"
-        ),
+        rendered.contains("ordinary response text is user-visible progress or answers"),
         "{rendered}"
     );
     assert!(
-        rendered.contains("text without tool calls keeps the loop running"),
-        "{rendered}"
+        !rendered.contains("call task_finished to end it"),
+        "finalization semantics stay in the Tool Calling section only: {rendered}"
     );
 }
 
@@ -742,19 +734,23 @@ fn native_prompt_contains_builtin_descriptions_without_schemas_or_dynamic_tools(
     );
 
     assert!(rendered.contains("## Built-in Tools"), "{rendered}");
+    // The native catalog carries one summary line per tool; the full
+    // description text and input schemas live solely in the tool
+    // definitions sent through the model API.
     assert!(
-        rendered.contains(
-            "One response can reasonably contain multiple tool calls for better performance."
-        ),
+        rendered.contains("`run_bash`: Run local shell commands."),
         "{rendered}"
     );
-    // The native catalog only names the tools once and points at the API
-    // tool schema descriptions; the full description text lives solely in
-    // the tool definitions sent through the model API.
     assert!(
-        rendered.contains(
-            "They are also provided as tool schema definitions in this request; refer to each tool's schema description for usage details."
-        ),
+        rendered.contains("`readfile`: Read a bounded range from a normal text file."),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("One response can reasonably contain multiple tool calls"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("They are also provided as tool schema definitions in this request"),
         "{rendered}"
     );
     assert!(rendered.contains("`run_bash`"), "{rendered}");
@@ -826,15 +822,11 @@ fn context_compression_summary_has_an_explicit_assistant_heading() {
         &JsonSuiteV1,
         "TIMEM_ASSISTANT",
     );
-    let rendered = render_prompt_with_rendered_static(
-        &rendered_static,
-        &[delta],
-        "TIMEM_ASSISTANT",
-        &JsonSuiteV1,
-    );
+    let rendered = render_prompt_with_rendered_static(&rendered_static, &[delta], &JsonSuiteV1);
 
-    assert!(rendered
-        .contains("## TIMEM_ASSISTANT (context compression summary)\n\nkeep active task state"));
+    assert!(
+        rendered.contains("## ASSISTANT (context compression summary)\n\nkeep active task state")
+    );
 }
 
 #[test]
@@ -862,12 +854,7 @@ fn xml_context_compression_summary_uses_an_assistant_kind_attribute() {
         &XmlSuiteV1,
         "TIMEM_ASSISTANT",
     );
-    let rendered = render_prompt_with_rendered_static(
-        &rendered_static,
-        &[delta],
-        "TIMEM_ASSISTANT",
-        &XmlSuiteV1,
-    );
+    let rendered = render_prompt_with_rendered_static(&rendered_static, &[delta], &XmlSuiteV1);
 
     assert!(rendered.contains(
         "<ASSISTANT kind=\"context_compression_summary\">\n\nkeep active task state\n</ASSISTANT>"
@@ -907,18 +894,8 @@ fn prompt_serialization_is_byte_stable_and_append_only_before_trailer() {
         delta("pd_2", 200, "llm_response", "first answer"),
     ];
 
-    let first = render_prompt_with_rendered_static(
-        &rendered_static,
-        &first_deltas,
-        "TIMEM_ASSISTANT",
-        &XmlSuiteV1,
-    );
-    let repeated = render_prompt_with_rendered_static(
-        &rendered_static,
-        &first_deltas,
-        "TIMEM_ASSISTANT",
-        &XmlSuiteV1,
-    );
+    let first = render_prompt_with_rendered_static(&rendered_static, &first_deltas, &XmlSuiteV1);
+    let repeated = render_prompt_with_rendered_static(&rendered_static, &first_deltas, &XmlSuiteV1);
     assert_eq!(
         first, repeated,
         "serializing unchanged structured context must be byte stable"
@@ -926,12 +903,8 @@ fn prompt_serialization_is_byte_stable_and_append_only_before_trailer() {
 
     let mut appended_deltas = first_deltas;
     appended_deltas.push(delta("pd_3", 300, "user_supplement", "second question"));
-    let appended = render_prompt_with_rendered_static(
-        &rendered_static,
-        &appended_deltas,
-        "TIMEM_ASSISTANT",
-        &XmlSuiteV1,
-    );
+    let appended =
+        render_prompt_with_rendered_static(&rendered_static, &appended_deltas, &XmlSuiteV1);
 
     let (first_prefix, first_trailer) = split_formatted_response_trailer(&first);
     let (appended_prefix, appended_trailer) = split_formatted_response_trailer(&appended);
@@ -974,13 +947,7 @@ fn input_time_is_semantic_not_a_transport_role_and_uses_slice_time() {
                 }],
             };
             let mut rendered = String::new();
-            append_rendered_deltas_for_mode(
-                &mut rendered,
-                &[delta],
-                "TIMEM_ASSISTANT",
-                suite,
-                ToolCallMode::Native,
-            );
+            append_rendered_deltas_for_mode(&mut rendered, &[delta], suite, ToolCallMode::Native);
             assert_eq!(
                 rendered.contains("[User input time: 1970-01-01 00:00:01 UTC]"),
                 expected,
@@ -993,4 +960,241 @@ fn input_time_is_semantic_not_a_transport_role_and_uses_slice_time() {
             );
         }
     }
+}
+
+#[test]
+fn model_reasoning_slice_renders_as_a_dedicated_thinking_section() {
+    let delta = PromptDelta {
+        delta_id: "pd_reason_role".to_string(),
+        time_ms: 1,
+        hidden_slice_ids: Vec::new(),
+        slices: vec![
+            PromptSlice {
+                delta_id: "pd_reason_role".to_string(),
+                slice_id: "ps_reason_role_s001".to_string(),
+                component_id: "question".to_string(),
+                prompt_type: "user_question".to_string(),
+                time_ms: 1,
+                text: "original question".to_string(),
+                slice_index: 1,
+                slice_count: 3,
+            },
+            PromptSlice {
+                delta_id: "pd_reason_role".to_string(),
+                slice_id: "ps_reason_role_s002".to_string(),
+                component_id: "model_reasoning".to_string(),
+                prompt_type: "model_reasoning".to_string(),
+                time_ms: 2,
+                text: "THINKING TEXT".to_string(),
+                slice_index: 2,
+                slice_count: 3,
+            },
+            PromptSlice {
+                delta_id: "pd_reason_role".to_string(),
+                slice_id: "ps_reason_role_s003".to_string(),
+                component_id: "response".to_string(),
+                prompt_type: "llm_response".to_string(),
+                time_ms: 3,
+                text: "REPLY TEXT".to_string(),
+                slice_index: 3,
+                slice_count: 3,
+            },
+        ],
+    };
+    let rendered = render_prompt_with_rendered_static(
+        "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]",
+        std::slice::from_ref(&delta),
+        &JsonSuiteV1,
+    );
+    let user_pos = rendered.find("## USER").expect("user heading");
+    let thinking_pos = rendered.find("## ASSISTANT (thinking)").unwrap_or_else(|| {
+        panic!("reasoning must render under a dedicated thinking heading: {rendered}")
+    });
+    let reasoning_pos = rendered.find("THINKING TEXT").expect("reasoning text");
+    assert!(
+        user_pos < thinking_pos && thinking_pos < reasoning_pos,
+        "{rendered}"
+    );
+    match rendered.find("## RUNTIME") {
+        None => {}
+        Some(runtime_pos) => assert!(runtime_pos > reasoning_pos, "{rendered}"),
+    }
+    // The plain reply must be a separate assistant section, distinct from the
+    // thinking one; the thinking text must not leak into it.
+    let reply_heading_pos = rendered[reasoning_pos..]
+        .find("\n## ASSISTANT\n")
+        .map(|offset| reasoning_pos + offset)
+        .unwrap_or_else(|| panic!("reply must render under its own assistant heading: {rendered}"));
+    let reply_pos = rendered.find("REPLY TEXT").expect("reply text");
+    assert!(
+        reasoning_pos < reply_heading_pos && reply_heading_pos < reply_pos,
+        "{rendered}"
+    );
+
+    // XML boundaries mark the thinking section with a kind attribute instead.
+    let xml_rendered = render_prompt_with_rendered_static(
+        "<Timem System Prompt>\nSTATIC\n</Timem System Prompt>",
+        std::slice::from_ref(&delta),
+        &XmlSuiteV1,
+    );
+    assert!(
+        xml_rendered.contains("<ASSISTANT kind=\"thinking\">"),
+        "{xml_rendered}"
+    );
+    assert!(xml_rendered.contains("THINKING TEXT"), "{xml_rendered}");
+}
+
+#[test]
+fn prompt_structure_documentation_matches_rendered_assistant_headings() {
+    let capabilities = CapabilityRegistry::builtin_for_host(
+        crate::capability::CapabilityHostProfile::with_local_command_execution(),
+    );
+    let rendered = render_static_prompt(
+        "HEAD\n\n{{PROMPT_CONTEXT_STRUCTURE}}\n\n{{PROMPT_DELTA_EXAMPLE}}\n\nTAIL",
+        &capabilities,
+        &JsonSuiteV1,
+        "TIMEM_ASSISTANT",
+    );
+    assert!(
+        rendered.contains("Assistant entries use the heading `## ASSISTANT`;"),
+        "context structure must document the fixed assistant heading:\n{}",
+        rendered
+    );
+    assert!(rendered.contains("`## ASSISTANT (thinking)`"));
+    assert!(rendered.contains("`## ASSISTANT (context compression summary)`"));
+    assert!(rendered.contains("`## RUNTIME`"));
+    // Runtime-injected notes are for the model only: act on them, never echo
+    // them into user-facing output unless asked.
+    assert!(
+        rendered.contains("do not visibly respond to them in user-facing output"),
+        "context structure must tell the model that RUNTIME entries are silent runtime notes:\n{}",
+        rendered
+    );
+    assert!(
+        rendered.contains("\n## ASSISTANT\nyour response in this round"),
+        "delta example assistant heading must match the documented heading:\n{}",
+        rendered
+    );
+    let xml_doc = render_static_prompt(
+        "{{PROMPT_CONTEXT_STRUCTURE}}",
+        &capabilities,
+        &XmlSuiteV1,
+        "TIMEM_ASSISTANT",
+    );
+    assert!(
+        xml_doc.contains("`kind` attribute such as `thinking` or `context_compression_summary`")
+    );
+
+    // Rendered output must stay consistent with what the documentation promises:
+    // thinking and reply segments both use the fixed protocol role heading.
+    let delta = PromptDelta {
+        delta_id: "pd_doc_guard".to_string(),
+        time_ms: 1,
+        hidden_slice_ids: Vec::new(),
+        slices: vec![
+            PromptSlice {
+                delta_id: "pd_doc_guard".to_string(),
+                slice_id: "ps_doc_guard_s001".to_string(),
+                component_id: "reasoning".to_string(),
+                prompt_type: "model_reasoning".to_string(),
+                time_ms: 1,
+                text: "THINKING TEXT".to_string(),
+                slice_index: 1,
+                slice_count: 2,
+            },
+            PromptSlice {
+                delta_id: "pd_doc_guard".to_string(),
+                slice_id: "ps_doc_guard_s002".to_string(),
+                component_id: "response".to_string(),
+                prompt_type: "llm_response".to_string(),
+                time_ms: 2,
+                text: "FINAL REPLY".to_string(),
+                slice_index: 2,
+                slice_count: 3,
+            },
+            PromptSlice {
+                delta_id: "pd_doc_guard".to_string(),
+                slice_id: "ps_doc_guard_s003".to_string(),
+                component_id: "compression".to_string(),
+                prompt_type: "context_compression_summary".to_string(),
+                time_ms: 3,
+                text: "COMPRESSION SUMMARY TEXT".to_string(),
+                slice_index: 3,
+                slice_count: 3,
+            },
+        ],
+    };
+    let mut markdown_out = String::new();
+    append_rendered_deltas_for_mode(
+        &mut markdown_out,
+        std::slice::from_ref(&delta),
+        &JsonSuiteV1,
+        ToolCallMode::Inline,
+    );
+    assert!(markdown_out.contains("\n## ASSISTANT (thinking)\n"));
+    assert!(markdown_out.contains("\n## ASSISTANT\n"));
+    assert!(markdown_out.contains("\n## ASSISTANT (context compression summary)\n"));
+    let mut xml_out = String::new();
+    append_rendered_deltas_for_mode(&mut xml_out, &[delta], &XmlSuiteV1, ToolCallMode::Inline);
+    assert!(xml_out.contains("<ASSISTANT kind=\"thinking\">"));
+    assert!(xml_out.contains("<ASSISTANT kind=\"context_compression_summary\">"));
+    assert!(xml_out.contains("</ASSISTANT>"));
+}
+
+#[test]
+fn native_static_prompt_owns_the_completion_trailer_and_rounds_stay_append_only() {
+    let capabilities = CapabilityRegistry::builtin_for_host(
+        crate::capability::CapabilityHostProfile::with_local_command_execution(),
+    );
+    let rendered_static = render_static_prompt_for_mode(
+        "STATIC",
+        &capabilities,
+        &JsonSuiteV1,
+        "TIMEM_ASSISTANT",
+        ToolCallMode::Native,
+    );
+    let static_end = rendered_static
+        .find("[END SYSTEM PROMPT]")
+        .expect("static prompt boundary");
+    assert!(
+        rendered_static[..static_end].contains(NATIVE_RESPONSE_TRAILER),
+        "the constant completion trailer must live in the cacheable static prefix"
+    );
+
+    let delta = |id: &str, time_ms: i64, text: &str| PromptDelta {
+        delta_id: id.to_string(),
+        time_ms,
+        hidden_slice_ids: Vec::new(),
+        slices: vec![PromptSlice {
+            delta_id: id.to_string(),
+            slice_id: format!("ps_{}_s001", id.trim_start_matches("pd_")),
+            component_id: format!("component_{id}"),
+            prompt_type: "user_question".to_string(),
+            time_ms,
+            text: text.to_string(),
+            slice_index: 1,
+            slice_count: 1,
+        }],
+    };
+
+    let first_deltas = vec![delta("pd_1", 100, "first question")];
+    let first = render_prompt_with_rendered_static_for_mode(
+        &rendered_static,
+        &first_deltas,
+        &JsonSuiteV1,
+        ToolCallMode::Native,
+    );
+    let mut appended_deltas = first_deltas;
+    appended_deltas.push(delta("pd_2", 200, "second question"));
+    let appended = render_prompt_with_rendered_static_for_mode(
+        &rendered_static,
+        &appended_deltas,
+        &JsonSuiteV1,
+        ToolCallMode::Native,
+    );
+
+    assert!(
+        appended.starts_with(&first),
+        "native rounds must extend the previous request byte-for-byte so prefix caches hit"
+    );
 }

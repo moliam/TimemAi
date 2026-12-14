@@ -49,8 +49,8 @@ fn windows_local_command_catalog_is_powershell_specific() {
         .expect("run_powershell catalog section");
 
     assert!(section.contains("PowerShell"), "{section}");
-    assert!(section.contains("loop_cmd"), "{section}");
-    assert!(section.contains("Test-Path"), "{section}");
+    assert!(!section.contains("\"repeat\":"), "{section}");
+    assert!(!section.contains("\"until\":"), "{section}");
     for unix_only_text in [
         "run_bash",
         "Bash",
@@ -208,13 +208,38 @@ fn registry_renders_prompt_tool_catalog_from_manifests() {
     assert!(!rendered.contains("#### `shell_job_status`"));
     assert!(!rendered.contains("#### `tool_job_status`"));
     assert!(rendered.contains("#### `self_tool`"));
-    assert!(rendered.contains("interval_ms"));
-    assert!(rendered.contains("loop_timeout_ms"));
-    assert!(rendered.contains("once_timeout_ms"));
-    assert!(rendered.contains("exits with code 0"));
+    let run_bash_section = rendered
+        .split("#### `run_bash`")
+        .nth(1)
+        .and_then(|tail| tail.split("\n#### `").next())
+        .expect("run_bash catalog section");
+    assert!(
+        run_bash_section.contains("`timeout_ms`:"),
+        "{run_bash_section}"
+    );
+    assert!(
+        !run_bash_section.contains("\"repeat\":"),
+        "{run_bash_section}"
+    );
+    assert!(
+        !run_bash_section.contains("\"until\":"),
+        "{run_bash_section}"
+    );
+    assert!(
+        !run_bash_section.contains("`repeat`:"),
+        "{run_bash_section}"
+    );
+    assert!(
+        !run_bash_section.contains("interval_ms"),
+        "{run_bash_section}"
+    );
+    assert!(!rendered.contains("loop_cmd"));
+    assert!(!rendered.contains("loop_timeout_ms"));
+    assert!(!rendered.contains("once_timeout_ms"));
+    assert!(run_bash_section.contains("Use loops, waits and sleeps smartly"));
     assert!(rendered.contains("**Synopsis**"));
     assert!(rendered.contains("**Options**"));
-    assert!(rendered.contains("Unified local memory manager"));
+    assert!(rendered.contains("Search and save durable user facts"));
     assert!(rendered.contains("Read a bounded range from a normal text file"));
     assert!(!rendered.contains("Byte numbers address the original"));
     assert!(!rendered.contains("macOS and Linux"));
@@ -244,13 +269,11 @@ fn registry_renders_prompt_tool_catalog_from_manifests() {
     assert!(rendered.contains("`background`:"));
     assert!(rendered.contains("standard structured result with lifecycle"));
     assert!(rendered.contains("`status`, `exit_code`, and stdout/stderr"));
-    assert!(rendered.contains("`exit_code` belongs"));
-    assert!(rendered.contains("not automatically to the task being waited on"));
     assert!(rendered.contains("Background returns"));
     assert!(rendered.contains("Timeout command won't be killed automatically"));
     assert!(rendered.contains("`timeout_ms` is only how long Timem waits"));
     assert!(rendered.contains("It is not a kill deadline"));
-    assert!(rendered.contains("provide loop_cmd with interval_ms"));
+    assert!(rendered.contains("provide cmd (or its alias `command`); timeout_ms,"));
     assert!(rendered.contains("`op`:"));
     assert!(rendered.contains("`kind`:"));
     assert!(rendered.contains("`id`:"));
@@ -328,10 +351,12 @@ fn readfile_synopsis_is_rendered_in_the_active_response_protocol() {
     );
     assert!(
         xml.contains(
-            "<run_bash><loop_cmd>test -f /tmp/done.flag</loop_cmd><interval_ms>2000</interval_ms><loop_timeout_ms>60000</loop_timeout_ms></run_bash>"
+            "<run_bash><cmd>sed -i 's/3.0/3.1/' /tmp/demo/version.txt &amp;&amp; rm /tmp/demo/config.old</cmd><edit><item>/tmp/demo/version.txt</item><item>/tmp/demo/config.old</item></edit><background>true</background></run_bash>"
         ),
         "{xml}"
     );
+    assert!(!xml.contains("<repeat>"), "{xml}");
+    assert!(!xml.contains("<until>"), "{xml}");
     assert!(
         xml.contains("<self_tool><type>path</type></self_tool>"),
         "{xml}"
@@ -527,7 +552,7 @@ fn registry_validates_required_input_fields_from_manifest() {
     assert!(registry
         .validate_action_input("run_bash", &json_object([]))
         .unwrap_err()
-        .contains("input.any_required:cmd|loop_cmd"));
+        .contains("input.any_required:cmd|command"));
     assert!(registry
         .validate_action_input("self_tool", &json_object([]))
         .unwrap_err()
@@ -585,15 +610,21 @@ fn registry_validates_required_input_fields_from_manifest() {
         )
         .unwrap_err()
         .contains("input.read_back_command_unsupported"));
-    let legacy_command_error = registry
+    assert!(registry
         .validate_action_input(
             "run_bash",
             &json_object([("command", Value::String("pwd".to_string()))]),
         )
-        .unwrap_err();
-    assert!(legacy_command_error.contains("input.command_unsupported"));
-    assert!(legacy_command_error.contains("allowed keys"));
-    assert!(legacy_command_error.contains("cmd"));
+        .is_ok());
+    assert!(registry
+        .validate_action_input(
+            "run_bash",
+            &json_object([
+                ("cmd", Value::String("pwd".to_string())),
+                ("command", Value::String("pwd".to_string())),
+            ]),
+        )
+        .is_ok());
     assert!(registry
         .validate_action_input(
             "run_bash",
@@ -745,7 +776,7 @@ fn registry_enriches_static_prompt_tool_catalog() {
 }
 
 #[test]
-fn run_bash_idl_uses_cmd_loop_cmd_without_removed_expect_fields() {
+fn run_bash_idl_uses_only_cmd_background_timeout_without_removed_fields() {
     let registry =
         CapabilityRegistry::builtin_for_host(CapabilityHostProfile::with_local_command_execution());
     let catalog = registry.tool_catalog_value();
@@ -763,10 +794,28 @@ fn run_bash_idl_uses_cmd_loop_cmd_without_removed_expect_fields() {
         .expect("run_bash input schema properties");
 
     assert!(input_properties.contains_key("cmd"));
-    assert!(input_properties.contains_key("loop_cmd"));
-    assert!(input_properties.contains_key("loop_timeout_ms"));
-    assert!(input_properties.contains_key("once_timeout_ms"));
-    assert!(!input_properties.contains_key("command"));
+    assert!(input_properties.contains_key("timeout_ms"));
+    assert!(input_properties.contains_key("background"));
+    assert!(input_properties.contains_key("tail_out"));
+    assert_eq!(
+        input_properties.keys().collect::<Vec<_>>(),
+        [
+            "background",
+            "cmd",
+            "command",
+            "edit",
+            "tail_out",
+            "timeout_ms"
+        ],
+        "run_bash exposes exactly the normal/background contract"
+    );
+    assert!(!input_properties.contains_key("repeat"));
+    assert!(!input_properties.contains_key("interval_ms"));
+    assert!(!input_properties.contains_key("until"));
+    assert!(!input_properties.contains_key("loop_cmd"));
+    assert!(!input_properties.contains_key("loop_timeout_ms"));
+    assert!(!input_properties.contains_key("once_timeout_ms"));
+    assert!(input_properties.contains_key("command"));
     assert!(!input_properties.contains_key("read_back_command"));
     assert!(!input_properties.contains_key("large_readback_opt_in"));
     assert!(!input_properties.contains_key("check_timeout_ms"));
@@ -785,13 +834,187 @@ fn run_bash_idl_uses_cmd_loop_cmd_without_removed_expect_fields() {
     }));
 
     let prompt = registry.render_tool_catalog_markdown();
-    assert!(prompt.contains(r#"{"run_bash":{"loop_cmd":"test -f /tmp/done.flag","interval_ms":2000,"loop_timeout_ms":60000}}"#));
-    assert!(prompt.contains("`loop_cmd`:"));
-    assert!(prompt.contains("loop_timeout_ms"));
-    assert!(prompt.contains("once_timeout_ms"));
+    let run_bash_section = prompt
+        .split("#### `run_bash`")
+        .nth(1)
+        .and_then(|tail| tail.split("\n#### `").next())
+        .expect("run_bash catalog section");
+    assert!(run_bash_section.contains("`timeout_ms`:"));
+    assert!(run_bash_section.contains("`background`:"));
+    assert!(!run_bash_section.contains("`repeat`:"));
+    assert!(!run_bash_section.contains("interval_ms"));
+    assert!(!prompt.contains("loop_cmd"));
     assert!(!prompt.contains("check_timeout_ms"));
     assert!(!prompt.contains("`expect`:"));
     assert!(!prompt.contains("expect_timeout_ms"));
+}
+
+#[test]
+fn run_bash_manifest_renders_every_example_array_element() {
+    let registry =
+        CapabilityRegistry::builtin_for_host(CapabilityHostProfile::with_local_command_execution());
+
+    let markdown = registry.render_tool_catalog_markdown();
+    let section = markdown
+        .split("#### `run_bash`")
+        .nth(1)
+        .and_then(|tail| tail.split("\n#### `").next())
+        .expect("run_bash catalog section");
+    let synopsis_lines = section
+        .lines()
+        .filter(|line| line.starts_with("`{\"run_bash\":"))
+        .count();
+    assert_eq!(
+        synopsis_lines, 2,
+        "run_bash must render exactly one synopsis line per example: {section}"
+    );
+    let sed_at = section
+        .find(r#"{"run_bash":{"cmd":"sed -i"#)
+        .expect("sed example line");
+    let python_at = section
+        .find(r#"{"run_bash":{"cmd":"cd /tmp/demo && python3 -c"#)
+        .expect("python example line");
+    assert!(
+        sed_at < python_at,
+        "synopsis lines must keep the manifest's example order"
+    );
+
+    assert!(markdown.contains(r#"{"run_bash":{"cmd":"sed -i 's/3.0/3.1/' /tmp/demo/version.txt && rm /tmp/demo/config.old","edit":["/tmp/demo/version.txt","/tmp/demo/config.old"],"background":true}}"#));
+    assert!(markdown.contains(r#"{"run_bash":{"cmd":"cd /tmp/demo && python3 -c \"import pathlib; p = pathlib.Path('config.ini'); p.write_text(p.read_text().replace('timeout=30', 'timeout=60'))\" && sed -i 's/log_level=info/log_level=debug/' app.conf && awk '{ gsub(/8080/, \"9090\"); print }' endpoints.list > endpoints.list.tmp && mv endpoints.list.tmp endpoints.list","edit":["/tmp/demo/config.ini","/tmp/demo/app.conf","/tmp/demo/endpoints.list","/tmp/demo/endpoints.list.tmp"]}}"#));
+
+    let xml = registry.render_tool_catalog_markdown_for_protocol("XML");
+    assert!(xml.contains(
+        "<run_bash><cmd>sed -i 's/3.0/3.1/' /tmp/demo/version.txt &amp;&amp; rm /tmp/demo/config.old</cmd><edit><item>/tmp/demo/version.txt</item><item>/tmp/demo/config.old</item></edit><background>true</background></run_bash>"
+    ));
+    assert!(xml.contains(
+        r#"<run_bash><cmd>cd /tmp/demo &amp;&amp; python3 -c "import pathlib; p = pathlib.Path('config.ini'); p.write_text(p.read_text().replace('timeout=30', 'timeout=60'))" &amp;&amp; sed -i 's/log_level=info/log_level=debug/' app.conf &amp;&amp; awk '{ gsub(/8080/, "9090"); print }' endpoints.list &gt; endpoints.list.tmp &amp;&amp; mv endpoints.list.tmp endpoints.list</cmd><edit><item>/tmp/demo/config.ini</item><item>/tmp/demo/app.conf</item><item>/tmp/demo/endpoints.list</item><item>/tmp/demo/endpoints.list.tmp</item></edit></run_bash>"#
+    ));
+
+    let tools = registry.native_tool_definitions();
+    let run_bash = tools.iter().find(|tool| tool.name == "run_bash").unwrap();
+    assert!(!run_bash.description.contains("interval_ms"));
+    assert!(!run_bash.description.contains("\"until\":"));
+    assert!(run_bash.description.contains(
+        r#""cmd":"sed -i 's/3.0/3.1/' /tmp/demo/version.txt && rm /tmp/demo/config.old""#
+    ));
+    assert!(run_bash
+        .description
+        .contains(r#""edit":["/tmp/demo/version.txt","/tmp/demo/config.old"]"#));
+    assert!(run_bash
+        .description
+        .contains(r#""cmd":"cd /tmp/demo && python3 -c"#));
+    assert!(run_bash
+        .description
+        .contains(r#""edit":["/tmp/demo/config.ini","/tmp/demo/app.conf","/tmp/demo/endpoints.list","/tmp/demo/endpoints.list.tmp"]"#));
+    assert!(!run_bash.description.contains(r#"{"run_bash":"#));
+}
+
+#[test]
+fn timer_tools_render_individual_examples_in_every_protocol() {
+    let registry =
+        CapabilityRegistry::builtin_for_host(CapabilityHostProfile::with_local_command_execution());
+    let catalog = registry.tool_catalog_value();
+    let tools = ["timer_after", "timer_every", "timer_on", "timer_cancel"];
+    for tool in tools {
+        assert!(registry.contains_tool(tool), "missing {tool}");
+        let example = &catalog[tool]["example"];
+        assert_eq!(example.as_object().unwrap().len(), 1, "{tool}");
+        let arguments = &example[tool];
+        registry.validate_action_input(tool, arguments).unwrap();
+        assert!(
+            !arguments
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|value| value.as_str() == Some("")),
+            "{tool} example must not carry empty-string placeholders"
+        );
+    }
+    assert!(
+        !registry.contains_tool("timer"),
+        "old combined tool must disappear"
+    );
+
+    assert!(catalog["timer_after"]["required_any"].as_array().is_some());
+    assert!(catalog["timer_after"]["example"]["timer_after"]
+        .get("delay_ms")
+        .is_some());
+    for field in ["op", "mode", "trigger", "after_ms"] {
+        assert!(
+            catalog["timer_after"]["input_schema"]["properties"]
+                .get(field)
+                .is_none(),
+            "timer_after must not expose {field}"
+        );
+    }
+    for field in ["op", "mode", "after_ms", "at", "trigger"] {
+        assert!(
+            catalog["timer_every"]["input_schema"]["properties"]
+                .get(field)
+                .is_none(),
+            "timer_every must not expose {field}"
+        );
+    }
+    for field in ["op", "mode", "after_ms", "at", "interval_ms"] {
+        assert!(
+            catalog["timer_on"]["input_schema"]["properties"]
+                .get(field)
+                .is_none(),
+            "timer_on must not expose {field}"
+        );
+    }
+
+    for tool in tools {
+        let markdown = registry.render_tool_catalog_markdown();
+        let section = markdown
+            .split(&format!("#### `{tool}`"))
+            .nth(1)
+            .unwrap()
+            .split("\n#### `")
+            .next()
+            .unwrap();
+        let rendered: Vec<Value> = section
+            .lines()
+            .filter(|line| line.starts_with(&format!("`{{\"{tool}\":")))
+            .map(|line| serde_json::from_str(line.trim_matches('`')).unwrap())
+            .collect();
+        assert_eq!(rendered.len(), 1, "{tool}: {section}");
+        assert_eq!(&rendered[0], &catalog[tool]["example"]);
+
+        let xml = registry.render_tool_catalog_markdown_for_protocol("XML");
+        let section = xml
+            .split(&format!("#### `{tool}`"))
+            .nth(1)
+            .unwrap()
+            .split("\n#### `")
+            .next()
+            .unwrap();
+        assert!(
+            section.contains(&format!("`<{tool}>")),
+            "{tool} XML synopsis: {section}"
+        );
+
+        let definitions = registry.native_tool_definitions();
+        let definition = definitions
+            .iter()
+            .find(|definition| definition.name == tool)
+            .unwrap();
+        let example: Value = definition
+            .description
+            .split("Valid argument examples:\n")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            example.get(tool).is_none(),
+            "{tool} native example must omit the tool-name wrapper"
+        );
+        assert_eq!(&example, &catalog[tool]["example"][tool]);
+    }
 }
 
 #[cfg(unix)]
@@ -820,7 +1043,7 @@ fn capmgr_can_list_and_load_skill_content() {
     assert!(loaded_tool.contains("manual:"));
     assert!(loaded_tool.contains("#### `run_bash`"));
     assert!(loaded_tool.contains("**Options**"));
-    assert!(loaded_tool.contains(r#"{"run_bash":{"loop_cmd":"test -f /tmp/done.flag","interval_ms":2000,"loop_timeout_ms":60000}}"#));
+    assert!(!loaded_tool.contains("interval_ms"));
     assert!(!loaded_tool.contains("read_back_command"));
     assert!(!loaded_tool.contains("large_readback"));
     assert!(!loaded_tool.contains("expect_timeout_ms"));
@@ -1134,6 +1357,46 @@ example_json: |
 }
 
 #[test]
+fn overlay_manifest_rejects_malformed_example_arrays() {
+    for (label, example) in [
+        (
+            "non_object_element",
+            r#"[{"badexample": {"path": "x"}}, "not-an-object"]"#,
+        ),
+        ("empty_array", "[]"),
+        ("scalar_payload", r#""just-a-string""#),
+    ] {
+        let dir = temp_capability_dir(&format!("bad_example_{label}"));
+        let tools_dir = dir.join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        fs::write(
+            tools_dir.join("badexample.yaml"),
+            format!(
+                r#"kind: tool
+id: badexample
+binding_type: builtin
+binding_name: readfile
+summary: Example payloads must stay machine-checkable.
+description: |
+  Should not load.
+input_properties:
+  path: string
+example_json: |
+  {example}
+"#
+            ),
+        )
+        .unwrap();
+
+        let err = CapabilityRegistry::builtin_with_overlay_dir(&dir).unwrap_err();
+        assert!(
+            err.contains("badexample:example_must_be_object"),
+            "{label}: {err}"
+        );
+    }
+}
+
+#[test]
 fn native_tool_schemas_use_gateway_compatible_single_value_enums() {
     let registry =
         CapabilityRegistry::builtin_for_host(CapabilityHostProfile::with_local_command_execution());
@@ -1226,9 +1489,21 @@ fn native_schema_generation_synthesizes_required_any_without_decoration() {
     assert_eq!(
         run_bash.input_schema["allOf"],
         serde_json::json!([
-            {"anyOf": [{"required": ["cmd"]}, {"required": ["loop_cmd"]}]}
+            {"anyOf": [
+                {"required": ["cmd"]},
+                {"required": ["command"]}
+            ]}
         ]),
-        "cmd/loop_cmd exclusivity must survive via the synthesized x-required-any rule"
+        "cmd/command exclusivity must survive via the synthesized x-required-any rule"
+    );
+    assert!(
+        !run_bash.input_schema.to_string().contains("interval_ms"),
+        "{}",
+        run_bash.input_schema
+    );
+    assert!(
+        run_bash.input_schema["properties"].get("command").is_some(),
+        "the command alias must be visible in the native schema"
     );
 
     let compact = tools
@@ -1288,9 +1563,11 @@ fn builtin_native_schemas_preserve_runtime_constraints_and_argument_examples() {
     assert!(run_bash.input_schema.get("oneOf").is_none());
     assert!(run_bash.input_schema.get("allOf").is_some());
     assert_eq!(
-        run_bash.input_schema["properties"]["interval_ms"]["minimum"],
+        run_bash.input_schema["properties"]["timeout_ms"]["minimum"],
         1
     );
+    assert!(run_bash.input_schema["properties"].get("repeat").is_none());
+    assert!(run_bash.input_schema["properties"].get("until").is_none());
 
     let compact = tools
         .iter()

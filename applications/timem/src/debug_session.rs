@@ -23,6 +23,12 @@ const LLM_TTFT_BOUNDARIES_MS: [u64; 7] = [50, 100, 200, 400, 800, 1600, 3200];
 const LLM_TTFT_LABELS: [&str; 8] = [
     "50 ms", "100 ms", "200 ms", "400 ms", "800 ms", "1.6 s", "3.2 s", "3.2 s+",
 ];
+/// Endpoint output throughput uses completion tokens over total model request
+/// latency, matching the Session Insights telemetry definition.
+const LLM_TOKEN_SPEED_BOUNDARIES_TPS: [u64; 7] = [5, 10, 20, 40, 80, 160, 320];
+const LLM_TOKEN_SPEED_LABELS: [&str; 8] = [
+    "5 t/s", "10 t/s", "20 t/s", "40 t/s", "80 t/s", "160 t/s", "320 t/s", "320+ t/s",
+];
 /// Newest-first response retention. Fifty entries keep a full debugging
 /// session available in one file while still bounding the dump size.
 const MAX_LLM_RESPONSE_DUMP_ENTRIES: usize = 50;
@@ -37,9 +43,20 @@ window.__timemStatsSchedule=()=>{
   if(document.hidden)return;
   window.__timemStatsRefresh=setTimeout(refresh,__REFRESH_MS__);
 };
+function currentStatsVersion(){
+  const main=document.querySelector('main.shell');
+  return main?main.dataset.statsVersion||'':null;
+}
 async function refresh(){
   if(document.hidden){window.__timemStatsSchedule();return;}
   try{
+    const params=new URLSearchParams(location.search);
+    params.delete('path');params.delete('download');
+    const probe=await fetch('/api/debug/stats-version?'+params.toString(),{cache:'no-store'});
+    if(probe.ok){
+      const data=await probe.json();
+      if(String(data.version)===String(currentStatsVersion())){window.__timemStatsSchedule();return;}
+    }
     const res=await fetch(location.href,{cache:'no-store'});
     if(res.ok){
       const doc=new DOMParser().parseFromString(await res.text(),'text/html');
@@ -82,6 +99,7 @@ struct PersistedEndpoint {
     action_cpu_unavailable: u64,
     llm_latency_ms: Vec<u64>,
     llm_ttft_ms: Vec<u64>,
+    llm_token_speed_tps: Vec<u64>,
     length_finish_response_bytes: Vec<u64>,
     tools_per_response: Vec<u64>,
     repairs: BTreeMap<String, u64>,
@@ -89,6 +107,7 @@ struct PersistedEndpoint {
     prompt_tokens: u64,
     cached_tokens: u64,
     cache_created_tokens: u64,
+    completion_tokens: u64,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Default)]
@@ -114,6 +133,10 @@ pub(crate) struct DebugStore {
     sessions: Mutex<BTreeMap<String, SessionDebug>>,
     file_render_lock: Mutex<()>,
     persistence_path: Option<std::path::PathBuf>,
+    /// Bumped every time the statistics page file is re-rendered, so the
+    /// page's refresh probe can skip the full-document fetch when nothing
+    /// changed. Never persisted: a process restart starts at 1.
+    stats_version: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug)]
@@ -183,6 +206,7 @@ struct EndpointDebug {
     action_cpu_unavailable: u64,
     llm_latency_ms: VecDeque<u64>,
     llm_ttft_ms: VecDeque<u64>,
+    llm_token_speed_tps: VecDeque<u64>,
     length_finish_response_bytes: VecDeque<u64>,
     tools_per_response: [u64; 11],
     repairs: BTreeMap<String, u64>,
@@ -190,6 +214,14 @@ struct EndpointDebug {
     prompt_tokens: u64,
     cached_tokens: u64,
     cache_created_tokens: u64,
+    completion_tokens: u64,
+}
+
+#[derive(Debug)]
+struct PendingLlmTiming {
+    endpoint_key: EndpointKey,
+    round: u32,
+    latency_ms: u64,
 }
 
 const MAX_METRIC_SAMPLES: usize = 2_000;
@@ -210,6 +242,7 @@ struct SessionDebug {
     updated_at_ms: u128,
     active_endpoint_by_worker: BTreeMap<String, EndpointKey>,
     in_flight_by_worker: BTreeMap<String, EndpointKey>,
+    pending_llm_timing_by_worker: BTreeMap<String, PendingLlmTiming>,
     latest_request_sequence_by_worker: BTreeMap<String, u64>,
     endpoints: BTreeMap<EndpointKey, EndpointDebug>,
 }
@@ -290,6 +323,7 @@ impl DebugStore {
             sessions: Mutex::new(BTreeMap::new()),
             file_render_lock: Mutex::new(()),
             persistence_path: None,
+            stats_version: std::sync::atomic::AtomicU64::new(1),
         };
         if let Some(path) = persistence_path.as_ref() {
             store.load_persisted(path);
@@ -340,6 +374,9 @@ impl DebugStore {
                                             action_cpu_unavailable: endpoint.action_cpu_unavailable,
                                             llm_latency_ms: endpoint.llm_latency_ms.into(),
                                             llm_ttft_ms: endpoint.llm_ttft_ms.into(),
+                                            llm_token_speed_tps: endpoint
+                                                .llm_token_speed_tps
+                                                .into(),
                                             length_finish_response_bytes: endpoint
                                                 .length_finish_response_bytes
                                                 .into(),
@@ -350,6 +387,7 @@ impl DebugStore {
                                             prompt_tokens: endpoint.prompt_tokens,
                                             cached_tokens: endpoint.cached_tokens,
                                             cache_created_tokens: endpoint.cache_created_tokens,
+                                            completion_tokens: endpoint.completion_tokens,
                                         },
                                     )
                                 })
@@ -408,6 +446,11 @@ impl DebugStore {
                                                 .iter()
                                                 .copied()
                                                 .collect(),
+                                            llm_token_speed_tps: endpoint
+                                                .llm_token_speed_tps
+                                                .iter()
+                                                .copied()
+                                                .collect(),
                                             length_finish_response_bytes: endpoint
                                                 .length_finish_response_bytes
                                                 .iter()
@@ -422,6 +465,7 @@ impl DebugStore {
                                             prompt_tokens: endpoint.prompt_tokens,
                                             cached_tokens: endpoint.cached_tokens,
                                             cache_created_tokens: endpoint.cache_created_tokens,
+                                            completion_tokens: endpoint.completion_tokens,
                                         },
                                     )
                                 })
@@ -439,6 +483,15 @@ impl DebugStore {
             let _ = fs::create_dir_all(parent);
         }
         let _ = atomic_private_write(path, text.as_bytes());
+    }
+
+    /// Current revision of the rendered statistics page. The page's refresh
+    /// probe compares this against the version embedded in its
+    /// `data-stats-version` attribute and skips the full-document fetch when
+    /// both agree. Never persisted: a process restart starts at 1.
+    pub(crate) fn stats_version(&self) -> u64 {
+        self.stats_version
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Clears cumulative statistics for one session (reset button).
@@ -531,6 +584,7 @@ impl DebugStore {
                 let endpoint = stats.endpoints.entry(previous).or_default();
                 endpoint.failures = endpoint.failures.saturating_add(1);
             }
+            stats.pending_llm_timing_by_worker.remove(worker_id);
             let endpoint_key = stats
                 .active_endpoint_by_worker
                 .get(worker_id)
@@ -630,7 +684,17 @@ impl DebugStore {
                 tool_calls: tool_calls.to_vec(),
             });
             stats.responses.truncate(MAX_LLM_RESPONSE_DUMP_ENTRIES);
-            let endpoint = endpoint_for_worker(stats, worker_id);
+            // ModelRequestCompleted arrives before ModelResponse. Pair them by
+            // worker and round so stale timing cannot be attributed to another
+            // response.
+            let pending_timing = stats.pending_llm_timing_by_worker.remove(worker_id);
+            let endpoint_key = pending_timing
+                .as_ref()
+                .filter(|timing| timing.round == round)
+                .map(|timing| timing.endpoint_key.clone())
+                .or_else(|| stats.active_endpoint_by_worker.get(worker_id).cloned())
+                .unwrap_or_else(EndpointKey::pending);
+            let endpoint = stats.endpoints.entry(endpoint_key).or_default();
             endpoint.prompt_tokens = endpoint
                 .prompt_tokens
                 .saturating_add(u64::from(usage.prompt_tokens));
@@ -640,6 +704,19 @@ impl DebugStore {
             endpoint.cache_created_tokens = endpoint
                 .cache_created_tokens
                 .saturating_add(u64::from(usage.cache_created_tokens));
+            endpoint.completion_tokens = endpoint
+                .completion_tokens
+                .saturating_add(u64::from(usage.completion_tokens));
+            if let Some(timing) = pending_timing.filter(|timing| {
+                timing.round == round && timing.latency_ms > 0 && usage.completion_tokens > 0
+            }) {
+                // Keep the Session Insights definition: completion tokens over
+                // total model request latency.
+                let tokens_per_second =
+                    u64::from(usage.completion_tokens).saturating_mul(1_000) / timing.latency_ms;
+                endpoint.llm_token_speed_tps.push_back(tokens_per_second);
+                endpoint.llm_token_speed_tps.truncate(MAX_METRIC_SAMPLES);
+            }
             if truncated {
                 endpoint
                     .length_finish_response_bytes
@@ -659,23 +736,30 @@ impl DebugStore {
         &self,
         session_id: &str,
         worker_id: &str,
+        round: u32,
         latency: Duration,
         ttft: Option<Duration>,
     ) -> Result<(), String> {
         self.update(session_id, |stats| {
             if let Some(endpoint_key) = take_in_flight_endpoint(stats, worker_id) {
-                let endpoint = stats.endpoints.entry(endpoint_key).or_default();
+                let latency_ms = latency.as_millis().min(u64::MAX as u128) as u64;
+                let ttft_ms = ttft.map(|value| value.as_millis().min(u64::MAX as u128) as u64);
+                let endpoint = stats.endpoints.entry(endpoint_key.clone()).or_default();
                 endpoint.successes = endpoint.successes.saturating_add(1);
-                endpoint
-                    .llm_latency_ms
-                    .push_back(latency.as_millis().min(u64::MAX as u128) as u64);
+                endpoint.llm_latency_ms.push_back(latency_ms);
                 endpoint.llm_latency_ms.truncate(MAX_METRIC_SAMPLES);
-                if let Some(ttft) = ttft {
-                    endpoint
-                        .llm_ttft_ms
-                        .push_back(ttft.as_millis().min(u64::MAX as u128) as u64);
+                if let Some(ttft_ms) = ttft_ms {
+                    endpoint.llm_ttft_ms.push_back(ttft_ms);
                     endpoint.llm_ttft_ms.truncate(MAX_METRIC_SAMPLES);
                 }
+                stats.pending_llm_timing_by_worker.insert(
+                    worker_id.to_string(),
+                    PendingLlmTiming {
+                        endpoint_key,
+                        round,
+                        latency_ms,
+                    },
+                );
             }
         })
     }
@@ -690,6 +774,7 @@ impl DebugStore {
                 let endpoint = stats.endpoints.entry(endpoint_key).or_default();
                 endpoint.failures = endpoint.failures.saturating_add(1);
             }
+            stats.pending_llm_timing_by_worker.remove(worker_id);
         })
     }
 
@@ -795,6 +880,13 @@ impl DebugStore {
             .lock()
             .map_err(|_| "debug_file_render_lock_poisoned".to_string())?;
         let dir = self.root.path().join(safe_session_component(session_id)?);
+        // Every re-render is a new version: the page's refresh probe compares
+        // this value against the one embedded in the served document, so a
+        // quiet page never re-fetches the full document.
+        let stats_version = self
+            .stats_version
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         let body = {
             let sessions = self
                 .sessions
@@ -803,7 +895,7 @@ impl DebugStore {
             let stats = sessions
                 .get(session_id)
                 .ok_or_else(|| "debug_session_not_found".to_string())?;
-            render_statistics_html(session_id, stats)
+            render_statistics_html(session_id, stats, stats_version)
         };
         atomic_private_write(&dir.join("statistics.html"), body.as_bytes())?;
         self.save_persisted();
@@ -1128,7 +1220,7 @@ fn render_llm_response_dump(
     out
 }
 
-fn render_statistics_html(session_id: &str, stats: &SessionDebug) -> String {
+fn render_statistics_html(session_id: &str, stats: &SessionDebug, stats_version: u64) -> String {
     let total_requests = stats
         .endpoints
         .values()
@@ -1155,7 +1247,9 @@ fn render_statistics_html(session_id: &str, stats: &SessionDebug) -> String {
     out.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
     out.push_str("<title>Timem Session Statistics</title><style>");
     out.push_str(STATISTICS_CSS);
-    out.push_str("</style></head><body><main class=\"shell\">");
+    out.push_str(&format!(
+        "</style></head><body><main class=\"shell\" data-stats-version=\"{stats_version}\">"
+    ));
     out.push_str("<header class=\"page-head\"><div><p class=\"eyebrow\">TIMEM DEBUG TELEMETRY</p><h1>Session Statistics</h1><p class=\"subtitle\">");
     html_text(&mut out, session_id);
     out.push_str(
@@ -1309,6 +1403,7 @@ fn render_endpoint_panel(
         "KVC create",
         &format_tokens(endpoint.cache_created_tokens),
     );
+    mini_kpi(out, "Output", &format_tokens(endpoint.completion_tokens));
     out.push_str("</div>");
     let length_finish: Vec<u64> = endpoint
         .length_finish_response_bytes
@@ -1427,6 +1522,16 @@ fn render_endpoint_panel(
     out.push_str("<div class=\"mini-kpis\">");
     mini_kpi(
         out,
+        "TTFT Min",
+        &ttft_values
+            .iter()
+            .copied()
+            .min()
+            .map(format_duration_ms)
+            .unwrap_or_else(|| "n/a".to_string()),
+    );
+    mini_kpi(
+        out,
         "TTFT Mean",
         &format_mean_ms(ttft_total_ms, ttft_values.len()),
     );
@@ -1445,6 +1550,38 @@ fn render_endpoint_panel(
     render_horizontal_histogram(out, &ttft_counts, |bucket| {
         LLM_TTFT_LABELS[bucket].to_string()
     });
+    let token_speed_values: Vec<u64> = endpoint.llm_token_speed_tps.iter().copied().collect();
+    let token_speed_total: u64 = token_speed_values.iter().copied().sum();
+    let token_speed_counts = token_speed_histogram(&token_speed_values);
+    out.push_str("<div class=\"mini-kpis\">");
+    mini_kpi(
+        out,
+        "Speed Mean",
+        &format_mean_tps(token_speed_total, token_speed_values.len()),
+    );
+    mini_kpi(
+        out,
+        "Speed Max",
+        &token_speed_values
+            .iter()
+            .copied()
+            .max()
+            .map(format_tps)
+            .unwrap_or_else(|| "n/a".to_string()),
+    );
+    mini_kpi(out, "Speed Samples", &token_speed_values.len().to_string());
+    mini_kpi(
+        out,
+        "Output tokens",
+        &format_tokens(endpoint.completion_tokens),
+    );
+    out.push_str("</div>");
+    render_horizontal_histogram(out, &token_speed_counts, |bucket| {
+        LLM_TOKEN_SPEED_LABELS[bucket].to_string()
+    });
+    out.push_str(
+        "<p class=\"footnote\">Token speed = completion tokens / model request latency.</p>",
+    );
     out.push_str("</article></div><div class=\"metric-pair lower\"><article class=\"panel metric-panel\"><div class=\"section-head compact\"><div><p class=\"eyebrow\">PROTOCOL QUALITY</p><h3>Repair error categories</h3></div></div>");
     render_named_bars(out, &endpoint.repairs);
     if endpoint.runtime_root_repair_help > 0 {
@@ -1530,6 +1667,15 @@ fn ttft_histogram(values: &[u64]) -> Vec<u64> {
     counts
 }
 
+fn token_speed_histogram(values: &[u64]) -> Vec<u64> {
+    let mut counts = vec![0_u64; LLM_TOKEN_SPEED_LABELS.len()];
+    for value in values {
+        let index = LLM_TOKEN_SPEED_BOUNDARIES_TPS.partition_point(|boundary| value > boundary);
+        counts[index] = counts[index].saturating_add(1);
+    }
+    counts
+}
+
 fn summary_card(out: &mut String, label: &str, value: String, note: &str) {
     out.push_str("<article class=\"summary-card\"><p>");
     html_text(out, label);
@@ -1590,6 +1736,10 @@ fn kvc_hit_rate(cached_tokens: u64, prompt_tokens: u64) -> String {
 
 fn format_tokens(tokens: u64) -> String {
     tokens.to_string()
+}
+
+fn format_tps(tokens_per_second: u64) -> String {
+    format!("{tokens_per_second} t/s")
 }
 
 fn endpoint_dom_id(key: &EndpointKey) -> String {
@@ -1725,6 +1875,14 @@ fn format_mean_ms(total: u64, count: usize) -> String {
     }
 }
 
+fn format_mean_tps(total: u64, count: usize) -> String {
+    if count == 0 {
+        "n/a".to_string()
+    } else {
+        format_tps(total / count as u64)
+    }
+}
+
 fn safe_session_component(session_id: &str) -> Result<&str, String> {
     if !session_id.is_empty()
         && session_id
@@ -1856,9 +2014,9 @@ const PROMPT_DUMP_CSS: &str = r#"
 
 const STATISTICS_CSS: &str = r#"
 :root{color-scheme:light dark;--bg:#f3f6fa;--panel:#fff;--panel-2:#f8fafc;--text:#172033;--muted:#667085;--line:#dfe5ec;--blue:#2563eb;--green:#16845b;--red:#c33b4a;--shadow:0 10px 30px rgba(27,39,58,.07)}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.shell{width:min(1480px,calc(100% - 40px));margin:0 auto;padding:34px 0 52px}.page-head,.section-head,.endpoint-title{display:flex;align-items:flex-start;justify-content:space-between;gap:24px}.page-head{margin-bottom:24px}h1,h2,h3,p{margin:0}h1{font-size:30px;letter-spacing:-.03em}h2{font-size:20px}h3{font-size:17px}.subtitle,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}.subtitle{margin-top:5px;color:var(--muted)}.eyebrow{color:var(--blue);font-size:11px;font-weight:750;letter-spacing:.13em;margin-bottom:6px}.freshness{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px;padding-top:8px}.live-dot{width:8px;height:8px;border-radius:50%;background:#20b26b;box-shadow:0 0 0 4px rgba(32,178,107,.12)}.summary-grid,.endpoint-kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-bottom:18px}.summary-card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}.summary-card{padding:16px 18px}.summary-card p,.summary-card span{color:var(--muted);font-size:12px}.summary-card strong{display:block;font-size:24px;line-height:1.2;margin:5px 0 2px}.panel{padding:20px}.overview{margin-bottom:18px}.section-head{align-items:center;margin-bottom:16px}.section-head.compact{margin-bottom:14px}.time-range{color:var(--muted);font-size:12px}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:9px}table{width:100%;border-collapse:collapse}th,td{padding:11px 13px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}th:first-child,th:nth-child(2),th:nth-child(3),td:first-child,td:nth-child(2),td:nth-child(3){text-align:left}th{background:var(--panel-2);color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}tbody tr:last-child td{border-bottom:0}.strong{font-weight:700}.gateway{max-width:440px;overflow:hidden;text-overflow:ellipsis}.success{color:var(--green);font-weight:700}.failure{color:var(--red);font-weight:700}.badge{display:inline-flex;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:750;text-transform:uppercase;letter-spacing:.04em}.badge-native{background:#e7f7ef;color:#08764d}.badge-inline{background:#fff2d8;color:#955500}.badge-pending{background:#eef1f5;color:#667085}.tabs{display:flex;gap:8px;overflow:auto;padding:2px 0 12px}.tabs button{appearance:none;border:1px solid var(--line);background:var(--panel);color:var(--muted);border-radius:9px;padding:9px 13px;font:inherit;font-weight:650;cursor:pointer;white-space:nowrap}.tabs button span{font-size:10px;text-transform:uppercase;margin-left:5px}.tabs button[aria-selected=true]{background:var(--text);border-color:var(--text);color:var(--panel)}.endpoint-panel{display:none}.endpoint-panel.active{display:block}.endpoint-title{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px;margin-bottom:12px}.endpoint-title .mono{color:var(--muted);margin-top:4px;overflow-wrap:anywhere}.endpoint-kpis{grid-template-columns:repeat(5,minmax(0,1fr))}.kvc-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0 0 12px}.kvc-strip>div{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:10px 12px}.kvc-strip span{display:block;color:var(--muted);font-size:10px;text-transform:uppercase}.kvc-strip strong{display:block;margin-top:3px}.profile-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:11px;overflow:hidden;margin:0 0 12px}.profile-grid>div{background:var(--panel);padding:12px 14px;min-width:0}.profile-grid dt{color:var(--muted);font-size:11px;margin-bottom:3px}.profile-grid dd{margin:0;font-weight:650;overflow-wrap:anywhere}.metric-pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.metric-pair.lower{margin-top:12px}.metric-panel{min-width:0}.mini-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:16px}.mini-kpis div{background:var(--panel-2);border-radius:8px;padding:9px 10px}.mini-kpis span{display:block;color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.04em}.mini-kpis strong{display:block;margin-top:3px}.bar-chart{display:grid;gap:8px}.bar-row{display:grid;grid-template-columns:minmax(72px,130px) 1fr 38px;gap:9px;align-items:center}.bar-label{color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.bar-track{height:9px;background:var(--panel-2);border-radius:99px;overflow:hidden}.bar-track i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#4b83ec,#2563eb)}.bar-track.repair i{background:linear-gradient(90deg,#f09a4b,#d45b37)}.bar-row strong{text-align:right;font-size:11px}.empty-chart,.empty-state{padding:24px;text-align:center;color:var(--muted);background:var(--panel-2);border-radius:9px}.success-empty{color:var(--green)}.footnote,footer{color:var(--muted);font-size:11px}.footnote{margin-top:12px}footer{text-align:center;padding:24px 10px 0}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.shell{width:min(1480px,calc(100% - 40px));margin:0 auto;padding:34px 0 52px}.page-head,.section-head,.endpoint-title{display:flex;align-items:flex-start;justify-content:space-between;gap:24px}.page-head{margin-bottom:24px}h1,h2,h3,p{margin:0}h1{font-size:30px;letter-spacing:-.03em}h2{font-size:20px}h3{font-size:17px}.subtitle,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}.subtitle{margin-top:5px;color:var(--muted)}.eyebrow{color:var(--blue);font-size:11px;font-weight:750;letter-spacing:.13em;margin-bottom:6px}.freshness{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px;padding-top:8px}.live-dot{width:8px;height:8px;border-radius:50%;background:#20b26b;box-shadow:0 0 0 4px rgba(32,178,107,.12)}.summary-grid,.endpoint-kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-bottom:18px}.summary-card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}.summary-card{padding:16px 18px}.summary-card p,.summary-card span{color:var(--muted);font-size:12px}.summary-card strong{display:block;font-size:24px;line-height:1.2;margin:5px 0 2px}.panel{padding:20px}.overview{margin-bottom:18px}.section-head{align-items:center;margin-bottom:16px}.section-head.compact{margin-bottom:14px}.time-range{color:var(--muted);font-size:12px}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:9px}table{width:100%;border-collapse:collapse}th,td{padding:11px 13px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}th:first-child,th:nth-child(2),th:nth-child(3),td:first-child,td:nth-child(2),td:nth-child(3){text-align:left}th{background:var(--panel-2);color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}tbody tr:last-child td{border-bottom:0}.strong{font-weight:700}.gateway{max-width:440px;overflow:hidden;text-overflow:ellipsis}.success{color:var(--green);font-weight:700}.failure{color:var(--red);font-weight:700}.badge{display:inline-flex;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:750;text-transform:uppercase;letter-spacing:.04em}.badge-native{background:#e7f7ef;color:#08764d}.badge-inline{background:#fff2d8;color:#955500}.badge-pending{background:#eef1f5;color:#667085}.tabs{display:flex;gap:8px;overflow:auto;padding:2px 0 12px}.tabs button{appearance:none;border:1px solid var(--line);background:var(--panel);color:var(--muted);border-radius:9px;padding:9px 13px;font:inherit;font-weight:650;cursor:pointer;white-space:nowrap}.tabs button span{font-size:10px;text-transform:uppercase;margin-left:5px}.tabs button[aria-selected=true]{background:var(--text);border-color:var(--text);color:var(--panel)}.endpoint-panel{display:none}.endpoint-panel.active{display:block}.endpoint-title{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px;margin-bottom:12px}.endpoint-title .mono{color:var(--muted);margin-top:4px;overflow-wrap:anywhere}.endpoint-kpis{grid-template-columns:repeat(5,minmax(0,1fr))}.kvc-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:0 0 12px}.kvc-strip>div{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:10px 12px}.kvc-strip span{display:block;color:var(--muted);font-size:10px;text-transform:uppercase}.kvc-strip strong{display:block;margin-top:3px}.profile-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:11px;overflow:hidden;margin:0 0 12px}.profile-grid>div{background:var(--panel);padding:12px 14px;min-width:0}.profile-grid dt{color:var(--muted);font-size:11px;margin-bottom:3px}.profile-grid dd{margin:0;font-weight:650;overflow-wrap:anywhere}.metric-pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}.metric-pair.lower{margin-top:12px}.metric-panel{min-width:0}.mini-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:16px}.mini-kpis div{background:var(--panel-2);border-radius:8px;padding:9px 10px}.mini-kpis span{display:block;color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.04em}.mini-kpis strong{display:block;margin-top:3px}.bar-chart{display:grid;gap:8px}.bar-row{display:grid;grid-template-columns:minmax(72px,130px) 1fr 38px;gap:9px;align-items:center}.bar-label{color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.bar-track{height:9px;background:var(--panel-2);border-radius:99px;overflow:hidden}.bar-track i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#4b83ec,#2563eb)}.bar-track.repair i{background:linear-gradient(90deg,#f09a4b,#d45b37)}.bar-row strong{text-align:right;font-size:11px}.empty-chart,.empty-state{padding:24px;text-align:center;color:var(--muted);background:var(--panel-2);border-radius:9px}.success-empty{color:var(--green)}.footnote,footer{color:var(--muted);font-size:11px}.footnote{margin-top:12px}footer{text-align:center;padding:24px 10px 0}
 @media(max-width:980px){.summary-grid{grid-template-columns:repeat(3,1fr)}.profile-grid{grid-template-columns:repeat(3,1fr)}.metric-pair{grid-template-columns:1fr}}
-@media(max-width:640px){.shell{width:min(100% - 22px,1480px);padding-top:20px}.page-head{display:block}.freshness{margin-top:10px}.summary-grid,.endpoint-kpis{grid-template-columns:repeat(2,1fr)}.profile-grid{grid-template-columns:repeat(2,1fr)}.mini-kpis{grid-template-columns:repeat(2,1fr)}.summary-card strong{font-size:20px}.panel{padding:15px}}
+@media(max-width:640px){.shell{width:min(100% - 22px,1480px);padding-top:20px}.page-head{display:block}.freshness{margin-top:10px}.summary-grid,.endpoint-kpis{grid-template-columns:repeat(2,1fr)}.profile-grid{grid-template-columns:repeat(2,1fr)}.mini-kpis{grid-template-columns:repeat(2,1fr)}.kvc-strip{grid-template-columns:repeat(2,1fr)}.summary-card strong{font-size:20px}.panel{padding:15px}}
 @media(prefers-color-scheme:dark){:root{--bg:#0d1118;--panel:#151b24;--panel-2:#10161f;--text:#edf2f8;--muted:#99a6b7;--line:#2a3442;--blue:#72a4ff;--shadow:none}.badge-native{background:#11392b;color:#7ee2b8}.badge-inline{background:#402f10;color:#f0c36d}}
 "#;
 
@@ -1878,6 +2036,43 @@ mod tests {
         assert!(script.contains("fresh.innerHTML!==current.innerHTML"));
         assert!(script.contains("__timemStatsSchedule"));
         assert!(script.contains(&format!("setTimeout(refresh,{STATISTICS_REFRESH_MS})")));
+        // The probe skips the full-document fetch while the rendered version
+        // is unchanged, and the served document carries it on main.shell.
+        assert!(script.contains("/api/debug/stats-version?"));
+        assert!(script.contains("currentStatsVersion()"));
+        // The probe reads the rendered revision from main.shell's data
+        // attribute through the DOM dataset API.
+        assert!(script.contains("main.dataset.statsVersion"));
+    }
+
+    #[test]
+    fn statistics_version_bumps_on_every_statistics_render() {
+        let _guard = debug_store_test_guard();
+        let store = DebugStore::create().unwrap();
+        let before = store.stats_version();
+        store
+            .record_prompt("session_probe", "worker_probe", 0, "p", None, None)
+            .unwrap();
+        assert!(store.stats_version() > before);
+        store.reset_statistics("session_probe").unwrap();
+        assert!(store.stats_version() > before + 1);
+    }
+
+    #[test]
+    fn statistics_html_embeds_the_rendered_version_on_main_shell() {
+        let guard = debug_store_test_guard();
+        let store =
+            DebugStore::with_root(std::sync::Arc::new(TemporaryDebugRoot::create().unwrap()));
+        store
+            .record_prompt("session_embed", "worker_embed", 0, "p", None, None)
+            .unwrap();
+        let version = store.stats_version();
+        let sessions = store.sessions.lock().unwrap();
+        let stats = sessions.get("session_embed").unwrap();
+        let html = render_statistics_html("session_embed", stats, version);
+        drop(sessions);
+        drop(guard);
+        assert!(html.contains(&format!("data-stats-version=\"{version}\"")));
     }
 
     static DEBUG_STORE_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1982,6 +2177,19 @@ mod tests {
     }
 
     #[test]
+    fn token_speed_histogram_uses_throughput_boundaries() {
+        let values = [
+            0, 5, 6, 10, 11, 20, 21, 40, 41, 80, 81, 160, 161, 320, 321, 999,
+        ];
+
+        assert_eq!(token_speed_histogram(&values), vec![2; 8]);
+        assert_eq!(
+            LLM_TOKEN_SPEED_LABELS,
+            ["5 t/s", "10 t/s", "20 t/s", "40 t/s", "80 t/s", "160 t/s", "320 t/s", "320+ t/s",]
+        );
+    }
+
+    #[test]
     fn llm_latency_histogram_uses_only_the_configured_boundaries() {
         let values = [
             0, 500, 501, 1_000, 1_001, 3_000, 3_001, 5_000, 5_001, 10_000, 10_001, 15_000, 15_001,
@@ -2070,6 +2278,7 @@ mod tests {
             .record_llm_latency(
                 session,
                 "worker_0",
+                1,
                 Duration::from_millis(450),
                 Some(Duration::from_millis(120)),
             )
@@ -2084,6 +2293,7 @@ mod tests {
                         prompt_tokens: 10_000,
                         cached_tokens: 6_000,
                         cache_created_tokens: 2_000,
+                        completion_tokens: 500,
                         ..agent_core::UsageStats::zero()
                     },
                     content: "ok",
@@ -2115,7 +2325,7 @@ mod tests {
             .unwrap();
         store.record_model_failure(session, "worker_0").unwrap();
         store
-            .record_llm_latency(session, "worker_0", Duration::from_millis(999), None)
+            .record_llm_latency(session, "worker_0", 2, Duration::from_millis(999), None)
             .unwrap();
         store.record_model_failure(session, "worker_0").unwrap();
 
@@ -2138,6 +2348,8 @@ mod tests {
             assert_eq!(endpoint.prompt_tokens, 10_000);
             assert_eq!(endpoint.cached_tokens, 6_000);
             assert_eq!(endpoint.cache_created_tokens, 2_000);
+            assert_eq!(endpoint.completion_tokens, 500);
+            assert_eq!(endpoint.llm_token_speed_tps, vec![1_111]);
         }
         let html = fs::read_to_string(store.root().join(session).join("statistics.html")).unwrap();
         for marker in [
@@ -2147,10 +2359,15 @@ mod tests {
             "KVC hit rate",
             "KVC read",
             "KVC create",
+            "Output",
             "Action on-CPU time",
             "LLM API latency",
             "TTFT Mean",
+            "<span>TTFT Min</span><strong>120 ms</strong>",
             "<span>TTFT Samples</span><strong>1</strong>",
+            "<span>Speed Mean</span><strong>1111 t/s</strong>",
+            "<span>Speed Samples</span><strong>1</strong>",
+            "Token speed = completion tokens / model request latency.",
             "<span>Unavailable</span><strong>1</strong>",
             "missing_or_invalid_response_root",
             "unknown_protocol_error",
@@ -2158,6 +2375,96 @@ mod tests {
         ] {
             assert!(html.contains(marker), "missing {marker:?} in {html}");
         }
+        store.cleanup().unwrap();
+    }
+
+    #[test]
+    fn debug_statistics_pairs_token_speed_by_worker_and_round() {
+        let _guard = debug_store_test_guard();
+        let store = DebugStore::create().unwrap();
+        let session = "session_token_speed_pairing";
+        let endpoint_profile = profile(
+            "shared-model",
+            "https://shared.example/v1",
+            agent_core::ToolCallMode::Native,
+        );
+        for worker_id in ["worker_0", "worker_1"] {
+            store
+                .record_interaction_profile(session, worker_id, &endpoint_profile)
+                .unwrap();
+        }
+
+        for (worker_id, round, latency_ms, completion_tokens) in [
+            ("worker_0", 1, 1_000, 100),
+            ("worker_1", 1, 500, 200),
+            ("worker_0", 2, 2_000, 300),
+        ] {
+            store
+                .record_prompt(session, worker_id, round, "prompt", None, None)
+                .unwrap();
+            store
+                .record_llm_latency(
+                    session,
+                    worker_id,
+                    round,
+                    Duration::from_millis(latency_ms),
+                    None,
+                )
+                .unwrap();
+            let usage = agent_core::UsageStats {
+                completion_tokens,
+                ..agent_core::UsageStats::zero()
+            };
+            store
+                .record_llm_response(
+                    session,
+                    worker_id,
+                    round,
+                    DebugLlmResponse {
+                        usage: &usage,
+                        content: "ok",
+                        reasoning: "",
+                        reasoning_truncated: false,
+                        tool_calls: &[],
+                        truncated: false,
+                    },
+                )
+                .unwrap();
+        }
+
+        // A stale timing from another round must never be paired with this
+        // response merely because it arrived for the same worker first.
+        store
+            .record_prompt(session, "worker_1", 3, "prompt", None, None)
+            .unwrap();
+        store
+            .record_llm_latency(session, "worker_1", 3, Duration::from_millis(1_000), None)
+            .unwrap();
+        let mismatched_usage = agent_core::UsageStats {
+            completion_tokens: 999,
+            ..agent_core::UsageStats::zero()
+        };
+        store
+            .record_llm_response(
+                session,
+                "worker_1",
+                4,
+                DebugLlmResponse {
+                    usage: &mismatched_usage,
+                    content: "ok",
+                    reasoning: "",
+                    reasoning_truncated: false,
+                    tool_calls: &[],
+                    truncated: false,
+                },
+            )
+            .unwrap();
+
+        let sessions = store.sessions.lock().unwrap();
+        let endpoint = &sessions[session].endpoints[&EndpointKey::from_profile(&endpoint_profile)];
+        assert_eq!(endpoint.llm_token_speed_tps, vec![100, 400, 150]);
+        assert_eq!(endpoint.completion_tokens, 1_599);
+        drop(sessions);
         store.cleanup().unwrap();
     }
 
@@ -2352,6 +2659,7 @@ mod tests {
                             .record_llm_latency(
                                 session,
                                 &worker_id,
+                                round,
                                 Duration::from_millis(u64::from(round)),
                                 None,
                             )
@@ -2448,7 +2756,7 @@ mod tests {
                 ..EndpointDebug::default()
             },
         );
-        let html = render_statistics_html("session_native", &stats);
+        let html = render_statistics_html("session_native", &stats, 7);
         assert!(html.starts_with("<!doctype html>"));
         assert!(html.contains("Endpoint matrix"));
         assert_eq!(html.matches("role=\"tabpanel\"").count(), 2);
@@ -2480,7 +2788,7 @@ mod tests {
             .record_prompt(session, "worker_0", 1, "prompt", None, None)
             .unwrap();
         store
-            .record_llm_latency(session, "worker_0", Duration::from_millis(125), None)
+            .record_llm_latency(session, "worker_0", 1, Duration::from_millis(125), None)
             .unwrap();
         store
             .record_interaction_profile(
@@ -2528,6 +2836,8 @@ mod tests {
         let native_request = agent_core::ModelInteractionRequest {
             rendered_prompt: "second prompt".to_string(),
             images: Vec::new(),
+            images_delta_id: None,
+            supplement_image_groups: Vec::new(),
             static_tool_count: 1,
             tools: vec![
                 agent_core::ToolDefinition {
@@ -2638,6 +2948,8 @@ mod tests {
         let request = agent_core::ModelInteractionRequest {
             rendered_prompt: "rendered prompt before native messages".to_string(),
             images: Vec::new(),
+            images_delta_id: None,
+            supplement_image_groups: Vec::new(),
             static_tool_count: 0,
             tools: Vec::new(),
             native_exchanges: vec![
@@ -2979,6 +3291,34 @@ mod tests {
             let store =
                 DebugStore::with_root_and_persistence(root.clone(), Some(persistence.clone()));
             store.record_prompt("s", "w", 1, "p", None, None).unwrap();
+            store
+                .record_llm_latency(
+                    "s",
+                    "w",
+                    1,
+                    Duration::from_millis(1_000),
+                    Some(Duration::from_millis(200)),
+                )
+                .unwrap();
+            let usage = agent_core::UsageStats {
+                completion_tokens: 100,
+                ..agent_core::UsageStats::zero()
+            };
+            store
+                .record_llm_response(
+                    "s",
+                    "w",
+                    1,
+                    DebugLlmResponse {
+                        usage: &usage,
+                        content: "ok",
+                        reasoning: "",
+                        reasoning_truncated: false,
+                        tool_calls: &[],
+                        truncated: false,
+                    },
+                )
+                .unwrap();
         }
         {
             let store =
@@ -2989,12 +3329,19 @@ mod tests {
                 html.contains("Requests"),
                 "statistics rendered after reload"
             );
+            assert!(
+                html.contains("Speed Mean"),
+                "persisted token speed is rendered after reload"
+            );
             let sessions = store.sessions.lock().unwrap();
             let stats = sessions.get("s").unwrap();
             assert_eq!(
                 stats.request_sequence, 1,
                 "persisted counters survive rebuild"
             );
+            let endpoint = stats.endpoints.values().next().unwrap();
+            assert_eq!(endpoint.completion_tokens, 100);
+            assert_eq!(endpoint.llm_token_speed_tps, vec![100]);
             drop(sessions);
             store.reset_statistics("s").unwrap();
             let sessions = store.sessions.lock().unwrap();

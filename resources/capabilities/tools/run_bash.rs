@@ -16,9 +16,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(all(test, unix))]
 static SHELL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 const LONG_RUNNING_COMMAND_PROMPT_AFTER: Duration = Duration::from_secs(60);
-/// Default total polling wait budget (loop_timeout_ms) when loop_cmd is present.
-pub(crate) const DEFAULT_LOOP_TIMEOUT_MS: i64 = 60_000;
-
 pub(crate) fn is_local_shell_action(action: &str) -> bool {
     matches!(action, "run_bash" | "run_powershell")
 }
@@ -67,6 +64,7 @@ pub struct ShellJobExitUpdate {
     pub stdout_truncation: Option<StreamCaptureTruncation>,
     pub stderr_truncation: Option<StreamCaptureTruncation>,
     pub output: String,
+    pub edits: Option<crate::file_edits::FileEditsEvidence>,
 }
 
 impl ShellJobExitUpdate {
@@ -212,6 +210,7 @@ struct ManagedShellJob {
     completion_publication: Arc<Mutex<u64>>,
     exit_hooks: Arc<Mutex<ShellJobManagerExitHooks>>,
     process_job: Option<crate::os::ManagedProcessJob>,
+    edits: Option<crate::file_edits::EditContext>,
 }
 
 impl ManagedShellJob {
@@ -262,6 +261,10 @@ impl ManagedShellJob {
             stdout_truncation: finished.stdout_truncation.clone(),
             stderr_truncation: finished.stderr_truncation.clone(),
             output: finished.output.clone(),
+            edits: self
+                .edits
+                .as_ref()
+                .map(|context| context.compute_evidence()),
         }
     }
 
@@ -396,6 +399,7 @@ impl ShellJobManager {
             turn_id,
             "unknown_tool_call",
             false,
+            crate::file_edits::EditContext::default(),
         )
         .text
     }
@@ -408,6 +412,7 @@ impl ShellJobManager {
         turn_id: &str,
         tool_call_id: &str,
         tail_out: bool,
+        edits: crate::file_edits::EditContext,
     ) -> ActionOutcome {
         let clean = command.trim();
         if clean.is_empty() {
@@ -428,6 +433,7 @@ impl ShellJobManager {
             tool_call_id,
             tail_out,
             ShellJobDelivery::Background,
+            (!edits.is_empty()).then_some(edits),
         ) {
             Ok(job) => job,
             Err(error) => {
@@ -500,6 +506,7 @@ impl ShellJobManager {
         tool_call_id: &str,
         tail_out: bool,
         delivery: ShellJobDelivery,
+        edits: Option<crate::file_edits::EditContext>,
     ) -> std::io::Result<Arc<ManagedShellJob>> {
         if self.job_count() >= self.max_jobs {
             return Err(std::io::Error::other(
@@ -581,6 +588,7 @@ impl ShellJobManager {
             completion_publication: Arc::clone(&self.state.completion_publication),
             exit_hooks: Arc::clone(&self.state.exit_hooks),
             process_job,
+            edits,
         });
         let supervised = Arc::clone(&job);
         let supervisor = thread::spawn(move || {
@@ -617,6 +625,7 @@ impl ShellJobManager {
             "unknown_tool_call",
             false,
             runtime,
+            crate::file_edits::EditContext::default(),
         )
         .text
     }
@@ -632,6 +641,7 @@ impl ShellJobManager {
         tool_call_id: &str,
         tail_out: bool,
         runtime: &mut dyn ActionRuntime,
+        edits: crate::file_edits::EditContext,
     ) -> ActionOutcome {
         self.run_with_timeout_structured(
             command,
@@ -642,6 +652,7 @@ impl ShellJobManager {
             tool_call_id,
             tail_out,
             runtime,
+            (!edits.is_empty()).then_some(edits),
         )
         .to_action_outcome(crate::os::local_shell_tool_name())
     }
@@ -657,6 +668,7 @@ impl ShellJobManager {
         tool_call_id: &str,
         tail_out: bool,
         runtime: &mut dyn ActionRuntime,
+        edits: Option<crate::file_edits::EditContext>,
     ) -> BashCommandOutput {
         let clean = command.trim();
         if timeout_ms <= 0 {
@@ -671,12 +683,17 @@ impl ShellJobManager {
             tool_call_id,
             tail_out,
             ShellJobDelivery::Direct,
+            edits,
         ) {
             Ok(job) => job,
             Err(_) => return bash_error(clean, "command_failed"),
         };
         let started = Instant::now();
         let timeout = Duration::from_millis(timeout_ms as u64);
+        // Live preview streaming starts only after the warmup interval, so
+        // commands that finish quickly never flash a transient preview box.
+        let mut preview_tick = Instant::now();
+        let mut preview_streaming = true;
         loop {
             if runtime.should_cancel() {
                 match cancel_or_take_direct_result(&job) {
@@ -736,6 +753,15 @@ impl ShellJobManager {
                 self.remove_job(job.pid);
                 job.join_supervisor();
                 return finished_output(clean, tail_out, &finished);
+            }
+            if preview_streaming && preview_tick.elapsed() >= crate::OUTPUT_PREVIEW_MIN_INTERVAL {
+                preview_tick = Instant::now();
+                if let Some(preview) = running_job_output_preview(&job) {
+                    if !runtime.report_running_output(&preview) {
+                        // Runtime went silent (cap exhausted): stop snapshotting.
+                        preview_streaming = false;
+                    }
+                }
             }
             wait_for_job_change(&job, Duration::from_millis(20));
         }
@@ -1111,6 +1137,35 @@ fn shell_output_snapshot(output: &SharedShellOutput) -> ShellOutputSnapshot {
         })
 }
 
+/// Bounded live tail of a running job's captured output, for interface
+/// projections only (read-only preview boxes). Combines stdout and stderr in
+/// display order; None while nothing has been produced yet.
+fn running_job_output_preview(job: &ManagedShellJob) -> Option<String> {
+    let stdout = shell_output_snapshot(&job.stdout).text;
+    let stderr = shell_output_snapshot(&job.stderr).text;
+    let stdout = stdout.trim_end();
+    let stderr = stderr.trim_end();
+    let mut combined = String::new();
+    if !stdout.is_empty() {
+        combined.push_str(stdout);
+    }
+    if !stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stderr);
+    }
+    if combined.is_empty() {
+        None
+    } else {
+        Some(crate::retain_tail_preview(
+            &combined,
+            crate::TOOL_OUTPUT_PREVIEW_LINES,
+            crate::TOOL_OUTPUT_PREVIEW_BYTES,
+        ))
+    }
+}
+
 fn supervise_shell_job(
     job: Arc<ManagedShellJob>,
     mut child: Child,
@@ -1145,6 +1200,13 @@ fn supervise_shell_job(
             thread::sleep(Duration::from_millis(20));
         }
     }
+    // A tool inside this command (for example `systemd-run --scope` or
+    // `script`) may have moved the terminal's foreground group into the job's
+    // process group. Once the job tree is empty that group is dead, and
+    // terminal Ctrl+C (SIGINT to the foreground group) would be dropped by
+    // the kernel. Hand the foreground back to the host process group; this is
+    // a no-op when stdin is not a terminal or the host already owns it.
+    report_terminal_foreground_restore();
     // Drain threads run concurrently while descendants are alive, preventing
     // pipe backpressure. Join only after kernel ownership reports no members.
     let capture_complete = join_output_drains(stdout_drain, stderr_drain);
@@ -1391,6 +1453,14 @@ fn strip_heredoc_bodies(command: &str) -> String {
             let mut cursor = index + 2;
             let strip_tabs = chars.get(cursor).copied() == Some('-');
             if strip_tabs {
+                cursor += 1;
+            }
+            // POSIX allows blanks between `<<`/`<<-` and the delimiter word;
+            // a newline never starts a delimiter, so only spaces and tabs
+            // are skipped here. Without this, `<< 'EOF'` style heredocs kept
+            // their bodies visible to the background detector and a body
+            // `&` was misrejected as an unmanaged background process.
+            while matches!(chars.get(cursor).copied(), Some(' ') | Some('\t')) {
                 cursor += 1;
             }
             let delimiter_start = cursor;
@@ -1885,29 +1955,17 @@ pub(crate) fn execute_run_bash_action(
     action: &ParsedAction,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
-    let loop_command = action.input_str("loop_cmd");
-    if !loop_command.is_empty() && !action.input_str("cmd").is_empty() {
-        let reason = "The action provided both cmd and loop_cmd. Use cmd for a normal/background command, or loop_cmd with interval_ms for polling.";
-        return ActionExecution::Completed(bash_finished_error_outcome(
-            bash_action_not_executed(None, reason),
-            "InvalidInput",
-            reason,
-        ));
-    }
-    let is_regular_command = loop_command.is_empty();
-    let command_to_run = if is_regular_command {
-        command_from_action(action)
-    } else {
-        loop_command.clone()
+    let regular_command = match regular_command_from_action(action) {
+        Ok(command) => command,
+        Err(reason) => {
+            return ActionExecution::Completed(bash_finished_error_outcome(
+                bash_action_not_executed(None, &reason),
+                "InvalidInput",
+                reason,
+            ));
+        }
     };
-    let interval_ms = action.input_u64("interval_ms");
-    let timeout_ms = if is_regular_command {
-        action.timeout_ms_i64(5000)
-    } else {
-        action
-            .input_i64("loop_timeout_ms")
-            .unwrap_or(DEFAULT_LOOP_TIMEOUT_MS)
-    };
+    let timeout_ms = action.timeout_ms_i64(5_000);
     let session_id = core.current_session_id();
     let turn_id = core.current_action_turn_id();
     let cwd = core.current_prompt_cwd().to_path_buf();
@@ -1918,20 +1976,23 @@ pub(crate) fn execute_run_bash_action(
         .unwrap_or(true);
     let edited_files = action.input_list("edit");
     let tool_call_id = action.call_id.as_str();
+    if !edited_files.is_empty() {
+        // Baselines must exist before the command mutates anything, so the
+        // turn ledger registers here, ahead of execution.
+        core.file_edits_ledger
+            .register(&cwd, &turn_id, &edited_files);
+    }
     execute_run_bash_with_tail(
-        &command_to_run,
+        &regular_command,
         &cwd,
         action.background(),
         timeout_ms,
-        interval_ms,
-        action.input_u64("once_timeout_ms").unwrap_or(5000),
         edited_files,
         core.bash_approval_mode,
         &core.shell_jobs,
         &session_id,
         &turn_id,
         tool_call_id,
-        is_regular_command,
         tail_out,
         runtime,
     )
@@ -1944,13 +2005,10 @@ pub(crate) fn execute_run_bash(
     cwd: &Path,
     background: bool,
     timeout_ms: i64,
-    interval_ms: Option<u64>,
-    once_timeout_ms: u64,
     approval_mode: BashApprovalMode,
     shell_jobs: &ShellJobManager,
     session_id: &str,
     turn_id: &str,
-    is_regular_command: bool,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
     execute_run_bash_with_tail(
@@ -1958,35 +2016,28 @@ pub(crate) fn execute_run_bash(
         cwd,
         background,
         timeout_ms,
-        interval_ms,
-        once_timeout_ms,
         Vec::new(),
         approval_mode,
         shell_jobs,
         session_id,
         turn_id,
         "unknown_tool_call",
-        is_regular_command,
         false,
         runtime,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_run_bash_with_tail(
     command: &str,
     cwd: &Path,
     background: bool,
     timeout_ms: i64,
-    interval_ms: Option<u64>,
-    once_timeout_ms: u64,
     edited_files: Vec<String>,
     approval_mode: BashApprovalMode,
     shell_jobs: &ShellJobManager,
     session_id: &str,
     turn_id: &str,
     tool_call_id: &str,
-    is_regular_command: bool,
     tail_out: bool,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
@@ -2015,7 +2066,7 @@ pub(crate) fn execute_run_bash_with_tail(
             message,
         ));
     }
-    if !background && is_regular_command && timeout_ms <= 0 {
+    if !background && timeout_ms <= 0 {
         let reason =
             "timeout_ms must be a positive integer. Choose a wait budget that matches the command.";
         return ActionExecution::Completed(bash_finished_error_outcome(
@@ -2024,41 +2075,8 @@ pub(crate) fn execute_run_bash_with_tail(
             reason,
         ));
     }
-    if !background && !is_regular_command && timeout_ms <= 0 {
-        let reason = "loop_timeout_ms must be a positive integer. Choose a total polling wait budget that matches the external state you are waiting for.";
-        return ActionExecution::Completed(bash_finished_error_outcome(
-            bash_action_not_executed(Some(command_to_run), reason),
-            "InvalidInput",
-            reason,
-        ));
-    }
-    if !background && is_regular_command && contains_long_local_shell_sleep(command_to_run) {
-        let reason = "The command contains a long sleep in normal mode. Use loop_cmd with interval_ms to poll external status, or background=true for long local work that should continue across turns. If the `sleep N` text is only data inside a script or fixture, put it inside a quoted string or a heredoc (<<'EOF') body and retry.";
-        return ActionExecution::Completed(bash_finished_error_outcome(
-            bash_action_not_executed(Some(command_to_run), reason),
-            "InvalidInput",
-            reason,
-        ));
-    }
-    if background && interval_ms.is_some() {
-        let reason = "Polling mode and background mode cannot be combined. Use loop_cmd with interval_ms for polling, or background=true for a persistent background command.";
-        return ActionExecution::Completed(bash_finished_error_outcome(
-            bash_action_not_executed(Some(command_to_run), reason),
-            "InvalidInput",
-            reason,
-        ));
-    }
-    if interval_ms.is_some() && is_regular_command {
-        let reason = "interval_ms is only valid with loop_cmd. Move the check command to loop_cmd, or remove interval_ms for a normal command.";
-        return ActionExecution::Completed(bash_finished_error_outcome(
-            bash_action_not_executed(Some(command_to_run), reason),
-            "InvalidInput",
-            reason,
-        ));
-    }
-    if interval_ms.is_none() && !is_regular_command {
-        let reason =
-            "loop_cmd needs interval_ms so the runtime knows how often to check the condition.";
+    if !background && contains_long_local_shell_sleep(command_to_run) {
+        let reason = "The command contains a long sleep in normal mode. Use `while` loops with short sleeps that return as soon as the work is done, or background=true for long local work that should continue across turns. If the `sleep N` text is only data inside a script or fixture, put it inside a quoted string or a heredoc (<<'EOF') body and retry.";
         return ActionExecution::Completed(bash_finished_error_outcome(
             bash_action_not_executed(Some(command_to_run), reason),
             "InvalidInput",
@@ -2081,8 +2099,6 @@ pub(crate) fn execute_run_bash_with_tail(
                 command: command_to_run.to_string(),
                 background,
                 timeout_ms,
-                interval_ms,
-                once_timeout_ms,
                 edited_files,
                 session_id: session_id.to_string(),
                 turn_id: turn_id.to_string(),
@@ -2095,6 +2111,40 @@ pub(crate) fn execute_run_bash_with_tail(
             continuation: None,
         });
     }
+    let outcome = execute_run_bash_outcome(
+        command_to_run,
+        cwd,
+        background,
+        timeout_ms,
+        tail_out,
+        &edited_files,
+        shell_jobs,
+        session_id,
+        turn_id,
+        tool_call_id,
+        runtime,
+    );
+    ActionExecution::Completed(outcome)
+}
+
+/// Shared execution path for direct execution and approved execution. The
+/// approval metadata is attached by the approved caller.
+#[allow(clippy::too_many_arguments)]
+fn execute_run_bash_outcome(
+    command_to_run: &str,
+    cwd: &Path,
+    background: bool,
+    timeout_ms: i64,
+    tail_out: bool,
+    edited_files: &[String],
+    shell_jobs: &ShellJobManager,
+    session_id: &str,
+    turn_id: &str,
+    tool_call_id: &str,
+    runtime: &mut dyn ActionRuntime,
+) -> ActionOutcome {
+    let edit_context = crate::file_edits::EditContext::capture(cwd, edited_files);
+    let has_edit_context = !edit_context.is_empty();
     let mut outcome = if background {
         shell_jobs.spawn_background_outcome(
             command_to_run,
@@ -2103,16 +2153,7 @@ pub(crate) fn execute_run_bash_with_tail(
             turn_id,
             tool_call_id,
             tail_out,
-        )
-    } else if let Some(interval_ms) = interval_ms {
-        execute_polling_bash_outcome_with_tail(
-            command_to_run,
-            cwd,
-            interval_ms,
-            timeout_ms,
-            once_timeout_ms,
-            tail_out,
-            runtime,
+            edit_context.clone(),
         )
     } else {
         shell_jobs.run_with_timeout_outcome(
@@ -2124,10 +2165,14 @@ pub(crate) fn execute_run_bash_with_tail(
             tool_call_id,
             tail_out,
             runtime,
+            edit_context.clone(),
         )
     };
-    append_edited_files_note(&mut outcome.text, &edited_files);
-    ActionExecution::Completed(outcome)
+    if !background && has_edit_context {
+        outcome = outcome.with_edits(edit_context.compute_evidence());
+    }
+    append_edited_files_note(&mut outcome.text, edited_files);
+    outcome
 }
 
 fn append_edited_files_note(text: &mut String, edited_files: &[String]) {
@@ -2148,11 +2193,8 @@ pub(crate) fn execute_approved_bash(
     cwd: &Path,
     background: bool,
     timeout_ms: i64,
-    interval_ms: Option<u64>,
-    once_timeout_ms: u64,
     session_id: &str,
     turn_id: &str,
-    is_regular_command: bool,
     request: &ApprovalRequest,
     shell_jobs: &ShellJobManager,
     runtime: &mut dyn ActionRuntime,
@@ -2162,12 +2204,9 @@ pub(crate) fn execute_approved_bash(
         cwd,
         background,
         timeout_ms,
-        interval_ms,
-        once_timeout_ms,
         session_id,
         turn_id,
         "unknown_tool_call",
-        is_regular_command,
         false,
         &[],
         request,
@@ -2176,18 +2215,18 @@ pub(crate) fn execute_approved_bash(
     )
 }
 
+/// Approved execution re-validates the command (the approval dialog showed
+/// exactly this command) and then runs the shared execution path with the
+/// approval evidence attached.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_approved_bash_with_tail(
     command: &str,
     cwd: &Path,
     background: bool,
     timeout_ms: i64,
-    interval_ms: Option<u64>,
-    once_timeout_ms: u64,
     session_id: &str,
     turn_id: &str,
     tool_call_id: &str,
-    _is_regular_command: bool,
     tail_out: bool,
     edited_files: &[String],
     request: &ApprovalRequest,
@@ -2195,56 +2234,36 @@ pub(crate) fn execute_approved_bash_with_tail(
     runtime: &mut dyn ActionRuntime,
 ) -> ActionOutcome {
     let clean = command.trim();
-    if let Err(reason) = validate_local_shell_request(clean) {
-        let message = bash_validation_message(&reason);
-        let outcome = bash_finished_error_outcome(
+    let rejected = |message: &str| {
+        bash_finished_error_outcome(
             bash_action_not_executed(Some(clean), message),
             "InvalidInput",
             message,
-        );
-        return outcome
-            .with_runtime_metadata("approval_id", request.approval_id.clone())
-            .with_runtime_metadata("approval_status", "approved_by_user");
-    }
-    if let Err(reason) = validate_local_shell_lifecycle(clean, background) {
-        let message = bash_validation_message(&reason);
-        let outcome = bash_finished_error_outcome(
-            bash_action_not_executed(Some(clean), message),
-            "InvalidInput",
-            message,
-        );
-        return outcome
-            .with_runtime_metadata("approval_id", request.approval_id.clone())
-            .with_runtime_metadata("approval_status", "approved_by_user");
-    }
-    let mut outcome = if background {
-        shell_jobs.spawn_background_outcome(clean, cwd, session_id, turn_id, tool_call_id, tail_out)
-    } else if let Some(interval_ms) = interval_ms {
-        execute_polling_bash_outcome_with_tail(
-            clean,
-            cwd,
-            interval_ms,
-            timeout_ms,
-            once_timeout_ms,
-            tail_out,
-            runtime,
         )
-    } else {
-        shell_jobs.run_with_timeout_outcome(
-            clean,
-            cwd,
-            timeout_ms,
-            session_id,
-            turn_id,
-            tool_call_id,
-            tail_out,
-            runtime,
-        )
-    };
-    append_edited_files_note(&mut outcome.text, edited_files);
-    outcome
         .with_runtime_metadata("approval_id", request.approval_id.clone())
         .with_runtime_metadata("approval_status", "approved_by_user")
+    };
+    if let Err(reason) = validate_local_shell_request(clean) {
+        return rejected(bash_validation_message(&reason));
+    }
+    if let Err(reason) = validate_local_shell_lifecycle(clean, background) {
+        return rejected(bash_validation_message(&reason));
+    }
+    execute_run_bash_outcome(
+        clean,
+        cwd,
+        background,
+        timeout_ms,
+        tail_out,
+        edited_files,
+        shell_jobs,
+        session_id,
+        turn_id,
+        tool_call_id,
+        runtime,
+    )
+    .with_runtime_metadata("approval_id", request.approval_id.clone())
+    .with_runtime_metadata("approval_status", "approved_by_user")
 }
 
 pub fn execute_one_bash(command: &str, timeout_ms: i64, runtime: &mut dyn ActionRuntime) -> String {
@@ -2253,260 +2272,38 @@ pub fn execute_one_bash(command: &str, timeout_ms: i64, runtime: &mut dyn Action
         .to_action_result(crate::os::local_shell_tool_name())
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn execute_polling_bash_outcome(
-    command: &str,
-    cwd: &Path,
-    interval_ms: u64,
-    timeout_ms: i64,
-    once_timeout_ms: u64,
-    runtime: &mut dyn ActionRuntime,
-) -> ActionOutcome {
-    execute_polling_bash_outcome_with_tail(
-        command,
-        cwd,
-        interval_ms,
-        timeout_ms,
-        once_timeout_ms,
-        false,
-        runtime,
-    )
-}
-
-pub(crate) fn execute_polling_bash_outcome_with_tail(
-    command: &str,
-    cwd: &Path,
-    interval_ms: u64,
-    timeout_ms: i64,
-    once_timeout_ms: u64,
-    tail_out: bool,
-    runtime: &mut dyn ActionRuntime,
-) -> ActionOutcome {
-    if timeout_ms <= 0 {
-        return polling_result(
-            command,
-            "not_executed",
-            0,
-            Duration::ZERO,
-            None,
-            None,
-            "",
-            "",
-            "",
-            tail_out,
-            Some("loop_timeout_ms must be a positive integer."),
-        );
-    }
-    if interval_ms == 0 {
-        return polling_result(
-            command,
-            "not_executed",
-            0,
-            Duration::ZERO,
-            None,
-            None,
-            "",
-            "",
-            "",
-            tail_out,
-            Some("interval_ms must be a positive integer."),
-        );
-    }
-    if once_timeout_ms == 0 {
-        return polling_result(
-            command,
-            "not_executed",
-            0,
-            Duration::ZERO,
-            None,
-            None,
-            "",
-            "",
-            "",
-            tail_out,
-            Some("once_timeout_ms must be a positive integer."),
-        );
-    }
-    let interval = Duration::from_millis(interval_ms);
-    let max_wait = Duration::from_millis(timeout_ms as u64);
-    let started = Instant::now();
-    let mut attempts = 0_u64;
-    let mut last_status = None;
-    let mut last_output = String::new();
-    let mut last_stdout = String::new();
-    let mut last_stderr = String::new();
-    let mut last_signal = None;
-    let mut last_error = None;
-
-    loop {
-        if runtime.should_cancel() {
-            return polling_result(
-                command,
-                "cancelled",
-                attempts,
-                started.elapsed(),
-                last_status,
-                last_signal,
-                &last_stdout,
-                &last_stderr,
-                &last_output,
-                tail_out,
-                last_error.as_deref(),
-            );
-        }
-        if runtime.should_force_handoff() {
-            return polling_result(
-                command,
-                "dispatch_timeout_interrupted",
-                attempts,
-                started.elapsed(),
-                last_status,
-                last_signal,
-                &last_stdout,
-                &last_stderr,
-                &last_output,
-                tail_out,
-                last_error.as_deref(),
-            );
-        }
-
-        attempts = attempts.saturating_add(1);
-        let result = execute_one_bash_structured(command, cwd, once_timeout_ms as i64, runtime);
-        last_status = result.status;
-        last_signal = result.signal;
-        last_stdout = result.stdout;
-        last_stderr = result.stderr;
-        last_output = result.output;
-        last_error = result.error;
-
-        if let Some(status) = last_status {
-            if status == 0 {
-                return polling_result(
-                    command,
-                    "finished",
-                    attempts,
-                    started.elapsed(),
-                    last_status,
-                    last_signal,
-                    &last_stdout,
-                    &last_stderr,
-                    &last_output,
-                    tail_out,
-                    None,
-                );
-            }
-        }
-
-        if started.elapsed() >= max_wait {
-            return polling_result(
-                command,
-                "timeout",
-                attempts,
-                started.elapsed(),
-                last_status,
-                last_signal,
-                &last_stdout,
-                &last_stderr,
-                &last_output,
-                tail_out,
-                last_error.as_deref(),
-            );
-        }
-
-        let wait = interval.min(max_wait.saturating_sub(started.elapsed()));
-        sleep_cancelable(wait, &mut || runtime.should_cancel());
+/// Resolves the command from `cmd` and its `command`
+/// alias. Models frequently emit `command`; accepting it here keeps the tool
+/// schema, execution, and UI projection consistent. If both fields are
+/// present with different non-empty values the action is ambiguous and is
+/// rejected instead of silently picking one.
+pub(crate) fn resolve_regular_command(cmd: &str, command: &str) -> Result<String, String> {
+    let cmd = cmd.trim();
+    let command = command.trim();
+    match (cmd.is_empty(), command.is_empty()) {
+        (true, true) => Ok(String::new()),
+        (false, true) => Ok(cmd.to_string()),
+        (true, false) => Ok(command.to_string()),
+        (false, false) if cmd == command => Ok(cmd.to_string()),
+        (false, false) => Err(
+            "The action provided both cmd and command with different values. Use cmd (or its alias command) once."
+                .to_string(),
+        ),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn polling_result(
-    _command: &str,
-    state: &str,
-    attempts: u64,
-    elapsed: Duration,
-    last_status: Option<i32>,
-    last_signal: Option<i32>,
-    stdout: &str,
-    stderr: &str,
-    output: &str,
-    _tail_out: bool,
-    error: Option<&str>,
-) -> ActionOutcome {
-    let state_sentence = match state {
-        "finished" => "The polling command finished because the check command exited with code 0.",
-        "timeout" => "The polling command stopped because the total wait budget was reached before the check command exited with code 0.",
-        "cancelled" => "The polling command was cancelled before the check command exited with code 0.",
-        "dispatch_timeout_interrupted" => "The polling wait was interrupted because an accepted user supplement reached its dispatch deadline; the waited task was not cancelled by the user.",
-        _ => "The polling command stopped.",
-    };
-    let mut out = format!(
-        "Action result: {}\n{state_sentence}\nPolling state: {}\nAttempts: {}\nElapsed: {} ms\nSuccess condition: exit code 0",
-        crate::os::local_shell_tool_name(),
-        state,
-        attempts,
-        elapsed.as_millis()
-    );
-    out.push_str("\nExit-code semantics: exit_code is from the last loop_cmd execution; polling does not know the waited task's own exit code unless loop_cmd reads and reports it.");
-    if let Some(status) = last_status {
-        out.push_str(&format!("\nLast loop_cmd exit code: {status}"));
-    }
-    if let Some(error) = error {
-        out.push_str(&format!("\nLast execution problem: {error}"));
-    }
-    if !output.trim().is_empty() {
-        out.push_str("\nLast output:\n");
-        out.push_str(output);
-    }
-    let status = match state {
-        "finished" => ActionStatus::Completed,
-        "timeout" => ActionStatus::Timeout,
-        "cancelled" | "dispatch_timeout_interrupted" => ActionStatus::Cancelled,
-        _ => ActionStatus::Failed,
-    };
-    let mut outcome = ActionOutcome::new(status, out)
-        .with_runtime_metadata("polling_state", state)
-        .with_runtime_metadata("polling_attempts", attempts)
-        .with_runtime_metadata("polling_elapsed_ms", elapsed.as_millis() as u64)
-        .with_runtime_metadata("success_condition", "loop_cmd exit code 0")
-        .with_runtime_metadata(
-            "exit_code_semantics",
-            "exit_code belongs to the last loop_cmd execution, not automatically to the waited task",
-        )
-        .with_bash_result(BashResultEvidence {
-            stdout: stdout.to_string(),
-            stderr: stderr.to_string(),
-            stdout_truncation: None,
-            stderr_truncation: None,
-            exit_code: last_status,
-            signal: last_signal,
-            pid: None,
-            timed_out: false,
-            pid_kind: None,
-            error_type: match state {
-                "cancelled" | "dispatch_timeout_interrupted" => Some("Cancelled".to_string()),
-                "not_executed" => Some("InvalidInput".to_string()),
-                _ => None,
-            },
-        });
-    if let Some(error) = error {
-        outcome = outcome.with_runtime_metadata("last_execution_problem", error);
-    }
-    outcome
+pub(crate) fn regular_command_from_action(action: &ParsedAction) -> Result<String, String> {
+    resolve_regular_command(&action.input_str("cmd"), &action.input_str("command"))
 }
 
-fn sleep_cancelable(duration: Duration, cancelled: &mut impl FnMut() -> bool) {
-    let started = Instant::now();
-    while started.elapsed() < duration {
-        if cancelled() {
-            return;
-        }
-        let remaining = duration.saturating_sub(started.elapsed());
-        thread::sleep(remaining.min(Duration::from_millis(100)));
+/// Best-effort command for display paths that cannot fail (UI projections).
+pub(crate) fn display_regular_command(action: &ParsedAction) -> String {
+    let cmd = action.input_str("cmd");
+    if cmd.is_empty() {
+        action.input_str("command")
+    } else {
+        cmd
     }
-}
-
-fn command_from_action(action: &ParsedAction) -> String {
-    action.input_str("cmd")
 }
 
 fn contains_long_local_shell_sleep(command: &str) -> bool {
@@ -2711,13 +2508,23 @@ pub fn execute_one_bash_structured(
     timeout_ms: i64,
     runtime: &mut dyn ActionRuntime,
 ) -> BashCommandOutput {
-    execute_one_bash_structured_with_prompt_after(
+    let output = execute_one_bash_structured_with_prompt_after(
         command,
         cwd,
         timeout_ms,
         runtime,
         LONG_RUNNING_COMMAND_PROMPT_AFTER,
-    )
+    );
+    report_terminal_foreground_restore();
+    output
+}
+
+fn report_terminal_foreground_restore() {
+    if let crate::os::TerminalForegroundRestore::Failed { error } =
+        crate::os::restore_terminal_foreground_to_current_group()
+    {
+        eprintln!("[shell_jobs] could not restore the terminal foreground group: {error}");
+    }
 }
 
 fn execute_one_bash_structured_with_prompt_after(
@@ -2929,7 +2736,7 @@ fn bash_runtime_error_message(error: &str) -> &'static str {
     match error {
         "output_capture_incomplete" => "output_capture_incomplete: output capture failed or did not reach EOF after the managed scope ended. Captured output is partial; processes outside the managed scope may still be running.",
         "timeout" => {
-            "Timem stopped waiting because the configured timeout was reached. This message does not by itself mean the process was killed. For long local work, use background=true; for waiting on external state, use loop_cmd with interval_ms."
+            "Timem stopped waiting because the configured timeout was reached. This message does not by itself mean the process was killed. For long local work, use background=true; for waiting on external state, use `while` loops with short sleeps."
         }
         "cancelled" | "cancelled_by_user" => {
             "The command was cancelled before it completed."

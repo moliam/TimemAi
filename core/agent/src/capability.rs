@@ -20,7 +20,13 @@ const RUN_POWERSHELL_MANIFEST: &str =
 const SELF_TOOL_MANIFEST: &str =
     include_str!("../../../resources/capabilities/tools/self_tool.yaml");
 const MEMO_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/memo.yaml");
-const TIMER_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/timer.yaml");
+const TIMER_AFTER_MANIFEST: &str =
+    include_str!("../../../resources/capabilities/tools/timer_after.yaml");
+const TIMER_EVERY_MANIFEST: &str =
+    include_str!("../../../resources/capabilities/tools/timer_every.yaml");
+const TIMER_ON_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/timer_on.yaml");
+const TIMER_CANCEL_MANIFEST: &str =
+    include_str!("../../../resources/capabilities/tools/timer_cancel.yaml");
 const MAILBOX_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/mailbox.yaml");
 const TOOLGEN_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/toolgen.yaml");
 const TURN_FINISHED_MANIFEST: &str =
@@ -293,14 +299,32 @@ fn replace_run_bash_host_environment(description: &str, environment: &str) -> St
     description.replace(RUN_BASH_HOST_ENVIRONMENT_PLACEHOLDER, environment)
 }
 
+/// The per-example argument-object JSON strings for the native tool
+/// description; None falls back to the schema shape synopsis. One malformed
+/// array element invalidates the whole payload, mirroring the single-object
+/// wrapper fallback.
+fn manifest_argument_examples(manifest: &ToolManifest) -> Option<Vec<String>> {
+    let arguments_json = |item: &Value| {
+        item.get(&manifest.id)
+            .filter(|arguments| arguments.is_object())
+            .and_then(|arguments| serde_json::to_string(arguments).ok())
+    };
+    if let Some(items) = manifest.example.as_array() {
+        let examples = items.iter().filter_map(arguments_json).collect::<Vec<_>>();
+        if examples.len() == items.len() && !examples.is_empty() {
+            return Some(examples);
+        }
+        return None;
+    }
+    arguments_json(&manifest.example).map(|example| vec![example])
+}
+
 fn native_tool_definition(manifest: &ToolManifest) -> ToolDefinition {
-    // The single machine-checked example is the argument-object source; the
-    // schema shape line is the fallback when the wrapper key is absent.
-    let example = manifest
-        .example
-        .get(&manifest.id)
-        .filter(|arguments| arguments.is_object())
-        .and_then(|arguments| serde_json::to_string(arguments).ok())
+    // The machine-checked example_json is the argument-object source in the
+    // author's order; the schema shape line is the fallback when the wrapper
+    // key is absent.
+    let example = manifest_argument_examples(manifest)
+        .map(|examples| examples.join("\n"))
         .unwrap_or_else(|| synopsis_from_schema(manifest));
     ToolDefinition {
         name: manifest.id.clone(),
@@ -371,7 +395,10 @@ impl CapabilityRegistry {
                 RUN_POWERSHELL_MANIFEST,
                 SELF_TOOL_MANIFEST,
                 MEMO_MANIFEST,
-                TIMER_MANIFEST,
+                TIMER_AFTER_MANIFEST,
+                TIMER_EVERY_MANIFEST,
+                TIMER_ON_MANIFEST,
+                TIMER_CANCEL_MANIFEST,
                 MAILBOX_MANIFEST,
                 TOOLGEN_MANIFEST,
                 TURN_FINISHED_MANIFEST,
@@ -441,7 +468,11 @@ impl CapabilityRegistry {
                         command_path: None,
                     },
                     requires_host: None,
-                    summary: tool.description.clone(),
+                    // MCP carries no separate summary field, so the catalog
+                    // entry is the first sentence of the advertised
+                    // description. The full text still travels with the API
+                    // tool definition.
+                    summary: mcp_tool_summary(&tool.description),
                     description: tool.description.clone(),
                     input_schema: CapabilityInputSchema {
                         schema_type,
@@ -849,6 +880,91 @@ impl CapabilityRegistry {
         tools
     }
 
+    /// Sorted list of every callable action name (builtin, command, MCP).
+    /// Used by model-facing dispatch failures so the model sees what it can
+    /// call instead of a bare error code.
+    pub(crate) fn available_tool_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tools.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Translate a schema-validation issue code into natural language the
+    /// model can act on without reading source. The original issue stays
+    /// embedded as `detail:` so tests and telemetry keep matching it.
+    pub(crate) fn invalid_input_guidance(&self, tool: &str, issue: &str) -> String {
+        if let Some(name) = issue.strip_prefix("unsupported_action:") {
+            let available = self.available_tool_names().join(", ");
+            return format!(
+                "The tool \"{name}\" is not available in this session, so nothing was executed \
+                 (detail: unsupported_action:{name}). Available tools: {available}. Use one of \
+                 the listed tools by its exact name."
+            );
+        }
+        let Some(rest) = issue.strip_prefix("input.") else {
+            return format!(
+                "Invalid input for tool \"{tool}\" (detail: {issue}). Correct the arguments to \
+                 match the tool schema and retry."
+            );
+        };
+        if let Some((key, allowed)) = rest.split_once("_unsupported; allowed keys: ") {
+            return format!(
+                "The argument \"{key}\" is not defined for tool \"{tool}\" (detail: {issue}). \
+                 Allowed arguments: {allowed}. Remove the unknown argument and retry."
+            );
+        }
+        if let Some(fields_and_condition) = rest.strip_prefix("any_required_when_") {
+            if let Some((fields, condition)) = fields_and_condition.split_once("_when_") {
+                let fields = fields.replace('|', ", ");
+                return format!(
+                    "When {condition}, tool \"{tool}\" needs at least one of the arguments \
+                     {fields} (detail: {issue}). Provide one of them and retry."
+                );
+            }
+        }
+        if let Some(fields) = rest.strip_prefix("any_required:") {
+            let fields = fields.replace('|', ", ");
+            return format!(
+                "Tool \"{tool}\" needs at least one of the arguments {fields} (detail: \
+                 input.any_required). Provide one of them and retry."
+            );
+        }
+        if let Some((key, condition)) = rest.split_once("_required_when_") {
+            return format!(
+                "When {condition}, the argument \"{key}\" is required for tool \"{tool}\" \
+                 (detail: {issue}). Provide it and retry."
+            );
+        }
+        if let Some((key, value)) = rest.split_once("_unsupported:") {
+            let allowed = self
+                .tools
+                .get(tool)
+                .and_then(|manifest| manifest.input_schema.enum_fields.get(key))
+                .map(|values| values.join(", "))
+                .unwrap_or_else(|| "the values listed in the tool schema".to_string());
+            return format!(
+                "The argument \"{key}\" of tool \"{tool}\" does not accept \"{value}\" \
+                 (detail: {issue}). Allowed values: {allowed}. Use one of them and retry."
+            );
+        }
+        if let Some(key) = rest.strip_suffix("_must_be_string") {
+            return format!(
+                "The argument \"{key}\" of tool \"{tool}\" must be a non-empty string \
+                 (detail: {issue}). Provide it as text and retry."
+            );
+        }
+        if let Some(key) = rest.strip_suffix("_required") {
+            return format!(
+                "The required argument \"{key}\" is missing for tool \"{tool}\" (detail: \
+                 {issue}). Provide it and retry."
+            );
+        }
+        format!(
+            "Invalid input for tool \"{tool}\" (detail: {issue}). Correct the arguments to \
+             match the tool schema and retry."
+        )
+    }
+
     pub fn native_builtin_tool_definitions(&self) -> Vec<ToolDefinition> {
         self.tools
             .values()
@@ -865,21 +981,31 @@ impl CapabilityRegistry {
             .collect()
     }
 
-    /// Native tool-call mode catalog: the full tool descriptions and
-    /// parameter schemas are already delivered through the API tool
-    /// definitions, so the prompt only names the tools once and points at
-    /// the schema descriptions. Inline mode keeps the full catalog because
-    /// there the prompt is the only carrier.
-    pub(crate) fn render_native_builtin_tool_names_markdown(&self) -> String {
-        let names = self
-            .native_builtin_tool_definitions()
-            .into_iter()
-            .map(|tool| format!("`{}`", tool.name))
+    /// Native tool-call mode catalog: one summary line per builtin tool. The
+    /// full description and parameter schema already travel with the API tool
+    /// definitions, so repeating them here would duplicate the single
+    /// authoritative carrier. Inline mode keeps the full catalog because there
+    /// the prompt is the only carrier. MCP tools stay out of the static prefix
+    /// on purpose: their set changes per request and the prefix must stay
+    /// cacheable.
+    pub(crate) fn render_native_builtin_tool_summaries_markdown(&self) -> String {
+        self.tools
+            .values()
+            .filter(|manifest| manifest.id != "capmgr" && manifest.binding.binding_type != "mcp")
+            .map(|manifest| format!("- `{}`: {}", manifest.id, one_line(&manifest.summary)))
             .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "The runtime exposes the following tools: {names}. They are also provided as tool schema definitions in this request; refer to each tool's schema description for usage details."
-        )
+            .join("\n")
+    }
+
+    /// MCP tools currently registered, one summary line each, for the
+    /// per-request native-mode MCP section.
+    pub(crate) fn render_native_mcp_tool_summaries_markdown(&self) -> String {
+        self.tools
+            .values()
+            .filter(|manifest| manifest.binding.binding_type == "mcp")
+            .map(|manifest| format!("- `{}`: {}", manifest.id, one_line(&manifest.summary)))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn render_tool_catalog_json(&self) -> String {
@@ -1010,6 +1136,22 @@ fn render_tool_manifest_markdown(manifest: &ToolManifest, protocol_format: &str)
 fn render_synopsis(manifest: &ToolManifest, protocol_format: &str) -> Vec<String> {
     // The machine-checked example_json is the synopsis source in the author's
     // order; the schema shape line is the fallback without a wrapper key.
+    if let Some(items) = manifest.example.as_array() {
+        if let Some(element_texts) = split_json_top_level_elements(&manifest.example_text) {
+            if items.len() == element_texts.len() && items.iter().all(Value::is_object) {
+                return items
+                    .iter()
+                    .zip(element_texts)
+                    .map(|(item, source)| {
+                        let rendered =
+                            render_protocol_action_synopsis(item, &source, protocol_format)
+                                .unwrap_or_else(|| source.clone());
+                        format!("`{rendered}`")
+                    })
+                    .collect();
+            }
+        }
+    }
     if manifest
         .example
         .get(&manifest.id)
@@ -1289,6 +1431,24 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// MCP tool definitions carry no summary field of their own, so the one-line
+/// catalog entry is the first sentence of the advertised description, bounded
+/// to keep the prompt list compact. The full description is still delivered
+/// once through the API tool definition.
+fn mcp_tool_summary(description: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let text = one_line(description);
+    if text.is_empty() {
+        return "MCP tool".to_string();
+    }
+    let sentence = text.find(". ").map_or(text.as_str(), |end| &text[..=end]);
+    if sentence.chars().count() <= MAX_CHARS {
+        return sentence.to_string();
+    }
+    let truncated = sentence.chars().take(MAX_CHARS).collect::<String>();
+    format!("{}…", truncated.trim_end())
+}
+
 fn inline_code_list(items: &[String]) -> String {
     items
         .iter()
@@ -1325,6 +1485,54 @@ fn compact_json_text(raw: &str) -> String {
         }
     }
     output
+}
+
+/// Split a compacted JSON array document into the compacted text of each
+/// top-level element, preserving the author's element and key order. Returns
+/// None for non-array documents and any malformed or empty array.
+fn split_json_top_level_elements(raw: &str) -> Option<Vec<String>> {
+    let text = raw.trim();
+    if !text.starts_with('[') || !text.ends_with(']') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start: Option<usize> = None;
+    let mut elements = Vec::new();
+    for (index, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => {
+                depth += 1;
+                if depth == 2 && start.is_none() {
+                    start = Some(index);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    let from = start.take()?;
+                    elements.push(compact_json_text(&text[from..=index]));
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || in_string || elements.is_empty() {
+        return None;
+    }
+    Some(elements)
 }
 
 fn parse_tool_manifest(raw: &str) -> Result<ToolManifest, String> {
@@ -2211,10 +2419,19 @@ fn validate_manifest(manifest: &ToolManifest) -> Result<(), String> {
         }
     }
     validate_manifest_rule_fields(manifest)?;
-    if !manifest.example.is_object() {
+    if !example_payload_is_valid(&manifest.example) {
         return Err(format!("{}:example_must_be_object", manifest.id));
     }
     Ok(())
+}
+
+/// A tool example payload is either one wrapper object keyed by the tool id
+/// or a non-empty array of such objects.
+fn example_payload_is_valid(value: &Value) -> bool {
+    value.is_object()
+        || value
+            .as_array()
+            .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object))
 }
 
 fn validate_overlay_manifest(
@@ -2260,7 +2477,7 @@ fn validate_overlay_manifest(
         }
     }
     validate_manifest_rule_fields(manifest)?;
-    if !manifest.example.is_object() {
+    if !example_payload_is_valid(&manifest.example) {
         return Err(format!("{}:example_must_be_object", manifest.id));
     }
     Ok(())

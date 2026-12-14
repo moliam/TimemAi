@@ -130,6 +130,8 @@ export type MessageQueuePayload = {
   text: string;
   attachments: Attachment[];
   worker_roles: WorkerRole[];
+  /** Timer-fired entries: wall-clock queue-wait deadline. */
+  dispatch_deadline_ms?: number | null;
 };
 
 export type MessageQueueProjection = {
@@ -182,7 +184,24 @@ export type Session = {
     max_rounds: string;
     bash_approval: string;
     work_instructions: string;
+    include_reasoning_in_context: boolean;
     api_key_configured: boolean;
+  };
+  /** Host projection of the resident instruction file picker. */
+  work_instruction?: {
+    mode: string;
+    files: {
+      path: string;
+      filename: string;
+      directory: string;
+      source: "project" | "global";
+      selected: boolean;
+      /** Bytes on disk at projection time; absent on older Hosts. */
+      size_bytes?: number;
+    }[];
+    session_work_file: string;
+    /** Bytes of the always-resident work file; absent on older Hosts. */
+    session_work_file_size_bytes?: number;
   };
   contexts: SessionContext[];
   workers: SessionWorker[];
@@ -192,6 +211,8 @@ export type Session = {
   roles: WorkerRole[];
   messages: ChatMessage[];
   turns: WebTurn[];
+  /** True when the hello turns budget omitted this session's turns. */
+  turns_omitted?: boolean;
   history_before_cursor?: string | null;
   history_has_more?: boolean;
   active_turn_id?: string | null;
@@ -217,12 +238,16 @@ export type TimerInfo = {
   timer_id: string;
   name: string;
   prompt: string;
-  mode: "once" | "repeat" | string;
+  mode: "once" | "repeat" | "trigger" | string;
+  /** Event that fires a mode "trigger" timer; absent for time-based modes. */
+  trigger?: "session_idle" | "after_compression" | string | null;
   after_ms?: number | null;
   at?: string | null;
   interval_ms?: number | null;
   /** Minutes a fired prompt may wait in the session queue when busy; 0 delivers immediately. */
   queue_timeout_minutes?: number;
+  /** Whether agent timer tools may delete or modify this timer. */
+  allow_agent_edit?: boolean;
   created_by: "user" | "model" | string;
   created_at_ms: number;
   enabled: boolean;
@@ -334,7 +359,17 @@ export type ResponsePreview = {
   reasoning_tokens?: number | null;
   stream_phase?: "thinking" | "responding" | null;
   interruption?: string | null;
-  response?: { attempt: number; revision: number; text: string; status: "streaming" | "intermediate" | "final" } | null;
+  response?: {
+    attempt: number;
+    revision: number;
+    /** Cumulative text; present only on the base frame of an attempt. */
+    text?: string;
+    status: "streaming" | "intermediate" | "final";
+    /** Appended slice, present on every frame after the base. */
+    text_delta?: string;
+    /** UTF-16 offset in the local copy that `text_delta` continues from. */
+    text_base_len?: number;
+  } | null;
 };
 
 export type WebTurn = {
@@ -349,8 +384,29 @@ export type WebTurn = {
    * action skeletons, snapshot tail). Clients fetch full detail via
    * turn_history_page instead of rendering `…[truncated]` previews. */
   events_slimmed?: boolean;
+  /** Pre-trim event count for restored turns; absent/0 on live turns. */
+  history_event_count?: number;
+  /** Host-folded begin-to-end file changes of this turn. Authoritative: the
+   * event list is a trimmed transport window and must not be re-aggregated. */
+  file_changes?: WebTurnFileChanges | null;
   final_answer?: string | null;
   completion?: TurnCompletion | null;
+};
+
+export type WebTurnFileChange = {
+  path: string;
+  op: string;
+  diff?: string | null;
+  added_lines?: number;
+  removed_lines?: number;
+  truncated?: boolean;
+  skip_reason?: string | null;
+  size_bytes?: number | null;
+};
+
+export type WebTurnFileChanges = {
+  edits: WebTurnFileChange[];
+  overflow_count?: number;
 };
 
 
@@ -407,6 +463,14 @@ export type CoreTopicEvent = {
   payload: Record<string, unknown>;
 };
 
+/** UI projection of a run_bash repeat configuration (bounded attempts). */
+export type BashRepeatPresentation = {
+  max_attempts: number;
+  interval_ms: number;
+  /** Single-key until condition object as the model provided it, when present. */
+  until?: Record<string, unknown>;
+};
+
 export type Activity = {
   id: string;
   sessionId: string;
@@ -423,13 +487,22 @@ export type Activity = {
   self_tool?: import("./tool_presentation").SelfToolPresentation;
   readfile?: import("./tool_presentation").ReadFilePresentation;
   run_bash_edit?: import("./tool_presentation").RunBashEditPresentation;
+  edits?: import("./tool_presentation").FileEditsPresentation;
   timer?: import("./tool_presentation").TimerPresentation;
   mailbox?: import("./tool_presentation").MailboxPresentation;
   elapsed_ms?: number;
   /** Bytes of the tool's own result output injected into the next prompt (runtime metadata excluded). */
   tool_output_bytes?: number;
+  /** Bounded tail of the tool's own result for the read-only preview box.
+   * Live while the action runs (core.action "output" events, capped per
+   * action); the finish event carries the final tail. Transient UI state. */
+  result_preview?: string;
   timeout_ms?: number;
+  /** Repeat mode (run_bash/run_powershell): bounded attempts and stop condition. */
+  repeat?: BashRepeatPresentation | null;
+  /** Legacy polling records only (pre-repeat `loop_cmd` history rendering). */
   loop_timeout_ms?: number;
+  /** Legacy polling records only (pre-repeat `loop_cmd` history rendering). */
   interval_ms?: number;
   pid?: number;
   execution_started?: boolean;
@@ -597,6 +670,8 @@ export type MemStorageUsage = {
   mailbox_bytes: number;
   mailbox_files: number;
   favorite_bytes: number;
+  dialogue_bytes: number;
+  process_bytes: number;
 };
 
 export type ModelToolResultBytes = 8192 | 10240 | 16384 | 20480 | 30720;
@@ -624,6 +699,7 @@ export type Snapshot = {
       claude_codex_tool_discovery: boolean;
       model_tool_result_bytes: ModelToolResultBytes;
       context_compress_threshold_percent: ContextCompressThresholdPercent;
+      include_reasoning_in_context: boolean;
       restore_prompt_context_on_startup: boolean;
       system_cpu_cap_percent: number;
       system_mem_cap_percent: number;
@@ -663,6 +739,7 @@ export type WireEvent =
       error?: string;
     }
   | { type: "session_created"; session: Session }
+  | { type: "session_updated"; session: Session }
   | { type: "session_renamed"; session_id: string; display_name: string }
   | {
       type: "session_memo_updated";
@@ -742,6 +819,11 @@ export type WireEvent =
       value: string;
       runtime_profile: NonNullable<Session["runtime_profile"]>;
     }
+  | {
+      type: "session_work_instruction_updated";
+      session_id: string;
+      work_instruction: NonNullable<Session["work_instruction"]>;
+    }
   | { type: "session_api_key_revealed"; session_id: string; api_key: string }
   | {
       type: "core_topic";
@@ -818,6 +900,7 @@ export type WireEvent =
       claude_codex_tool_discovery: boolean;
       model_tool_result_bytes: ModelToolResultBytes;
       context_compress_threshold_percent: ContextCompressThresholdPercent;
+      include_reasoning_in_context: boolean;
       restore_prompt_context_on_startup: boolean;
       system_cpu_cap_percent: number;
       system_mem_cap_percent: number;
@@ -845,8 +928,24 @@ export type WireEvent =
       next_offset: number | null;
     }
   | {
+      type: "session_turns";
+      session_id: string;
+      turns: WebTurn[];
+    }
+  | {
       type: "history_page";
       session_id: string;
+      records: ChatHistoryRecord[];
+      before_cursor?: string | null;
+      has_more: boolean;
+    }
+  | {
+      type: "session_turn_located";
+      session_id: string;
+      /** The requested Turn id, echoed for request matching. */
+      turn_id: string;
+      /** `false` when the session has no record of that Turn (deleted/rotated). */
+      found: boolean;
       records: ChatHistoryRecord[];
       before_cursor?: string | null;
       has_more: boolean;
@@ -1008,6 +1107,11 @@ export type ClientCommand =
       turn_id: string;
       offset: number;
     }
+  | { type: "session_focus"; session_id: string }
+  | { type: "session_turns_load"; session_id: string }
+  /** One history page ending at `turn_id` (chat-library jump to a Turn older
+   * than the restored window). Response: `session_turn_located`. */
+  | { type: "session_turn_locate"; session_id: string; turn_id: string }
   | {
       type: "history_page";
       session_id: string;
@@ -1034,6 +1138,13 @@ export type ClientCommand =
       session_id: string;
       key: string;
       value: string;
+    }
+  | { type: "session_work_instruction_refresh"; session_id: string }
+  | {
+      type: "session_work_instruction_selection_update";
+      session_id: string;
+      path: string;
+      selected: boolean;
     }
   | {
       type: "session_reasoning_effort_update";
@@ -1099,11 +1210,15 @@ export type ClientCommand =
       session_id: string;
       prompt: string;
       name?: string;
-      mode?: "once" | "repeat";
+      mode?: "once" | "repeat" | "trigger";
+      /** Event for mode "trigger": session_idle | after_compression. */
+      trigger?: "session_idle" | "after_compression";
       after_ms?: number;
       at?: string;
       interval_ms?: number;
       queue_timeout_minutes?: number;
+      /** Allow agent timer tools to delete or modify this timer; defaults to true. */
+      allow_agent_edit?: boolean;
     }
   | { type: "timer_delete"; session_id: string; timer_id: string }
   | {
@@ -1120,7 +1235,9 @@ export type ClientCommand =
       timer_id: string;
       prompt: string;
       name?: string;
-      mode?: "once" | "repeat";
+      mode?: "once" | "repeat" | "trigger";
+      /** Event for mode "trigger": session_idle | after_compression. Providing any schedule field (mode/trigger/after_ms/at/interval_ms) replaces the whole schedule. */
+      trigger?: "session_idle" | "after_compression";
       after_ms?: number | null;
       at?: string | null;
       interval_ms?: number | null;
@@ -1151,6 +1268,7 @@ export type ClientCommand =
       type: "system_context_compress_threshold_update";
       percent: ContextCompressThresholdPercent;
     }
+  | { type: "system_include_reasoning_in_context_update"; enabled: boolean }
   | {
       type: "system_resource_caps_update";
       cpu_enabled: boolean;

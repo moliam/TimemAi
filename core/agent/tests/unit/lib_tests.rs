@@ -53,7 +53,13 @@ fn native_interruption_note_is_not_rendered_as_an_action_result() {
     assert!(prompt[..note].contains("old interrupted work"), "{prompt}");
     assert!(note < new_user, "{prompt}");
     assert_eq!(prompt.matches(note_text).count(), 1);
-    assert!(prompt.ends_with(prompt_render::NATIVE_RESPONSE_TRAILER));
+    let static_end = prompt
+        .find("[END SYSTEM PROMPT]")
+        .expect("static prompt boundary");
+    assert!(
+        prompt[..static_end].contains(prompt_render::NATIVE_RESPONSE_TRAILER),
+        "native trailer belongs to the cacheable static prefix"
+    );
 
     let note_delta_start = prompt[..note]
         .rfind("[BEGIN DELTA ")
@@ -923,7 +929,7 @@ fn native_context_compress_persists_summary_after_replacing_all_old_deltas() {
 
     assert!(!prompt.contains("OLD NATIVE CONTEXT"));
     assert_eq!(prompt.matches(summary).count(), 1);
-    assert!(prompt.contains("## TIMEM_ASSISTANT (context compression summary)"));
+    assert!(prompt.contains("## ASSISTANT (context compression summary)"));
     assert!(prompt.contains("context compressed successfully."));
     assert_eq!(core.deltas.len(), 1, "summary must live in a fresh delta");
     assert_ne!(core.deltas[0].delta_id, old_delta_id);
@@ -1029,7 +1035,7 @@ fn native_context_compress_summary_does_not_depend_on_removed_owning_delta() {
     assert!(prompt.contains("KEEP ME"));
     assert!(!prompt.contains("DISCARD OWNING DELTA"));
     assert_eq!(prompt.matches(summary).count(), 1);
-    assert!(prompt.contains("## TIMEM_ASSISTANT (context compression summary)"));
+    assert!(prompt.contains("## ASSISTANT (context compression summary)"));
     // The summary slice now carries the runtime-echoed Thought pieces section
     // after the summary text, so match by prefix instead of full equality.
     assert!(core.deltas.iter().any(|delta| {
@@ -3771,6 +3777,7 @@ fn controlled_job_exit(pid: u32) -> ShellJobExitUpdate {
         stdout_truncation: None,
         stderr_truncation: None,
         output: format!("output-{pid}"),
+        edits: None,
     }
 }
 
@@ -3817,8 +3824,12 @@ fn model_prompt_job_started_between_scans_is_reported_as_still_running() {
     );
 
     assert!(prompt.contains("#### jobmanager"), "{prompt}");
+    // elapsed 由真实时钟计算（快照创建→prompt 构建之间的调度延迟会把 0.0s
+    // 舍入成 0.1s），按行匹配固定列，不锚定易漂移的时间单元格。
     assert!(
-        prompt.contains("| 151 | `0.0s` | `call_151` | `job-151` |  |"),
+        prompt.lines().any(|line| {
+            line.starts_with("| 151 | `") && line.ends_with("` | `call_151` | `job-151` |  |")
+        }),
         "{prompt}"
     );
     assert!(!prompt.contains("RUNNING_JOB_UPDATE"), "{prompt}");
@@ -3959,6 +3970,109 @@ fn direct_resume_has_empty_body_and_startup_context_precedes_user() {
                 .any(|s| s.prompt_type == "user_supplement" && s.text == "additional requirement"));
         }
     }
+}
+
+#[test]
+fn user_supplement_carries_exactly_one_runtime_final_answer_reminder() {
+    let mut core = test_core("supplement_runtime_reminder");
+    let initial = match core.begin_turn("first question", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(!initial.contains(AgentCore::USER_SUPPLEMENT_REMINDER));
+
+    let prompt = match core
+        .append_user_supplement("extra ask")
+        .expect("supplement step")
+    {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(prompt.contains("extra ask"));
+    assert_eq!(
+        prompt.matches(AgentCore::USER_SUPPLEMENT_REMINDER).count(),
+        1,
+        "exactly one runtime reminder per accepted user supplement"
+    );
+    let supplement_pos = prompt.find("extra ask").expect("supplement text");
+    let reminder_pos = prompt
+        .find(AgentCore::USER_SUPPLEMENT_REMINDER)
+        .expect("reminder");
+    assert!(reminder_pos > supplement_pos);
+    // 默认协议用 XML 角色元素：reminder 必须落在紧随 supplement 的 RUNTIME 块内。
+    let runtime_open = prompt[..reminder_pos]
+        .rfind("<RUNTIME>")
+        .expect("runtime role element before the reminder");
+    assert!(
+        runtime_open > supplement_pos,
+        "reminder renders inside the runtime block that follows the supplement"
+    );
+
+    let prompt = match core
+        .append_user_supplement("more")
+        .expect("supplement step")
+    {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(AgentCore::USER_SUPPLEMENT_REMINDER).count(),
+        2
+    );
+}
+
+#[test]
+fn runtime_originated_inputs_do_not_get_the_supplement_reminder() {
+    let audit_dir = std::env::temp_dir().join("supplement_reminder_audit_guard");
+    std::fs::create_dir_all(&audit_dir).expect("audit dir");
+    let audit = audit_dir.join("audit.jsonl");
+    let _ = std::fs::remove_file(&audit);
+    let mut core = test_core("system_input_no_reminder");
+    let _ = core.begin_turn("base question", None);
+    let prompt = match core.append_user_supplements_with_context_and_audit(
+        vec![UserSupplement {
+            text: "runtime-produced event".to_string(),
+            additional_context: None,
+            system_input: true,
+            images: Vec::new(),
+        }],
+        &audit,
+        "session-reminder",
+        "turn-reminder",
+    ) {
+        Some(CoreStep::NeedModel { prompt, .. }) => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(prompt.contains("runtime-produced event"));
+    assert!(!prompt.contains(AgentCore::USER_SUPPLEMENT_REMINDER));
+
+    // User-originated supplements keep exactly one reminder after the user
+    // text, with host-provided supporting context staying ahead of it.
+    let prompt = match core.append_user_supplements_with_context_and_audit(
+        vec![UserSupplement {
+            text: "typed follow-up".to_string(),
+            additional_context: Some("host supporting context".to_string()),
+            system_input: false,
+            images: Vec::new(),
+        }],
+        &audit,
+        "session-reminder",
+        "turn-reminder",
+    ) {
+        Some(CoreStep::NeedModel { prompt, .. }) => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(AgentCore::USER_SUPPLEMENT_REMINDER).count(),
+        1
+    );
+    let context_pos = prompt.find("host supporting context").expect("context");
+    let supplement_pos = prompt.find("typed follow-up").expect("supplement");
+    let reminder_pos = prompt
+        .find(AgentCore::USER_SUPPLEMENT_REMINDER)
+        .expect("reminder");
+    assert!(context_pos < supplement_pos && supplement_pos < reminder_pos);
+    let _ = std::fs::remove_file(&audit);
 }
 
 #[test]
@@ -4279,8 +4393,9 @@ fn model_prompt_reports_setsid_escaped_process_as_runtime_info() {
         name: "jobmanager",
         report: crate::runtime_info::jobmanager_report,
     });
-    let out = registry.render(&inputs).expect("expected RUNTIME_INFO");
-    assert!(out.starts_with("### RUNTIME_INFO"), "{out}");
+    let out = registry.render(&inputs).expect("expected RUNTIME");
+    assert!(out.starts_with("## RUNTIME"), "{out}");
+    assert!(!out.contains("### RUNTIME_INFO"), "{out}");
     assert!(out.contains("unowned child processes"), "{out}");
     assert!(out.contains("`active`"), "{out}");
     assert!(out.contains(&escapee.to_string()), "{out}");
@@ -4299,7 +4414,7 @@ fn model_prompt_reports_setsid_escaped_process_as_runtime_info() {
 #[test]
 fn model_prompt_reports_sigkilled_job_in_runtime_info_sysstat() {
     // Real process killed by SIGKILL: the exit update must reach the
-    // model as a sysstat JOB_KILLED field inside RUNTIME_INFO, because the
+    // model as a sysstat JOB_KILLED field inside the RUNTIME observation, because the
     // job's own output cannot explain the kill.
     use std::process::{Command, Stdio};
     let mut core = test_core("runtime_info_sigkill");
@@ -4325,7 +4440,8 @@ fn model_prompt_reports_sigkilled_job_in_runtime_info_sysstat() {
         (Vec::new(), vec![update]),
         || (Vec::new(), Vec::new()),
     );
-    assert!(prompt.contains("### RUNTIME_INFO"), "{prompt}");
+    assert!(prompt.contains("## RUNTIME"), "{prompt}");
+    assert!(!prompt.contains("RUNTIME_INFO"), "{prompt}");
     assert!(prompt.contains("#### sysstat"), "{prompt}");
     assert!(prompt.contains("JOB_KILLED"), "{prompt}");
     assert!(prompt.contains("pid=777"), "{prompt}");
@@ -4391,7 +4507,7 @@ fn disk_pressure_notice_rides_runtime_info_after_window_with_stub_sample() {
         "stable level must not repeatedly alert: {notices}"
     );
     // Window 3: 300MB drop (above the 200MB threshold) triggers and is
-    // delivered through RUNTIME_INFO or the persisted component.
+    // delivered through the RUNTIME observation or the persisted component.
     core.disk_free_override = Some((dropped, cap));
     let mut delivered = false;
     for _ in 0..10 {

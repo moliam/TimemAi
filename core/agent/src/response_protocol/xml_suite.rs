@@ -307,6 +307,7 @@ struct ResponseFields {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ContextCompressFields {
     keep: String,
+    keep_attachments: String,
     offload: String,
     summary: String,
     keywords: String,
@@ -500,6 +501,7 @@ fn scan_response_body(body: &str) -> ResponseFields {
 fn parse_context_compress_fields(body: &str) -> ContextCompressFields {
     ContextCompressFields {
         keep: extract_tag_text(body, "keep", false).unwrap_or_default(),
+        keep_attachments: extract_tag_text(body, "keep_attachments", false).unwrap_or_default(),
         offload: extract_tag_text(body, "offload", false).unwrap_or_default(),
         summary: extract_tag_text(body, "summary", true).unwrap_or_default(),
         keywords: extract_tag_text(body, "keywords", true).unwrap_or_default(),
@@ -1408,6 +1410,7 @@ fn parse_context_compresses_from_fields(
         }
         let keep_delta_ids = split_id_list(&item.keep);
         let offload_delta_ids = split_id_list(&item.offload);
+        let keep_attachments = split_id_list(&item.keep_attachments);
         if let Some(id) = keep_delta_ids
             .iter()
             .find(|id| offload_delta_ids.contains(id))
@@ -1438,6 +1441,7 @@ fn parse_context_compresses_from_fields(
         compacts.push(ParsedContextCompress {
             call_id: super::generated_inline_tool_call_id(),
             keep_delta_ids,
+            keep_attachments,
             offload_delta_ids,
             delta_ids,
             slice_ids: Vec::new(),

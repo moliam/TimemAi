@@ -16,6 +16,15 @@ describe("header endpoint selector", () => {
     expect(source).not.toMatch(/activeSession\?\.state === "working"\s+\? activeSession\.runtime_profile\?\.active_model_endpoint_id/);
   });
 
+  it("session list hover shows the failover endpoint, not the first-priority selection", () => {
+    // User report: after the chain fell from the first endpoint to the second,
+    // hovering the Session row still named the first one once the turn ended.
+    // The list must resolve the endpoint the same way as the header: the
+    // Host-confirmed active id first, the selected id only as a fallback.
+    expect(source).toMatch(/const sessionActiveEndpointId =\s+session\.runtime_profile\?\.active_model_endpoint_id\s*\?\?\s*session\.runtime_profile\?\.model_endpoint_id;/);
+    expect(source).not.toMatch(/session\.state === "working"\s*\?\s*session\.runtime_profile\?\.active_model_endpoint_id/);
+  });
+
   it("replaces the context meter with Session Insights and puts MCP beside Timer", () => {
     expect(source).not.toContain('className="header-context-meter"');
     expect(source).toContain("<SessionInsights");
@@ -37,7 +46,11 @@ describe("header endpoint selector", () => {
     expect(source).toContain('className="header-model-control-reasoning"');
     expect(source).toContain('className="header-model-popover"');
     expect(source).toContain('className="header-model-popover-context"');
-    expect(source).toContain('type: "session_reasoning_effort_update"');
+    // A bound Session writes the active endpoint's own selection: the
+    // session-wide choice is shadowed by that override on the Host.
+    expect(source).toContain('type: "session_endpoint_reasoning_effort_update"');
+    expect(source).toContain("endpoint_id: headerActiveEndpointId");
+    expect(source).toContain("activeSession?.runtime_profile?.endpoint_reasoning_efforts?.[");
     expect(source).toContain('key: "TIMEM_REASONING_EFFORT"');
     expect(source).toContain('type: "session_endpoint_max_input_tokens_update"');
     expect(source).toContain('key: "TIMEM_MAX_LLM_INPUT"');
@@ -326,4 +339,82 @@ it("allows endpoint selection while a request is working and explains the reques
   expect(apply).not.toContain('activeSession.state === "working"');
   expect(zhCatalog.endpoints.workingNote).toContain("下一次请求生效");
   expect(enCatalog.endpoints.workingNote).toContain("next request");
+});
+
+
+it("keeps resident instruction files host-authoritative with full-path tooltips", () => {
+  expect(source).toContain("header-model-popover-files-row");
+  expect(source).toContain('className="header-model-popover-files"');
+  expect(source).toContain('className="header-model-popover-file"');
+  // Long filenames ellipsize while the full path stays available on hover.
+  expect(source).toContain("title={file.path}");
+  expect(source).toContain(
+    "title={workInstruction?.session_work_file || session?.current_dir}",
+  );
+  expect(source).toContain("header-model-popover-file-name");
+  expect(styles).toContain(".header-model-popover-file-name");
+  // Resident rows expose the file size and the 4-bytes-per-token estimate.
+  expect(source).toContain("header-model-popover-file-body");
+  expect(source).toContain("ResidentFileMeta");
+  expect(source).toContain("session_work_file_size_bytes");
+  expect(source).toContain("sizeBytes={file.size_bytes}");
+  expect(source).toContain("estimateTokensFromBytes");
+  expect(styles).toContain(".header-model-popover-file-meta");
+  expect(styles).toContain("text-overflow: ellipsis; white-space: nowrap; color: #c3d6d1");
+  expect(styles).toContain(".header-model-popover-files { min-width: 0; display: grid; gap: 3px; max-height: 132px; overflow-y: auto; }");
+  // Timem.md is always resident and never user-toggleable.
+  expect(source).toContain('<span className="header-model-popover-file-name">Timem.md</span>');
+  expect(source).toContain('t("headerModel.workInstructionsAlways")');
+  // The Host projection stays authoritative; pending toggles only disable input.
+  expect(source).toContain("checked={file.selected}");
+  expect(source).toContain("pendingWorkInstructionToggles.has(file.path)");
+  expect(source).toContain("const toggleWorkInstructionFile");
+  expect(source).toContain('type: "session_work_instruction_refresh"');
+  expect(source).toContain('type: "session_work_instruction_selection_update"');
+  expect(source).toContain("onWorkInstructionRefresh?.()");
+});
+
+it("ships resident instruction i18n keys and source tags for both locales", () => {
+  for (const catalog of [zhCatalog, enCatalog]) {
+    expect(catalog.headerModel.workInstructions).toBeTruthy();
+    expect(catalog.headerModel.workInstructionsHint).toBeTruthy();
+    expect(catalog.headerModel.workInstructionsAlways).toBeTruthy();
+    expect(catalog.headerModel.workInstructionsProject).toBeTruthy();
+    expect(catalog.headerModel.workInstructionsGlobal).toBeTruthy();
+    expect(catalog.headerModel.workInstructionsEmpty).toBeTruthy();
+    expect(catalog.headerModel.workInstructionsLoading).toBeTruthy();
+    expect(catalog.headerModel.workInstructionMeta).toContain("{size}");
+    expect(catalog.headerModel.workInstructionMeta).toContain("{tokens}");
+  }
+  expect(zhCatalog.headerModel.workInstructions).toContain("常驻");
+  expect(enCatalog.headerModel.workInstructions).toContain("Resident");
+});
+
+it("marks unchecked reasoning chips as disabled and reports the enabled count", () => {
+  const panel = source.slice(source.indexOf('<fieldset className="endpoint-allowed-reasoning">'), source.indexOf('<button\n              className="endpoint-reasoning-default"'));
+  // The count line sits between the legend and the chips so the reader sees how
+  // many of the listed levels the session selector will actually accept.
+  expect(panel.indexOf('data-testid="endpoint-reasoning-count"')).toBeGreaterThan(panel.indexOf("endpoint-reasoning-legend"));
+  expect(panel.indexOf('data-testid="endpoint-reasoning-count"')).toBeLessThan(panel.indexOf('className="endpoint-reasoning-levels"'));
+  expect(panel).toContain('t("endpoints.enabledReasoningCount", { enabled: displayedAllowed.length, total: reasoningLevelCandidates.length })');
+  expect(panel).toContain("reasoningLevelCandidates.map(level => {");
+  expect(panel).toContain('const levelEnabled = displayedAllowed.includes(level);');
+  expect(panel).toContain('data-enabled={levelEnabled ? "true" : "false"}');
+  expect(panel).toContain('title={levelEnabled ? undefined : t("endpoints.reasoningLevelDisabled")}');
+  expect(panel).toContain('{!levelEnabled && <em className="endpoint-reasoning-chip-state">');
+  // Candidates must stay the single source the chips and the count share.
+  expect(source).toContain('const reasoningLevelCandidates = selectedModel?.efforts ?? ["none", ...REASONING_EFFORT_OPTIONS];');
+  // Unchecked chips remain clickable (the toggle is how a level gets enabled).
+  expect(panel).toContain("onChange={e =>\n                updateAllowedReasoning(level, e.target.checked)");
+  expect(styles).toContain('.endpoint-reasoning-chip[data-enabled="false"] span {');
+  expect(styles).toContain('.endpoint-reasoning-chip[data-enabled="false"] .endpoint-reasoning-check { display: none; }');
+  expect(styles).toContain(':root[data-theme="light"] .endpoint-reasoning-chip[data-enabled="false"] span {');
+  expect(styles).toContain('.endpoint-reasoning-chip-state {');
+  expect(styles).toContain(':root[data-theme="light"] .endpoint-reasoning-chip-state {');
+  for (const catalog of [zhCatalog, enCatalog]) {
+    expect(catalog.endpoints.enabledReasoningCount).toContain("{enabled}");
+    expect(catalog.endpoints.enabledReasoningCount).toContain("{total}");
+    expect(catalog.endpoints.reasoningLevelDisabled).toBeTruthy();
+    expect(catalog.endpoints.reasoningCountHint).toBeTruthy();
+  }
 });

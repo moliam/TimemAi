@@ -1030,6 +1030,7 @@ pub fn timer_topic_event(
     session_id: impl Into<String>,
     op: &str,
     timers: &[crate::TimerSpec],
+    target: Option<&crate::TimerSpec>,
 ) -> CoreTopicEvent {
     CoreTopicEvent::new(
         session_id,
@@ -1043,6 +1044,10 @@ pub fn timer_topic_event(
         json!({
             "op": op,
             "timers": timers,
+            // The timer this event acted on. The full set alone cannot tell a
+            // Host why a user-created timer is missing: deletion and an
+            // in-flight creation both look like absence.
+            "target": target,
         }),
     )
 }
@@ -1624,6 +1629,29 @@ pub fn running_shell_job_exit_topic_event(update: &crate::ShellJobExitUpdate) ->
             "cmd": update.command,
         }),
     };
+    let mut payload = json!({
+    "action": crate::os::local_shell_tool_name(),
+    "action_id": update.tool_call_id,
+    "turn_id": update.turn_id,
+    "input": input,
+    "kind": {
+        "kind": "bash",
+        "command": update.command,
+        "mode": update.kind,
+        "timeout_ms": null,
+    },
+    "active": false,
+    "event": "finish",
+    "status": status,
+    "pid": update.pid,
+    "exit_status": update.status,
+    "capture_error": update.capture_error,
+        "elapsed_ms": update.elapsed_ms,
+        "memory_activity": "none",
+    });
+    if let Some(edits) = &update.edits {
+        payload["edits"] = crate::file_edits::edits_payload(edits);
+    }
     CoreTopicEvent::new(
         update.session_id.clone(),
         CoreTopic::new(
@@ -1637,28 +1665,40 @@ pub fn running_shell_job_exit_topic_event(update: &crate::ShellJobExitUpdate) ->
             }),
         ),
         CoreSessionState::Running,
+        payload,
+    )
+}
+
+/// Live-only mid-run output snapshot of a running action, projected as a
+/// `core.action` "output" event. Interfaces correlate it with the running
+/// start row by action_id; the authoritative finish event later carries the
+/// final bounded preview, so no separate lifecycle state exists. These events
+/// are capped per action and intentionally excluded from chat history.
+pub fn action_output_topic_event(
+    session_id: &str,
+    action: &str,
+    action_id: &str,
+    preview: &str,
+) -> CoreTopicEvent {
+    CoreTopicEvent::new(
+        session_id.to_string(),
+        CoreTopic::new(
+            CORE_TOPIC_ACTION,
+            json!({
+                "name": CORE_TOPIC_ACTION,
+                "action": action,
+                "action_id": action_id,
+                "active": true,
+                "event": "output",
+            }),
+        ),
+        CoreSessionState::Running,
         json!({
-            "action": crate::os::local_shell_tool_name(),
-            "action_id": update.tool_call_id,
-            "turn_id": update.turn_id,
-            "input": input,
-            "kind": {
-                "kind": "bash",
-                "command": update.command,
-                "mode": update.kind,
-                "interval_ms": null,
-                "timeout_ms": null,
-                "loop_timeout_ms": null,
-                "once_timeout_ms": null,
-            },
-            "active": false,
-            "event": "finish",
-            "status": status,
-            "pid": update.pid,
-            "exit_status": update.status,
-            "capture_error": update.capture_error,
-            "elapsed_ms": update.elapsed_ms,
-            "memory_activity": "none",
+            "action": action,
+            "action_id": action_id,
+            "active": true,
+            "event": "output",
+            "tool_output_preview": preview,
         }),
     )
 }
@@ -1682,18 +1722,12 @@ fn action_kind_topic_payload(kind: &CoreActionKind) -> Value {
         CoreActionKind::Bash {
             command,
             mode,
-            interval_ms,
             timeout_ms,
-            loop_timeout_ms,
-            once_timeout_ms,
         } => json!({
             "kind": "bash",
             "command": command,
             "mode": mode,
-            "interval_ms": interval_ms,
             "timeout_ms": timeout_ms,
-            "loop_timeout_ms": loop_timeout_ms,
-            "once_timeout_ms": once_timeout_ms,
         }),
         CoreActionKind::ShellJob { job_id } => json!({
             "kind": "shell_job",
@@ -1735,10 +1769,7 @@ fn action_kind_from_topic_payload(value: &Value, fallback_action: &str) -> CoreA
         "bash" => CoreActionKind::Bash {
             command: value["command"].as_str().unwrap_or_default().to_string(),
             mode: value["mode"].as_str().unwrap_or("normal").to_string(),
-            interval_ms: value["interval_ms"].as_u64(),
             timeout_ms: value["timeout_ms"].as_i64(),
-            loop_timeout_ms: value["loop_timeout_ms"].as_i64(),
-            once_timeout_ms: value["once_timeout_ms"].as_u64(),
         },
         "shell_job" => CoreActionKind::ShellJob {
             job_id: value["job_id"].as_str().unwrap_or_default().to_string(),
@@ -2120,6 +2151,11 @@ pub struct UserSupplement {
     /// queued interruption) instead of the user typing it. It then renders as
     /// a runtime observation rather than a user supplement.
     pub system_input: bool,
+    /// Images the user attached to this supplement (screenshots sent while
+    /// the model was working). Core anchors them to the user block this
+    /// supplement renders into, exactly like turn-start images, so the model
+    /// sees the picture itself instead of only a filename.
+    pub images: Vec<crate::ModelImagePart>,
 }
 
 impl UserSupplement {
@@ -2128,6 +2164,7 @@ impl UserSupplement {
             text: text.into(),
             additional_context,
             system_input: false,
+            images: Vec::new(),
         }
     }
 
@@ -2138,11 +2175,17 @@ impl UserSupplement {
             text: text.into(),
             additional_context,
             system_input: true,
+            images: Vec::new(),
         }
     }
 
     pub fn with_system_input(mut self, system_input: bool) -> Self {
         self.system_input = system_input;
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<crate::ModelImagePart>) -> Self {
+        self.images = images;
         self
     }
 }
@@ -2168,7 +2211,7 @@ pub fn normalize_user_supplements_with_context(
         .into_iter()
         .filter_map(|mut supplement| {
             supplement.text = supplement.text.trim().to_string();
-            if supplement.text.is_empty() {
+            if supplement.text.is_empty() && supplement.images.is_empty() {
                 return None;
             }
             supplement.additional_context = supplement

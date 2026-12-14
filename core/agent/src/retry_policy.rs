@@ -63,6 +63,10 @@ pub struct ModelCallOutcome<T> {
     /// parallel-tool control field. The caller must keep native tools enabled
     /// but schedule returned sibling calls sequentially.
     pub parallel_tool_control_omitted: bool,
+    /// The formal request succeeded only after stripping the provider-specific
+    /// reasoning continuation (`reasoning_content`) the catalog predicted as
+    /// supported. The caller latches the downgrade for later requests.
+    pub reasoning_input_rejected: bool,
     /// Provider reasoning/thinking text observed while streaming this response.
     /// Diagnostics only; never rendered as assistant content.
     pub reasoning: String,
@@ -135,40 +139,19 @@ pub fn is_retryable_model_system_error(error: &str) -> bool {
     {
         return true;
     }
-    if let Some(details) = lower.strip_prefix("model_responses_stream_failed:") {
-        return [
-            "server_is_overloaded",
-            "server_error",
-            "internal_error",
-            "service_unavailable",
-            "temporarily_unavailable",
-            "rate_limit_exceeded",
-            "rate_limited",
-            "timeout",
-            "overloaded_error",
-            "api_error",
-        ]
-        .iter()
-        .any(|signal| details.contains(signal));
-    }
-    // A stream failure without extractable details, or a stream that ended
-    // without its terminal message, means the provider broke the stream:
-    // server-side, transient, and exactly what a fresh attempt is for.
-    if lower == "model_responses_stream_failed"
+    // Past the transport prefix checks the failure carries a provider status
+    // and (when documented) a business code. Retry decisions read the class
+    // written into the canonical header, never the provider message text.
+    let facts = crate::model_error::parse_model_error(error);
+    if lower.starts_with("model_responses_stream_failed")
         || lower == "model_responses_stream_missing_terminal"
     {
-        return true;
+        // A stream that failed, or ended without its terminal event, is a
+        // provider-side break: transient unless the classified cause is
+        // terminal (bad request, credentials, content policy, oversized input).
+        return !facts.class.terminal();
     }
-    if let Some(status_text) = lower.strip_prefix("model_http_") {
-        let status: u16 = status_text
-            .chars()
-            .take_while(|ch| ch.is_ascii_digit())
-            .collect::<String>()
-            .parse()
-            .unwrap_or(0);
-        return matches!(status, 408 | 409 | 425 | 429) || status >= 500;
-    }
-    false
+    facts.class.retryable()
 }
 
 /// Deterministic "this endpoint is currently unusable" failures: a missing
@@ -180,8 +163,9 @@ pub fn is_retryable_model_system_error(error: &str) -> bool {
 pub fn is_endpoint_unavailable_error(error: &str) -> bool {
     let lower = error.to_lowercase();
     lower.starts_with("missing_api_key")
-        || lower.starts_with("model_http_401")
-        || lower.starts_with("model_http_402")
+        || crate::model_error::parse_model_error(error)
+            .class
+            .endpoint_unavailable()
 }
 
 fn is_legacy_response_header_transport_error(lower_error: &str) -> bool {
@@ -276,6 +260,43 @@ pub fn is_explicit_parallel_tool_control_unsupported(error: &str) -> bool {
     names_parallel_field && explicitly_rejects_field
 }
 
+/// True when the provider rejected the request because of the provider-specific
+/// reasoning continuation field (`reasoning_content`). The catalog predicted
+/// support, but the provider refuses the field at runtime. The caller retries
+/// the same round without it and latches the downgrade for later requests.
+pub fn is_reasoning_content_input_rejected(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    let Some(status_text) = lower.strip_prefix("model_http_") else {
+        return false;
+    };
+    let status: u16 = status_text
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    if !(400..500).contains(&status) || matches!(status, 401 | 403 | 408 | 409 | 413 | 425 | 429) {
+        return false;
+    }
+    let names_reasoning_field = lower.contains("reasoning_content");
+    let explicitly_rejects_field = [
+        "unsupported",
+        "not supported",
+        "does not support",
+        "unknown field",
+        "unknown parameter",
+        "unrecognized",
+        "unexpected field",
+        "unexpected parameter",
+        "not allowed",
+        "not permitted",
+        "extra inputs are not permitted",
+    ]
+    .iter()
+    .any(|signal| lower.contains(signal));
+    names_reasoning_field && explicitly_rejects_field
+}
+
 /// True when a native model response carried a tool call that cannot be
 /// accepted as protocol-compliant input (missing id/name, non-JSON
 /// `arguments`, or non-object arguments). The rejected response never reached
@@ -292,6 +313,14 @@ pub fn is_invalid_native_tool_call_error(error: &str) -> bool {
 }
 
 pub fn is_model_input_too_large_error(error: &str) -> bool {
+    if crate::model_error::parse_model_error(error).class
+        == crate::model_error::ModelErrorClass::InputTooLarge
+    {
+        return true;
+    }
+    // Providers that publish no business codes (or a localized message only)
+    // still need the overflow path; this text fallback is the last resort and
+    // only runs when the class said nothing.
     let lower = error.to_ascii_lowercase();
     let input_subject =
         lower.contains("input") || lower.contains("prompt") || lower.contains("context");
@@ -322,16 +351,12 @@ pub fn is_model_input_too_large_error(error: &str) -> bool {
 /// trigger for endpoint-chain failover: the endpoint's quota is exhausted and
 /// in-place backoff retries would only burn wall-clock time.
 pub fn is_model_rate_limited_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    if lower.starts_with("model_http_429:") {
-        return true;
-    }
-    if let Some(details) = lower.strip_prefix("model_responses_stream_failed:") {
-        return ["rate_limit_exceeded", "rate_limited", "quota"]
-            .iter()
-            .any(|signal| details.contains(signal));
-    }
-    false
+    // Quota-window failures: rate limits and exhausted usage windows. Billing
+    // arrears (402 / zhipu 1113) are *not* in this family; they mark the
+    // endpoint unavailable so the chain switches instead of retrying.
+    crate::model_error::parse_model_error(error)
+        .class
+        .quota_window()
 }
 
 #[cfg(test)]

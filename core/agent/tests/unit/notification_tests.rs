@@ -53,10 +53,7 @@ fn notification_events_are_protocol_independent_core_data() {
                 kind: CoreActionKind::Bash {
                     command: "pwd".to_string(),
                     mode: "normal".to_string(),
-                    interval_ms: None,
                     timeout_ms: Some(5000),
-                    loop_timeout_ms: None,
-                    once_timeout_ms: None,
                 },
                 active: true,
                 memory_activity: CoreMemoryActivity::None,
@@ -127,9 +124,9 @@ fn grouped_actions_emit_each_action_without_intent_metadata() {
 fn run_bash_notifications_publish_effective_wait_budgets() {
     let suite = ResponseProtocolKind::Json.suite();
     let envelope = suite.parse(
-        r#"{"working_still_action":[{"run_bash":{"cmd":"sleep 10"}},{"run_bash":{"loop_cmd":"test -f done","interval_ms":1000}},{"run_bash":{"cmd":"long-task","background":true}}]}"#,
+        r#"{"working_still_action":[{"run_bash":{"cmd":"sleep 10"}},{"run_bash":{"cmd":"printf b","timeout_ms":25000}},{"run_bash":{"cmd":"long-task","background":true}}]}"#,
         &crate::capability::CapabilityRegistry::builtin_for_host(
-            crate::capability::CapabilityHostProfile::with_local_command_execution(),
+            crate::CapabilityHostProfile::with_local_command_execution(),
         ),
     );
     let events = notifications_from_envelope(&envelope);
@@ -139,19 +136,10 @@ fn run_bash_notifications_publish_effective_wait_budgets() {
             CoreNotification::Action {
                 kind:
                     CoreActionKind::Bash {
-                        mode,
-                        timeout_ms,
-                        loop_timeout_ms,
-                        once_timeout_ms,
-                        ..
+                        mode, timeout_ms, ..
                     },
                 ..
-            } => Some((
-                mode.as_str(),
-                *timeout_ms,
-                *loop_timeout_ms,
-                *once_timeout_ms,
-            )),
+            } => Some((mode.as_str(), *timeout_ms)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -159,20 +147,20 @@ fn run_bash_notifications_publish_effective_wait_budgets() {
     assert_eq!(
         bash_kinds,
         vec![
-            ("normal", Some(5000), None, None),
-            ("poll", None, Some(600_000), Some(5000)),
-            ("background", None, None, None),
+            ("normal", Some(5000)),
+            ("normal", Some(25000)),
+            ("background", None),
         ]
     );
 }
 
 #[test]
-fn run_powershell_notification_is_an_active_local_command_with_polling_metadata() {
+fn run_powershell_notification_is_an_active_local_command() {
     let suite = ResponseProtocolKind::Json.suite();
     let envelope = suite.parse(
-        r#"{"working_still_action":[{"run_powershell":{"loop_cmd":"if (Test-Path done) { exit 0 } else { exit 1 }","interval_ms":750,"loop_timeout_ms":120000,"once_timeout_ms":4000}}]}"#,
+        r#"{"working_still_action":[{"run_powershell":{"cmd":"Get-ChildItem","timeout_ms":9000}}]}"#,
         &crate::capability::CapabilityRegistry::builtin_for_host(
-            crate::capability::CapabilityHostProfile::windows_with_local_command_execution(),
+            crate::CapabilityHostProfile::windows_with_local_command_execution(),
         ),
     );
     let events = notifications_from_envelope(&envelope);
@@ -182,18 +170,17 @@ fn run_powershell_notification_is_an_active_local_command_with_polling_metadata(
             CoreNotification::Action {
                 action,
                 active: true,
-                kind: CoreActionKind::Bash {
-                    command,
-                    mode,
-                    interval_ms: Some(750),
-                    loop_timeout_ms: Some(120000),
-                    once_timeout_ms: Some(4000),
-                    ..
-                },
+                kind:
+                    CoreActionKind::Bash {
+                        command,
+                        mode,
+                        timeout_ms: Some(9000),
+                        ..
+                    },
                 ..
             } if action == "run_powershell"
-                && command.contains("Test-Path")
-                && mode == "poll"
+                && command == "Get-ChildItem"
+                && mode == "normal"
         )
     }));
 }

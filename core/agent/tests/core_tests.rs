@@ -946,7 +946,7 @@ fn mcp_action_runs_through_protocol_registry_and_executor() {
 fn native_mode_lists_builtin_names_in_static_and_mcp_descriptions_in_api_field() {
     let memory_dir = tmp_dir("native_mcp_not_static");
     let mut core = test_core(
-        "STATIC\n{{TOOL_CATALOG}}\n{{RESPONSE_PROTOCOL_SECTION}}",
+        "STATIC\n{{TOOL_CATALOG_SECTION_HEADING}}\n\n{{TOOL_CATALOG}}\n{{RESPONSE_PROTOCOL_SECTION}}",
         profile("model"),
         &memory_dir,
     );
@@ -1007,8 +1007,9 @@ fn native_mode_lists_builtin_names_in_static_and_mcp_descriptions_in_api_field()
     assert!(prompt.starts_with("[BEGIN SYSTEM PROMPT]\n"), "{prompt}");
     assert!(!prompt.contains("<Timem System Prompt>"));
     let static_end = prompt.find("[END SYSTEM PROMPT]").unwrap();
+    assert!(prompt.contains("## Built-in Tools"), "{prompt}");
     assert!(
-        prompt.contains("The runtime exposes the following tools:"),
+        prompt.contains("`run_bash`: Run local shell commands."),
         "{prompt}"
     );
     assert!(prompt.contains("`run_bash`"), "{prompt}");
@@ -1019,7 +1020,11 @@ fn native_mode_lists_builtin_names_in_static_and_mcp_descriptions_in_api_field()
         "native mode must not duplicate tool descriptions in the static prompt: {prompt}"
     );
     assert!(!prompt.contains("\"input_schema\""), "{prompt}");
-    assert!(!prompt.contains("mcp_demo_mcp__echo"), "{prompt}");
+    assert!(
+        prompt.contains("## Current MCP Tools")
+            && prompt.contains("`mcp_demo_mcp__echo`: Echo a value"),
+        "native mode lists MCP summaries in the prompt: {prompt}"
+    );
     assert!(!prompt.contains("MCP update:"), "{prompt}");
 
     let request = core.model_interaction_request(prompt.clone());
@@ -1068,7 +1073,11 @@ fn native_mode_lists_builtin_names_in_static_and_mcp_descriptions_in_api_field()
         &prompt[..static_end],
         "MCP changes must not invalidate the native builtin static prefix"
     );
-    assert!(!updated_prompt.contains("mcp_demo_mcp__search"));
+    assert!(
+        updated_prompt.contains("## Current MCP Tools")
+            && updated_prompt.contains("`mcp_demo_mcp__search`: Search dynamically"),
+        "the per-request MCP section follows the latest MCP set: {updated_prompt}"
+    );
     assert!(!updated_prompt.contains("MCP update:"));
     let updated_request = core.model_interaction_request(updated_prompt.clone());
     assert!(updated_request.tools[updated_request.static_tool_count..]
@@ -1306,7 +1315,7 @@ fn prompt_is_append_only_and_segmented() {
         other => panic!("unexpected step: {other:?}"),
     };
     assert!(second.contains("[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]"));
-    assert!(second.contains("## TIMEM_ASSISTANT"));
+    assert!(second.contains("## ASSISTANT"));
     assert!(second.contains(r#"{"status":"ALL_FINISHED","final_answer":"你好"}"#));
     assert!(!second.contains("All previous pending open tasks are completed."));
     assert!(second.contains("\n\n继续"));
@@ -1362,7 +1371,7 @@ fn extracted_assistant_replay_mode_keeps_legacy_free_talk_and_final_answer_shape
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
-    assert!(prompt.contains("## TIMEM_ASSISTANT"));
+    assert!(prompt.contains("## ASSISTANT"));
     assert!(prompt.contains("先分析"));
     assert!(prompt.contains(
         "All previous pending open tasks are completed. Do not repeat this previous answer unless the user asks to quote it. Final Answer:\n你好"
@@ -1677,7 +1686,7 @@ fn raw_assistant_replay_is_included_before_action_results_for_working_turns() {
         other => panic!("unexpected step: {other:?}"),
     };
 
-    let assistant = prompt.find("## TIMEM_ASSISTANT").unwrap();
+    let assistant = prompt.find("## ASSISTANT").unwrap();
     let raw = prompt.find(raw_response).unwrap();
     let system_result = prompt
         .find("The following are results of the actions generated in response:")
@@ -1685,7 +1694,7 @@ fn raw_assistant_replay_is_included_before_action_results_for_working_turns() {
     assert!(assistant < raw);
     assert!(raw < system_result);
     assert!(!action_results(&prompt).is_empty());
-    assert!(!prompt.contains("## TIMEM_ASSISTANT\n\n需要读取自身信息。"));
+    assert!(!prompt.contains("## ASSISTANT\n\n需要读取自身信息。"));
 }
 
 #[test]
@@ -1803,7 +1812,7 @@ fn malformed_xml_repair_output_remains_wrapped_and_escaped() {
 }
 
 #[test]
-fn assistant_prompt_heading_uses_current_worker_speaker_name() {
+fn assistant_prompt_heading_is_the_fixed_protocol_role_name() {
     let mut core = test_core("STATIC", profile("qwen-plus"), tmp_dir("assistant_heading"));
     core.set_assistant_speaker_name("ID2\nignored");
     assert_eq!(core.assistant_speaker_name(), "ID2 ignored");
@@ -1822,8 +1831,8 @@ fn assistant_prompt_heading_uses_current_worker_speaker_name() {
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
-    assert!(prompt.contains("## ID2 ignored"));
-    assert!(!prompt.contains("## TIMEM_ASSISTANT\n\nAll previous"));
+    assert!(prompt.contains("\n## ASSISTANT\n"));
+    assert!(!prompt.contains("## ID2 ignored"));
 }
 
 #[test]
@@ -1841,7 +1850,7 @@ fn assistant_name_is_not_explained_in_static_prompt_and_action_results_remain_cl
     };
 
     assert!(!prompt.contains("Your identity in prompt history"));
-    assert!(prompt.contains("## Ai4"));
+    assert!(prompt.contains("## ASSISTANT"));
     assert!(!prompt.contains("ASSSISTANT_ID"));
     assert!(!prompt.contains("{{ASSSISTANT_ID}}"));
     assert!(!prompt.contains("CURRENT_ASSISTANT_NAME"));
@@ -2132,12 +2141,14 @@ fn runtime_config_update_is_core_owned_and_updates_runtime_state() {
     };
     let mut bash = BashApprovalMode::Ask;
     let mut work = agent_core::WorkInstructionLoadMode::Silent;
+    let mut include_reasoning = false;
 
     let report = core
         .apply_runtime_config_update(
             &mut config,
             &mut bash,
             &mut work,
+            &mut include_reasoning,
             RuntimeConfigField::MaxInput,
             "3K",
         )
@@ -2176,6 +2187,7 @@ fn runtime_config_update_is_core_owned_and_updates_runtime_state() {
             &mut config,
             &mut bash,
             &mut work,
+            &mut include_reasoning,
             RuntimeConfigField::BashApproval,
             "approve",
         )
@@ -2189,6 +2201,7 @@ fn runtime_config_update_is_core_owned_and_updates_runtime_state() {
             &mut config,
             &mut bash,
             &mut work,
+            &mut include_reasoning,
             RuntimeConfigField::WorkInstructions,
             "off",
         )
@@ -2196,6 +2209,36 @@ fn runtime_config_update_is_core_owned_and_updates_runtime_state() {
     assert_eq!(report.key, "TIMEM_WORK_INSTRUCTIONS");
     assert_eq!(report.value, "off");
     assert_eq!(work, agent_core::WorkInstructionLoadMode::Off);
+
+    let report = core
+        .apply_runtime_config_update(
+            &mut config,
+            &mut bash,
+            &mut work,
+            &mut include_reasoning,
+            RuntimeConfigField::IncludeReasoningInContext,
+            "on",
+        )
+        .unwrap();
+    assert_eq!(report.key, "TIMEM_INCLUDE_REASONING_IN_CONTEXT");
+    assert_eq!(report.value, "on");
+    assert!(include_reasoning);
+
+    let report = core
+        .apply_runtime_config_update(
+            &mut config,
+            &mut bash,
+            &mut work,
+            &mut include_reasoning,
+            RuntimeConfigField::IncludeReasoningInContext,
+            "bogus",
+        )
+        .unwrap_err();
+    assert_eq!(
+        report,
+        agent_core::RuntimeConfigApplyError::InvalidIncludeReasoningInContext
+    );
+    assert!(include_reasoning);
 }
 
 #[test]
@@ -2218,7 +2261,7 @@ fn runtime_host_configuration_sync_is_core_owned() {
         http_transport: Default::default(),
     };
 
-    core.configure_runtime_from_host(&config, BashApprovalMode::Approve);
+    core.configure_runtime_from_host(&config, BashApprovalMode::Approve, false);
 
     let _ = core.begin_turn("seed", None);
     let step = core.apply_model_response(LlmResponse {
@@ -2444,7 +2487,7 @@ fn shorter_worker_role_description_is_not_mistaken_for_a_repeated_prefix() {
 }
 
 #[test]
-fn worker_role_is_expanded_again_after_its_delta_is_removed_by_compression() {
+fn worker_role_description_is_reinjected_after_compression() {
     let mut core = test_core(
         "STATIC",
         profile("qwen-plus"),
@@ -2468,7 +2511,13 @@ fn worker_role_is_expanded_again_after_its_delta_is_removed_by_compression() {
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
-    assert!(!compacted_prompt.contains("comply this worker's methodology: Inspect evidence."));
+    assert_eq!(
+        compacted_prompt
+            .matches("comply this worker's methodology: Inspect evidence.")
+            .count(),
+        1,
+        "compaction must re-anchor the role description: {compacted_prompt}"
+    );
 
     let prompt = match core.begin_turn("second task", Some(&role)) {
         CoreStep::NeedModel { prompt, .. } => prompt,
@@ -2480,7 +2529,11 @@ fn worker_role_is_expanded_again_after_its_delta_is_removed_by_compression() {
             .count(),
         1
     );
-    assert!(!prompt.contains("(also used in the above)"));
+    assert_eq!(
+        prompt.matches("(also used in the above)").count(),
+        1,
+        "the next turn must reference the visible description: {prompt}"
+    );
     assert!(!prompt.contains(WORKER_ROLE_CONTEXT_PREFIX));
 }
 
@@ -2938,8 +2991,10 @@ fn clear_context_restates_runtime_known_state_once() {
         after_ms: Some(3_600_000),
         at: None,
         interval_ms: None,
+        trigger: None,
         queue_timeout_minutes: u64::MAX,
         created_by: "user".to_string(),
+        allow_agent_edit: true,
     }]);
     core.record_turn_start_audit(&audit, "session_snap", "turn_0", "seed");
     let _ = core.begin_turn("seed task", None);
@@ -3217,6 +3272,49 @@ fn compaction_confirmation_carries_the_session_work_file() {
 }
 
 #[test]
+fn compaction_reinjects_tool_repo_hint_once() {
+    let marker = "unique_tool_repo_compaction_marker_51bd";
+    let context = format!(
+        "Previously accumulated reusable scripts are available at: /tmp/tools\n{marker}\nThe tool directories have semantic names."
+    );
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("compact_tool_repo_hint"),
+    );
+    let _ = core.begin_turn("first", Some(&context));
+
+    let step = core.apply_model_response(LlmResponse {
+        tool_calls: Vec::new(),
+        content: scored(
+            r#"{"context_compress":{"summary":"retain task state","keywords":"checkpoint keywords"}}"#,
+        ),
+        model_name: "qwen-plus".to_string(),
+        usage: usage(),
+        truncated: false,
+    });
+    let prompt = match step {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected model continuation, got {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches(marker).count(),
+        1,
+        "compaction must re-inject the tool-repo hint once: {prompt}"
+    );
+
+    let next = match core.begin_turn("second", Some(&context)) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert_eq!(
+        next.matches(marker).count(),
+        1,
+        "the re-injected tool-repo hint must stay one-time: {next}"
+    );
+}
+
+#[test]
 fn missing_durable_score_does_not_block_valid_actions() {
     let dir = tmp_dir("durable_ctx_score_not_required");
     fs::write(
@@ -3292,7 +3390,7 @@ fn context_compress_summary_only_removes_all_existing_deltas() {
     assert!(!prompt.contains("Context compress summary replacing"));
     assert_eq!(prompt.matches("remove stale test delta").count(), 1);
     let assistant = prompt
-        .find("## TIMEM_ASSISTANT (context compression summary)")
+        .find("## ASSISTANT (context compression summary)")
         .unwrap();
     let compact_request = prompt.find("remove stale test delta").unwrap();
     let compact_result = prompt.find("context compressed successfully.").unwrap();
@@ -3340,7 +3438,7 @@ fn extracted_replay_keeps_compact_summary_once_as_assistant_before_system_result
 
     assert_eq!(prompt.matches("retain extracted compact state").count(), 1);
     let assistant = prompt
-        .find("## TIMEM_ASSISTANT (context compression summary)")
+        .find("## ASSISTANT (context compression summary)")
         .unwrap();
     let summary = prompt.find("retain extracted compact state").unwrap();
     let compact_result = prompt.find("context compressed successfully.").unwrap();
@@ -3450,7 +3548,7 @@ fn response_context_compress_hides_refs_and_appends_summary_slice() {
     };
 
     assert!(prompt.contains("## RUNTIME"));
-    assert!(prompt.contains("## TIMEM_ASSISTANT (context compression summary)"));
+    assert!(prompt.contains("## ASSISTANT (context compression summary)"));
     assert!(prompt.contains("旧任务已经完成，只保留 compact 后的测试摘要"));
     assert!(prompt.contains("context compressed successfully."));
     assert!(prompt.contains("CWD: "));
@@ -4126,10 +4224,8 @@ fn builtin_tools_end_to_end_parse_validate_and_execute_manifest_args() {
                 "timeout_ms": 5000
             }}],
             [{"run_bash": {
-                "loop_cmd": format!("test -f {}", loop_marker.display()),
-                "interval_ms": 10,
-                "loop_timeout_ms": 500,
-                "once_timeout_ms": 200
+                "cmd": format!("while [ ! -f '{}' ]; do sleep 0.01; done", loop_marker.display()),
+                "timeout_ms": 5000
             }}],
             [{"run_bash": {
                 "cmd": "sleep 0.1; printf builtin-bg",
@@ -4195,10 +4291,13 @@ fn builtin_tools_end_to_end_parse_validate_and_execute_manifest_args() {
     assert!(prompt.contains("TimemAi"));
     assert!(!action_results(&prompt).is_empty());
     assert!(prompt.contains("builtin-normal"));
+    // The while-loop wait finished with the marker present and reports no
+    // repeat contract: the model owns the loop, the runtime only runs it.
     assert!(
-        has_runtime_metadata(&prompt, "polling_state", json!("finished")),
+        has_runtime_metadata(&prompt, "status", json!("completed")),
         "{prompt}"
     );
+    assert!(!prompt.contains("repeat_state"), "{prompt}");
     assert!(
         has_runtime_metadata(&prompt, "status", json!("background_running")),
         "{prompt}"
@@ -4813,7 +4912,7 @@ fn protocol_repair_delta_separates_previous_output_from_system_error() {
     };
 
     let assistant_pos = prompt
-        .find("## TIMEM_ASSISTANT")
+        .find("## ASSISTANT")
         .expect("missing assistant repair slice");
     let raw_pos = prompt
         .find(raw_response)
@@ -5153,7 +5252,7 @@ fn model_repair_audit_is_core_owned_when_applying_response() {
     assert!(records[0]["rendered"]
         .as_str()
         .unwrap()
-        .contains("## ASSISTANT:\n"));
+        .contains("## ASSISTANT\n"));
     assert!(records[0]["rendered"]
         .as_str()
         .unwrap()
@@ -6149,10 +6248,10 @@ fn context_compress_offload_rejects_invalid_prompt_refs_without_writing() {
         .is_none());
     assert!(prompt.contains("checking compact refs"));
     assert!(prompt.contains("bad refs should not write scratch"));
-    let assistant = prompt.find("## TIMEM_ASSISTANT").unwrap();
+    let assistant = prompt.find("## ASSISTANT").unwrap();
     let action_result = prompt.find(r#"{"action_result":"#).unwrap();
     assert!(assistant < action_result);
-    assert!(!prompt.contains("## TIMEM_ASSISTANT (context compression summary)"));
+    assert!(!prompt.contains("## ASSISTANT (context compression summary)"));
     assert!(!core.scratch_file().exists());
 }
 
@@ -6437,7 +6536,7 @@ fn sql_read_rejects_write_statement() {
         other => panic!("unexpected step: {other:?}"),
     };
     assert!(!action_results(&prompt).is_empty());
-    assert!(prompt.contains("error: read_only_sql_required"));
+    assert!(prompt.contains("Cannot run the SQL query (read_only_sql_required)"));
 }
 
 #[test]
@@ -6483,7 +6582,7 @@ fn sql_read_rejects_other_tables() {
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
-    assert!(prompt.contains("error: only_declared_tables_are_allowed"));
+    assert!(prompt.contains("Cannot run the SQL query (only_declared_tables_are_allowed)"));
 }
 
 #[test]
@@ -6552,7 +6651,7 @@ fn memory_sql_query_rejects_chat_messages_table_info() {
         other => panic!("unexpected step: {other:?}"),
     };
     assert!(!action_results(&prompt).is_empty());
-    assert!(prompt.contains("error: only_declared_tables_are_allowed"));
+    assert!(prompt.contains("Cannot run the SQL query (only_declared_tables_are_allowed)"));
 }
 
 #[test]
@@ -6570,7 +6669,7 @@ fn memory_sql_query_rejects_non_memories_pragma() {
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
-    assert!(prompt.contains("error: only_declared_tables_are_allowed"));
+    assert!(prompt.contains("Cannot run the SQL query (only_declared_tables_are_allowed)"));
 }
 
 #[test]
@@ -6804,7 +6903,7 @@ fn memory_sql_query_rejects_chat_messages_reads() {
         other => panic!("unexpected step: {other:?}"),
     };
     assert!(!action_results(&prompt).is_empty());
-    assert!(prompt.contains("error: only_declared_tables_are_allowed"));
+    assert!(prompt.contains("Cannot run the SQL query (only_declared_tables_are_allowed)"));
 }
 
 #[test]
@@ -6878,7 +6977,7 @@ fn memory_sql_query_rejects_raw_update_sql() {
         other => panic!("unexpected step: {other:?}"),
     };
     assert!(!action_results(&prompt).is_empty());
-    assert!(prompt.contains("error: read_only_sql_required"));
+    assert!(prompt.contains("Cannot run the SQL query (read_only_sql_required)"));
 }
 
 #[test]
@@ -6909,7 +7008,7 @@ fn memory_sql_query_rejects_chat_history_delete_sql() {
         other => panic!("unexpected step: {other:?}"),
     };
     assert!(!action_results(&prompt).is_empty());
-    assert!(prompt.contains("error: read_only_sql_required"));
+    assert!(prompt.contains("Cannot run the SQL query (read_only_sql_required)"));
     assert_eq!(fs::read_to_string(&audit_file).unwrap(), before);
 }
 
@@ -8342,7 +8441,7 @@ fn run_bash_missing_command_returns_tool_input_error() {
         other => panic!("unexpected step: {other:?}"),
     };
     assert!(prompt.contains("response is not protocol compliant"));
-    assert!(prompt.contains("actions[0].input.any_required:cmd|loop_cmd"));
+    assert!(prompt.contains("actions[0].input.any_required:cmd|command"));
     assert!(!prompt.contains("Action result: run_bash"));
 }
 
@@ -8475,7 +8574,9 @@ fn ci_realistic_multiturn_memory_tools_security_and_shrink_story() {
         other => panic!("unexpected step: {other:?}"),
     };
     assert!(!action_results(&delete_prompt).is_empty());
-    assert!(delete_prompt.contains("error: id_not_found"));
+    assert!(
+        delete_prompt.contains("No durable memory row with this id exists (detail: id_not_found)")
+    );
 
     let delete_prompt = match core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -8820,7 +8921,7 @@ fn free_talk_field_is_persisted_as_llm_free_talk_slice() {
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
-    assert!(prompt.contains("## TIMEM_ASSISTANT"));
+    assert!(prompt.contains("## ASSISTANT"));
     assert!(prompt.contains("推导一下"));
     assert!(!prompt.contains("Free_talk:"));
 }
@@ -9507,10 +9608,7 @@ fn agent_core_dispatches_owned_structured_topic_events_to_host_sink() {
         agent_core::CoreActionKind::Bash {
             command: "rg --files -g '*.rs'".to_string(),
             mode: "normal".to_string(),
-            interval_ms: None,
             timeout_ms: Some(5000),
-            loop_timeout_ms: None,
-            once_timeout_ms: None,
         }
     );
     assert!(action.active);
@@ -9629,7 +9727,7 @@ fn rendered_prompt_tool_catalog_is_generated_from_capability_manifests() {
     assert!(prompt.contains("#### `run_bash`"));
     assert!(!prompt.contains("#### `shell_job_status`"));
     assert!(!prompt.contains("\"release_quality_gate\""));
-    assert!(prompt.contains("Unified local memory manager"));
+    assert!(prompt.contains("Search and save durable user facts"));
     assert!(prompt.contains("Read a bounded range from a normal text file"));
     assert!(prompt.contains("`timeout_ms` is only how long Timem waits"));
     assert!(prompt.contains("It is not a kill deadline"));
@@ -10298,7 +10396,14 @@ fn self_tool_cwd_failure_keeps_context_and_emits_no_structured_state() {
         has_runtime_metadata(&prompt, "error_type", json!("InvalidPath")),
         "{prompt}"
     );
-    assert_eq!(tool_contents(&prompt), vec!["path_not_found".to_string()]);
+    assert_eq!(
+        tool_contents(&prompt),
+        vec![
+            "The working directory was not changed: the path does not exist (detail: \
+             path_not_found). Check the path and retry."
+                .to_string()
+        ]
+    );
     assert!(!has_tool_output_containing(&prompt, "content", "/forged"));
     assert!(!has_tool_output_containing(
         &prompt,
@@ -11289,4 +11394,514 @@ fn serial_tool_action_counts_toward_turn_stats_tool_calls() {
         ),
         other => panic!("expected final step, got {other:?}"),
     }
+}
+
+#[test]
+fn include_reasoning_opted_out_omits_captured_reasoning() {
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("include_reasoning_opted_out"),
+    );
+    // The runtime option defaults on; an explicit opt-out must suppress the
+    // replay for every later response while still consuming the capture.
+    core.set_include_reasoning_in_context(false);
+    core.set_model_reasoning("SECRET REASONING CHAIN", false);
+    let _ = core.begin_turn("seed", None);
+    let step = core.apply_model_response(LlmResponse {
+        tool_calls: Vec::new(),
+        content: scored(r#"{"status":"ALL_FINISHED","final_answer":"seeded"}"#),
+        model_name: "qwen-plus".to_string(),
+        usage: usage_with_prompt_tokens(1_000),
+        truncated: false,
+    });
+    assert!(matches!(step, CoreStep::Final(_)));
+
+    let prompt = match core.begin_turn("next", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(!prompt.contains("SECRET REASONING CHAIN"));
+
+    // The pending capture is consumed even when the opt-in is off, so a later
+    // enablement must never replay stale reasoning.
+    core.set_include_reasoning_in_context(true);
+    let prompt = match core.begin_turn("again", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(!prompt.contains("SECRET REASONING CHAIN"));
+}
+
+#[test]
+fn include_reasoning_defaults_on_and_replays_without_explicit_enablement() {
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("include_reasoning_default_on"),
+    );
+    core.set_model_reasoning("DEFAULT ON REASONING", false);
+    let _ = core.begin_turn("seed", None);
+    let step = core.apply_model_response(LlmResponse {
+        tool_calls: Vec::new(),
+        content: scored(r#"{"status":"ALL_FINISHED","final_answer":"seeded"}"#),
+        model_name: "qwen-plus".to_string(),
+        usage: usage_with_prompt_tokens(1_000),
+        truncated: false,
+    });
+    assert!(matches!(step, CoreStep::Final(_)));
+
+    let prompt = match core.begin_turn("next", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(
+        prompt.contains("DEFAULT ON REASONING"),
+        "reasoning replay must default on: {prompt}"
+    );
+}
+
+#[test]
+fn include_reasoning_replays_captured_reasoning_before_final_answer() {
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("include_reasoning_replay"),
+    );
+    core.set_include_reasoning_in_context(true);
+    core.set_model_reasoning(
+        "STEP ONE inspect the build.\nSTEP TWO verify the output.",
+        true,
+    );
+    let _ = core.begin_turn("seed", None);
+    let step = core.apply_model_response(LlmResponse {
+        tool_calls: Vec::new(),
+        content: scored(r#"{"status":"ALL_FINISHED","final_answer":"seeded answer"}"#),
+        model_name: "qwen-plus".to_string(),
+        usage: usage_with_prompt_tokens(1_000),
+        truncated: false,
+    });
+    assert!(matches!(step, CoreStep::Final(_)));
+
+    let prompt = match core.begin_turn("next", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(prompt.contains("STEP ONE inspect the build."));
+    assert!(prompt.contains("STEP TWO verify the output."));
+    assert!(prompt.contains("[reasoning truncated]"));
+    let reasoning_pos = prompt.find("STEP ONE inspect the build.").unwrap();
+    let answer_pos = prompt.find("seeded answer").unwrap();
+    assert!(reasoning_pos < answer_pos);
+}
+
+#[test]
+fn include_reasoning_without_captured_reasoning_omits_the_slice() {
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("include_reasoning_no_capture"),
+    );
+    core.set_include_reasoning_in_context(true);
+    let _ = core.begin_turn("seed", None);
+    let step = core.apply_model_response(LlmResponse {
+        tool_calls: Vec::new(),
+        content: scored(r#"{"status":"ALL_FINISHED","final_answer":"plain finish"}"#),
+        model_name: "qwen-plus".to_string(),
+        usage: usage_with_prompt_tokens(1_000),
+        truncated: false,
+    });
+    assert!(matches!(step, CoreStep::Final(_)));
+
+    let prompt = match core.begin_turn("next", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(!prompt.contains("[reasoning truncated]"));
+    assert!(!prompt.contains("model_reasoning"));
+}
+
+#[test]
+fn include_reasoning_stays_in_context_across_later_turns() {
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("include_reasoning_persistent"),
+    );
+    core.set_model_reasoning("PERSISTENT_REASONING_CHAIN", false);
+    let _ = core.begin_turn("first", None);
+    let step = core.apply_model_response(LlmResponse {
+        tool_calls: Vec::new(),
+        content: scored(r#"{"status":"ALL_FINISHED","final_answer":"first answer"}"#),
+        model_name: "qwen-plus".to_string(),
+        usage: usage_with_prompt_tokens(1_000),
+        truncated: false,
+    });
+    assert!(matches!(step, CoreStep::Final(_)));
+
+    // Second turn: the model returns no reasoning at all. The first turn's
+    // reasoning must still be rendered because it lives in the context deltas.
+    let _ = core.begin_turn("second", None);
+    let step = core.apply_model_response(LlmResponse {
+        tool_calls: Vec::new(),
+        content: scored(r#"{"status":"ALL_FINISHED","final_answer":"second answer"}"#),
+        model_name: "qwen-plus".to_string(),
+        usage: usage_with_prompt_tokens(1_000),
+        truncated: false,
+    });
+    assert!(matches!(step, CoreStep::Final(_)));
+
+    let prompt = match core.begin_turn("third", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(
+        prompt.contains("PERSISTENT_REASONING_CHAIN"),
+        "reasoning must persist in the context after later turns: {prompt}"
+    );
+    assert!(prompt.contains("first answer"));
+    assert!(prompt.contains("second answer"));
+}
+
+#[test]
+fn include_reasoning_replays_on_native_tool_rounds() {
+    // Regression: native tool rounds never funnel through
+    // assistant_response_slices, so captured reasoning used to be dropped
+    // entirely (observed as missing reasoning_content replay in real audits).
+    // The unified delta-append entry must attach it exactly once.
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("include_reasoning_native_round"),
+    );
+    core.set_interaction_profile(&agent_core::InteractionProfile {
+        api_protocol: "openai_compatible".to_string(),
+        model: "model".to_string(),
+        gateway: "https://gateway.example.test/v1".to_string(),
+        requested_mode: agent_core::ToolCallMode::Auto,
+        resolved_mode: agent_core::ToolCallMode::Native,
+        active_prompt_protocol: "json".to_string(),
+        parallel_supported: true,
+        parallel_enabled: true,
+        source: agent_core::CapabilityProbeSource::Probe,
+        reason: "test".to_string(),
+        probe_latency_ms: Some(1),
+        observed_tool_calls: 2,
+    });
+    let _ = core.begin_turn("inspect cwd", None);
+    core.set_model_reasoning("NATIVE ROUND REASONING CHAIN", false);
+    let arguments = json!({"type": "cwd"});
+    let step = core.apply_model_response(LlmResponse {
+        content: String::new(),
+        tool_calls: vec![agent_core::NativeToolCall {
+            assistant_continuation: None,
+            id: "call_reason_1".to_string(),
+            name: "self_tool".to_string(),
+            raw_arguments: arguments.to_string(),
+            arguments,
+        }],
+        model_name: "qwen-plus".to_string(),
+        usage: usage(),
+        truncated: false,
+    });
+    let prompt = match step {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(
+        prompt.contains("NATIVE ROUND REASONING CHAIN"),
+        "native tool-round reasoning must replay into the next prompt: {prompt}"
+    );
+    let assistant_pos = prompt
+        .find("## ASSISTANT (thinking)")
+        .unwrap_or_else(|| panic!("dedicated thinking heading missing: {prompt}"));
+    let reasoning_pos = prompt.find("NATIVE ROUND REASONING CHAIN").unwrap();
+    assert!(
+        reasoning_pos > assistant_pos,
+        "reasoning must render under the dedicated thinking heading: {prompt}"
+    );
+    assert!(
+        !prompt.contains("## RUNTIME\n\nNATIVE ROUND REASONING"),
+        "reasoning must not render as a runtime action result: {prompt}"
+    );
+    // The round keeps its structured native exchange alongside the textual
+    // reasoning slice.
+    assert_eq!(core.export_dynamic_context().native_exchanges.len(), 1);
+}
+
+#[test]
+fn include_reasoning_is_not_clipped_by_the_tool_result_gate() {
+    // Regression: reasoning used to degrade to result_of_llm_action and pass
+    // through tool_result_gate::fit (16 KiB head retention). It is assistant
+    // text now and must reach the prompt whole (slice-splitting at 12 KiB is
+    // the only allowed boundary).
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("include_reasoning_not_clipped"),
+    );
+    let _ = core.begin_turn("long thinking round", None);
+    let tail_marker = "REASONING_TAIL_MARKER_0123456789";
+    let mut long_reasoning = "A".repeat(20_000);
+    long_reasoning.push_str(tail_marker);
+    core.set_model_reasoning(&long_reasoning, false);
+    let step = core.apply_model_response(LlmResponse {
+        tool_calls: Vec::new(),
+        content: scored(r#"{"working_still_action":{"self_tool":{"type":"cwd"}}}"#),
+        model_name: "qwen-plus".to_string(),
+        usage: usage(),
+        truncated: false,
+    });
+    let prompt = match step {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(
+        prompt.contains(&"A".repeat(5_000)),
+        "long reasoning must not be clipped mid-run: {prompt}"
+    );
+    assert!(
+        prompt.contains(tail_marker),
+        "reasoning tail must survive into the prompt: {prompt}"
+    );
+    let reasoning_pos = prompt.find(tail_marker).unwrap();
+    let replay_pos = prompt
+        .find(r#"{"working_still_action":{"self_tool""#)
+        .unwrap_or_else(|| panic!("response replay missing: {prompt}"));
+    assert!(
+        reasoning_pos < replay_pos,
+        "reasoning must precede the replayed response in the delta: {prompt}"
+    );
+}
+
+#[test]
+fn include_reasoning_precedes_the_compaction_summary_and_runtime_confirmation() {
+    // Post-compaction context contract: retained prefix + ASSISTANT thinking
+    // of the compaction round + ASSISTANT summary + RUNTIME re-injection.
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("include_reasoning_compact_order"),
+    );
+    let _ = core.begin_turn("compact soon", None);
+    core.set_model_reasoning("COMPACT ROUND REASONING", false);
+    let step = core.apply_model_response(LlmResponse {
+        tool_calls: Vec::new(),
+        content: scored(
+            r#"{"status":"working","free_talk":"compacting","context_compress":{"summary":"COMPACT SUMMARY TEXT","keywords":"checkpoint keywords"}}"#,
+        ),
+        model_name: "qwen-plus".to_string(),
+        usage: usage(),
+        truncated: false,
+    });
+    assert!(matches!(step, CoreStep::NeedModel { .. }));
+    let prompt = match core.begin_turn("next", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    let reasoning_pos = prompt
+        .find("COMPACT ROUND REASONING")
+        .unwrap_or_else(|| panic!("compaction reasoning missing: {prompt}"));
+    let summary_pos = prompt
+        .find("COMPACT SUMMARY TEXT")
+        .unwrap_or_else(|| panic!("summary missing: {prompt}"));
+    let confirmation_pos = prompt
+        .find("context compressed successfully")
+        .unwrap_or_else(|| panic!("runtime confirmation missing: {prompt}"));
+    assert!(
+        reasoning_pos < summary_pos && summary_pos < confirmation_pos,
+        "expected thinking -> summary -> runtime re-injection order: {prompt}"
+    );
+}
+
+#[test]
+fn include_reasoning_is_attached_exactly_once_across_rounds() {
+    // Guard against future double-attach regressions: the take() semantics
+    // must keep exactly one copy of a given reasoning chain in the prompt no
+    // matter how many later rounds or turns re-render the context.
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("include_reasoning_once"),
+    );
+    core.set_model_reasoning("ONCE_ONLY_REASONING_MARKER", false);
+    let _ = core.begin_turn("round one", None);
+    for round in 1..=3 {
+        let step = core.apply_model_response(LlmResponse {
+            tool_calls: Vec::new(),
+            content: scored(r#"{"working_still_action":{"self_tool":{"type":"cwd"}}}"#),
+            model_name: "qwen-plus".to_string(),
+            usage: usage(),
+            truncated: false,
+        });
+        let prompt = match step {
+            CoreStep::NeedModel { prompt, .. } => prompt,
+            other => panic!("round {round} unexpected step: {other:?}"),
+        };
+        assert_eq!(
+            prompt.matches("ONCE_ONLY_REASONING_MARKER").count(),
+            1,
+            "round {round} must carry the reasoning exactly once: {prompt}"
+        );
+    }
+    let step = core.apply_model_response(LlmResponse {
+        tool_calls: Vec::new(),
+        content: scored(r#"{"status":"ALL_FINISHED","final_answer":"done"}"#),
+        model_name: "qwen-plus".to_string(),
+        usage: usage(),
+        truncated: false,
+    });
+    assert!(matches!(step, CoreStep::Final(_)));
+    let prompt = match core.begin_turn("later turn", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert_eq!(
+        prompt.matches("ONCE_ONLY_REASONING_MARKER").count(),
+        1,
+        "later turns must keep exactly one copy: {prompt}"
+    );
+}
+
+#[test]
+fn reasoning_input_downgrade_strips_continuations_from_later_requests() {
+    let mut core = test_core(
+        "STATIC",
+        profile("qwen-plus"),
+        tmp_dir("reasoning_input_downgrade"),
+    );
+    core.set_interaction_profile(&agent_core::InteractionProfile {
+        api_protocol: "openai_compatible".to_string(),
+        model: "model".to_string(),
+        gateway: "https://gateway.example.test/v1".to_string(),
+        requested_mode: agent_core::ToolCallMode::Auto,
+        resolved_mode: agent_core::ToolCallMode::Native,
+        active_prompt_protocol: "json".to_string(),
+        parallel_supported: true,
+        parallel_enabled: true,
+        source: agent_core::CapabilityProbeSource::Probe,
+        reason: "test".to_string(),
+        probe_latency_ms: Some(1),
+        observed_tool_calls: 2,
+    });
+    let _ = core.begin_turn("inspect cwd", None);
+    let arguments = json!({"type": "cwd"});
+    let step = core.apply_model_response(LlmResponse {
+        content: String::new(),
+        tool_calls: vec![agent_core::NativeToolCall {
+            assistant_continuation: Some(agent_core::AssistantContinuation {
+                catalog_id: "cap".to_string(),
+                model: "qwen-plus".to_string(),
+                reasoning_content: "PROVIDER REASONING".to_string(),
+            }),
+            id: "call_cont_1".to_string(),
+            name: "self_tool".to_string(),
+            raw_arguments: arguments.to_string(),
+            arguments,
+        }],
+        model_name: "qwen-plus".to_string(),
+        usage: usage(),
+        truncated: false,
+    });
+    assert!(matches!(step, CoreStep::NeedModel { .. }));
+
+    let prompt = core.render_prompt();
+    let request = core.model_interaction_request(prompt);
+    assert!(request.native_exchanges[0].calls[0]
+        .assistant_continuation
+        .is_some());
+
+    core.note_reasoning_input_rejected();
+    let prompt = core.build_next_prompt();
+    let request = core.model_interaction_request(prompt);
+    assert!(request.native_exchanges[0].calls[0]
+        .assistant_continuation
+        .is_none());
+}
+
+#[test]
+fn native_mcp_summaries_stop_repeating_until_the_tool_set_changes() {
+    let memory_dir = tmp_dir("native_mcp_summary_once");
+    let mut core = test_core(
+        "STATIC\n{{TOOL_CATALOG_SECTION_HEADING}}\n\n{{TOOL_CATALOG}}\n{{RESPONSE_PROTOCOL_SECTION}}",
+        profile("model"),
+        &memory_dir,
+    );
+    let demo_server = McpServerConfig {
+        id: "demo".to_string(),
+        name: "Demo MCP".to_string(),
+        enabled: true,
+        transport: McpTransportConfig::Stdio {
+            command: "unused".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        },
+        request_timeout_ms: 1_000,
+    };
+    core.configure_mcp_with_instructions(
+        test_registry(),
+        McpRuntime::default(),
+        vec![demo_server],
+        vec![McpTool {
+            server_id: "demo".to_string(),
+            server_name: "Demo MCP".to_string(),
+            name: "echo".to_string(),
+            action_name: "mcp_demo_mcp__echo".to_string(),
+            description: "Echo a value".to_string(),
+            input_schema: json!({"type": "object", "properties": {}}),
+        }],
+        BTreeMap::new(),
+    )
+    .unwrap();
+    core.set_interaction_profile(&agent_core::InteractionProfile {
+        api_protocol: "openai_compatible".to_string(),
+        model: "model".to_string(),
+        gateway: "https://gateway.example.test/v1".to_string(),
+        requested_mode: agent_core::ToolCallMode::Auto,
+        resolved_mode: agent_core::ToolCallMode::Native,
+        active_prompt_protocol: "json".to_string(),
+        parallel_supported: true,
+        parallel_enabled: true,
+        source: agent_core::CapabilityProbeSource::Probe,
+        reason: "test".to_string(),
+        probe_latency_ms: Some(1),
+        observed_tool_calls: 2,
+    });
+
+    let first = core.build_next_prompt();
+    assert!(
+        first.contains("## Current MCP Tools")
+            && first.contains("`mcp_demo_mcp__echo`: Echo a value"),
+        "the first request carries the MCP summary: {first}"
+    );
+    let second = core.build_next_prompt();
+    assert!(
+        !second.contains("## Current MCP Tools"),
+        "unchanged tool sets must not re-append the summary: {second}"
+    );
+
+    core.apply_mcp_update(
+        test_registry(),
+        McpRuntime::default(),
+        Vec::new(),
+        vec![McpTool {
+            server_id: "demo".to_string(),
+            server_name: "Demo MCP".to_string(),
+            name: "search".to_string(),
+            action_name: "mcp_demo_mcp__search".to_string(),
+            description: "Search dynamically".to_string(),
+            input_schema: json!({"type": "object", "properties": {}}),
+        }],
+    )
+    .unwrap();
+    let third = core.build_next_prompt();
+    assert!(
+        third.contains("## Current MCP Tools")
+            && third.contains("`mcp_demo_mcp__search`: Search dynamically"),
+        "a changed tool set re-appends the updated summary: {third}"
+    );
+    assert!(!third.contains("`mcp_demo_mcp__echo`"), "{third}");
+    assert!(!third.contains("MCP update:"), "{third}");
+    let fourth = core.build_next_prompt();
+    assert!(!fourth.contains("## Current MCP Tools"), "{fourth}");
 }

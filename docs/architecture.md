@@ -1,6 +1,6 @@
 # TimemAi Architecture
 
-This document is the current architectural overview for the 2.0 codebase. It
+This document is the current architectural overview for the TimemAi codebase. It
 explains system boundaries and authoritative ownership. Detailed wire contracts, test matrices, and operational limits live in
 focused documents linked below.
 

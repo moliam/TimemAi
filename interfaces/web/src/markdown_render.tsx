@@ -2,12 +2,15 @@ import { Children, isValidElement, memo, useEffect, useState, ReactNode } from "
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { remarkRescueBold } from "./markdown_bold";
+import { remarkTrimAutolinkPunctuation } from "./markdown_autolink";
 import { CheckCheck, Copy } from "lucide-react";
 import { useTimedClipboardCopy } from "./clipboard_copy";
 import { normalizeMarkdownMath } from "./markdown_math";
 import { markdownNeedsHeavyEnhancement } from "./markdown_heavy";
 import { extractMarkdownOutline, markdownHeadingId } from "./markdown_outline";
-import { safeMarkdownImageUrl, safeMarkdownLinkUrl } from "./markdown_security";
+import { safeMarkdownImageUrl } from "./markdown_security";
+import { MarkdownLink } from "./file_links";
 
 // Heavy rehype plugins (highlight.js, KaTeX) load progressively: markdown
 // text renders synchronously first, math highlighting/code colors enhance
@@ -69,22 +72,22 @@ export const MarkdownContent = memo(function MarkdownContent({ text, headingIdPr
   // module-wide, but a plain-text render never passes them to the pipeline.
   const rehypePlugins = ((needsHeavy ? heavyPlugins : null) ?? []) as never[];
   return <div className="markdown-body"><ReactMarkdown
-    remarkPlugins={[remarkGfm, remarkMath]}
+    remarkPlugins={[remarkGfm, remarkMath, remarkTrimAutolinkPunctuation, remarkRescueBold]}
+    urlTransform={(url) => url}
     rehypePlugins={rehypePlugins}
     components={{
       h1: heading(1),
       h2: heading(2),
       h3: heading(3),
-      a: ({ node: _node, href, ...props }) => {
-        const safeHref = safeMarkdownLinkUrl(href);
-        return safeHref ? <a {...props} href={safeHref} target="_blank" rel="noopener noreferrer"/> : <span {...props}/>;
-      },
+      a: ({ node: _node, href, ...props }) => (
+        <MarkdownLink href={href} {...props} />
+      ),
       img: ({ node: _node, src, alt, ...props }) => {
         const safeSrc = safeMarkdownImageUrl(src);
         return safeSrc ? <img {...props} src={safeSrc} alt={alt ?? ""}/> : null;
       },
       pre: CodeBlock,
-      table: ({ node: _node, ...props }) => <div className="table-scroll" role="region" tabIndex={0} aria-label="Scrollable table. Use horizontal scroll to inspect all columns."><table {...props}/></div>,
+      table: ({ node: _node, ...props }) => <div className="table-scroll"><table {...props}/></div>,
     }}
   >{normalized}</ReactMarkdown></div>;
 });
@@ -93,6 +96,7 @@ export function CodeBlock({ children }: React.ComponentPropsWithoutRef<"pre">) {
   const child = Children.count(children) === 1 ? Children.only(children) : null;
   const className = isValidElement<{ className?: string }>(child) ? child.props.className ?? "" : "";
   const language = className.match(/(?:^|\s)language-([^\s]+)/)?.[1] ?? "text";
+  const isPlainText = ["text", "plaintext", "txt"].includes(language.toLowerCase());
   const code = textFromNode(children).replace(/\n$/, "");
   const codeCopySubject = `${language} code`;
   const { copyState, copy, copyLabel, copyClass } = useTimedClipboardCopy(code, {
@@ -100,7 +104,7 @@ export function CodeBlock({ children }: React.ComponentPropsWithoutRef<"pre">) {
     copied: `${codeCopySubject} copied`,
     failed: `Copy ${codeCopySubject} failed`,
   });
-  return <figure className="code-block">
+  return <figure className={`code-block${isPlainText ? " code-block-text" : ""}`}>
     <figcaption><span title={language}>{language}</span><button type="button" className={copyClass} onClick={() => void copy()} title={copyLabel} aria-label={copyLabel}>{copyState === "copied" ? <CheckCheck size={14}/> : <Copy size={14}/>}</button></figcaption>
     <pre>{children}</pre>
   </figure>;

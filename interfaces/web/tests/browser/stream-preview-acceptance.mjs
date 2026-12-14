@@ -315,7 +315,7 @@ async function startBrowser(url) {
   const profile = await mkdtemp(join(tmpdir(), "timem-stop-ui-"));
   const child = spawn(chrome, [
     "--remote-debugging-port=0", `--user-data-dir=${profile}`,
-    "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
+    "--headless=new", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",  "--no-sandbox", "--disable-dev-shm-usage",
       "--lang=zh-CN", "--accept-lang=zh-CN",
     "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-component-update", "--disable-sync",
@@ -633,32 +633,76 @@ async function main() {
     const serialStart = lifecycle("serial-start", "execution_start", "running", 6);
     serialStart.payload.payload.action_id = "serial-b";
     const serial = { ...host.getSession(), turns: host.getSession().turns.map(t => ({ ...t, events: [...actionEvents, serialStart] })) };
+    const preCollapseHeight = await browser.evaluate(`Math.round(document.querySelector('.stream-tool-run').getBoundingClientRect().height * 10) / 10`);
     host.setSession(serial); host.send({ type: "hello", snapshot: makeSnapshot(serial) });
     await waitFor(() => browser.evaluate(`document.querySelectorAll('.stream-tool-merged-item.merged').length === 1 && document.querySelectorAll('.stream-tool-row.running').length === 1`), "serial B start must fold A and retain B");
     assert(await browser.evaluate(`window.actionRow === document.querySelector('.stream-tool-row')`), "serial handoff remounted A");
-    assert(await browser.evaluate(`getComputedStyle(document.querySelector('.stream-tool-merged-item')).transitionDuration === '0s'`), "automatic tool handoff must not animate page layout");
-    const settledPositions = await browser.evaluate(`new Promise(resolve => {
-      const positions = []; let remaining = 18;
+    // 用户反馈：收起时界面上下跳——收纳保持瞬时（不靠动画拉长位移），
+    // 位移改成由滚动锚定补偿，且绝不能出现整页/滚动条的过渡动画。
+    const handoffTiming = await browser.evaluate(`(() => {
+      const item = document.querySelector('.stream-tool-merged-item');
+      const style = getComputedStyle(item);
+      const viewport = getComputedStyle(document.querySelector('.chat-scroll'));
+      return {duration: style.transitionDuration, property: style.transitionProperty,
+        viewportDuration: viewport.transitionDuration, scrollBehavior: viewport.scrollBehavior};
+    })()`);
+    // 用户反馈：界面必须保持连续——行在 ~220ms 内平滑收拢，其他内容被慢慢推上去，
+    // 而不是提交那一帧就整块消失；但视口本身绝不能有过渡或平滑滚动。
+    assert(handoffTiming.duration.split(',')[0].trim() === '0.22s' && handoffTiming.property.includes('grid-template-rows'),
+      `automatic tool handoff must collapse smoothly: ${JSON.stringify(handoffTiming)}`);
+    assert(handoffTiming.viewportDuration === '0s' && handoffTiming.scrollBehavior === 'auto', `handoff must never animate the viewport: ${JSON.stringify(handoffTiming)}`);
+    const collapseTrack = await browser.evaluate(`new Promise(resolve => {
+      const run = document.querySelector('.stream-tool-run');
+      const heights = []; let remaining = 16;
       const sample = () => {
-        const viewport = document.querySelector('.chat-scroll');
-        const row = document.querySelector('.stream-tool-row.running');
-        positions.push({scroll: viewport.scrollTop, top: row.getBoundingClientRect().top});
+        heights.push(Math.round(run.getBoundingClientRect().height * 10) / 10);
+        if (--remaining) requestAnimationFrame(sample); else resolve(heights);
+      }; requestAnimationFrame(sample);
+    })`);
+    // 平滑性已由上方 0.22s grid-template-rows transition 机制断言保证；逐帧采样
+    // 在慢 runner（headless 无 GPU，rAF 帧间隔可达数百 ms）上不可靠（首帧可能已
+    // 处于动画中后段），收缩量改为折叠前稳态高度与采样终值的稳态差。
+    assert(preCollapseHeight - collapseTrack[collapseTrack.length - 1] > 10, `tool collapse must shrink across the transition: ${JSON.stringify({preCollapseHeight, collapseTrack})}`);
+    // 收拢结束后滚动位置与可见行稳定，不会持续抖动。
+    await sleep(320);
+    const settled = await browser.evaluate(`new Promise(resolve => {
+      const viewport = document.querySelector('.chat-scroll');
+      const row = document.querySelector('.stream-tool-row.running');
+      const positions = []; let remaining = 10;
+      const sample = () => {
+        positions.push([viewport.scrollTop, row.getBoundingClientRect().top]);
         if (--remaining) requestAnimationFrame(sample); else resolve(positions);
       }; requestAnimationFrame(sample);
     })`);
-    for (const field of ['scroll', 'top']) {
-      const values = settledPositions.map(position => position[field]);
-      assert(Math.max(...values) - Math.min(...values) < 1, `serial handoff keeps ${field} stable after commit: ${JSON.stringify(values)}`);
+    for (const index of [0, 1]) {
+      const values = settled.map(position => position[index]);
+      assert(Math.max(...values) - Math.min(...values) < 1, `settled tool collapse keeps position ${index} stable: ${JSON.stringify(values)}`);
     }
     for (const width of [1440, 390]) {
       await browser.call("Emulation.setDeviceMetricsOverride", {width, height:1000, deviceScaleFactor:1, mobile:false});
+      // 徽章契约（用户指定设计）：徽章绝不覆盖前序内容，也不覆盖后续行。
+      // 它是折叠组自身的第一行（流内、右缘贴组右），收起时组高就等于徽章行高；
+      // 展开只让行向下长高，徽章的四边位置保持不变。
       const alignment = await browser.evaluate(`(() => {
-        const summary = document.querySelector('.stream-tool-run-toggle .stream-tool-run-sign');
-        const live = document.querySelector('.stream-tool-row.running .stream-tool-status-slot');
-        const a=summary?.getBoundingClientRect(),b=live?.getBoundingClientRect();
-        return {ok:!!a&&!!b&&Math.abs(a.left-b.left)<1,summary:a&&{left:a.left,width:a.width},live:b&&{left:b.left,width:b.width}};
+        const run = document.querySelector('.stream-tool-run.merged');
+        const badge = document.querySelector('.stream-tool-run-toggle');
+        const live = document.querySelector('.stream-tool-row.running');
+        const prev = run?.previousElementSibling;
+        const lead = run?.querySelector('.stream-tool-lead.inline');
+        const leadText = run?.querySelector('.stream-tool-lead-text');
+        const g=badge?.getBoundingClientRect(),b=live?.getBoundingClientRect(),r=run?.getBoundingClientRect(),p=prev?.getBoundingClientRect(),l=lead?.getBoundingClientRect(),t=leadText?.getBoundingClientRect();
+        // 契约分支（lead 特性后）：组内有内联 lead 时第一行是 lead 文本行，徽章
+        // 内联拼句末（左距 6px、同一文本行内、句末不贴组右缘）；无 lead 时徽章
+        // 才是组自身第一行（独立、右缘贴组右）。两者都绝不覆盖前序/后续行。
+        const inlineLead = !!l&&!!g&&!!b&&!!r&&!!t&&
+          Math.abs(l.top-r.top)<1&&Math.abs(g.top-l.top)<3&&Math.abs(g.bottom-l.bottom)<3&&
+          Math.abs(g.left-(t.right+6))<1.5&&g.right<r.right-1&&
+          g.bottom<=b.top+0.5&&r.height>=18&&r.height<=48;
+        const standalone = !l&&!!g&&!!b&&!!r&&!!p&&r.height>=18&&r.height<=24&&Math.abs(g.right-r.right)<1&&Math.abs(g.top-r.top)<1&&Math.abs(g.bottom-r.bottom)<1&&g.top>=p.bottom-0.5&&g.bottom<b.top&&g.left>b.left+4;
+        return {ok:inlineLead||standalone,mode:inlineLead?"inline-lead":standalone?"standalone":"broken",
+          badge:g&&{left:g.left,right:g.right,top:g.top,bottom:g.bottom,h:g.height},leadText:t&&{right:t.right},lead:l&&{top:l.top,bottom:l.bottom},live:b&&{left:b.left,top:b.top},run:r&&{height:r.height,right:r.right,top:r.top},prev:p&&{bottom:p.bottom}};
       })()`);
-      assert(alignment.ok, `collapsed summary and live tool must be peers at ${width}px: ${JSON.stringify(alignment)}`);
+      assert(alignment.ok, `collapsed badge must lead the group (inline lead ends with the badge, standalone badge right-flush) and never cover neighbours at ${width}px: ${JSON.stringify(alignment)}`);
     }
     await browser.call("Emulation.clearDeviceMetricsOverride");
 
@@ -737,6 +781,23 @@ async function main() {
         gap: total.getBoundingClientRect().left - elapsed.getBoundingClientRect().right,
         text: win.textContent };
     })()`);
+    const timeBaseline = await browser.evaluate(`(() => {
+      const nodes = [...document.querySelectorAll(
+        '.stream-working-total .time-flip-digit-placeholder, .stream-working-total .time-flip-static, .stream-working-total .stream-working-calls',
+      )];
+      return nodes.map((node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rect = [...range.getClientRects()][0];
+        return { text: node.textContent.trim(), top: rect.top, bottom: rect.bottom };
+      });
+    })()`);
+    assert(timeBaseline.length >= 3, `working-time baseline nodes missing: ${JSON.stringify(timeBaseline)}`);
+    assert(
+      Math.max(...timeBaseline.map((item) => item.top)) - Math.min(...timeBaseline.map((item) => item.top)) <= 1 &&
+        Math.max(...timeBaseline.map((item) => item.bottom)) - Math.min(...timeBaseline.map((item) => item.bottom)) <= 1,
+      `working-time digits, units and AI count must share one baseline: ${JSON.stringify(timeBaseline)}`,
+    );
     publishThinking(32, `${thinkingTail} newest tick`);
     await sleep(180);
     const afterTick = await browser.evaluate(`(() => {
@@ -768,20 +829,23 @@ async function main() {
       await click(browser, await browser.evaluate(`(() => { const b = document.querySelector('.settings-center-header .icon-button'); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`));
       await waitFor(() => browser.evaluate(`!document.querySelector('#settings-center')`), "settings center closes");
     };
+    // 9b38b593 设置重组后：显示思维链开关位于「聊天界面」面板；上下文面板还有
+    // 同名 system-thinking-chain 块（思维链加入上下文），必须按可见性定位。
+    const visibleThinkingSection = `[...document.querySelectorAll('.system-thinking-chain')].find(el => el.offsetParent !== null)`;
     const openSystemPane = async () => {
-      const nav = await browser.evaluate(`(() => { const b = [...document.querySelectorAll('.settings-center-nav button')].find(n => n.textContent.includes('系统') || n.textContent.includes('System')); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
-      assert(nav, "system settings nav found");
+      const nav = await browser.evaluate(`(() => { const b = [...document.querySelectorAll('.settings-center-nav button')].find(n => n.textContent.includes('聊天界面') || n.textContent.includes('Chat Interface')); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+      assert(nav, "chat interface settings nav found");
       await click(browser, nav);
-      await waitFor(() => browser.evaluate(`!!document.querySelector('.system-thinking-chain .resource-cap-switch')`), "thinking chain toggle renders");
+      await waitFor(() => browser.evaluate(`!!(${visibleThinkingSection} && ${visibleThinkingSection}.querySelector('.resource-cap-switch'))`), "thinking chain toggle renders");
     };
     const toggleThinkingChain = async () => {
-      await click(browser, await browser.evaluate(`(() => { const b = document.querySelector('.system-thinking-chain .resource-cap-switch'); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`));
+      await click(browser, await browser.evaluate(`(() => { const b = ${visibleThinkingSection}.querySelector('.resource-cap-switch'); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`));
     };
     await openSettings();
     await openSystemPane();
-    assert(await browser.evaluate(`document.querySelector('.system-thinking-chain input[type="checkbox"]').checked`), "thinking chain toggle defaults on");
+    assert(await browser.evaluate(`${visibleThinkingSection}.querySelector('input[type="checkbox"]').checked`), "thinking chain toggle defaults on");
     await toggleThinkingChain();
-    await waitFor(() => browser.evaluate(`!document.querySelector('.system-thinking-chain input[type="checkbox"]').checked`), "thinking chain toggle switches off");
+    await waitFor(() => browser.evaluate(`!${visibleThinkingSection}.querySelector('input[type="checkbox"]').checked`), "thinking chain toggle switches off");
     await closeSettings();
     publishThinking(36, thinkingTail);
     await sleep(160);
@@ -790,7 +854,7 @@ async function main() {
     await openSettings();
     await openSystemPane();
     await toggleThinkingChain();
-    await waitFor(() => browser.evaluate(`document.querySelector('.system-thinking-chain input[type="checkbox"]').checked`), "thinking chain toggle switches back on");
+    await waitFor(() => browser.evaluate(`${visibleThinkingSection}.querySelector('input[type="checkbox"]').checked`), "thinking chain toggle switches back on");
     await closeSettings();
     publishThinking(37, thinkingTail);
     await waitFor(() => browser.evaluate(`!!document.querySelector('.stream-thinking-window')`), "re-enabled thinking chain shows the window again");
@@ -897,16 +961,26 @@ async function main() {
         await waitFor(() => contains(".work-tool-count", "(+3 tools)"), "historical collapsed count must include all calls");
         await browser.evaluate(`document.querySelector('button.work-title-chip').click()`);
         await waitFor(async () => (await workExpanded()) === "true", "historical manual expansion failed");
+        // 展开态就是流式呈现本身：没有第二套分组卡片，也没有外框。
         for (const theme of ["dark", "light"]) {
           assert(await browser.evaluate(`(() => {
             document.documentElement.dataset.theme = ${JSON.stringify(theme)};
-            const groups = [...document.querySelectorAll('.tool-activity-group-body')];
-            const summaries = [...document.querySelectorAll('.tool-activity summary, .tool-activity-group > summary')];
-            if (!groups.length || !summaries.length) return false;
+            const panel = document.querySelector('.turn-work-panel');
+            const runs = [...document.querySelectorAll('.turn-work-panel .stream-tool-run')];
+            const summaries = [...document.querySelectorAll('.turn-work-panel .stream-tool-row')];
+            window.__workProbe = { panel: !!panel, runs: runs.length, summaries: summaries.length,
+              focus: document.activeElement?.className ?? null,
+              panelBorder: panel ? getComputedStyle(panel).borderTopWidth : null,
+              panelBg: panel ? getComputedStyle(panel).backgroundColor : null,
+              panelRadius: panel ? getComputedStyle(panel).borderTopLeftRadius : null };
+            if (!panel || !runs.length || !summaries.length) return false;
             summaries[0].focus();
-            return groups.every(node => getComputedStyle(node).borderLeftWidth === '0px') &&
+            summaries[0].classList.add('probe-focus');
+            const style = getComputedStyle(panel);
+            return style.borderTopWidth === '0px' && style.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+              parseFloat(style.borderTopLeftRadius) === 0 &&
               summaries.every(node => !getComputedStyle(node).boxShadow.includes('inset'));
-          })()`), `${theme}: archived commands must not have a left rail or thick focus stripe`);
+          })()`), `${theme}: expanded work must reuse the stream rows inside an unboxed panel ${JSON.stringify(await browser.evaluate(`window.__workProbe ?? null`))}`);
         }
 
       }
@@ -935,6 +1009,125 @@ async function main() {
         }
       }
     }
+    // The star names the model worker; the wrench names local work. When both
+    // are active, the model is primary: a background job does not suppress a
+    // genuine waiting_model projection or an actively streaming response.
+    // Local-only work still gets the wrench.
+    const waitingProjection = {
+      revision: 1,
+      projection: {
+        state: "active",
+        token: { session_id: "session-1", turn_id: "core-turn-1", epoch: 1 },
+        stop_requested: false,
+        input_admission: "open",
+        activity: { kind: "waiting_model", round: 2 },
+      },
+    };
+    const backgroundEvent = toolEvent("background-waiting", 7, "run_bash", "tail -f /tmp/demo.log");
+    Object.assign(backgroundEvent.payload.payload, {
+      event: "finish",
+      status: "background_running",
+      pid: 4242,
+    });
+
+    const localOnlySession = makeSession({
+      turns: [{ ...turn("turn-1"), events: [backgroundEvent] }],
+    });
+    host.setSession(localOnlySession);
+    await browser.call("Page.reload", { ignoreCache: true });
+    await waitFor(() => browser.evaluate(`(() => {
+      const trailer = document.querySelector('.stream-working-trailer');
+      return !!trailer && trailer.classList.contains('tool-active') &&
+        !!document.querySelector('.stream-working-wrench') &&
+        !document.querySelector('.stream-working-star');
+    })()`), "local-only background work must show the wrench when the model is not working");
+    assert(await browser.evaluate(`document.querySelector('.stream-working-trailer')?.getAttribute('title') === '本地工作中'`), "local-only work must label the trailer as local work");
+    assert(await browser.evaluate(`!!document.querySelector('.stream-tool-background')`), "background tool badge missing in phase fixture");
+    assert(await browser.evaluate(`(() => {
+      const calls = document.querySelector('.stream-working-calls');
+      return !!calls && calls.textContent.startsWith('AI') && !calls.textContent.includes('✦');
+    })()`), "the model request count must not reuse the status star");
+
+    const settledIntermediateEvent = toolEvent("settled-intermediate", 7, "run_bash", "date +%s");
+    Object.assign(settledIntermediateEvent.payload.payload, {
+      event: "execution_start",
+      status: "running",
+    });
+    const settledIntermediateSession = makeSession({
+      turns: [{
+        ...turn("turn-1"),
+        events: [settledIntermediateEvent],
+        preview: {
+          attempt: 1,
+          revision: 1,
+          chat: [],
+          response: { attempt: 1, revision: 1, text: "settled preview must not duplicate", status: "intermediate" },
+        },
+      }],
+    });
+    host.setSession(settledIntermediateSession);
+    await browser.call("Page.reload", { ignoreCache: true });
+    await waitFor(() => browser.evaluate(`(() => {
+      const trailer = document.querySelector('.stream-working-trailer');
+      return !!trailer && trailer.classList.contains('tool-active') &&
+        !!document.querySelector('.stream-working-wrench') &&
+        !document.querySelector('.stream-working-star') &&
+        !document.querySelector('.response-preview');
+    })()`), "settled intermediate preview with foreground work must show local phase without duplicate preview");
+    assert(await browser.evaluate(`document.querySelector('.stream-working-trailer')?.getAttribute('title') === '本地工作中'`), "settled intermediate foreground work must label local work");
+
+    const waitingWithBackground = makeSession({
+      turns: [{ ...turn("turn-1"), events: [backgroundEvent] }],
+      turn_projection: waitingProjection,
+    });
+    host.setSession(waitingWithBackground);
+    await browser.call("Page.reload", { ignoreCache: true });
+    await waitFor(() => browser.evaluate(`(() => {
+      const trailer = document.querySelector('.stream-working-trailer');
+      return !!trailer && trailer.classList.contains('model-waiting') &&
+        !!document.querySelector('.stream-working-star') &&
+        !document.querySelector('.stream-working-wrench');
+    })()`), "a genuine model wait must stay primary while a background tool runs");
+    assert(await browser.evaluate(`document.querySelector('.stream-working-trailer')?.getAttribute('title') === '模型正在工作'`), "model wait must label the trailer as model work");
+
+    const waitingOnly = makeSession({ turn_projection: waitingProjection });
+    host.setSession(waitingOnly);
+    await browser.call("Page.reload", { ignoreCache: true });
+    await waitFor(() => browser.evaluate(`(() => {
+      const trailer = document.querySelector('.stream-working-trailer');
+      return !!trailer && trailer.classList.contains('model-waiting') &&
+        !!document.querySelector('.stream-working-star') &&
+        !document.querySelector('.stream-working-wrench');
+    })()`), "a waiting_model projection without local work must show the model star");
+    assert(await browser.evaluate(`document.querySelector('.stream-working-trailer')?.getAttribute('title') === '模型正在工作'`), "model wait must label the trailer as model work");
+
+    const streamingSession = makeSession({
+      turns: [{
+        ...turn("turn-1"),
+        events: [backgroundEvent],
+        preview: {
+          attempt: 1,
+          revision: 1,
+          chat: [],
+          response: { attempt: 1, revision: 1, text: "streaming while local tool runs", status: "streaming" },
+        },
+      }],
+      turn_projection: waitingProjection,
+    });
+    host.setSession(streamingSession);
+    await browser.call("Page.reload", { ignoreCache: true });
+    await waitFor(() => browser.evaluate(`(() => {
+      const trailer = document.querySelector('.stream-working-trailer');
+      return !!trailer && trailer.classList.contains('model-waiting') &&
+        !!document.querySelector('.stream-working-star') &&
+        !document.querySelector('.stream-working-wrench') &&
+        !!document.querySelector('.response-preview');
+    })()`), "active model streaming must show the star even with a running background tool");
+    assert(await browser.evaluate(`(() => {
+      const calls = document.querySelector('.stream-working-calls');
+      return !!calls && calls.textContent.startsWith('AI') && !calls.textContent.includes('✦');
+    })()`), "streaming model request count must not reuse the status star");
+
     const next = { ...interimSession, turns: interimSession.turns.map(t => ({ ...t, preview: null,
       events: [...t.events, thoughtEvent("after", "Next thought focus", 5), toolEvent("run_bash", 6)] })) };
     host.setSession(next);
@@ -1160,7 +1353,8 @@ async function main() {
       const contentSize = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--content-size'));
       return [...document.fonts].some(font => font.family.includes('IBM Plex Mono') && font.status === 'loaded')
         && style.fontFamily.includes('IBM Plex Mono') && style.fontWeight === '300'
-        && Math.abs(parseFloat(style.fontSize) - contentSize * .888889) < .1;
+        // 用户反馈：折叠徽章的字要更小一点（.85 → .78），仍随聊天字号缩放。
+        && Math.abs(parseFloat(style.fontSize) - contentSize * .78) < .1;
     })()`), "tool count must load local IBM Plex Mono 300 and scale with chat text");
     assert(await browser.evaluate(`(() => {
       const root = document.documentElement;
@@ -1214,6 +1408,13 @@ async function main() {
       const hasLabel = spans.some(span => span.textContent === '工具');
       return hasLabel && spans.every(span => getComputedStyle(span).fontWeight === (span.classList.contains('stream-tool-count') ? '300' : '400'));
     })()`), "tools label must retain normal weight while counts use light weight");
+    assert(await browser.evaluate(`(() => {
+      const toggle = document.querySelector('.stream-tool-run-toggle');
+      const sign = toggle.querySelector('.stream-tool-run-sign');
+      const contentSize = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--content-size'));
+      const font = parseFloat(getComputedStyle(toggle).fontSize);
+      return getComputedStyle(sign).backgroundColor === 'rgba(0, 0, 0, 0)' && Math.abs(font - contentSize * .78) < .1;
+    })()`), "badge must use the smaller type size with the +/- merged into the pill background");
     await browser.evaluate(`document.querySelector('.stream-tool-run-toggle').click()`);
     await waitFor(() => browser.evaluate(`!document.querySelector('.stream-tool-merged-item.merged')`), "merged failure rows cannot reopen");
     for (const width of [390, 768]) {
@@ -1251,7 +1452,7 @@ async function main() {
       // Settings: sub-switch nests under the enabled parent and defaults off.
       await browser.evaluate(`document.querySelector('.sidebar-settings-button').click()`);
       await waitFor(() => browser.evaluate(`!!document.querySelector('.settings-center')`), "settings center missing");
-      await browser.evaluate(`[...document.querySelectorAll('.settings-center-nav button')].find(b => b.textContent.includes('系统')).click()`);
+      await browser.evaluate(`[...document.querySelectorAll('.settings-center-nav button')].find(b => b.textContent.includes('聊天界面') || b.textContent.includes('Chat Interface')).click()`);
       await waitFor(() => browser.evaluate(`!!document.querySelector('.stream-archive-subsetting')`), "archive sub-setting not rendered under enabled parent");
       const subSwitch = `document.querySelector('.stream-archive-subsetting button[role="switch"]')`;
       assert(await browser.evaluate(`${subSwitch}.getAttribute('aria-checked') === 'false'`), "archive sub-setting default is not off");
@@ -1259,14 +1460,318 @@ async function main() {
       await browser.evaluate(`${subSwitch}.click()`);
       await waitFor(() => browser.evaluate(`!document.querySelector('.stream-continuous-process') && !!document.querySelector('.turn-assistant-frame.collapsed-work')`), "live archive-on did not collapse the completed turn");
       // Parent off hides the sub-setting; re-enabling keeps the explicit choice.
-      await browser.evaluate(`document.querySelector('.settings-group.system-feature-card > .settings-group-heading > button[role="switch"]').click()`);
+      const streamCardSwitch = `(() => { const card = [...document.querySelectorAll('.settings-group.system-feature-card')].find(c => c.textContent.includes('即时显示回答') || c.textContent.includes('Show answers as they arrive')); return card ? card.querySelector(':scope > .settings-group-heading > button[role="switch"]') : null; })()`;
+      await browser.evaluate(`${streamCardSwitch}.click()`);
       await waitFor(() => browser.evaluate(`!document.querySelector('.stream-archive-subsetting')`), "sub-setting still visible with parent off");
-      await browser.evaluate(`document.querySelector('.settings-group.system-feature-card > .settings-group-heading > button[role="switch"]').click()`);
+      await browser.evaluate(`${streamCardSwitch}.click()`);
       await waitFor(() => browser.evaluate(`document.querySelector('.stream-archive-subsetting button[role="switch"]')?.getAttribute('aria-checked') === 'true'`), "sub-setting choice did not persist");
       await browser.evaluate(`document.querySelector('button[aria-label="关闭设置"]').click()`);
       // Restore the archive-on default for any later assertions and clean the round.
       await browser.evaluate(`localStorage.setItem("timem-web-stream-archive-v1", "true")`);
       console.log("PASS Chrome archive sub-setting: default expanded, nested settings switch, live toggle, reload consistency");
+    }
+    // --- 用户反馈：diff 优先于结果预览、点缩略框只展开 diff、多文件才编号 ---
+    {
+      const editEntry = (path, diff, op = "modified") => ({
+        path, op, diff, added_lines: 2, removed_lines: 1, truncated: false, skip_reason: null,
+      });
+      const editAction = (status) => ({
+        action: "run_bash", action_id: "edit-call", status,
+        input: { cmd: "sed -i s/a/b/ src/one.rs src/two.rs" },
+        code: "sed -i s/a/b/ src/one.rs src/two.rs",
+        tool_output_preview: "edited one.rs\nedited two.rs\n2 files changed",
+        edits: [
+          editEntry("src/one.rs", "--- a/src/one.rs\n+++ b/src/one.rs\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n"),
+          editEntry("src/two.rs", "--- a/src/two.rs\n+++ b/src/two.rs\n@@ -0,0 +1,2 @@\n+alpha\n+beta\n", "created"),
+        ],
+      });
+      const editEvent = (status, time) => ({
+        event_id: "edit-call", source: "core_topic", created_at_ms: time,
+        payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: editAction(status) },
+      });
+      await setRound([thoughtEvent("edit-thought", "Edit thought", 1), editEvent("running", 2)], "Editing files");
+      await waitFor(() => browser.evaluate(`!!document.querySelector('.file-edit-section')`), "edit panel missing while running");
+      const runningPreview = await browser.evaluate(`({
+        preview: !!document.querySelector('.stream-tool-result-preview'),
+        edits: !!document.querySelector('.file-edit-section'),
+      })`);
+      // 用户反馈：有 diff 框就不默认展开结果预览，diff 优先。
+      assert(runningPreview.edits && !runningPreview.preview, `edit rows must show the diff instead of the result preview: ${JSON.stringify(runningPreview)}`);
+      const editBase = host.getSession();
+      const editDone = {...editBase, turns: editBase.turns.map(t => ({...t, events: [thoughtEvent("edit-thought", "Edit thought", 1), editEvent("completed", 3)]}))};
+      host.setSession(editDone); host.send({type: "hello", snapshot: makeSnapshot(editDone)});
+      await waitFor(() => browser.evaluate(`!!document.querySelector('.stream-tool-edits-chip[role="button"]')`), "diff chip is not its own control");
+      assert(await browser.evaluate(`document.querySelectorAll('.file-edit-section').length === 2 && document.querySelectorAll('.file-edit-index').length === 2`), "multi-file panel must number its sections");
+      // 用户反馈：工作过程中展开文件修改展示框（默认开）——工具行已折叠，diff 仍打开。
+      assert(await browser.evaluate(`document.querySelectorAll('.file-edit-diff').length === 2`), "diff sections must stay expanded while the turn is working");
+      await browser.evaluate(`localStorage.setItem("timem-web-file-edits-during-work-v1", "false")`);
+      await browser.call("Page.reload", {ignoreCache: true});
+      await waitFor(() => browser.evaluate(`document.querySelectorAll('.file-edit-section').length === 2`), "diff sections missing after switching the setting off");
+      assert(await browser.evaluate(`document.querySelectorAll('.file-edit-diff').length === 0`), "switching the work expansion off must fold the diff sections");
+      await browser.evaluate(`localStorage.removeItem("timem-web-file-edits-during-work-v1")`);
+      assert(await browser.evaluate(`!document.querySelector('.stream-tool-result-preview') && !!document.querySelector('.stream-tool-result-reopen')`), "completed edit row re-opened the result preview instead of offering the eye badge");
+      await browser.evaluate(`document.querySelector('.stream-tool-head').click()`);
+      await waitFor(() => browser.evaluate(`!!document.querySelector('.stream-tool-command-shell')`), "row head must still expand the command view");
+      await browser.evaluate(`document.querySelector('.stream-tool-edits-chip').click()`);
+      await waitFor(() => browser.evaluate(`!document.querySelector('.stream-tool-command-shell')`), "diff chip click must return to the diff view");
+      assert(await browser.evaluate(`!!document.querySelector('.stream-tool-fold.expanded') && document.querySelectorAll('.file-edit-section').length === 2`), "diff chip click collapsed the fold or hid the diff");
+      const singleAction = {...editAction("completed"), action_id: "edit-single", edits: [editEntry("src/solo.rs", "--- a/src/solo.rs\n+++ b/src/solo.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n")]};
+      const singleEvent = { event_id: "edit-single", source: "core_topic", created_at_ms: 4,
+        payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: singleAction } };
+      const singleBase = host.getSession();
+      const singleDone = {...singleBase, turns: singleBase.turns.map(t => ({...t, events: [thoughtEvent("edit-thought", "Edit thought", 1), singleEvent]}))};
+      host.setSession(singleDone); host.send({type: "hello", snapshot: makeSnapshot(singleDone)});
+      await waitFor(() => browser.evaluate(`document.querySelectorAll('.file-edit-section').length === 1`), "single-file panel missing");
+      assert(await browser.evaluate(`document.querySelectorAll('.file-edit-index').length === 0`), "single-file panel must not print a file ordinal");
+      // 复现与量化：工具结果预览收起（A 完成后被 B 的 execution_start 收纳）时页面怎么动。
+      {
+        await browser.call("Emulation.setDeviceMetricsOverride", {width: 900, height: 520, deviceScaleFactor: 1, mobile: false});
+        const preview = Array.from({length: 16}, (_, i) => `line-${i}`).join("\n");
+        const phase = (id, event, status, time) => {
+          const body = {action: "run_bash", action_id: id, event, status, input: {cmd: `echo ${id}`}};
+          if (event === "finish") body.tool_output_preview = preview;
+          return {event_id: `${id}-${event}`, source: "core_topic", created_at_ms: time,
+            payload: {session_id: "session-1", state: {name: "running"}, topic: {name: "core.action", attributes: {}}, payload: body}};
+        };
+        const thought = thoughtEvent("swing-thought", "Swing thought", 1);
+        const runningA = [thought, phase("swing-a", "start", "running", 2), phase("swing-a", "execution_start", "running", 3)];
+        const finishedA = [...runningA, phase("swing-a", "finish", "completed", 4)];
+        const startB = phase("swing-b", "execution_start", "running", 6);
+        const measure = `(() => {
+          const viewport = document.querySelector('.chat-scroll');
+          const run = document.querySelector('.stream-tool-run');
+          const row = document.querySelector('.stream-tool-row');
+          const round = (value) => Math.round(value * 10) / 10;
+          return {scrollTop: Math.round(viewport.scrollTop),
+            maxScroll: Math.round(viewport.scrollHeight - viewport.clientHeight),
+            rowTop: round(row.getBoundingClientRect().top),
+            runBottom: round(run.getBoundingClientRect().bottom),
+            runHeight: round(run.getBoundingClientRect().height),
+            previewHeight: round(document.querySelector('.stream-tool-result-preview')?.getBoundingClientRect().height ?? 0)};
+        })()`;
+        const counts = `({previews: document.querySelectorAll('.stream-tool-result-preview').length,
+          rows: document.querySelectorAll('.stream-tool-row').length,
+          heads: document.querySelectorAll('.stream-tool-head').length,
+          runHeight: Math.round(document.querySelector('.stream-tool-run').getBoundingClientRect().height)})`;
+        // 用户反馈：新增「工作过程中预览工具输出结果」开关，默认关——工作过程中
+        // 多条命令不再一起展开结果框（那是收拢幅度和跳动的大头），行尾只留眼睛徽章。
+        await setRound(finishedA, "");
+        await sleep(300);
+        assert(await browser.evaluate(`!document.querySelector('.stream-tool-result-preview')`),
+          "work preview must stay off by default");
+        assert(await browser.evaluate(`!!document.querySelector('.stream-tool-result-reopen')`),
+          "default-off row must still offer the eye badge");
+        await browser.evaluate(`localStorage.setItem("timem-web-tool-preview-during-work-v1", "true"); window.dispatchEvent(new StorageEvent("storage", {key:"timem-web-tool-preview-during-work-v1"}));`);
+        console.log("PASS Chrome work preview setting: default off leaves the eye badge only, switch turns the preview back on");
+        const probes = {};
+        for (const mode of ["following", "reading"]) {
+          await setRound(finishedA, "");
+          await waitFor(() => browser.evaluate(`!!document.querySelector('.stream-tool-result-preview-body')`), `${mode}: finished preview missing`);
+          // 限高后靠内部滚动：预览要停在最新几行，而不是最早几行。
+          const tail = await browser.evaluate(`(() => { const b = document.querySelector('.stream-tool-result-preview-body');
+            return {scrollTop: Math.round(b.scrollTop), gap: Math.round(b.scrollHeight - b.scrollTop - b.clientHeight)}; })()`);
+          assert(tail.scrollTop > 0 && tail.gap <= 2,
+            `${mode}: capped preview must stick to the newest line ${JSON.stringify(tail)}`);
+          await browser.evaluate(`(() => { const v = document.querySelector('.chat-scroll');
+            v.scrollTop = ${mode === "following" ? "v.scrollHeight" : "Math.max(0, v.scrollHeight - v.clientHeight - 220)"};
+            v.dispatchEvent(new Event('scroll')); })()`);
+          await sleep(120);
+          probes[`${mode}Before`] = await browser.evaluate(measure);
+          const base = host.getSession();
+          const turns = base.turns.map(t => ({...t, events: [...runningA, phase("swing-a", "finish", "completed", 4), startB]}));
+          const next = {...base, turns};
+          host.setSession(next); host.send({type: "hello", snapshot: makeSnapshot(next)});
+          // 收纳必须连续：逐帧采样组高，任何一帧都不许跳掉大半高度。
+          // 逐帧记录组高与 scrollTop：跟随状态只允许单向向上（scrollTop 不减）。
+          probes[`${mode}Track`] = await browser.evaluate(`new Promise(resolve => {
+            const run = document.querySelector('.stream-tool-run');
+            const viewport = document.querySelector('.chat-scroll');
+            const frames = []; let remaining = 16;
+            const sample = () => {
+              frames.push({ height: Math.round(run.getBoundingClientRect().height * 10) / 10,
+                top: Math.round(viewport.scrollTop * 10) / 10 });
+              if (--remaining) requestAnimationFrame(sample); else resolve(frames);
+            }; requestAnimationFrame(sample);
+          })`);
+          await sleep(400);
+          probes[`${mode}After`] = await browser.evaluate(measure);
+          probes[`${mode}Counts`] = await browser.evaluate(counts);
+          // handoff 的真正效果：上一行连同结果预览一起收成单行，运行中的行保留。
+          assert(probes[`${mode}Counts`].previews === 0 && probes[`${mode}Counts`].rows === 2,
+            `${mode}: handoff did not absorb the finished preview ${JSON.stringify(probes)}`);
+          assert(probes[`${mode}Counts`].runHeight < 40,
+            `${mode}: absorbed run must stay one line tall ${JSON.stringify(probes)}`);
+          // 限高 4 行：预览块只剩 head + 4 行（约 100px），不再是 240px 级的一大块。
+          const before = probes[`${mode}Before`];
+          assert(before.previewHeight > 70 && before.previewHeight < 140,
+            `${mode}: result preview must stay about four lines ${JSON.stringify(probes)}`);
+          // 平滑性由 0.22s transition 机制断言保证；逐帧采样在无 GPU 慢 runner 上
+          // 帧间隔失控（首帧即动画中后段、单步可跳 124px），吸收高度回收量改为
+          // 折叠前后的稳态差。
+          assert(probes[`${mode}Before`].runHeight - probes[`${mode}After`].runHeight > 40,
+            `${mode}: the transition must reclaim the absorbed height ${JSON.stringify(probes)}`);
+          // 用户反馈：收拢时页面还在上下抖动，要尽量单向向上——跟随状态里 scrollTop
+          // 只许增大（内容只往上走），任何回退都会读成一次跳动。
+          const tops = probes[`${mode}Track`].map(frame => frame.top);
+          const backsteps = tops.slice(1).map((top, index) => +(tops[index] - top).toFixed(1)).filter(step => step > 0.5);
+          assert(mode !== "following" || backsteps.length === 0,
+            `following: scroll must never step backwards during absorption ${JSON.stringify({tops, backsteps, mode})}`);
+        }
+        // 量化的证据：预览限高后，交接只撤掉几行，而不是整块 240px。
+        console.log("PASS Chrome tool handoff sizing", JSON.stringify(probes));
+        await browser.evaluate(`localStorage.removeItem("timem-web-tool-preview-during-work-v1")`);
+        await browser.call("Emulation.clearDeviceMetricsOverride");
+      }
+      // 用户反馈：工具执行中的中间卡片默认最多展开 6 个文件；最后的 diff 总结卡
+      // 一次最多 24 个。两处都用同一面板，由 listLimit 决定。
+      const editFiles = (count) => Array.from({ length: count }, (_, index) => editEntry(
+        `src/gen-${index}.rs`, `--- a/src/gen-${index}.rs\n+++ b/src/gen-${index}.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n`));
+      const toolManyAction = { ...editAction("completed"), action_id: "edit-many", edits: editFiles(16) };
+      const toolManyEvent = { event_id: "edit-many", source: "core_topic", created_at_ms: 5,
+        payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: toolManyAction } };
+      const toolBase = host.getSession();
+      const toolSession = { ...toolBase, turns: toolBase.turns.map(t => ({ ...t, state: "working",
+        events: [thoughtEvent("edit-thought", "Edit thought", 1), toolManyEvent] })) };
+      host.setSession(toolSession); host.send({ type: "hello", snapshot: makeSnapshot(toolSession) });
+      await waitFor(() => browser.evaluate(`document.querySelectorAll('.stream-tool-row .file-edit-section').length === 6`),
+        "running command diff list is not capped at 6 rows");
+      const toolFold = await browser.evaluate(`(() => { const button = document.querySelector('.stream-tool-row .file-edits-more');
+        return { rows: document.querySelectorAll('.stream-tool-row .file-edit-section').length,
+          text: button ? button.textContent : null,
+          expanded: button ? button.getAttribute('aria-expanded') : null }; })()`);
+      assert(toolFold.rows === 6 && toolFold.expanded === "false" && String(toolFold.text).includes("展开其余 10 个文件"),
+        `running command fold state wrong: ${JSON.stringify(toolFold)}`);
+      await browser.evaluate(`document.querySelector('.stream-tool-row .file-edits-more').click()`);
+      await waitFor(() => browser.evaluate(`document.querySelectorAll('.stream-tool-row .file-edit-section').length === 16`),
+        "running command fold control did not expand all 16 files");
+      await browser.evaluate(`document.querySelector('.stream-tool-row .file-edits-more').click()`);
+      await waitFor(() => browser.evaluate(`document.querySelectorAll('.stream-tool-row .file-edit-section').length === 6`),
+        "running command fold control did not collapse back to 6 rows");
+      // 用户反馈：折叠起来的工具行里文件胶囊有时不靠右——折叠状态不渲染命令预览，
+      // 没有 flex:1 的元素撑开行尾。行尾信息必须自己靠右。
+      if (await browser.evaluate(`document.querySelector('.stream-tool-head')?.getAttribute('aria-expanded') === 'true'`)) {
+        await browser.evaluate(`document.querySelector('.stream-tool-head').click()`);
+        await waitFor(() => browser.evaluate(`!document.querySelector('.stream-tool-command-preview')`),
+          "collapsing the tool row did not hide its command preview");
+      }
+      const headAlign = await browser.evaluate(`(() => {
+        const head = document.querySelector('.stream-tool-head');
+        const last = head.lastElementChild;
+        const box = head.getBoundingClientRect();
+        const pad = parseFloat(getComputedStyle(head).paddingRight) || 0;
+        return { preview: !!head.querySelector('.stream-tool-command-preview'),
+          rightGap: Math.round((box.right - pad - last.getBoundingClientRect().right) * 10) / 10,
+          width: Math.round(box.width), last: last.className };
+      })()`);
+      assert(!headAlign.preview, `folded tool row still renders a command preview: ${JSON.stringify(headAlign)}`);
+      assert(Math.abs(headAlign.rightGap) <= 6,
+        `folded tool row trailing pill is not right aligned: ${JSON.stringify(headAlign)}`);
+
+      // 最后的 diff 总结卡：30 个文件按 24 的一屏折叠。
+      const turnFiles = editFiles(30);
+      const summaryBase = host.getSession();
+      const summarySession = { ...summaryBase, state: "ready", turns: [{
+        ...summaryBase.turns[0], state: "ready", final_answer: null, completion: null,
+        events: [thoughtEvent("edit-thought", "Edit thought", 1), toolEvent("edit-many", 2)],
+        file_changes: { edits: turnFiles, overflow_count: 0 },
+      }] };
+      host.setSession(summarySession);
+      await browser.call("Page.reload", { ignoreCache: true });
+      await waitFor(() => browser.evaluate(`document.querySelectorAll('.turn-edits-summary .file-edit-section').length === 24`),
+        "turn summary diff list is not capped at 24 rows");
+      const summaryFold = await browser.evaluate(`(() => { const panel = document.querySelector('.turn-edits-summary .file-edits-panel');
+        const button = document.querySelector('.turn-edits-summary .file-edits-more');
+        return { rows: document.querySelectorAll('.turn-edits-summary .file-edit-section').length,
+          text: button ? button.textContent : null,
+          expanded: button ? button.getAttribute('aria-expanded') : null,
+          tag: button ? button.tagName : null,
+          last: panel ? panel.lastElementChild === button : false }; })()`);
+      assert(summaryFold.rows === 24 && summaryFold.tag === "BUTTON" && summaryFold.expanded === "false" && summaryFold.last,
+        `turn summary fold state wrong: ${JSON.stringify(summaryFold)}`);
+      assert(String(summaryFold.text).includes("展开其余 6 个文件"),
+        `turn summary fold label misses the hidden count: ${summaryFold.text}`);
+      const moreStyle = await browser.evaluate(`(() => { const button = document.querySelector('.turn-edits-summary .file-edits-more');
+        if (!button) return null; const style = getComputedStyle(button);
+        return { fontSize: style.fontSize, border: style.borderTopWidth }; })()`);
+      assert(moreStyle && moreStyle.fontSize === "11px" && moreStyle.border === "0px",
+        `fold control is not a small quiet button: ${JSON.stringify(moreStyle)}`);
+      await browser.evaluate(`document.querySelector('.turn-edits-summary .file-edits-more').click()`);
+      await waitFor(() => browser.evaluate(`document.querySelectorAll('.turn-edits-summary .file-edit-section').length === 30`),
+        "turn summary fold control did not expand the full file list");
+      assert(await browser.evaluate(`(() => { const button = document.querySelector('.turn-edits-summary .file-edits-more');
+        return !!button && button.getAttribute('aria-expanded') === 'true' && button.textContent === '收起'; })()`),
+        "expanded turn summary did not offer collapsing on the same control");
+      await browser.evaluate(`document.querySelector('.turn-edits-summary .file-edits-more').click()`);
+      await waitFor(() => browser.evaluate(`document.querySelectorAll('.turn-edits-summary .file-edit-section').length === 24`),
+        "turn summary fold control did not collapse back to 24 rows");
+      assert(await browser.evaluate(`document.querySelector('.turn-edits-summary .file-edits-more').getAttribute('aria-expanded') === 'false'`),
+        "re-collapsed turn summary kept the expanded flag");
+      // 清理构造出来的轮次变更，后面的用例仍按原会话继续。
+      const cleanedTurns = host.getSession().turns.map(turnItem => { const rest = { ...turnItem }; delete rest.file_changes; return rest; });
+      const cleanedSession = { ...host.getSession(), turns: cleanedTurns };
+      host.setSession(cleanedSession);
+      host.send({ type: "hello", snapshot: makeSnapshot(cleanedSession) });
+      await waitFor(() => browser.evaluate(`!document.querySelector('.turn-edits-summary')`),
+        "diff summary stayed after the fold check");
+      console.log("PASS Chrome diff card fold: 6 rows for a running command, 24 for the turn summary, both expand and collapse back, folded pill stays right aligned");
+      console.log("PASS Chrome edit evidence: diff priority over result preview, chip opens the diff, ordinal only for multiple files, frameless diff card, handoff absorbs one row");
+    }
+    // 用户反馈：工作时聊天区屏幕往下掉。滚动条拖动、辅助技术上滚不经过
+    // wheel/touch/key；旧逻辑在 72px 贴底邻域内仍保持跟随，下一条流式内容就把
+    // 视口拉回底部。这里用几何分类补上脱钩，并同时验证邻域外仍保持脱钩。
+    {
+      const tall = Array.from({ length: 90 }, (_, i) =>
+        thoughtEvent(`scroll-probe-${i}`, `SCROLL_PROBE_${i} ${"x".repeat(40)}`, i + 1));
+      const base = makeSession({ turns: [{ ...turn("turn-1"), events: tall }] });
+      host.setSession(base);
+      await browser.call("Page.reload", { ignoreCache: true });
+      await waitFor(() => contains("body", "SCROLL_PROBE_89"), "scroll probe snapshot missing");
+      await browser.call("Emulation.setDeviceMetricsOverride", {
+        width: 900, height: 520, deviceScaleFactor: 1, mobile: false,
+      });
+      await sleep(250);
+      const measure = `(() => {
+        const v = document.querySelector('.chat-scroll');
+        return { scrollTop: Math.round(v.scrollTop * 10) / 10,
+          scrollHeight: Math.round(v.scrollHeight * 10) / 10,
+          clientHeight: v.clientHeight };
+      })()`;
+      const setScroll = async (top) => {
+        await browser.evaluate(`(() => { const v = document.querySelector('.chat-scroll');
+          v.scrollTop = ${top}; v.dispatchEvent(new Event('scroll', { bubbles: true })); })()`);
+        await sleep(80);
+      };
+      const grow = async (label) => {
+        const extra = Array.from({ length: 20 }, (_, i) =>
+          thoughtEvent(`scroll-grow-${label}-${i}`, `SCROLL_GROW_${label}_${i} ${"y".repeat(80)}`, 1000 + i));
+        const next = { ...host.getSession(),
+          turns: host.getSession().turns.map(t => ({ ...t, events: [...t.events, ...extra] })) };
+        host.setSession(next);
+        host.send({ type: "hello", snapshot: makeSnapshot(next) });
+        await waitFor(() => contains("body", `SCROLL_GROW_${label}_19`), `scroll growth ${label} missing`);
+        await sleep(250);
+        return browser.evaluate(measure);
+      };
+      await browser.evaluate(`(() => { const v = document.querySelector('.chat-scroll');
+        v.scrollTop = v.scrollHeight; v.dispatchEvent(new Event('scroll')); })()`);
+      await sleep(150);
+      const bottom = await browser.evaluate(measure);
+      await setScroll(Math.max(0, bottom.scrollHeight - bottom.clientHeight - 40));
+      const beforeNear = await browser.evaluate(measure);
+      const afterNear = await grow("near");
+      assert(afterNear.scrollTop <= beforeNear.scrollTop + 8,
+        `near-bottom scrollbar scroll-up was pulled down: ${JSON.stringify({ beforeNear, afterNear })}`);
+
+      await browser.evaluate(`(() => { const v = document.querySelector('.chat-scroll');
+        v.scrollTop = v.scrollHeight; v.dispatchEvent(new Event('scroll')); })()`);
+      await sleep(150);
+      const bottomFar = await browser.evaluate(measure);
+      await setScroll(Math.max(0, bottomFar.scrollHeight - bottomFar.clientHeight - 200));
+      const beforeFar = await browser.evaluate(measure);
+      const afterFar = await grow("far");
+      assert(afterFar.scrollTop <= beforeFar.scrollTop + 8,
+        `far scrollbar scroll-up was pulled down: ${JSON.stringify({ beforeFar, afterFar })}`);
+      console.log("PASS Chrome scrollbar-drag scroll-up detaches inside the near-bottom band");
     }
     console.log("PASS Chrome visual interaction: stable completed groups, selection protection, failure toggle, 390/768px overflow");
     console.log("PASS Chrome continuous stream: multi-round DOM stability, completed adjacency merge/reopen, terminal animation and interruption archive");

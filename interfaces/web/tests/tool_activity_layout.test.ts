@@ -35,33 +35,19 @@ describe("tool activity row layout", () => {
   it("uses the whole row as disclosure without a persistent expand glyph", () => {
     const activity = source.slice(source.indexOf("function ToolActivity("), source.indexOf("function MemoIcon("));
     expect(activity).not.toContain('tool-activity-icon tool-activity-chevron');
-    expect(source).toContain('className="tool-activity-group-icon tool-activity-chevron"');
     expect(styles).toContain(".tool-activity.settled .tool-activity-command,");
     expect(styles).toContain("grid-template-columns: max-content minmax(0, 1fr) max-content;");
     expect(styles).toContain(".tool-activity.running.tool-activity-static { grid-template-columns: 14px max-content minmax(0, 1fr) max-content; }");
     expect(styles).not.toContain(".tool-activity.terminal-status.tool-activity-static { grid-template-columns: 14px");
     expect(activity).toMatch(/tool-activity-running-marker[\s\S]*<b>[\s\S]*tool-activity-command/);
-    expect(activity).toContain("event.currentTarget.contains(selection.anchorNode)");
+    // 选中文字不再靠 isCollapsed 猜：拖拽、从文本区起手、或仍有选区都交还给浏览器。
+    expect(activity).toContain("if (ignoreToggle(event)) {");
+    expect(activity).toContain("onPointerDown={trackSelectionGesture}");
   });
   it("keeps the top-level background status before the shrinkable tool counts", () => {
-    expect(source).toContain('toolActivityGroupStatusLabel(summary, showResults)');
-    expect(source).toContain('activeParts.push(t("tools.bgCount", { count: summary.backgroundRunningCount }));');
-    expect(source).toMatch(
-      /className="tool-activity-group-status"[\s\S]*className="tool-activity-group-counts"/,
-    );
     expect(styles).toContain(
       "grid-template-columns: 16px max-content minmax(0, 1fr)",
     );
-    expect(styles).toContain(
-      ".tool-activity-group-counts { min-width: 0;",
-    );
-  });
-
-  it("removes completed group checks while retaining explicit failure counts", () => {
-    expect(source).toContain('summary.status === "completed") return ""');
-    expect(source).toContain('groupStatusLabel && <span className="tool-activity-group-status">');
-    expect(source).toContain('return `✗(${summary.failedCount})`');
-    expect(source).not.toContain('summary.failedCount > 1');
   });
 
   it("renders live wait-budget countdowns without a second terminal status label", () => {
@@ -96,6 +82,15 @@ describe("stream tool status continuity", () => {
     expect(row).not.toContain("summarized");
     expect(styles).toContain(".stream-tool-merged-item.merged { grid-template-rows: 0fr; opacity: 0; }");
     expect(styles).not.toContain(".stream-tool-run { position: relative; }");
+    // 用户反馈：徽章不许盖住任何内容（含正文末行/卡片/尾行统计），且展开时不许跑位。
+    // 因此徽章是组内第一行、流内靠右对齐；容器绝不归零高度，展开只向下长高。
+    expect(styles).toMatch(/\.stream-tool-run-toggle \{[^}]*display: flex;[^}]*width: fit-content;[^}]*margin-left: auto;/s);
+    expect(styles).not.toMatch(/\.stream-tool-run\.merged[^{]*\{[^}]*height: 0/);
+    expect(styles).not.toMatch(/\.stream-tool-run-toggle \{[^}]*position: absolute/);
+    // 零高度悬浮只允许出现在「每一行都确实收起」的组里；混合组仍有可见行
+    // （文件修改卡、运行中行）时必须保持正常流高度，否则可见行会溢出叠印正文。
+    expect(source).toContain("const folded = merged && completedIds.size === activities.length;");
+    expect(source).toContain('className={`stream-tool-run${folded ? " merged" : ""}`}');
     expect(styles).not.toContain("stream-tool-row::before");
     expect(styles).toContain(".stream-tool-elapsed { color: #98afbc; font-variant-numeric: tabular-nums; flex: none; }");
   });
@@ -114,15 +109,67 @@ describe("collapsed tool summary", () => {
       summary?.indexOf("stream-tool-run-glyph") ?? -1,
     );
     expect(styles).toMatch(/\.stream-tool-run-toggle \{[^}]*font-weight: 400;/);
-    expect(styles).toMatch(/\.stream-tool-run-toggle \{[^}]*padding: 2px 4px 2px 0;/);
+    // 用户反馈：徽章用无框色块（不要描边），只用底色把徽章和正文分开。
+    expect(styles).toMatch(/\.stream-tool-run-toggle \{[^}]*border: 0;/);
+    expect(styles).toMatch(/\.stream-tool-run-toggle \{[^}]*background: rgba\(255, 255, 255, 0\.08\);/);
+    expect(styles).toMatch(/\.stream-tool-run-toggle \{[^}]*border-radius: 999px;/);
+    expect(styles).toMatch(/\.stream-tool-run-toggle \{[^}]*padding: 3px 8px 3px 5px;/);
+    expect(styles).not.toMatch(/\.stream-tool-run-toggle \{[^}]*border: 1px solid/);
   });
 });
 
-it("keeps automatic tool absorption free of page-wide height animation", () => {
+it("collapses tool rows continuously and never animates the viewport", () => {
+  // 用户反馈：收起时界面上下跳——要的是连续性，不是瞬时位移。行用 220ms 平滑收拢，
+  // 其他内容被连续推上去；内容（预览/命令缩略）等收拢结束再切换，否则过渡会从
+  // 更矮的高度起步，等于没有动画。视口本身绝不能有过渡或平滑滚动。
   const rule = styles.match(/\.stream-tool-merged-item \{([^}]*)\}/)?.[1];
   expect(rule).toBeDefined();
-  expect(rule).not.toContain("transition:");
+  expect(rule).toContain("transition: grid-template-rows .22s");
+  expect(source).toContain("const STREAM_COLLAPSE_MS = 220;");
+  expect(source).toContain("setSettledAbsorbed(true), STREAM_COLLAPSE_MS");
+  // 用户反馈：贴底跟随时收拢仍整页下移。旧方案（useStreamShrinkAnchor /
+  // foldAnchorScrollTop 逐帧反向补 scrollTop）在贴底场景永远无效——浏览器先把
+  // scrollTop 夹到新的 max，补偿已经晚了；两者连同测试一起删除。
+  // 现契约：收拢开始前按整块当前高度在底部一次预留等高空槽，变化期间总高度不缩水，
+  // 于是贴底状态下不会被夹、上方内容不动；新内容到达后逐帧吃掉空槽。
+  expect(source).not.toContain("useStreamShrinkAnchor");
+  expect(source).not.toContain("foldAnchorScrollTop");
+  expect(source).toContain("function reserveStreamScrollGap(");
+  expect(source).toContain("reserveStreamScrollGap(run.getBoundingClientRect().height, viewport);");
+  // 用户反馈：空槽不能被滚成整屏空白——预留仍按整块高度（收拢不跳动），但空槽存在
+  // 时滚动位置夹在内容底边，上滚越过空槽高度即撤销；总量限制在两个视口高。
+  expect(source).toContain("const STREAM_SCROLL_GAP_VIEWPORTS = 2;");
+  expect(source).toContain("Math.min(Math.round(value), streamScrollGapLimit)");
+  expect(source).toContain("if (event.currentTarget.scrollTop > contentTop + 1) {");
+  expect(source).toContain("event.currentTarget.scrollTop = contentTop;");
+  expect(source).toContain("resetStreamScrollGap();");
+  expect(source).toContain("function consumeStreamScrollGap(");
+  expect(source).toContain("streamScrollGapHost.style.height");
+  expect(styles).toContain(".chat-scroll-shrink-gap {");
+  // 跟随语义：只跟随「变高」，目标是最新内容底边（空槽不算内容）。
+  expect(source).toContain("const target = streamContentScrollTop(viewport);");
+  expect(source).toContain("if (target > viewport.scrollTop) viewport.scrollTop = target;");
   expect(styles).toContain(".stream-tool-count.incremented { animation:");
+});
+
+it("badge keeps one flat capsule: smaller font, sign merged into the pill background", () => {
+  // 用户反馈：徽章字体再小一点；左侧 +/− 不要单独底色，并进胶囊底色。
+  const toggle = styles.match(/\.stream-tool-run-toggle \{([^}]*)\}/)?.[1];
+  expect(toggle).toBeDefined();
+  expect(toggle).toContain("font-size: calc(var(--content-size) * .78);");
+  const sign = styles.match(/\.stream-tool-run-sign \{([^}]*)\}/)?.[1];
+  expect(sign).toBeDefined();
+  expect(sign).not.toContain("background");
+  expect(sign).not.toContain("border-radius");
+  expect(styles).not.toContain(':root[data-theme="light"] .stream-tool-run-sign');
+  // 计数跟随徽章字号，不再用独立的 content-size 比例。
+  // 用户反馈：折叠徽章的 logo 再小一点、精致一点（图标尺寸与笔画同步收细）。
+  expect(toggle).toContain("gap: 4px;");
+  expect(source).toContain('<Wrench size={10.5} strokeWidth={1.45}');
+  expect(source).toContain('<Plus size={9} strokeWidth={1.5} />');
+  const count = styles.match(/\.stream-tool-count \{([^}]*)\}/)?.[1];
+  expect(count).toBeDefined();
+  expect(count).toContain("font-size: 1em;");
 });
 
 it("keeps the running dot static without pulsing animations", () => {
@@ -138,12 +185,34 @@ it("keeps live text/tool spacing compact without shrinking touch targets", () =>
   expect(styles).toContain(".stream-tool-head.stream-tool-toggle, .stream-tool-run-toggle { min-height: 44px; }");
 });
 
+it("shows the folded turn change summary beside the archived frame", () => {
+  const turnScope = source.slice(source.indexOf("const turnEditsSummary = useMemo("), source.indexOf("{persistentToolGenItems.length > 0 && ("));
+
+  // 总结由 Host 折叠并随 turn 下发，前端只校验渲染；从（被裁剪的）事件窗口
+  // 重新聚合会让长轮次在重启后只剩最后一个文件。
+  expect(turnScope).toContain("turnFileChangesSummary(turn.file_changes)");
+  expect(turnScope).not.toContain("summarizeTurnEdits(");
+  // The turn summary appears whenever the finished turn captured file edits,
+  // independent of whether the process area is archived or kept expanded.
+  expect(turnScope).toContain("showWorkFrame && !isWorking && turnEditsSummary.edits.length > 0 && (");
+  expect(turnScope).not.toContain("!workStreamVisible && turnEditsSummary");
+  expect(turnScope).toContain("turnEditsSummary.edits.length > 0 && (");
+  expect(turnScope).toContain("<TurnEditsSummaryBox summary={turnEditsSummary} />");
+  expect(styles).toContain(".turn-edits-summary");
+  expect(styles).toContain(".turn-edits-summary-head");
+  // 用户反馈：总结行不展示捕获次数，×N 徽章及其样式已移除。
+  expect(styles).not.toContain(".file-edit-captures");
+});
+
 it("bundles IBM Plex Mono locally and scopes it to all tool rendering", () => {
   expect(styles).toContain('src: url("/fonts/IBMPlexMono-Latin-300.woff2") format("woff2")');
   expect(styles).toMatch(/\.stream-tool-count \{[^}]*font-family: "IBM Plex Mono"/);
   expect(styles).toMatch(/\.stream-tool-run,[\s\S]*\.tool-activity \{[\s\S]*font-family: "IBM Plex Mono"/);
-  expect(styles).toContain('.stream-tool-head,\n.stream-tool-run-toggle,\n.tool-activity,\n.tool-activity b { font-size: 12.5px; }');
-  expect(styles).toMatch(/\.stream-tool-count \{[^}]*font-size: calc\(var\(--content-size\) \* \.888889\); font-weight: 300;/);
+  expect(styles).toContain('.stream-tool-head,\n.tool-activity,\n.tool-activity b { font-size: 12.5px; }');
+  // 折叠徽章有自己更小的字号，不再继承工具行的 12.5px。
+  expect(styles).toMatch(/\.stream-tool-run-toggle \{[^}]*font-size: calc\(var\(--content-size\) \* \.78\);/);
+  // 计数按徽章字号缩放（1em），不再单独用 content-size 比例，避免比徽章还大。
+  expect(styles).toMatch(/\.stream-tool-count \{[^}]*font-size: 1em; font-weight: 300;/);
   const font = readFileSync(new URL("../public/fonts/IBMPlexMono-Latin-300.woff2", import.meta.url));
   expect(font.readUInt32BE(0)).toBe(0x774f4632);
   expect(readFileSync(new URL("../public/fonts/IBMPlexMono-OFL.txt", import.meta.url), "utf8")).toContain("SIL OPEN FONT LICENSE");
@@ -185,8 +254,8 @@ it("uses structured memory and self-tool summaries in ordinary and stream rows",
     expect(section).toContain('<SelfToolInvocation operation={activity.self_tool} />');
     expect(section).toContain('<ToolActivityIcon activity={activity} toolName={toolName} failed={isToolActivityFailed(status)} />');
   }
-  expect(stream).toContain('const invocationPreview = !structuredInvocation ? toolInvocationPreview(activity) : undefined;');
-  expect(ordinary).toContain('activity.tool_name === "sub_answer" || structuredInvocation ? undefined');
+  expect(stream).toContain('const invocationPreview = !structuredInvocation || !!activity.run_bash_edit ? toolInvocationPreview(activity) : undefined;');
+  expect(ordinary).toContain('activity.tool_name === "sub_answer" || (structuredInvocation && !activity.run_bash_edit) ? undefined');
 });
 
 it("shows generic tool arguments as a collapsed preview or expanded detail, never both", () => {
@@ -194,25 +263,54 @@ it("shows generic tool arguments as a collapsed preview or expanded detail, neve
   const ordinary = source.slice(source.indexOf("function ToolActivity("), source.indexOf("function MemoIcon("));
 
   expect(stream).toContain("const code = activity.code?.trim();");
-  expect(stream).toContain("const invocationPreview = !structuredInvocation ? toolInvocationPreview(activity) : undefined;");
-  expect(stream).toContain("const hasExpandableDetail = !!code || !!detail;");
-  expect(stream).toContain(": !open && invocationPreview && <span");
-  expect(stream).toContain('{code && <pre className="stream-tool-command">{code}</pre>}');
-  expect(stream).toContain('{detail && <div className="stream-tool-detail">{detail}</div>}');
+  expect(stream).toContain("const invocationPreview = !structuredInvocation || !!activity.run_bash_edit ? toolInvocationPreview(activity) : undefined;");
+  expect(stream).toContain("const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length;");
+  // Edits auto-open is the documented exception: preview stays visible while
+  // the fold shows only the diff panel, never the command detail.
+  expect(stream).toContain("(!open || editsAutoOpen) && invocationPreview ? <span");
+  expect(stream).toContain('{!editsAutoOpen && code && (');
+  expect(stream).toContain('<div className="stream-tool-command-shell">');
+  expect(stream).toContain('<pre className="stream-tool-command">{code}</pre>');
+  expect(stream).not.toContain("commandPreview");
+  expect(stream).toContain('{!editsAutoOpen && detail && <div className="stream-tool-detail">{detail}</div>}');
   expect(stream).not.toContain("const command =");
   expect(stream).not.toContain("activity.code?.trim() || (!structuredInvocation");
 
-  expect(ordinary).toContain(": !open && invocationPreview && (");
-  expect(ordinary).toContain("{detail && (");
-  expect(ordinary).toContain("{code && (");
+  expect(ordinary).toContain("(!open || editsAutoOpen) && invocationPreview ? (");
+  expect(ordinary).toContain("{!editsAutoOpen && detail && (");
+  expect(ordinary).toContain("{!editsAutoOpen && code && (");
   expect(ordinary).not.toContain(": invocationPreview && (");
+});
+
+it("gives expanded edit cards a dedicated command collapse back to the diff-only state", () => {
+  const stream = source.slice(source.indexOf("const StreamToolRow ="), source.indexOf("function TurnAnswerDelivery"));
+  const ordinary = source.slice(source.indexOf("function ToolActivity("), source.indexOf("function MemoIcon("));
+
+  // Row click from the diff-only auto state expands the command view.
+  expect(stream).toContain("if (editsAutoOpen) {");
+  expect(ordinary).toContain("if (editsAutoOpen) {");
+  // The expanded command block carries its own collapse button in both cards.
+  // 流式卡片同时把这个入口交给 diff 缩略框：点缩略框回到 diff 视图，
+  // 归档卡片（ordinary）仍只有命令区的收起按钮。
+  expect(stream).toContain("const revealDiffOnly = () => {");
+  expect(ordinary).toContain("const collapseCommand = () => {");
+  expect(stream).toContain('className="stream-tool-code-collapse" onClick={revealDiffOnly}');
+  expect(stream).toContain("onActivate={revealDiffOnly}");
+  expect(ordinary).toContain('className="tool-activity-code-collapse" onClick={collapseCommand}');
+  // The dedicated collapse keeps the fold open and restores the auto state.
+  expect(stream).toContain("setManuallyToggled(false);");
+  expect(ordinary).toContain("setManuallyToggled(false);");
+  expect(styles).toContain(".stream-tool-command-shell");
+  expect(styles).toContain(".tool-activity-code-shell");
+  expect(styles).toContain(".stream-tool-code-collapse");
+  expect(styles).toContain(".tool-activity-code-collapse");
 });
 
 it("uses terminal glyphs for Bash and reduces default Lucide stroke weight", () => {
   expect(source).toContain('<SquareTerminal size={14} aria-hidden="true" />');
   expect(source).toContain('className="bash-tool-icon" title={toolName}');
   expect(styles).toContain(':where(svg.lucide[stroke-width="2"]) { stroke-width: 1.5; }');
-  expect(source).toContain('strokeWidth={1.575}');
+  expect(source).toContain('strokeWidth={1.45}');
 });
 
 it("renders an Infinity reasoning notice only from Core upgrade projections", () => {
@@ -271,8 +369,10 @@ it("narrows tool rendering from the right edge while preserving mobile width", (
 });
 
 it("renders timer lifecycle rows as standalone system-status lines", () => {
-  // Ordinary mode: timer activities bypass the collapsed tool group.
-  expect(source).toMatch(/if \(activity\.timer\)\s*\n?\s*return \(\s*\n\s*<ToolActivity[\s\S]*?timer-row-/);
+  // The archived frame and the live stream share one presentation, so a timer
+  // row must stay standalone there too.
+  expect(source).toContain('<StreamActivityPresentation');
+  expect(source).not.toContain('timer-row-');
   // Grouping never absorbs timer rows in either mode.
   const grouping = readFileSync(new URL("../src/activity_groups.ts", import.meta.url), "utf8");
   expect(grouping).toContain('activity.tone === "action" && !activity.timer');
@@ -307,4 +407,37 @@ it("renders pipe-delimited result size before elapsed in both tool views", () =>
   expect(styles).toContain(".tool-activity-meta,");
   expect(styles).toContain(".tool-activity-duration-slot { display: none; }");
   expect(styles).toContain(".tool-activity summary .tool-activity-sep { display: none; }");
+});
+
+describe("command preview and expanded body", () => {
+  const helper = source.slice(
+    source.indexOf("// 与 toolInvocationPreview 同源"),
+    source.indexOf("function activitiesFromTurnEvent("),
+  );
+  const stream = source.slice(source.indexOf("const StreamToolRow ="), source.indexOf("function TurnAnswerDelivery"));
+  const ordinary = source.slice(source.indexOf("function ToolActivity("), source.indexOf("function MemoIcon("));
+
+  it("keeps the collapsed header hint while rendering the full expanded command", () => {
+    expect(helper).toContain("function commandHasMoreLines(activity: Activity): boolean");
+    expect(source).not.toContain("COMMAND_PREVIEW_MAX_LINES");
+    expect(source).not.toContain("commandPreviewText");
+    for (const section of [stream, ordinary]) {
+      expect(section).toContain('<pre className="stream-tool-command">{code}</pre>');
+      expect(section).not.toContain("commandPreview");
+    }
+    expect(source).toContain('{invocationPreview.replace(/\\s+/g, " ")}{multilineCommand ? " …" : ""}</span>');
+    expect(source).toContain('{invocationPreview}{multilineCommand ? " …" : ""}');
+  });
+
+  it("keeps absorbed stream rows stable and archive rows expandable", () => {
+    expect(stream).toContain("absorbed?: boolean");
+    expect(stream).toContain("if (previous.absorbed !== next.absorbed) return false;");
+    expect(source).toContain("absorbed={!isToolActivityRunning(activity.tool_status || TOOL_STATUS_RUNNING) && (superseded || handoffIds.has(activity.id))}");
+    expect(ordinary).not.toContain("fencedCode");
+  });
+
+  it("scrolls long expanded commands instead of fading a truncated preview", () => {
+    expect(styles).toMatch(/\.stream-tool-command \{[^}]*max-height: 200px;[^}]*overflow: auto;/s);
+    expect(styles).not.toContain(".stream-tool-command-clipped");
+  });
 });

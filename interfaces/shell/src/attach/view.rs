@@ -362,6 +362,8 @@ pub(super) fn action_detail(payload: &Value) -> Option<String> {
     let detail = match action {
         "run_bash" | "run_powershell" => input
             .and_then(|value| {
+                // `loop_cmd` only exists in historical records; current
+                // model input always carries the work in `cmd`.
                 value
                     .get("cmd")
                     .or_else(|| value.get("loop_cmd"))

@@ -49,8 +49,15 @@ Native to Inline therefore exposes current MCP state even when no historical
 catalog delta exists. Legacy stored `mcp_capability_catalog` slices are hidden in
 all modes to prevent stale duplication.
 
-Stable builtin descriptions remain in the static system prompt, while builtin
-API tool entries retain only names and input schemas. MCP enablement and
+Builtin API tool entries carry names, full descriptions, and input schemas;
+the static system prompt carries only a one-line summary per builtin tool, so
+the provider payload remains the single carrier for the full description,
+parameter schema, and examples. MCP tools stay out of that static prefix so
+enabling, disabling, or updating an MCP server never invalidates it: native
+mode appends a per-request `## Current MCP Tools` section with one summary line
+per connected MCP tool. MCP definitions expose no summary field of their own,
+so that line is the first sentence of the advertised description; the full
+text still travels only with the API tool definition. MCP enablement and
 model-visible definition/instruction changes may append concise historical
 change notices, but those notices never duplicate full schemas or instruction
 bodies. Native mode hides those notices because the provider API tools already
@@ -89,22 +96,41 @@ rule applies to nested object schemas. This keeps runtime validation metadata
 as the single manifest source without sending duplicate or unenforced
 constraints to the model.
 MCP schemas follow the same lossless path instead of being reduced to only
-top-level properties. Native builtin descriptions in the static system prompt
-include valid argument-object examples (without the inline tool-name wrapper),
-while their API tool entries contain only names and schemas. Dynamic MCP API
-tool entries continue to contain descriptions and schemas together, so usage
-text must never refer to an example that is absent from both the static prompt
-and the dynamic API definition.
+top-level properties. Native builtin API tool entries include the full
+description with valid argument-object examples (without the inline tool-name
+wrapper) together with the input schema, because the static prompt names the
+tools without repeating their documentation. Dynamic MCP API tool entries
+follow the same rule. Usage text must never refer to an example that is absent
+from the API tool definition.
 Builtin manifests close their input objects when the paired runtime rejects
 unknown fields, and tool-specific schemas must encode the same mutually
 exclusive modes, required combinations, and numeric limits enforced by the
 paired Rust callback.
 
+Timer scheduling is split into four narrow tools rather than one `op`/`mode`
+surface: `timer_after` (one-shot after `delay_ms` or at an absolute `at`),
+`timer_every` (repeat every `interval_ms`), `timer_on` (fire on `event` =
+`session_idle` or `after_compression`), and `timer_cancel` (delete by `name`).
+Each manifest accepts only its own fields, so a periodic timer cannot carry an
+event and an event timer cannot carry a schedule. `timer_after` requires exactly
+one of `delay_ms`/`at`; the manifest expresses at-least-one with
+`x-required-any`, and the paired callback rejects both. The four tools share
+`TimerSpec`, host scheduling, persistence, and the timer topic, so the split
+changes the model-facing interface only. The same focused example must remain
+visible in inline JSON/XML and native API tool arguments. Registry rendering
+tests and real action-execution tests protect this contract without changing
+timer scheduling semantics. A user-created timer carries
+`allow_agent_edit` (default true); when the user turns it off, the delete tool
+fails closed and the Host refuses to drop the timer even if a stray deletion
+event arrives.
+
 Normal/background execution is part of the capability interface:
 
 - Built-in tools can own specialized lifecycle semantics when needed. `run_bash`
   keeps a dedicated path because it includes approval policy and local shell
-  safety checks.
+  safety checks. Its manifest declares both `cmd` and its alias `command`;
+  either name is accepted, and supplying both with different values is rejected
+  as invalid input instead of silently choosing one.
 - Command-bound registered tools run in normal mode by default. If their
   YAML declares `background` in `input_schema`, core may
   start the command as a background `tool_job`, persist its status under the
@@ -123,13 +149,11 @@ Normal/background execution is part of the capability interface:
   shell UI does not manage those jobs. See
   [`run-bash-job-supervision.md`](run-bash-job-supervision.md) for the complete
   ownership and state-machine contract.
-- External or remote status waiting should use `run_bash` polling mode, not a
-  normal `sleep && check` command. When `interval_ms` is present,
-  `run_bash` repeatedly runs the command until it exits with code 0, the total
-  `loop_timeout_ms` expires, or the active turn is cancelled. `once_timeout_ms`
-  bounds each individual check command. The model owns the check command; core
-  owns the fixed success condition, interval/timeout bounds, cancellation
-  checks, bounded output, approval, audit, and the structured action result.
+- External or remote status waiting is a plain `run_bash` command: the model
+  writes `while` loops with short sleeps (or uses `background=true` for long
+  local work). There is no dedicated polling or repeat mode; a blocking
+  `sleep >= 30s` in normal mode is rejected with that guidance, and
+  `loop_cmd`/`repeat`/`interval_ms`/`until` are undefined parameters.
 - The built-in `run_bash` manifest contains a host-environment placeholder.
   During capability registration, core replaces it with the OS and `/bin/bash`
   versions reported by the centralized `agent_core::os` interface. Detection is

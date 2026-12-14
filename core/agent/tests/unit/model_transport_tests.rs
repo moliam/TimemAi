@@ -348,6 +348,99 @@ fn stalled_response_hits_configured_inactivity_timeout() {
 }
 
 #[test]
+fn adaptive_timeout_grows_with_estimated_input_tokens() {
+    assert_eq!(effective_model_timeout_secs(120, 0), 120);
+    assert_eq!(effective_model_timeout_secs(120, 19_999), 120);
+    assert_eq!(effective_model_timeout_secs(120, 20_000), 130);
+    assert_eq!(effective_model_timeout_secs(120, 176_325), 200);
+    assert_eq!(effective_model_timeout_secs(120, 180_000), 210);
+    assert_eq!(effective_model_timeout_secs(120, 300_000), 270);
+    assert_eq!(effective_model_timeout_secs(120, 359_999), 290);
+    assert_eq!(effective_model_timeout_secs(120, 360_000), 300);
+    assert_eq!(effective_model_timeout_secs(120, u64::MAX), 300);
+}
+
+#[test]
+fn adaptive_timeout_never_shortens_an_explicit_larger_base() {
+    assert_eq!(effective_model_timeout_secs(600, 0), 600);
+    assert_eq!(effective_model_timeout_secs(600, 400_000), 600);
+    assert_eq!(effective_model_timeout_secs(300, 0), 300);
+    assert_eq!(effective_model_timeout_secs(290, 0), 290);
+    assert_eq!(effective_model_timeout_secs(290, 60_000), 300);
+}
+
+#[test]
+fn request_input_token_estimate_counts_text_content_not_json_syntax() {
+    assert_eq!(estimate_text_tokens(""), 0);
+    let ascii = "a".repeat(400);
+    assert_eq!(estimate_text_tokens(&ascii), 100);
+    let wide = "中".repeat(100);
+    assert_eq!(estimate_text_tokens(&wide), 100);
+    let body = serde_json::json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "中".repeat(100)}],
+    });
+    let expected = estimate_text_tokens("model")
+        + estimate_text_tokens("m")
+        + estimate_text_tokens("messages")
+        + estimate_text_tokens("role")
+        + estimate_text_tokens("user")
+        + estimate_text_tokens("content")
+        + 100;
+    assert_eq!(estimate_request_input_tokens(&body), expected);
+}
+
+#[test]
+fn large_input_extends_the_inactivity_budget_for_response_headers() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let body = success_body("slow-first-byte");
+    let body_len = body.len();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        // Longer than the configured one-second base, shorter than the
+        // adaptive budget an input above 20K estimated tokens earns.
+        thread::sleep(Duration::from_millis(1500));
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n{body}"
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    });
+
+    let config = local_config(addr, 1);
+    let audit_file = test_audit_file("adaptive-timeout");
+    let prompt = "x".repeat(80_000);
+    let response = call_model(&config, &prompt, &audit_file).unwrap();
+    assert_eq!(response.content, "slow-first-byte");
+    server.join().unwrap();
+
+    let audit = read_api_audit_doc(&api_audit_stream_path(&audit_file)).unwrap();
+    let request = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == "llm_request")
+        .unwrap();
+    let estimated = request["estimated_input_tokens"].as_u64().unwrap();
+    // The static prompt and tool schemas already contribute input tokens, so
+    // the assertion anchors on the recorded estimate rather than a fixed step.
+    assert!(estimated >= 20_000, "{request}");
+    assert_eq!(
+        request["timeout_secs"],
+        effective_model_timeout_secs(1, estimated)
+    );
+    assert!(request["timeout_secs"].as_u64().unwrap() >= 11, "{request}");
+    let _ = std::fs::remove_file(audit_file);
+}
+
+#[test]
 fn declared_oversized_response_is_rejected_before_body_read() {
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,
@@ -623,7 +716,7 @@ fn unrelated_client_error_does_not_retry_without_cache_control() {
         &audit_file,
     )
     .unwrap_err();
-    assert!(error.starts_with("model_http_401:"));
+    assert!(error.starts_with("model_http_401[authentication]:"));
 
     let request = server.join().unwrap();
     assert!(request.contains(r#""cache_control""#));
@@ -1328,6 +1421,8 @@ fn zhipu_native_stream_tool_roundtrip_over_real_http() {
             rendered_prompt: "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nread fixture"
                 .into(),
             images: vec![],
+            images_delta_id: None,
+            supplement_image_groups: Vec::new(),
             static_tool_count: 1,
             tools: vec![ToolDefinition {
                 name: "readfile".into(),
@@ -1364,5 +1459,168 @@ fn zhipu_native_stream_tool_roundtrip_over_real_http() {
         assert_eq!(last.content, "finished");
         server.join().unwrap();
         let _ = std::fs::remove_file(audit);
+    }
+}
+
+#[test]
+fn non_stream_json_body_replays_reasoning_delta() {
+    // Providers that ignore `stream: true` answer with one complete JSON body.
+    // The reasoning must still reach the session capture (context replay and
+    // the visible thinking chain) exactly as it does for SSE providers.
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": "streamless answer",
+                "reasoning_content": "NONSTREAM REASONING CHAIN"
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    })
+    .to_string();
+    let body_len = body.len();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let config = local_config(addr, 5);
+    let audit_file = test_audit_file("nonstream-reasoning");
+    let mut events = Vec::new();
+    let request = crate::ModelInteractionRequest::inline("non-stream reasoning");
+    let response = test_http_client().call_model_interaction_streaming(
+        &config,
+        &request,
+        &audit_file,
+        &mut || false,
+        &mut |event: &serde_json::Value| events.push(event.clone()),
+    );
+    let response = response.unwrap();
+    assert_eq!(response.content, "streamless answer");
+    let replayed = events
+        .iter()
+        .find_map(|event| {
+            event
+                .pointer("/choices/0/delta/reasoning_content")
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or_else(|| {
+            panic!("non-stream body must synthesize the reasoning delta: {events:?}")
+        });
+    assert_eq!(replayed, "NONSTREAM REASONING CHAIN");
+    // Exactly one synthesized event: no fabricated content or duplicates.
+    assert_eq!(events.len(), 1, "{events:?}");
+    server.join().unwrap();
+    let _ = std::fs::remove_file(audit_file);
+}
+
+#[test]
+fn non_stream_json_body_without_reasoning_emits_no_reasoning_delta() {
+    // Models without thinking must not fabricate an empty reasoning chain.
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let body = success_body("plain non-stream answer");
+    let body_len = body.len();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let config = local_config(addr, 5);
+    let audit_file = test_audit_file("nonstream-no-reasoning");
+    let mut events = Vec::new();
+    let request = crate::ModelInteractionRequest::inline("non-stream no thinking");
+    let response = test_http_client().call_model_interaction_streaming(
+        &config,
+        &request,
+        &audit_file,
+        &mut || false,
+        &mut |event: &serde_json::Value| events.push(event.clone()),
+    );
+    let response = response.unwrap();
+    assert_eq!(response.content, "plain non-stream answer");
+    assert!(
+        events.is_empty(),
+        "reasoning-less bodies must synthesize nothing: {events:?}"
+    );
+    server.join().unwrap();
+    let _ = std::fs::remove_file(audit_file);
+}
+
+#[test]
+fn synthesized_reasoning_delta_supports_openai_and_anthropic_shapes() {
+    let openai = crate::model_transport::synthesized_reasoning_delta(
+        serde_json::json!({
+            "choices": [{"message": {"content": "a", "reasoning_content": "R1"}}]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("openai shape must synthesize");
+    assert_eq!(
+        openai.pointer("/choices/0/delta/reasoning_content"),
+        Some(&serde_json::json!("R1"))
+    );
+
+    let anthropic = crate::model_transport::synthesized_reasoning_delta(
+        serde_json::json!({
+            "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "thinking", "thinking": "THINK-A"},
+                {"type": "thinking", "thinking": "THINK-B"}
+            ]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("anthropic shape must synthesize");
+    assert_eq!(
+        anthropic.get("type"),
+        Some(&serde_json::json!("content_block_delta"))
+    );
+    assert_eq!(
+        anthropic.pointer("/delta/type"),
+        Some(&serde_json::json!("thinking_delta"))
+    );
+    assert_eq!(
+        anthropic.pointer("/delta/thinking"),
+        Some(&serde_json::json!("THINK-ATHINK-B"))
+    );
+
+    for body in [
+        serde_json::json!({"choices": [{"message": {"content": "a", "reasoning_content": ""}}]})
+            .to_string(),
+        serde_json::json!({"choices": [{"message": {"content": "a"}}]}).to_string(),
+        serde_json::json!({"content": [{"type": "text", "text": "no thinking"}]}).to_string(),
+        "not json".to_string(),
+    ] {
+        assert!(
+            crate::model_transport::synthesized_reasoning_delta(body.as_bytes()).is_none(),
+            "must not synthesize without plaintext reasoning: {body}"
+        );
     }
 }

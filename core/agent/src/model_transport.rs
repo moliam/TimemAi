@@ -21,6 +21,16 @@ const MAX_MODEL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MODEL_REDIRECTS: usize = 10;
 const MAX_PRIVATE_CA_PEM_BYTES: usize = 256 * 1024;
 
+/// A model request's inactivity budget grows with its input: prompt prefill
+/// and the provider's reasoning queue scale with the number of input tokens,
+/// so a fixed base timeout fails large requests that the provider would serve.
+/// Each step adds ten seconds once the input passes another 20K tokens.
+const ADAPTIVE_TIMEOUT_INPUT_STEP_TOKENS: u64 = 20_000;
+const ADAPTIVE_TIMEOUT_STEP_SECS: u64 = 10;
+/// Hard ceiling for the adaptive budget. An explicit larger base is user
+/// intent and is never shortened.
+const ADAPTIVE_TIMEOUT_MAX_SECS: u64 = 300;
+
 thread_local! {
     static THREAD_HTTP_MODEL_CLIENT: RefCell<HttpModelClient> =
         RefCell::new(HttpModelClient::default());
@@ -265,6 +275,20 @@ async fn execute_with_redirects(
                 None => break,
             }
         }
+        if !is_sse {
+            // Providers that ignore `stream: true` answer with one complete
+            // JSON body. Its reasoning never passes through the SSE delta
+            // pipeline, so synthesize the equivalent reasoning delta once the
+            // body is complete: session capture and the visible thinking
+            // chain then behave identically for stream and non-stream
+            // providers. Bodies without plaintext reasoning (models without
+            // thinking) synthesize nothing.
+            if let Some(observer) = on_content.as_deref_mut() {
+                if let Some(event) = synthesized_reasoning_delta(&response_body) {
+                    observer(&event);
+                }
+            }
+        }
         let response_bytes = response_body.len();
         return Ok(NativeHttpResponse {
             status,
@@ -277,6 +301,51 @@ async fn execute_with_redirects(
             stream_error: None,
         });
     }
+}
+
+/// Flatten one complete non-SSE JSON response body into the reasoning delta
+/// event the session capture expects. Supports the two wire shapes that carry
+/// plaintext reasoning: OpenAI-compatible `message.reasoning_content` and
+/// Anthropic `content[].thinking` blocks. Returns `None` for bodies without
+/// plaintext reasoning (including OpenAI Responses, whose reasoning items are
+/// opaque), so models without thinking never fabricate an empty chain.
+pub(crate) fn synthesized_reasoning_delta(body: &[u8]) -> Option<serde_json::Value> {
+    let parsed: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if let Some(reasoning) = parsed
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        return Some(serde_json::json!({
+            "choices": [{"delta": {"reasoning_content": reasoning}}]
+        }));
+    }
+    let anthropic_thinking = parsed
+        .pointer("/content")
+        .and_then(serde_json::Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| {
+                    if block.get("type").and_then(serde_json::Value::as_str) != Some("thinking") {
+                        return None;
+                    }
+                    block
+                        .get("thinking")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect::<Vec<String>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    if anthropic_thinking.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "type": "content_block_delta",
+        "delta": {"type": "thinking_delta", "thinking": anthropic_thinking}
+    }))
 }
 
 async fn wait_for_progress<F, T>(
@@ -524,6 +593,48 @@ fn error_chain_text(error: &(dyn std::error::Error + 'static)) -> String {
     parts.join(": ")
 }
 
+/// Estimates the request's input tokens closely enough to size a timeout
+/// budget. ASCII text averages about four characters per token; every
+/// non-ASCII scalar (CJK, emoji) counts as one token. JSON syntax is not
+/// tokenized by the provider, so only string content contributes.
+fn estimate_request_input_tokens(value: &serde_json::Value) -> u64 {
+    match value {
+        serde_json::Value::String(text) => estimate_text_tokens(text),
+        serde_json::Value::Array(items) => items.iter().map(estimate_request_input_tokens).sum(),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| estimate_text_tokens(key) + estimate_request_input_tokens(value))
+            .sum(),
+        serde_json::Value::Null => 0,
+        _ => 1,
+    }
+}
+
+fn estimate_text_tokens(text: &str) -> u64 {
+    let mut ascii_chars = 0u64;
+    let mut wide_chars = 0u64;
+    for character in text.chars() {
+        if character.is_ascii() {
+            ascii_chars += 1;
+        } else {
+            wide_chars += 1;
+        }
+    }
+    ascii_chars / 4 + wide_chars
+}
+
+/// Effective inactivity budget for one request: the configured base plus one
+/// step per whole 20K estimated input tokens, capped at five minutes.
+fn effective_model_timeout_secs(base_secs: u64, estimated_input_tokens: u64) -> u64 {
+    if base_secs >= ADAPTIVE_TIMEOUT_MAX_SECS {
+        return base_secs;
+    }
+    let steps = estimated_input_tokens / ADAPTIVE_TIMEOUT_INPUT_STEP_TOKENS;
+    base_secs
+        .saturating_add(steps.saturating_mul(ADAPTIVE_TIMEOUT_STEP_SECS))
+        .min(ADAPTIVE_TIMEOUT_MAX_SECS)
+}
+
 impl HttpModelClient {
     #[cfg(test)]
     fn without_environment_proxy() -> Self {
@@ -605,11 +716,17 @@ impl HttpModelClient {
         on_content: &mut Option<&mut dyn FnMut(&serde_json::Value)>,
     ) -> Result<ModelHttpResponseInterpretation, String> {
         let audit_request_id = crate::unique_id("model_request");
+        let estimated_input_tokens =
+            estimate_request_input_tokens(&http_request.model_request.body);
+        let timeout_secs =
+            effective_model_timeout_secs(config.timeout_secs, estimated_input_tokens);
         let mut request_audit = model_request_audit_event(config, &http_request.model_request);
         request_audit["audit_request_id"] = serde_json::json!(audit_request_id);
+        request_audit["timeout_secs"] = serde_json::json!(timeout_secs);
+        request_audit["estimated_input_tokens"] = serde_json::json!(estimated_input_tokens);
         append_audit_event(audit_file, &request_audit)
             .map_err(|_| "model_audit_write_failed:request".to_string())?;
-        let timeout = Duration::from_secs(config.timeout_secs);
+        let timeout = Duration::from_secs(timeout_secs);
         let observer = on_content
             .as_mut()
             .map(|callback| &mut **callback as &mut dyn FnMut(&serde_json::Value));

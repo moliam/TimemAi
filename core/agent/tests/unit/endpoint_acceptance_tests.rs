@@ -100,6 +100,8 @@ fn acceptance_request(
     crate::ModelInteractionRequest {
         rendered_prompt: acceptance_prompt(),
         images: Vec::new(),
+        images_delta_id: None,
+        supplement_image_groups: Vec::new(),
         static_tool_count: tools.len(),
         tools,
         native_exchanges: exchanges,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { adjacentUserMessageIndex, anchorScrollDelta, canScrollInDirection, isNearScrollBottom, pickViewportTurnAnchor, preservePrependScrollTop, restoreSessionScrollTop, scrollEdgeFades, wheelDeltaPixels } from "../src/scroll";
+import { adjacentUserMessageIndex, anchorScrollDelta, canScrollInDirection, classifyPinnedScrollChange, isNearScrollBottom, pickViewportTurnAnchor, preservePrependScrollTop, resolveFollowLatest, resolveTurnJumpState, restoreSessionScrollTop, scrollEdgeFades, turnJumpTargetScrollTop, wheelDeltaPixels } from "../src/scroll";
 
 describe("progressive history scroll anchoring", () => {
   it("keeps the same content under the viewport after older content is prepended", () => {
@@ -137,5 +137,212 @@ describe("hydration scroll anchoring", () => {
     // Growth at or below the anchor leaves it in place: no correction.
     expect(anchorScrollDelta({ turnId: "t", viewportTop: 20 }, 20)).toBe(0);
     expect(anchorScrollDelta({ turnId: "t", viewportTop: 20 }, 20.5)).toBe(0);
+  });
+});
+
+describe("streaming follow-latest detachment", () => {
+  it("separates a user scroll-up from a layout shrink", () => {
+    // Content height unchanged and the viewport moved up: the user scrolled.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1000, scrollHeight: 4000 },
+        { scrollTop: 968, scrollHeight: 4000 },
+      ),
+    ).toBe("user-scroll-up");
+    // Content above collapsed; the browser clamped scrollTop while the reader
+    // was pinned to the bottom.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1000, scrollHeight: 4000 },
+        { scrollTop: 870, scrollHeight: 3870 },
+      ),
+    ).toBe("layout-shrink");
+    // Downward movement and sub-pixel jitter are neither.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1000, scrollHeight: 4000 },
+        { scrollTop: 1040, scrollHeight: 4040 },
+      ),
+    ).toBe("none");
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1000, scrollHeight: 4000 },
+        { scrollTop: 999.5, scrollHeight: 4000 },
+      ),
+    ).toBe("none");
+  });
+
+  it("keeps a pure clamp classified as layout shrink", () => {
+    // The whole upward move is explained by content that disappeared.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1000, scrollHeight: 4000 },
+        { scrollTop: 900, scrollHeight: 3900 },
+      ),
+    ).toBe("layout-shrink");
+    // The move exceeds the shrink: the excess is the reader's own scroll.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1000, scrollHeight: 4000 },
+        { scrollTop: 850, scrollHeight: 3900 },
+      ),
+    ).toBe("user-scroll-up");
+  });
+
+  it("keeps a slow scroll-up detached even inside the near-bottom band", () => {
+    // 10px from the bottom is still "near bottom" by threshold, but the user
+    // asked to read: do not re-attach and pull the viewport back.
+    expect(
+      resolveFollowLatest({ holdOff: true, nearBottom: true, distanceToBottom: 10 }),
+    ).toEqual({ follow: false, holdOff: true });
+    // Slow steps never cross the band, so the hold must survive them.
+    expect(
+      resolveFollowLatest({ holdOff: true, nearBottom: true, distanceToBottom: 71 }),
+    ).toEqual({ follow: false, holdOff: true });
+  });
+
+  it("re-attaches only at the real bottom or through an explicit jump", () => {
+    expect(
+      resolveFollowLatest({ holdOff: true, nearBottom: true, distanceToBottom: 0 }),
+    ).toEqual({ follow: true, holdOff: false });
+    expect(
+      resolveFollowLatest({ holdOff: false, nearBottom: true, distanceToBottom: 12 }),
+    ).toEqual({ follow: true, holdOff: false });
+    expect(
+      resolveFollowLatest({ holdOff: false, nearBottom: false, distanceToBottom: 900 }),
+    ).toEqual({ follow: false, holdOff: false });
+  });
+});
+
+describe("chat library turn jump", () => {
+  // 用户反馈：点击收藏的回答跳转不过去。跨会话时目标会话的 turns 由
+  // session_turns_load 异步回填；切换瞬间一次性 scrollIntoView 必然找不到目标，
+  // 之后视口停在新会话底部。请求必须等到目标 Turn 渲染后再消费。
+  const request = { sessionId: "session-b", turnId: "turn-old", nonce: 7 };
+
+  it("waits while the target session still omits its turns and the turn has not arrived", () => {
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: true,
+        renderedTurnIds: new Set(),
+      }),
+    ).toBe("pending");
+  });
+
+  it("consumes the request once the target turn is rendered", () => {
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: true,
+        renderedTurnIds: new Set(["turn-old"]),
+      }),
+    ).toBe("consume");
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: false,
+        renderedTurnIds: new Set(["turn-old"]),
+      }),
+    ).toBe("consume");
+  });
+
+  it("asks the Host to locate a turn older than the restored window once the session is loaded", () => {
+    // 大会话只恢复最近 30 个 turn：会话 turns 已到齐却没有目标，不是「不存在」，
+    // 而是要 Host 从索引定位该 Turn 并返回以它结尾的一页。
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: false,
+        renderedTurnIds: new Set(["turn-other"]),
+      }),
+    ).toBe("locate");
+  });
+
+  it("gives up only once the Host confirmed the turn is missing, or the request is stale", () => {
+    // Host 回 session_turn_located{found:false}（收藏指向已删除/轮转的内容）。
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: false,
+        renderedTurnIds: new Set(["turn-other"]),
+        locatedMissing: true,
+      }),
+    ).toBe("give-up");
+    // 缺失标记不能盖过已渲染的目标（比如同一 Turn 刚被别处加载进来）。
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-b",
+        turnsOmitted: false,
+        renderedTurnIds: new Set(["turn-old"]),
+        locatedMissing: true,
+      }),
+    ).toBe("consume");
+    // 切到别的会话后残留的请求不属于当前时间线。
+    expect(
+      resolveTurnJumpState({
+        request,
+        activeSessionId: "session-c",
+        turnsOmitted: true,
+        renderedTurnIds: new Set(),
+      }),
+    ).toBe("give-up");
+    expect(
+      resolveTurnJumpState({
+        request: null,
+        activeSessionId: "session-b",
+        turnsOmitted: false,
+        renderedTurnIds: new Set(),
+      }),
+    ).toBe("give-up");
+  });
+
+  it("targets the turn top with the outline inset, clamped to the reachable range", () => {
+    // 目标在视口上方：scrollTop 减去相对偏移，留出 24px 顶部内边距。
+    expect(
+      turnJumpTargetScrollTop({
+        scrollTop: 3226,
+        turnViewportTop: -3194,
+        viewportTop: 0,
+        maxScrollTop: 3226,
+        offset: 24,
+      }),
+    ).toBe(8);
+    // 目标在视口下方且短于视口：不能滚超过最大可达位置。
+    expect(
+      turnJumpTargetScrollTop({
+        scrollTop: 0,
+        turnViewportTop: 5000,
+        viewportTop: 0,
+        maxScrollTop: 3226,
+        offset: 24,
+      }),
+    ).toBe(3226);
+    // 视口自身被顶部工具栏偏移时，用相对几何而不是绝对坐标。
+    expect(
+      turnJumpTargetScrollTop({
+        scrollTop: 100,
+        turnViewportTop: 400,
+        viewportTop: 50,
+        maxScrollTop: 5000,
+        offset: 24,
+      }),
+    ).toBe(426);
+    // 非有限值回退到当前滚动位置，不产生 NaN。
+    expect(
+      turnJumpTargetScrollTop({
+        scrollTop: 100,
+        turnViewportTop: Number.NaN,
+        viewportTop: 0,
+        maxScrollTop: 5000,
+        offset: 24,
+      }),
+    ).toBe(100);
   });
 });

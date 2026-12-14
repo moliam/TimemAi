@@ -86,6 +86,15 @@ const makeSession = () => ({
     user_entries: [{ kind: "task", text: "Insights acceptance turn", created_at_ms: 900 }],
     events: modelEvents(), final_answer: null, completion: null,
   }],
+  work_instruction: {
+    mode: "silent",
+    files: [{
+      path: "/work/AGENTS.md", filename: "AGENTS.md", directory: "/work",
+      source: "project", selected: true, size_bytes: 2048,
+    }],
+    session_work_file: "/work/Timem.md",
+    session_work_file_size_bytes: 1024,
+  },
   history_before_cursor: null, history_has_more: false,
   active_turn_id: "turn-1", cancelling_turn_id: null, pending_turn_id: null,
   message_queue: { revision: 0, items: [], auto_send_enabled: true,
@@ -170,18 +179,27 @@ function withEndpointMaxInput(session, endpointId, tokens) {
     runtime_profile: { ...profile, endpoint_max_input_tokens: overrides, max_llm_input_tokens: effective },
   };
 }
+function activeReasoningEndpoint(profile) {
+  return profile.active_model_endpoint_id ?? profile.model_endpoint_id ?? null;
+}
+// Mirrors the Host: a per-endpoint selection wins over the session-wide choice,
+// and the visible effort is the value the next model request would use.
 function withReasoningEffort(session, effort) {
   const profile = session.runtime_profile ?? {};
-  return {
-    ...session,
-    runtime_profile: { ...profile, reasoning_effort: effort, endpoint_reasoning_efforts: { ...(profile.endpoint_reasoning_efforts ?? {}), [profile.active_model_endpoint_id ?? profile.model_endpoint_id]: effort } },
-  };
+  const active = activeReasoningEndpoint(profile);
+  const effective = (active ? profile.endpoint_reasoning_efforts?.[active] : undefined) ?? effort;
+  return { ...session, runtime_profile: { ...profile, reasoning_effort: effective } };
 }
 function withEndpointReasoningEffort(session, endpointId, effort) {
   const profile = session.runtime_profile ?? {};
+  const overrides = { ...(profile.endpoint_reasoning_efforts ?? {}), [endpointId]: effort };
   return {
     ...session,
-    runtime_profile: { ...profile, endpoint_reasoning_efforts: { ...(profile.endpoint_reasoning_efforts ?? {}), [endpointId]: effort } },
+    runtime_profile: {
+      ...profile,
+      endpoint_reasoning_efforts: overrides,
+      reasoning_effort: activeReasoningEndpoint(profile) === endpointId ? effort : profile.reasoning_effort,
+    },
   };
 }
 function withSessionMaxInput(session, tokens) {
@@ -371,7 +389,7 @@ async function startBrowser(url) {
   const profile = await mkdtemp(join(tmpdir(), "timem-insights-ui-"));
   const child = spawn(chrome, [
     "--remote-debugging-port=0", `--user-data-dir=${profile}`,
-    "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
+    "--headless=new", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",  "--no-sandbox", "--disable-dev-shm-usage",
     "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-component-update", "--disable-sync",
     // Headless otherwise reports (hover: none), which would skip the real
@@ -456,6 +474,130 @@ async function main() {
   try {
     await browser.call("Page.bringToFront");
     await waitFor(() => browser.evaluate(`document.body.textContent.includes('Insights acceptance turn')`), "initial snapshot");
+
+    // Regression: the chat viewport auto-scrolls while a response streams.
+    // GlobalTitleTip used to close every tooltip on any document scroll, so
+    // hovering a title appeared dead until focus/click. An unrelated scroll
+    // must leave a tooltip anchored under the pointer, and leaving the title
+    // must still dismiss it.
+    const assertTooltipSurvivesUnrelatedScroll = async (selector, label) => {
+      const point = await center(browser, selector);
+      assert(point, `${label} is visible for hover`);
+      await browser.call("Input.dispatchMouseEvent", {
+        type: "mouseMoved", x: 2, y: 2, button: "none", buttons: 0,
+      });
+      await sleep(60);
+      await browser.call("Input.dispatchMouseEvent", {
+        type: "mouseMoved", x: point.x, y: point.y, button: "none", buttons: 0,
+      });
+      await waitFor(
+        () => browser.evaluate(`!!document.querySelector('.global-title-tip')`),
+        `${label} tooltip appears on hover`,
+      );
+      const before = await browser.evaluate(
+        `document.querySelector('.global-title-tip')?.textContent ?? ''`,
+      );
+      await browser.evaluate(`(() => {
+        const scroll = document.querySelector('.chat-scroll');
+        scroll.dispatchEvent(new Event('scroll'));
+      })()`);
+      await sleep(120);
+      const after = await browser.evaluate(`(() => {
+        const tip = document.querySelector('.global-title-tip');
+        return tip ? { text: tip.textContent, visibility: getComputedStyle(tip).visibility } : null;
+      })()`);
+      assert(
+        after && after.visibility === 'visible' && after.text === before,
+        `${label} tooltip survives unrelated scroll: ${JSON.stringify({ before, after })}`,
+      );
+      await browser.call("Input.dispatchMouseEvent", {
+        type: "mouseMoved", x: 2, y: 2, button: "none", buttons: 0,
+      });
+      await waitFor(
+        () => browser.evaluate(`!document.querySelector('.global-title-tip')`),
+        `${label} tooltip closes after the pointer leaves`,
+      );
+    };
+    await assertTooltipSurvivesUnrelatedScroll('.session-name', 'session name');
+    await assertTooltipSurvivesUnrelatedScroll('.session-insights-chip', 'insights chip');
+    await assertTooltipSurvivesUnrelatedScroll('.header-model-control', 'header model');
+
+    // Chromium can replace the node under a stationary pointer during a
+    // streaming re-render without delivering another pointerover. pointermove
+    // must still activate the tooltip; otherwise hover appears dead until the
+    // element is focused by a click.
+    await browser.call("Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: 2, y: 2, button: "none", buttons: 0,
+    });
+    await waitFor(
+      () => browser.evaluate(`!document.querySelector('.global-title-tip')`),
+      "fallback probe starts without a tooltip",
+    );
+    const fallbackPoint = await center(browser, '.session-name');
+    assert(fallbackPoint, "session name is visible for pointermove fallback");
+    await browser.evaluate(`(() => {
+      const el = document.querySelector('.session-name');
+      const r = el.getBoundingClientRect();
+      el.dispatchEvent(new PointerEvent('pointermove', {
+        bubbles: true,
+        clientX: r.x + r.width / 2,
+        clientY: r.y + r.height / 2,
+        pointerType: 'mouse',
+      }));
+    })()`);
+    await waitFor(
+      () => browser.evaluate(`!!document.querySelector('.global-title-tip')`),
+      "pointermove fallback activates a title tooltip",
+    );
+    await browser.call("Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: 2, y: 2, button: "none", buttons: 0,
+    });
+    await waitFor(
+      () => browser.evaluate(`!document.querySelector('.global-title-tip')`),
+      "pointermove fallback tooltip closes after leaving",
+    );
+
+    // The scroll preservation must use the active element's live geometry,
+    // not hit testing: during compositor scroll macOS Chromium can report a
+    // different topmost node even though the pointer is still over the title.
+    const point = await center(browser, '.session-name');
+    assert(point, "session name is visible for hit-test regression");
+    await browser.call("Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: 2, y: 2, button: "none", buttons: 0,
+    });
+    await sleep(60);
+    await browser.call("Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: point.x, y: point.y, button: "none", buttons: 0,
+    });
+    await waitFor(
+      () => browser.evaluate(`!!document.querySelector('.global-title-tip')`),
+      "hit-test regression tooltip appears on hover",
+    );
+    await browser.evaluate(`(() => {
+      window.__timemOriginalElementFromPoint = document.elementFromPoint;
+      document.elementFromPoint = () => document.documentElement;
+      document.querySelector('.chat-scroll').dispatchEvent(new Event('scroll'));
+    })()`);
+    await sleep(120);
+    const hitTestAfter = await browser.evaluate(`(() => {
+      const tip = document.querySelector('.global-title-tip');
+      return tip ? { text: tip.textContent, visibility: getComputedStyle(tip).visibility } : null;
+    })()`);
+    assert(
+      hitTestAfter && hitTestAfter.visibility === 'visible' && hitTestAfter.text === 'Insights acceptance',
+      `session tooltip ignores unstable hit testing during scroll: ${JSON.stringify(hitTestAfter)}`,
+    );
+    await browser.evaluate(`(() => {
+      document.elementFromPoint = window.__timemOriginalElementFromPoint;
+      delete window.__timemOriginalElementFromPoint;
+    })()`);
+    await browser.call("Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: 2, y: 2, button: "none", buttons: 0,
+    });
+    await waitFor(
+      () => browser.evaluate(`!document.querySelector('.global-title-tip')`),
+      "hit-test regression tooltip closes after leaving",
+    );
 
     // Responsive sidebar regression: at desktop widths the collapsed role
     // panel is the 44px right rail; below 1051px it must become a fixed
@@ -734,7 +876,21 @@ async function main() {
         reasoningSelectWidth: Math.round(document.querySelector('#header-model-popover .header-model-popover-select').getBoundingClientRect().width),
       };
     })()`);
-    assert(headerPopoverLayout.labels.length === 4 && headerPopoverLayout.labels.every((label) => label.h <= 16 && label.ws === 'nowrap'), `popover labels stay on one line: ${JSON.stringify(headerPopoverLayout)}`);
+    assert(headerPopoverLayout.labels.length === 5 && headerPopoverLayout.labels.every((label) => label.h <= 16 && label.ws === 'nowrap'), `popover labels stay on one line: ${JSON.stringify(headerPopoverLayout)}`);
+    assert(headerPopoverLayout.labels.map((label) => label.text).includes('Resident instruction files'), `popover carries the resident instruction files row: ${JSON.stringify(headerPopoverLayout)}`);
+    // Resident rows carry the file size and the 4-bytes-per-token estimate,
+    // for both the always-resident work file and the discovered candidates.
+    const residentFileMeta = await browser.evaluate(`(() => {
+      const rows = [...document.querySelectorAll('#header-model-popover .header-model-popover-file')];
+      return rows.map((row) => ({
+        name: row.querySelector('.header-model-popover-file-name')?.textContent ?? '',
+        meta: row.querySelector('.header-model-popover-file-meta')?.textContent ?? '',
+      }));
+    })()`);
+    assert(residentFileMeta.length === 2 &&
+      residentFileMeta[0].name === 'Timem.md' && residentFileMeta[0].meta === '1.0 KB · ≈256 tokens' &&
+      residentFileMeta[1].name === 'AGENTS.md' && residentFileMeta[1].meta === '2.0 KB · ≈512 tokens',
+      `resident rows show size and token estimates: ${JSON.stringify(residentFileMeta)}`);
     assert(headerPopoverLayout.controlHeight === 30 && headerPopoverLayout.controlBorder === '1px' && headerPopoverLayout.controlBackground.includes('linear-gradient'), `header control surface: ${JSON.stringify(headerPopoverLayout)}`);
     assert(headerPopoverLayout.pillSize === '8.5px', `reasoning pill size: ${JSON.stringify(headerPopoverLayout)}`);
     assert(headerPopoverLayout.reasoningSelectWidth <= 120, `reasoning select hugs its content: ${JSON.stringify(headerPopoverLayout)}`);
@@ -781,8 +937,19 @@ async function main() {
       setter.call(select, 'medium');
       select.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
-    await waitFor(() => host.commands.some((command) => command.type === 'session_reasoning_effort_update' && command.reasoning_effort === 'medium'), "reasoning update command");
+    await waitFor(() => host.commands.some((command) => command.type === 'session_endpoint_reasoning_effort_update' && command.endpoint_id === 'ep-header' && command.reasoning_effort === 'medium'), "reasoning update targets the active endpoint");
     await waitFor(() => browser.evaluate(`document.querySelector('.header-model-control-reasoning').textContent === 'medium'`), "collapsed reasoning follows the host projection");
+    // Regression: an existing per-endpoint selection must not shadow the header.
+    host.setSession({ ...makeSession(), runtime_profile: { ...makeSession().runtime_profile, reasoning_effort: 'low', endpoint_reasoning_efforts: { 'ep-header': 'low' } } });
+    await waitFor(() => browser.evaluate(`document.querySelector('.header-model-popover-select').value === 'low'`), "header shows the endpoint override");
+    await browser.evaluate(`(() => {
+      const select = document.querySelector('.header-model-popover-select');
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setter.call(select, 'high');
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitFor(() => host.commands.some((command) => command.type === 'session_endpoint_reasoning_effort_update' && command.endpoint_id === 'ep-header' && command.reasoning_effort === 'high'), "header overrides the endpoint selection");
+    await waitFor(() => browser.evaluate(`document.querySelector('.header-model-control-reasoning').textContent === 'high'`), "endpoint override follows the header");
     await browser.evaluate(`(() => {
       const input = document.querySelector('#header-model-popover .header-model-popover-length input');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -1113,7 +1280,8 @@ async function main() {
     const shield = await center(browser, ".session-insights-shield");
     await click(browser, shield);
     await waitFor(() => browser.evaluate(`!!document.querySelector('#settings-center .system-resource-caps')`), "shield opens system resource settings");
-    assert(await browser.evaluate(`document.querySelector('.settings-center-nav button.active')?.textContent.includes('System')`), "system settings section is active");
+    // 9b38b593 设置重组：资源管控位于「管控 / Governance」面板。
+    assert(await browser.evaluate(`(() => { const text = document.querySelector('.settings-center-nav button.active')?.textContent ?? ''; return text.includes('管控') || text.includes('Governance'); })()`), "governance settings section is active");
     await browser.evaluate(`document.querySelectorAll('.settings-center-nav button')[1].click()`);
     await waitFor(() => browser.evaluate(`!!document.querySelector('.endpoint-settings-pane')`), "endpoint settings pane opens for the spacing regression");
     await sleep(200);
@@ -1156,13 +1324,20 @@ async function main() {
     assert(rowActionsAtRest.visibility === 'hidden' && parseFloat(rowActionsAtRest.opacity) === 0, `endpoint row actions stay hidden until hover: ${JSON.stringify(rowActionsAtRest)}`);
     const rowPoint = await center(browser, ".endpoint-settings-row");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: rowPoint.x, y: rowPoint.y });
-    await sleep(280);
-    const rowActionsHovered = await browser.evaluate(`(() => {
+    // The reveal is a CSS transition; on throttled runners the fade can take
+    // longer than any fixed sleep, so converge on the settled state.
+    await waitFor(() => browser.evaluate(`(() => {
       const actions = document.querySelector('.endpoint-settings-row .endpoint-settings-actions');
       const style = getComputedStyle(actions);
-      return { visibility: style.visibility, opacity: style.opacity };
-    })()`);
-    assert(rowActionsHovered.visibility === 'visible' && parseFloat(rowActionsHovered.opacity) === 1, `hovering the endpoint row reveals its actions: ${JSON.stringify(rowActionsHovered)}`);
+      return style.visibility === 'visible' && parseFloat(style.opacity) === 1;
+    })()`), async () => {
+      const state = await browser.evaluate(`(() => {
+        const actions = document.querySelector('.endpoint-settings-row .endpoint-settings-actions');
+        const style = getComputedStyle(actions);
+        return { visibility: style.visibility, opacity: style.opacity };
+      })()`);
+      return `hovering the endpoint row reveals its actions: ${JSON.stringify(state)}`;
+    }, 10000);
     const rowSurfaceHovered = await browser.evaluate(`(() => {
       const row = document.querySelector('.endpoint-settings-row');
       const style = getComputedStyle(row);
@@ -1369,7 +1544,8 @@ async function main() {
     const chipZh = await center(browser, ".session-insights-chip");
     await click(browser, chipZh);
     await waitFor(() => browser.evaluate(`!!document.querySelector('.session-insights-panel')`), "panel opens in Chinese");
-    assert(await browser.evaluate(`(() => {
+    // Rows render as sampling data arrives; converge instead of racing one snapshot.
+    await waitFor(() => browser.evaluate(`(() => {
       const rows = [...document.querySelectorAll('.session-insight-row')];
       const cpu = rows.find(r => r.textContent.includes('CPU 消耗'));
       const mem = rows.find(r => r.textContent.includes('内存消耗'));

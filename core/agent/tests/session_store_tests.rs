@@ -1,7 +1,8 @@
 use agent_core::session_store::{
-    chat_history_prompt_format_hint, new_stored_session, read_all_history_records,
-    read_history_page_from_path, ChatHistoryEventKind, ChatHistoryRecord, ChatHistoryRole,
-    SessionResumeNotice, SessionStore, StoredSessionProfile, StoredSessionState,
+    chat_history_prompt_format_hint, conversation_record_tier, new_stored_session,
+    read_all_history_records, read_history_page_from_path, ChatHistoryEventKind, ChatHistoryRecord,
+    ChatHistoryRole, ChatHistoryTier, SessionResumeNotice, SessionStore, StoredSessionProfile,
+    StoredSessionState,
 };
 
 #[test]
@@ -491,6 +492,70 @@ fn history_page_loads_latest_then_older_without_overlap() {
     assert_eq!(oldest.records.last().unwrap().turn_id(), "turn_49");
     assert!(oldest.before_cursor.is_none());
     assert!(!oldest.has_more);
+}
+
+#[test]
+fn history_page_ending_at_turn_loads_a_window_around_an_old_turn_without_paging_from_the_tail() {
+    // Restored sessions only carry the newest turns; a chat-library jump to a
+    // Turn far back in history must load one page that ends at that Turn,
+    // shaped exactly like a cursor page so the client merges it the same way.
+    let root = tmp_dir("turn_window");
+    let store = SessionStore::new(&root);
+    for index in 0..450 {
+        store
+            .append_history_record("session_a", &message(index))
+            .unwrap();
+    }
+
+    let window = store
+        .read_history_page_ending_at_turn("session_a", "turn_100", 3)
+        .unwrap()
+        .expect("turn_100 exists");
+    assert_eq!(
+        window
+            .records
+            .iter()
+            .map(ChatHistoryRecord::turn_id)
+            .collect::<Vec<_>>(),
+        vec!["turn_98", "turn_99", "turn_100"]
+    );
+    assert_eq!(window.before_cursor.as_deref(), Some("98"));
+    assert!(window.has_more);
+
+    // The newest Turn yields the same page as the tail read.
+    let newest = store
+        .read_history_page_ending_at_turn("session_a", "turn_449", 2)
+        .unwrap()
+        .unwrap();
+    let tail = store.read_history_page("session_a", None, 2).unwrap();
+    assert_eq!(newest.records, tail.records);
+    assert_eq!(newest.before_cursor, tail.before_cursor);
+    assert_eq!(newest.has_more, tail.has_more);
+
+    // The oldest Turn: nothing before it.
+    let oldest = store
+        .read_history_page_ending_at_turn("session_a", "turn_0", 3)
+        .unwrap()
+        .unwrap();
+    assert_eq!(oldest.records.len(), 1);
+    assert!(oldest.before_cursor.is_none());
+    assert!(!oldest.has_more);
+
+    // Unknown Turn (deleted/rotated content) is a miss, not an empty page.
+    assert!(store
+        .read_history_page_ending_at_turn("session_a", "turn_missing", 3)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .read_history_page_ending_at_turn("session_without_history", "turn_1", 3)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .read_history_page_ending_at_turn("../escape", "turn_1", 3)
+            .unwrap_err(),
+        "session_id_invalid"
+    );
 }
 
 #[test]
@@ -1643,4 +1708,151 @@ fn corrupt_persisted_history_index_falls_back_to_full_rebuild() {
         .map(|record| record.turn_id().to_string())
         .collect();
     assert_eq!(turn_ids, vec!["turn_0", "turn_1"]);
+}
+
+#[test]
+fn conversation_record_tier_classifies_dialogue_recovery_and_process() {
+    let dialogue = |role: ChatHistoryRole, kind: Option<&str>| ChatHistoryRecord::Message {
+        role,
+        turn_id: "turn_tier".to_string(),
+        created_at_ms: 1,
+        kind: kind.map(str::to_string),
+        command_id: None,
+        delivery_state: None,
+        content: "content".to_string(),
+    };
+    let event = |kind: ChatHistoryEventKind| ChatHistoryRecord::Event {
+        role: ChatHistoryRole::System,
+        turn_id: "turn_tier".to_string(),
+        created_at_ms: 1,
+        kind,
+        content: "content".to_string(),
+        extra: BTreeMap::new(),
+    };
+    assert_eq!(
+        conversation_record_tier(&dialogue(ChatHistoryRole::User, Some("task"))),
+        ChatHistoryTier::Dialogue
+    );
+    assert_eq!(
+        conversation_record_tier(&dialogue(ChatHistoryRole::Assistant, None)),
+        ChatHistoryTier::Dialogue
+    );
+    assert_eq!(
+        conversation_record_tier(&dialogue(ChatHistoryRole::System, Some("runtime_restart"))),
+        ChatHistoryTier::Process
+    );
+    assert_eq!(
+        conversation_record_tier(&event(ChatHistoryEventKind::Progress)),
+        ChatHistoryTier::Process
+    );
+    assert_eq!(
+        conversation_record_tier(&event(ChatHistoryEventKind::Action)),
+        ChatHistoryTier::Process
+    );
+    assert_eq!(
+        conversation_record_tier(&event(ChatHistoryEventKind::ActionResult)),
+        ChatHistoryTier::Process
+    );
+    assert_eq!(
+        conversation_record_tier(&event(ChatHistoryEventKind::ContextCompress)),
+        ChatHistoryTier::Process
+    );
+    assert_eq!(
+        conversation_record_tier(&event(ChatHistoryEventKind::CommandDelivery)),
+        ChatHistoryTier::Process
+    );
+    assert_eq!(
+        conversation_record_tier(&event(ChatHistoryEventKind::FreeTalk)),
+        ChatHistoryTier::Recovery
+    );
+    assert_eq!(
+        conversation_record_tier(&event(ChatHistoryEventKind::Attachment)),
+        ChatHistoryTier::Recovery
+    );
+}
+
+#[test]
+fn prune_process_records_oldest_reclaims_oldest_process_lines_and_keeps_dialogue() {
+    let root = tmp_dir("prune_process_oldest");
+    let store = SessionStore::new(&root);
+    let session_id = "tier_prune";
+    let append = |record: &ChatHistoryRecord| {
+        store.append_history_record(session_id, record).unwrap();
+    };
+    append(&ChatHistoryRecord::Event {
+        role: ChatHistoryRole::System,
+        turn_id: "turn_1".to_string(),
+        created_at_ms: 900,
+        kind: ChatHistoryEventKind::Progress,
+        content: "p".repeat(4000),
+        extra: BTreeMap::new(),
+    });
+    append(&ChatHistoryRecord::Message {
+        role: ChatHistoryRole::User,
+        turn_id: "turn_1".to_string(),
+        created_at_ms: 1_000,
+        kind: Some("task".to_string()),
+        command_id: None,
+        delivery_state: None,
+        content: "user input".to_string(),
+    });
+    append(&ChatHistoryRecord::Message {
+        role: ChatHistoryRole::Assistant,
+        turn_id: "turn_1".to_string(),
+        created_at_ms: 2_000,
+        kind: None,
+        command_id: None,
+        delivery_state: None,
+        content: "final answer".to_string(),
+    });
+    append(&ChatHistoryRecord::Event {
+        role: ChatHistoryRole::System,
+        turn_id: "turn_1".to_string(),
+        created_at_ms: 3_000,
+        kind: ChatHistoryEventKind::Action,
+        content: "a".repeat(3000),
+        extra: BTreeMap::new(),
+    });
+
+    // Reclaim just past the oldest process line: only the progress record goes.
+    let reclaimed = store
+        .prune_process_records_oldest(session_id, 4000)
+        .unwrap();
+    assert!(reclaimed >= 4000, "must reclaim the oldest process line");
+    let history_path = store.history_path_for_session(session_id);
+    let records = read_all_history_records(&history_path).unwrap();
+    assert_eq!(
+        records.len(),
+        3,
+        "user input, final answer and the newer action record stay"
+    );
+    assert!(!records.iter().any(|record| matches!(
+        record,
+        ChatHistoryRecord::Event {
+            kind: ChatHistoryEventKind::Progress,
+            ..
+        }
+    )));
+
+    // Over-reclaiming stops at the last process record: dialogue never goes.
+    let reclaimed_all = store
+        .prune_process_records_oldest(session_id, u64::MAX / 2)
+        .unwrap();
+    assert!(reclaimed_all > 0);
+    let records = read_all_history_records(&history_path).unwrap();
+    assert_eq!(records.len(), 2, "only the dialogue pair survives");
+    assert!(records.iter().all(|record| matches!(
+        record,
+        ChatHistoryRecord::Message {
+            role: ChatHistoryRole::User | ChatHistoryRole::Assistant,
+            ..
+        }
+    )));
+    // Nothing process-tier is left: further calls reclaim nothing.
+    assert_eq!(
+        store
+            .prune_process_records_oldest(session_id, u64::MAX / 2)
+            .unwrap(),
+        0
+    );
 }

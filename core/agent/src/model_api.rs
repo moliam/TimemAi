@@ -1,5 +1,6 @@
 use crate::reasoning::EffectiveReasoning;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::response_protocol::KNOWN_PROMPT_BOUNDARIES;
@@ -364,26 +365,55 @@ pub fn prepare_model_interaction_http_request(
             config.api_protocol,
             interaction.is_native(),
             &interaction.images,
+            interaction.images_delta_id.as_deref(),
+        );
+    }
+    // Mid-turn supplement images ride their own user blocks. The anchor is
+    // always known, so a group whose delta was compacted away is appended as
+    // a trailing image message instead of silently disappearing.
+    for (delta_id, images) in &interaction.supplement_image_groups {
+        attach_interaction_images(
+            &mut request.model_request.body,
+            config.api_protocol,
+            interaction.is_native(),
+            images,
+            Some(delta_id.as_str()),
         );
     }
     request
 }
 
-/// Append this turn's images as one trailing user message so provider cache
-/// prefixes (system + earlier history, including tool-result messages) stay
-/// byte-identical across rounds and Anthropic tool_result ordering rules are
-/// never violated. Runs after text/native assembly and only touches the tail.
+/// Place this turn's images inside the user message that carries them.
+///
+/// `interaction.images_delta_id` names the turn's input delta. Anchoring the
+/// image parts to that exact user block keeps every round of the turn byte-
+/// identical up to and including the image (stable provider cache prefix) and,
+/// more importantly, stops presenting the model with a fresh trailing
+/// image-only user message on every round: that read as "the user sent
+/// another screenshot" and made the model re-acknowledge the screenshot in
+/// each round.
+///
+/// When the anchor names a delta the body no longer carries (a compaction
+/// discarded it), the image is re-attached at a **stable position** in native
+/// mode: right after the compaction-summary delta and its exchanges, before
+/// the live history. That position is identical on every later round of the
+/// turn (it sits in the cached prefix) and it never reads as the newest user
+/// message. Without an anchor (inline mode) the images fall back to one
+/// trailing user message after text/native assembly.
+const COMPACTED_IMAGE_ANCHOR_NOTE: &str = "The image part(s) in this message were attached by the user earlier in this turn; context compaction removed the block that carried them, so they are re-attached here. They are not a new upload.";
+
 fn attach_interaction_images(
     body: &mut Value,
     protocol: ApiProtocol,
     is_native: bool,
     images: &[ModelImagePart],
+    anchor: Option<&str>,
 ) {
     let data_urls = images
         .iter()
         .map(|image| format!("data:{};base64,{}", image.media_type, image.data))
         .collect::<Vec<_>>();
-    let parts = match protocol {
+    let image_parts = match protocol {
         ApiProtocol::OpenAiCompatible => data_urls
             .into_iter()
             .map(|url| json!({"type": "image_url", "image_url": {"url": url}}))
@@ -406,24 +436,44 @@ fn attach_interaction_images(
             })
             .collect::<Vec<_>>(),
     };
-    let image_message = json!({"role": "user", "content": parts});
+    let anchored =
+        anchor.is_some_and(|anchor| anchor_image_parts(body, protocol, anchor, &image_parts));
+    if anchored {
+        return;
+    }
+    // An anchor that names a delta the body no longer carries (compaction
+    // replaced the block that held it) must not leave an unexplained
+    // image-only message at the tail: the model would read it as a new
+    // screenshot the user just sent. Name the re-attachment instead, and in
+    // native mode place it at the stable re-attachment slot (see
+    // `reattached_image_insert_index`). The anchor-less fallback (inline
+    // mode) keeps the legacy trailing shape.
+    let image_parts = if anchor.is_some() {
+        let mut parts = vec![match protocol {
+            ApiProtocol::OpenAiResponses => json!({
+                "type": "input_text",
+                "text": COMPACTED_IMAGE_ANCHOR_NOTE,
+            }),
+            _ => json!({ "type": "text", "text": COMPACTED_IMAGE_ANCHOR_NOTE }),
+        }];
+        parts.extend(image_parts);
+        parts
+    } else {
+        image_parts
+    };
+    let image_message = json!({"role": "user", "content": image_parts});
+    // Inline mode renders the whole prompt as one user text, so there is no
+    // "newest message" for a trailing image to impersonate; it keeps the
+    // legacy shape.
+    let insert_index =
+        (anchor.is_some() && is_native).then(|| reattached_image_insert_index(body, protocol));
     match protocol {
         ApiProtocol::OpenAiResponses => {
-            let input = body
-                .as_object_mut()
-                .and_then(|body| body.get_mut("input"))
-                .expect("responses body must keep an input field");
-            if !input.is_array() {
-                let text = input.take();
-                *input = Value::Array(Vec::from([json!({
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": text}],
-                })]));
+            let input = openai_responses_input_array(body);
+            match insert_index {
+                Some(index) if index < input.len() => input.insert(index, image_message),
+                _ => input.push(image_message),
             }
-            input
-                .as_array_mut()
-                .expect("input array")
-                .push(image_message);
         }
         ApiProtocol::OpenAiCompatible => {
             let messages = body
@@ -431,7 +481,10 @@ fn attach_interaction_images(
                 .and_then(|body| body.get_mut("messages"))
                 .and_then(Value::as_array_mut)
                 .expect("chat body must keep a messages array");
-            messages.push(image_message);
+            match insert_index {
+                Some(index) if index < messages.len() => messages.insert(index, image_message),
+                _ => messages.push(image_message),
+            }
         }
         ApiProtocol::Anthropic => {
             let messages = body
@@ -440,10 +493,16 @@ fn attach_interaction_images(
                 .and_then(Value::as_array_mut)
                 .expect("anthropic body must keep a messages array");
             if is_native {
-                // Native history already contains consecutive user messages
-                // (tool results followed by pending deltas); one more trailing
-                // user message keeps the marked cache prefix untouched.
-                messages.push(image_message);
+                match insert_index {
+                    Some(index) if index < messages.len() => messages.insert(index, image_message),
+                    _ => {
+                        // Native history already contains consecutive user
+                        // messages (tool results followed by pending deltas);
+                        // one more trailing user message keeps the marked
+                        // cache prefix untouched.
+                        messages.push(image_message)
+                    }
+                }
             } else {
                 // Inline builds exactly one user message; Anthropic requires
                 // alternating roles, so the image parts join that message.
@@ -460,6 +519,226 @@ fn attach_interaction_images(
                         .unwrap_or_default(),
                 );
             }
+        }
+    }
+}
+
+/// Where a re-attached (anchor compacted away) image message goes in the
+/// native item list so it is both stable across rounds and never the newest
+/// user message.
+///
+/// Native items alternate between delta items (text opening with
+/// `[BEGIN DELTA delta_id: X]`) and the exchanges that follow them. The
+/// compaction summary is an assistant slice inside its own delta item, which
+/// also carries the runtime notes re-injected after the compaction. The
+/// stable slot is right after that delta's exchanges, i.e. in front of the
+/// next delta item (the live history) — or before the response trailer /
+/// at the end when nothing follows.
+///
+/// Without a compaction summary the anchor cannot be legitimately missing,
+/// so the slot degrades to right after the first user delta item (still
+/// before the live history) and, failing that, to the end of the list.
+fn reattached_image_insert_index(body: &Value, protocol: ApiProtocol) -> usize {
+    let empty: Vec<Value> = Vec::new();
+    let items: &[Value] = match protocol {
+        ApiProtocol::OpenAiResponses => body
+            .get("input")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty),
+        _ => body
+            .get("messages")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty),
+    };
+    let item_text = |item: &Value| -> String {
+        match protocol {
+            ApiProtocol::OpenAiResponses => item
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|parts| parts.first())
+                .and_then(|part| part.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            ApiProtocol::OpenAiCompatible => item
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            ApiProtocol::Anthropic => item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| part.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default(),
+        }
+    };
+    let is_summary_delta = |item: &Value| -> bool {
+        let role = item.get("role").and_then(Value::as_str);
+        if role != Some("user") {
+            return false;
+        }
+        let text = item_text(item);
+        prompt_delta_id(&text).is_some()
+            && (text.contains("(context compression summary)")
+                || text.contains("kind=\"context_compression_summary\""))
+    };
+    let is_user_delta = |item: &Value| -> bool {
+        item.get("role").and_then(Value::as_str) == Some("user")
+            && prompt_delta_id(&item_text(item)).is_some()
+    };
+    let is_trailer = |item: &Value| -> bool {
+        item.get("role").and_then(Value::as_str) == Some("user")
+            && item_text(item).trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER
+    };
+    let anchor = items
+        .iter()
+        .rposition(is_summary_delta)
+        .or_else(|| items.iter().position(is_user_delta));
+    let Some(anchor) = anchor else {
+        return items.len();
+    };
+    // Skip the exchanges (assistant / tool / function_call_output items, all
+    // non-user or non-delta) that belong to the anchor delta, and any image
+    // message already placed there by an earlier group; stop in front of the
+    // next user delta item or the response trailer. Groups inserted in
+    // sequence therefore keep their order instead of reversing.
+    let mut index = anchor + 1;
+    while index < items.len() && !is_user_delta(&items[index]) && !is_trailer(&items[index]) {
+        index += 1;
+    }
+    index
+}
+
+/// A rendered user block starts with `[BEGIN DELTA delta_id: <id>]` (or the
+/// XML `<prompt_delta id="...">` form); `prompt_delta_id` reads that id.
+/// An item that carries several blocks (the inline protocols render the whole
+/// prompt as one user item) also matches when the delta opens a line inside
+/// the text, so a mid-turn supplement's images anchor to the item that holds
+/// the supplement text instead of trailing as a new image-only message.
+fn block_carries_delta(text: &str, delta_id: &str) -> bool {
+    if prompt_delta_id(text).is_some_and(|block_delta| block_delta == delta_id) {
+        return true;
+    }
+    text.lines().any(|line| {
+        line.trim_start().starts_with("[BEGIN DELTA delta_id:")
+            && prompt_delta_id(line) == Some(delta_id.to_string())
+    })
+}
+
+/// Insert the image parts right after the text of the user item that opens
+/// with the anchored delta. Returns `false` when no item matches so the
+/// caller can fall back to the trailing message.
+/// The `input` array of an OpenAI Responses body. The inline protocol renders
+/// `input` as one string; images need per-item placement, so the string is
+/// normalized into a single user item first (the native protocol already
+/// renders items).
+fn openai_responses_input_array(body: &mut Value) -> &mut Vec<Value> {
+    let input = body
+        .as_object_mut()
+        .and_then(|body| body.get_mut("input"))
+        .expect("responses body must keep an input field");
+    if !input.is_array() {
+        let text = input.take();
+        *input = Value::Array(Vec::from([json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": text}],
+        })]));
+    }
+    input.as_array_mut().expect("responses input array")
+}
+
+fn anchor_image_parts(
+    body: &mut Value,
+    protocol: ApiProtocol,
+    delta_id: &str,
+    image_parts: &[Value],
+) -> bool {
+    match protocol {
+        ApiProtocol::OpenAiCompatible => {
+            let messages = body
+                .as_object_mut()
+                .and_then(|body| body.get_mut("messages"))
+                .and_then(Value::as_array_mut)
+                .expect("chat body must keep a messages array");
+            // Only a user message may carry the anchored delta. The system
+            // prompt quotes the delta marker as a worked example
+            // ("Prompt delta example: [BEGIN DELTA delta_id: pd_1]"), and a
+            // fresh session's first turn really is pd_1, so a role-blind
+            // search anchored the turn's images onto the system message.
+            let Some(message) = messages.iter_mut().find(|message| {
+                message.get("role").and_then(Value::as_str) == Some("user")
+                    && message
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| block_carries_delta(text, delta_id))
+            }) else {
+                return false;
+            };
+            let text = message
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mut parts = vec![json!({"type": "text", "text": text})];
+            parts.extend(image_parts.iter().cloned());
+            message["content"] = Value::Array(parts);
+            true
+        }
+        ApiProtocol::OpenAiResponses => {
+            let input = openai_responses_input_array(body);
+            let item_text = |item: &Value| {
+                item.get("content")
+                    .and_then(Value::as_array)
+                    .and_then(|parts| parts.first())
+                    .and_then(|part| part.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            // Same role restriction as the chat protocol: the instructions
+            // item may quote the delta marker example.
+            let Some(item) = input.iter_mut().find(|item| {
+                item.get("role").and_then(Value::as_str) == Some("user")
+                    && block_carries_delta(&item_text(item), delta_id)
+            }) else {
+                return false;
+            };
+            item.get_mut("content")
+                .and_then(Value::as_array_mut)
+                .expect("responses user item content array")
+                .extend(image_parts.iter().cloned());
+            true
+        }
+        ApiProtocol::Anthropic => {
+            let messages = body
+                .as_object_mut()
+                .and_then(|body| body.get_mut("messages"))
+                .and_then(Value::as_array_mut)
+                .expect("anthropic body must keep a messages array");
+            for message in messages.iter_mut() {
+                if message.get("role").and_then(Value::as_str) != Some("user") {
+                    continue;
+                }
+                let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                let anchored = content.iter().any(|part| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| block_carries_delta(text, delta_id))
+                });
+                if anchored {
+                    content.extend(image_parts.iter().cloned());
+                    return true;
+                }
+            }
+            false
         }
     }
 }
@@ -537,10 +816,7 @@ fn apply_native_interaction(
                 interaction
                     .tools
                     .iter()
-                    .enumerate()
-                    .map(|(index, tool)| {
-                        openai_chat_tool_definition(tool, index >= interaction.static_tool_count)
-                    })
+                    .map(openai_chat_tool_definition)
                     .collect(),
             );
             body["tool_choice"] = json!(native_tool_choice_label(tool_choice));
@@ -556,13 +832,7 @@ fn apply_native_interaction(
                 interaction
                     .tools
                     .iter()
-                    .enumerate()
-                    .map(|(index, tool)| {
-                        openai_responses_tool_definition(
-                            tool,
-                            index >= interaction.static_tool_count,
-                        )
-                    })
+                    .map(openai_responses_tool_definition)
                     .collect(),
             );
             body["tool_choice"] = json!(native_tool_choice_label(tool_choice));
@@ -584,10 +854,7 @@ fn apply_native_interaction(
             let mut tools = interaction
                 .tools
                 .iter()
-                .enumerate()
-                .map(|(index, tool)| {
-                    anthropic_tool_definition(tool, index >= interaction.static_tool_count)
-                })
+                .map(anthropic_tool_definition)
                 .collect::<Vec<_>>();
             mark_anthropic_static_tool_prefix(&mut tools, interaction.static_tool_count);
             body["tools"] = Value::Array(tools);
@@ -622,46 +889,44 @@ fn anthropic_tool_choice_label(choice: crate::NativeToolChoice) -> &'static str 
     }
 }
 
-fn openai_chat_tool_definition(tool: &ToolDefinition, include_description: bool) -> Value {
-    let mut function = serde_json::Map::from_iter([
+// Native mode lists builtin tool names in the static prompt and leaves their
+// descriptions to the provider tool definitions, so every tool (static or
+// dynamic) must carry its description here. Dropping it for static tools left
+// builtins with no model-visible documentation at all.
+fn openai_chat_tool_definition(tool: &ToolDefinition) -> Value {
+    let function = serde_json::Map::from_iter([
         ("name".to_string(), json!(tool.name)),
+        ("description".to_string(), json!(tool.description)),
         (
             "parameters".to_string(),
             render_tool_input_schema(&tool.input_schema, ToolSchemaDialect::OpenAi),
         ),
     ]);
-    if include_description {
-        function.insert("description".to_string(), json!(tool.description));
-    }
     json!({"type": "function", "function": function})
 }
 
-fn openai_responses_tool_definition(tool: &ToolDefinition, include_description: bool) -> Value {
-    let mut definition = serde_json::Map::from_iter([
+fn openai_responses_tool_definition(tool: &ToolDefinition) -> Value {
+    let definition = serde_json::Map::from_iter([
         ("type".to_string(), json!("function")),
         ("name".to_string(), json!(tool.name)),
+        ("description".to_string(), json!(tool.description)),
         (
             "parameters".to_string(),
             render_tool_input_schema(&tool.input_schema, ToolSchemaDialect::OpenAi),
         ),
     ]);
-    if include_description {
-        definition.insert("description".to_string(), json!(tool.description));
-    }
     Value::Object(definition)
 }
 
-fn anthropic_tool_definition(tool: &ToolDefinition, include_description: bool) -> Value {
-    let mut definition = serde_json::Map::from_iter([
+fn anthropic_tool_definition(tool: &ToolDefinition) -> Value {
+    let definition = serde_json::Map::from_iter([
         ("name".to_string(), json!(tool.name)),
+        ("description".to_string(), json!(tool.description)),
         (
             "input_schema".to_string(),
             render_tool_input_schema(&tool.input_schema, ToolSchemaDialect::AnthropicBedrock),
         ),
     ]);
-    if include_description {
-        definition.insert("description".to_string(), json!(tool.description));
-    }
     Value::Object(definition)
 }
 
@@ -693,12 +958,26 @@ fn exchanges_for_delta<'a>(
         .filter(move |exchange| exchange.delta_id == delta_id)
 }
 
+fn provider_safe_tool_name(name: &str) -> Cow<'_, str> {
+    const MAX_LEN: usize = 64;
+    if !name.is_empty()
+        && name.len() <= MAX_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Borrowed("unsupported_tool")
+    }
+}
+
 fn openai_chat_exchange_messages(
     config: &ModelServiceConfig,
     exchange: &crate::NativeExchange,
 ) -> Vec<Value> {
     let mut messages = vec![
-        json!({"role":"assistant","content":optional_text(&exchange.assistant_text),"tool_calls":exchange.calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.raw_arguments}})).collect::<Vec<_>>()}),
+        json!({"role":"assistant","content":optional_text(&exchange.assistant_text),"tool_calls":exchange.calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":provider_safe_tool_name(&call.name),"arguments":call.raw_arguments}})).collect::<Vec<_>>()}),
     ];
     if crate::model_catalog::chat_preserves_reasoning(config) {
         if let Some(metadata) = exchange
@@ -754,7 +1033,7 @@ fn openai_responses_exchange_items(exchange: &crate::NativeExchange) -> Vec<Valu
     if !exchange.assistant_text.trim().is_empty() {
         items.push(json!({"role":"assistant","content":[{"type":"output_text","text":exchange.assistant_text}]}));
     }
-    items.extend(exchange.calls.iter().map(|call| json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":call.raw_arguments})));
+    items.extend(exchange.calls.iter().map(|call| json!({"type":"function_call","call_id":call.id,"name":provider_safe_tool_name(&call.name),"arguments":call.raw_arguments})));
     items.extend(exchange.results.iter().map(|result| json!({"type":"function_call_output","call_id":result.call_id,"output":result.content})));
     items
 }
@@ -794,7 +1073,7 @@ fn anthropic_exchange_messages(exchange: &crate::NativeExchange) -> Vec<Value> {
         assistant_content.push(json!({"type":"text","text":exchange.assistant_text}));
     }
     assistant_content.extend(exchange.calls.iter().map(
-        |call| json!({"type":"tool_use","id":call.id,"name":call.name,"input":call.arguments}),
+        |call| json!({"type":"tool_use","id":call.id,"name":provider_safe_tool_name(&call.name),"input":call.arguments}),
     ));
     vec![
         json!({"role":"assistant","content":assistant_content}),
@@ -1547,7 +1826,11 @@ pub fn interpret_model_http_response(
         })
     });
     let result = if !(200..300).contains(&status) {
-        Err(model_http_error_message(status, &raw_json))
+        Err(model_http_error_message_for(
+            status,
+            model_error_provider(config).as_deref(),
+            &raw_json,
+        ))
     } else if !parsed_json {
         Ok(LlmResponse {
             tool_calls: Vec::new(),
@@ -1595,7 +1878,18 @@ fn openai_responses_stream_failure_summary(event: &Value) -> Value {
 }
 
 fn openai_responses_stream_failure_message(failure: &Value) -> String {
-    let mut details = Vec::new();
+    // Classify the documented stream failure code once; consumers read
+    // `class=` instead of matching the upstream message text.
+    let class = ["code", "type"]
+        .iter()
+        .find_map(|field| {
+            failure
+                .get(*field)
+                .and_then(Value::as_str)
+                .and_then(|code| crate::model_error::classify_stream_code(Some(code)))
+        })
+        .unwrap_or(crate::model_error::ModelErrorClass::Unknown);
+    let mut details = vec![format!("class={}", class.token())];
     for field in [
         "event_type",
         "response_id",
@@ -1973,6 +2267,13 @@ fn interpret_openai_compatible_sse(
 }
 
 pub fn model_http_error_message(status: u16, body: &Value) -> String {
+    model_http_error_message_for(status, None, body)
+}
+
+/// Canonical HTTP error string: `model_http_<status>[<class>]` plus
+/// `,<provider>/<code>` when the body carries a documented business code.
+/// Consumers read the class token instead of matching provider message text.
+pub fn model_http_error_message_for(status: u16, provider: Option<&str>, body: &Value) -> String {
     let reason = model_error_reason(body)
         .map(sanitize_model_error_reason)
         .filter(|text| !text.trim().is_empty());
@@ -1985,10 +2286,45 @@ pub fn model_http_error_message(status: u16, body: &Value) -> String {
             None => "model_network_error".to_string(),
         };
     }
-    match reason {
-        Some(reason) => format!("model_http_{status}: {reason}"),
-        None => format!("model_http_{status}"),
+    let code = provider_error_code(body);
+    let class = crate::model_error::classify_http(status, provider, code.as_deref());
+    crate::model_error::format_http_error(
+        status,
+        class,
+        provider,
+        code.as_deref(),
+        reason.as_deref(),
+    )
+}
+
+/// Provider identity for error-code interpretation. This is exactly the
+/// endpoint's model-vendor selection: the error table switches with the vendor
+/// the user picked on the endpoint, never with a URL or a same-named model.
+/// Legacy endpoints (requirements version 0) still resolve through the admitted
+/// catalog, matching every other vendor-dependent decision.
+fn model_error_provider(config: &ModelServiceConfig) -> Option<String> {
+    crate::model_requirements::provider(config).map(|provider| provider.to_ascii_lowercase())
+}
+
+/// Business error code carried by the provider body (`{"error":{"code":...}}`).
+/// Only short machine tokens are accepted; message-like strings are ignored so
+/// a provider cannot smuggle prose into the code slot.
+fn provider_error_code(body: &Value) -> Option<String> {
+    for pointer in ["/error/code", "/code"] {
+        let Some(value) = body.pointer(pointer) else {
+            continue;
+        };
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            _ => continue,
+        };
+        let text = text.trim();
+        if !text.is_empty() && text.len() <= 40 && !text.contains(char::is_whitespace) {
+            return Some(text.to_string());
+        }
     }
+    None
 }
 
 fn model_error_reason(body: &Value) -> Option<String> {

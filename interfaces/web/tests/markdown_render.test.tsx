@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { MarkdownContentFull as MarkdownContent } from "../src/markdown_pipeline";
 import { extractMarkdownOutline } from "../src/markdown_outline";
+import { FileLinkProvider } from "../src/file_links";
 
 function render(markdown: string, headingIdPrefix?: string) {
   return renderToStaticMarkup(createElement(MarkdownContent, { text: markdown, headingIdPrefix }));
@@ -23,9 +24,8 @@ describe("MarkdownContent rendered output", () => {
   it("renders GFM tables, task lists, deletion and autolinks accessibly", () => {
     const html = render("| A | B |\n|---|---|\n| 1 | 2 |\n\n- [x] done\n\n~~old~~\n\nhttps://example.com/path");
     expect(html).toContain('class="table-scroll"');
-    expect(html).toContain('role="region"');
-    expect(html).toContain('tabindex="0"');
-    expect(html).toContain('aria-label="Scrollable table. Use horizontal scroll to inspect all columns."');
+    expect(html).not.toContain('role="region"');
+    expect(html).not.toContain("Scrollable table");
     expect(html).toContain("<table>");
     expect(html).toMatch(/<input type="checkbox"[^>]*disabled=""[^>]*checked=""/);
     expect(html).toContain("<del>old</del>");
@@ -67,9 +67,17 @@ describe("MarkdownContent rendered output", () => {
     expect(titledJavascript).toContain('class="hljs-literal"');
 
     const plain = render("```\nraw & <safe>\n```");
+    expect(plain).toContain('<figure class="code-block code-block-text">');
     expect(plain).toContain('<span title="text">text</span>');
     expect(plain).toContain('aria-label="Copy text code"');
     expect(plain).toContain("raw &amp; &lt;safe&gt;");
+
+    for (const language of ["text", "Text", "plaintext", "txt"]) {
+      const textFence = render(`\`\`\`${language}\nplain text\n\`\`\``);
+      expect(textFence).toContain('<figure class="code-block code-block-text">');
+    }
+    const jsFence = render("```js\nconst value = 1;\n```");
+    expect(jsFence).not.toContain("code-block-text");
   });
 
   it("renders inline and display math while tolerating malformed formulas", () => {
@@ -152,5 +160,44 @@ Inline \\(2P\\) and \\(P_{\\text{decode,active}}\\).
     expect(render("")).toBe('<div class="markdown-body"></div>');
     expect(() => render("a".repeat(200_000))).not.toThrow();
     expect(() => render("[broken](\n```unterminated\n<not-html")).not.toThrow();
+  });
+
+  it("turns local file links into host-preview links inside a session provider", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        FileLinkProvider,
+        { sessionId: "session_1", cwd: "/home/alice/project" },
+        createElement(MarkdownContent, {
+          text: "[local](file:///home/alice/project/notes/a.md) and [route](/docs)",
+        }),
+      ),
+    );
+    expect(html).toContain('data-local-file="/home/alice/project/notes/a.md"');
+    expect(html).toContain('class="markdown-local-file-link"');
+    expect(html).toContain('href="/docs"');
+    expect(html).not.toContain("file:///home/alice/project/notes/a.md");
+  });
+
+  it("marks outbound links but not links that already show the address", () => {
+    const html = render("[docs](https://example.com/docs) and https://example.com/raw");
+    expect(html).toContain(
+      'class="markdown-external-link" href="https://example.com/docs"',
+    );
+    expect(html).toContain(
+      'class="markdown-external-link markdown-address-link" href="https://example.com/raw"',
+    );
+    expect(html).toContain("https://example.com/raw</a>");
+  });
+
+  it("keeps local file links out of the outbound-link marker", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        FileLinkProvider,
+        { sessionId: "session_1", cwd: "/home/alice/project" },
+        createElement(MarkdownContent, { text: "[notes](notes/a.md)" }),
+      ),
+    );
+    expect(html).toContain('class="markdown-local-file-link"');
+    expect(html).not.toContain("markdown-external-link");
   });
 });
