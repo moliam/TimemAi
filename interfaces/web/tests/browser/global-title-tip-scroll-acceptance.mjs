@@ -319,18 +319,26 @@ async function main() {
     })()`);
     assert(follow && follow.scrolled > 0 && Math.abs(follow.shift - follow.scrolled) < 2,
       `list actually scrolled (scrollTop=${follow?.scrolled}, shift=${follow?.shift})`);
-    await sleep(150);
+    // Scroll delivery and the React re-render that repositions the tip are
+    // asynchronous; on a loaded runner they can land after a fixed delay.
+    // Wait for the UI to acknowledge the moved rect instead of guessing a
+    // sleep budget.
+    await waitFor(async () => {
+      const followed = await tip(browser);
+      if (!followed || followed.text !== SESSION_NAME) return false;
+      const nameTop = await browser.evaluate(`document.querySelector(".session-name").getBoundingClientRect().top`);
+      // The tip floats 8px above the element: its bottom edge tracks rect.top.
+      return Math.abs((followed.top + followed.height + 8) - nameTop) <= 3;
+    }, "tip re-anchored above the moved element");
     const followed = await tip(browser);
     assert(followed && followed.text === SESSION_NAME, "tip survives a real in-place scroll");
     const nameTop = await browser.evaluate(`document.querySelector(".session-name").getBoundingClientRect().top`);
-    // The tip floats 8px above the element: its bottom edge tracks rect.top.
     assert(Math.abs((followed.top + followed.height + 8) - nameTop) <= 3,
       `tip re-anchored above the moved element (tip.bottom=${followed.top + followed.height}, expected=${nameTop - 8})`);
 
     // 4. Once the element scrolls away from the resting pointer, the tip hides.
     await browser.evaluate(`(() => { document.querySelector(".session-list").scrollTop += 60; return true; })()`);
-    await sleep(250);
-    assert(!(await tip(browser)), "tip hides once the element scrolls away from the pointer");
+    await waitFor(async () => !(await tip(browser)), "tip hides once the element scrolls away from the pointer");
 
     // 5. Plain pointer path still works: re-entry revives, leaving hides.
     await browser.evaluate(`(() => { document.querySelector(".session-list").scrollTop = 0; return true; })()`);
@@ -339,8 +347,7 @@ async function main() {
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: recenter.x, y: recenter.y, button: "none", buttons: 0 });
     await waitFor(async () => (await tip(browser))?.text === SESSION_NAME, "tip revives on re-entry");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 950, button: "none", buttons: 0 });
-    await sleep(250);
-    assert(!(await tip(browser)), "tip hides on pointerout");
+    await waitFor(async () => !(await tip(browser)), "tip hides on pointerout");
 
     // 6. The focusin path (what users resorted to) still shows the tip. A real
     //    click on the brand toggle also collapses the sidebar, whose relayout
