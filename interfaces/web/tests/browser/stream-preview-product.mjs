@@ -392,6 +392,18 @@ async function main() {
     assert(JSON.parse(body).stream === true, "streaming request must not require TIMEM_STREAM environment configuration");
     requests++;
     res.writeHead(200, {"Content-Type":"text/event-stream"});
+    // The interaction scenario deliberately leaves the fixture silent while
+    // the browser reveals a 180-paragraph backlog client-side. On slow runners
+    // that reveal can outlast the model inactivity timeout (120s), so the
+    // client retries and the fixture's second response ends the turn before
+    // CONTINUED_AFTER_COPY is ever written. SSE comments are ignored by the
+    // stream decoder but reset the transport progress timer.
+    const keepalive = scenario === "interaction"
+      ? setInterval(() => { if (!res.writableEnded) res.write(": keepalive\n\n"); }, 10000)
+      : null;
+    const stopKeepalive = () => { if (keepalive) clearInterval(keepalive); };
+    res.on("close", stopKeepalive);
+    res.on("finish", stopKeepalive);
     let fullText = "";
     const write = (content) => {
       fullText += content;
