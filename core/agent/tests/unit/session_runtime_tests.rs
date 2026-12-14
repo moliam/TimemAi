@@ -4449,7 +4449,7 @@ fn attachment_keep_decision_is_per_image_across_turn_and_supplement_groups() {
             .sum::<usize>(),
         2,
         "{:?}",
-        &run.rounds[1]
+        run.rounds[1]
     );
 }
 

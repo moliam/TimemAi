@@ -28125,6 +28125,7 @@ fn prune_session_view_focus_drops_dead_sessions_and_caps_entries() {
     assert_eq!(pruned.get("live_old"), Some(&1_000));
 }
 
+#[cfg(unix)]
 #[test]
 fn session_context_surfaces_unreadable_instruction_files_and_ancestors() {
     use std::os::unix::fs::PermissionsExt;
