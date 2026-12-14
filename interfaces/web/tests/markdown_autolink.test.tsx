@@ -34,14 +34,21 @@ describe("bare URLs followed by full-width punctuation", () => {
     expect(body("见 https://example.com/a→下一步")).toBe(`<p>见 ${link("https://example.com/a", "→下一步")}</p>`);
   });
 
-  it("also trims www and email literals", () => {
-    // The parser links `www.` literals to `http://`; after the trim the
-    // visible label is `http://www.example.com`, which reads as an address.
+  it("trims www literals while keeping their visible label, and leaves email literals alone", () => {
+    // The parser links `www.` literals to `http://` but keeps the visible
+    // label as the bare `www.` address; trimming must preserve that label.
     expect(body("见 www.example.com（注）。")).toBe(
-      `<p>见 ${link("http://www.example.com", "（注）。")}</p>`,
+      `<p>见 <a class="markdown-external-link" href="http://www.example.com" target="_blank" rel="noopener noreferrer">www.example.com</a>（注）。</p>`,
     );
+    // GFM email literals stop before full-width punctuation on their own.
     expect(body("联系 foo@bar.com，谢谢。")).toBe(
       `<p>联系 <a class="markdown-external-link" href="mailto:foo@bar.com" target="_blank" rel="noopener noreferrer">foo@bar.com</a>，谢谢。</p>`,
+    );
+  });
+
+  it("trims every autolink literal in a paragraph", () => {
+    expect(body("见 https://a.example/x（一）与 https://b.example/y，完。")).toBe(
+      `<p>见 ${link("https://a.example/x", "（一）与 ")}${link("https://b.example/y", "，完。")}</p>`,
     );
   });
 

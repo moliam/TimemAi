@@ -33,35 +33,46 @@ function firstUnicodePunctuation(url: string): number {
   return -1;
 }
 
-// An autolink literal has a single text child holding the address itself, and
+// An autolink literal has a single text child holding the visible address, and
 // its source text is exactly that address (no `[`, `]`, `(`, `)` or `<`, `>`
 // wrappers, no character-reference decoding). Explicit inline, reference and
 // angle autolinks fail the source comparison and are left alone.
-function isAutolinkLiteral(node: MdNode, source: string): node is MdNode & { url: string } {
-  if (node.type !== "link" || typeof node.url !== "string") return false;
+function autolinkLiteral(node: MdNode, source: string): { url: string; label: string } | null {
+  if (node.type !== "link" || typeof node.url !== "string") return null;
   const text = node.children?.[0] ?? undefined;
-  if (node.children?.length !== 1 || !text || text.type !== "text" || typeof text.value !== "string") return false;
+  if (node.children?.length !== 1 || !text || text.type !== "text" || typeof text.value !== "string") {
+    return null;
+  }
   const start = node.position?.start.offset;
   const end = node.position?.end.offset;
-  if (start === undefined || end === undefined) return false;
-  return source.slice(start, end) === text.value;
+  if (start === undefined || end === undefined) return null;
+  return source.slice(start, end) === text.value ? { url: node.url, label: text.value } : null;
 }
 
-function splitAutolink(node: MdNode & { url: string }, cut: number): MdNode[] {
-  const url = node.url.slice(0, cut);
+// Split at `cut` (an index in the visible label). `www.` and email literals
+// carry a scheme in `url` (`http://`, `mailto:`) that is not part of the
+// label; strip the same suffix from the url so the label stays untouched.
+function splitAutolink(node: MdNode, url: string, label: string, cut: number): MdNode[] {
+  const suffix = label.slice(cut);
+  const cutUrl = firstUnicodePunctuation(url);
+  const keptUrl =
+    suffix.length > 0 && url.endsWith(suffix) && suffix.length < url.length
+      ? url.slice(0, url.length - suffix.length)
+      : url.slice(0, cutUrl > 0 ? cutUrl : cut);
   return [
-    { ...node, url, children: [{ type: "text", value: url }] },
-    { type: "text", value: node.url.slice(cut) },
+    { ...node, url: keptUrl, children: [{ type: "text", value: label.slice(0, cut) }] },
+    { type: "text", value: suffix },
   ];
 }
 
 function trimChildren(children: MdNode[], source: string): MdNode[] {
   const out: MdNode[] = [];
   for (const child of children) {
-    if (isAutolinkLiteral(child, source)) {
-      const cut = firstUnicodePunctuation(child.url);
+    const literal = autolinkLiteral(child, source);
+    if (literal !== null) {
+      const cut = firstUnicodePunctuation(literal.label);
       if (cut > 0) {
-        out.push(...splitAutolink(child, cut));
+        out.push(...splitAutolink(child, literal.url, literal.label, cut));
         continue;
       }
     }
