@@ -1682,6 +1682,27 @@ function turnLiveUsageSince(
   return latest ? { total, latest } : undefined;
 }
 
+// `stats.tool_calls` counts one per executed tool action, excluding the
+// `task_finished` / `turn_finished` control actions. Each executed action
+// emits exactly one timestamped `core.action` `execution_start` topic, so the
+// count can also be attributed to a time window while the turn is still
+// running (or when the turn straddles the dashboard reset boundary).
+function turnToolCallsSince(turn: WebTurn, createdAtOrAfterMs?: number): number {
+  let count = 0;
+  for (const event of turn.events) {
+    if (createdAtOrAfterMs !== undefined && event.created_at_ms < createdAtOrAfterMs) continue;
+    if (event.source !== "core_topic") continue;
+    const topicEvent = event.payload as unknown as CoreTopicEvent;
+    if (topicEvent.topic?.name !== "core.action") continue;
+    const payload = topicEvent.payload as { event?: unknown; action?: unknown } | undefined;
+    if (!payload || payload.event !== "execution_start") continue;
+    const action = typeof payload.action === "string" ? payload.action : "";
+    if (!action || action === "task_finished" || action === "turn_finished") continue;
+    count += 1;
+  }
+  return count;
+}
+
 export function turnLiveUsage(turn: WebTurn):
   | {
       total: import("./protocol").UsageStats;
@@ -1825,8 +1846,26 @@ export function sessionRuntimeUsage(
     }
   };
 
+  const addLive = (turn: WebTurn, createdAtOrAfterMs?: number) => {
+    const live = turnLiveUsageSince(turn, createdAtOrAfterMs);
+    add(live?.total);
+    // Per-request model usage never carries tool calls; the timestamped
+    // action lifecycle events supply them for turns that are still running
+    // or that straddle the reset boundary.
+    const toolCalls = turnToolCallsSince(turn, createdAtOrAfterMs);
+    if (toolCalls > 0) add({ tool_calls: toolCalls });
+  };
+
   for (const turn of session.turns) {
-    if (resetAtMs !== undefined && turn.created_at_ms < resetAtMs) continue;
+    if (resetAtMs !== undefined && turn.created_at_ms < resetAtMs) {
+      // The turn began before the recording window. Whole-turn completion
+      // stats would drag pre-reset work back into the totals, so attribute
+      // only the timestamped observations at/after the reset: a turn that
+      // was running when the dashboard was cleared keeps adding token flow,
+      // LLM calls, tool calls and cache figures instead of staying at zero.
+      addLive(turn, resetAtMs);
+      continue;
+    }
     // Completed turns carry the authoritative whole-turn stats: per-request
     // model usage never tracks tool_calls, so the live feed alone would
     // always report zero tools. Live aggregation only bridges working turns.
@@ -1837,6 +1876,8 @@ export function sessionRuntimeUsage(
     const live = turnLiveUsageSince(turn, resetAtMs);
     if (live) {
       add(live.total);
+      const toolCalls = turnToolCallsSince(turn, resetAtMs);
+      if (toolCalls > 0) add({ tool_calls: toolCalls });
       continue;
     }
     add(turn.completion?.stats);
@@ -1902,10 +1943,17 @@ function sessionCacheRateUsage(
       left.createdAtMs - right.createdAtMs || left.eventId.localeCompare(right.eventId),
   );
   if (runtimeRestartAtMs !== undefined && usages.length > 0) usages.shift();
-  if (usages.length === 0) return undefined;
+  // The dashboard reset moves the recording window forward exactly like the
+  // speed/TTFT telemetry: keep only per-request observations at/after it.
+  const resetAtMs = session.telemetry_reset_at_ms ?? undefined;
+  const windowed =
+    resetAtMs === undefined
+      ? usages
+      : usages.filter((entry) => entry.createdAtMs >= resetAtMs);
+  if (windowed.length === 0) return undefined;
 
   const total: import("./protocol").UsageStats = {};
-  for (const entry of usages) {
+  for (const entry of windowed) {
     const usage = entry.usage;
     for (const field of USAGE_FIELDS) {
       const value = usage[field];

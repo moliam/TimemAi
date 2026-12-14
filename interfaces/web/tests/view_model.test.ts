@@ -3104,6 +3104,62 @@ describe("web topic view model", () => {
     });
   });
 
+  it("moves the cache-hit recording window forward on telemetry_reset_at_ms", () => {
+    const restarted = session("session_cache_reset");
+    restarted.messages = [
+      {
+        id: "restart",
+        role: "system",
+        kind: "runtime_restart",
+        text: "runtime restarted",
+        created_at_ms: 200,
+      },
+    ];
+    restarted.turns = [
+      {
+        ...turn("t1", "working"),
+        created_at_ms: 150,
+        events: [
+          {
+            event_id: "cold_usage",
+            source: "worker_activity",
+            created_at_ms: 220,
+            payload: {
+              kind: "model_response",
+              usage: { prompt_tokens: 20_000, cached_tokens: 0 },
+            },
+          },
+          {
+            event_id: "warm_before_reset",
+            source: "worker_activity",
+            created_at_ms: 230,
+            payload: {
+              kind: "model_response",
+              usage: { prompt_tokens: 10_000, cached_tokens: 9_000 },
+            },
+          },
+          {
+            event_id: "warm_after_reset",
+            source: "worker_activity",
+            created_at_ms: 250,
+            payload: {
+              kind: "model_response",
+              usage: { prompt_tokens: 5_000, cached_tokens: 2_500 },
+            },
+          },
+        ],
+      },
+    ];
+    // Without the reset boundary the cold-start request is skipped and both
+    // warm requests contribute (11500/15000 ≈ 76.7%).
+    expect(sessionCacheHitPercent(restarted)).toBeCloseTo(76.666666, 5);
+    // After a mid-turn reset only post-reset requests count: 2500/5000 = 50%.
+    restarted.telemetry_reset_at_ms = 240;
+    expect(sessionCacheHitPercent(restarted)).toBeCloseTo(50, 8);
+    restarted.telemetry_reset_at_ms = 251;
+    expect(sessionCacheHitPercent(restarted)).toBeUndefined();
+  });
+
   it("resets session context usage at the latest runtime restart boundary", () => {
     const restarted = session("session_restarted");
     const oldTurn = turn("old", "finished");
@@ -5845,6 +5901,138 @@ describe("sessionRuntimeUsage", () => {
 
   it("returns undefined when no turn contributes usage", () => {
     expect(sessionRuntimeUsage(session("session_1"))).toBeUndefined();
+  });
+
+  const toolActionEvent = (
+    id: string,
+    action: string,
+    at: number,
+    lifecycle = "execution_start",
+  ): WebTurnEvent => ({
+    event_id: id,
+    source: "core_topic",
+    created_at_ms: at,
+    payload: {
+      topic: { name: "core.action" },
+      payload: { action, event: lifecycle },
+    },
+  });
+
+  it("keeps counting a working turn that straddles telemetry_reset_at_ms", () => {
+    // User report: clearing Session Insights while the model is working left
+    // token flow and LLM/Tools counts stuck at zero because the whole turn
+    // started before the reset boundary.
+    const working: WebTurn = {
+      ...turn("t-span", "working"),
+      created_at_ms: 1,
+      events: [
+        {
+          event_id: "u-before",
+          source: "worker_activity",
+          created_at_ms: 2,
+          payload: {
+            kind: "model_response",
+            usage: { llm_calls: 1, prompt_tokens: 100, completion_tokens: 10, cached_tokens: 40 },
+          },
+        },
+        toolActionEvent("tool-before", "run_bash", 3),
+        {
+          event_id: "u-after",
+          source: "worker_activity",
+          created_at_ms: 20,
+          payload: {
+            kind: "model_response",
+            usage: { llm_calls: 1, prompt_tokens: 50, completion_tokens: 5, cached_tokens: 20 },
+          },
+        },
+        toolActionEvent("tool-after", "readfile", 21),
+        toolActionEvent("finish-after", "task_finished", 22),
+      ],
+    };
+    const usage = sessionRuntimeUsage({
+      ...session("session_1"),
+      telemetry_reset_at_ms: 10,
+      turns: [working],
+    });
+    expect(usage).toEqual({
+      llm_calls: 1,
+      prompt_tokens: 50,
+      completion_tokens: 5,
+      cached_tokens: 20,
+      tool_calls: 1,
+    });
+  });
+
+  it("attributes only post-reset observations when the boundary turn later finishes", () => {
+    const finished: WebTurn = {
+      ...turn("t-span", "finished"),
+      created_at_ms: 1,
+      events: [
+        toolActionEvent("tool-before", "run_bash", 3),
+        {
+          event_id: "u-after",
+          source: "worker_activity",
+          created_at_ms: 20,
+          payload: {
+            kind: "model_response",
+            usage: { llm_calls: 1, prompt_tokens: 50, completion_tokens: 5 },
+          },
+        },
+        toolActionEvent("tool-after", "readfile", 21),
+      ],
+      // Whole-turn totals include the pre-reset work; they must not jump the
+      // recording window back up when the turn completes.
+      completion: {
+        stats: { llm_calls: 2, tool_calls: 2, prompt_tokens: 150, completion_tokens: 15 },
+      },
+    };
+    const usage = sessionRuntimeUsage({
+      ...session("session_1"),
+      telemetry_reset_at_ms: 10,
+      turns: [finished],
+    });
+    expect(usage).toEqual({
+      llm_calls: 1,
+      prompt_tokens: 50,
+      completion_tokens: 5,
+      tool_calls: 1,
+    });
+  });
+
+  it("counts live tool calls from timestamped action execution events", () => {
+    const working: WebTurn = {
+      ...turn("t-live-tools", "working"),
+      created_at_ms: 1,
+      events: [
+        {
+          event_id: "u1",
+          source: "worker_activity",
+          created_at_ms: 2,
+          payload: { kind: "model_response", usage: { llm_calls: 1, prompt_tokens: 10, completion_tokens: 5 } },
+        },
+        toolActionEvent("tool-1", "run_bash", 3),
+        toolActionEvent("tool-2", "readfile", 4),
+        toolActionEvent("control", "task_finished", 5),
+      ],
+    };
+    const usage = sessionRuntimeUsage({ ...session("session_1"), turns: [working] });
+    expect(usage?.llm_calls).toBe(1);
+    expect(usage?.tool_calls).toBe(2);
+  });
+
+  it("prefers authoritative completed-turn stats over action events inside the window", () => {
+    const finished: WebTurn = {
+      ...turn("t-finished", "finished"),
+      created_at_ms: 10,
+      events: [toolActionEvent("tool-1", "run_bash", 11)],
+      completion: { stats: { llm_calls: 1, tool_calls: 5 } },
+    };
+    const usage = sessionRuntimeUsage({
+      ...session("session_1"),
+      telemetry_reset_at_ms: 5,
+      turns: [finished],
+    });
+    expect(usage).toEqual({ llm_calls: 1, tool_calls: 5 });
   });
 });
 
