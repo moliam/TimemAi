@@ -1346,7 +1346,14 @@ fn call_model_with_system_retries(
     // Streaming deltas arrive far faster than anyone reads; coalescing the
     // preview publishes to ~10x/second cuts wire traffic and, more
     // importantly, the client-side markdown re-render cost per arrival.
-    let mut last_preview_publish: Option<Instant> = None;
+    // A frame withheld inside that window must still reach the UI when the
+    // stream goes quiet: `preview_pending` remembers it and the transport's
+    // cancellation poll tick (see `should_cancel`, polled every
+    // CANCEL_POLL_INTERVAL while waiting for the next chunk) publishes it as
+    // soon as the window elapses, instead of waiting for a stream event that
+    // may never arrive.
+    let preview_last_publish: std::cell::Cell<Option<Instant>> = std::cell::Cell::new(None);
+    let preview_pending = std::cell::Cell::new(false);
     for attempt in 0..=retry_policy.max_attempts {
         let model_wait_start = Instant::now();
         // Only the attempt that actually produces the accepted response is
@@ -1354,7 +1361,9 @@ fn call_model_with_system_retries(
         // the final dump entry.
         let mut reasoning = String::new();
         let mut reasoning_truncated = false;
-        preview.begin(round);
+        let preview_cell = std::cell::RefCell::new(&mut *preview);
+        preview_cell.borrow_mut().begin(round);
+        preview_pending.set(false);
         let mut json = JsonPublicTextStream::default();
         let mut xml = XmlPublicTextStream::default();
         let mut finish = NativeFinishSummaryStream::default();
@@ -1364,7 +1373,35 @@ fn call_model_with_system_retries(
             config,
             &effective_request,
             audit_file,
-            &mut || shared_ui.borrow_mut().is_cancel_requested(),
+            &mut || {
+                // The transport polls this predicate while it waits for the
+                // response or the next body chunk. A withheld preview whose
+                // coalescing window has elapsed is flushed here so a quiet
+                // stream never leaves the last frame invisible forever.
+                if preview_pending.get() {
+                    let preview_interval = if preview_cell
+                        .try_borrow()
+                        .is_ok_and(|preview| preview.thinking_active())
+                    {
+                        Duration::from_millis(50)
+                    } else {
+                        Duration::from_millis(100)
+                    };
+                    let due = preview_last_publish
+                        .get()
+                        .is_none_or(|last| last.elapsed() >= preview_interval);
+                    if due {
+                        if let (Ok(mut preview), Ok(mut ui)) =
+                            (preview_cell.try_borrow_mut(), shared_ui.try_borrow_mut())
+                        {
+                            preview_last_publish.set(Some(Instant::now()));
+                            preview_pending.set(false);
+                            preview.publish(&mut **ui, session, turn_id);
+                        }
+                    }
+                }
+                shared_ui.borrow_mut().is_cancel_requested()
+            },
             &mut |event| {
                 if preview_error {
                     return;
@@ -1372,6 +1409,8 @@ fn call_model_with_system_retries(
                 if let Some(text) = crate::model_stream::reasoning_delta(event) {
                     append_debug_reasoning(&mut reasoning, text, &mut reasoning_truncated);
                 }
+                let mut preview_guard = preview_cell.borrow_mut();
+                let preview: &mut TurnResponsePreview = &mut preview_guard;
                 let mut changed = preview.observe_stream_event(event);
                 let mut append_error = false;
                 let mut emit = |target, text: &str| match preview.append(target, text) {
@@ -1412,20 +1451,27 @@ fn call_model_with_system_retries(
                     } else {
                         Duration::from_millis(100)
                     };
-                    let due = last_preview_publish
-                        .map(|last| last.elapsed() >= preview_interval)
-                        .unwrap_or(true);
+                    let due = preview_last_publish
+                        .get()
+                        .is_none_or(|last| last.elapsed() >= preview_interval);
                     // Retraction / parse-failure states must not be swallowed
                     // by the coalescing window: nothing else republishes them.
                     if due || preview_error || preview.finish_pending() {
-                        last_preview_publish = Some(Instant::now());
+                        preview_last_publish.set(Some(Instant::now()));
+                        preview_pending.set(false);
                         preview.publish(&mut **shared_ui.borrow_mut(), session, turn_id);
+                    } else {
+                        // The next stream event may be the last one for a
+                        // while; remember the withheld frame for the poll tick.
+                        preview_pending.set(true);
                     }
                 }
             },
         );
         if let Err(error) = &result {
             let error = error.as_str();
+            let mut preview = preview_cell.borrow_mut();
+            let preview: &mut TurnResponsePreview = &mut preview;
             if error.starts_with("invalid_model_stream_") || error == "model_stream_event_too_large"
             {
                 preview.retract();
@@ -1450,6 +1496,8 @@ fn call_model_with_system_retries(
                 });
             }
             preview.publish(ui, session, turn_id);
+            preview_pending.set(false);
+            preview_last_publish.set(Some(Instant::now()));
         }
         let model_wait = model_wait_start.elapsed();
         total_model_wait = total_model_wait.saturating_add(model_wait);

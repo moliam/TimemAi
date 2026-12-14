@@ -18969,6 +18969,7 @@ fn spawn_event_bridge(state: AppState) {
             for (session_id, context_id, worker_id, event) in pending {
                 dispatch_mailbox_send_event(&state, &session_id, &context_id, &worker_id, event);
             }
+            response_preview::flush_due_previews(&state);
             sleep(EVENT_POLL_INTERVAL).await;
         }
     });

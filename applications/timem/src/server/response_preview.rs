@@ -276,6 +276,57 @@ fn encode_preview_payload(payload: &Value, sent: &mut Option<SentPreview>) -> Op
     Some(wire)
 }
 
+/// Takes the withheld preview for broadcast once its throttle window has
+/// elapsed, or drops it once the turn reached a terminal answer (the real
+/// message replaces the preview).
+fn take_due_pending(session: &mut WebSession, now: u128) -> Option<PendingPreview> {
+    // The preview stream of a turn only lives while that turn stays the
+    // session's authoritative active projection. Once the projection
+    // leaves it (finished, cancelled, failed, or a newer turn), the real
+    // message has replaced the preview and the withheld frame must be
+    // dropped, never broadcast late on top of the terminal answer.
+    let projection_still_active = session
+        .turn_projection
+        .current()
+        .is_some_and(|current| matches!(current.projection, TurnProjection::Active(_)));
+    let active_turn_web_id = if projection_still_active {
+        current_turn_id(session).map(str::to_string)
+    } else {
+        None
+    };
+    let throttle = &mut session.preview_throttle;
+    let pending = throttle.pending.as_ref()?;
+    // An interruption frame is the only carrier of the Stopped /
+    // network-error banner on the client. Stop usually lands right after
+    // the last streaming chunk, so the cleared frame is withheld inside
+    // the throttle window exactly when the terminal turn event races it;
+    // dropping it there would silence the interruption notice forever.
+    // It is safe to broadcast late: interrupt() keeps the partial answer
+    // and clears the thinking tail, so the frame cannot resurrect a stale
+    // strip and its revision is still the newest one.
+    let interruption_frame = pending
+        .wire_event
+        .get("payload")
+        .and_then(|payload| payload.get("interruption"))
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    if !interruption_frame && active_turn_web_id.as_deref() != Some(pending.turn_id.as_str()) {
+        throttle.pending = None;
+        return None;
+    }
+    if !interruption_frame
+        && now.saturating_sub(throttle.window_started_ms) < PREVIEW_THROTTLE_WINDOW_MS
+    {
+        return None;
+    }
+    throttle.last_flush_ms = now;
+    let mut pending = throttle.pending.take();
+    if let Some(frame) = pending.as_mut() {
+        frame.encode(&mut throttle.sent);
+    }
+    pending
+}
+
 /// Broadcasts a withheld preview whose window has elapsed, or drops it once
 /// the turn reached a terminal answer (the real message replaces the
 /// preview). Runs before the preview branch of the worker topic loop, so
@@ -289,57 +340,33 @@ pub(super) fn flush_pending(state: &AppState, session_id: &str) {
         let Some(session) = sessions.get_mut(session_id) else {
             return;
         };
-        // The preview stream of a turn only lives while that turn stays the
-        // session's authoritative active projection. Once the projection
-        // leaves it (finished, cancelled, failed, or a newer turn), the real
-        // message has replaced the preview and the withheld frame must be
-        // dropped, never broadcast late on top of the terminal answer.
-        let projection_still_active = session
-            .turn_projection
-            .current()
-            .is_some_and(|current| matches!(current.projection, TurnProjection::Active(_)));
-        let active_turn_web_id = if projection_still_active {
-            current_turn_id(session).map(str::to_string)
-        } else {
-            None
-        };
-        let throttle = &mut session.preview_throttle;
-        let Some(pending) = throttle.pending.as_ref() else {
-            return;
-        };
-        // An interruption frame is the only carrier of the Stopped /
-        // network-error banner on the client. Stop usually lands right after
-        // the last streaming chunk, so the cleared frame is withheld inside
-        // the throttle window exactly when the terminal turn event races it;
-        // dropping it there would silence the interruption notice forever.
-        // It is safe to broadcast late: interrupt() keeps the partial answer
-        // and clears the thinking tail, so the frame cannot resurrect a stale
-        // strip and its revision is still the newest one.
-        let interruption_frame = pending
-            .wire_event
-            .get("payload")
-            .and_then(|payload| payload.get("interruption"))
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.is_empty());
-        if !interruption_frame && active_turn_web_id.as_deref() != Some(pending.turn_id.as_str()) {
-            throttle.pending = None;
-            return;
-        }
-        let now = now_ms();
-        if !interruption_frame
-            && now.saturating_sub(throttle.window_started_ms) < PREVIEW_THROTTLE_WINDOW_MS
-        {
-            return;
-        }
-        throttle.last_flush_ms = now;
-        let mut pending = throttle.pending.take();
-        if let Some(frame) = pending.as_mut() {
-            frame.encode(&mut throttle.sent);
-        }
-        pending
+        take_due_pending(session, now_ms())
     };
     if let Some(pending) = due {
         publish_core_semantic(state, session_id, pending.into_wire_event(session_id));
+    }
+}
+
+/// Broadcasts any withheld preview whose window has elapsed for every
+/// session. The event bridge calls this on its periodic tick so a frame
+/// withheld at the end of a quiet stream still flushes even when no further
+/// worker event arrives to trigger `flush_pending`.
+pub(super) fn flush_due_previews(state: &AppState) {
+    let due = {
+        let Ok(mut sessions) = state.sessions.lock() else {
+            return;
+        };
+        let now = now_ms();
+        let mut due = Vec::new();
+        for (session_id, session) in sessions.iter_mut() {
+            if let Some(pending) = take_due_pending(session, now) {
+                due.push((session_id.clone(), pending));
+            }
+        }
+        due
+    };
+    for (session_id, pending) in due {
+        publish_core_semantic(state, &session_id, pending.into_wire_event(&session_id));
     }
 }
 
