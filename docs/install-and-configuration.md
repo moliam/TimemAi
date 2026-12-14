@@ -63,7 +63,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 Every GitHub Release also carries prebuilt archives built by CI from the tagged
 commit: `timem-vX.Y.Z-<target>.zip` and `timem-vX.Y.Z-<target>.tar.gz` for
 `x86_64-pc-windows-msvc`, and `timem-vX.Y.Z-<target>.tar.gz` for
-`aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-unknown-linux-gnu`,
+`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and
+`aarch64-unknown-linux-gnu`,
 each with a `.sha256` sidecar.
 
 Extract the archive, add the extracted directory to PATH, and run `timem`. The
