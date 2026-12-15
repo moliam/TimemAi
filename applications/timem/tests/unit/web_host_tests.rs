@@ -9562,6 +9562,7 @@ async fn file_preview_link_endpoint_is_session_scoped_and_serves_text() {
         .await
         .unwrap();
     let issued_json: Value = serde_json::from_slice(&issued_body).unwrap();
+    assert_eq!(issued_json["expires_in_seconds"], 600);
     let url = issued_json["url"].as_str().unwrap();
     let token = url.strip_prefix("/api/file-preview/").unwrap().to_string();
 
@@ -9608,6 +9609,111 @@ async fn file_preview_link_endpoint_is_session_scoped_and_serves_text() {
     .await;
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Exercise the serving path (including query deserialization and file reads),
+// not just the grammar lookup table or a standalone highlighting helper.
+async fn file_preview_fixture(name: &str, source: &[u8], query: &str) -> String {
+    let state = routing_test_state();
+    let dir = std::env::temp_dir().join(unique_web_id("reader_fixture"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, source).unwrap();
+    let token = state
+        .file_previews
+        .issue(path, file_preview::preview_roots(&dir, &[]))
+        .unwrap();
+    let uri = format!("/api/file-preview/{token}?{query}")
+        .parse()
+        .unwrap();
+    let response = file_preview::serve_file_preview(
+        State((state, TEST_PORT)),
+        axum::extract::Path(token),
+        Query::try_from_uri(&uri).unwrap(),
+    )
+    .await;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{name}");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("default-src 'none'"));
+    let bytes = axum::body::to_bytes(response.into_body(), 10 * 1024 * 1024)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn file_preview_highlights_source_across_languages() {
+    for (name, source) in [
+        ("demo.cc", "int main() { return 42; } // demo"),
+        ("Dockerfile", "FROM alpine:latest"),
+        ("Makefile", "all:\n\t@echo 'hello'"),
+        ("Demo.cs", "class Demo { int value = 42; }"),
+        ("demo.rb", "def value; 42; end"),
+        ("demo.lua", "local value = 42"),
+        ("demo.html", "<h1>Hello</h1>"),
+        ("demo.css", ".demo { width: 42px; }"),
+        ("demo.c", "int value = 42;"),
+        ("demo.rs", "pub fn value() -> u32 { 42 }"),
+        ("demo.py", "def value(): return 'hello'"),
+        ("demo.go", "func value() int { return 42 }"),
+        ("Demo.java", "class Demo { int value = 42; }"),
+        ("Demo.kt", "val value: Int = 42"),
+        ("demo.ts", "const value: number = 42;"),
+        ("demo.tsx", "export const view = <div>hello</div>;"),
+        ("demo.js", "const x = 'hello';"),
+        ("demo.swift", "let value: Int = 42"),
+        ("demo.sql", "SELECT count(*) FROM users WHERE active = 1;"),
+        ("demo.json", r#"{"enabled":true}"#),
+        ("demo.toml", "enabled = true"),
+        ("demo.yaml", "enabled: true"),
+        ("run", "#!/usr/bin/env python3\nprint(42)"),
+        ("demo.sh", "echo \"hello\""),
+    ] {
+        let html = file_preview_fixture(name, source.as_bytes(), "line=1").await;
+        let rows = html.split_once("<section ").unwrap().1;
+        assert!(rows.contains("<span class="), "{name}: {rows}");
+        assert!(rows.contains("id=\"L1\""));
+    }
+    let html = file_preview_fixture(
+        "sample.cc",
+        b"/* start\r\nstill comment */\r\n\r\nconst char* msg = \"<script>&\";\r\n",
+        "line=4&theme=light&lang=zh",
+    )
+    .await;
+    assert!(
+        html.contains("class=\"comment\">still comment"),
+        "{}",
+        html.split_once("<section ").unwrap().1
+    );
+    assert!(html.contains("&lt;script&gt;&amp;") && !html.contains("<script>"));
+    assert!(html.contains("id=\"L4\"") && !html.contains("id=\"L5\""));
+    assert!(html.contains("data-theme=\"light\"") && html.contains("只读"));
+}
+
+#[tokio::test]
+async fn file_preview_bounds_rows_and_keeps_text_without_highlighting() {
+    let source = format!("{}\nlet answer = 42;\n", "x".repeat(100_000));
+    let html = file_preview_fixture("long.rs", source.as_bytes(), "line=2").await;
+    assert!(html.contains("id=\"L2\"") && html.contains("answer"));
+    assert!(html.contains("<span class=\"constant\">42"));
+    assert!(html.contains("preview limits"));
+    let html = file_preview_fixture("log.txt", b"<note>\nline 2", "line=999").await;
+    assert!(html.contains("&lt;note&gt;") && html.contains("outside this preview"));
+    assert!(html.contains("id=\"L2\"") && !html.contains("id=\"L999\""));
+    let html = file_preview_fixture("rows.txt", &vec![b'\n'; 1024 * 1024 + 12], "line=1201").await;
+    assert!(html.contains("first 1 MiB") && html.contains("id=\"L1201\""));
+    assert!(html.contains("id=\"L1200\"") && html.contains("id=\"L1202\""));
+    assert!(html.contains("Previous") && html.contains("Next"));
+    assert!(html.matches("data-line=").count() < 1500);
+    let html = file_preview_fixture("binary.rs", b"\0secret", "").await;
+    assert!(!html.contains("secret") && html.contains("Binary"));
+    assert!(html.contains("href=\"?download=true\""));
+    let html = file_preview_fixture("image.png", b"test", "").await;
+    assert!(html.contains("src=\"?raw=true\""));
 }
 
 #[test]

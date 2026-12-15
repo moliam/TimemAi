@@ -17,12 +17,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::HashMap,
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
+#[path = "file_preview_reader.rs"]
+mod reader;
+use reader::{FileInfo, Reader};
 
 pub const FILE_PREVIEW_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_FILE_PREVIEW_TICKETS: usize = 128;
@@ -30,6 +32,7 @@ const MAX_TEXT_PREVIEW_BYTES: u64 = 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILE_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PREVIEW_PATH_CHARS: usize = 4096;
+static TEXT_RENDER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 #[derive(Debug, Clone)]
 pub struct FilePreviewTicket {
@@ -188,6 +191,9 @@ pub struct FilePreviewQuery {
     download: bool,
     #[serde(default)]
     raw: bool,
+    line: Option<u32>,
+    theme: Option<String>,
+    lang: Option<String>,
 }
 
 pub async fn create_file_preview_link(
@@ -235,27 +241,50 @@ pub async fn serve_file_preview(
     AxumPath(token): AxumPath<String>,
     Query(query): Query<FilePreviewQuery>,
 ) -> Response {
+    let reader = Reader {
+        light: query.theme.as_deref() == Some("light"),
+        zh: query.lang.as_deref() == Some("zh"),
+    };
     let Some(ticket) = state.file_previews.get(&token) else {
-        return preview_error_page(
-            StatusCode::NOT_FOUND,
-            "This preview link is invalid or has expired.",
-        );
+        return reader.error(StatusCode::NOT_FOUND, reader.label(
+            "预览已过期或不可用。请回到聊天，重新点击文件链接。",
+            "This preview has expired or is unavailable. Reopen the file link in the conversation.",
+        ));
     };
     let target = match resolve_preview_target(&ticket.roots, &ticket.path.to_string_lossy()) {
         Ok(target) => target,
-        Err(error) => return preview_error_page(StatusCode::GONE, &error),
+        Err(error) => return reader.error(StatusCode::GONE, &error),
     };
     let metadata = match std::fs::metadata(&target) {
         Ok(metadata) if metadata.is_file() => metadata,
-        _ => return preview_error_page(StatusCode::GONE, "The file is no longer available."),
+        _ => {
+            return reader.error(
+                StatusCode::GONE,
+                reader.label("文件已不可用。", "The file is no longer available."),
+            )
+        }
     };
     if query.download {
-        return download_response(&target, metadata.len()).await;
+        return download_response(reader, &target, metadata.len()).await;
     }
+    let file = FileInfo {
+        name: display_name(&target),
+        path: ticket
+            .roots
+            .iter()
+            .find_map(|root| target.strip_prefix(root).ok())
+            .unwrap_or(&target)
+            .to_string_lossy()
+            .into_owned(),
+        size: metadata.len(),
+    };
     if let Some(content_type) = image_content_type(&target) {
         if query.raw {
             if metadata.len() > MAX_IMAGE_PREVIEW_BYTES {
-                return preview_error_page(StatusCode::PAYLOAD_TOO_LARGE, "Image is too large.");
+                return reader.error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    reader.label("图片过大。", "Image is too large."),
+                );
             }
             return match tokio::fs::read(&target).await {
                 Ok(bytes) if bytes.len() as u64 <= MAX_IMAGE_PREVIEW_BYTES => (
@@ -264,34 +293,75 @@ pub async fn serve_file_preview(
                     bytes,
                 )
                     .into_response(),
-                Ok(_) => preview_error_page(StatusCode::PAYLOAD_TOO_LARGE, "Image is too large."),
-                Err(_) => preview_error_page(StatusCode::GONE, "The file is no longer readable."),
+                Ok(_) => reader.error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    reader.label("图片过大。", "Image is too large."),
+                ),
+                Err(_) => reader.error(
+                    StatusCode::GONE,
+                    reader.label("文件已不可读。", "The file is no longer readable."),
+                ),
             };
         }
-        return preview_image_page(&target, metadata.len());
+        return reader.image(&file);
     }
     if query.raw {
-        return preview_error_page(StatusCode::BAD_REQUEST, "This file is not an image.");
+        return reader.error(
+            StatusCode::BAD_REQUEST,
+            reader.label("该文件不是图片。", "This file is not an image."),
+        );
     }
-    preview_text_page(&target, metadata.len())
+    // Parsing source is CPU-bound. Keep it off the HTTP/WebSocket executor
+    // and do not queue unlimited jobs when several previews are opened.
+    let Ok(permit) = TEXT_RENDER_SLOTS.try_acquire() else {
+        return reader.error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            reader.label(
+                "预览繁忙，请稍后刷新。",
+                "Preview busy. Please refresh in a moment.",
+            ),
+        );
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        reader.text(&target, &file, query.line)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        reader.error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            reader.label("文件预览失败。", "File preview failed."),
+        )
+    })
 }
 
-async fn download_response(target: &Path, size: u64) -> Response {
+async fn download_response(reader: Reader, target: &Path, size: u64) -> Response {
     if size > MAX_FILE_DOWNLOAD_BYTES {
-        return preview_error_page(
+        return reader.error(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "This file is too large to download from the preview page.",
+            reader.label(
+                "文件过大，无法通过预览页下载。",
+                "This file is too large to download from the preview page.",
+            ),
         );
     }
     let bytes = match tokio::fs::read(target).await {
         Ok(bytes) if bytes.len() as u64 <= MAX_FILE_DOWNLOAD_BYTES => bytes,
         Ok(_) => {
-            return preview_error_page(
+            return reader.error(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "This file is too large to download from the preview page.",
+                reader.label(
+                    "文件过大，无法通过预览页下载。",
+                    "This file is too large to download from the preview page.",
+                ),
             )
         }
-        Err(_) => return preview_error_page(StatusCode::GONE, "The file is no longer readable."),
+        Err(_) => {
+            return reader.error(
+                StatusCode::GONE,
+                reader.label("文件已不可读。", "The file is no longer readable."),
+            )
+        }
     };
     let filename = safe_header_filename(&display_name(target));
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
@@ -308,143 +378,6 @@ async fn download_response(target: &Path, size: u64) -> Response {
         bytes,
     )
         .into_response()
-}
-
-fn preview_text_page(target: &Path, total_bytes: u64) -> Response {
-    let truncated = total_bytes > MAX_TEXT_PREVIEW_BYTES;
-    let mut head = Vec::new();
-    let read_ok = std::fs::File::open(target)
-        .and_then(|file| {
-            let mut limited = file.take(MAX_TEXT_PREVIEW_BYTES);
-            limited.read_to_end(&mut head)
-        })
-        .is_ok();
-    if !read_ok {
-        return preview_error_page(StatusCode::GONE, "The file is no longer readable.");
-    }
-    let mut text = String::from_utf8_lossy(&head).into_owned();
-    if truncated && text.ends_with('\u{FFFD}') {
-        text.pop();
-    }
-    if text.contains('\0') {
-        return preview_binary_page(target, total_bytes);
-    }
-    let can_download = total_bytes <= MAX_FILE_DOWNLOAD_BYTES;
-    let notice = if truncated {
-        if can_download {
-            format!(
-                "<p class=\"notice\">Showing the first {} bytes of {} bytes. <a href=\"?download=1\">Download the full file</a>.</p>",
-                head.len(),
-                total_bytes
-            )
-        } else {
-            format!(
-                "<p class=\"notice\">Showing the first {} bytes of {} bytes. This file is too large to download from the preview page.</p>",
-                head.len(),
-                total_bytes
-            )
-        }
-    } else {
-        String::new()
-    };
-    let download = if !truncated && can_download {
-        "<p><a href=\"?download=1\">Download</a></p>".to_string()
-    } else {
-        String::new()
-    };
-    let body = format!("{notice}{download}<pre>{}</pre>", html_escape(&text));
-    html_response(page_shell(
-        &display_name(target),
-        &path_label(target, total_bytes),
-        &body,
-    ))
-}
-
-fn preview_image_page(target: &Path, size: u64) -> Response {
-    let body = if size > MAX_IMAGE_PREVIEW_BYTES {
-        let download = if size <= MAX_FILE_DOWNLOAD_BYTES {
-            " <a href=\"?download=1\">Download the full image</a>."
-        } else {
-            ""
-        };
-        format!(
-            "<p class=\"notice\">Image is {} bytes; preview is limited to {} bytes.{} </p>",
-            size, MAX_IMAGE_PREVIEW_BYTES, download
-        )
-    } else {
-        format!(
-            "<p><img class=\"preview-image\" src=\"?raw=1\" alt=\"{}\"></p><p><a href=\"?download=1\">Download</a></p>",
-            html_escape(&display_name(target))
-        )
-    };
-    html_response(page_shell(
-        &display_name(target),
-        &path_label(target, size),
-        &body,
-    ))
-}
-
-fn preview_binary_page(target: &Path, size: u64) -> Response {
-    let download = if size <= MAX_FILE_DOWNLOAD_BYTES {
-        "<p><a href=\"?download=1\">Download file</a></p>"
-    } else {
-        "<p class=\"notice\">This file is too large to download from the preview page.</p>"
-    };
-    let body = format!(
-        "<p class=\"notice\">Binary file ({} bytes). It is not rendered as text.</p>{}",
-        size, download
-    );
-    html_response(page_shell(
-        &display_name(target),
-        &path_label(target, size),
-        &body,
-    ))
-}
-
-fn preview_error_page(status: StatusCode, message: &str) -> Response {
-    let body = format!("<p class=\"notice\">{}</p>", html_escape(message));
-    let mut response = (
-        status,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
-        )],
-        page_shell("Timem file preview", "", &body),
-    )
-        .into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
-fn html_response(body: String) -> Response {
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
-        )],
-        body,
-    )
-        .into_response()
-}
-
-fn page_shell(title: &str, subtitle: &str, body: &str) -> String {
-    format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title><style>body{{margin:0;background:#111;color:#d8e0e5;font:14px/1.55 ui-sans-serif,system-ui,sans-serif}}main{{max-width:1100px;margin:0 auto;padding:24px}}h1{{font-size:18px;margin:0 0 4px}}p{{color:#9aabb3}}a{{color:#7ab7ff}}pre{{background:#1b1b1b;border-radius:6px;padding:14px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}}img.preview-image{{display:block;max-width:100%;height:auto;margin:18px 0;background:#1b1b1b}}p.notice{{background:#2a2118;border:1px solid #7a5a2a;border-radius:6px;padding:10px 12px;color:#f1c56f}}.muted{{color:#7f929e}}</style></head><body><main><h1>{title}</h1>{subtitle}{body}</main></body></html>",
-        title = html_escape(title),
-        subtitle = if subtitle.is_empty() {
-            String::new()
-        } else {
-            format!("<p class=\"muted\">{}</p>", html_escape(subtitle))
-        },
-        body = body,
-    )
-}
-
-fn path_label(target: &Path, size: u64) -> String {
-    format!("{} · {} bytes", target.display(), size)
 }
 
 fn display_name(target: &Path) -> String {
@@ -574,18 +507,21 @@ mod tests {
             .get_at(start + Duration::from_secs(1), &token)
             .is_some());
         assert!(store.get_at(start + FILE_PREVIEW_TTL, &token).is_none());
-        for index in 0..=MAX_FILE_PREVIEW_TICKETS {
-            store
-                .issue_at(
-                    start + Duration::from_millis(index as u64),
-                    file.clone(),
-                    roots.clone(),
-                )
-                .unwrap();
-        }
-        assert!(store
-            .get_at(start + Duration::from_secs(1), &token)
-            .is_none());
+        let issued: Vec<_> = (0..=MAX_FILE_PREVIEW_TICKETS)
+            .map(|index| {
+                store
+                    .issue_at(
+                        start + Duration::from_millis(index as u64),
+                        file.clone(),
+                        roots.clone(),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let now = start + Duration::from_secs(1);
+        assert!(store.get_at(now, &token).is_none());
+        assert!(store.get_at(now, &issued[0]).is_none());
+        assert!(issued[1..].iter().all(|id| store.get_at(now, id).is_some()));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { localFileTarget } from "../src/file_links";
+import { localFileTarget, previewLineFragment } from "../src/file_links";
 
 const cwd = "/home/alice/project";
 
@@ -54,5 +54,49 @@ describe("localFileTarget", () => {
     expect(localFileTarget("src/a%20b.ts#L4", cwd)).toBe("src/a b.ts");
     expect(localFileTarget(".env", cwd)).toBe(".env");
     expect(localFileTarget("README", cwd)).toBeUndefined();
+  });
+});
+
+describe("previewLineFragment", () => {
+  it("keeps a single-line L anchor and ignores other fragments", () => {
+    expect(previewLineFragment("src/a.cc#L150")).toBe("#L150");
+    expect(previewLineFragment("src/a.cc#l12")).toBe("#L12");
+    expect(previewLineFragment("src/a.cc")).toBe("");
+    expect(previewLineFragment("src/a.cc#L10-L20")).toBe("");
+    expect(previewLineFragment(undefined)).toBe("");
+    expect(previewLineFragment("a.cc#L0")).toBe("");
+    expect(previewLineFragment("a.cc#L12#other")).toBe("");
+    expect(previewLineFragment("a.cc?name=:150")).toBe("");
+    expect(previewLineFragment("a.cc#L99999999999")).toBe("");
+  });
+
+  it("recognizes extensionless build files and line anchors without taking over routes or schemes", () => {
+    expect(localFileTarget("Dockerfile", cwd)).toBe("Dockerfile");
+    expect(localFileTarget("Dockerfile#L150", cwd)).toBe("Dockerfile");
+    expect(localFileTarget("Makefile:42", cwd)).toBe("Makefile");
+    expect(localFileTarget("run#L2", cwd)).toBe("run");
+    expect(localFileTarget("run#section", cwd)).toBeUndefined();
+    expect(localFileTarget("/docs#L2", cwd)).toBeUndefined();
+    expect(localFileTarget("tel:123", cwd)).toBeUndefined();
+    expect(localFileTarget("tel:123#L4", cwd)).toBeUndefined();
+    expect(localFileTarget("javascript:123", cwd)).toBeUndefined();
+    expect(localFileTarget("sample%3A150.ts", cwd)).toBe("sample:150.ts");
+  });
+
+  it("separates the file from source locations on all supported platforms", () => {
+    for (const [link, path] of [
+      ["a.cc:150", "a.cc"],
+      ["src/a.cc:150:8", "src/a.cc"],
+      ["/work/source%20file.cc#L150", "/work/source file.cc"],
+      ["C:\\work\\a.cc#L150", "C:/work/a.cc"],
+      ["file:///C:/work/a.cc:150", "C:/work/a.cc"],
+      ["file:///src/a.cc#L150", "/src/a.cc"],
+    ] as const) {
+      expect(localFileTarget(link, cwd)).toBe(path);
+      expect(previewLineFragment(link)).toBe("#L150");
+    }
+    expect(localFileTarget("src/a%3A150", cwd)).toBe("src/a:150");
+    expect(previewLineFragment("src/a%3A150")).toBe("");
+    expect(localFileTarget("https://example.com:443")).toBeUndefined();
   });
 });

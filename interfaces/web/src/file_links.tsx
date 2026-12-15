@@ -6,7 +6,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { t, useT } from "./i18n";
+import { getLocale, t, useT } from "./i18n";
 import { safeMarkdownLinkUrl } from "./markdown_security";
 
 type FileLinkContextValue = {
@@ -55,8 +55,15 @@ function decodedPath(path: string) {
   }
 }
 
+const BUILD_FILENAME = /^(?:Dockerfile|Containerfile|Makefile|GNUmakefile|Rakefile|Gemfile)$/i;
+const URL_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+
+// A literal colon suffix is a source position; an encoded colon belongs to
+// the filename. Never split the drive prefix or a URL authority (host:port).
+const SOURCE_POSITION = /:([1-9]\d{0,8})(?::[1-9]\d{0,8})?$/;
+
 function pathWithoutSuffix(path: string) {
-  return path.split(/[?#]/, 1)[0] ?? path;
+  return (path.split(/[?#]/, 1)[0] ?? path).replace(SOURCE_POSITION, "");
 }
 
 function looksLikeAbsoluteFile(path: string) {
@@ -82,12 +89,7 @@ export function localFileTarget(href: string | undefined, cwd?: string) {
       if (url.host && url.host !== "localhost" && url.host !== "127.0.0.1") {
         return undefined;
       }
-      let path: string;
-      try {
-        path = decodeURIComponent(url.pathname);
-      } catch {
-        path = url.pathname;
-      }
+      let path = decodedPath(pathWithoutSuffix(url.pathname));
       if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1);
       return path || undefined;
     } catch {
@@ -96,10 +98,11 @@ export function localFileTarget(href: string | undefined, cwd?: string) {
   }
 
   if (/^[A-Za-z]:[\\/]/.test(value)) {
-    return decodedPath(value.replace(/\\/g, "/"));
+    return decodedPath(pathWithoutSuffix(value).replace(/\\/g, "/"));
   }
 
-  const cleanValue = decodedPath(pathWithoutSuffix(value));
+  const rawPath = pathWithoutSuffix(value);
+  const cleanValue = decodedPath(rawPath);
   const base = normalizedCwd(cwd);
   if (cleanValue.startsWith("/")) {
     if (base && (cleanValue === base || cleanValue.startsWith(`${base}/`))) {
@@ -109,13 +112,31 @@ export function localFileTarget(href: string | undefined, cwd?: string) {
   }
 
   if (value.startsWith("#") || value.startsWith("//")) return undefined;
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)) return undefined;
+  if (URL_SCHEME.test(rawPath)) return undefined;
   if (!cleanValue) return undefined;
   if (value.startsWith("./") || value.startsWith("../")) return cleanValue;
-  if (cleanValue.includes("/") || filePathExtension(cleanValue) !== "") {
+  // A single relative name can be an extensionless script. A line anchor
+  // disambiguates it, but a colon alone could also introduce a URL scheme.
+  if (
+    cleanValue.includes("/") ||
+    filePathExtension(cleanValue) !== "" ||
+    BUILD_FILENAME.test(cleanValue) ||
+    (!URL_SCHEME.test(value) && previewLineFragment(value))
+  ) {
     return cleanValue;
   }
   return undefined;
+}
+
+// Only a positive, bounded line number can travel to the ticket URL. Never
+// forward the original URL's query, arbitrary fragment or workspace path.
+export function previewLineFragment(href: string | undefined): string {
+  const value = href?.trim() ?? "";
+  const hash = value.indexOf("#");
+  const position = hash >= 0
+    ? /^#L([1-9]\d{0,8})$/i.exec(value.slice(hash))
+    : SOURCE_POSITION.exec(value.split("?", 1)[0] ?? "");
+  return position ? `#L${position[1]}` : "";
 }
 
 function writePopupMessage(
@@ -127,14 +148,14 @@ function writePopupMessage(
     popup.document.title = title;
     const body = popup.document.body;
     body.replaceChildren();
-    body.style.cssText =
-      "margin:0;padding:32px;background:#111;color:#d8e0e5;font:14px/1.6 ui-sans-serif,system-ui,sans-serif";
+    const light = document.documentElement.dataset.theme === "light";
+    body.style.cssText = `margin:0;padding:32px;background:${light ? "#f4f7fa" : "#0c1117"};color:${light ? "#182531" : "#d8e0e5"};font:14px/1.6 ui-sans-serif,system-ui,sans-serif`;
     const heading = popup.document.createElement("h1");
     heading.textContent = title;
     heading.style.cssText = "font-size:18px;margin:0 0 8px";
     const detail = popup.document.createElement("p");
     detail.textContent = message;
-    detail.style.cssText = "margin:0;color:#9aabb3";
+    detail.style.cssText = "margin:0;opacity:.8";
     body.append(heading, detail);
   } catch {
     popup.close();
@@ -198,6 +219,7 @@ function LocalFileLink({
   targetPath,
   sessionId,
   token,
+  href,
   children,
   ...props
 }: MarkdownLinkProps & {
@@ -230,9 +252,19 @@ function LocalFileLink({
       if (!response.ok || !payload?.url) {
         throw new Error(payload?.error ?? "file_preview_link_failed");
       }
-      const previewUrl = new URL(payload.url, window.location.origin).toString();
-      if (popup) popup.location.replace(previewUrl);
-      else window.location.assign(previewUrl);
+      const preview = new URL(payload.url, window.location.origin);
+      const theme = document.documentElement.dataset.theme;
+      if (theme === "light" || theme === "dark") preview.searchParams.set("theme", theme);
+      preview.searchParams.set("lang", getLocale());
+      const fragment = previewLineFragment(href);
+      if (fragment) {
+        // The Host needs the number to select the right page of a long file;
+        // the browser handles scrolling within that page without scripts.
+        preview.searchParams.set("line", fragment.slice(2));
+        preview.hash = fragment;
+      }
+      if (popup) popup.location.replace(preview.href);
+      else window.location.assign(preview.href);
     } catch (error) {
       const message =
         error instanceof Error

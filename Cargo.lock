@@ -1804,12 +1804,14 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "syntect",
  "tar",
  "timem_http_websocket",
  "timem_session",
  "timem_shell",
  "tokio",
  "toml",
+ "two-face",
 ]
 
 [[package]]
@@ -2069,6 +2071,17 @@ dependencies = [
  "sha1",
  "thiserror 1.0.69",
  "utf-8",
+]
+
+[[package]]
+name = "two-face"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "384eda438ddf62e2c6f39a174452d952d9d9df5a8ad5ade22198609f8dcaf852"
+dependencies = [
+ "once_cell",
+ "serde",
+ "syntect",
 ]
 
 [[package]]

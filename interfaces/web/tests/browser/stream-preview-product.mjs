@@ -364,6 +364,56 @@ async function startBrowser(url) {
   }
 }
 
+// Check actual Markdown click -> ticket -> popup. Load that URL in the
+// controlled target as well so geometry and text selection can be inspected.
+async function verifyReader(browser) {
+  const clicked = await browser.call("Runtime.evaluate", {
+    expression: `document.querySelector('.turn-final-delivery .markdown-local-file-link').click()`,
+    userGesture: true,
+  });
+  assert(!clicked.exceptionDetails, "missing local file link in restored answer");
+  let popup;
+  await waitFor(async () => {
+    const {targetInfos} = await browser.call("Target.getTargets");
+    popup = targetInfos.find(t => t.type === "page" && t.url.includes("/api/file-preview/"));
+    return !!popup;
+  }, "reader did not open");
+  const url = new URL(popup.url);
+  assert(url.hash === "#L1350" && url.searchParams.get("line") === "1350", "reader lost line location");
+  assert(!url.searchParams.has("token") && !url.href.includes("reader.ts"), "reader leaked token or path");
+  await browser.call("Target.closeTarget", {targetId: popup.targetId});
+  await browser.call("Page.bringToFront");
+  for (const [theme, width] of [["dark", 1440], ["light", 390]]) {
+    url.searchParams.set("theme", theme);
+    await browser.call("Emulation.setDeviceMetricsOverride", {width, height: 820, deviceScaleFactor: 1, mobile: false});
+    await browser.call("Page.navigate", {url: url.href});
+    await waitFor(() => browser.evaluate(`document.documentElement.dataset.theme === '${theme}' && document.querySelector(':target')?.id === 'L1350' && document.querySelector('.viewer').scrollTop > 0`), "line jump failed on " + theme);
+    const info = await browser.evaluate(`(() => {
+      const row = document.querySelector(':target'), view = document.querySelector('.viewer');
+      const target = row.getBoundingClientRect(), bounds = view.getBoundingClientRect();
+      const selection = getSelection(), range = document.createRange();
+      range.setStartBefore(document.querySelector('#L1349 code'));
+      range.setEndAfter(document.querySelector('#L1352 code'));
+      selection.removeAllRanges(); selection.addRange(range);
+      const text = selection.toString(); selection.removeAllRanges();
+      const number = row.querySelector('a');
+      const before = number.getBoundingClientRect().left;
+      const wrapped = view.scrollWidth <= view.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth;
+      document.querySelector('#wrap').click(); view.scrollLeft = 160;
+      return {text, wrapped, sticky: view.scrollLeft > 0 && Math.abs(number.getBoundingClientRect().left - before) < 1,
+        context: target.top > bounds.top + 40 && target.bottom < bounds.bottom,
+        number: getComputedStyle(number, '::before').content,
+        inks: new Set([...row.querySelectorAll('code span')].map(s => getComputedStyle(s).color)).size,
+        marked: getComputedStyle(row).backgroundColor !== getComputedStyle(row.previousElementSibling).backgroundColor};
+    })()`);
+    assert(info.wrapped && info.sticky && info.context && info.marked && info.inks >= 3 && info.number.includes("1350"), `reader presentation: ${JSON.stringify(info)}`);
+    assert(info.text === '// Start here\nconst answer: string = "<value>"; // result\n\nexport default answer;', `reader selection: ${JSON.stringify(info.text)}`);
+    await browser.evaluate(`document.querySelector('#L1360 a').click()`);
+    assert(await browser.evaluate(`document.querySelector(':target')?.id === 'L1360'`), "line gutter navigation failed");
+  }
+  console.log("PASS actual file link: restored Markdown, ticket, TypeScript, deep line anchor, wrap, gutter and clean selection on desktop/mobile");
+}
+
 async function main() {
   const mem = await mkdtemp(join(tmpdir(), "timem-stream-product-"));
   // Every byte selector below must address this fixture, not an incidental
@@ -373,6 +423,17 @@ async function main() {
   await writeFile(join(mem, "Cargo.toml"), readFixture);
   const scenario = process.env.STREAM_PREVIEW_SCENARIO ?? "normal";
   const protocol = process.env.STREAM_PREVIEW_PROTOCOL ?? "xml";
+  const readerFixture = protocol === "native" && process.env.STREAM_UI_MODE !== "false" && scenario === "normal";
+  const summary = readerFixture ? "HTTP final\n\n[reader.ts:1350](reader.ts#L1350)" : "HTTP final";
+  if (readerFixture) {
+    const lines = Array.from({length: 1520}, (_, i) => `const value${i + 1}: number = ${i + 1};`);
+    lines[1348] = "// Start here";
+    lines[1349] = 'const answer: string = "<value>"; // result';
+    lines[1350] = "";
+    lines[1351] = "export default answer;";
+    lines[1352] = "// " + "wide".repeat(100);
+    await writeFile(join(mem, "reader.ts"), lines.join("\r\n"));
+  }
   const responses = process.env.STREAM_API_PROTOCOL === "openai-responses";
   const streamMode = process.env.STREAM_UI_MODE !== "false";
   assert(["xml", "json", "native"].includes(protocol), "unsupported preview protocol");
@@ -412,7 +473,7 @@ async function main() {
       } else {
         assert(body.includes("function_call_output") && body.includes("stream readfile acceptance fixture"), "tool result not returned to Responses input");
         await new Promise(resolve => { releaseFinal = resolve; });
-        output = [{type:"function_call",id:"fc_final",call_id:"call_final",name:"task_finished",arguments:JSON.stringify({summary:"HTTP final"})}];
+        output = [{type:"function_call",id:"fc_final",call_id:"call_final",name:"task_finished",arguments:JSON.stringify({summary})}];
       }
       res.end(`data: ${JSON.stringify({type:"response.completed",response:{status:"completed",model:"preview-test",output,usage:{input_tokens:100,output_tokens:20,total_tokens:120}}})}\n\n`);
       return;
@@ -425,7 +486,7 @@ async function main() {
         if (scenario === "normal" || scenario === "tools") await new Promise(resolve => { releaseFinal = resolve; });
         // Native turns must end via the task_finished tool call; plain text
         // deltas alone never terminate the turn.
-        res.write(`data: ${JSON.stringify({choices:[{delta:{tool_calls:[{index:0,id:"call_final",type:"function",function:{name:"task_finished",arguments:JSON.stringify({summary:"HTTP final"})}}]}}]})}\n\n`);
+        res.write(`data: ${JSON.stringify({choices:[{delta:{tool_calls:[{index:0,id:"call_final",type:"function",function:{name:"task_finished",arguments:JSON.stringify({summary})}}]}}]})}\n\n`);
       }
       res.end(responses ? `data: ${JSON.stringify({type:"response.completed",response:{status:"completed",model:"preview-test",output:[{type:"message",content:[{type:"output_text",text:fullText}]}],usage:{input_tokens:100,output_tokens:20,total_tokens:120}}})}\n\n` : "data: [DONE]\n\n"); return;
     }
@@ -668,6 +729,7 @@ async function main() {
     await waitFor(() => browser.evaluate(`!!document.querySelector('button.session[title="HTTP streaming acceptance"]')`), "session missing after final reload");
     await browser.evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]').click()`);
     await waitFor(() => browser.evaluate(`document.querySelector('.turn-final-delivery')?.textContent.includes('HTTP final')`), "final lost on reload");
+    if (readerFixture) await verifyReader(browser);
     console.log(`PASS actual Host + HTTP SSE + Chrome: api=${responses ? "responses" : "chat"} protocol=${protocol} scenario=${scenario}; browser submission, early preview, final persisted and restored on reload`);
   } catch(error) { console.error(logs); console.error("product process", {pid:child.pid, exitCode:child.exitCode, signalCode:child.signalCode}); console.error("requests",requests); console.error("received event types", received.map(e => e.type)); console.error("command acknowledgements", JSON.stringify(received.filter(e => e.type === "command_ack"))); console.error("action evidence", JSON.stringify(received.flatMap(raw => { const e=raw.type === "semantic_event" ? raw.event : raw; return e.event?.topic?.name === "core.action" ? [e.event.payload] : []; }))); console.error("host errors", JSON.stringify(received.filter(e => JSON.stringify(e).includes("host_error")))); if(browser)console.error(await browser.evaluate("document.body.innerText")); throw error; }
   finally {
