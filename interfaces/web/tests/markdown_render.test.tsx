@@ -174,6 +174,7 @@ Inline \\(2P\\) and \\(P_{\\text{decode,active}}\\).
     );
     expect(html).toContain('data-local-file="/home/alice/project/notes/a.md"');
     expect(html).toContain('class="markdown-local-file-link"');
+    expect(html).toContain(">local</a>");
     expect(html).toContain('href="/docs"');
     expect(html).not.toContain("file:///home/alice/project/notes/a.md");
   });
@@ -198,6 +199,7 @@ Inline \\(2P\\) and \\(P_{\\text{decode,active}}\\).
       ),
     );
     expect(html).toContain('class="markdown-local-file-link"');
+    expect(html).toContain(">notes</a>");
     expect(html).not.toContain("markdown-external-link");
   });
 });

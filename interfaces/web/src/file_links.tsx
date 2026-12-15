@@ -165,7 +165,11 @@ export function MarkdownLink({ href, children, ...props }: MarkdownLinkProps) {
   const localTarget = localFileTarget(href, context?.cwd);
   const sessionId = context?.sessionId?.trim();
   if (localTarget && sessionId) {
-    return <LocalFileLink {...props} href={href} targetPath={localTarget} sessionId={sessionId} token={context?.token} />;
+    return (
+      <LocalFileLink {...props} href={href} targetPath={localTarget} sessionId={sessionId} token={context?.token}>
+        {children}
+      </LocalFileLink>
+    );
   }
   const safeHref = safeMarkdownLinkUrl(href);
   const className = [
