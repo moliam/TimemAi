@@ -3,6 +3,13 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+const badge = count => `(() => {
+  const button = document.querySelector('.skills-button');
+  if (!button || button.disabled) return false;
+  const mark = button.querySelector('.header-count-badge');
+  return ${count} === 0 ? !mark : mark?.innerText === '${count}' && button.getAttribute('aria-label')?.includes('${count}');
+})()`;
+
 async function fixture(dir, name) {
   const folder = join(dir, name);
   await mkdir(folder, {recursive:true});
@@ -24,6 +31,7 @@ export async function setupSkills(browser, mem, waitFor) {
   await waitFor(() => evaluate(`!!document.querySelector('.skill-switch[aria-checked=true]:not(:disabled)')`), "enable skill");
   await evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
   await waitFor(() => evaluate(`!document.querySelector('.skill-panel')`), "close skill view");
+  await waitFor(() => evaluate(badge(1)), "enabled count after closing the panel");
 }
 
 export async function verifySkills(browser, mem, waitFor, socket, requests, recipient) {
@@ -53,12 +61,14 @@ export async function verifySkills(browser, mem, waitFor, socket, requests, reci
   }
   assert.ok(requests.some(body => body.includes("Find the fixture-search manual")));
   const {evaluate, call} = browser;
+  await waitFor(() => evaluate(badge(1)), "enabled count restored on reload without opening the catalog");
   const custom = join(mem, "custom skills");
   await fixture(custom, "fixture-check");
   socket.send(JSON.stringify({type:"session_create", command_id:"skills-create", display_name:"Skills sender", workspace_dir:mem}));
   await waitFor(() => evaluate(`!!document.querySelector('button.session[title="Skills sender"]')`), "sender missing");
   await evaluate(`document.querySelector('button.session[title="Skills sender"]').click()`);
   await waitFor(() => evaluate(`!!document.querySelector('.skills-button:not(:disabled)')`), "skills button");
+  await waitFor(() => evaluate(badge(0)), "a new session must not inherit the previous badge");
   await evaluate(`document.querySelector('.skills-button').click()`);
   await waitFor(() => evaluate(`!!document.querySelector('.skill-switch[aria-checked=false]:not(:disabled)')`), "session isolation");
   await evaluate(`(() => {const e=document.querySelector('.skill-panel form input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(custom)}); e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
@@ -86,8 +96,19 @@ export async function verifySkills(browser, mem, waitFor, socket, requests, reci
   await evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
   await call("Emulation.clearDeviceMetricsOverride");
   await evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]').click()`);
+  await waitFor(() => evaluate(badge(2)), "recipient badge includes existing and shared skills before opening");
   await evaluate(`document.querySelector('.skills-button').click()`);
   await waitFor(() => evaluate(`document.querySelectorAll('.skill-switch[aria-checked=true]').length === 2`), "merge must retain recipient choices");
   await evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
-  console.log("PASS skills: scan, source, resident HTTP request, custom folder, target question, merge, mobile");
+  // Another connection changes the selected session while its catalog is closed.
+  socket.send(JSON.stringify({type:"skills", command_id:"skills-forget", session_id:recipient,
+    action:{op:"forget",name:"fixture-check"}}));
+  await waitFor(() => evaluate(badge(1)), "closed count follows remote changes");
+  await evaluate(`document.querySelector('.skills-button').click()`);
+  await waitFor(() => evaluate(`!!document.querySelector('.skill-switch[aria-checked=true]:not(:disabled)')`), "last skill available");
+  await evaluate(`document.querySelector('.skill-switch[aria-checked=true]').click()`);
+  await waitFor(() => evaluate(`!document.querySelector('.skill-switch[aria-checked=true]') && !!document.querySelector('.skill-switch:not(:disabled)')`), "last skill disabled");
+  await evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
+  await waitFor(() => evaluate(badge(0)), "no zero badge after disabling the last skill");
+  console.log("PASS skills: scan, source, resident HTTP request, custom folder, target question, merge, mobile, badge across reload, sessions and remote updates");
 }

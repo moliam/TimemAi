@@ -1755,6 +1755,7 @@ struct WebSnapshot {
 struct ServerInfo {
     version: String,
     protocol_version: u8,
+    supports_skill_count: bool,
     port: u16,
     bind_host: String,
     public_access: bool,
@@ -2492,6 +2493,7 @@ impl ClientCommand {
             self,
             Self::Skills {
                 action: SkillAction::Content { .. }
+                    | SkillAction::EnabledCount
                     | SkillAction::Scan
                     | SkillAction::Targets { .. },
                 ..
@@ -20831,6 +20833,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
         server: ServerInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: 1,
+            supports_skill_count: true,
             port,
             bind_host: web_bind_host(state.public_access).to_string(),
             public_access: state.public_access,

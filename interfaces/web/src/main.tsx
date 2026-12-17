@@ -1,6 +1,5 @@
 import { useThrottledValue } from "./use_throttled_value";
-import { SkillPanel, type SkillListener } from "./skill_panel";
-import { PackageOpen } from "lucide-react";
+import { SkillButton, type SkillListener } from "./skill_panel";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon } from "./tool_invocation";
 import { EMPTY_TURN_EDITS_SUMMARY, FileEditsChip, FileEditsPanel, TurnEditsSummaryBox, turnFileChangesSummary } from "./file_edits_view";
@@ -849,7 +848,7 @@ function TimemApp() {
   const memorySettingsOpenRef = useRef(false);
   memorySettingsOpenRef.current =
     showAppearance && settingsSection === "memory";
-  const [skillSession, setSkillSession] = useState<string | null>(null);
+  const [skillBaseline, setSkillBaseline] = useState(0);
   const skillListener = useRef<SkillListener | null>(null);
   const [showMcp, setShowMcp] = useState(false);
   const [mcpPanelAnchorRight, setMcpPanelAnchorRight] = useState<number | null>(null);
@@ -1411,6 +1410,11 @@ function TimemApp() {
     [snapshotReady],
   );
 
+  const sendSkillCommand = useCallback((command: Extract<ClientCommand, { type: "skills" }>, id: string) => {
+    if (!sendCommand(command, id)) return undefined;
+    return () => { sentCommandsRef.current.delete(id); };
+  }, [sendCommand]);
+
   const sendCommandRef = useRef(sendCommand);
   sendCommandRef.current = sendCommand;
 
@@ -1954,7 +1958,7 @@ function TimemApp() {
   );
 
   const clearAllPendingCommands = useCallback(() => {
-    setSkillSession(null);
+    setSkillBaseline(value => value + 1);
     interruptEndpointShare();
     creatingSessionRef.current = false;
     cancellingSessionIds.current.clear();
@@ -5763,26 +5767,21 @@ function TimemApp() {
                   </span>
                 </button>
               )}
-              <button
-                type="button"
-                className="icon-button skills-button"
-                title={t("skills.title")}
-                aria-label={t("skills.title")}
-                aria-haspopup="dialog"
-                aria-expanded={!!skillSession && skillSession === activeSession?.session_id}
-                disabled={!activeSession || sessionWorkLocked}
-                onClick={() => {
+              <SkillButton
+                key={`${skillBaseline}:${sessionWorkLocked}:${activeSessionKey}:${activeSession?.current_dir}`}
+                sessionId={sessionWorkLocked ? "" : activeSessionKey}
+                supportsCount={server?.supports_skill_count === true}
+                send={sendSkillCommand}
+                listener={skillListener}
+                onOpen={() => {
                   setShowAppearance(false);
                   setShowRuntime(false);
                   setShowMcp(false);
                   setShowToolRepo(false);
                   if (showMailbox) closeMailboxPanel();
                   if (showTimers) closeTimersPanel();
-                  setSkillSession(activeSession?.session_id ?? null);
                 }}
-              >
-                <PackageOpen size={18} />
-              </button>
+              />
               <button
                 type="button"
                 ref={mcpButtonRef}
@@ -5805,7 +5804,7 @@ function TimemApp() {
                 </span>
                 {connectedMcpCount > 0 && (
                   <span
-                    className="mcp-count mcp-count-connected"
+                    className="header-count-badge mcp-count mcp-count-connected"
                     aria-hidden="true"
                   >
                     {connectedMcpCount}
@@ -5971,15 +5970,6 @@ function TimemApp() {
               onSaveMailboxCapacity={saveMemMailboxCapacity}
               onSaveFavoriteCapacity={saveMemFavoriteCapacity}
               onSwitchMemory={switchMemWorkspace}
-            />
-          )}
-          {activeSession && !sessionWorkLocked && skillSession === activeSession.session_id && (
-            <SkillPanel
-              key={`${skillSession}:${activeSession.current_dir}`}
-              sessionId={skillSession}
-              send={sendCommand}
-              listener={skillListener}
-              onClose={() => setSkillSession(null)}
             />
           )}
           {showMcp && (

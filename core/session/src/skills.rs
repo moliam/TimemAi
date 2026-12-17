@@ -15,6 +15,11 @@ pub fn execute(
     let cwd = cwd_for(session_id)?;
     let library = store.skill_library(session_id, home.clone())?;
     match action {
+        SkillAction::EnabledCount => {
+            return Ok(SkillResult::EnabledCount {
+                count: library.enabled_count(&cwd)?,
+            })
+        }
         SkillAction::Scan => {
             return Ok(SkillResult::Catalog {
                 catalog: library.catalog(&cwd)?,

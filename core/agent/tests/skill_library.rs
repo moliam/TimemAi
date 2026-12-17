@@ -37,14 +37,17 @@ impl Drop for Fixture {
 }
 
 fn enabled(lib: &SkillLibrary, cwd: &Path) -> Vec<String> {
-    lib.catalog(cwd)
+    let names: Vec<_> = lib
+        .catalog(cwd)
         .unwrap()
         .directories
         .into_iter()
         .flat_map(|d| d.entries)
         .filter(|e| e.enabled)
         .map(|e| e.name)
-        .collect()
+        .collect();
+    assert_eq!(lib.enabled_count(cwd).unwrap(), names.len());
+    names
 }
 
 #[test]
@@ -76,6 +79,7 @@ fn skill_defaults_require_review_and_reject_stale_or_unscanned_content() {
     assert!(lib.toggle(&cwd, "../SKILL.md", true).is_err());
     lib.toggle(&cwd, &first.id, true).unwrap();
     assert_eq!(enabled(&f.library("a"), &cwd), ["review_notes"]);
+    assert_eq!(lib.enabled_count(&f.0).unwrap(), 0, "different project");
     assert!(enabled(&f.library("b"), &cwd).is_empty());
     let alt = &catalog.directories[1].entries[0];
     lib.toggle(&cwd, &alt.id, true).unwrap();

@@ -681,6 +681,7 @@ export type Snapshot = {
   server: {
     version: string;
     protocol_version: number;
+    supports_skill_count?: boolean;
     port: number;
     bind_host: string;
     public_access: boolean;
@@ -725,6 +726,7 @@ export type Snapshot = {
 };
 
 export type SkillAction =
+  | { op: "enabled_count" }
   | { op: "scan" }
   | { op: "content"; id: string }
   | { op: "add_directory" | "remove_directory"; path: string }
@@ -742,6 +744,7 @@ export type SkillDirectory = {
 };
 export type SkillCatalog = { directories: SkillDirectory[]; inactive: string[]; disabled: string[] };
 export type SkillResult =
+  | { kind: "enabled_count"; count: number }
   | { kind: "catalog"; catalog: SkillCatalog }
   | { kind: "content"; path: string; text: string }
   | { kind: "targets"; offset: number; total: number;

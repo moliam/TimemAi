@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SkillAction {
+    EnabledCount,
     Scan,
     Content { id: String },
     AddDirectory { path: String },
@@ -68,6 +69,9 @@ pub struct SkillMerge {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SkillResult {
+    EnabledCount {
+        count: usize,
+    },
     Catalog {
         catalog: SkillCatalog,
     },

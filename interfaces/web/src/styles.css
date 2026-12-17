@@ -377,8 +377,12 @@ button:disabled { cursor: not-allowed; }
 .mcp-button.enabled { border-color: transparent; background: #174b78; color: #e8f5ff; box-shadow: inset 0 0 0 1px #79b8ec1f, 0 1px 3px #0003; }
 .mcp-button.enabled:hover { border-color: transparent; background: #1c5a8d; color: #fff; }
 .mcp-button.enabled.selected { border-color: transparent; background: #23689f; box-shadow: inset 0 0 0 1px #b8dcf733, 0 0 0 2px #3988c326; }
-.mcp-count { position: absolute; z-index: 2; min-width: 15px; height: 15px; display: grid; place-items: center; border: 2px solid #0c1117; border-radius: 999px; padding: 0 3px; color: #fff; font-size: 8px; font-weight: 800; line-height: 1; box-shadow: 0 2px 5px #0007; }
-.mcp-count-connected { top: -6px; right: -7px; background: #3487e8; }
+.header-count-badge {
+  position: absolute; z-index: 2; top: -9px; right: -5px; pointer-events: none;
+  display: grid; place-items: center; min-width: 16px; height: 16px; padding: 0 2px;
+  border: 2px solid #212121; border-radius: 999px; background: #2563eb; color: #fff;
+  font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1;
+}
 .mcp-failure-indicator { position: absolute; z-index: 3; right: 2px; bottom: 2px; width: 10px; height: 10px; display: grid; place-items: center; color: #f2bd4b; filter: drop-shadow(0 1px 1px #000b); pointer-events: none; }
 .mcp-failure-indicator svg { width: 9px; height: 9px; stroke-width: 2.25; }
 .mcp-button.has-failures:not(.enabled) { color: #c69a46; }
@@ -519,7 +523,7 @@ button:disabled { cursor: not-allowed; }
 :root[data-theme="light"] .mcp-server-main strong,
 :root[data-theme="light"] .mcp-empty strong { color: #26343a; }
 :root[data-theme="light"] .mcp-empty { color: #71838c; }
-:root[data-theme="light"] .mcp-count { border-color: #fff; }
+:root[data-theme="light"] .header-count-badge { border-color: #fff; }
 :root[data-theme="light"] .mcp-failure-indicator { color: #a96f00; filter: drop-shadow(0 1px 0 #fff); }
 :root[data-theme="light"] .mcp-server-actions button:hover { background: #edf3f5; color: #26343a; }
 :root[data-theme="light"] .mcp-add { border-color: #a9c4c5; background: #f4faf9; color: #39796e; }

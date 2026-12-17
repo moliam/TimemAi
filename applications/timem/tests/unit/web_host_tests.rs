@@ -29037,6 +29037,18 @@ fn skill_commands_limit_targets_to_this_mem_and_send_private_results_only_to_req
         turn.user_entries.push(automatic);
     }
     let mut events = state.events.subscribe();
+    let count = ClientCommand::Skills {
+        session_id: "session_a".into(),
+        action: SkillAction::EnabledCount,
+    };
+    assert!(count.result_is_direct() && count.result_is_sensitive());
+    assert!(matches!(
+        handle_command_with_id(&state, TEST_PORT, Some("count"), count).unwrap(),
+        Some(WireEvent::SkillResult {
+            session_id, request_id, result: SkillResult::EnabledCount { count: 0 }
+        }) if session_id == "session_a" && request_id == "count"
+    ));
+    assert!(events.try_recv().is_err());
     let command = ClientCommand::Skills {
         session_id: "session_a".into(),
         action: SkillAction::Targets { offset: 0 },

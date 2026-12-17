@@ -109,6 +109,7 @@ const makeSnapshot = (session, resourceCaps = fullResourceCaps) => ({
   server: {
     version: "ui-acceptance", protocol_version: 1, port: 0,
     bind_host: "127.0.0.1", public_access: false, debug_mode: false,
+    supports_skill_count: true,
     performance_trace: false,
     mem: {
       space: "ui-test", data_dir: "/tmp", space_dir: "/tmp/timem-ui-test",
@@ -236,6 +237,7 @@ function withChain(session, ids) {
 async function startHost(session) {
   let authoritative = session;
   let authoritativeCaps = fullResourceCaps;
+  let enabledSkills = 1;
   const commands = [];
   const peers = new Set();
   const mime = {
@@ -270,7 +272,10 @@ async function startHost(session) {
         peer.send({ type: "command_ack", command_id: command.command_id, status: "accepted" });
         peer.send({ type: "command_ack", command_id: command.command_id, status: "committed" });
       }
-      if (command.type === "skills" && command.action.op === "scan") {
+      if (command.type === "skills" && command.action.op === "enabled_count") {
+        peer.send({ type: "skill_result", session_id: command.session_id, request_id: command.command_id,
+          result: { kind: "enabled_count", count: enabledSkills } });
+      } else if (command.type === "skills" && command.action.op === "scan") {
         const entries = ["first", "second"].map(name => ({
           name, id: name, description: "Fixture", path: `/work/${name}/SKILL.md`, enabled: name === "first",
         }));
@@ -356,6 +361,7 @@ async function startHost(session) {
     url: `http://127.0.0.1:${server.address().port}/`,
     commands,
     setSession(next) { authoritative = next; broadcastHello(); },
+    setEnabledSkills(count) { enabledSkills = count; broadcastHello(); },
     setResourceCaps(next) { authoritativeCaps = next; broadcastHello(); },
     close() { return new Promise((settle) => server.close(settle)); },
   };
@@ -673,6 +679,14 @@ async function main() {
     // Header elements must share one vertical center line at every responsive
     // width and in both themes: the endpoint/model pill, the insights chip,
     // the context-actions divider band, and the right-side icon actions.
+    const waitForBadge = count => waitFor(() => browser.evaluate(
+      `document.querySelector('.skills-button .header-count-badge')?.textContent === '${count}'`), `Skill count ${count}`);
+    await waitForBadge(1);
+    const single = await browser.evaluate(`document.querySelector('.skills-button .header-count-badge').getBoundingClientRect().toJSON()`);
+    assert(Math.abs(single.width - single.height) <= 1, "single-digit badge stays round");
+    host.setEnabledSkills(12);
+    await waitForBadge(12);
+    assert(!host.commands.some(c => c.type === 'skills' && c.action.op === 'scan'), "header does not open or scan the catalog");
     const headerCenterSnapshot = () => browser.evaluate(`(() => {
       const rect = (element) => {
         if (!element) return null;
@@ -685,6 +699,9 @@ async function main() {
       const contextVisible = !!contextActions && contextActions.getBoundingClientRect().height > 0;
       return {
         header: rect(document.querySelector('.chat-header')),
+        badge: document.querySelector('.skills-button .header-count-badge').getBoundingClientRect().toJSON(),
+        mcpBadge: document.querySelector('.mcp-button .header-count-badge').getBoundingClientRect().toJSON(),
+        nextIcon: document.querySelector('.mcp-button').getBoundingClientRect().left,
         cluster: rect(document.querySelector('.header-session-cluster')),
         pill: rect(document.querySelector('.header-model-control')),
         contextActions: contextVisible ? rect(contextActions) : null,
@@ -696,12 +713,16 @@ async function main() {
     const headerCentersFor = (snapshot) => ['cluster', 'pill', 'contextActions', 'insightsChip', 'actions', 'actionButton']
       .map((key) => snapshot[key]?.center)
       .filter((center) => typeof center === 'number');
-    for (const [width, theme] of [[1440, 'dark'], [1200, 'dark'], [1051, 'dark'], [1050, 'dark'], [900, 'dark'], [720, 'dark'], [390, 'dark'], [1440, 'light']]) {
+    for (const [width, theme] of [[1440, 'dark'], [1200, 'dark'], [1051, 'dark'], [1050, 'dark'], [900, 'dark'], [720, 'dark'], [390, 'dark'], [320, 'light'], [1440, 'light']]) {
       await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
       await browser.evaluate(`document.documentElement.dataset.theme = '${theme}'`);
       await browser.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
       await sleep(80);
       const snapshot = await headerCenterSnapshot();
+      const { badge, mcpBadge, nextIcon } = snapshot;
+      assert(badge.top >= 0 && badge.right <= nextIcon && badge.width > single.width &&
+        Math.abs(badge.top - mcpBadge.top) <= 1 && badge.height === mcpBadge.height,
+        `two-digit badge aligns with MCP and fits at ${width}px/${theme}: ${JSON.stringify(snapshot)}`);
       const centers = headerCentersFor(snapshot);
       assert(centers.length >= 4, `header alignment targets present at ${width}px/${theme}: ${JSON.stringify(snapshot)}`);
       assert(
@@ -715,6 +736,9 @@ async function main() {
     }
     await browser.call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await browser.evaluate(`document.documentElement.dataset.theme = 'dark'`);
+
+    host.setEnabledSkills(1);
+    await waitForBadge(1);
 
     // Header model/context cluster: collapsed it shows the current model name,
     // reasoning strength and the context donut in that fixed order; expanding it

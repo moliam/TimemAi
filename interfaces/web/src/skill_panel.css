@@ -1,4 +1,4 @@
-.skills-button { flex: none; width: 30px; height: 30px; }
+.header-actions .skills-button { position: relative; flex: none; width: 30px; height: 30px; padding: 0; overflow: visible; }
 .skill-panel {
   --sk-bg: #202225; --sk-card: #292c30; --sk-ink: #f0f2f3;
   --sk-muted: #acb4bf; --sk-line: #3c4148; --sk-accent: #89dbc5;
