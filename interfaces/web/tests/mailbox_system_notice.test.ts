@@ -7,10 +7,32 @@ const styles = readFileSync(
   "utf8",
 );
 
+describe("work stream supplement echo", () => {
+  const protocol = readFileSync(new URL("../src/protocol.ts", import.meta.url), "utf8");
+
+  it("carries the full user entry so attachments, roles and mailbox/timer heads render like the user frame", () => {
+    // The work-stream echo used to receive only `detail: entry.text`, which
+    // rendered a bare one-line version (or nothing for attachments/mail).
+    expect(protocol).toContain("userEntry?: WebTurnUserEntry;");
+    expect(main).toContain("userEntry: entry,");
+    // Both surfaces must share one body renderer so they cannot drift apart.
+    const uses = main.match(/<UserEntryContent entry=\{/g) ?? [];
+    expect(uses.length).toBeGreaterThanOrEqual(2);
+    expect(main).toContain("function UserEntryContent(");
+  });
+
+  it("keeps the user-font treatment on the supplement echo", () => {
+    expect(main).not.toContain('turn-work-item thinking user-supplement');
+    expect(styles).toMatch(
+      /\.turn-work-item\.user-supplement \{[^}]*font-family: var\(--user-other-font\)/,
+    );
+  });
+});
+
 describe("mailbox system notices", () => {
   it("treats mailbox status entries as machine-injected system entries", () => {
     expect(main).toContain('entry.kind === "mailbox_status"');
-    expect(main).toContain("const isSystemTriggeredEntry");
+    expect(main).toContain("function isSystemTriggeredEntry");
     expect(main).toContain("system-triggered");
     expect(main).toContain("systemOnlyFrame");
   });

@@ -1569,8 +1569,14 @@ button:disabled { cursor: not-allowed; }
    keeps the user's font, size and line height instead of the agent's. */
 .turn-work-item.user-supplement { align-items: baseline; color: #b8c2cc; font-family: var(--user-other-font), var(--user-chinese-font), sans-serif; font-weight: var(--user-font-weight); font-size: var(--content-size); line-height: 1.58; }
 .turn-work-item.user-supplement .activity-mark { width: 16px; height: auto; color: inherit; font-size: 13px; line-height: 1.5; }
-.user-supplement-line { min-width: 0; display: flex; gap: 6px; align-items: baseline; overflow-wrap: anywhere; }
+/* The supplement echo now renders the same header/body/roles/attachments as
+   the user frame, so it stacks vertically like that frame instead of laying
+   its children out on one baseline row. */
+.user-supplement-line { min-width: 0; display: flex; flex-direction: column; gap: 5px; overflow-wrap: anywhere; }
 .user-supplement-line .user-plain-text { min-width: 0; }
+.user-supplement-line > span { display: inline-block; margin: 0; color: #91c5ce; font-size: 11px; font-weight: 750; }
+.user-supplement-line .timer-entry-head, .user-supplement-line .mailbox-entry-head { margin: 0; }
+.user-supplement-line .turn-entry-roles, .user-supplement-line .turn-entry-attachments { margin-top: 2px; padding-top: 0; border-top: 0; }
 .turn-work-item.thinking, .turn-work-item.thinking .message-content { font-size: max(14px, var(--content-size)); }
 .tool-activity b, .tool-activity-status, .tool-activity-duration { line-height: 1.35; }
 .tool-activity-status, .tool-activity-duration { font-size: 11px; }
@@ -6106,7 +6112,7 @@ body.workspace-modal-open .app-shell { user-select: none; }
   max-width: 100%;
   box-sizing: border-box;
 }
-.turn-stream-tools .user-supplement-line { flex-wrap: wrap; }
+.turn-stream-tools .user-supplement-line { flex-wrap: wrap; row-gap: 5px; }
 .turn-stream-tools .user-supplement-line .user-plain-text { color: inherit; }
 
 /* Count feedback stays local; it does not change the tool archive layout. */

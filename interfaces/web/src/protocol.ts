@@ -474,6 +474,9 @@ export type BashRepeatPresentation = {
 export type Activity = {
   id: string;
   sessionId: string;
+  /** For `user_supplement`: the full user entry (text, attachments, roles)
+   * so the work stream renders the same header/body as the user frame. */
+  userEntry?: WebTurnUserEntry;
   tone: "thinking" | "action" | "notice" | "warning" | "error";
   title: string;
   detail?: string;

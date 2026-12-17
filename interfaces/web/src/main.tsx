@@ -180,6 +180,7 @@ import {
   VersionedTurnProjection,
   WebTurn,
   WebTurnEvent,
+  WebTurnUserEntry,
   WireEvent,
   WorkerRole,
   WorkerRoleGroup,
@@ -13668,6 +13669,7 @@ const TurnInteraction = memo(function TurnInteraction({
             kind: "user_supplement" as const,
             title: "",
             detail: entry.text,
+            userEntry: entry,
             createdAt: entry.created_at_ms,
             timelineSeq: entry.timeline_seq,
           },
@@ -13937,14 +13939,6 @@ const TurnInteraction = memo(function TurnInteraction({
   const visibleUserEntries = turn.user_entries.filter(
     (entry) => entry.kind !== "approval" && entry.kind !== "resume_directly",
   );
-  // Machine-injected entries share the system notice treatment: mailbox
-  // delivery/status (structured kind) and legacy [mailbox] history, plus timers.
-  const isSystemTriggeredEntry = (entry: (typeof turn.user_entries)[number]) =>
-    entry.kind === "mailbox" ||
-    entry.kind === "mailbox_status" ||
-    entry.kind === "timer" ||
-    entry.kind === "resource_observation" ||
-    entry.text.startsWith("[mailbox] ");
   const systemOnlyFrame =
     visibleUserEntries.length > 0 &&
     visibleUserEntries.every(isSystemTriggeredEntry);
@@ -13971,22 +13965,9 @@ const TurnInteraction = memo(function TurnInteraction({
                 // "mailbox" carries delivered mail, "mailbox_status" carries
                 // read/timeout/discarded/failed notices; legacy history only
                 // has the [mailbox] prefix, so keep it as a fallback.
-                const isMailboxEntry =
-                  entry.kind === "mailbox" ||
-                  entry.kind === "mailbox_status" ||
-                  entry.text.startsWith("[mailbox] ");
-                const isSystemTriggered = isSystemTriggeredEntry(entry);
-                const mailboxText = isMailboxEntry
-                  ? entry.text.replace(/^\[mailbox\]\s*/, "")
-                  : null;
-                // Delivered mail splits into "<sender> 发来 mail:" meta and the
-                // bare body; receipt/status notices keep the whole line as meta.
-                const mailboxParts = isMailboxEntry
-                  ? parseMailboxEntryText(entry.text)
-                  : null;
                 return (
                 <div
-                  className={`turn-user-entry ${isMailboxEntry ? "mailbox" : entry.kind}${isSystemTriggered ? " system-triggered" : ""}`}
+                  className={`turn-user-entry ${entry.kind === "mailbox" || entry.kind === "mailbox_status" || entry.text.startsWith("[mailbox] ") ? "mailbox" : entry.kind}${isSystemTriggeredEntry(entry) ? " system-triggered" : ""}`}
                   key={`${entry.created_at_ms}-${roleIndex}`}
                 >
                   <button
@@ -14007,78 +13988,7 @@ const TurnInteraction = memo(function TurnInteraction({
                   >
                     <Trash2 size={13} />
                   </button>
-                  {entry.kind === "supplement" && !isMailboxEntry && (
-                    <span>{t("composer.supplementTag")}</span>
-                  )}
-                  {timerParts && (
-                    <div className="timer-entry-head">
-                      <span className="timer-entry-badge" aria-hidden="true">
-                        <AlarmClock size={11} />
-                      </span>
-                      <span>
-                        {timerParts.name ? t("timer.headPrefix") : t("timer.timerTag")}
-                      </span>
-                      {timerParts.name && <b className="timer-entry-name">{timerParts.name}</b>}
-                      <span>{t("timer.triggerTag")}</span>
-                    </div>
-                  )}
-                  {isMailboxEntry && (
-                    <div className="mailbox-entry-head">
-                      <span className="mailbox-entry-badge" aria-hidden="true">
-                        <Mail size={11} />
-                      </span>
-                      {mailboxParts ? (
-                        <span>{t("mailbox.mailFrom", { sender: mailboxParts.sender })}</span>
-                      ) : (
-                        <span>{mailboxText}</span>
-                      )}
-                    </div>
-                  )}
-                  {isSystemTriggered ? (
-                    mailboxParts ? (
-                      mailboxParts.body.length > 0 && (
-                        <CollapsibleSystemEntryText text={mailboxParts.body} />
-                      )
-                    ) : timerParts && timerParts.prompt.length > 0 ? (
-                      <CollapsibleSystemEntryText text={timerParts.prompt} />
-                    ) : null
-                  ) : (
-                    <UserText
-                      text={timerParts ? timerParts.prompt : (mailboxText ?? entry.text)}
-                    />
-                  )}
-                  {(
-                    entry.worker_roles ??
-                    (entry.worker_role ? [entry.worker_role] : [])
-                  ).length > 0 && (
-                    <div
-                      className="turn-entry-roles"
-                      aria-label={t("roles.appliedAria", { names: (entry.worker_roles ?? (entry.worker_role ? [entry.worker_role] : [])).map((role) => role.name).join("、") })}
-                    >
-                      <BriefcaseBusiness size={12} />
-                      <span>Role</span>
-                      {(
-                        entry.worker_roles ??
-                        (entry.worker_role ? [entry.worker_role] : [])
-                      ).map((role) => (
-                        <b key={role.id} title={role.description}>
-                          {role.name}
-                        </b>
-                      ))}
-                    </div>
-                  )}
-                  {!!entry.attachments?.length && (
-                    <div className="turn-entry-attachments">
-                      {entry.attachments.map((attachment) => (
-                        <span key={attachment.id} title={attachment.path}>
-                          <Paperclip size={13} />
-                          <i aria-hidden="true">:</i>
-                          <b>{attachment.name}</b>
-                          <small>{formatBytes(attachment.bytes)}</small>
-                        </span>
-                      ))}
-                    </div>
-                  )}
+                  <UserEntryContent entry={entry} />
                   <time
                     className="turn-entry-time"
                     dateTime={new Date(entry.created_at_ms).toISOString()}
@@ -16602,7 +16512,11 @@ function ActivityView({ activity, enterPulse = false }: { activity: Activity; en
           <User size={13} strokeWidth={1.8} />
         </span>
         <div className="user-supplement-line">
-          {activity.detail && <UserText text={activity.detail} />}
+          {activity.userEntry ? (
+            <UserEntryContent entry={activity.userEntry} />
+          ) : (
+            activity.detail && <UserText text={activity.detail} />
+          )}
         </div>
       </div>
     );
@@ -22282,6 +22196,101 @@ function RuntimeUnavailableDialog({
         )}
       </section>
     </div>
+  );
+}
+
+// Machine-injected entries share the system notice treatment: mailbox
+// delivery/status (structured kind) and legacy [mailbox] history, plus timers.
+function isSystemTriggeredEntry(entry: WebTurnUserEntry) {
+  return (
+    entry.kind === "mailbox" ||
+    entry.kind === "mailbox_status" ||
+    entry.kind === "timer" ||
+    entry.kind === "resource_observation" ||
+    entry.text.startsWith("[mailbox] ")
+  );
+}
+
+/** Shared body for a user entry: supplement tag, mailbox/timer header, text,
+ * roles and attachments. Used by both the user frame above the work stream
+ * and the supplement echo inside the work stream so they never drift apart. */
+function UserEntryContent({ entry }: { entry: WebTurnUserEntry }) {
+  const isMailboxEntry =
+    entry.kind === "mailbox" ||
+    entry.kind === "mailbox_status" ||
+    entry.text.startsWith("[mailbox] ");
+  const isSystemTriggered = isSystemTriggeredEntry(entry);
+  const mailboxText = isMailboxEntry ? entry.text.replace(/^\[mailbox\]\s*/, "") : null;
+  // Delivered mail splits into "<sender> 发来 mail:" meta and the bare body;
+  // receipt/status notices keep the whole line as meta.
+  const mailboxParts = isMailboxEntry ? parseMailboxEntryText(entry.text) : null;
+  const timerParts = parseTimerEntryText(entry.text);
+  const roles = entry.worker_roles ?? (entry.worker_role ? [entry.worker_role] : []);
+  return (
+    <>
+      {entry.kind === "supplement" && !isMailboxEntry && (
+        <span>{t("composer.supplementTag")}</span>
+      )}
+      {timerParts && (
+        <div className="timer-entry-head">
+          <span className="timer-entry-badge" aria-hidden="true">
+            <AlarmClock size={11} />
+          </span>
+          <span>{timerParts.name ? t("timer.headPrefix") : t("timer.timerTag")}</span>
+          {timerParts.name && <b className="timer-entry-name">{timerParts.name}</b>}
+          <span>{t("timer.triggerTag")}</span>
+        </div>
+      )}
+      {isMailboxEntry && (
+        <div className="mailbox-entry-head">
+          <span className="mailbox-entry-badge" aria-hidden="true">
+            <Mail size={11} />
+          </span>
+          {mailboxParts ? (
+            <span>{t("mailbox.mailFrom", { sender: mailboxParts.sender })}</span>
+          ) : (
+            <span>{mailboxText}</span>
+          )}
+        </div>
+      )}
+      {isSystemTriggered ? (
+        mailboxParts ? (
+          mailboxParts.body.length > 0 && (
+            <CollapsibleSystemEntryText text={mailboxParts.body} />
+          )
+        ) : timerParts && timerParts.prompt.length > 0 ? (
+          <CollapsibleSystemEntryText text={timerParts.prompt} />
+        ) : null
+      ) : (
+        <UserText text={timerParts ? timerParts.prompt : (mailboxText ?? entry.text)} />
+      )}
+      {roles.length > 0 && (
+        <div
+          className="turn-entry-roles"
+          aria-label={t("roles.appliedAria", { names: roles.map((role) => role.name).join("、") })}
+        >
+          <BriefcaseBusiness size={12} />
+          <span>Role</span>
+          {roles.map((role) => (
+            <b key={role.id} title={role.description}>
+              {role.name}
+            </b>
+          ))}
+        </div>
+      )}
+      {!!entry.attachments?.length && (
+        <div className="turn-entry-attachments">
+          {entry.attachments.map((attachment) => (
+            <span key={attachment.id} title={attachment.path}>
+              <Paperclip size={13} />
+              <i aria-hidden="true">:</i>
+              <b>{attachment.name}</b>
+              <small>{formatBytes(attachment.bytes)}</small>
+            </span>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
