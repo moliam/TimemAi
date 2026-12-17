@@ -319,6 +319,110 @@ button:disabled { cursor: not-allowed; }
 .code-block figcaption > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .code-block figcaption button { flex: none; display: inline-flex; align-items: center; gap: 4px; border: 0; border-radius: 4px; padding: 3px 5px; background: transparent; color: #8fa5b0; font: 10px/1 var(--ui-font); }
 .code-block figcaption button:hover { background: #22313b; color: #dce8ed; }
+/* Mermaid stays an isolated image. Only its scroll surface scales; the
+   toolbar stays in reach, including on a narrow phone or in the top layer. */
+.mermaid-diagram { min-width: 0; padding: 6px 10px 12px; }
+.mermaid-status { color: var(--markdown-code-muted); font: 12px/1.5 var(--ui-font); }
+.mermaid-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-bottom: 6px;
+  color: var(--markdown-code-muted);
+  font: 12px/1.2 var(--ui-font);
+}
+.mermaid-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-left: auto;
+  padding: 2px;
+  border: 1px solid var(--markdown-code-border);
+  border-radius: 10px;
+  background: var(--markdown-code-header-bg);
+}
+.mermaid-toolbar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+}
+.mermaid-toolbar .mermaid-scale { width: 48px; font-variant-numeric: tabular-nums; }
+.mermaid-toolbar button:hover:not(:disabled),
+.mermaid-toolbar button[aria-pressed="true"] { background: var(--link-chip-bg-hover); color: var(--link-ink); }
+.mermaid-toolbar button:disabled { opacity: .4; }
+.mermaid-toolbar button:focus-visible, .mermaid-viewport:focus-visible, .mermaid-canvas:focus-visible {
+  outline: 2px solid var(--link-ink);
+  outline-offset: -2px;
+}
+.mermaid-viewport {
+  display: flex;
+  width: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  overflow-anchor: none;
+  border-radius: 6px;
+}
+/* Leave room to inspect very wide, shallow charts after zooming. */
+.mermaid-diagram .mermaid-viewport { min-height: min(120px, 32dvh); }
+.mermaid-canvas {
+  display: block;
+  flex: none;
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  user-select: none;
+}
+.mermaid-canvas:active { cursor: grabbing !important; }
+.mermaid-viewport .mermaid-canvas img {
+  display: block;
+  pointer-events: none;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+.mermaid-fullscreen {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+}
+.mermaid-fullscreen::backdrop, .mermaid-surface { background: var(--markdown-surface-bg); }
+.mermaid-surface {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
+.mermaid-surface .mermaid-viewport { flex: 1; overscroll-behavior: contain; }
+.mermaid-surface .mermaid-toolbar { flex: none; margin-bottom: 12px; }
+.mermaid-surface .mermaid-toolbar button { min-width: 40px; min-height: 40px; }
+@media (pointer: coarse) {
+  .mermaid-toolbar button { min-width: 38px; min-height: 40px; }
+}
+@media (max-width: 480px) {
+  .mermaid-toolbar > strong { display: none; }
+  .mermaid-surface .mermaid-controls { margin-inline: auto; }
+}
 .code-block pre, .turn-final-delivery > .message-content .code-block pre, .activity .code-block pre { max-height: 520px; overflow: auto; margin: 0; border: 0; border-radius: 0; padding: 10px 11px; background: #0d141b; color: #e4ebef; font: 12px/1.62 "SFMono-Regular", "Cascadia Code", Consolas, monospace; tab-size: 2; }
 .code-block code { display: block; min-width: max-content; background: transparent !important; padding: 0 !important; }
 /* Plain text fences are prose in a code-shaped container: wrap them. Real

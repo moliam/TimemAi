@@ -12,6 +12,15 @@ It may contain:
 
 - React/assistant-ui components, Markdown and syntax highlighting, responsive
   layout, accessibility, themes, animation, and browser-local preferences.
+- A closed Markdown fence explicitly labeled `mermaid` may render as a diagram.
+  This is presentation, not a model action: the source remains ordinary Markdown
+  for copy, replay, and other clients. Run the local renderer in a bounded,
+  cancellable worker only near the viewport. Never insert diagram SVG into the live DOM,
+  fetch an external rendering service, or apply diagram-supplied configuration.
+  Keep source available on failure, unsupported syntax, and budget exhaustion.
+  Zoom and pan are local to each viewport. Fullscreen reuses the isolated image,
+  fits it to the available space on entry and resize, and leaves the inline view
+  intact. Denied or unsupported fullscreen falls back to a full-window dialog.
 - Web UI localization in `src/i18n`: browser-local language preference
   (localStorage, cross-tab sync), typed zh/en catalogs with compile-time key
   parity, and the `t()`/`useT()` entry. Catalogs cover Interface chrome text

@@ -365,6 +365,43 @@ async function startBrowser(url) {
   }
 }
 
+// Exercise the embedded worker and image in the actual Host CSP, not just
+// the Markdown tree. A failed diagram must leave its original code readable.
+async function verifyDiagram(browser) {
+  const selector = ".turn-final-delivery .mermaid-diagram";
+  const drawn = () => browser.evaluate(`document.querySelector('${selector} img')?.naturalWidth > 0`);
+  await waitFor(drawn, "no diagram in restored answer");
+  assert(await browser.evaluate(`(() => {
+    const card = document.querySelector('${selector}');
+    const img = card.querySelector('img');
+    return img.src.startsWith('data:image/svg+xml;') && decodeURIComponent(img.src).includes('确认')
+      && !card.querySelector('svg:not(.mermaid-toolbar button > svg.lucide), a, iframe') && document.querySelectorAll('${selector}').length === 2;
+  })()`), "expected an isolated diagram and no activation of text fences");
+  await waitFor(() => browser.evaluate(`Array.from(document.querySelectorAll('${selector}'))
+    .some(card => card.getAttribute('aria-busy') === 'false' && card.querySelector('.mermaid-status')
+      && card.querySelector('pre')?.textContent.includes('broken-graph'))`),
+    "invalid Mermaid did not retain the source");
+  const toggle = () => browser.evaluate(`document.querySelector('${selector} .mermaid-toggle').click()`);
+  await toggle();
+  await waitFor(() => browser.evaluate(`document.querySelector('${selector} pre')?.textContent.includes('A[确认] --> B[完成]')`), "source toggle lost code");
+  await toggle();
+  await waitFor(drawn, "diagram toggle lost image");
+  const width = () => browser.evaluate(`document.querySelector('${selector} img').getBoundingClientRect().width`);
+  const fitted = await width();
+  await browser.evaluate(`document.querySelector('${selector} .mermaid-plus').click()`);
+  await waitFor(async () => await width() > fitted, "restored diagram did not zoom");
+  await browser.evaluate(`document.querySelector('${selector} .mermaid-fit').click()`);
+  await waitFor(async () => Math.abs(await width() - fitted) < 1, "restored diagram did not refit");
+  const originalTheme = await browser.evaluate(`document.documentElement.dataset.theme`);
+  await browser.evaluate(`window.originalDiagram = document.querySelector('${selector} img').src;
+    document.documentElement.dataset.theme = '${originalTheme === "light" ? "dark" : "light"}'`);
+  await waitFor(() => browser.evaluate(`(() => {
+    const img = document.querySelector('${selector} img');
+    return img?.naturalWidth > 0 && img.src !== window.originalDiagram;
+  })()`), "diagram did not adapt to theme change");
+  await browser.evaluate(`delete window.originalDiagram; document.documentElement.dataset.theme = '${originalTheme}'`);
+}
+
 // Check actual Markdown click -> ticket -> popup. Load that URL in the
 // controlled target as well so geometry and text selection can be inspected.
 async function verifyReader(browser, chatUrl) {
@@ -481,7 +518,11 @@ async function main() {
   const scenario = process.env.STREAM_PREVIEW_SCENARIO ?? "normal";
   const protocol = process.env.STREAM_PREVIEW_PROTOCOL ?? "xml";
   const readerFixture = protocol === "native" && process.env.STREAM_UI_MODE !== "false" && scenario === "normal";
-  const summary = readerFixture ? "HTTP final\n\n[reader.ts:1350](reader.ts#L1350) and [guide.md](guide.md)" : "HTTP final";
+  const summary = readerFixture ? [
+    "HTTP final", "[reader.ts:1350](reader.ts#L1350) and [guide.md](guide.md)",
+    "```mermaid\nflowchart LR\nA[确认] --> B[完成]\n```",
+    "```mermaid\nbroken-graph\n```", "```text\nflowchart LR\nA --> B\n```",
+  ].join("\n\n") : "HTTP final";
   if (readerFixture) {
     const lines = Array.from({length: 1520}, (_, i) => `const value${i + 1}: number = ${i + 1};`);
     lines[1348] = "// Start here";
@@ -808,7 +849,10 @@ async function main() {
     await browser.evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]').click()`);
     await waitFor(() => browser.evaluate(`document.querySelector('.turn-final-delivery')?.textContent.includes('HTTP final')`), "final lost on reload");
     const chatUrl = await browser.evaluate(`location.href`);
-    if (readerFixture) await verifySkills(browser, mem, waitFor, socket, modelInputs, sessionId);
+    if (readerFixture) {
+      await verifyDiagram(browser);
+      await verifySkills(browser, mem, waitFor, socket, modelInputs, sessionId);
+    }
     if (readerFixture) { await verifyReader(browser, chatUrl); await verifyMarkdown(browser); }
     console.log(`PASS actual Host + HTTP SSE + Chrome: api=${responses ? "responses" : "chat"} protocol=${protocol} scenario=${scenario}; browser submission, early preview, final persisted and restored on reload`);
   } catch(error) { console.error(logs); console.error("product process", {pid:child.pid, exitCode:child.exitCode, signalCode:child.signalCode}); console.error("requests",requests); console.error("received event types", received.map(e => e.type)); console.error("command acknowledgements", JSON.stringify(received.filter(e => e.type === "command_ack"))); console.error("action evidence", JSON.stringify(received.flatMap(raw => { const e=raw.type === "semantic_event" ? raw.event : raw; return e.event?.topic?.name === "core.action" ? [e.event.payload] : []; }))); console.error("host errors", JSON.stringify(received.filter(e => JSON.stringify(e).includes("host_error")))); if(browser)console.error(await browser.evaluate("document.body.innerText")); throw error; }

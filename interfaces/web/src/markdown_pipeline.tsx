@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { remarkRescueBold } from "./markdown_bold";
 import { remarkTrimAutolinkPunctuation } from "./markdown_autolink";
-import { CodeBlock, textFromNode } from "./markdown_render";
+import { CodeBlock, remarkMermaid, textFromNode } from "./markdown_render";
 import { heavyRehypePlugins } from "./markdown_plugins";
 import { normalizeMarkdownMath } from "./markdown_math";
 import { extractMarkdownOutline, markdownHeadingId } from "./markdown_outline";
@@ -30,7 +30,7 @@ export const MarkdownContentFull = memo(function MarkdownContentFull({ text, hea
     return <Tag {...props} id={id}>{children}</Tag>;
   };
   return <div className="markdown-body"><ReactMarkdown
-    remarkPlugins={[remarkGfm, remarkMath, remarkTrimAutolinkPunctuation, remarkRescueBold]}
+    remarkPlugins={[remarkGfm, remarkMath, remarkTrimAutolinkPunctuation, remarkRescueBold, remarkMermaid]}
     urlTransform={(url) => url}
     rehypePlugins={[...heavyRehypePlugins]}
     components={{

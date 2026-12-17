@@ -395,6 +395,97 @@ async function click(browser, point) {
   await browser.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: point.x, y: point.y, button: "left", buttons: 0, clickCount: 1 });
 }
 
+// Measure the actual image and scrollport. CSS transforms alone can leave a
+// diagram clipped or its edges unreachable even when the label looks right.
+async function verifyDiagramViewer(browser) {
+  const inline = ".response-preview .mermaid-diagram";
+  const full = ".mermaid-fullscreen[open]";
+  const activate = (scope, control) => browser.evaluate(`document.querySelector('${scope} .mermaid-${control}').click()`);
+  const geometry = scope => browser.evaluate(`(() => {
+    const view = document.querySelector('${scope} .mermaid-viewport');
+    if (!view) return null;
+    const rect = view.getBoundingClientRect();
+    const img = view.querySelector('img').getBoundingClientRect();
+    return { width: img.width, left: view.scrollLeft, x: rect.x + rect.width/2, y: rect.y + rect.height/2,
+      fits: img.width > 0 && img.height > 0 && img.left >= rect.left - 1 && img.right <= rect.right + 1 &&
+        img.top >= rect.top - 1 && img.bottom <= rect.bottom + 1 &&
+        view.scrollWidth <= view.clientWidth + 1 && view.scrollHeight <= view.clientHeight + 1 };
+  })()`);
+  const initial = await geometry(inline);
+  assert(initial.fits, `inline Mermaid clipped: ${JSON.stringify(initial)}`);
+  await activate(inline, "canvas");
+  await waitFor(async () => (await geometry(inline)).width > initial.width, "click did not enlarge diagram");
+  await activate(inline, "canvas");
+  await waitFor(async () => (await geometry(inline)).fits, "second click did not restore fit");
+  await activate(inline, "plus");
+  const saved = await geometry(inline);
+  assert(saved.width > initial.width, "inline zoom in failed");
+  const enter = async () => {
+    const result = await browser.call("Runtime.evaluate", { userGesture: true,
+      expression: `document.querySelector('${inline} .mermaid-maximize').click()` });
+    assert(!result.exceptionDetails, "fullscreen control unavailable");
+    await waitFor(async () => {
+      const current = await geometry(full);
+      return current?.fits && current.width > initial.width;
+    }, "fullscreen diagram did not fit or enlarge");
+  };
+  await enter();
+  const native = await browser.evaluate(`document.fullscreenEnabled`);
+  if (native) await waitFor(() => browser.evaluate(`!!document.fullscreenElement`), "native fullscreen did not start");
+  const fitted = await geometry(full);
+  assert(fitted.width > initial.width, `fullscreen did not use available width: ${JSON.stringify(fitted)}`);
+  await activate(full, "plus");
+  const enlarged = await geometry(full);
+  assert(enlarged.width > fitted.width && enlarged.left > 0, `expected centered zoom: ${JSON.stringify(enlarged)}`);
+  const {x, y} = enlarged;
+  await browser.call("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+  await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: x-40, y, button: "left", buttons: 1 });
+  await browser.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: x-40, y, button: "left", clickCount: 1 });
+  const moved = await geometry(full);
+  assert(moved.left > enlarged.left && moved.width === enlarged.width, `drag failed or toggled zoom: ${JSON.stringify(moved)}`);
+  await activate(full, "minus");
+  assert((await geometry(full)).width < moved.width, "fullscreen zoom out failed");
+  await activate(full, "maximize");
+  await waitFor(() => browser.evaluate(`!document.querySelector('${full}') && !document.fullscreenElement`), "fullscreen did not close");
+  const restored = await geometry(inline);
+  assert(Math.abs(restored.width - saved.width) < 1 && Math.abs(restored.left - saved.left) < 2, "full viewer changed inline zoom or pan");
+  await activate(inline, "fit");
+  // Force a rejected native fullscreen request (embedded WebViews, permissions).
+  await browser.evaluate(`(() => {
+    const original = Element.prototype.requestFullscreen;
+    Element.prototype.requestFullscreen = function () {
+      Element.prototype.requestFullscreen = original;
+      return Promise.reject(new TypeError('disabled'));
+    };
+  })()`);
+  await enter();
+  assert(await browser.evaluate(`!document.fullscreenElement`), "expected full-window fallback");
+  await browser.call("Emulation.setDeviceMetricsOverride", {width: 390, height: 720, deviceScaleFactor: 2, mobile: true});
+  await waitFor(async () => {
+    const phone = await geometry(full);
+    return phone?.fits && phone.width > 320 && phone.width < 390;
+  }, "mobile viewer did not refit on resize");
+  await activate(full, "scale");
+  const actual = await geometry(full);
+  assert(actual.width > 390, "100% did not restore original size");
+  await browser.call("Emulation.setTouchEmulationEnabled", {enabled: true});
+  const touch = (type, dx) => browser.call("Input.dispatchTouchEvent", { type,
+    touchPoints: type === "touchEnd" ? [] : [{ x: actual.x - dx, y: actual.y }] });
+  await touch("touchStart", 0);
+  await touch("touchMove", 30);
+  await touch("touchMove", 60);
+  await touch("touchEnd");
+  await waitFor(async () => (await geometry(full)).left > actual.left, "touch did not pan enlarged diagram");
+  await browser.call("Emulation.setTouchEmulationEnabled", {enabled: false});
+  await activate(full, "fit");
+  assert((await geometry(full)).fits, "fit after zoom clipped the diagram");
+  await browser.call("Input.dispatchKeyEvent", {type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27});
+  await browser.call("Input.dispatchKeyEvent", {type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27});
+  await waitFor(() => browser.evaluate(`!document.querySelector('${full}')`), "Escape did not exit the viewer");
+  await browser.call("Emulation.clearDeviceMetricsOverride");
+  console.log(`PASS Chrome Mermaid fit, zoom, drag, exit (native=${native}), denied fullscreen, resize, touch pan and Escape`);
+}
+
 async function main() {
   const host = await startHost();
   const browser = await startBrowser(host.url);
@@ -461,14 +552,23 @@ async function main() {
     await browser.evaluate(`localStorage.setItem("timem-web-tool-result-status-v1", "true"); window.dispatchEvent(new StorageEvent("storage", {key:"timem-web-tool-result-status-v1"}));`);
     await browser.evaluate(`localStorage.setItem("timem-web-stream-ui-mode-v1", "true"); window.dispatchEvent(new StorageEvent("storage", {key:"timem-web-stream-ui-mode-v1"}));`);
     await waitFor(() => contains(".response-preview", "early response"), "midstream enable missing response");
-    publish(2, "early response continued", []);
+    const partial = "early response continued\n\n```mermaid\nflowchart LR\nA[输入] --> B[检查] --> C[处理] --> D[保存] --> E[结果] --> F[完成]";
+    publish(2, partial, []);
     await waitFor(() => contains(".response-preview", "continued"), "chat update missing");
-    publish(3, "early response continued", [], "network_error");
+    await waitFor(() => contains(".response-preview pre", "结果"), "unfinished diagram source missing");
+    assert(await browser.evaluate(`!document.querySelector('.response-preview .mermaid-diagram')`), "open fence started rendering");
+    const complete = partial + "\n```";
+    publish(3, complete, []);
+    const drawn = () => browser.evaluate(`document.querySelector('.response-preview .mermaid-viewport img')?.naturalWidth > 0`);
+    await waitFor(drawn, "closed Mermaid fence did not render");
+    await verifyDiagramViewer(browser);
+    publish(4, complete, [], "network_error");
     await waitFor(() => contains(".response-preview-interruption", "网络错误"), "network interruption missing");
     await browser.call("Page.reload", {ignoreCache:true});
     await waitFor(() => contains(".response-preview", "early response continued"), "reconnect lost partial chat");
     await waitFor(() => contains(".response-preview-interruption", "网络错误"), "reconnect lost interruption");
-    publish(4, null, []);
+    await waitFor(drawn, "reconnect lost the diagram");
+    publish(5, null, []);
     await waitFor(async () => !(await contains(".response-preview", "early response")), "invalid response not retracted");
     const thoughtEvent = (id, text, time) => ({
       event_id: id, source: "core_topic", created_at_ms: time,
