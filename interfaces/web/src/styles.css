@@ -1565,7 +1565,9 @@ button:disabled { cursor: not-allowed; }
 .turn-work-item, .turn-work-item > div, .turn-work-detail, .tool-activity, .tool-activity summary { min-width: 0; }
 .turn-work-item.free-talk .turn-work-detail { font-size: 90%; }
 .turn-work-item.free-talk .turn-work-detail .message-content { font-size: inherit; }
-.turn-work-item.user-supplement { align-items: baseline; color: #b8c2cc; }
+/* A supplement is the user's own words shown inside the work stream, so it
+   keeps the user's font, size and line height instead of the agent's. */
+.turn-work-item.user-supplement { align-items: baseline; color: #b8c2cc; font-family: var(--user-other-font), var(--user-chinese-font), sans-serif; font-weight: var(--user-font-weight); font-size: var(--content-size); line-height: 1.58; }
 .turn-work-item.user-supplement .activity-mark { width: 16px; height: auto; color: inherit; font-size: 13px; line-height: 1.5; }
 .user-supplement-line { min-width: 0; display: flex; gap: 6px; align-items: baseline; overflow-wrap: anywhere; }
 .user-supplement-line .user-plain-text { min-width: 0; }

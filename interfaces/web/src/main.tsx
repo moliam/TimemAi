@@ -16597,7 +16597,7 @@ function ActivityView({ activity, enterPulse = false }: { activity: Activity; en
     return <ModelServiceIssueNotice activity={activity} />;
   if (activity.kind === "user_supplement")
     return (
-      <div className="turn-work-item thinking user-supplement">
+      <div className="turn-work-item user-supplement">
         <span className="activity-mark" aria-hidden="true">
           <User size={13} strokeWidth={1.8} />
         </span>
