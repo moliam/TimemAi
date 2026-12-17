@@ -7,22 +7,32 @@ import type { WebTurn, WebTurnUserEntry } from "./protocol";
 export const USER_MESSAGE_HISTORY_PREVIEW_CHARS = 96;
 
 const HIDDEN_USER_ENTRY_KINDS = new Set(["approval", "resume_directly"]);
-const SYSTEM_USER_ENTRY_KINDS = new Set([
-  "mailbox",
-  "mailbox_status",
-  "timer",
-  "resource_observation",
-]);
 
 export function isVisibleUserEntry(entry: WebTurnUserEntry): boolean {
   return !HIDDEN_USER_ENTRY_KINDS.has(entry.kind);
 }
 
-/** 系统触发（mailbox/timer/资源观察）的用户气泡不是用户本人输入。 */
+/** The bubble, work-stream echo and history must agree on the source.
+ * A text parser can format a known timer but cannot identify one. */
+export function systemEntryKind(
+  entry: WebTurnUserEntry,
+): "timer" | "resource_observation" | "mailbox" | null {
+  if (entry.kind === "timer" || entry.kind === "resource_observation") {
+    return entry.kind;
+  }
+  // Legacy mail history has only the [mailbox] marker.
+  if (
+    entry.kind === "mailbox" ||
+    entry.kind === "mailbox_status" ||
+    entry.text.startsWith("[mailbox] ")
+  ) {
+    return "mailbox";
+  }
+  return null;
+}
+
 export function isSystemTriggeredUserEntry(entry: WebTurnUserEntry): boolean {
-  return (
-    SYSTEM_USER_ENTRY_KINDS.has(entry.kind) || entry.text.startsWith("[mailbox] ")
-  );
+  return systemEntryKind(entry) !== null;
 }
 
 export type UserMessageHistoryItem = {

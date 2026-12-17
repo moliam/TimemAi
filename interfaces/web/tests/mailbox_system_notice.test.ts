@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { systemEntryKind } from "../src/user_message_history";
 
 const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
 const styles = readFileSync(
@@ -30,11 +31,16 @@ describe("work stream supplement echo", () => {
 });
 
 describe("mailbox system notices", () => {
-  it("treats mailbox status entries as machine-injected system entries", () => {
-    expect(main).toContain('entry.kind === "mailbox_status"');
-    expect(main).toContain("function isSystemTriggeredEntry");
-    expect(main).toContain("system-triggered");
-    expect(main).toContain("systemOnlyFrame");
+  it.each([
+    ["task", "ordinary message", null],
+    ["task", "[timer:example] literal text", null],
+    ["supplement", "[timer:example] literal text", null],
+    ["mailbox_status", "receipt", "mailbox"],
+    ["mailbox", "[timer:example] delivery", "mailbox"],
+    ["resource_observation", "[timer:example] observation", "resource_observation"],
+    ["timer", "prompt without a name or prefix", "timer"],
+  ] as const)("classifies %s by source, not by the parsed text (%s)", (kind, text, expected) => {
+    expect(systemEntryKind({ kind, text, created_at_ms: 0 })).toBe(expected);
   });
 
   it("keeps the small mail icon on the system card", () => {

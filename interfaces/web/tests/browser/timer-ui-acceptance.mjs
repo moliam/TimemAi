@@ -57,8 +57,18 @@ const timerFiredTurn = () => ({
 });
 const plainTaskTurn = () => ({
   turn_id: "turn-plain-task", state: "finished", created_at_ms: now,
-  user_entries: [{ kind: "task", text: "手动输入的任务", created_at_ms: now }],
+  user_entries: [
+    { kind: "task", text: "手动输入的任务", created_at_ms: now },
+    { kind: "approval", text: "internal approval", created_at_ms: now },
+    { kind: "supplement", text: "[timer:示例] 这是用户原文", created_at_ms: now + 1 },
+    { kind: "mailbox_status", text: "[mailbox] 已读通知", created_at_ms: now + 2 },
+    { kind: "resource_observation", text: "资源使用提醒", created_at_ms: now + 3 },
+  ],
   events: [], final_answer: "完成。", completion: { stop_reason: "TurnComplete" },
+});
+const resumeTurn = () => ({
+  ...plainTaskTurn(), turn_id: "turn-direct-resume", created_at_ms: now + 4,
+  user_entries: [{ kind: "resume_directly", text: "internal resume", created_at_ms: now + 4 }],
 });
 const worker = (state) => ({
   worker_id: "worker-1", context_id: "context-1", display_name: "Primary",
@@ -71,7 +81,7 @@ const session = () => ({
   timers: authoritativeTimers,
   contexts: [{ context_id: "context-1", current_dir: "/work", worker_ids: ["worker-1"] }],
   workers: [worker("ready")], active_context_id: "context-1", primary_worker_id: "worker-1",
-  attachments: [], roles: [], messages: [], turns: [plainTaskTurn(), timerFiredTurn()],
+  attachments: [], roles: [], messages: [], turns: [plainTaskTurn(), timerFiredTurn(), resumeTurn()],
   history_before_cursor: null, history_has_more: false,
   active_turn_id: null, cancelling_turn_id: null, pending_turn_id: null,
   message_queue: {
@@ -333,6 +343,30 @@ async function main() {
   const lastCommand = (type) => [...host.commands].reverse().find((c) => c.type === type);
   try {
     await waitFor(() => exists(".timer-header-button"), "timer header button missing");
+
+    // The user frame and work stream share a renderer. A literal timer
+    // prefix is still user text; neither surface may infer a scheduled turn.
+    await waitFor(() => exists('.turn-user-entry.task'), "manual task missing");
+    const resume = '[data-turn-id="turn-direct-resume"]';
+    await waitFor(() => exists(resume), "direct resume turn missing");
+    assert(!await exists(`${resume} .turn-user-frame`), "internal resume created a user bubble");
+    assert(!await exists(".turn-user-entry.approval"), "internal approval leaked into a mixed bubble");
+    await click(`document.querySelector('[data-turn-id="turn-plain-task"] .work-collapse-toggle[aria-expanded="false"]')?.click()`);
+    await waitFor(() => exists('.user-supplement-line'), "work stream supplement missing");
+    for (const [selector, text] of [
+      [".turn-user-entry.task", "手动输入的任务"],
+      [".turn-user-entry.supplement", "[timer:示例] 这是用户原文"],
+      [".user-supplement-line", "[timer:示例] 这是用户原文"],
+    ]) {
+      assert(!await exists(`${selector} .timer-entry-head`), `${selector} mislabelled as a timer`);
+      const body = await browser.evaluate(`document.querySelector('${selector} .user-plain-text')?.textContent`);
+      assert(body === text, `${selector} changed user text: ${JSON.stringify(body)}`);
+    }
+    assert(!await exists(".turn-user-entry:not(.timer) .timer-entry-badge"), "alarm on non-timer entry");
+    const receipt = await browser.evaluate(`document.querySelector('.turn-user-entry.mailbox')?.textContent`);
+    assert(receipt === "已读通知", `mailbox receipt missing or duplicated: ${JSON.stringify(receipt)}`);
+    const observation = await browser.evaluate(`document.querySelector('.turn-user-entry.resource_observation .system-entry-text-body')?.textContent`);
+    assert(observation === "资源使用提醒", "resource notification body missing");
 
     // A queued timer row keeps the host's alarm identity, shows the timer
     // name, strips the raw wire prefix from its body, and keeps a live

@@ -12,22 +12,17 @@ function ruleBody(selector: string) {
 }
 
 describe("file edit block spacing", () => {
-  it("keeps consecutive command edit blocks visually separate", () => {
-    const body = ruleBody(
-      ".stream-tool-merged-item:has(.file-edits-panel) + .stream-tool-merged-item:has(.file-edits-panel)",
-    );
+  it("uses one card spacing for visible neighbours and archived details", () => {
+    const archived = ".tool-activity:has(.file-edits-panel) + .tool-activity:has(.file-edits-panel)";
+    const body = ruleBody(`.stream-tool-merged-item.adjacent-edit,\n${archived}`);
     expect(body).toContain("margin-top: 12px;");
   });
 
-  it("separates adjacent edit blocks across run groups and archived details", () => {
+  it("includes the parent grid gap in the spacing between edit runs", () => {
     const runBody = ruleBody(
       ".stream-tool-run:has(.file-edits-panel) + .stream-tool-run:has(.file-edits-panel)",
     );
-    expect(runBody).toContain("margin-top: 12px;");
-    const detailsBody = ruleBody(
-      ".tool-activity:has(.file-edits-panel) + .tool-activity:has(.file-edits-panel)",
-    );
-    expect(detailsBody).toContain("margin-top: 12px;");
+    expect(runBody).toContain("margin-top: calc(12px - var(--stream-content-gap, 0px));");
   });
 
   it("renders each edit block as a neutral bordered card", () => {

@@ -1485,10 +1485,43 @@ async function main() {
           editEntry("src/two.rs", "--- a/src/two.rs\n+++ b/src/two.rs\n@@ -0,0 +1,2 @@\n+alpha\n+beta\n", "created"),
         ],
       });
-      const editEvent = (status, time) => ({
-        event_id: "edit-call", source: "core_topic", created_at_ms: time,
-        payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: editAction(status) },
+      const editEvent = (status, time, id = "edit-call") => ({
+        event_id: id, source: "core_topic", created_at_ms: time,
+        payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: { ...editAction(status), action_id: id } },
       });
+      // Direct neighbours and cards separated by folded tools must have the
+      // same breathing room. Measure the visible borders, not the wrappers.
+      const spacedEdits = [
+        editEvent("completed", 3, "first-edit"),
+        toolEvent("read-a", 4), toolEvent("read-b", 5),
+        editEvent("completed", 6, "second-edit"), editEvent("completed", 7, "third-edit"),
+        thoughtEvent("after-edits", "Edits complete", 8),
+      ];
+      const editGaps = () => browser.evaluate(`(() => {
+        const cards = [...document.querySelectorAll('.stream-tool-row:has(.file-edits-panel)')]
+          .map(row => row.getBoundingClientRect());
+        return cards.slice(1).map((rect, i) => rect.top - cards[i].bottom);
+      })()`);
+      const evenlySpaced = gaps => gaps.length === 2 && gaps.every(gap => Math.abs(gap - 12) < 1);
+      for (const [stream, width] of [[false, 390], [true, 1440]]) {
+        await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+        await browser.evaluate(`localStorage.setItem("timem-web-stream-ui-mode-v1", "${stream}")`);
+        await setRound(spacedEdits, "");
+        await waitFor(() => browser.evaluate(`document.querySelectorAll('.stream-tool-merged-item.merged').length === 2 && document.querySelectorAll('.stream-tool-row .file-edits-panel').length === 3`), "mixed edit group missing");
+        const gaps = await editGaps();
+        assert(evenlySpaced(gaps),
+          `inconsistent edit card spacing at ${width}px (folded, direct): ${JSON.stringify(gaps)}`);
+        await browser.evaluate(`document.querySelector('.stream-tool-run-toggle').click()`);
+        await waitFor(() => browser.evaluate(`(() => {
+          const items = [...document.querySelectorAll('.stream-tool-merged-item')];
+          return items.length === 5 && items[1].offsetHeight > 0 && items[2].offsetHeight > 0 &&
+            items.every(item => !item.getAnimations().length) && getComputedStyle(items[3]).marginTop === '0px';
+        })()`), "reopened tools must not leave an extra card gap");
+        await browser.evaluate(`document.querySelector('.stream-tool-run-toggle').click()`);
+        await waitFor(async () => evenlySpaced(await editGaps()), "edit spacing lost on refold");
+      }
+      await browser.call("Emulation.clearDeviceMetricsOverride");
+      console.log("PASS Chrome adjacent edit cards: equal spacing across folded tools, reopen and refold");
       await setRound([thoughtEvent("edit-thought", "Edit thought", 1), editEvent("running", 2)], "Editing files");
       await waitFor(() => browser.evaluate(`!!document.querySelector('.file-edit-section')`), "edit panel missing while running");
       const runningPreview = await browser.evaluate(`({

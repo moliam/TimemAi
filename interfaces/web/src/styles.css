@@ -6055,7 +6055,7 @@ body.workspace-modal-open .app-shell { user-select: none; }
    把高度差反向补进 scrollTop：正在阅读的内容原地不动。 */
 /* 用户反馈：收纳不要整块瞬移。行用 220ms 平滑收拢，下面的内容被连续推上去；
    期间行仍保持原内容（见 STREAM_COLLAPSE_MS），所以收拢起点就是原来的高度。 */
-.stream-tool-merged-item { display: grid; grid-template-rows: 1fr; opacity: 1; transition: grid-template-rows .22s cubic-bezier(.4, 0, .2, 1), opacity .22s ease; }
+.stream-tool-merged-item { display: grid; grid-template-rows: 1fr; opacity: 1; transition: grid-template-rows .22s cubic-bezier(.4, 0, .2, 1), margin-top .22s cubic-bezier(.4, 0, .2, 1), opacity .22s ease; }
 .stream-tool-merged-item.merged { grid-template-rows: 0fr; opacity: 0; }
 .stream-tool-merged-item > div { min-height: 0; overflow: hidden; }
 /* 用户反馈：徽章是无框色块（取消描边，只用底色把徽章和正文分开），而且必须
@@ -7518,7 +7518,7 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.02);
   display: grid;
-  gap: 1px;
+  row-gap: 4px;
   min-width: 0;
 }
 /* 文件名列表保持纯文本行：只有展开的 diff 正文渲染为内层框。 */
@@ -7552,18 +7552,13 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
   box-shadow: 0 1px 2px rgba(30, 40, 50, 0.08);
 }
 :root[data-theme="light"] .stream-tool-row:has(.file-edits-panel) .file-edits-panel { background: transparent; }
-/* 用户反馈：连续命令各自的 edit 卡片不能贴成一个长条。每条命令的 edit 色块
-   独立成块，相邻命令之间留出可见间距；单条命令内部仍保持紧凑。 */
-.stream-tool-merged-item:has(.file-edits-panel) + .stream-tool-merged-item:has(.file-edits-panel) {
-  margin-top: 12px;
-}
-/* 同一条规则要覆盖全部三种 DOM 形状：相邻折叠组、归档详情里相邻命令。
-   只有前后两块都带 diff 时才让位；中间隔着普通命令行时天然有分隔。 */
-.stream-tool-run:has(.file-edits-panel) + .stream-tool-run:has(.file-edits-panel) {
-  margin-top: 12px;
-}
+/* 工具行收起后仍在 DOM 内；按可见卡片留白。跨组时扣除父网格已有的间距。 */
+.stream-tool-merged-item.adjacent-edit,
 .tool-activity:has(.file-edits-panel) + .tool-activity:has(.file-edits-panel) {
   margin-top: 12px;
+}
+.stream-tool-run:has(.file-edits-panel) + .stream-tool-run:has(.file-edits-panel) {
+  margin-top: calc(12px - var(--stream-content-gap, 0px));
 }
 /* 用户反馈：块内要能一眼分清「命令行」和「文件修改」。命令行做成低调横幅：
    同色系加深一点、底部一条细线，不引入新颜色；负外边距让横幅铺满色块顶边。 */

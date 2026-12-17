@@ -19,7 +19,7 @@ import { FlippingTime } from "./flipping_time";
 import { UserText } from "./user_text";
 import { CollapsibleSystemEntryText } from "./collapsible_system_entry";
 import { formatUserEntryTime } from "./user_entry_time";
-import { userMessageHistoryItems } from "./user_message_history";
+import { isVisibleUserEntry, systemEntryKind, userMessageHistoryItems } from "./user_message_history";
 import {
   AssistantRuntimeProvider,
   ThreadMessageLike,
@@ -13966,68 +13966,53 @@ const TurnInteraction = memo(function TurnInteraction({
     setPendingUpdates(0);
   };
 
-  const visibleUserEntries = turn.user_entries.filter(
-    (entry) => entry.kind !== "approval" && entry.kind !== "resume_directly",
-  );
+  const visibleUserEntries = turn.user_entries
+    .map((entry, roleIndex) => ({ entry, roleIndex, systemKind: systemEntryKind(entry) }))
+    .filter(({ entry }) => isVisibleUserEntry(entry));
   const systemOnlyFrame =
     visibleUserEntries.length > 0 &&
-    visibleUserEntries.every(isSystemTriggeredEntry);
+    visibleUserEntries.every(({ systemKind }) => systemKind !== null);
 
   return (
     <article
       className={`turn-interaction ${isWorking ? "active" : "completed"}`}
       data-turn-id={turn.turn_id}
     >
-      {!!turn.user_entries.filter(
-        (entry) => entry.kind !== "approval" && entry.kind !== "resume_directly",
-      ).length && (
+      {visibleUserEntries.length > 0 && (
         <section className="turn-user-frame" data-user-message-anchor>
           <div className={`turn-user-content${systemOnlyFrame ? " system-only" : ""}`}>
-            {turn.user_entries
-              .map((entry, roleIndex) => ({ entry, roleIndex }))
-              .filter(
-                ({ entry }) =>
-                  entry.kind !== "approval" && entry.kind !== "resume_directly",
-              )
-              .map(({ entry, roleIndex }) => {
-                const timerParts =
-                  entry.kind === "timer" ? parseTimerEntryText(entry.text) : null;
-                // "mailbox" carries delivered mail, "mailbox_status" carries
-                // read/timeout/discarded/failed notices; legacy history only
-                // has the [mailbox] prefix, so keep it as a fallback.
-                return (
-                <div
-                  className={`turn-user-entry ${entry.kind === "mailbox" || entry.kind === "mailbox_status" || entry.text.startsWith("[mailbox] ") ? "mailbox" : entry.kind}${isSystemTriggeredEntry(entry) ? " system-triggered" : ""}`}
-                  key={`${entry.created_at_ms}-${roleIndex}`}
+            {visibleUserEntries.map(({ entry, roleIndex, systemKind }) => (
+              <div
+                className={`turn-user-entry ${systemKind ?? entry.kind}${systemKind ? " system-triggered" : ""}`}
+                key={`${entry.created_at_ms}-${roleIndex}`}
+              >
+                <button
+                  type="button"
+                  className="chat-message-delete user-message-delete"
+                  title="Delete this message from the conversation and raw chat log"
+                  aria-label="Delete user message"
+                  disabled={!canDeleteConversationContent}
+                  onClick={() =>
+                    onRequestMessageDelete({
+                      sessionId,
+                      turnId: turn.turn_id,
+                      role: "user",
+                      roleIndex,
+                      preview: entry.text,
+                    })
+                  }
                 >
-                  <button
-                    type="button"
-                    className="chat-message-delete user-message-delete"
-                    title="Delete this message from the conversation and raw chat log"
-                    aria-label="Delete user message"
-                    disabled={!canDeleteConversationContent}
-                    onClick={() =>
-                      onRequestMessageDelete({
-                        sessionId,
-                        turnId: turn.turn_id,
-                        role: "user",
-                        roleIndex,
-                        preview: entry.text,
-                      })
-                    }
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                  <UserEntryContent entry={entry} />
-                  <time
-                    className="turn-entry-time"
-                    dateTime={new Date(entry.created_at_ms).toISOString()}
-                    data-time={formatUserEntryTime(entry.created_at_ms)}
-                    aria-label={formatUserEntryTime(entry.created_at_ms)}
-                  />
-                </div>
-                );
-              })}
+                  <Trash2 size={13} />
+                </button>
+                <UserEntryContent entry={entry} />
+                <time
+                  className="turn-entry-time"
+                  dateTime={new Date(entry.created_at_ms).toISOString()}
+                  data-time={formatUserEntryTime(entry.created_at_ms)}
+                  aria-label={formatUserEntryTime(entry.created_at_ms)}
+                />
+              </div>
+            ))}
           </div>
         </section>
       )}
@@ -14777,6 +14762,9 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
   // 含换行、列表、代码、表格或强调标记的富文本保持块级渲染（胶囊靠右另起一行），
   // 避免把 markdown 段落结构压成一行。
   const leadInline = !!lead && !/[\n*_\[\]`|]|^\s*(?:[-+]|\d+\.)\s/.test(lead.text.trim());
+  // Folded rows stay mounted at zero height, so DOM neighbours aren't
+  // necessarily visual neighbours. Track only this render's visible rows.
+  let previousVisibleWasEdit = false;
   return <div ref={runRef} className={`stream-tool-run${folded ? " merged" : ""}`}>
     {lead ? (
       <div className={`stream-thought-text stream-tool-lead${leadInline ? " inline" : ""}`} {...(lead.chapterIndex >= 0 ? { "data-stream-chapter": lead.chapterIndex } : {})}>
@@ -14789,7 +14777,13 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
     {leadInline ? null : toggleButton}
     {activities.map((activity, index) => {
       const mergeable = completedIds.has(activity.id);
-      return <div key={activity.id} className={`stream-tool-merged-item${mergeable ? " stream-tool-mergeable" : ""}${merged && mergeable ? " merged" : ""}`} inert={merged && mergeable}>
+      const hidden = merged && mergeable;
+      const isEdit = !!activity.edits?.length;
+      const followsEdit = previousVisibleWasEdit && isEdit;
+      if (!hidden) previousVisibleWasEdit = isEdit;
+      return <div key={activity.id}
+        className={`stream-tool-merged-item${mergeable ? " stream-tool-mergeable" : ""}${hidden ? " merged" : ""}${followsEdit ? " adjacent-edit" : ""}`}
+        inert={hidden}>
         {/* 一次性收缩：行一旦被收纳（完成且 handoff/superseded），命令预览永久单行 */}
         {/* 用户反馈：多条命令的结果框同时展开再一起收起，是收拢幅度和跳动的大头。
             只让最下面一条自动展开结果预览；上面几条保留行尾眼睛徽章可手动展开。 */}
@@ -22245,71 +22239,60 @@ function RuntimeUnavailableDialog({
   );
 }
 
-// Machine-injected entries share the system notice treatment: mailbox
-// delivery/status (structured kind) and legacy [mailbox] history, plus timers.
-function isSystemTriggeredEntry(entry: WebTurnUserEntry) {
-  return (
-    entry.kind === "mailbox" ||
-    entry.kind === "mailbox_status" ||
-    entry.kind === "timer" ||
-    entry.kind === "resource_observation" ||
-    entry.text.startsWith("[mailbox] ")
-  );
-}
-
-/** Shared body for a user entry: supplement tag, mailbox/timer header, text,
- * roles and attachments. Used by both the user frame above the work stream
- * and the supplement echo inside the work stream so they never drift apart. */
-function UserEntryContent({ entry }: { entry: WebTurnUserEntry }) {
-  const isMailboxEntry =
-    entry.kind === "mailbox" ||
-    entry.kind === "mailbox_status" ||
-    entry.text.startsWith("[mailbox] ");
-  const isSystemTriggered = isSystemTriggeredEntry(entry);
-  const mailboxText = isMailboxEntry ? entry.text.replace(/^\[mailbox\]\s*/, "") : null;
-  // Delivered mail splits into "<sender> 发来 mail:" meta and the bare body;
-  // receipt/status notices keep the whole line as meta.
-  const mailboxParts = isMailboxEntry ? parseMailboxEntryText(entry.text) : null;
-  const timerParts = parseTimerEntryText(entry.text);
-  const roles = entry.worker_roles ?? (entry.worker_role ? [entry.worker_role] : []);
-  return (
-    <>
-      {entry.kind === "supplement" && !isMailboxEntry && (
-        <span>{t("composer.supplementTag")}</span>
-      )}
-      {timerParts && (
+function renderUserEntryMessage(entry: WebTurnUserEntry) {
+  const systemKind = systemEntryKind(entry);
+  if (systemKind === "timer") {
+    const { name, prompt } = parseTimerEntryText(entry.text);
+    return (
+      <>
         <div className="timer-entry-head">
           <span className="timer-entry-badge" aria-hidden="true">
             <AlarmClock size={11} />
           </span>
-          <span>{timerParts.name ? t("timer.headPrefix") : t("timer.timerTag")}</span>
-          {timerParts.name && <b className="timer-entry-name">{timerParts.name}</b>}
+          <span>{name ? t("timer.headPrefix") : t("timer.timerTag")}</span>
+          {name && <b className="timer-entry-name">{name}</b>}
           <span>{t("timer.triggerTag")}</span>
         </div>
-      )}
-      {isMailboxEntry && (
+        {prompt && <CollapsibleSystemEntryText text={prompt} />}
+      </>
+    );
+  }
+  if (systemKind === "mailbox") {
+    // Deliveries split into sender and body; status notices have only a header.
+    const mail = parseMailboxEntryText(entry.text);
+    return (
+      <>
         <div className="mailbox-entry-head">
           <span className="mailbox-entry-badge" aria-hidden="true">
             <Mail size={11} />
           </span>
-          {mailboxParts ? (
-            <span>{t("mailbox.mailFrom", { sender: mailboxParts.sender })}</span>
-          ) : (
-            <span>{mailboxText}</span>
-          )}
+          <span>
+            {mail
+              ? t("mailbox.mailFrom", { sender: mail.sender })
+              : entry.text.replace(/^\[mailbox\]\s*/, "")}
+          </span>
         </div>
-      )}
-      {isSystemTriggered ? (
-        mailboxParts ? (
-          mailboxParts.body.length > 0 && (
-            <CollapsibleSystemEntryText text={mailboxParts.body} />
-          )
-        ) : timerParts && timerParts.prompt.length > 0 ? (
-          <CollapsibleSystemEntryText text={timerParts.prompt} />
-        ) : null
-      ) : (
-        <UserText text={timerParts ? timerParts.prompt : (mailboxText ?? entry.text)} />
-      )}
+        {mail?.body && <CollapsibleSystemEntryText text={mail.body} />}
+      </>
+    );
+  }
+  if (systemKind === "resource_observation") {
+    return entry.text && <CollapsibleSystemEntryText text={entry.text} />;
+  }
+  return (
+    <>
+      {entry.kind === "supplement" && <span>{t("composer.supplementTag")}</span>}
+      <UserText text={entry.text} />
+    </>
+  );
+}
+
+/** Shared by the user frame and the supplement echo inside the work stream. */
+function UserEntryContent({ entry }: { entry: WebTurnUserEntry }) {
+  const roles = entry.worker_roles ?? (entry.worker_role ? [entry.worker_role] : []);
+  return (
+    <>
+      {renderUserEntryMessage(entry)}
       {roles.length > 0 && (
         <div
           className="turn-entry-roles"
