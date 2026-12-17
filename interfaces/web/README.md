@@ -28,6 +28,12 @@ and persists that selection. Sessions restored from older metadata without a
 move interaction. Persisted groups keep creation order and cannot be dragged or
 otherwise reordered; they can be deleted only while empty.
 
+The New Session dialog suggests the current Session’s directory first, then
+other directories in use and configured workspaces. Directory choices and
+activity indicators stay live, but streaming text in other Sessions must not
+refresh the form or disturb typing. The overlay uses a static tint instead of
+blurring the changing page. Directory rows and badges follow the active theme.
+
 ## Authoritative state contract
 
 Every WebSocket event is scoped by `session_id`; Context- and Worker-scoped topics
@@ -61,11 +67,13 @@ Install dependencies:
 pnpm --dir interfaces/web install --frozen-lockfile
 ```
 
-Validate changes:
+Validate changes (the multi-session check needs Chrome or Chromium and runs
+against the freshly built `dist`):
 
 ```bash
 pnpm --dir interfaces/web test
 pnpm --dir interfaces/web build
+node interfaces/web/tests/browser/multi-session-cpu.mjs
 git diff --exit-code -- interfaces/web/dist
 cargo test -p timem
 ```

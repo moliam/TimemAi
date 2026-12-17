@@ -97,6 +97,7 @@ import {
   updateSessionWorkerState,
   upsertSession,
   upsertTurn,
+  sameWorkspaceSessions,
   suggestSessionWorkspaces,
   workspacePathLabel,
 } from "../src/view_model";
@@ -6100,6 +6101,26 @@ describe("new session workspace suggestions", () => {
     const base = session(sessionId);
     return { ...base, current_dir: dir, state };
   };
+
+  it("ignores streamed history but refreshes directory choices, order, counts and busy indicators", () => {
+    const a = at("a", "/one");
+    const b = at("b", "/two");
+    const before = [a, b];
+    const refreshed = { ...b, turns: [...b.turns] };
+    expect(sameWorkspaceSessions(before, [a, refreshed])).toBe(true);
+    for (const next of [
+      [b, a],
+      [a],
+      [a, b, at("c", "/one")],
+      [a, at("replacement", "/two")],
+      [a, { ...b, current_dir: "/three" }],
+      [a, { ...b, state: "working" }],
+      [a, { ...b, active_turn_id: "running" }],
+      [a, { ...b, workers: [{ ...b.workers[0], state: "working" }] }],
+    ]) {
+      expect(sameWorkspaceSessions(before, next)).toBe(false);
+    }
+  });
 
   it("lists directories already in use before configured workspaces and merges duplicates", () => {
     const sessions = [

@@ -271,6 +271,7 @@ import {
   setSessionDraft,
   streamProcessOutlineSections,
   StreamProcessOutlineSection,
+  sameWorkspaceSessions,
   suggestSessionWorkspaces,
   tailPath,
   workspacePathLabel,
@@ -4535,6 +4536,41 @@ function TimemApp() {
     }
     if (sessionDeleteMode && sessions.length === 0) setSessionDeleteMode(false);
   }, [selectedDeleteSessionId, sessionDeleteMode, sessions]);
+  const dismissNewSessionDialog = useCallback(() => {
+    if (!creatingSessionRef.current) closeNewSessionDialog();
+  }, [closeNewSessionDialog]);
+  const createSession = useCallback(
+    (command: Extract<ClientCommand, { type: "session_create" }>) => {
+      if (runtimeLocked) return;
+      if (creatingSessionRef.current) return;
+      creatingSessionRef.current = true;
+      setCreatingSession(true);
+      if (sendCommand(command)) {
+        closeNewSessionDialog();
+        // Fault tolerance: a create command that never gets confirmed
+        // (host rejection lost, transport died) must not leave the
+        // dialog locked in `creating`; the close button is disabled
+        // while it is set.
+        window.clearTimeout(sessionCreateTimerRef.current);
+        sessionCreateTimerRef.current = window.setTimeout(() => {
+          if (!creatingSessionRef.current) return;
+          creatingSessionRef.current = false;
+          setCreatingSession(false);
+          const failure = sessionCreateUnconfirmed();
+          reportUiError(failure.title, failure.detail, "system");
+        }, SESSION_CREATE_CONFIRM_TIMEOUT_MS);
+      } else {
+        creatingSessionRef.current = false;
+        setCreatingSession(false);
+        reportUiError(
+          "Create session failed",
+          "Reconnect to Timem Web before creating a new session.",
+          "system",
+        );
+      }
+    },
+    [runtimeLocked, sendCommand, closeNewSessionDialog, reportUiError],
+  );
   const saveSessionGroup = (editor = sessionGroupEditor) => {
     const name = editor?.name.trim();
     if (!editor || !name || runtimeLocked) return;
@@ -6475,38 +6511,8 @@ function TimemApp() {
             groupName={newSessionTarget.groupName}
             creating={creatingSession}
             memSwitching={runtimeLocked}
-            onClose={() => {
-              if (!creatingSessionRef.current) closeNewSessionDialog();
-            }}
-            onCreate={(command) => {
-              if (runtimeLocked) return;
-              if (creatingSessionRef.current) return;
-              creatingSessionRef.current = true;
-              setCreatingSession(true);
-              if (sendCommand(command)) {
-                closeNewSessionDialog();
-                // Fault tolerance: a create command that never gets confirmed
-                // (host rejection lost, transport died) must not leave the
-                // dialog locked in `creating`; the close button is disabled
-                // while it is set.
-                window.clearTimeout(sessionCreateTimerRef.current);
-                sessionCreateTimerRef.current = window.setTimeout(() => {
-                  if (!creatingSessionRef.current) return;
-                  creatingSessionRef.current = false;
-                  setCreatingSession(false);
-                  const failure = sessionCreateUnconfirmed();
-                  reportUiError(failure.title, failure.detail, "system");
-                }, SESSION_CREATE_CONFIRM_TIMEOUT_MS);
-              } else {
-                creatingSessionRef.current = false;
-                setCreatingSession(false);
-                reportUiError(
-                  "Create session failed",
-                  "Reconnect to Timem Web before creating a new session.",
-                  "system",
-                );
-              }
-            }}
+            onClose={dismissNewSessionDialog}
+            onCreate={createSession}
           />
         )}
         {memSwitchCandidate && (
@@ -22294,7 +22300,7 @@ function UserEntryContent({ entry }: { entry: WebTurnUserEntry }) {
   );
 }
 
-function NewSessionDialog({
+const NewSessionDialog = memo(function NewSessionDialog({
   sessions,
   activeSessionId,
   workspaces,
@@ -22319,6 +22325,7 @@ function NewSessionDialog({
     command: Extract<ClientCommand, { type: "session_create" }>,
   ) => void;
 }) {
+  useT();
   // Prefill with the directory of the session the user is looking at, then
   // every other directory already in use, then configured workspaces. Users
   // rarely start somewhere new; the instance launch directory is only a
@@ -22357,7 +22364,7 @@ function NewSessionDialog({
   const describedBy = creating ? `${descriptionId} ${statusId}` : descriptionId;
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop new-session-backdrop"
       role="presentation"
       aria-label="Dismiss create session"
       onClick={closeIfIdle}
@@ -22634,7 +22641,18 @@ function NewSessionDialog({
       </section>
     </div>
   );
-}
+}, (before, after) =>
+  before.activeSessionId === after.activeSessionId &&
+  before.workspaces === after.workspaces &&
+  before.runtimeDefaults === after.runtimeDefaults &&
+  before.groupId === after.groupId &&
+  before.groupName === after.groupName &&
+  before.creating === after.creating &&
+  before.memSwitching === after.memSwitching &&
+  before.onClose === after.onClose &&
+  before.onCreate === after.onCreate &&
+  sameWorkspaceSessions(before.sessions, after.sessions),
+);
 
 function ModelEndpointDeleteDialog({
   endpoints,

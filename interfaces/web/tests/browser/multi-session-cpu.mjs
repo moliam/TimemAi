@@ -362,8 +362,8 @@ try {
   const revisions = new Array(sessionCount).fill(0);
   const texts = new Array(sessionCount).fill("");
   let eventsSent = 0;
-  const tick = () => {
-    for (let index = 0; index < sessionCount; index += 1) {
+  const tick = (firstSession = 0) => {
+    for (let index = firstSession; index < sessionCount; index += 1) {
       revisions[index] += 1;
       const token = `token-${index}-${revisions[index]} `;
       texts[index] = (texts[index] + token).slice(-4000);
@@ -445,6 +445,90 @@ try {
   }
   if (taskMs >= 6000) {
     throw new Error(`benchmark main-thread budget exceeded: taskMs=${taskMs} >= 6000`);
+  }
+
+  // Keep the original CPU window independent of the modal check. Only the
+  // other sessions stream here; a real cwd update must still reach the list.
+  if (sessionCount > 1) {
+    await call("Page.bringToFront");
+    await evaluate(`document.querySelector(".session-group-new").click()`);
+    await waitFor(
+      () => evaluate(`document.activeElement === document.querySelector(".session-modal input")`),
+      () => evaluate(`"new session focus: " + (document.activeElement?.outerHTML ?? "none").slice(0, 180)`),
+    );
+    await call("Input.insertText", { text: "draft" });
+    // Count DOM work rather than wall time: unrelated preview frames should
+    // not repeatedly reconcile an idle field. Restore before interacting.
+    await evaluate(`(() => {
+      const field = document.querySelector('.session-modal input');
+      const own = Object.getOwnPropertyDescriptor(field, 'value');
+      const descriptor = own ?? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      let reads = 0;
+      Object.defineProperty(field, 'value', {
+        ...descriptor, get() { reads++; return descriptor.get.call(this); },
+      });
+      window.finishFieldProbe = () => {
+        if (own) Object.defineProperty(field, 'value', own);
+        else delete field.value;
+        return reads;
+      };
+    })()`);
+    for (let i = 0; i < 8; i++) {
+      tick(1);
+      await evaluate(`new Promise(resolve => requestAnimationFrame(() => resolve(true)))`);
+    }
+    const fieldReads = await evaluate(`window.finishFieldProbe()`);
+    const other = sessions[1];
+    const otherDir = "/projects/another";
+    const update = {
+      type: "semantic_event", event_seq: ++eventSequence,
+      event: { type: "session_updated", session: {
+        ...other, current_dir: otherDir,
+        contexts: other.contexts.map(context => ({ ...context, current_dir: otherDir })),
+      } },
+    };
+    for (const peer of peers) peer.send(update);
+    await waitFor(() => evaluate(`!!document.querySelector('.session-modal button[title="${otherDir}"]')`), "cwd update did not reach the open dialog");
+    const result = await evaluate(`(() => {
+      const dialog = document.querySelector('.session-modal');
+      const name = dialog.querySelector('input');
+      const dir = dialog.querySelector('input[list]');
+      const draftKept = name.value === 'draft' && document.activeElement === name && dir.value === '/work';
+      const filter = getComputedStyle(dialog.parentElement).backdropFilter;
+      const other = dialog.querySelector('button[title="${otherDir}"]');
+      other.click();
+      return { draftKept, filter };
+    })()`);
+    await waitFor(() => evaluate(`document.querySelector('.session-modal input[list]').value === '${otherDir}'`), "choosing a directory did not update the form");
+    const colors = await evaluate(`(() => {
+      const root = document.documentElement;
+      const theme = root.dataset.theme;
+      const dialog = document.querySelector('.session-modal');
+      const samples = [];
+      for (const mode of ['light', 'dark']) {
+        root.dataset.theme = mode;
+        for (const row of dialog.querySelectorAll('.session-workspace-item, .session-workspace-tag')) {
+          const style = getComputedStyle(row);
+          samples.push({ mode, background: style.backgroundColor, text: style.color });
+        }
+      }
+      root.dataset.theme = theme;
+      return samples;
+    })()`);
+    const luminance = (rgb) => {
+      const [r, g, b] = rgb.match(/[\d.]+/g).map(channel => Number(channel) / 255)
+        .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+      return r * 0.2126 + g * 0.7152 + b * 0.0722;
+    };
+    const badColors = colors.filter(({ mode, background, text }) => {
+      const bg = luminance(background), fg = luminance(text);
+      const contrast = (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
+      return (mode === "light" ? bg <= fg : bg >= fg) || contrast < 4.5;
+    });
+    if (fieldReads > 1 || !result.draftKept || result.filter !== "none" || !colors.length || badColors.length) {
+      throw new Error(`new session under streaming: ${JSON.stringify({ fieldReads, ...result, badColors })}`);
+    }
+    console.log("PASS new session: live directory change, draft and focus, theme contrast and static veil");
   }
 } finally {
   try { browser?.close(); } catch {}

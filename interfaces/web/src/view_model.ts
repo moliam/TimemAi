@@ -410,6 +410,30 @@ export type SuggestedWorkspace = {
   current: boolean;
 };
 
+type WorkspaceSession = Pick<Session,
+  "session_id" | "current_dir" | "state" | "active_turn_id" | "workers"
+>;
+
+function workspaceBusy(session: WorkspaceSession) {
+  return session.state === "working" || !!session.active_turn_id ||
+    session.workers.some((worker) => worker.state === "working");
+}
+
+// A preview replaces its Session and turns array without changing the picker.
+// Compare only the ordered inputs used below, not histories or worker details.
+export function sameWorkspaceSessions(
+  previous: readonly WorkspaceSession[],
+  next: readonly WorkspaceSession[],
+): boolean {
+  return previous === next || (previous.length === next.length && previous.every((a, index) => {
+    const b = next[index];
+    return a === b || (
+      a.session_id === b.session_id && a.current_dir === b.current_dir &&
+      workspaceBusy(a) === workspaceBusy(b)
+    );
+  }));
+}
+
 /**
  * Directories a new session is likely to be created in: the cwd of every
  * session already in this Timem instance comes first, because users usually
@@ -417,7 +441,7 @@ export type SuggestedWorkspace = {
  * dirs follow. Sessions on the same cwd are merged so each path appears once.
  */
 export function suggestSessionWorkspaces(
-  sessions: Pick<Session, "session_id" | "ordinal" | "state" | "current_dir" | "active_turn_id" | "workers">[],
+  sessions: readonly WorkspaceSession[],
   knownDirs: string[],
   activeSessionId: string | null,
 ): SuggestedWorkspace[] {
@@ -437,10 +461,7 @@ export function suggestSessionWorkspaces(
     if (!dir) continue;
     const entry = ensure(dir);
     entry.inUse += 1;
-    entry.working ||=
-      session.state === "working" ||
-      !!session.active_turn_id ||
-      session.workers.some((worker) => worker.state === "working");
+    entry.working ||= workspaceBusy(session);
     entry.current ||= session.session_id === activeSessionId;
   }
   for (const dir of knownDirs) ensure(dir);
