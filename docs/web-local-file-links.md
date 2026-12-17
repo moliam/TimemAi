@@ -24,7 +24,9 @@
 ## 阅读体验
 
 - 页头显示文件名（悬停可见根目录下的相对路径）、语言或类型、大小和下载入口。图片可点开原图。
-- 所有文本均显示可点击的行号。长行默认折行，可关闭换行横向滚动，行号栏固定。复制多行时保留空行、不带行号。每页 1,200 行，两端各多展示最多 10 行上下文。导航栏可翻页或返回链接指定行。
+- **Markdown（`.md` / `.markdown`）默认渲染为排版文档**：标题、列表、任务列表、表格、引用、代码块高亮、脚注和删除线；页头提供“查看源码”，带 `#L<n>` 的链接仍直接打开带行号的源码视图。原始 HTML 不执行，`javascript:`/`data:`/`file:` 链接和相对链接降级为文本，远程图片由 CSP 拦截。渲染结果不缓存，票据到期即释放。
+- **CSV/TSV 默认渲染为表格**：首行作表头，单元格全部转义，不计算公式；超过行/列/输出预算时提示并保留“查看源码”。
+- 所有源码文本均显示可点击的行号。长行默认折行，可关闭换行横向滚动，行号栏固定。复制多行时保留空行、不带行号。每页 1,200 行，两端各多展示最多 10 行上下文。导航栏可翻页或返回链接指定行。
 - Host 使用 syntect 与 two-face 扩展语法库，按文件名、扩展名和已读取的首行（如 shebang）识别语言。支持 C/C++、Rust、Python、Go、Java、Kotlin、Swift、JavaScript、TypeScript/TSX、Shell、SQL 和多种配置格式等。未知类型仍可按行阅读。[语法库来源及许可证](https://github.com/CosmicHorrorDev/two-face/blob/v0.4.3/generated/acknowledgements_full.md)。
 
 ## 安全边界
@@ -33,17 +35,18 @@
 - 远程签发需通过 WebUI 认证。预览 URL 不携带长期 access token，但能连接到 Host 且持有该 URL 的人可在有效期内访问该文件，勿转发。过期会阻止新的请求（包括翻页、刷新、下载），不会清除已加载或保存的内容。
 - 只允许当前 Session CWD 和配置的 workspace 根目录内的常规文件；目标路径在签发与访问时都会 `canonicalize`，拒绝 `..`、绝对路径越界和符号链接逃逸。
 - HTML/XML/SVG 等内容按文本转义显示，不作为活动页面执行；只有常见位图扩展名会以图片响应。
+- Markdown 由 comrak 解析，原始 HTML 不透传；输出再经 ammonia 统一限制标签、属性、协议和相对链接。类型识别只决定尝试哪种易读视图，任何内容检查或解析失败都退回源码。
 - 预览页使用严格 CSP、`no-store`、`no-referrer`、`nosniff`，不执行脚本；语法高亮在服务端生成转义 HTML，不加载外部脚本、样式或语法资源。
 - 文本预览最多 1 MiB，图片最多 16 MiB，下载最多 64 MiB；超限时只显示截断提示或拒绝下载。
-- 文本渲染最多并发 4 个任务，忙时返回 503。单行超过 4 KiB 或单页超出 256 KiB / 40,000 个样式片段的高亮预算时，相关行降级为带行号的纯文本并提示。
+- 文本渲染最多并发 4 个任务，忙时返回 503。单行超过 4 KiB 或单页超出 256 KiB / 40,000 个样式片段的高亮预算时，相关行降级为带行号的纯文本并提示。Markdown 输出超过 2 MiB 时退回源码；CSV 最多 2,000 行、100 列，输出超过 2 MiB 时退回源码。
 - 下载以 `application/octet-stream` + attachment 返回，文件名做 ASCII 安全化。
 
 ## 测试看护
 
 - Rust `file_preview` 单测：canonical root 边界、票据 TTL 和容量、图片类型、下载文件名。
-- Host `web_host_tests`：签发、越界拒绝、未认证访问、跨语言实际着色、跨行注释、转义、超长行、分页、目标越界、二进制和图片入口。
+- Host `web_host_tests`：签发、越界拒绝、未认证访问、跨语言实际着色、跨行注释、转义、超长行、分页、目标越界、二进制和图片入口；Markdown 的标题/表格/任务列表/代码高亮、原始 HTML 转义、危险链接降级、`#L` 强制源码、CSV/TSV 表格转义与回退。
 - Bridge 路由测试：`POST /api/file-preview-links` 与 `GET /api/file-preview/:ticket` 的方法约束。
-- Web `file_links.test.ts` 和 Markdown 渲染测试：文件路径、行列后缀、片段与链接文字；`stream-preview-product.mjs` 用真实 Host 和 Chrome 验证聊天链接直达 TypeScript 第 1350 行、明暗主题、宽窄屏、横滚、行号点击及复制空行。
+- Web `file_links.test.ts` 和 Markdown 渲染测试：文件路径、行列后缀、片段与链接文字；`stream-preview-product.mjs` 用真实 Host 和 Chrome 验证聊天链接直达 TypeScript 第 1350 行、明暗主题、宽窄屏、横滚、行号点击及复制空行；同时验证 Markdown 默认渲染、表格/任务列表/代码高亮、无脚本执行和“查看源码”切换。
 
 ## 当前限制
 

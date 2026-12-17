@@ -366,7 +366,7 @@ async function startBrowser(url) {
 
 // Check actual Markdown click -> ticket -> popup. Load that URL in the
 // controlled target as well so geometry and text selection can be inspected.
-async function verifyReader(browser) {
+async function verifyReader(browser, chatUrl) {
   const clicked = await browser.call("Runtime.evaluate", {
     expression: `document.querySelector('.turn-final-delivery .markdown-local-file-link').click()`,
     userGesture: true,
@@ -412,6 +412,62 @@ async function verifyReader(browser) {
     assert(await browser.evaluate(`document.querySelector(':target')?.id === 'L1360'`), "line gutter navigation failed");
   }
   console.log("PASS actual file link: restored Markdown, ticket, TypeScript, deep line anchor, wrap, gutter and clean selection on desktop/mobile");
+  await browser.call("Page.navigate", {url: chatUrl});
+  await waitFor(() => browser.evaluate(`document.querySelector('.turn-final-delivery')?.textContent.includes('HTTP final')`), "chat did not return after reader check");
+}
+
+// Markdown links open a rendered document, not a raw pre block.
+async function verifyMarkdown(browser) {
+  // Reuse the ticket endpoint through the real UI click, then inspect the same
+  // controlled target. A second popup target is unnecessary and can race the
+  // first one when both are opened in quick succession.
+  await waitFor(() => browser.evaluate(`!![...document.querySelectorAll('.turn-final-delivery .markdown-local-file-link')].find(a => a.dataset.localFile.endsWith('guide.md'))`), "guide.md link missing from restored answer");
+  const before = new Set((await browser.call("Target.getTargets")).targetInfos.map(t => t.targetId));
+  const clicked = await browser.call("Runtime.evaluate", {
+    expression: `(() => {
+      const a = [...document.querySelectorAll('.turn-final-delivery .markdown-local-file-link')].find(a => a.dataset.localFile.endsWith('guide.md'));
+      if (!a) return 'missing';
+      a.click();
+      return 'ok';
+    })()`,
+    userGesture: true,
+  });
+  assert(!clicked.exceptionDetails && clicked.result?.value === "ok", "missing guide.md link");
+  let popup;
+  await waitFor(async () => {
+    const {targetInfos} = await browser.call("Target.getTargets");
+    popup = targetInfos.find(t => !before.has(t.targetId) && t.type === "page" && t.url.includes("/api/file-preview/"));
+    return !!popup;
+  }, "markdown reader did not open");
+  const url = new URL(popup.url);
+  assert(url.searchParams.get("view") !== "source", "markdown should render by default");
+  await browser.call("Target.closeTarget", {targetId: popup.targetId});
+  await browser.call("Page.bringToFront");
+  for (const [theme, width] of [["dark", 1440], ["light", 390]]) {
+    url.searchParams.set("theme", theme);
+    await browser.call("Emulation.setDeviceMetricsOverride", {width, height: 820, deviceScaleFactor: 1, mobile: false});
+    await browser.call("Page.navigate", {url: url.href});
+    await waitFor(() => browser.evaluate(`document.querySelector('.md-body h1')?.textContent === 'Guide' && document.querySelector('.md-body table') && document.querySelector('.md-body input[type=checkbox]')`), "markdown did not render on " + theme);
+    const info = await browser.evaluate(`(() => {
+      const body = document.querySelector('.md-body');
+      return {
+        table: !!body.querySelector('table'),
+        task: !!body.querySelector('input[type=checkbox]'),
+        code: !!body.querySelector('pre code'),
+        xss: !!window.__md_xss,
+        script: !!document.querySelector('script'),
+        bad: !!document.querySelector('a[href^="javascript:"]'),
+        source: [...document.querySelectorAll('nav a')].some(a => /View source|查看源码/.test(a.textContent)),
+        overflow: document.documentElement.scrollWidth <= innerWidth + 1,
+      };
+    })()`);
+    assert(!info.xss && !info.script && !info.bad, `markdown safety: ${JSON.stringify(info)}`);
+    assert(info.table && info.task && info.code && info.source && info.overflow, `markdown layout: ${JSON.stringify(info)}`);
+    const link = await browser.evaluate(`[...document.querySelectorAll('nav a')].find(a => /View source|查看源码/.test(a.textContent)).href`);
+    await browser.call("Page.navigate", {url: link});
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.row code')`), "markdown source toggle failed");
+  }
+  console.log("PASS actual file link: Markdown renders safely with table, task list, highlighted code, theme and source toggle");
 }
 
 async function main() {
@@ -424,7 +480,7 @@ async function main() {
   const scenario = process.env.STREAM_PREVIEW_SCENARIO ?? "normal";
   const protocol = process.env.STREAM_PREVIEW_PROTOCOL ?? "xml";
   const readerFixture = protocol === "native" && process.env.STREAM_UI_MODE !== "false" && scenario === "normal";
-  const summary = readerFixture ? "HTTP final\n\n[reader.ts:1350](reader.ts#L1350)" : "HTTP final";
+  const summary = readerFixture ? "HTTP final\n\n[reader.ts:1350](reader.ts#L1350) and [guide.md](guide.md)" : "HTTP final";
   if (readerFixture) {
     const lines = Array.from({length: 1520}, (_, i) => `const value${i + 1}: number = ${i + 1};`);
     lines[1348] = "// Start here";
@@ -433,6 +489,14 @@ async function main() {
     lines[1351] = "export default answer;";
     lines[1352] = "// " + "wide".repeat(100);
     await writeFile(join(mem, "reader.ts"), lines.join("\r\n"));
+    await writeFile(join(mem, "guide.md"), [
+      "# Guide", "", "Hello **world**.", "",
+      "- [x] done", "- [ ] todo", "",
+      "| A | B |", "|---|---|", "| 1 | 2 |", "",
+      "```rust", "fn main() { println!(\"hi\"); }", "```", "",
+      "<script>window.__md_xss = true</script>", "",
+      "[bad](javascript:alert(1)) [ok](https://example.com)", "",
+    ].join("\n"));
   }
   const responses = process.env.STREAM_API_PROTOCOL === "openai-responses";
   const streamMode = process.env.STREAM_UI_MODE !== "false";
@@ -729,7 +793,8 @@ async function main() {
     await waitFor(() => browser.evaluate(`!!document.querySelector('button.session[title="HTTP streaming acceptance"]')`), "session missing after final reload");
     await browser.evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]').click()`);
     await waitFor(() => browser.evaluate(`document.querySelector('.turn-final-delivery')?.textContent.includes('HTTP final')`), "final lost on reload");
-    if (readerFixture) await verifyReader(browser);
+    const chatUrl = await browser.evaluate(`location.href`);
+    if (readerFixture) { await verifyReader(browser, chatUrl); await verifyMarkdown(browser); }
     console.log(`PASS actual Host + HTTP SSE + Chrome: api=${responses ? "responses" : "chat"} protocol=${protocol} scenario=${scenario}; browser submission, early preview, final persisted and restored on reload`);
   } catch(error) { console.error(logs); console.error("product process", {pid:child.pid, exitCode:child.exitCode, signalCode:child.signalCode}); console.error("requests",requests); console.error("received event types", received.map(e => e.type)); console.error("command acknowledgements", JSON.stringify(received.filter(e => e.type === "command_ack"))); console.error("action evidence", JSON.stringify(received.flatMap(raw => { const e=raw.type === "semantic_event" ? raw.event : raw; return e.event?.topic?.name === "core.action" ? [e.event.payload] : []; }))); console.error("host errors", JSON.stringify(received.filter(e => JSON.stringify(e).includes("host_error")))); if(browser)console.error(await browser.evaluate("document.body.innerText")); throw error; }
   finally {

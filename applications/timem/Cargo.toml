@@ -30,6 +30,9 @@ serde_json = "1"
 syntect = { version = "=5.2.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
 toml = "0.8"
 two-face = "=0.4.3"
+comrak = { version = "=1.4.0", default-features = false, features = ["syntect-onig"] }
+ammonia = "=4.2.6"
+csv = "=1.4.0"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]

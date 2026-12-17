@@ -22,9 +22,12 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-#[path = "file_preview_reader.rs"]
+mod code;
+mod csv;
+mod detect;
+mod markdown;
 mod reader;
-use reader::{FileInfo, Reader};
+use reader::{FileInfo, Reader, RichView};
 
 pub const FILE_PREVIEW_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_FILE_PREVIEW_TICKETS: usize = 128;
@@ -192,6 +195,7 @@ pub struct FilePreviewQuery {
     #[serde(default)]
     raw: bool,
     line: Option<u32>,
+    view: Option<String>,
     theme: Option<String>,
     lang: Option<String>,
 }
@@ -278,7 +282,8 @@ pub async fn serve_file_preview(
             .into_owned(),
         size: metadata.len(),
     };
-    if let Some(content_type) = image_content_type(&target) {
+    let kind = detect::kind(&target);
+    if let detect::FileKind::Image(content_type) = kind {
         if query.raw {
             if metadata.len() > MAX_IMAGE_PREVIEW_BYTES {
                 return reader.error(
@@ -311,6 +316,7 @@ pub async fn serve_file_preview(
             reader.label("该文件不是图片。", "This file is not an image."),
         );
     }
+    let view = detect::view(&query, kind);
     // Parsing source is CPU-bound. Keep it off the HTTP/WebSocket executor
     // and do not queue unlimited jobs when several previews are opened.
     let Ok(permit) = TEXT_RENDER_SLOTS.try_acquire() else {
@@ -324,7 +330,13 @@ pub async fn serve_file_preview(
     };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        reader.text(&target, &file, query.line)
+        match (kind, view) {
+            (detect::FileKind::Markdown, detect::View::Rendered) => {
+                markdown::render(reader, &target, &file)
+            }
+            (detect::FileKind::Csv, detect::View::Rendered) => csv::render(reader, &target, &file),
+            _ => reader.text(&target, &file, query.line, rich_view(kind), None),
+        }
     })
     .await
     .unwrap_or_else(|_| {
@@ -405,16 +417,10 @@ fn safe_header_filename(name: &str) -> String {
     }
 }
 
-fn image_content_type(path: &Path) -> Option<&'static str> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        "bmp" => Some("image/bmp"),
-        "ico" => Some("image/x-icon"),
-        "avif" => Some("image/avif"),
+fn rich_view(kind: detect::FileKind) -> Option<RichView> {
+    match kind {
+        detect::FileKind::Markdown => Some(RichView::Markdown),
+        detect::FileKind::Csv => Some(RichView::Csv),
         _ => None,
     }
 }
@@ -527,10 +533,16 @@ mod tests {
 
     #[test]
     fn image_types_are_explicit_and_svg_stays_text() {
-        assert_eq!(image_content_type(Path::new("a.PNG")), Some("image/png"));
-        assert_eq!(image_content_type(Path::new("a.jpeg")), Some("image/jpeg"));
-        assert_eq!(image_content_type(Path::new("a.svg")), None);
-        assert_eq!(image_content_type(Path::new("a.txt")), None);
+        assert_eq!(
+            detect::image_content_type(Path::new("a.PNG")),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect::image_content_type(Path::new("a.jpeg")),
+            Some("image/jpeg")
+        );
+        assert_eq!(detect::image_content_type(Path::new("a.svg")), None);
+        assert_eq!(detect::image_content_type(Path::new("a.txt")), None);
     }
 
     #[test]

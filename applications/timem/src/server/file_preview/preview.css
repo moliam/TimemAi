@@ -46,7 +46,7 @@ input { margin: 0; accent-color: var(--accent); cursor: pointer; width: 15px; he
 .error { height: auto; padding: 28px; max-width: 560px; margin: 12vh auto; }
 .error p { margin-bottom: 0; color: var(--muted); overflow-wrap: anywhere; }
 .image { overflow: auto; display: grid; place-items: center; flex: 1; background: var(--bar); cursor: zoom-in; }
-img { max-width: 100%; max-height: calc(100dvh - 140px); object-fit: contain; }
+.image img { max-width: 100%; max-height: calc(100dvh - 140px); object-fit: contain; }
 .viewer { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
 .rows {
   padding-block: 12px 24px; min-width: 100%; tab-size: 4;
@@ -65,9 +65,9 @@ img { max-width: 100%; max-height: calc(100dvh - 140px); object-fit: contain; }
 }
 .number::before { content: attr(data-line); }
 .number:hover, :target > .number { color: var(--accent); text-decoration: none; box-shadow: inset 3px 0 var(--accent); }
-code { padding-inline: 1.2em; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.row code { padding-inline: 1.2em; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
 main:has(#wrap:not(:checked)) .rows { width: max-content; }
-main:has(#wrap:not(:checked)) code { white-space: pre; }
+main:has(#wrap:not(:checked)) .row code { white-space: pre; }
 .comment { color: var(--comment); font-style: italic; }
 .keyword { color: var(--keyword); font-weight: 600; }
 .string { color: var(--string); }
@@ -88,6 +88,44 @@ main:has(#wrap:not(:checked)) code { white-space: pre; }
   .notice { padding: 6px 12px; font-size: 12px; }
   .rows { font-size: 13px; }
   .row { grid-template-columns: calc(var(--digits) + 1.6em) minmax(0, 1fr); }
-  code { padding-inline: .75em; }
+  .row code { padding-inline: .75em; }
   .number { padding-right: .7em; }
+}
+
+/* Markdown reading view */
+.md-body { max-width: 900px; margin: 0 auto; padding: 26px 32px 72px; line-height: 1.72; overflow-wrap: anywhere; }
+.md-body > :first-child { margin-top: 0; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4, .md-body h5, .md-body h6 {
+  margin: 1.45em 0 .45em; line-height: 1.28; letter-spacing: -.01em;
+}
+.md-body h1 { font-size: 1.85em; padding-bottom: .22em; border-bottom: 1px solid var(--edge); }
+.md-body h2 { font-size: 1.45em; }
+.md-body h3 { font-size: 1.2em; }
+.md-body h4, .md-body h5, .md-body h6 { font-size: 1.02em; color: var(--muted); }
+.md-body p { margin: .65em 0; }
+.md-body ul, .md-body ol { margin: .55em 0; padding-left: 1.55em; }
+.md-body li { margin: .2em 0; }
+.md-body blockquote { margin: .9em 0; padding: .15em 1em; border-left: 3px solid var(--edge); color: var(--muted); }
+.md-body hr { border: 0; border-top: 1px solid var(--edge); margin: 1.6em 0; }
+.md-body a { text-decoration: underline; text-underline-offset: 2px; }
+.md-body pre { margin: .9em 0; padding: 12px 14px; overflow: auto; background: var(--bar); border: 1px solid var(--edge); border-radius: 8px; line-height: 1.55; }
+.md-body pre code { display: block; padding: 0; background: none; white-space: pre; }
+.md-body code { font: .92em/1.55 ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace; background: var(--hover); padding: .1em .32em; border-radius: 4px; }
+.md-body table { display: block; width: max-content; max-width: 100%; margin: .9em 0; overflow: auto; border-collapse: collapse; }
+.md-body th, .md-body td { border: 1px solid var(--edge); padding: 6px 10px; text-align: left; }
+.md-body th { background: var(--bar); }
+.md-body img { max-width: 100%; height: auto; }
+.md-body input[type="checkbox"] { width: 14px; height: 14px; margin: 0 .4em 0 0; vertical-align: middle; }
+.md-body .footnote-definition { margin: .8em 0; padding-left: 1em; color: var(--muted); }
+.md-body .footnote-reference a { text-decoration: none; }
+/* CSV table view */
+.csv-view { overflow: auto; }
+.csv-wrap { min-width: 100%; width: max-content; }
+.csv { border-collapse: collapse; font: 13px/1.45 ui-monospace, "SFMono-Regular", Consolas, monospace; }
+.csv th, .csv td { border: 1px solid var(--edge); padding: 6px 10px; text-align: left; vertical-align: top; white-space: pre-wrap; min-width: 72px; }
+.csv th { position: sticky; top: 0; background: var(--bar); font-weight: 600; }
+.csv tbody tr:nth-child(even) { background: var(--hover); }
+@media (max-width: 700px), (max-height: 540px) {
+  .md-body { padding: 18px 14px 56px; }
+  .md-body pre { padding: 10px; }
 }

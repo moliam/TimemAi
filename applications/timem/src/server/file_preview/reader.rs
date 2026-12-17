@@ -1,25 +1,17 @@
 //! Script-free reader for an already authorized preview. All source text, including
 //! highlighted ranges, is escaped. Never reopen a file to guess its language.
 use super::{
-    html_escape, MAX_FILE_DOWNLOAD_BYTES, MAX_IMAGE_PREVIEW_BYTES, MAX_TEXT_PREVIEW_BYTES,
+    code, html_escape, MAX_FILE_DOWNLOAD_BYTES, MAX_IMAGE_PREVIEW_BYTES, MAX_TEXT_PREVIEW_BYTES,
 };
 use axum::{
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
 };
-use std::{fmt::Write as _, io::Read, path::Path, sync::OnceLock};
-use syntect::{
-    easy::HighlightLines,
-    highlighting::{Color, ThemeSet},
-    parsing::{SyntaxReference, SyntaxSet},
-};
+use std::{fmt::Write as _, io::Read, path::Path};
 
 // Bound DOM size independently of bytes (a MiB of newlines is a million rows).
 const PAGE_LINES: usize = 1200;
 const CONTEXT_LINES: usize = 10;
-const MAX_SYNTAX_LINE_BYTES: usize = 4096;
-const MAX_SYNTAX_BYTES: usize = 256 * 1024;
-const MAX_COLORED_RUNS: usize = 40_000;
 
 pub(super) struct FileInfo {
     pub name: String,
@@ -42,7 +34,7 @@ impl Reader {
         }
     }
 
-    fn theme(self) -> &'static str {
+    pub(super) fn theme(self) -> &'static str {
         if self.light {
             "light"
         } else {
@@ -59,7 +51,7 @@ impl Reader {
             self.label("zh-CN", "en"),
             self.theme(),
             html_escape(title),
-            include_str!("file_preview.css")
+            include_str!("preview.css")
         );
         (status, [
             (header::CACHE_CONTROL, "no-store"),
@@ -79,7 +71,13 @@ impl Reader {
         )
     }
 
-    fn document(self, file: &FileInfo, kind: &str, controls: &str, body: &str) -> Response {
+    pub(super) fn document(
+        self,
+        file: &FileInfo,
+        kind: &str,
+        controls: &str,
+        body: &str,
+    ) -> Response {
         let name = html_escape(&file.name);
         let path = html_escape(&file.path);
         let download = if file.size <= MAX_FILE_DOWNLOAD_BYTES {
@@ -121,18 +119,24 @@ impl Reader {
         self.document(file, self.label("图片", "Image"), "", &body)
     }
 
-    pub fn text(self, target: &Path, file: &FileInfo, line: Option<u32>) -> Response {
-        let mut head = Vec::new();
-        if std::fs::File::open(target)
-            .and_then(|f| f.take(MAX_TEXT_PREVIEW_BYTES).read_to_end(&mut head))
-            .is_err()
-        {
-            return self.error(
-                StatusCode::GONE,
-                self.label("文件已不可读。", "The file is no longer readable."),
-            );
-        }
-        if head.contains(&0) {
+    pub fn text(
+        self,
+        target: &Path,
+        file: &FileInfo,
+        line: Option<u32>,
+        rich: Option<RichView>,
+        fallback_notice: Option<&'static str>,
+    ) -> Response {
+        let mut head = match read_text_head(target) {
+            Ok(head) => head,
+            Err(_) => {
+                return self.error(
+                    StatusCode::GONE,
+                    self.label("文件已不可读。", "The file is no longer readable."),
+                )
+            }
+        };
+        if is_binary(&head) {
             return self.document(
                 file,
                 self.label("二进制", "Binary"),
@@ -146,16 +150,8 @@ impl Reader {
                 ),
             );
         }
-        let truncated = file.size > MAX_TEXT_PREVIEW_BYTES;
-        if truncated {
-            // Remove only an incomplete final UTF-8 sequence, not a real U+FFFD.
-            if let Err(err) = std::str::from_utf8(&head) {
-                if err.error_len().is_none() {
-                    head.truncate(err.valid_up_to());
-                }
-            }
-        }
-        let text = String::from_utf8_lossy(&head);
+        let text = decode_text(&mut head);
+        let truncated = head.truncated;
         let total = text.lines().count();
         let requested = line.unwrap_or(1) as usize;
         let valid = (1..=total).contains(&requested);
@@ -168,6 +164,9 @@ impl Reader {
         let start = (page * PAGE_LINES).saturating_sub(CONTEXT_LINES);
         let end = total.min((page + 1) * PAGE_LINES + CONTEXT_LINES);
         let mut notice = String::new();
+        if let Some(message) = fallback_notice {
+            notice.push_str(message);
+        }
         if truncated {
             notice.push_str(self.label("仅预览前 1 MiB。", "Showing the first 1 MiB only. "));
         }
@@ -186,7 +185,7 @@ impl Reader {
         if total == 0 {
             notice.push_str(self.label("文件为空。", "This file is empty."));
         }
-        let (language, rows, limited) = render_lines(target, &text, start, end);
+        let (language, rows, limited) = code::render_lines(target, &text, start, end);
         if limited {
             notice.push_str(self.label(
                 "部分内容因高亮预算限制按纯文本显示。",
@@ -194,6 +193,18 @@ impl Reader {
             ));
         }
         let mut controls = String::from("<nav>");
+        if let Some(view) = rich {
+            let label = match view {
+                RichView::Markdown => self.label("阅读文档", "Read document"),
+                RichView::Csv => self.label("表格视图", "Table view"),
+            };
+            let _ = write!(
+                controls,
+                r#"<a href="?theme={}&amp;lang={}&amp;view=rendered">{label}</a>"#,
+                self.theme(),
+                self.label("zh", "en")
+            );
+        }
         if start > 0 {
             self.page_link(
                 &mut controls,
@@ -246,14 +257,52 @@ impl Reader {
         )
     }
 
-    fn page_link(self, out: &mut String, line: usize, label: &str) {
+    pub(super) fn page_link(self, out: &mut String, line: usize, label: &str) {
         let _ = write!(
             out,
-            r#"<a href="?theme={}&amp;lang={}&amp;line={line}#L{line}">{label}</a>"#,
+            r#"<a href="?theme={}&amp;lang={}&amp;line={line}&amp;view=source#L{line}">{label}</a>"#,
             self.theme(),
             self.label("zh", "en")
         );
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RichView {
+    Markdown,
+    Csv,
+}
+
+pub(super) struct TextHead {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
+
+pub(super) fn read_text_head(target: &Path) -> std::io::Result<TextHead> {
+    let file = std::fs::File::open(target)?;
+    let size = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_PREVIEW_BYTES).read_to_end(&mut bytes)?;
+    Ok(TextHead {
+        bytes,
+        truncated: size > MAX_TEXT_PREVIEW_BYTES,
+    })
+}
+
+pub(super) fn is_binary(head: &TextHead) -> bool {
+    head.bytes.contains(&0)
+}
+
+pub(super) fn decode_text(head: &mut TextHead) -> String {
+    if head.truncated {
+        // Remove only an incomplete final UTF-8 sequence, not a real U+FFFD.
+        if let Err(err) = std::str::from_utf8(&head.bytes) {
+            if err.error_len().is_none() {
+                head.bytes.truncate(err.valid_up_to());
+            }
+        }
+    }
+    String::from_utf8_lossy(&head.bytes).into_owned()
 }
 
 fn size_label(n: u64) -> String {
@@ -264,120 +313,4 @@ fn size_label(n: u64) -> String {
     } else {
         format!("{n} B")
     }
-}
-
-fn syntax_for<'a>(set: &'a SyntaxSet, path: &Path, text: &str) -> Option<&'a SyntaxReference> {
-    // Unlike find_syntax_for_file, probing the in-memory head never reads past
-    // the preview cap, even on an unknown extension with no line endings.
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| set.find_syntax_by_extension(name))
-        .or_else(|| {
-            path.extension()?
-                .to_str()
-                .and_then(|ext| set.find_syntax_by_extension(ext))
-        })
-        .or_else(|| {
-            text.lines()
-                .next()
-                .filter(|s| s.len() <= MAX_SYNTAX_LINE_BYTES)
-                .and_then(|s| set.find_syntax_by_first_line(s))
-        })
-        .filter(|syntax| syntax.name != set.find_syntax_plain_text().name)
-}
-
-// Map the embedded base16 syntax palette to reader tokens. The same grammar
-// scopes get contrasting foregrounds in both themes, including on :target.
-fn ink(color: Color) -> &'static str {
-    match (color.r, color.g, color.b) {
-        (0x65, 0x73, 0x7e) | (0x4f, 0x5b, 0x66) => "comment",
-        (0xb4, 0x8e, 0xad) => "keyword",
-        (0xa3, 0xbe, 0x8c) | (0xa6, 0xe2, 0x2e) => "string",
-        (0xd0, 0x87, 0x70) | (0xab, 0x79, 0x67) => "constant",
-        (0x8f, 0xa1, 0xb3) | (0x96, 0x7e, 0xfb) => "function",
-        (0xeb, 0xcb, 0x8b) => "type",
-        (0x96, 0xb5, 0xb4) => "operator",
-        (0xbf, 0x61, 0x6a) | (0xf9, 0x26, 0x72) => "variable",
-        _ => "",
-    }
-}
-
-fn render_lines(
-    path: &Path,
-    text: &str,
-    start: usize,
-    end: usize,
-) -> (Option<&'static str>, String, bool) {
-    static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
-    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
-    let set = SYNTAXES.get_or_init(two_face::syntax::extra_no_newlines);
-    let syntax = syntax_for(set, path, text);
-    let theme = THEMES
-        .get_or_init(ThemeSet::load_defaults)
-        .themes
-        .get("base16-ocean.dark");
-    let mut parser = syntax.zip(theme).map(|(s, t)| HighlightLines::new(s, t));
-    let mut limited = syntax.is_some() && parser.is_none();
-    let mut bytes_left = MAX_SYNTAX_BYTES;
-    let mut runs_left = MAX_COLORED_RUNS;
-    let mut rows = String::new();
-    // Warm the state for multiline constructs above the page. Do not parse
-    // every preceding page on a deep jump, nor consume the page's budget.
-    let warm_start = start.saturating_sub(100);
-    let mut warm_bytes = 32 * 1024;
-    for (index, source) in text.lines().enumerate().take(end).skip(warm_start) {
-        let budget = if index < start {
-            &mut warm_bytes
-        } else {
-            &mut bytes_left
-        };
-        let ranges = if let Some(highlighter) = &mut parser {
-            if source.len() <= MAX_SYNTAX_LINE_BYTES && source.len() <= *budget && runs_left > 0 {
-                *budget -= source.len();
-                highlighter
-                    .highlight_line(source, set)
-                    .ok()
-                    .filter(|tokens| tokens.len() <= runs_left)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if parser.is_some() && ranges.is_none() {
-            // A skipped line can change the lexer state. Don't keep painting
-            // the rest of the file as a comment or string from before it.
-            parser = syntax.zip(theme).map(|(s, t)| HighlightLines::new(s, t));
-            limited = true;
-        }
-        if index < start {
-            continue;
-        }
-        let n = index + 1;
-        let _ = write!(
-            rows,
-            r##"<div class="row" id="L{n}"><a class="number" href="#L{n}" data-line="{n}" aria-label="L{n}" tabindex="-1"></a><code>"##
-        );
-        if let Some(tokens) = ranges {
-            runs_left -= tokens.len();
-            for (style, token) in tokens {
-                let class = ink(style.foreground);
-                let escaped = html_escape(token);
-                if class.is_empty() || token.trim().is_empty() {
-                    rows.push_str(&escaped);
-                } else {
-                    let _ = write!(rows, r#"<span class="{class}">{escaped}</span>"#);
-                }
-            }
-        } else {
-            rows.push_str(&html_escape(source));
-        }
-        // An empty grid cell has height but no selectable line break. Keep
-        // empty source lines when copying a range across multiple rows.
-        if source.is_empty() {
-            rows.push_str("<br>");
-        }
-        rows.push_str("</code></div>");
-    }
-    (syntax.map(|s| s.name.as_str()), rows, limited)
 }

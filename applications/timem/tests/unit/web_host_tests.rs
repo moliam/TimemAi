@@ -9695,6 +9695,81 @@ async fn file_preview_highlights_source_across_languages() {
 }
 
 #[tokio::test]
+async fn file_preview_renders_markdown_safely() {
+    let source = b"# Guide\n\nHello **world**.\n\n- [x] done\n- [ ] todo\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\n<script>window.__md_xss = true</script>\n\n[bad](javascript:alert(1)) [ok](https://example.com)\n\n![pic](secret.png)\n";
+    let html = file_preview_fixture("guide.md", source, "view=rendered&theme=dark&lang=en").await;
+    assert!(html.contains("class=\"md-body\""));
+    assert!(html.contains("<h1>Guide</h1>"), "{html}");
+    assert!(html.contains("<strong>world</strong>"));
+    assert!(html.contains("<table>"));
+    assert!(html.contains("type=\"checkbox\""));
+    assert!(
+        html.contains("class=\"keyword\""),
+        "code block not highlighted"
+    );
+    assert!(html.contains("&lt;script&gt;"), "raw HTML must be escaped");
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("href=\"javascript:"));
+    assert!(html.contains("href=\"https://example.com\""));
+    assert!(html.contains("rel=\"noopener noreferrer\""));
+    assert!(html.contains("View source"));
+    assert!(!html.contains("href=\"secret.png\""));
+}
+
+#[tokio::test]
+async fn file_preview_markdown_line_opens_source_and_view_links_keep_context() {
+    let source = b"# Title\n\nbody\n";
+    let html = file_preview_fixture("guide.md", source, "line=2&theme=light&lang=zh").await;
+    assert!(html.contains("id=\"L2\""));
+    assert!(html.contains("阅读文档"));
+    assert!(!html.contains("class=\"md-body\""));
+    let html = file_preview_fixture("guide.md", source, "view=source&theme=light&lang=zh").await;
+    assert!(
+        html.contains("view=rendered") && html.contains("theme=light") && html.contains("lang=zh")
+    );
+}
+
+#[tokio::test]
+async fn file_preview_renders_csv_as_an_escaped_table() {
+    let source = b"name,note\n\"a,b\",\"<b>x</b>\"\nplain,ok\n";
+    let html = file_preview_fixture("data.csv", source, "view=rendered&lang=en").await;
+    assert!(html.contains("class=\"csv\""));
+    assert!(
+        html.contains("<th>name</th>") && html.contains("<th>note</th>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<td>a,b</td>") && html.contains("&lt;b&gt;x&lt;/b&gt;"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<td>plain</td>") && html.contains("<td>ok</td>"),
+        "{html}"
+    );
+    assert!(!html.contains("<b>x</b>"));
+    assert!(html.contains("View source"));
+    let html = file_preview_fixture("data.tsv", b"a\tb\n1\t2\n", "view=rendered&lang=en").await;
+    assert!(
+        html.contains("<th>a</th>") && html.contains("<th>b</th>"),
+        "tsv header missing: {html}"
+    );
+    assert!(
+        html.contains("<td>1</td>") && html.contains("<td>2</td>"),
+        "{html}"
+    );
+}
+
+#[tokio::test]
+async fn file_preview_misclassified_rich_files_fall_back_to_source() {
+    let html = file_preview_fixture("fake.md", b"\0binary", "view=rendered").await;
+    assert!(html.contains("Binary") && !html.contains("class=\"md-body\""));
+    let html = file_preview_fixture("fake.csv", b"\0binary", "view=rendered").await;
+    assert!(html.contains("Binary") && !html.contains("class=\"csv\""));
+    let html = file_preview_fixture("fake.csv", b"a\tb\n", "view=rendered&lang=en").await;
+    assert!(html.contains("class=\"csv\"") || html.contains("Could not parse"));
+}
+
+#[tokio::test]
 async fn file_preview_bounds_rows_and_keeps_text_without_highlighting() {
     let source = format!("{}\nlet answer = 42;\n", "x".repeat(100_000));
     let html = file_preview_fixture("long.rs", source.as_bytes(), "line=2").await;

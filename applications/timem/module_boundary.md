@@ -30,6 +30,12 @@ The product Web host is split by internal responsibility under `src/server/`:
   performed incrementally. New code should enter the narrowest existing submodule rather than
   rebuilding these responsibilities in the parent.
 
+- `src/server/file_preview/` is the read-only workspace preview component. `detect.rs` only chooses a view from
+  extension/type and never widens access; `reader.rs` owns the page shell and source view; `code.rs` shares
+  syntect highlighting; `markdown.rs` and `csv.rs` are isolated rich views behind the same ticket, path, CSP and
+  size budgets. Renderers do not touch tickets, authorization, routing or the network, and any content/parse
+  failure falls back to the line-numbered source view.
+
 - `src/scope_isolation.rs` owns the startup-only decision to re-exec the current process into a
   private systemd user scope before any process-wide state is initialized. It never manages other
   processes, and a failed relocation falls back to the current scope with a visible warning.
