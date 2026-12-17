@@ -91,6 +91,7 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   type: a terminal host, server host, or desktop app may expose local command
   execution, while a mobile app or sandboxed host may not.
 - Prompt context construction and runtime-injected context sections.
+- `src/skills` owns bounded local Skill discovery, reviewed-version selection, merge and metadata-only rendering. Runtime-owned resident work, Skill and work-file deltas follow the static prefix and stay outside compressible history; see `docs/session-skills.md`.
 - Session prompt component assembly. Core owns the per-session pending prompt
   component buffer, `submit_prompt_component(...)`, and `build_next_prompt()`.
   Runtime/model/user/action outputs enter the next model prompt as structured

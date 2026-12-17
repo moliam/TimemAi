@@ -1198,3 +1198,16 @@ fn native_static_prompt_owns_the_completion_trailer_and_rounds_stay_append_only(
         "native rounds must extend the previous request byte-for-byte so prefix caches hit"
     );
 }
+
+#[test]
+fn native_reasoning_upgrade_never_repeats_static_finish_instruction() {
+    let prompt = format!("[BEGIN SYSTEM PROMPT]\n{NATIVE_RESPONSE_TRAILER}\n[END SYSTEM PROMPT]\n[BEGIN DELTA delta_id: pd_1]\n## USER\nquestion");
+    let upgraded = apply_reasoning_intensity_upgrade_trailer(&prompt, ToolCallMode::Native);
+    assert!(upgraded.starts_with(&prompt));
+    assert_eq!(upgraded.matches("call the task_finished tool").count(), 1);
+    assert_eq!(upgraded.matches("stronger reasoning").count(), 1);
+    assert_eq!(
+        upgraded,
+        apply_reasoning_intensity_upgrade_trailer(&upgraded, ToolCallMode::Native)
+    );
+}

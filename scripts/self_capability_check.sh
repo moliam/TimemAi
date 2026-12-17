@@ -53,6 +53,15 @@ run_exact agent_core lib "" capability::tests::host_profile_without_bash_keeps_n
 run_dimension "long work / bounded context and resumable compaction"
 run_exact agent_core test core_tests long_context_forces_shrink_at_ninety_percent_window_with_compaction_instruction
 run_exact agent_core lib "" session_runtime::tests::session_turn_scratch_context_offload_records_id_and_continues
+run_exact agent_core lib "" prompt_component_tests::resident_skills_survive_compression_without_changing_system_or_replaying_files
+run_exact agent_core lib "" prompt_component_tests::resident_prefix_remains_byte_stable_through_tool_continuations_and_rescans
+run_exact agent_core lib "" prompt_component_tests::resident_compaction_matrix_rejects_protected_refs_then_keeps_and_offloads_only_history
+run_exact agent_core lib "" prompt_component_tests::compaction_and_retry_dispatch_send_one_trailer_and_one_attachment_card
+run_exact agent_core lib "" prompt_render::tests::native_reasoning_upgrade_never_repeats_static_finish_instruction
+run_exact agent_core lib "" prompt_cache::tests::quoted_resident_markers_in_a_checkpoint_never_start_new_cache_blocks
+run_exact timem_session lib "" tests::resident_refresh_is_consumed_once_and_never_triggers_a_followup_turn
+run_exact timem lib "" server::tests::compaction_completion_refreshes_resident_instructions_without_a_synthetic_input
+run_exact agent_core test skill_library skill_share_is_idempotent_across_cwds_and_preserves_target_off
 run_exact agent_core lib "" prompt_component_tests::native_context_compress_persists_summary_after_replacing_all_old_deltas
 
 run_dimension "runtime completeness / terminal ordering and late input ownership"

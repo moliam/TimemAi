@@ -516,7 +516,8 @@ pub(super) fn command_lane(
 fn durable_command_result(event: &WireEvent) -> Option<Value> {
     if matches!(
         event,
-        WireEvent::SessionApiKeyRevealed { .. }
+        WireEvent::SkillResult { .. }
+            | WireEvent::SessionApiKeyRevealed { .. }
             | WireEvent::McpServerSecretsRevealed { .. }
             | WireEvent::ModelEndpointSecretRevealed { .. }
             | WireEvent::ModelEndpointShareExported { .. }

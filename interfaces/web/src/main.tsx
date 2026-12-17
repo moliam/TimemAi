@@ -1,4 +1,6 @@
 import { useThrottledValue } from "./use_throttled_value";
+import { SkillPanel, type SkillListener } from "./skill_panel";
+import { PackageOpen } from "lucide-react";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon } from "./tool_invocation";
 import { EMPTY_TURN_EDITS_SUMMARY, FileEditsChip, FileEditsPanel, TurnEditsSummaryBox, turnFileChangesSummary } from "./file_edits_view";
@@ -847,6 +849,8 @@ function TimemApp() {
   const memorySettingsOpenRef = useRef(false);
   memorySettingsOpenRef.current =
     showAppearance && settingsSection === "memory";
+  const [skillSession, setSkillSession] = useState<string | null>(null);
+  const skillListener = useRef<SkillListener | null>(null);
   const [showMcp, setShowMcp] = useState(false);
   const [mcpPanelAnchorRight, setMcpPanelAnchorRight] = useState<number | null>(null);
   const [newSessionTarget, setNewSessionTarget] = useState<{
@@ -1950,6 +1954,7 @@ function TimemApp() {
   );
 
   const clearAllPendingCommands = useCallback(() => {
+    setSkillSession(null);
     interruptEndpointShare();
     creatingSessionRef.current = false;
     cancellingSessionIds.current.clear();
@@ -2277,6 +2282,10 @@ function TimemApp() {
         eventCursorRef.current = event.event_seq;
         return;
       }
+      if (event.type === "skill_result" || event.type === "skills_changed") {
+        skillListener.current?.(event);
+        return;
+      }
       if (event.type === "model_endpoint_share_exported" || event.type === "model_endpoint_share_imported") {
         finishEndpointShare(
           event.request_id,
@@ -2292,6 +2301,10 @@ function TimemApp() {
         )) return;
         const completed = sentCommandsRef.current.get(event.command_id);
         sentCommandsRef.current.delete(event.command_id);
+        if (completed?.type === "skills") {
+          if (event.status === "rejected") skillListener.current?.(event);
+          return;
+        }
         if (
           event.status === "committed" &&
           completed?.type === "model_endpoint_delete_many" &&
@@ -5752,6 +5765,26 @@ function TimemApp() {
               )}
               <button
                 type="button"
+                className="icon-button skills-button"
+                title={t("skills.title")}
+                aria-label={t("skills.title")}
+                aria-haspopup="dialog"
+                aria-expanded={!!skillSession && skillSession === activeSession?.session_id}
+                disabled={!activeSession || sessionWorkLocked}
+                onClick={() => {
+                  setShowAppearance(false);
+                  setShowRuntime(false);
+                  setShowMcp(false);
+                  setShowToolRepo(false);
+                  if (showMailbox) closeMailboxPanel();
+                  if (showTimers) closeTimersPanel();
+                  setSkillSession(activeSession?.session_id ?? null);
+                }}
+              >
+                <PackageOpen size={18} />
+              </button>
+              <button
+                type="button"
                 ref={mcpButtonRef}
                 title={mcpLabel}
                 aria-label={mcpLabel}
@@ -5938,6 +5971,16 @@ function TimemApp() {
               onSaveMailboxCapacity={saveMemMailboxCapacity}
               onSaveFavoriteCapacity={saveMemFavoriteCapacity}
               onSwitchMemory={switchMemWorkspace}
+            />
+          )}
+          {activeSession && !sessionWorkLocked && skillSession === activeSession.session_id && (
+            <SkillPanel
+              key={`${skillSession}:${activeSession.current_dir}`}
+              sessionId={skillSession}
+              name={activeSession.display_name}
+              send={sendCommand}
+              listener={skillListener}
+              onClose={() => setSkillSession(null)}
             />
           )}
           {showMcp && (

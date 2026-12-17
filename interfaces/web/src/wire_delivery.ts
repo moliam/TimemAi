@@ -8,6 +8,7 @@ import { WireEvent } from "./protocol";
  */
 const DIRECT_EVENT_TYPES: ReadonlySet<WireEvent["type"]> = new Set([
   "command_ack",
+  "skill_result",
   "host_error",
   "runtime_notice",
   "history_page",

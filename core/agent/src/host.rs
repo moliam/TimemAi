@@ -1990,6 +1990,12 @@ pub trait TurnUi {
         false
     }
 
+    /// A replacement for the current work slots, not an input. Only consumed
+    /// when a model request was already needed; it can never start a turn.
+    fn take_resident_work_refresh(&mut self) -> Option<String> {
+        None
+    }
+
     fn apply_pending_runtime_updates(
         &mut self,
         _core: &mut crate::AgentCore,

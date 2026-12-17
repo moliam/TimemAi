@@ -196,6 +196,27 @@ fn prompt_delta_segment_starts(text: &str) -> Vec<usize> {
         }
     }
     starts.sort_unstable();
+    // Resident slots are only legal in the initial run, once per key. A user,
+    // tool result, or compression summary quoting a marker is still history.
+    // Do not split that payload or let it create another addressable slot.
+    if text.contains(crate::prompt_render::RESIDENT_PREFIX) {
+        let mut history = false;
+        let mut residents = std::collections::BTreeSet::new();
+        starts.retain(|&start| {
+            let line = text[start..]
+                .split_once('\n')
+                .map_or(&text[start..], |(line, _)| line);
+            if line.contains(crate::prompt_render::RESIDENT_PREFIX) {
+                if let Some(id) = segment_delta_id(line)
+                    .filter(|id| id.starts_with(crate::prompt_render::RESIDENT_PREFIX))
+                {
+                    return !history && residents.insert(id);
+                }
+            }
+            history = true;
+            true
+        });
+    }
     starts
 }
 

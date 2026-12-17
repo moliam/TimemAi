@@ -31,6 +31,7 @@ It may contain:
   cross-group movement. The Host remains authoritative for persisted library
   state.
 - System settings presentation. The first-level System category may expose Host-owned, MEM-persisted configuration such as the exact per-tool model-visible result budget, plus stable browser presentation preferences such as showing answers while they are generated. Experimental switches remain grouped in a distinct Beta subsection. The browser sends intent and renders authoritative snapshot/events; it must not independently enforce Core prompt-size policy.
+- `skill_panel.tsx` renders Session Skill directory, preview and share projections. Host replies are authoritative; only transient panel state and request correlation live in the browser.
 - MCP server management presentation: transport-specific forms, connection and
   tool-count status, per-Session enable switches, reconnect/edit/delete
   controls, responsive layout, and redacted secret placeholders.

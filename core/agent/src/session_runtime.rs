@@ -555,6 +555,17 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     };
                     continue;
                 }
+                if let Some(context) = ui.take_resident_work_refresh() {
+                    // An unchanged refresh must not consume a model round, enqueue
+                    // an input or add even a one-line compaction reminder.
+                    if core.refresh_resident_work(&context) {
+                        step = CoreStep::NeedModel {
+                            prompt: core.build_next_prompt(),
+                            rounds_remaining: core.remaining_rounds(),
+                        };
+                        continue;
+                    }
+                }
                 let supplements = normalize_user_supplements_with_context(
                     ui.drain_user_supplements_with_context(),
                 );

@@ -16,6 +16,7 @@ dependencies = [
  "libc",
  "rcgen",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",
@@ -24,6 +25,7 @@ dependencies = [
  "timem_platform",
  "timem_ui_contract",
  "tokio",
+ "yaml-rust",
 ]
 
 [[package]]

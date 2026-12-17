@@ -243,40 +243,61 @@ pub fn jobmanager_report(inputs: &RuntimeInfoInputs) -> Option<String> {
     }
 }
 
-/// Identity of the last rendered caps outcome, so a runtime update (WebUI
-/// system settings) is reported again while an unchanged healthy outcome is
-/// not repeated on every request.
-static RESOURCE_CAPS_LAST_RENDERED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-fn resource_caps_identity(application: &crate::os::ResourceCapsApplication) -> String {
-    format!(
-        "{:?}|{:?}|{:?}",
-        application.caps, application.cpu, application.mem
-    )
+// Quota degradation must be visible on *every* request, but the warning is
+// stable and may be long. Keep it in the resident prefix, not a moving tail.
+// Cache just one immutable platform snapshot. Reapplying the caps replaces it.
+#[derive(Default)]
+pub(super) struct ResourceNotice {
+    last: Option<std::sync::Arc<crate::os::ResourceCapsApplication>>,
+    text: Option<std::sync::Arc<str>>,
+    healthy_delivered: bool,
 }
 
-/// resource reporter: instance resource caps visibility. Reports the caps the
-/// host applied plus their kernel-side scope. A healthy outcome is reported
-/// once per distinct value; a degraded, unsupported, or invalid outcome
-/// stays visible on every request, because the kernel-side bound is then
-/// missing and lighter shell-job usage is the only soft compensation.
-pub fn resource_report(_inputs: &RuntimeInfoInputs) -> Option<String> {
-    let application = crate::os::instance_resource_caps_application()?;
-    let identity = resource_caps_identity(&application);
-    let already_rendered = match RESOURCE_CAPS_LAST_RENDERED.lock() {
-        Ok(guard) => guard.as_deref() == Some(identity.as_str()),
-        Err(_) => false,
-    };
-    let rendered = render_resource_caps_report(
-        &application,
-        crate::os::system_cpu_cores(),
-        crate::os::system_mem_total_bytes(),
-        already_rendered,
-    )?;
-    if let Ok(mut guard) = RESOURCE_CAPS_LAST_RENDERED.lock() {
-        *guard = Some(identity);
+impl ResourceNotice {
+    pub(super) fn refresh(
+        &mut self,
+        application: std::sync::Arc<crate::os::ResourceCapsApplication>,
+    ) {
+        if self.last.as_deref() == Some(application.as_ref()) {
+            return;
+        }
+        self.text = render_resource_caps_report(
+            &application,
+            crate::os::system_cpu_cores(),
+            crate::os::system_mem_total_bytes(),
+            false,
+        )
+        .map(Into::into);
+        self.last = Some(application);
+        self.healthy_delivered = false;
     }
-    Some(rendered)
+
+    pub(super) fn notice(&mut self, resident: bool) -> Option<std::sync::Arc<str>> {
+        let healthy = self.last.as_ref()?.fully_applied();
+        if healthy == resident || (healthy && self.healthy_delivered) {
+            return None;
+        }
+        self.healthy_delivered = healthy;
+        self.text.clone()
+    }
+}
+
+fn resource_notice(resident: bool) -> Option<std::sync::Arc<str>> {
+    static NOTICE: std::sync::LazyLock<std::sync::Mutex<ResourceNotice>> =
+        std::sync::LazyLock::new(Default::default);
+    let application = crate::os::instance_resource_caps_application()?;
+    let mut state = NOTICE.lock().unwrap_or_else(|err| err.into_inner());
+    state.refresh(application);
+    state.notice(resident)
+}
+
+pub(crate) fn resident_resource_report() -> Option<std::sync::Arc<str>> {
+    resource_notice(true)
+}
+
+/// The healthy outcome needs just one request-local report per distinct setting.
+pub fn resource_report(_inputs: &RuntimeInfoInputs) -> Option<String> {
+    resource_notice(false).map(|text| text.to_string())
 }
 
 fn describe_cap_status(status: &crate::os::ResourceCapStatus) -> String {

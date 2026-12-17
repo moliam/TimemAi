@@ -28428,7 +28428,7 @@ impl ModelClient for CompactionRefreshCaptureModel {
 }
 
 #[test]
-fn compaction_completion_refreshes_resident_instructions_through_the_supplement_shuttle() {
+fn compaction_completion_refreshes_resident_instructions_without_a_synthetic_input() {
     let _env = work_instruction_env_guard();
     let mut state = routing_test_state();
     let ordinal = state.sessions.lock().unwrap().len() as u32;
@@ -28507,7 +28507,7 @@ fn compaction_completion_refreshes_resident_instructions_through_the_supplement_
 
     // The instruction file appears mid-turn; the compaction completes while
     // the turn keeps running. The Host's completed-compression hook must push
-    // the fresh block through the supplement shuttle on its own (no direct
+    // the fresh block through the resident slot on its own (no direct
     // call from the test).
     std::fs::write(workspace.join("AGENTS.md"), "unique_wi_refresh_rules").unwrap();
     compact_released.store(true, Ordering::SeqCst);
@@ -28550,6 +28550,10 @@ fn compaction_completion_refreshes_resident_instructions_through_the_supplement_
         "the post-compaction prompt must carry the refreshed block: {}",
         captured[captured.len() - 1]
     );
+    let latest = captured.last().unwrap();
+    assert_eq!(latest.matches("Session work file: ").count(), 1);
+    assert_eq!(latest.matches("unique_wi_refresh_rules").count(), 1);
+    assert!(!latest.contains("Context compaction finished;"));
     assert!(state.sessions.lock().unwrap()[&session_id]
         .messages
         .iter()
@@ -29013,4 +29017,58 @@ fn mid_turn_screenshot_supplement_reaches_the_model_as_an_image_part() {
         "the image part must carry the attachment's bytes"
     );
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn skill_commands_limit_targets_to_this_mem_and_send_private_results_only_to_requester() {
+    let state = routing_test_state();
+    start_web_turn(&state, "session_b", &"提问".repeat(100)).unwrap();
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let turn = sessions
+            .get_mut("session_b")
+            .unwrap()
+            .turns
+            .last_mut()
+            .unwrap();
+        let mut automatic = turn.user_entries[0].clone();
+        automatic.kind = "timer".into();
+        automatic.text = "not a question".into();
+        turn.user_entries.push(automatic);
+    }
+    let mut events = state.events.subscribe();
+    let command = ClientCommand::Skills {
+        session_id: "session_a".into(),
+        action: SkillAction::Targets { offset: 0 },
+    };
+    assert!(command.result_is_direct() && command.result_is_sensitive());
+    let event = handle_command_with_id(&state, TEST_PORT, Some("lookup"), command)
+        .unwrap()
+        .unwrap();
+    let WireEvent::SkillResult {
+        request_id,
+        result: SkillResult::Targets { targets, total, .. },
+        ..
+    } = event
+    else {
+        panic!("missing targets")
+    };
+    assert_eq!(request_id, "lookup");
+    assert_eq!(total, 1);
+    assert_eq!(targets[0].session_id, "session_b");
+    assert_eq!(targets[0].display_name, "Agent 1");
+    assert_eq!(targets[0].question, format!("{}…", "提问".repeat(60)));
+    assert!(events.try_recv().is_err());
+    let share = ClientCommand::Skills {
+        session_id: "session_a".into(),
+        action: SkillAction::Share {
+            target_session_id: "missing".into(),
+        },
+    };
+    assert!(share.uses_global_mutation_barrier());
+    assert_eq!(
+        handle_command_with_id(&state, TEST_PORT, Some("missing"), share).unwrap_err(),
+        "skill_target_invalid"
+    );
+    assert!(events.try_recv().is_err());
 }

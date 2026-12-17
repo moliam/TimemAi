@@ -1944,7 +1944,7 @@ pub fn new_stored_session(
     }
 }
 
-fn validate_session_id(value: &str) -> Result<(), String> {
+pub(crate) fn validate_session_id(value: &str) -> Result<(), String> {
     let valid = !value.is_empty()
         && value.len() <= 160
         && value

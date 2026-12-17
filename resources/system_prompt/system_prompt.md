@@ -46,7 +46,10 @@ deltas may belong to completed tasks.
 
 {{PROMPT_CONTEXT_STRUCTURE}}
 
-Each dynamic delta has a `delta_id` that can be used for context maintenance.
+Each dynamic delta has a `delta_id`. Only history ids (`pd_`) are for context maintenance.
+A `resident_` delta is current runtime state, not history: it can change between
+requests, survives compression automatically, and must not be kept or offloaded by id.
+A `temp_` delta is request-local; do not keep or offload it either.
 
 Prompt delta example:
 

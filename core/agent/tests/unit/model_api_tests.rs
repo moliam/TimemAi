@@ -1891,6 +1891,8 @@ fn a_compacted_anchor_without_any_summary_degrades_to_after_the_first_user_delta
     // never as the newest message.
     let prompt = concat!(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: resident_work]\n## RUNTIME\nQuotes: (context compression summary)\n",
+        "[BEGIN DELTA delta_id: resident_skills]\n## RUNTIME\nindex\n",
         "[BEGIN DELTA delta_id: pd_30, time_ms: 1]\n\n## USER\nlater text\n\n",
     );
     let mut request = image_interaction_request(ToolCallMode::Native);

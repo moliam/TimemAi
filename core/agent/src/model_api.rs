@@ -578,13 +578,20 @@ fn reattached_image_insert_index(body: &Value, protocol: ApiProtocol) -> usize {
                 .unwrap_or_default(),
         }
     };
+    // Runtime slots are not user-history anchors, even when an instruction
+    // file quotes the compaction summary syntax.
+    let is_history = |text: &str| {
+        prompt_delta_id(text).is_some_and(|id| {
+            !id.starts_with(crate::prompt_render::RESIDENT_PREFIX) && !id.starts_with("temp_")
+        })
+    };
     let is_summary_delta = |item: &Value| -> bool {
         let role = item.get("role").and_then(Value::as_str);
         if role != Some("user") {
             return false;
         }
         let text = item_text(item);
-        prompt_delta_id(&text).is_some()
+        is_history(&text)
             && (text.contains("(context compression summary)")
                 || text.contains("kind=\"context_compression_summary\""))
     };
@@ -596,10 +603,11 @@ fn reattached_image_insert_index(body: &Value, protocol: ApiProtocol) -> usize {
         item.get("role").and_then(Value::as_str) == Some("user")
             && item_text(item).trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER
     };
-    let anchor = items
-        .iter()
-        .rposition(is_summary_delta)
-        .or_else(|| items.iter().position(is_user_delta));
+    let anchor = items.iter().rposition(is_summary_delta).or_else(|| {
+        items
+            .iter()
+            .position(|item| is_user_delta(item) && is_history(&item_text(item)))
+    });
     let Some(anchor) = anchor else {
         return items.len();
     };

@@ -62,6 +62,7 @@ fn manual_compact_ui(
     let (event_tx, _event_rx) = std::sync::mpsc::channel();
     let (_reply_tx, reply_rx) = std::sync::mpsc::channel();
     let mailbox = Arc::new(Mutex::new(SupplementMailbox {
+        resident_work_refresh: None,
         accepting: true,
         queue: Vec::new(),
     }));
@@ -148,6 +149,7 @@ fn manual_compact_queue_rejects_closed_mailbox() {
     let handle = CoreSessionWorkerHandle {
         command_tx,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
+            resident_work_refresh: None,
             accepting: false,
             queue: Vec::new(),
         })),
@@ -170,6 +172,7 @@ fn failed_durable_supplement_append_releases_command_id_for_retry() {
     let handle = CoreSessionWorkerHandle {
         command_tx,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
+            resident_work_refresh: None,
             accepting: true,
             queue: Vec::new(),
         })),
@@ -213,6 +216,7 @@ fn failed_runtime_update_notification_rolls_back_pending_update() {
     let handle = CoreSessionWorkerHandle {
         command_tx,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
+            resident_work_refresh: None,
             accepting: false,
             queue: Vec::new(),
         })),
@@ -253,6 +257,7 @@ fn recovered_turn_batch_rejects_duplicate_ids_and_rolls_back_closed_send() {
     let handle = CoreSessionWorkerHandle {
         command_tx,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
+            resident_work_refresh: None,
             accepting: false,
             queue: Vec::new(),
         })),
@@ -2268,6 +2273,7 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
         context_id: "context_0".to_string(),
         worker_id: "worker_0".to_string(),
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
+            resident_work_refresh: None,
             accepting: false,
             queue: Vec::new(),
         })),
@@ -6366,6 +6372,7 @@ fn model_response_event_carries_debug_reasoning_for_the_matching_round() {
             context_id: "context_0".to_string(),
             worker_id: "worker_0".to_string(),
             supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
+                resident_work_refresh: None,
                 accepting: true,
                 queue: Vec::new(),
             })),
@@ -6427,4 +6434,17 @@ fn model_response_event_carries_debug_reasoning_for_the_matching_round() {
     };
     assert!(reasoning.is_empty());
     assert!(!reasoning_truncated);
+}
+
+#[test]
+fn resident_refresh_is_consumed_once_and_never_triggers_a_followup_turn() {
+    use agent_core::TurnUi as _;
+    let (mut ui, mailbox, _) = manual_compact_ui("resident_refresh");
+    mailbox.lock().unwrap().resident_work_refresh = Some("current".to_string());
+    assert!(ui.drain_user_supplements_with_context().is_empty());
+    assert_eq!(ui.take_resident_work_refresh().as_deref(), Some("current"));
+    assert!(ui.take_resident_work_refresh().is_none());
+    mailbox.lock().unwrap().resident_work_refresh = Some("late".to_string());
+    assert!(ui.close_supplements_for_host_handoff().is_empty());
+    assert!(ui.take_resident_work_refresh().is_none());
 }

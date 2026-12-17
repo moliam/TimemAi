@@ -1,3 +1,4 @@
+import { setupSkills, verifySkills } from "./skills-product.mjs";
 import { createStartupDiagnostics } from "./browser-startup.mjs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -621,6 +622,7 @@ async function main() {
     await waitFor(()=>browser.evaluate(`!!document.querySelector('textarea[aria-label="Message Timem"]')`),"composer missing");
     await waitFor(() => browser.evaluate(`!!document.querySelector('button.session[title="HTTP streaming acceptance"]')`), "session button missing");
     await browser.evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]')?.click()`);
+    if (readerFixture) await setupSkills(browser, mem, waitFor);
     await browser.evaluate(`(() => { const e=document.querySelector('textarea[aria-label="Message Timem"]'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,'HTTP streaming acceptance'); e.dispatchEvent(new Event('input',{bubbles:true})); })()`);
     await browser.evaluate(`document.querySelector('textarea[aria-label="Message Timem"]').focus()`);
     await browser.call("Input.dispatchKeyEvent",{type:"keyDown",key:"Enter",code:"Enter",windowsVirtualKeyCode:13});
@@ -794,6 +796,7 @@ async function main() {
     await browser.evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]').click()`);
     await waitFor(() => browser.evaluate(`document.querySelector('.turn-final-delivery')?.textContent.includes('HTTP final')`), "final lost on reload");
     const chatUrl = await browser.evaluate(`location.href`);
+    if (readerFixture) await verifySkills(browser, mem, waitFor, socket, modelInputs, sessionId);
     if (readerFixture) { await verifyReader(browser, chatUrl); await verifyMarkdown(browser); }
     console.log(`PASS actual Host + HTTP SSE + Chrome: api=${responses ? "responses" : "chat"} protocol=${protocol} scenario=${scenario}; browser submission, early preview, final persisted and restored on reload`);
   } catch(error) { console.error(logs); console.error("product process", {pid:child.pid, exitCode:child.exitCode, signalCode:child.signalCode}); console.error("requests",requests); console.error("received event types", received.map(e => e.type)); console.error("command acknowledgements", JSON.stringify(received.filter(e => e.type === "command_ack"))); console.error("action evidence", JSON.stringify(received.flatMap(raw => { const e=raw.type === "semantic_event" ? raw.event : raw; return e.event?.topic?.name === "core.action" ? [e.event.payload] : []; }))); console.error("host errors", JSON.stringify(received.filter(e => JSON.stringify(e).includes("host_error")))); if(browser)console.error(await browser.evaluate("document.body.innerText")); throw error; }

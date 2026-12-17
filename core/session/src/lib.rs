@@ -1,4 +1,5 @@
 pub mod message_queue;
+pub mod skills;
 
 use agent_core::{
     core_initialized_topic_event_with_worker, run_direct_resume_turn_with_model_client,
@@ -451,6 +452,8 @@ impl From<QueuedSupplement> for UnconsumedSupplement {
 
 #[derive(Default)]
 struct SupplementMailbox {
+    // Coalescing state, separate from the input queue and never handed off.
+    resident_work_refresh: Option<String>,
     accepting: bool,
     queue: Vec<QueuedSupplement>,
 }
@@ -1092,6 +1095,18 @@ impl CoreSessionWorkerHandle {
             .map_err(|_| "core_session_worker_stopped".to_string())
     }
 
+    pub fn refresh_resident_work(&self, context: String) -> Result<bool, String> {
+        let mut mailbox = self
+            .supplement_mailbox
+            .lock()
+            .map_err(|_| "supplement_mailbox_poisoned".to_string())?;
+        if !mailbox.accepting {
+            return Ok(false);
+        }
+        mailbox.resident_work_refresh = Some(context);
+        Ok(true)
+    }
+
     pub fn update_session_work_file(&self, path: Option<String>) -> Result<(), String> {
         self.command_tx
             .send(CoreSessionWorkerCommand::SessionWorkFileUpdated { path })
@@ -1116,6 +1131,7 @@ impl CoreSessionWorkerHandle {
     fn close_supplement_mailbox(&self) {
         if let Ok(mut mailbox) = self.supplement_mailbox.lock() {
             mailbox.accepting = false;
+            mailbox.resident_work_refresh = None;
             mailbox.queue.clear();
         }
     }
@@ -1124,6 +1140,7 @@ impl CoreSessionWorkerHandle {
         if let Ok(mut mailbox) = self.supplement_mailbox.lock() {
             if !mailbox.accepting {
                 mailbox.accepting = true;
+                mailbox.resident_work_refresh = None;
                 mailbox.queue.clear();
             }
         }
@@ -2860,6 +2877,14 @@ impl TurnUi for WorkerTurnUi {
             .send(CoreSessionWorkerEvent::TurnProjection(projection.clone()));
     }
 
+    fn take_resident_work_refresh(&mut self) -> Option<String> {
+        self.supplement_mailbox
+            .lock()
+            .ok()?
+            .resident_work_refresh
+            .take()
+    }
+
     fn apply_pending_runtime_updates(
         &mut self,
         core: &mut AgentCore,
@@ -3222,6 +3247,7 @@ impl WorkerTurnUi {
                 let supplements = std::mem::take(&mut mailbox.queue);
                 if supplements.is_empty() {
                     mailbox.accepting = false;
+                    mailbox.resident_work_refresh = None;
                 }
                 self.accept_queued_supplements(supplements)
             })
@@ -3235,6 +3261,7 @@ impl WorkerTurnUi {
             .lock()
             .map(|mut mailbox| {
                 mailbox.accepting = false;
+                mailbox.resident_work_refresh = None;
                 std::mem::take(&mut mailbox.queue)
             })
             .unwrap_or_default();

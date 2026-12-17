@@ -117,6 +117,7 @@ The product Web host is split by internal responsibility under `src/server/`:
   continues to store immutable Role snapshots so past prompts remain readable.
 - MEM-owned System settings such as the validated per-tool model-visible result budget. The Host persists the exact allowed value, projects it in snapshots/events, applies it to new Core workers, and queues updates for existing workers without moving the actual result-envelope gate out of Core.
 - Host-only settings and UI command validation.
+- `server/skills.rs` adapts authenticated Skill commands to Session operations, resolves current Host Sessions and returns previews/target excerpts only to the requester. Only Session invalidation is broadcast.
 - MCP configuration projection and Session enablement routing. Server
   definitions are persisted in the active mem, secrets remain server-side and
   are redacted in browser snapshots, and each Session carries its own enabled

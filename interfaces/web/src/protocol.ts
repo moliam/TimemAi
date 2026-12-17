@@ -724,7 +724,35 @@ export type Snapshot = {
   session_groups: SessionGroup[];
 };
 
+export type SkillAction =
+  | { op: "scan" }
+  | { op: "content"; id: string }
+  | { op: "add_directory" | "remove_directory"; path: string }
+  | { op: "toggle"; id: string; enabled: boolean }
+  | { op: "forget"; name: string }
+  | { op: "targets"; offset: number }
+  | { op: "share"; target_session_id: string };
+
+export type SkillEntry = {
+  name: string; description: string; id: string; path: string; enabled: boolean;
+};
+export type SkillDirectory = {
+  path: string; scope: "project" | "user" | "custom"; entries: SkillEntry[];
+  skipped: number; limited: boolean; unavailable: boolean;
+};
+export type SkillCatalog = { directories: SkillDirectory[]; inactive: string[]; disabled: string[] };
+export type SkillResult =
+  | { kind: "catalog"; catalog: SkillCatalog }
+  | { kind: "content"; path: string; text: string }
+  | { kind: "targets"; offset: number; total: number;
+      targets: { session_id: string; display_name: string; question: string }[] }
+  | { kind: "shared"; target_session_id: string;
+      report: { directories_added: number; choices_added: number; kept: number; skipped: number } }
+  | { kind: "changed" };
+
 export type WireEvent =
+  | { type: "skill_result"; session_id: string; request_id: string; result: SkillResult }
+  | { type: "skills_changed"; session_id: string }
   | {
       type: "hello";
       snapshot: Snapshot;
@@ -987,6 +1015,7 @@ export type WireEvent =
     };
 
 export type ClientCommand =
+  | { type: "skills"; session_id: string; action: SkillAction }
   | {
       type: "session_create";
       display_name?: string;

@@ -98,6 +98,7 @@ pub mod session_runtime;
 pub mod session_store;
 #[path = "../../../resources/capabilities/tools/run_bash.rs"]
 pub mod shell_exec;
+pub mod skills;
 pub mod status_summary;
 pub mod status_view;
 #[path = "../../../resources/capabilities/tools/task_finished.rs"]
@@ -2199,6 +2200,8 @@ pub struct AgentCore {
     memory_dir: PathBuf,
     static_prompt: String,
     runtime_system_context: String,
+    skill_library: Option<skills::SkillLibrary>,
+    residents: prompt_render::ResidentDeltas,
     rendered_static_prompt: String,
     interface_preferences: InterfacePreferences,
     profile: CoreProfile,
@@ -2311,11 +2314,6 @@ pub struct AgentCore {
     /// by path so the model can re-read them if needed. Empty between turns.
     turn_image_attachments: Vec<TurnImageAttachment>,
     last_notifications: Vec<CoreNotification>,
-    /// Last accepted work-instruction block: re-injected right after a
-    /// compaction so the remainder of the turn keeps the project-level
-    /// guidance before the next supporting context arrives.
-    last_work_instruction_context: Option<String>,
-    last_session_work_file_context: Option<String>,
     /// Full worker-role instructions admitted in the latest supporting
     /// context. Re-injected after compaction so a retained reference line
     /// cannot point at a description that was just discarded.
@@ -2427,6 +2425,8 @@ impl AgentCore {
             memory_dir: memory_dir.to_path_buf(),
             static_prompt,
             runtime_system_context: String::new(),
+            skill_library: None,
+            residents: Default::default(),
             rendered_static_prompt,
             interface_preferences,
             profile,
@@ -2488,8 +2488,6 @@ impl AgentCore {
             supplement_image_groups: Vec::new(),
             turn_image_attachments: Vec::new(),
             last_notifications: Vec::new(),
-            last_work_instruction_context: None,
-            last_session_work_file_context: None,
             last_worker_role_contexts: Vec::new(),
             last_tool_repo_hint_context: None,
             session_work_file: None,
@@ -2811,6 +2809,8 @@ impl AgentCore {
         fork.assistant_replay_mode = self.assistant_replay_mode;
         fork.current_prompt_cwd = cwd.as_ref().to_path_buf();
         fork.tool_repo_session_id = self.tool_repo_session_id.clone();
+        fork.skill_library = self.skill_library.clone();
+        fork.refresh_session_skills();
         fork.refresh_rendered_static_prompt();
         fork
     }
@@ -2885,7 +2885,11 @@ impl AgentCore {
         if !canonical.is_dir() {
             return Err("path_is_not_directory".to_string());
         }
+        if self.current_prompt_cwd != canonical {
+            self.residents.work_instructions = None;
+        }
         self.current_prompt_cwd = canonical.clone();
+        self.refresh_session_skills();
         self.cwd_note_pending = true;
         Ok(canonical)
     }
@@ -3329,13 +3333,19 @@ impl AgentCore {
             };
             runtime_info::default_registry().render(&inputs)
         };
-        if let Some(runtime_info) = runtime_info.as_ref() {
-            prompt.push_str("\n\n");
-            prompt.push_str(runtime_info);
-        }
-        if let Some(update_text) = Self::format_running_job_updates(&updates) {
-            prompt.push_str("\n\n");
-            prompt.push_str(&update_text);
+        let update_text = Self::format_running_job_updates(&updates);
+        if runtime_info.is_some() || update_text.is_some() {
+            let current = [runtime_info.as_deref(), update_text.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            prompt_render::append_runtime_delta(
+                &mut prompt,
+                self.response_protocol.suite().prompt_boundaries(),
+                "temp_runtime",
+                current.strip_prefix("## RUNTIME\n").unwrap_or(&current),
+            );
         }
         if let Some(runtime) = runtime {
             let events = updates
@@ -3387,20 +3397,26 @@ impl AgentCore {
         if let Some(trailer) = self.take_memo_deleted_trailer() {
             prompt.push_str(&trailer);
         }
-        if self.context_compress_required {
+        // Admission or a retry may already have appended the attachment card.
+        // Only the trailer was stripped above; do not repeat the card at dispatch.
+        if self.context_compress_required
+            && !matches!(
+                trailer.as_deref(),
+                Some(
+                    prompt_render::CONTEXT_COMPRESS_REQUIRED_TRAILER
+                        | prompt_render::MANUAL_CONTEXT_COMPRESS_TRAILER
+                )
+            )
+        {
             self.push_live_attachment_card(&mut prompt);
         }
-        prompt.push_str("\n\n");
         // The manual wording persists across retries (like the threshold
         // wording) until the compaction succeeds: the context may not be over
         // the limit, so retries must not fall back to "Context is too long".
         if self.context_compress_required {
-            if self.manual_compact_trailer_pending {
-                prompt.push_str(prompt_render::MANUAL_CONTEXT_COMPRESS_TRAILER);
-            } else {
-                prompt.push_str(prompt_render::CONTEXT_COMPRESS_REQUIRED_TRAILER);
-            }
+            self.push_compaction_trailer(&mut prompt);
         } else if let Some(trailer) = trailer {
+            prompt.push_str("\n\n");
             prompt.push_str(&trailer);
         }
         prompt
@@ -3531,6 +3547,25 @@ impl AgentCore {
     ) {
         self.self_tool.set_env_value(key, value);
     }
+    /// A replaceable session delta. Its reserved ID never enters the compressible timeline.
+    pub fn bind_skill_library(&mut self, library: skills::SkillLibrary) {
+        self.skill_library = Some(library);
+        self.refresh_session_skills();
+    }
+
+    fn refresh_session_skills(&mut self) {
+        let Some(library) = &self.skill_library else {
+            return;
+        };
+        let next = library
+            .prompt(&self.current_prompt_cwd)
+            .unwrap_or_else(|error| {
+                eprintln!("[timem_skill_warning] {error}");
+                None
+            });
+        self.residents.session_skills = next;
+    }
+
     fn refresh_rendered_static_prompt(&mut self) {
         let static_prompt = if self.runtime_system_context.is_empty() {
             self.static_prompt.clone()
@@ -3707,8 +3742,10 @@ impl AgentCore {
     }
 
     fn render_prompt_from_deltas(&self, deltas: &[PromptDelta]) -> String {
-        let rendered = prompt_render::render_prompt_with_rendered_static_for_mode(
+        let rendered = prompt_render::render_prompt_with_residents(
             &self.rendered_static_prompt,
+            &self.residents,
+            self.capabilities.contains_tool("readfile"),
             deltas,
             self.response_protocol.suite(),
             self.resolved_tool_call_mode,
@@ -4045,6 +4082,12 @@ impl AgentCore {
         // the resume notice instead.
         self.deltas = snapshot.deltas;
         self.native_exchanges = snapshot.native_exchanges;
+        strip_legacy_work_anchors(&mut self.deltas);
+        // Never replay stale resident slots or bind an exchange to a reserved id.
+        self.deltas
+            .retain(|d| !d.delta_id.starts_with(prompt_render::RESIDENT_PREFIX));
+        self.native_exchanges
+            .retain(|x| !x.delta_id.starts_with(prompt_render::RESIDENT_PREFIX));
         self.last_observed_prompt_tokens = snapshot.last_observed_prompt_tokens;
         // Pending runtime-authority memo notices are runtime state for the
         // next turn; they must survive a restart with the context they
@@ -4097,8 +4140,8 @@ impl AgentCore {
                 })
                 .unwrap_or(false);
         self.restart_notice_restate = None;
-        self.last_work_instruction_context = None;
-        self.last_session_work_file_context = None;
+        self.residents.work_instructions = None;
+        self.residents.work_file = None;
         self.supplement_image_groups.clear();
         self.pending_supplement_images = None;
         self.turn_image_attachments.clear();
@@ -4242,8 +4285,8 @@ impl AgentCore {
     /// to load and carries the unavailable marker).
     fn filter_supporting_context(&mut self, supporting_context: &str) -> String {
         let authoritative = true;
-        let context = self.filter_repeated_work_instructions(supporting_context, authoritative);
-        let context = self.filter_repeated_session_work_file(&context);
+        let context = self.extract_work_instructions(supporting_context, authoritative);
+        let context = self.extract_work_file(&context);
         let context = self.filter_repeated_tool_repo_hint(&context, authoritative);
         self.filter_repeated_worker_roles(&context, authoritative)
     }
@@ -4254,103 +4297,69 @@ impl AgentCore {
     /// value; only a turn-start context may clear them.
     fn filter_supplement_context(&mut self, supporting_context: &str) -> String {
         let authoritative = false;
-        let context = self.filter_repeated_work_instructions(supporting_context, authoritative);
-        let context = self.filter_repeated_session_work_file(&context);
+        let context = self.extract_work_instructions(supporting_context, authoritative);
+        let context = self.extract_work_file(&context);
         let context = self.filter_repeated_tool_repo_hint(&context, authoritative);
         self.filter_repeated_worker_roles(&context, authoritative)
     }
 
-    fn filter_repeated_work_instructions(
-        &mut self,
-        supporting_context: &str,
-        authoritative: bool,
-    ) -> String {
-        let Some((start, end, block)) = work_instruction_context_block(supporting_context) else {
-            // A failed load is not a removal decision: keep the last accepted
-            // block so compaction still re-injects it, and let the marker
-            // reach the model as the visible reason. Without the marker an
-            // authoritative turn-start context carries no project
-            // instructions by the Host's decision; do not resurrect an old
-            // block after a later compaction. A partial supplement context
-            // says nothing about the anchor either way.
-            if !authoritative || supporting_context.contains(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX) {
-                return supporting_context.trim().to_string();
-            }
-            self.last_work_instruction_context = None;
-            return supporting_context.trim().to_string();
-        };
-        // Keep the latest block for compaction re-injection even when this
-        // copy is already visible; the exact visible copy decides whether the
-        // incoming duplicate is emitted.
-        self.last_work_instruction_context = Some(block.to_string());
-        if self.visible_context_contains(block) {
-            return remove_context_range(supporting_context, start, end);
+    /// Post-compaction snapshots are authoritative for work guidance only.
+    /// The host never has to submit a synthetic user/system message to update it.
+    fn refresh_resident_work(&mut self, context: &str) -> bool {
+        let old_instructions = self.residents.work_instructions.take();
+        let old_file = self.residents.work_file.take();
+        let remaining = self.extract_work_instructions(context, true);
+        let note = self.extract_work_file(&remaining);
+        if self.residents.work_file.is_none() {
+            self.residents.work_file = old_file.clone();
         }
-        supporting_context.trim().to_string()
+        if !note.trim().is_empty() {
+            if note.starts_with(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX) {
+                self.residents.work_instructions = old_instructions;
+            }
+            self.submit_prompt_component(
+                PromptComponentRole::system(),
+                "runtime_note",
+                note,
+                "runtime",
+            );
+            return true;
+        }
+        old_instructions != self.residents.work_instructions || old_file != self.residents.work_file
     }
 
-    /// Keeps the session work file pointer as a one-time anchor while still
-    /// admitting changed content. The pointer line is emitted once per visible
-    /// context; a changed content block is emitted without the pointer, so the
-    /// path is never repeated but the latest work state is available. Exact
-    /// visible-block checks make this survive a restored snapshot without
-    /// serializing filter bookkeeping.
-    fn filter_repeated_session_work_file(&mut self, supporting_context: &str) -> String {
-        let block_span = session_work_file_context_block(supporting_context);
-        let pointer_limit = block_span
-            .map(|(start, _, _)| start)
-            .unwrap_or(supporting_context.len());
-        let pointer_span = session_work_file_pointer_span(supporting_context, pointer_limit);
-        if pointer_span.is_none() && block_span.is_none() {
-            return supporting_context.to_string();
+    fn extract_work_instructions(&mut self, context: &str, authoritative: bool) -> String {
+        if let Some((start, end, block)) =
+            work_instruction_context_block(work_anchor_prefix(context))
+        {
+            self.residents.work_instructions = Some(block.to_owned());
+            return remove_context_range(context, start, end);
         }
+        // A failed read or partial supplement is not an explicit deselection.
+        if authoritative && !context.contains(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX) {
+            self.residents.work_instructions = None;
+        }
+        context.trim().to_owned()
+    }
 
-        // Match the exact path rather than the generic prefix: project
-        // instructions or user text may mention “session work file” without
-        // being this session's Host pointer.
-        let pointer_path = pointer_span.and_then(|(start, end)| {
-            session_work_file_pointer_path(&supporting_context[start..end])
-        });
-        let pointer_visible = pointer_path
-            .map(|path| {
-                self.visible_context_contains(&format!("Session work file: {path}"))
-                    || self.visible_context_contains(&format!("session work file: {path}"))
-            })
-            .unwrap_or(false);
-        let block_visible = block_span
-            .map(|(_, _, block)| self.visible_context_contains(block))
-            .unwrap_or(false);
-
-        if let Some((block_start, block_end, _)) = block_span {
-            // Re-injection after compaction must carry the pointer as well as
-            // the content; the next supporting context may only be a turn away.
-            let start = pointer_span.map(|(start, _)| start).unwrap_or(block_start);
-            self.last_session_work_file_context =
-                Some(supporting_context[start..block_end].trim().to_string());
-        } else if self.last_session_work_file_context.is_none() {
-            if let Some((start, end)) = pointer_span {
-                self.last_session_work_file_context =
-                    Some(supporting_context[start..end].trim().to_string());
-            }
+    fn extract_work_file(&mut self, context: &str) -> String {
+        let prefix = work_anchor_prefix(context);
+        let block = session_work_file_context_block(prefix);
+        let pointer = session_work_file_pointer_span(prefix, block.map_or(prefix.len(), |b| b.0))
+            .filter(|&(start, end)| session_work_file_pointer_path(&context[start..end]).is_some());
+        let Some((start, end)) = pointer.or_else(|| block.map(|(start, end, _)| (start, end)))
+        else {
+            return context.to_owned();
+        };
+        let mut value = context[start..end].trim().to_string();
+        let mut rest = context.to_owned();
+        if let (Some(_), Some((from, to, text))) = (pointer, block) {
+            value.push_str("\n\n");
+            value.push_str(text);
+            rest.replace_range(from..to, "");
         }
-
-        if block_visible {
-            let start = pointer_span
-                .map(|(start, _)| start)
-                .or_else(|| block_span.map(|(start, _, _)| start))
-                .unwrap_or(0);
-            let end = block_span
-                .map(|(_, end, _)| end)
-                .or_else(|| pointer_span.map(|(_, end)| end))
-                .unwrap_or(supporting_context.len());
-            return remove_context_range(supporting_context, start, end);
-        }
-        if pointer_visible {
-            if let Some((start, end)) = pointer_span {
-                return remove_context_range(supporting_context, start, end);
-            }
-        }
-        supporting_context.to_string()
+        self.residents.work_file = Some(value);
+        remove_context_range(&rest, start, end)
     }
 
     fn filter_repeated_tool_repo_hint(
@@ -4483,7 +4492,7 @@ impl AgentCore {
         if self.session_work_file != path {
             // A different (or removed) work file invalidates the compaction
             // anchor recorded for the previous path.
-            self.last_session_work_file_context = None;
+            self.residents.work_file = None;
         }
         self.session_work_file = path;
     }
@@ -4622,12 +4631,9 @@ impl AgentCore {
             lines.push(line);
         }
         if let Some(path) = self.session_work_file.as_ref() {
-            // The Host session context carries a one-line work-file pointer
-            // every turn, but Core keeps the pointer + content only once per
-            // visible context; the compaction confirmation also carries the
-            // raw path. Only restate it here when the visible context does
-            // not already carry it (mirrors the mailbox restatement rule).
-            let carried = self.visible_context_contains_line(&format!("Session work file: {path}"))
+            // A host without a work-file slot may still need a one-time pointer.
+            let carried = self.residents.work_file.is_some()
+                || self.visible_context_contains_line(&format!("Session work file: {path}"))
                 || self.visible_context_contains_line(&format!("session work file: {path}"));
             if !carried {
                 lines.push(format!("session work file: {path}"));
@@ -4686,6 +4692,7 @@ impl AgentCore {
         direct_resume: bool,
         system_input: bool,
     ) -> CoreStep {
+        self.refresh_session_skills();
         self.current_round = 0;
         self.round_budget = self.configured_round_budget;
         self.current_stats = UsageStats::zero();
@@ -5012,21 +5019,8 @@ impl AgentCore {
                 || self.forced_compaction_refusals < MAX_CONSECUTIVE_FORCED_COMPACTION_REFUSALS
             {
                 self.current_round = self.current_round.saturating_sub(1);
-                let mut prompt = self.render_request_prompt();
-                let (body, response_trailer) =
-                    prompt_render::split_formatted_response_trailer(&prompt);
-                prompt = body.trim_end().to_string();
-                self.push_live_attachment_card(&mut prompt);
-                prompt.push_str("\n\n");
-                if self.manual_compact_trailer_pending {
-                    prompt.push_str(prompt_render::MANUAL_CONTEXT_COMPRESS_TRAILER);
-                } else {
-                    prompt.push_str(prompt_render::CONTEXT_COMPRESS_REQUIRED_TRAILER);
-                }
-                if let Some(response_trailer) = response_trailer {
-                    prompt.push_str("\n\n");
-                    prompt.push_str(&response_trailer);
-                }
+                let rendered = self.render_request_prompt();
+                let prompt = self.with_compaction_trailer(&rendered);
                 return CoreStep::NeedModel {
                     prompt,
                     rounds_remaining: self.remaining_rounds(),
@@ -5370,21 +5364,7 @@ impl AgentCore {
             self.threshold_compaction_reasoning_required = threshold_followup_required;
             self.manual_compact_trailer_pending = false;
             self.process_scope_prompted_session = None;
-            // The compacted context may have dropped the work-instruction
-            // block. Re-inject the last accepted block right away so the
-            // remainder of this turn keeps the project-level guidance (a
-            // new supporting context only arrives with the next turn).
-            // Re-inject only when compaction actually dropped the block; a
-            // retained copy is never duplicated.
-            if let Some(block) = self.last_work_instruction_context.clone() {
-                if !self.visible_context_contains(&block) {
-                    slices.push(("runtime_note".to_string(), block));
-                }
-            }
-            // The session work file follows the same survival rule.
-            if let Some(context) = self.last_session_work_file_context.clone() {
-                slices.push(("runtime_note".to_string(), context));
-            }
+            // Resident work and skill slots are outside the compressed timeline.
             // Worker-role descriptions and the tool-repository hint are
             // anchors too. Re-inject only when compaction actually dropped
             // them, so a retained copy is never duplicated.
@@ -5479,9 +5459,9 @@ impl AgentCore {
                 .running_jobs_reminder_line()
                 .map(|line| format!("\n{line}"))
                 .unwrap_or_default();
-            // The re-injected work-file context already carries the pointer.
+            // The resident work-file delta already carries the pointer.
             // Only fall back to the bare path when no context was accepted yet.
-            let work_file_line = if self.last_session_work_file_context.is_none() {
+            let work_file_line = if self.residents.work_file.is_none() {
                 self.session_work_file
                     .as_ref()
                     .map(|path| format!("\nsession work file: {path}"))
@@ -6799,25 +6779,26 @@ impl AgentCore {
             }
         }
         if self.context_compress_required {
-            let (body, response_trailer) = prompt_render::split_formatted_response_trailer(&prompt);
-            // The manual wording persists across retries (like the
-            // threshold wording) until the compaction succeeds: the context
-            // may not actually be over the limit, so the retry must not fall
-            // back to "Context is too long".
-            let compact_trailer = if self.manual_compact_trailer_pending {
-                prompt_render::MANUAL_CONTEXT_COMPRESS_TRAILER
-            } else {
-                prompt_render::CONTEXT_COMPRESS_REQUIRED_TRAILER
-            };
-            prompt = body.trim_end().to_string();
-            self.push_live_attachment_card(&mut prompt);
-            prompt.push_str("\n\n");
-            prompt.push_str(compact_trailer);
-            if let Some(response_trailer) = response_trailer {
-                let _ = response_trailer;
-            }
+            return self.with_compaction_trailer(&prompt);
         }
         prompt
+    }
+
+    fn with_compaction_trailer(&self, rendered: &str) -> String {
+        let (body, _) = prompt_render::split_formatted_response_trailer(rendered);
+        let mut prompt = body.trim_end().to_string();
+        self.push_live_attachment_card(&mut prompt);
+        self.push_compaction_trailer(&mut prompt);
+        prompt
+    }
+
+    fn push_compaction_trailer(&self, prompt: &mut String) {
+        prompt.push_str("\n\n");
+        prompt.push_str(if self.manual_compact_trailer_pending {
+            prompt_render::MANUAL_CONTEXT_COMPRESS_TRAILER
+        } else {
+            prompt_render::CONTEXT_COMPRESS_REQUIRED_TRAILER
+        });
     }
 
     fn guard_pending_action_output_budget(&mut self) -> bool {
@@ -10315,8 +10296,86 @@ fn split_text_for_prompt_slices(text: &str, limit: usize) -> Vec<String> {
     chunks
 }
 
+// Host-supplied work anchors precede attachments and role data. Never turn a
+// marker quoted by these dynamic sections into a persistent instruction.
+fn work_anchor_prefix(context: &str) -> &str {
+    let mut offset = 0;
+    let mut in_file = false;
+    for line in context.split_inclusive('\n') {
+        if line.starts_with("[BEGIN PROJECT INSTRUCTION ")
+            || line.starts_with("[BEGIN SESSION INSTRUCTION ")
+        {
+            in_file = true;
+        } else if line.starts_with("[END PROJECT INSTRUCTION")
+            || line.starts_with("[END SESSION INSTRUCTION")
+        {
+            in_file = false;
+        } else if !in_file
+            && (line.starts_with("Files explicitly uploaded by the user for this session:")
+                || line.starts_with("uploaded files:")
+                || line.starts_with("The user attached image file(s):")
+                || line.starts_with(WORKER_ROLE_CONTEXT_PREFIX)
+                || line.starts_with(TOOL_REPO_HINT_PREFIX))
+        {
+            return &context[..offset];
+        }
+        offset += line.len();
+    }
+    context
+}
+
+// Before resident slots, supporting context lived in runtime_note components.
+// Remove only their old work spans. Preserve slice ids, visibility, attachment
+// listings and native exchange ownership, even across the old 12 KiB splits.
+// The Host will supply current instructions; never promote snapshot text.
+fn strip_legacy_work_anchors(deltas: &mut [PromptDelta]) {
+    for delta in deltas {
+        for group in delta.slices.chunk_by_mut(|a, b| {
+            !a.component_id.is_empty()
+                && a.component_id == b.component_id
+                && a.prompt_type == b.prompt_type
+                && a.slice_index.checked_add(1) == Some(b.slice_index)
+        }) {
+            if group[0].prompt_type != "runtime_note" {
+                continue;
+            }
+            let text = group.iter().map(|s| s.text.as_str()).collect::<String>();
+            let prefix = work_anchor_prefix(&text);
+            let project = work_instruction_context_block(prefix).map(|(start, end, _)| start..end);
+            let base = project.as_ref().map_or(0, |r| r.end);
+            let rest = &prefix[base..];
+            let file = session_work_file_context_block(rest).map(|(a, b, _)| base + a..base + b);
+            let pointer = session_work_file_pointer_span(
+                rest,
+                file.as_ref().map_or(rest.len(), |r| r.start - base),
+            )
+            .filter(|&(a, b)| session_work_file_pointer_path(&rest[a..b]).is_some())
+            .map(|(a, b)| base + a..base + b);
+            let spans = [file, pointer, project];
+            let mut offset = 0;
+            for slice in group {
+                let end = offset + slice.text.len();
+                for span in spans.iter().flatten() {
+                    let a = offset.max(span.start);
+                    let b = end.min(span.end);
+                    if a < b {
+                        slice.text.replace_range(a - offset..b - offset, "");
+                    }
+                }
+                offset = end;
+            }
+        }
+        delta
+            .slices
+            .retain(|s| s.prompt_type != "runtime_note" || !s.text.is_empty());
+    }
+}
+
 fn work_instruction_context_block(supporting_context: &str) -> Option<(usize, usize, &str)> {
-    let start = supporting_context.find("work_directory_instructions:")?;
+    let start = supporting_context.find("work_directory_instructions:\n")?;
+    if start > 0 && !supporting_context[..start].ends_with('\n') {
+        return None;
+    }
     // Walk the contiguous instruction blocks. Using `rfind` over the whole
     // remaining context would swallow every later section when an uploaded
     // file happens to contain the same end marker.
@@ -10350,7 +10409,10 @@ fn work_instruction_context_block(supporting_context: &str) -> Option<(usize, us
 
 fn session_work_file_context_block(supporting_context: &str) -> Option<(usize, usize, &str)> {
     let start = supporting_context.find("[BEGIN SESSION INSTRUCTION ")?;
-    let relative_end_marker = supporting_context[start..].find("[END SESSION INSTRUCTION")?;
+    if start > 0 && !supporting_context[..start].ends_with('\n') {
+        return None;
+    }
+    let relative_end_marker = supporting_context[start..].find("\n[END SESSION INSTRUCTION")? + 1;
     let marker_start = start + relative_end_marker;
     let after_marker = supporting_context[marker_start..]
         .find(']')

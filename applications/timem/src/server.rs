@@ -9,6 +9,8 @@ mod response_preview;
 mod self_upgrade;
 mod session_resource_monitor;
 mod session_work_file_monitor;
+mod skills;
+use timem_session::skills::{SkillAction, SkillResult};
 mod websocket_delivery;
 
 #[cfg(test)]
@@ -1396,6 +1398,14 @@ fn session_view_recency(view_focus: &BTreeMap<String, u64>, session: &WebSession
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireEvent {
+    SkillResult {
+        session_id: String,
+        request_id: String,
+        result: SkillResult,
+    },
+    SkillsChanged {
+        session_id: String,
+    },
     SessionTurns {
         session_id: String,
         turns: Vec<WebTurn>,
@@ -1903,6 +1913,10 @@ struct ModelEndpointInput {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientCommand {
+    Skills {
+        session_id: String,
+        action: SkillAction,
+    },
     MailboxClear {
         session_id: String,
     },
@@ -2333,6 +2347,11 @@ enum ClientCommand {
 impl ClientCommand {
     fn mutation_lane(&self) -> Option<String> {
         match self {
+            Self::Skills {
+                action: SkillAction::Share { .. },
+                ..
+            } => Some("global".to_string()),
+            Self::Skills { session_id, .. } => Some(format!("session:{session_id}")),
             Self::TurnHistoryPage { .. }
             | Self::HistoryPage { .. }
             | Self::SessionTurnLocate { .. }
@@ -2434,7 +2453,10 @@ impl ClientCommand {
     fn uses_global_mutation_barrier(&self) -> bool {
         matches!(
             self,
-            Self::RuntimeUpdate { .. }
+            Self::Skills {
+                action: SkillAction::Share { .. },
+                ..
+            } | Self::RuntimeUpdate { .. }
                 | Self::MemSwitch { .. }
                 | Self::MemTemporaryRetentionUpdate { .. }
                 | Self::MemConversationCapacityUpdate { .. }
@@ -2468,7 +2490,12 @@ impl ClientCommand {
     fn result_is_sensitive(&self) -> bool {
         matches!(
             self,
-            Self::SessionApiKeyReveal { .. }
+            Self::Skills {
+                action: SkillAction::Content { .. }
+                    | SkillAction::Scan
+                    | SkillAction::Targets { .. },
+                ..
+            } | Self::SessionApiKeyReveal { .. }
                 | Self::McpServerSecretsReveal { .. }
                 | Self::ModelEndpointSecretReveal { .. }
                 | Self::ModelEndpointShareExport { .. }
@@ -2478,7 +2505,7 @@ impl ClientCommand {
     fn result_is_direct(&self) -> bool {
         matches!(
             self,
-            Self::ModelEndpointShareImport { .. }
+            Self::Skills { .. } | Self::ModelEndpointShareImport { .. }
                 | Self::TurnHistoryPage { .. }
                 | Self::HistoryPage { .. }
                 | Self::SessionTurnLocate { .. }
@@ -4798,6 +4825,9 @@ fn handle_command_with_id(
     command: ClientCommand,
 ) -> Result<Option<WireEvent>, String> {
     match command {
+        ClientCommand::Skills { session_id, action } => {
+            return skills::handle(state, command_id, session_id, action)
+        }
         ClientCommand::SessionCreate {
             display_name,
             workspace_dir,
@@ -14072,6 +14102,10 @@ fn attach_worker_to_session_context(
         state
             .template
             .new_core_at(&mem, &current_dir, &runtime.settings, runtime.env.clone())?;
+    core.bind_skill_library(
+        mem.session_store
+            .skill_library(session_id, work_instruction_home())?,
+    );
     let mcp_configs = mem
         .mcp_configs
         .iter()
@@ -18122,16 +18156,11 @@ fn work_instruction_mode_allows(mode: WorkInstructionLoadMode, allowed: Option<b
     }
 }
 
-/// Compaction may have dropped the resident instruction block while the turn
-/// keeps running for hours without another turn-start context. Re-send the
-/// freshly loaded block (or its load-failure marker) through the runtime
-/// supplement shuttle: Core strips a still-visible duplicate, re-anchors on
-/// the latest content, and restores the block when it was the only loss.
-/// Bounded: one supplement per completed compaction of the primary context,
-/// silently dropped when no turn is running (the next turn-start context
-/// carries the block anyway).
+/// Slots survive compaction by themselves. Refresh from disk here too:
+/// the active turn can span hours without another turn-start context. Copy the
+/// selection first; filesystem reads must not hold the Session registry lock.
 fn refresh_resident_instructions_after_compaction(state: &AppState, session_id: &str) {
-    let context = {
+    let selection = {
         let Ok(sessions) = state.sessions.lock() else {
             return;
         };
@@ -18143,35 +18172,32 @@ fn refresh_resident_instructions_after_compaction(state: &AppState, session_id: 
             session.work_instruction_allowed,
         )
         .then(|| {
-            let (status, context) = work_instruction_resident_context(
-                Path::new(&session.current_dir),
-                session.work_instruction_selection.as_ref(),
-            )?;
-            let text = match status {
-                WorkInstructionLoadStatus::Loaded => {
-                    "Context compaction finished; the resident work instructions were re-loaded and follow."
-                }
-                // `NotFound` is an explicit removal and sends nothing.
-                _ => {
-                    "Context compaction finished; the resident work instructions could not be re-loaded (see the note)."
-                }
-            };
-            Some((text, context))
+            (
+                session.current_dir.clone(),
+                session.work_instruction_selection.clone(),
+            )
         })
-        .flatten()
     };
-    let Some((text, context)) = context else {
+    let instructions = selection.and_then(|(dir, selected)| {
+        work_instruction_resident_context(Path::new(&dir), selected.as_ref())
+    });
+    let work_file = match session_work_file_context(state, session_id) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("[timem_work_file_warning] {error}");
+            None
+        }
+    };
+    let Some(context) = combine_additional_contexts([
+        instructions.as_ref().map(|(_, value)| value.as_str()),
+        work_file.as_deref(),
+    ]) else {
         return;
     };
     let Ok(worker_handle) = primary_worker_handle(state, session_id) else {
         return;
     };
-    match worker_handle.try_add_system_supplement_with_context_and_command_id_after(
-        text,
-        Some(context),
-        None,
-        || Ok(()),
-    ) {
+    match worker_handle.refresh_resident_work(context) {
         Ok(true) => state.runtime_log.record(
             "work_instruction_refreshed_after_compaction",
             json!({ "session_id": session_id }),
@@ -18416,8 +18442,7 @@ fn session_work_file_context(state: &AppState, session_id: &str) -> Result<Optio
         path.display()
     );
     // Content injection is best-effort: a missing or unreadable work file
-    // still leaves the pointer line, and the block markers let Core dedupe
-    // repeats and re-inject the last accepted block after a compaction.
+    // still leaves the pointer line. Core replaces the complete work-file slot.
     let body = match std::fs::read_to_string(&path) {
         Ok(content) if !content.trim().is_empty() => {
             let mut content = content.trim().to_string();
@@ -18504,7 +18529,7 @@ fn session_context_with_roles(
     // Silent mode (or an approved Ask) loads the resident instructions. A
     // load failure is never silent: the marker reaches the model and tells
     // Core this is not a removal, so the last accepted block stays anchored
-    // for compaction re-injection. Off / unapproved Ask are explicit removals.
+    // until refreshed. Off / unapproved Ask are explicit removals.
     let instructions = work_instruction_mode_allows(
         session.runtime.settings.work_instruction_mode,
         session.work_instruction_allowed,

@@ -8427,7 +8427,7 @@ fn session_work_file_content_block_survives_compaction() {
             .matches("[BEGIN SESSION INSTRUCTION")
             .count(),
         1,
-        "only the turn-one historical copy may remain before compaction: {}",
+        "only one resident copy may appear before compaction: {}",
         model.prompts[1]
     );
     assert!(
@@ -9735,13 +9735,13 @@ fn session_work_file_changed_content_updates_block_without_repeating_pointer() {
         "changed work file content must be admitted: {second_prompt}"
     );
     assert!(
-        second_prompt.contains("first version"),
-        "the historical copy remains visible: {second_prompt}"
+        !second_prompt.contains("first version"),
+        "a superseded work file must leave the model request: {second_prompt}"
     );
     assert_eq!(
         second_prompt.matches("[BEGIN SESSION INSTRUCTION").count(),
-        2,
-        "a changed content version adds one new block: {second_prompt}"
+        1,
+        "a changed content version replaces its one resident block: {second_prompt}"
     );
     let _ = fs::remove_dir_all(dir);
 }
@@ -10448,7 +10448,10 @@ fn host_load_failure_marker_keeps_the_instruction_anchor_across_compaction() {
 
     // A later explicit removal (no block, no marker) still wins.
     let third = begin_turn_prompt(&mut core, "third", "uploaded files: only");
-    assert_eq!(third.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+    assert!(
+        !third.contains(STATIC_INSTRUCTION_MARKER),
+        "deselection must clear the resident before compression"
+    );
     assert!(!third.contains(crate::WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX));
     let prompt = match core.apply_model_response(llm(
         r#"{"context_compress":{"summary":"drop removed","keywords":"checkpoint keywords"}}"#,
@@ -10560,7 +10563,10 @@ fn partial_supplement_context_keeps_turn_start_anchors_across_compaction() {
     // The turn-start context is still authoritative: an explicit removal on
     // the next turn clears every anchor again.
     let next = begin_turn_prompt(&mut core, "second turn", "uploaded files: only");
-    assert_eq!(next.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+    assert!(
+        !next.contains(STATIC_INSTRUCTION_MARKER),
+        "deselection must clear the resident before compression"
+    );
     let prompt = match core.apply_model_response(llm(
         r#"{"context_compress":{"summary":"drop removed","keywords":"checkpoint keywords"}}"#,
         3_000,

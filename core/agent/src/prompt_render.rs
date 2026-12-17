@@ -41,6 +41,7 @@ const NATIVE_BUILTIN_TOOLS_HEADING: &str = "## Built-in Tools\n\nEach built-in t
 pub(crate) const MAX_ACTION_RESULT_PROMPT_BYTES: usize =
     tool_result_gate::MAX_MODEL_TOOL_RESULT_BYTES;
 pub(crate) const REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Please continue the work and respond as protocol requires in user's language:";
+const REASONING_UPGRADE_NOTE: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection.";
 pub(crate) const NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Continue the work and express thought in the user's language. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary:";
 pub(crate) const REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER: &str = concat!(
     "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. ",
@@ -96,8 +97,12 @@ pub(crate) fn apply_reasoning_intensity_upgrade_trailer(
     let upgraded_trailer = match trailer.as_deref() {
         Some(CONTEXT_COMPRESS_REQUIRED_TRAILER) => REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER,
         Some(MANUAL_CONTEXT_COMPRESS_TRAILER) => REASONING_UPGRADED_MANUAL_CONTEXT_COMPRESS_TRAILER,
+        Some(
+            REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER
+            | REASONING_UPGRADED_MANUAL_CONTEXT_COMPRESS_TRAILER,
+        ) => return rendered_prompt.to_string(),
         Some(NATIVE_RESPONSE_TRAILER) => NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER,
-        _ if tool_call_mode == ToolCallMode::Native => NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER,
+        _ if tool_call_mode == ToolCallMode::Native => REASONING_UPGRADE_NOTE,
         _ => REASONING_INTENSITY_UPGRADE_TRAILER,
     };
     format!("{}\n\n{}", body.trim_end(), upgraded_trailer)
@@ -111,6 +116,7 @@ pub(crate) fn split_formatted_response_trailer(rendered_prompt: &str) -> (&str, 
         CONTEXT_COMPRESS_REQUIRED_TRAILER,
         MANUAL_CONTEXT_COMPRESS_TRAILER,
         REASONING_INTENSITY_UPGRADE_TRAILER,
+        REASONING_UPGRADE_NOTE,
         NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER,
         REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER,
         REASONING_UPGRADED_MANUAL_CONTEXT_COMPRESS_TRAILER,
@@ -421,13 +427,95 @@ pub(crate) fn render_prompt_with_rendered_static(
     )
 }
 
+/// Runtime-owned slots, not history. Their fixed ids are protocol boundaries for
+/// native exchange ordering and cache planning, never compression handles.
+#[derive(Debug, Default)]
+pub(crate) struct ResidentDeltas {
+    pub work_instructions: Option<String>,
+    pub session_skills: Option<String>,
+    pub work_file: Option<String>,
+}
+
+pub(crate) const RESIDENT_PREFIX: &str = "resident_";
+
+impl ResidentDeltas {
+    fn append(&self, out: &mut String, boundaries: &PromptBoundarySpec, can_read: bool) {
+        // Stable order: keep the most frequently updated work file last. Unlike
+        // PromptDelta, slots have no time, history sequence, or shrinkable slices.
+        let limits = crate::runtime_info::resident_resource_report();
+        for (id, text) in [
+            ("resident_limits", limits.as_deref()),
+            ("resident_work", self.work_instructions.as_deref()),
+            (
+                "resident_skills",
+                self.session_skills.as_deref().filter(|_| can_read),
+            ),
+            ("resident_work_file", self.work_file.as_deref()),
+        ] {
+            let Some(text) = text else { continue };
+            append_runtime_delta(out, boundaries, id, text);
+        }
+    }
+}
+
+/// A new boundary prevents request-local state from mutating the previous
+/// user message and, for native calls, puts it after the owned tool results.
+pub(crate) fn append_runtime_delta(
+    out: &mut String,
+    boundaries: &PromptBoundarySpec,
+    id: &str,
+    text: &str,
+) {
+    out.push('\n');
+    out.push_str(&boundaries.render_delta_open(id, 0));
+    out.push_str(&boundaries.render_role_open(boundaries.runtime_role));
+    out.push('\n');
+    if boundaries.uses_xml_role_elements() {
+        out.push_str(&escape_xml_text(text));
+    } else {
+        // A file may contain a literal delta example; keep it inside its slot.
+        for line in text.split_inclusive('\n') {
+            if line.starts_with("[BEGIN DELTA") || line.starts_with("<prompt_delta ") {
+                out.push(' ');
+            }
+            out.push_str(line);
+        }
+    }
+    out.push('\n');
+    if let Some(close) = boundaries.render_role_close(boundaries.runtime_role) {
+        out.push_str(&close);
+        out.push('\n');
+    }
+    out.push_str(boundaries.delta_close());
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_prompt_with_rendered_static_for_mode(
     rendered_static_prompt: &str,
     deltas: &[PromptDelta],
     protocol_suite: &dyn ResponseProtocolSuite,
     tool_call_mode: ToolCallMode,
 ) -> String {
+    render_prompt_with_residents(
+        rendered_static_prompt,
+        &ResidentDeltas::default(),
+        false,
+        deltas,
+        protocol_suite,
+        tool_call_mode,
+    )
+}
+
+pub(crate) fn render_prompt_with_residents(
+    rendered_static_prompt: &str,
+    residents: &ResidentDeltas,
+    can_read: bool,
+    deltas: &[PromptDelta],
+    protocol_suite: &dyn ResponseProtocolSuite,
+    tool_call_mode: ToolCallMode,
+) -> String {
     let mut out = rendered_static_prompt.to_string();
+    residents.append(&mut out, protocol_suite.prompt_boundaries(), can_read);
     append_rendered_deltas_for_mode(&mut out, deltas, protocol_suite, tool_call_mode);
     if tool_call_mode != ToolCallMode::Native {
         out.push_str("\n\n");

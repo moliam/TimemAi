@@ -164,7 +164,7 @@ root 修复，动作只有两类白名单操作：
 
 - `## RUNTIME` 新增 `resource` reporter（`core/agent/src/runtime_info.rs`）：
   - 完整生效：报告 caps、换算值（核数/GiB）与 cgroup scope，每次 host 启动后只呈现一次。
-  - 未完整生效（部分失败、平台不支持、配置非法）：每次请求持续呈现，并提示模型在此期间
+  - 未完整生效（部分失败、平台不支持、配置非法）：每次请求在 `resident_limits` 常驻段持续呈现，不重复追加相同的尾段；配置变化时替换，恢复后撤下。提示模型在此期间
     少派、派轻量 shell job——这是内核围栏缺失时唯一的软补偿。
 - 降级同时在启动时打到 stderr（`[config_error]` 风格），不会静默。
 - WebUI 的 Session Insights 看板通过 `session_resource_usage_query`（只读、连接内
