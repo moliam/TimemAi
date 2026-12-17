@@ -1014,6 +1014,108 @@ fn native_task_finished_summary_streams_optimistically_then_confirms_final() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Streams two answer chunks back-to-back, then idles while polling
+/// `should_cancel` every ~10ms exactly like the real transport's wait loop.
+/// The second chunk lands inside the core preview coalescing window; the
+/// trailing flush must publish it once the window elapses even though no
+/// further stream event arrives before the response completes.
+struct QuietStreamPreviewModel;
+
+impl ModelClient for QuietStreamPreviewModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _prompt: &str,
+        _audit_file: &Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        Err("unexpected_non_streaming_call".to_string())
+    }
+
+    fn call_model_interaction_streaming(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _request: &ModelInteractionRequest,
+        _audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+        on_content: &mut dyn FnMut(&serde_json::Value),
+    ) -> Result<LlmResponse, String> {
+        let chunk = |text: &str| serde_json::json!({"choices": [{"delta": {"content": text}}]});
+        on_content(&chunk("<ASSISTANT><final_answer>alpha"));
+        on_content(&chunk(" beta"));
+        let idle = Instant::now();
+        while idle.elapsed() < Duration::from_millis(160) {
+            if should_cancel() {
+                return Err("cancelled_by_user".to_string());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        on_content(&chunk("</final_answer></ASSISTANT>"));
+        Ok(llm(
+            "<ASSISTANT><final_answer>alpha beta</final_answer></ASSISTANT>",
+            1_000,
+            false,
+        ))
+    }
+}
+
+#[test]
+fn quiet_stream_trailing_preview_frame_flushes_after_coalescing_window() {
+    let dir = tmp_dir("stream_preview_trailing_flush");
+    let audit = dir.join("audit.json");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let mut config = test_config();
+    config.response_protocol = crate::ResponseProtocolKind::Xml;
+    let mut model = QuietStreamPreviewModel;
+    let mut ui = FinishPreviewOrderUi::default();
+
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "stream with a quiet gap",
+            session: "test_session",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &[],
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+
+    assert_eq!(outcome.text, "alpha beta");
+    let streaming = ui
+        .log
+        .iter()
+        .filter_map(|entry| entry.strip_prefix("preview:streaming:"))
+        .collect::<Vec<_>>();
+    assert!(
+        streaming.contains(&"alpha"),
+        "first chunk must publish immediately: {:?}",
+        ui.log
+    );
+    assert!(
+        streaming.contains(&"alpha beta"),
+        "withheld trailing chunk must flush while the stream is quiet: {:?}",
+        ui.log
+    );
+    let trailing = ui
+        .log
+        .iter()
+        .position(|entry| entry == "preview:streaming:alpha beta")
+        .unwrap();
+    let final_publish = ui
+        .log
+        .iter()
+        .position(|entry| entry == "preview:final:alpha beta")
+        .expect("settled final preview");
+    assert!(trailing < final_publish, "log: {:?}", ui.log);
+    let _ = fs::remove_dir_all(dir);
+}
+
 struct MemoGuardFinishModel {
     calls: usize,
 }
@@ -4449,7 +4551,7 @@ fn attachment_keep_decision_is_per_image_across_turn_and_supplement_groups() {
             .sum::<usize>(),
         2,
         "{:?}",
-        &run.rounds[1]
+        run.rounds[1]
     );
 }
 

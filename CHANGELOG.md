@@ -1,5 +1,106 @@
 # Changelog
 
+## [3.1.0] - 2026-12-14
+
+### Added
+
+- Favorites library: the chat library opens favorites as a two-level view —
+  read the favorite's Markdown snapshot, return, or jump back to the owning
+  chat context (including turns outside the restore window and deleted
+  sessions).
+- Web session loading: snapshots ship the working session first under a
+  per-session turns budget; omitted turns load on demand through
+  `session_turns_load` (`turns_omitted` + `session_focus` view hint); the
+  active session persists per device.
+- Large WebSocket frames (>= 64 KiB) are sent as gzip binary frames with a
+  `GZ1\n` prefix and decoded by the browser's native `DecompressionStream`.
+- Streaming preview text travels as wire deltas (`text_delta` +
+  `text_base_len`, UTF-16 offsets) with a fresh `text` baseline on
+  attempt/status changes.
+- Image attachments survive context compression: the model decides per content
+  id whether to keep an image (`keep_attachments`, default release); kept
+  images re-anchor at a stable slot after the summary; mid-turn screenshot
+  supplements reach the model as image parts; the first turn's images anchor
+  to the user message instead of the system prompt.
+- Resident instructions: `AGENTS.md` / `CLAUDE.md` are discovered from ancestor
+  directories and the Claude/Codex homes, selectable per file, named in the
+  prompt header, and anchored across compaction; unreadable files surface
+  structured load errors.
+- Timers split into four narrow tools (`timer_after`, `timer_every`,
+  `timer_on`, `timer_cancel`); `timer_on` fires on `session_idle` or
+  `after_compression` events; user-created timers carry `allow_agent_edit`.
+- Turn-level file-change summary derived from a first-touch ledger; per-file
+  diffs up to 1 MiB retained in turn summaries; edit declarations with zero
+  real files treated as empty; file-edit snapshots staged on disk for large
+  files.
+- Model error classification by vendor business code and HTTP status; model
+  request timeouts adapt to input size and record the effective timeout;
+  endpoint token speed statistics in Debug.
+- Work-stream and chat UI: folded work stream, inline tool pill following the
+  nearest remark, file-edit op pills, turn file-change summary card, command
+  line banner, clickable address/file chips, grouped settings center.
+
+### Changed
+
+- `run_bash` / `run_powershell` model contract narrowed to `cmd`/`command`,
+  `timeout_ms`, `background`, `tail_out`, and `edit`; the former `loop_cmd`
+  polling and `repeat`/`interval_ms`/`until` parameters are rejected as
+  undefined parameters and waits use shell loops.
+- Prompt governance: the native daily trailer moves into the static system
+  prompt, RUNTIME entries are documented as silent runtime notes, user
+  supplements append a runtime reminder of the previous final answer, and the
+  MCP tool summary is deduplicated per tool set.
+- Settings: per-endpoint reasoning strength is chosen from the header popover;
+  each MEM uses a stable preferred port derived from its space path so the
+  origin (and browser-local settings) survive restarts.
+- Web UI: session-scoped sticky key header, single-direction follow scroll,
+  scroll-anchored tool folding, and bounded rendering for very large turns.
+- Markdown: bare URLs stop at full-width/Unicode punctuation; bold ending in
+  punctuation followed by text and adjacent triple-star italic fragments no
+  longer leak markers.
+
+### Fixed
+
+- Session Insights keeps counting an in-progress turn's token flow, LLM, and
+  tool calls after the statistics reset boundary.
+- Omitted-turn loading: `session_turns_load` results are delivered directly;
+  rejected loads retry; loading shows a placeholder instead of an empty or
+  stopped session; a re-activated session keeps following the tail.
+- Tool pill lead backtracking no longer duplicates an earlier remark/thought.
+- Deleting an endpoint no longer leaves a dangling endpoint chain reference
+  that permanently wedges session submission.
+- WebUI submission always sends the visible composer text on Enter.
+- A stopped primary worker is revived on the next web turn.
+- Mid-turn supplement contexts are additive and no longer clear compaction
+  anchors; a failed send-now context no longer wedges the queue.
+- Native tool names are sanitized on replay.
+- Background commands no longer steal the terminal foreground process group
+  (restoring Ctrl+C in the terminal).
+- Long injected instructions are no longer broken by prompt slice rendering;
+  large-file diff evidence no longer degrades or false-positives; unchanged
+  diff rows no longer duplicate line numbers.
+- File-modification evidence survives reloads and long-turn restarts.
+- Upgrade rollback backups are aged by the timestamp embedded in the backup
+  filename instead of the inherited file mtime.
+
+### Tests
+
+- Browser acceptance: favorites turn jump, omitted-turn loading, stream
+  preview determinism, composer input timing, and tool-pill lead layout.
+- Cross-platform CI: macOS/Linux/Windows compile and clippy fixes for
+  platform-gated test code (`PermissionsExt`, ptsname, TIOCSCTTY casts) and
+  slow-runner timing budgets.
+
+### Performance
+
+- WebUI hello snapshots ship working sessions first, fit each session into a
+  turns budget, and keep duplicated ledger rows and megabyte diffs out of the
+  snapshot.
+- Large WebSocket frames are gzip-compressed; streaming preview frames are wire
+  deltas instead of repeated full text.
+- Large turns render with bounded DOM and lazy diff parsing; composer typing is
+  isolated from full timeline layout.
+
 ## [3.0.2] - 2026-11-09
 
 ### Added

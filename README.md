@@ -12,14 +12,17 @@ Both interfaces use the same Core runtime and persisted data. Installer-created
 
 ![Timem Web UI](docs/assets/timem-web.png)
 
-## 2.4 highlights
+## 3.1 highlights
 
-- Long-running work: manual/configurable context compression and safer Session handoff.
-- Multi-instance terminal attach, progressive Session restore, and endpoint sharing.
-- Faster Web loading through immutable asset caching, gzip, and lazy Markdown plugins.
-- Cross-platform command input deadlines, bounded output capture, and clearer cleanup limits.
+- Favorites library: the chat library opens favorites as a two-level view — click a favorite to read its Markdown snapshot, then return or jump straight back to the owning chat context, including turns outside the restore window.
+- Faster large histories: snapshots ship the working session first, fit each session to a turns budget, and load omitted turns on demand; large WebSocket frames use gzip binary frames.
+- Reworked work stream: collapsible tool groups with turn-level file-change summaries, edit cards, and bounded rendering for very large turns.
+- Image attachments survive context compression: the model decides per content id whether to keep an image (`keep_attachments`, default release), and kept images are re-anchored at a stable slot after the summary.
+- Resident instructions: `AGENTS.md` and `CLAUDE.md` files are discovered from ancestor directories and the Claude/Codex homes, selectable per file, and anchored across compaction.
+- Simpler `run_bash` contract: `cmd`/`command`, `timeout_ms`, `background`, `tail_out`, and `edit`; waits use shell loops instead of the removed polling parameters.
+- Event-driven timers: `timer_on` fires on `session_idle` or `after_compression` events alongside one-shot and repeating timers.
 
-See the [2.4.0 release notes](docs/release-notes-v2.4.0.md) for functionality,
+See the [3.1.0 release notes](docs/release-notes-v3.1.0.md) for functionality,
 performance changes, and upgrade guidance.
 
 ## Install or update
@@ -52,7 +55,7 @@ installs the `timem` executable, and removes the temporary source. Rust and the
 platform C/C++ build tools are required; Node.js is not required.
 
 Prebuilt `timem` archives for Windows x64, macOS (Apple Silicon and Intel), and
-Linux x64 are attached to every GitHub Release, each with a `.sha256` sidecar:
+Linux (x64 and arm64) are attached to every GitHub Release, each with a `.sha256` sidecar:
 extract, add the directory to PATH, and run `timem`. Exit Timem before
 replacing a running executable on Windows.
 

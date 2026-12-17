@@ -26,7 +26,7 @@ executable authority for this rule.
 6. Create a non-draft, non-prerelease GitHub Release from the committed release
    notes, then verify its tag and public URL.
 7. Verify the `Release assets` workflow uploaded the prebuilt archives and
-   `.sha256` sidecars for all four targets to that Release.
+   `.sha256` sidecars for all five targets to that Release.
 8. Open a pull request from the release branch into `main`; do not bypass its
    required checks.
 

@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -457,6 +458,7 @@ fn ancestor_instruction_files_are_discovered_nearest_first_and_stop_at_home() {
     let _ = fs::remove_dir_all(home);
 }
 
+#[cfg(unix)]
 #[test]
 fn one_unreadable_file_keeps_the_others_and_surfaces_the_error() {
     let home = tmp_dir("unreadable_home");
