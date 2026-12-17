@@ -38,6 +38,9 @@ impl PromptComponentRole {
             PromptComponentRole::System => match kind {
                 "response_repair" => "response_repair".to_string(),
                 "context_compressed" => "context_compressed".to_string(),
+                // Ordinary RUNTIME text. Keep its origin so a quote in a user
+                // message or checkpoint cannot suppress a live warning.
+                "resource_caps" => kind.to_string(),
                 "runtime_note"
                 | "user_interrupted_work"
                 | "turn_progress_reminder"

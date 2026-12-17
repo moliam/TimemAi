@@ -162,10 +162,10 @@ root 修复，动作只有两类白名单操作：
 
 ## 4. 可观测性
 
-- `## RUNTIME` 新增 `resource` reporter（`core/agent/src/runtime_info.rs`）：
-  - 完整生效：报告 caps、换算值（核数/GiB）与 cgroup scope，每次 host 启动后只呈现一次。
-  - 未完整生效（部分失败、平台不支持、配置非法）：每次请求在 `resident_limits` 常驻段持续呈现，不重复追加相同的尾段；配置变化时替换，恢复后撤下。提示模型在此期间
-    少派、派轻量 shell job——这是内核围栏缺失时唯一的软补偿。
+- `resource` 报告走普通 `pd_*` 的 `## RUNTIME`（XML 用 `<RUNTIME>`），不占常驻槽或临时尾段。不同于 CPU、内存压力，它描述实例管控是否生效。
+  - 初次完整生效：Host 报告一次 caps、换算值（核数/GiB）与 cgroup scope。
+  - 未完整生效（部分失败、平台不支持、配置非法）：提示模型少派、派轻量 shell job。同一告警仍在历史里就不重复追加；压缩移除它后，若仍未生效则按现状补报。
+  - 限制变化或恢复时追加最新状态，旧记录保持原样，以最后一条为准。各会话已有的告警都能收到恢复通知。
 - 降级同时在启动时打到 stderr（`[config_error]` 风格），不会静默。
 - WebUI 的 Session Insights 看板通过 `session_resource_usage_query`（只读、连接内
   直连应答、不进语义重放）每 2s 采样当前 session 的 CPU/mem，曲线只保留最近 20s；

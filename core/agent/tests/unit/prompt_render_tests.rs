@@ -548,6 +548,41 @@ fn prompt_renderer_replaces_current_protocol_language() {
 }
 
 #[test]
+fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
+    // Guard the always-paid prose and example, not the variable tool catalog,
+    // provider schema or session data. Byte budget, not a tokenizer estimate.
+    let (guide, _) = include_str!("../../../../resources/system_prompt/system_prompt.md")
+        .split_once("{{TOOL_CATALOG_SECTION_HEADING}}")
+        .unwrap();
+    let capabilities = CapabilityRegistry::builtin();
+    for (suite, mode) in [
+        (
+            &JsonSuiteV1 as &dyn ResponseProtocolSuite,
+            ToolCallMode::Native,
+        ),
+        (&JsonSuiteV1, ToolCallMode::Inline),
+        (&XmlSuiteV1, ToolCallMode::Inline),
+    ] {
+        let prompt = render_static_prompt_for_mode_with_preferences(
+            guide,
+            &capabilities,
+            suite,
+            "ASSISTANT",
+            mode,
+            InterfacePreferences::markdown().with_claude_codex_tool_discovery(true),
+        );
+        assert!(
+            prompt.len() <= 4096,
+            "fixed guidance grew to {} bytes",
+            prompt.len()
+        );
+        for marker in ["pd_*", "resident_*", "temp_*", "keep", "offload"] {
+            assert!(prompt.contains(marker), "missing context rule for {marker}");
+        }
+    }
+}
+
+#[test]
 fn prompt_renderer_injects_only_the_active_protocol_context_structure() {
     let template = "{{PROMPT_CONTEXT_STRUCTURE}}";
     let json = render_static_prompt(

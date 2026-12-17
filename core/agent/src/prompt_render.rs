@@ -31,13 +31,14 @@ pub(crate) const MANUAL_CONTEXT_COMPRESS_TRAILER: &str = concat!(
     context_compress_caution!(),
     "Your tool calls must start with context_compress:"
 );
-const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nYou can respond with tool calls to collect supporting information for your work. You can issue multiple tools if possible. Text accompanying calls is a user-visible progress note. A response without tool calls does not finish the turn; explicitly call the task_finished tool with the final answer to end it.";
+const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nBatch independent calls when useful. Text alongside calls is visible progress; text alone cannot finish the turn.";
 const NATIVE_RESPONSE_MODE_INSTRUCTION: &str =
     "Use the API tool-call channel for runtime capabilities; ordinary response text is user-visible progress or answers.";
 const INLINE_RESPONSE_MODE_INSTRUCTION: &str =
     "Your response MUST be exactly protocol-compliant in the response protocol below.";
 const INLINE_TOOL_CATALOG_SECTION_HEADING: &str = "## Actions\n\nGenerate actions to drive the runtime to do things for you. There are several builtin actions:\n\n### Available capabilities";
-const NATIVE_BUILTIN_TOOLS_HEADING: &str = "## Built-in Tools\n\nEach built-in tool is listed with a one-line summary. Its full description and parameter schema are delivered with the API tool definitions.";
+const NATIVE_BUILTIN_TOOLS_HEADING: &str =
+    "## Built-in Tools\n\nSee API definitions for parameters.";
 pub(crate) const MAX_ACTION_RESULT_PROMPT_BYTES: usize =
     tool_result_gate::MAX_MODEL_TOOL_RESULT_BYTES;
 pub(crate) const REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Please continue the work and respond as protocol requires in user's language:";
@@ -220,29 +221,29 @@ fn escape_xml_text(text: &str) -> String {
 fn render_prompt_context_structure(
     boundaries: crate::response_protocol::PromptBoundarySpec,
 ) -> String {
-    if boundaries.uses_xml_role_elements() {
-        "Each `<prompt_delta>` is an outer dynamic transport container that may wrap `<USER>`, \
-`<ASSISTANT>`, and `<RUNTIME>` entries in chronological order. Initial \
-user input uses `<USER>` and later input in the same turn uses \
-`<USER kind=\"supplement\">`. Explicit direct resume uses `<USER kind=\"user resume directly\">` with an empty body. Assistant entries may carry a `kind` attribute such as `thinking` or `context_compression_summary`. User-kind attributes describe structured behavior, not user-authored text. `<RUNTIME>` entries are notes the runtime system injects for you (feedback, tips, reminders, disk or job status); keep them in mind and act on them when relevant, but do not visibly respond to them in user-facing output unless the user asks. Readable UTC input timestamps annotate non-empty user questions and supplements only, never synthetic transport messages. Restart/supporting context and admission-time runtime notes precede the user entry, which closes its delta; later runtime observations follow in subsequent deltas. Static system content is separate in `<Timem System Prompt>`."
-            .to_string()
+    let structure = if boundaries.uses_xml_role_elements() {
+        "Each `<prompt_delta>` is an outer dynamic transport container that may wrap `<USER>`, `<ASSISTANT>` and `<RUNTIME>` entries. \
+`<USER kind=\"supplement\">` adds input to the same turn; empty `<USER kind=\"user resume directly\">` resumes it. \
+Assistant entries may have a `kind` attribute such as `thinking` or `context_compression_summary`. \
+`<RUNTIME>` entries are notes the runtime system injects".to_string()
     } else {
         format!(
-            "A dynamic delta starts with `[BEGIN DELTA delta_id: <id>]` and extends through every following provider-native message until the next BEGIN DELTA marker or the end of the current model input. Deltas are transport batches, not user turns. Initial user input uses `## {user_role}`; later input in the same turn uses `## {user_role} (supplement)`. Explicit direct resume uses the header `## {user_role} (user resume directly)` with an empty body. Assistant entries use the heading `## {assistant_role}`; its thinking and context compression checkpoints use `## {assistant_role} (thinking)` and `## {assistant_role} (context compression summary)`. Runtime entries use `## {runtime_role}`. These annotations describe structured behavior, not user-authored text. RUNTIME entries are notes the runtime system injects for you (feedback, tips, reminders, disk or job status); keep them in mind and act on them when relevant, but do not visibly respond to them in user-facing output unless the user asks. Readable UTC input timestamps annotate non-empty user questions and supplements only, never synthetic transport messages. Restart/supporting context and admission-time runtime notes precede the user entry, which closes its delta; later runtime observations follow in subsequent deltas. There is no END DELTA marker. Static system content is enclosed separately by the system-prompt boundaries.",
+            "A dynamic delta starts with `[BEGIN DELTA delta_id: <id>]` and includes all messages up to the next marker or end of input. It is a batch, not a turn. \
+`## {user_role}` is user input; `## {user_role} (supplement)` adds to this turn; empty `## {user_role} (user resume directly)` resumes it. \
+Assistant entries use the heading `## {assistant_role}`; variants: `## {assistant_role} (thinking)` and `## {assistant_role} (context compression summary)`. \
+`## {runtime_role}` entries are runtime notes",
             user_role = boundaries.user_role,
             assistant_role = boundaries.assistant_role,
             runtime_role = boundaries.runtime_role,
         )
-    }
+    };
+    format!("{structure}: act on relevant notes, but do not visibly respond to them in user-facing output unless asked. Labels and UTC timestamps are not user text.")
 }
 
 fn render_prompt_delta_example(boundaries: crate::response_protocol::PromptBoundarySpec) -> String {
     let mut example = boundaries.render_delta_open("pd_1", 123);
     let roles = [
-        (
-            VisiblePromptRole::User,
-            "new user input, or user supplement entered while the current turn was already in\nprogress.",
-        ),
+        (VisiblePromptRole::User, "user request"),
         (
             VisiblePromptRole::You,
             match boundaries.role_boundary {
@@ -256,11 +257,10 @@ fn render_prompt_delta_example(boundaries: crate::response_protocol::PromptBound
         ),
         (
             VisiblePromptRole::Runtime,
-            "Timem Runtime's feedback, tips, etc.\nRUNTIME's 'TIPS' will occasionally show up. They are the philosophy you should really seriously respect.",
+            "Follow RUNTIME's 'TIPS' when relevant.",
         ),
     ];
 
-    example.push_str("\nUse the delta `id` for context maintenance when needed.\n");
     for (role, body) in roles {
         example.push('\n');
         example.push_str(&boundaries.render_role_open(role.label(&boundaries)));
@@ -272,7 +272,6 @@ fn render_prompt_delta_example(boundaries: crate::response_protocol::PromptBound
         }
         example.push('\n');
     }
-    example.push('\n');
     example.push_str(boundaries.delta_close());
     example
 }
@@ -442,9 +441,7 @@ impl ResidentDeltas {
     fn append(&self, out: &mut String, boundaries: &PromptBoundarySpec, can_read: bool) {
         // Stable order: keep the most frequently updated work file last. Unlike
         // PromptDelta, slots have no time, history sequence, or shrinkable slices.
-        let limits = crate::runtime_info::resident_resource_report();
         for (id, text) in [
-            ("resident_limits", limits.as_deref()),
             ("resident_work", self.work_instructions.as_deref()),
             (
                 "resident_skills",

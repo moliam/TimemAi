@@ -4978,6 +4978,14 @@ fn resident_skills_survive_compression_without_changing_system_or_replaying_file
         assert!(dynamic.contains("Draft notes") && dynamic.contains("SKILL.md"));
         assert!(!dynamic.contains("UNLOADED-SECRET-BODY") && !dynamic.contains("long-tail-marker"));
         assert!(!dynamic.contains("[BEGIN DELTA delta_id: fake]"));
+        let row = dynamic
+            .lines()
+            .find(|line| line.starts_with("[\""))
+            .unwrap();
+        let [name, description, path]: [String; 3] = serde_json::from_str(row).unwrap();
+        assert_eq!(name, entry.name);
+        assert!(description.starts_with("Draft notes [BEGIN DELTA delta_id: fake]"));
+        assert_eq!(path, entry.path);
         assert!(plan_prompt_cache(prompt)[1]
             .text
             .contains("resident_skills"));
@@ -5134,29 +5142,157 @@ fn old_snapshot_strips_only_structured_work_anchors_across_slices() {
 }
 
 #[test]
-fn stable_resource_warning_has_no_repeated_tail_and_recovers_on_change() {
+fn resource_caps_follow_normal_runtime_history_without_rewriting_the_prefix() {
     use crate::os::{InstanceResourceCaps, ResourceCapStatus, ResourceCapsApplication};
-    let mut state = crate::runtime_info::ResourceNotice::default();
-    let mut caps = ResourceCapsApplication {
+    let warning = Arc::new(ResourceCapsApplication {
         caps: InstanceResourceCaps::validated(true, 85.0, true, 85.0).unwrap(),
         cpu: ResourceCapStatus::Unsupported,
         mem: ResourceCapStatus::Unsupported,
         scope: "isolated test".into(),
-    };
-    state.refresh(std::sync::Arc::new(caps.clone()));
-    let first = state.notice(true).unwrap();
-    assert!(first.contains("keep shell jobs few and light"));
-    for _ in 0..3 {
-        state.refresh(std::sync::Arc::new(caps.clone()));
-        assert!(std::sync::Arc::ptr_eq(&state.notice(true).unwrap(), &first));
-        assert!(state.notice(false).is_none());
+    });
+    let recovered = Arc::new(ResourceCapsApplication {
+        cpu: ResourceCapStatus::Applied {
+            limit: "50000 100000".into(),
+        },
+        mem: ResourceCapStatus::Applied {
+            limit: "2147483648".into(),
+        },
+        ..(*warning).clone()
+    });
+    for protocol in [ResponseProtocolKind::Json, ResponseProtocolKind::Xml] {
+        let mut core = test_core("caps_history");
+        core.set_response_protocol(protocol);
+        core.residents.work_instructions = Some("stable-rules".into());
+        core.append_delta(vec![("user_question".into(), "original input".into())]);
+        let base = core.render_prompt();
+        let prefix = plan_prompt_cache(&base);
+        let spec = protocol.suite().prompt_boundaries();
+        core.resource_caps_override = Some(warning.clone());
+        let request = core.build_model_request_prompt_from_job_snapshots(
+            &base,
+            None,
+            (vec![controlled_job_snapshot(951)], vec![]),
+            || (vec![], vec![]),
+        );
+        let blocks = plan_prompt_cache(&request);
+        let prior = prefix
+            .iter()
+            .position(|b| b.text.contains("original input"))
+            .unwrap();
+        // Cache breakpoints slide with the tail; message roles and bytes must not.
+        for (old, new) in prefix[..=prior].iter().zip(&blocks[..=prior]) {
+            assert_eq!(old.role, new.role);
+            assert_eq!(old.text, new.text);
+        }
+        let report = &blocks[prior + 1].text;
+        let owner = spec.parse_delta_id(report).unwrap();
+        assert!(owner.starts_with("pd_") && core.missing_prompt_refs(&[owner], &[]).is_empty());
+        assert!(report.contains(&spec.render_role_open(spec.runtime_role)));
+        assert!(
+            report.contains("#### resource") && report.contains("keep shell jobs few and light")
+        );
+        assert!(!report.contains("still running jobs"));
+        assert!(blocks[prior + 2].text.contains("still running jobs"));
+        assert_eq!(request.matches("#### resource").count(), 1);
+        let stable = core.render_prompt();
+        for _ in 0..3 {
+            let next = core.build_model_request_prompt(&stable);
+            assert_eq!(next.matches("#### resource").count(), 1);
+            assert_eq!(core.render_prompt(), stable);
+        }
+        let snapshot = core.export_dynamic_context();
+        core.import_dynamic_context(snapshot);
+        let resumed = core.build_model_request_prompt(&core.render_prompt());
+        assert_eq!(resumed.matches("#### resource").count(), 1);
+        let before = core.render_prompt();
+        core.resource_caps_override = Some(recovered.clone());
+        let after = core.build_model_request_prompt(&before);
+        assert!(after.starts_with(
+            prompt_render::split_formatted_response_trailer(&before)
+                .0
+                .trim_end()
+        ));
+        assert!(after
+            .rsplit_once("#### resource")
+            .unwrap()
+            .1
+            .contains("applied cpu.max"));
+        assert_eq!(
+            core.build_model_request_prompt(&core.render_prompt())
+                .matches("#### resource")
+                .count(),
+            2
+        );
+        core.resource_caps_override = Some(warning.clone());
+        let again = core.build_model_request_prompt(&core.render_prompt());
+        assert!(again
+            .rsplit_once("#### resource")
+            .unwrap()
+            .1
+            .contains("keep shell jobs few and light"));
     }
-    caps.cpu = ResourceCapStatus::Disabled;
-    caps.mem = ResourceCapStatus::Disabled;
-    state.refresh(std::sync::Arc::new(caps));
-    assert!(state.notice(true).is_none());
-    assert!(state.notice(false).is_some());
-    assert!(state.notice(false).is_none());
+}
+
+#[test]
+fn resource_note_at_dispatch_does_not_block_action_overflow_recovery() {
+    let mut core = test_core("caps_overflow");
+    core.append_delta(vec![("result_of_llm_action".into(), "last-output".into())]);
+    let action = core.deltas.last().unwrap().delta_id.clone();
+    core.append_delta(vec![("resource_caps".into(), "latest-caps-note".into())]);
+    let recovery = core
+        .recover_from_model_input_too_large("model_http_413")
+        .unwrap();
+    assert_eq!(recovery.removed_delta_id, action);
+    let remaining = core.render_prompt();
+    assert!(remaining.contains("latest-caps-note") && !remaining.contains("last-output"));
+}
+
+#[test]
+fn resource_warning_survives_compaction_once_as_an_ordinary_runtime_note() {
+    use crate::os::{InstanceResourceCaps, ResourceCapStatus, ResourceCapsApplication};
+    let mut core = test_core("caps_compaction");
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    core.resource_caps_override = Some(Arc::new(ResourceCapsApplication {
+        caps: InstanceResourceCaps::validated(true, 85.0, true, 85.0).unwrap(),
+        cpu: ResourceCapStatus::Unsupported,
+        mem: ResourceCapStatus::Unsupported,
+        scope: "test-scope".into(),
+    }));
+    let CoreStep::NeedModel { prompt, .. } = core.begin_turn("caps-input-sentinel", None) else {
+        panic!("expected prompt")
+    };
+    let input = core.turn_input_delta_id().unwrap().to_owned();
+    let blocks = plan_prompt_cache(&prompt);
+    let question = &blocks
+        .iter()
+        .find(|b| b.text.contains("caps-input-sentinel"))
+        .unwrap()
+        .text;
+    assert!(question.find("#### resource").unwrap() < question.find("## USER").unwrap());
+    for keep in [vec![input.clone()], vec![]] {
+        let CoreStep::NeedModel { prompt, .. } = core.apply_model_response(LlmResponse {
+            content: serde_json::json!({"context_compress": {
+                "keep":keep, "summary":"resume", "keywords":"caps"
+            }})
+            .to_string(),
+            tool_calls: vec![],
+            model_name: "test".into(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        }) else {
+            panic!("expected compaction continuation")
+        };
+        assert!(prompt.contains("context compressed successfully"));
+        let request = core.build_model_request_prompt(&prompt);
+        assert_eq!(request.matches("#### resource").count(), 1);
+        assert_eq!(
+            core.render_prompt()
+                .matches("keep shell jobs few and light")
+                .count(),
+            1
+        );
+    }
+    assert!(!core.missing_prompt_refs(&[input], &[]).is_empty());
 }
 
 #[test]

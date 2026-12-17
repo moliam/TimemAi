@@ -2221,6 +2221,10 @@ pub struct AgentCore {
     /// refreshes the net begin-to-end rows shipped as `turn_edits`.
     pub(crate) file_edits_ledger: file_edits::TurnFileEditsLedger,
     pub(crate) disk_pressure: runtime_info::DiskPressureTracker,
+    // Avoid re-reading system totals or scanning history on unchanged requests.
+    observed_resource_caps: Option<Arc<os::ResourceCapsApplication>>,
+    #[cfg(test)]
+    resource_caps_override: Option<Arc<os::ResourceCapsApplication>>,
     /// Test-only override for the disk sample (total free, total capacity)
     /// so disk pressure windows can be simulated without mutating a real
     /// filesystem. None in production, where the real sample is taken.
@@ -2443,6 +2447,9 @@ impl AgentCore {
             shell_jobs: ShellJobManager::new(memory_dir),
             file_edits_ledger: file_edits::TurnFileEditsLedger::default(),
             disk_pressure: runtime_info::DiskPressureTracker::new(),
+            observed_resource_caps: None,
+            #[cfg(test)]
+            resource_caps_override: None,
             #[cfg(test)]
             disk_free_override: None,
             #[cfg(test)]
@@ -3299,8 +3306,20 @@ impl AgentCore {
                 status: update.status.clone(),
             })
             .collect();
-        // The RUNTIME observation is request-local. It is built only when a registered
-        // reporter has important state and is never persisted into history.
+        // A change since admission (including a warning dropped by compression)
+        // is a normal new delta. Do not rewrite the already rendered history.
+        let caps_changed = self.submit_resource_caps_if_needed();
+        if caps_changed {
+            let start = self.deltas.len();
+            self.flush_pending_prompt_components();
+            prompt_render::append_rendered_deltas_for_mode(
+                &mut prompt,
+                &self.deltas[start..],
+                self.response_protocol.suite(),
+                self.resolved_tool_call_mode,
+            );
+        }
+        // Live jobs and disk observations remain request-local.
         // Model API request observation point for disk pressure sampling.
         let api_disk_notice = self.observe_disk_pressure(&running_snapshot_for_info);
         let runtime_info = {
@@ -3376,7 +3395,8 @@ impl AgentCore {
         self.submit_running_job_updates(updates.clone(), false);
         self.flush_pending_prompt_components();
 
-        if !has_still_running
+        if !caps_changed
+            && !has_still_running
             && updates.is_empty()
             && runtime_info.is_none()
             && !self.context_compress_required
@@ -4149,6 +4169,7 @@ impl AgentCore {
         self.last_tool_repo_hint_context = None;
         self.cwd_note_pending = true;
         self.deltas.clear();
+        self.observed_resource_caps = None;
         self.native_exchanges.clear();
         self.pending_native_exchange = None;
         self.pending_prompt_components.clear();
@@ -4806,6 +4827,7 @@ impl AgentCore {
         // the user entry arrived. Submit them before the entry so the user
         // entry closes its delta instead of being buried between notes.
         self.submit_process_aggregate_scopes_if_needed();
+        self.submit_resource_caps_if_needed();
         self.submit_runtime_config_changed_notice_if_pending();
         if self.pending_runtime_state_reminder {
             let lines = self.runtime_state_reminder_lines();
@@ -6738,6 +6760,33 @@ impl AgentCore {
         );
     }
 
+    fn submit_resource_caps_if_needed(&mut self) -> bool {
+        let caps = os::instance_resource_caps_application();
+        #[cfg(test)]
+        let caps = self.resource_caps_override.clone().or(caps);
+        let Some(caps) = caps else { return false };
+        if self.observed_resource_caps.as_ref() == Some(&caps) {
+            return false;
+        }
+        // Compare only the latest visible report: A -> B -> A must announce A.
+        let previous = self.deltas.iter().rev().find_map(|delta| {
+            delta.slices.iter().rev().find(|slice| {
+                slice.prompt_type == "resource_caps"
+                    && !delta.hidden_slice_ids.contains(&slice.slice_id)
+            })
+        });
+        let report = runtime_info::resource_report(&caps, previous.map(|s| s.text.as_str()));
+        self.observed_resource_caps = Some(caps);
+        let Some(report) = report else { return false };
+        self.submit_prompt_component(
+            PromptComponentRole::system(),
+            "resource_caps",
+            report,
+            "runtime",
+        );
+        true
+    }
+
     fn submit_runtime_config_changed_notice_if_pending(&mut self) {
         if !self.runtime_config_changed_notice_pending {
             return;
@@ -7332,7 +7381,14 @@ Runtime tool_call ids:",
         &mut self,
         error: &str,
     ) -> Option<ModelInputOverflowRecovery> {
-        let delta_index = self.deltas.len().checked_sub(1)?;
+        // A caps update at dispatch does not replace the underlying action output.
+        let delta_index = self.deltas.iter().rposition(|delta| {
+            delta.slices.is_empty()
+                || delta
+                    .slices
+                    .iter()
+                    .any(|s| s.prompt_type != "resource_caps")
+        })?;
         if !prompt_render::render_delta_slices(&self.deltas[delta_index])
             .iter()
             .any(|slice| slice.prompt_type == "result_of_llm_action")
@@ -7356,6 +7412,7 @@ Runtime tool_call ids:",
 
         let removed_delta_id = self.deltas[delta_index].delta_id.clone();
         self.deltas.remove(delta_index);
+        self.observed_resource_caps = None;
         self.last_observed_prompt_tokens = 0;
         let current_tokens = estimate_prompt_tokens(&self.render_prompt());
         let remaining_tokens = self.max_llm_input_tokens.saturating_sub(current_tokens);
@@ -9116,6 +9173,8 @@ Runtime tool_call ids:",
                 .retain(|exchange| !delta_id_set.contains(&exchange.delta_id));
         }
         let removed_delta_count = before_delta_count.saturating_sub(self.deltas.len());
+        // Recheck the surviving timeline before suppressing an unchanged warning.
+        self.observed_resource_caps = None;
         // First-touch path tracking mirrors what the model has actually seen in
         // the live prompt context. A shrink rewrites that context, so the
         // tracking resets with it and later reads trigger reminders again.

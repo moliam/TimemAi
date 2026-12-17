@@ -1,4 +1,4 @@
-//! RuntimeInfo: the model's observation aggregator. Modules register
+//! RuntimeInfo: model-facing observations. For request-only state, modules register
 //! reporters (callbacks); before each model request the registry collects
 //! their important state and, only when some reporter has something to say,
 //! renders a single `## RUNTIME` section that rides along with the
@@ -94,10 +94,6 @@ pub fn default_registry() -> RuntimeInfoRegistry {
     registry.register(RuntimeInfoReporter {
         name: "sysstat",
         report: sysstat_report,
-    });
-    registry.register(RuntimeInfoReporter {
-        name: "resource",
-        report: resource_report,
     });
     registry
 }
@@ -243,61 +239,29 @@ pub fn jobmanager_report(inputs: &RuntimeInfoInputs) -> Option<String> {
     }
 }
 
-// Quota degradation must be visible on *every* request, but the warning is
-// stable and may be long. Keep it in the resident prefix, not a moving tail.
-// Cache just one immutable platform snapshot. Reapplying the caps replaces it.
-#[derive(Default)]
-pub(super) struct ResourceNotice {
-    last: Option<std::sync::Arc<crate::os::ResourceCapsApplication>>,
-    text: Option<std::sync::Arc<str>>,
-    healthy_delivered: bool,
-}
-
-impl ResourceNotice {
-    pub(super) fn refresh(
-        &mut self,
-        application: std::sync::Arc<crate::os::ResourceCapsApplication>,
-    ) {
-        if self.last.as_deref() == Some(application.as_ref()) {
-            return;
-        }
-        self.text = render_resource_caps_report(
-            &application,
-            crate::os::system_cpu_cores(),
-            crate::os::system_mem_total_bytes(),
-            false,
-        )
-        .map(Into::into);
-        self.last = Some(application);
-        self.healthy_delivered = false;
-    }
-
-    pub(super) fn notice(&mut self, resident: bool) -> Option<std::sync::Arc<str>> {
-        let healthy = self.last.as_ref()?.fully_applied();
-        if healthy == resident || (healthy && self.healthy_delivered) {
-            return None;
-        }
-        self.healthy_delivered = healthy;
-        self.text.clone()
-    }
-}
-
-fn resource_notice(resident: bool) -> Option<std::sync::Arc<str>> {
-    static NOTICE: std::sync::LazyLock<std::sync::Mutex<ResourceNotice>> =
-        std::sync::LazyLock::new(Default::default);
-    let application = crate::os::instance_resource_caps_application()?;
-    let mut state = NOTICE.lock().unwrap_or_else(|err| err.into_inner());
-    state.refresh(application);
-    state.notice(resident)
-}
-
-pub(crate) fn resident_resource_report() -> Option<std::sync::Arc<str>> {
-    resource_notice(true)
-}
-
-/// The healthy outcome needs just one request-local report per distinct setting.
-pub fn resource_report(_inputs: &RuntimeInfoInputs) -> Option<String> {
-    resource_notice(false).map(|text| text.to_string())
+/// Report caps through the ordinary prompt timeline, not the request-only
+/// job/disk snapshot. A healthy outcome is announced once per host setting,
+/// but every context with an older warning must see its own recovery.
+pub(super) fn resource_report(
+    application: &std::sync::Arc<crate::os::ResourceCapsApplication>,
+    previous: Option<&str>,
+) -> Option<String> {
+    static LAST: std::sync::Mutex<Option<std::sync::Arc<crate::os::ResourceCapsApplication>>> =
+        std::sync::Mutex::new(None);
+    let already_reported = {
+        let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+        let same = last.as_ref() == Some(application);
+        *last = Some(application.clone());
+        same && previous.is_none()
+    };
+    let text = render_resource_caps_report(
+        application,
+        crate::os::system_cpu_cores(),
+        crate::os::system_mem_total_bytes(),
+        already_reported,
+    )?;
+    let report = format!("#### resource\n{text}");
+    (previous != Some(report.as_str())).then_some(report)
 }
 
 fn describe_cap_status(status: &crate::os::ResourceCapStatus) -> String {
