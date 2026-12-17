@@ -238,6 +238,7 @@ async function startHost(session) {
   let authoritative = session;
   let authoritativeCaps = fullResourceCaps;
   let enabledSkills = 1;
+  const firstScan = Promise.withResolvers();
   const commands = [];
   const peers = new Set();
   const mime = {
@@ -279,10 +280,10 @@ async function startHost(session) {
         const entries = ["first", "second"].map(name => ({
           name, id: name, description: "Fixture", path: `/work/${name}/SKILL.md`, enabled: name === "first",
         }));
-        peer.send({ type: "skill_result", session_id: command.session_id, request_id: command.command_id,
+        firstScan.promise.then(() => peer.send({ type: "skill_result", session_id: command.session_id, request_id: command.command_id,
           result: { kind: "catalog", catalog: { inactive: [], disabled: [], directories: [
             { scope: "project", path: "/work", entries, skipped: 0, limited: false, unavailable: false },
-          ] } } });
+          ] } } }));
       } else if (command.type === "session_endpoint_max_input_tokens_update") {
         authoritative = withEndpointMaxInput(authoritative, command.endpoint_id, command.max_input_tokens);
         broadcastHello();
@@ -361,6 +362,7 @@ async function startHost(session) {
     url: `http://127.0.0.1:${server.address().port}/`,
     commands,
     setSession(next) { authoritative = next; broadcastHello(); },
+    finishSkillScan: firstScan.resolve,
     setEnabledSkills(count) { enabledSkills = count; broadcastHello(); },
     setResourceCaps(next) { authoritativeCaps = next; broadcastHello(); },
     close() { return new Promise((settle) => server.close(settle)); },
@@ -1175,8 +1177,22 @@ async function main() {
     await click(browser, closeMcpPanelPoint);
     await waitFor(() => browser.evaluate(`!document.querySelector('.mcp-panel')`), "MCP panel closes");
 
+    // Hold the scan until Chrome has painted the loading state, regardless of Host speed.
+    const skillFrame = () => browser.evaluate(`(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const panel = document.querySelector('.skill-panel[open]');
+      const { x, y, width, height } = panel.getBoundingClientRect();
+      const close = panel.querySelector('header button:last-child').getBoundingClientRect();
+      return { x, y, width, height, closeX: close.x, closeY: close.y };
+    })()`);
     await click(browser, await center(browser, ".skills-button"));
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.skill-panel[open] [aria-busy=true]')`), "Skill scan in progress");
+    const loading = await skillFrame();
+    host.finishSkillScan();
     await waitFor(() => browser.evaluate(`document.querySelectorAll('.skill-panel [role=switch]').length === 2`), "Skill catalog opens");
+    const loaded = await skillFrame();
+    assert(Object.keys(loading).every(key => Math.abs(loading[key] - loaded[key]) <= 1),
+      `Skill panel and close button stay put when the scan finishes: ${JSON.stringify({ loading, loaded })}`);
     assert(await browser.evaluate(`!document.querySelector('.skill-panel .skill-explain')`), "Skill catalog omits internal loading instructions");
     const skillHeader = await browser.evaluate(`document.querySelector('.skill-panel header').innerText`);
     assert(!skillHeader.includes(initialSession.display_name) && !skillHeader.includes(initialSession.session_id),

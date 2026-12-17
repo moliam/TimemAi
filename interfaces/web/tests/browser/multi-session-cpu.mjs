@@ -518,6 +518,8 @@ try {
         const box = label.getBoundingClientRect();
         return {
           labels: Array.from(list.querySelectorAll('.session-workspace-path'), el => el.textContent),
+          hintSize: parseFloat(getComputedStyle(panel.querySelector('.mem-hint')).fontSize),
+          pathSize: parseFloat(getComputedStyle(label).fontSize),
           framed: frame && parseFloat(getComputedStyle(frame).borderLeftWidth) > 0,
           fits: list.scrollWidth <= list.clientWidth && panel.scrollWidth <= panel.clientWidth,
           tailVisible: start >= 0 && tail.left >= box.left && tail.right <= box.right + 1,
@@ -526,6 +528,7 @@ try {
       assert.ok(paths.labels.includes('/projects/beta/src') && paths.labels.includes('/'), JSON.stringify(paths));
       assert.ok(paths.labels.includes(otherDir), JSON.stringify(paths));
       assert.ok(paths.framed && paths.fits && paths.tailVisible, JSON.stringify(paths));
+      assert.ok(paths.hintSize < paths.pathSize, `Workspace guidance should be quieter than the paths: ${JSON.stringify(paths)}`);
     };
     await checkPaths();
     await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });

@@ -35,7 +35,8 @@ refresh the form or disturb typing. The overlay uses a static tint instead of
 blurring the changing page. The “Recently used” group shows the existing
 suggestions, not a separate browser history. Each row shows the full path
 when it fits, clipping only the start on narrower screens. Hints and selection
-always use the full path. The frame, rows and badges follow the active theme.
+always use the full path. Directory guidance uses smaller type than the paths
+so the choices stand out. The frame, rows and badges follow the active theme.
 
 The dialog, session navigation hints and icon-only MCP button use the current
 UI language, including when it changes in another tab. Switching languages

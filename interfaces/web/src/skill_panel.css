@@ -16,6 +16,8 @@
 }
 .skill-panel::backdrop { background: #050b145e; }
 .skill-layout { display: flex; flex-direction: column; max-height: min(780px, 89dvh); padding: 20px; gap: 12px; }
+/* Use the responsive max-height from the first catalog frame, even before the scan returns. */
+.skill-layout:has(> .skill-tools) { height: 100dvh; }
 .skill-panel :is(header, footer, form, .skill-tools, .skill-report, .skill-inactive, .skill-folder, .skill-row, .skill-target) { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .skill-panel svg { flex: none; }
 .skill-panel header > svg { color: var(--sk-accent); }
