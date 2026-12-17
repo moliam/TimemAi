@@ -270,7 +270,9 @@ import {
   setSessionDraft,
   streamProcessOutlineSections,
   StreamProcessOutlineSection,
+  suggestSessionWorkspaces,
   tailPath,
+  workspacePathLabel,
   toolActivityDisplayName,
   toolDisplayName,
   turnElapsedMs,
@@ -6464,6 +6466,8 @@ function TimemApp() {
         )}
         {newSessionTarget && (
           <NewSessionDialog
+            sessions={sessions}
+            activeSessionId={activeSession?.session_id ?? null}
             workspaces={server?.workspace_dirs ?? []}
             runtimeDefaults={server?.session_env_defaults ?? {}}
             groupId={newSessionTarget.groupId}
@@ -22282,6 +22286,8 @@ function RuntimeUnavailableDialog({
 }
 
 function NewSessionDialog({
+  sessions,
+  activeSessionId,
   workspaces,
   runtimeDefaults,
   groupId,
@@ -22291,6 +22297,8 @@ function NewSessionDialog({
   onClose,
   onCreate,
 }: {
+  sessions: Session[];
+  activeSessionId: string | null;
   workspaces: string[];
   runtimeDefaults: Snapshot["server"]["session_env_defaults"];
   groupId: string | null;
@@ -22302,8 +22310,16 @@ function NewSessionDialog({
     command: Extract<ClientCommand, { type: "session_create" }>,
   ) => void;
 }) {
+  // Prefill with the directory of the session the user is looking at, then
+  // every other directory already in use, then configured workspaces. Users
+  // rarely start somewhere new; the instance launch directory is only a
+  // fallback when nothing else is known.
+  const suggestions = useMemo(
+    () => suggestSessionWorkspaces(sessions, workspaces, activeSessionId),
+    [sessions, workspaces, activeSessionId],
+  );
   const [displayName, setDisplayName] = useState("");
-  const [workspaceDir, setWorkspaceDir] = useState(workspaces[0] ?? "");
+  const [workspaceDir, setWorkspaceDir] = useState(suggestions[0]?.path ?? "");
   const [env, setEnv] = useState<Record<string, string>>({});
   const updateEnv = (key: string, value: string) =>
     setEnv((current) => ({ ...current, [key]: value }));
@@ -22417,13 +22433,52 @@ function NewSessionDialog({
               }}
             />
             <datalist id="new-session-workspaces">
-              {workspaces.map((workspace) => (
-                <option value={workspace} key={workspace}>
-                  {tailPath(workspace, 64)}
+              {suggestions.map((item) => (
+                <option value={item.path} key={item.path}>
+                  {tailPath(item.path, 64)}
                 </option>
               ))}
             </datalist>
           </label>
+          {suggestions.length > 0 && (
+            <ul className="session-workspace-list" aria-label={t("beta.workspaceListAria")}>
+              {suggestions.map((item) => {
+                const selected = item.path === workspaceDir.trim();
+                return (
+                  <li key={item.path}>
+                    <button
+                      type="button"
+                      className={
+                        selected
+                          ? "session-workspace-item selected"
+                          : "session-workspace-item"
+                      }
+                      title={item.path}
+                      aria-pressed={selected}
+                      disabled={creating}
+                      onClick={() => setWorkspaceDir(item.path)}
+                    >
+                      <span className="session-workspace-path">
+                        {workspacePathLabel(item.path)}
+                      </span>
+                      {item.current ? (
+                        <span className="session-workspace-tag current">
+                          {t("beta.workspaceCurrent")}
+                        </span>
+                      ) : item.inUse > 0 ? (
+                        <span className="session-workspace-tag">
+                          {t("beta.workspaceInUse", { count: item.inUse })}
+                        </span>
+                      ) : null}
+                      {item.working && (
+                        <span className="session-workspace-working" aria-hidden="true" />
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
           <p className="mem-hint">{t("beta.workspaceHint")}</p>
           <details className="session-runtime-overrides">
             <summary data-expanded-label={t("sessions.overridesHide")} data-collapsed-label={t("sessions.overridesShow")}>{t("beta.runtimeEnv")}</summary>

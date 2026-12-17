@@ -905,6 +905,9 @@ export const zh = {
     toolResultAria: "Tool Result Status",
     currentMemAria: "当前 MEM",
     workspaceHint: "选择建议的工作区，或输入 Timem 主机上存在的绝对目录路径。",
+    workspaceListAria: "建议的工作区目录",
+    workspaceCurrent: "当前",
+    workspaceInUse: "{count} 个会话在用",
     runtimeEnv: "运行环境",
   },
   turn: {

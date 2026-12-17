@@ -97,6 +97,7 @@ import {
   updateSessionWorkerState,
   upsertSession,
   upsertTurn,
+  suggestSessionWorkspaces,
   workspacePathLabel,
 } from "../src/view_model";
 
@@ -6091,5 +6092,51 @@ describe("mergeLoadedSessionTurns", () => {
     const merged = mergeLoadedSessionTurns(omitted("s", [cancelling], null, "t5"), loaded);
     expect(merged.turns.map((item) => item.turn_id)).toEqual(["t1", "t2", "t5"]);
     expect(merged.cancelling_turn_id).toBe("t5");
+  });
+});
+
+describe("new session workspace suggestions", () => {
+  const at = (sessionId: string, dir: string, state: Session["state"] = "ready"): Session => {
+    const base = session(sessionId);
+    return { ...base, current_dir: dir, state };
+  };
+
+  it("lists directories already in use before configured workspaces and merges duplicates", () => {
+    const sessions = [
+      { ...at("a", "/repo/one"), ordinal: 3 },
+      { ...at("b", "/repo/two", "working"), ordinal: 1 },
+      at("c", "/repo/one"),
+      at("d", "   "),
+    ];
+    const result = suggestSessionWorkspaces(sessions, ["/repo/three", "/repo/one"], "a");
+    expect(result.map((item) => item.path)).toEqual([
+      "/repo/one",
+      "/repo/two",
+      "/repo/three",
+    ]);
+    expect(result[0]).toEqual({ path: "/repo/one", inUse: 2, working: false, current: true });
+    expect(result[1]).toEqual({ path: "/repo/two", inUse: 1, working: true, current: false });
+    expect(result[2]).toEqual({ path: "/repo/three", inUse: 0, working: false, current: false });
+  });
+
+  it("puts the open session's directory first even when another one is working", () => {
+    const sessions = [at("open", "/me"), at("busy", "/other", "working")];
+    const result = suggestSessionWorkspaces(sessions, [], "open");
+    expect(result.map((item) => item.path)).toEqual(["/me", "/other"]);
+    expect(result[0].current).toBe(true);
+    expect(result[1].working).toBe(true);
+  });
+
+  it("marks a directory working from a busy worker even when the session itself is idle", () => {
+    const base = at("w", "/ws");
+    const busyWorker = { ...base.workers[0], state: "working" as const };
+    const result = suggestSessionWorkspaces([{ ...base, workers: [busyWorker] }], [], null);
+    expect(result).toEqual([{ path: "/ws", inUse: 1, working: true, current: false }]);
+  });
+
+  it("falls back to configured directories in their given order with no sessions", () => {
+    const result = suggestSessionWorkspaces([], ["/x", "/y"], null);
+    expect(result.map((item) => item.path)).toEqual(["/x", "/y"]);
+    expect(result.every((item) => item.inUse === 0)).toBe(true);
   });
 });

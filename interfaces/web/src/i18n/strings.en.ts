@@ -908,6 +908,9 @@ export const en: Strings = {
     toolResultAria: "Tool Result Status",
     currentMemAria: "Current MEM",
     workspaceHint: "Choose a suggested workspace or type an absolute directory path that exists on the Timem host.",
+    workspaceListAria: "Suggested workspace directories",
+    workspaceCurrent: "Current",
+    workspaceInUse: "{count} in use",
     runtimeEnv: "Runtime environment",
   },
   turn: {

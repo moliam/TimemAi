@@ -569,6 +569,16 @@ button:disabled { cursor: not-allowed; }
 .session-pending { overflow: hidden; text-overflow: ellipsis; color: #8fb9d5; font-size: 10px; white-space: nowrap; }
 .session-modal { max-height: min(760px, calc(100vh - 40px)); display: flex; flex-direction: column; }
 .session-modal-scroll { flex: 1; min-height: 0; overflow-y: auto; padding-right: 4px; }
+.session-workspace-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; max-height: 168px; overflow-y: auto; }
+.session-workspace-item { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; border: 1px solid #2b3c46; border-radius: 5px; padding: 6px 9px; background: #0d171e; color: #b8cbd4; font-size: 12px; text-align: left; cursor: pointer; }
+.session-workspace-item:hover:not(:disabled) { border-color: #55717e; color: #e1edf2; }
+.session-workspace-item.selected { border-color: #64bbaa; background: #102420; color: #e1edf2; }
+.session-workspace-item:disabled { cursor: default; opacity: .7; }
+.session-workspace-path { flex: 1; min-width: 0; overflow: hidden; font: 12px/1.3 "SFMono-Regular", Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.session-workspace-tag { flex: none; border-radius: 3px; padding: 1px 6px; background: #17242b; color: #91a7b1; font-size: 10px; font-weight: 650; }
+.session-workspace-tag.current { background: #1b3a35; color: #8fd6c8; }
+.session-workspace-working { flex: none; width: 6px; height: 6px; border-radius: 50%; background: #d3a75f; }
+
 .session-runtime-overrides { margin-top: 15px; border-top: 1px solid #2b3c46; padding-top: 12px; }
 .session-runtime-overrides summary { cursor: pointer; color: #b8cbd4; font-size: 12px; font-weight: 700; }
 .session-runtime-overrides summary::after { content: attr(data-collapsed-label); margin-left: 8px; color: #738894; font-size: 10px; font-weight: 650; }

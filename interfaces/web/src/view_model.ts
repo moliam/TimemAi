@@ -400,6 +400,58 @@ export function workspacePathLabel(path: string) {
   return normalized === leaf ? leaf : `…/${leaf}`;
 }
 
+export type SuggestedWorkspace = {
+  path: string;
+  /** Number of sessions whose `current_dir` is this path. */
+  inUse: number;
+  /** True when at least one session on this path is currently working. */
+  working: boolean;
+  /** True when this is the directory of the session the user is looking at. */
+  current: boolean;
+};
+
+/**
+ * Directories a new session is likely to be created in: the cwd of every
+ * session already in this Timem instance comes first, because users usually
+ * continue in a directory they are already working in; configured workspace
+ * dirs follow. Sessions on the same cwd are merged so each path appears once.
+ */
+export function suggestSessionWorkspaces(
+  sessions: Pick<Session, "session_id" | "ordinal" | "state" | "current_dir" | "active_turn_id" | "workers">[],
+  knownDirs: string[],
+  activeSessionId: string | null,
+): SuggestedWorkspace[] {
+  const byPath = new Map<string, SuggestedWorkspace>();
+  const order = new Map<string, number>();
+  const ensure = (path: string): SuggestedWorkspace => {
+    let entry = byPath.get(path);
+    if (!entry) {
+      entry = { path, inUse: 0, working: false, current: false };
+      byPath.set(path, entry);
+      order.set(path, order.size);
+    }
+    return entry;
+  };
+  for (const session of sessions) {
+    const dir = session.current_dir?.trim();
+    if (!dir) continue;
+    const entry = ensure(dir);
+    entry.inUse += 1;
+    entry.working ||=
+      session.state === "working" ||
+      !!session.active_turn_id ||
+      session.workers.some((worker) => worker.state === "working");
+    entry.current ||= session.session_id === activeSessionId;
+  }
+  for (const dir of knownDirs) ensure(dir);
+  return [...byPath.values()].sort((a, b) => {
+    if (a.current !== b.current) return a.current ? -1 : 1;
+    if (a.working !== b.working) return a.working ? -1 : 1;
+    if (a.inUse !== b.inUse) return b.inUse - a.inUse;
+    return (order.get(a.path) ?? 0) - (order.get(b.path) ?? 0);
+  });
+}
+
 export function runtimeConnectionLabel(
   connected: boolean,
   snapshotReady: boolean,
