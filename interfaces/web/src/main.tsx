@@ -17435,7 +17435,7 @@ function McpPanel({
                         role="switch"
                         aria-checked={active}
                         aria-label={`${active ? "Disable" : "Enable"} ${server.config.name} for this session`}
-                        className={`mcp-session-toggle ${connectionState}`}
+                        className={`mcp-session-toggle session-toggle ${connectionState}`}
                         title={
                           deleteMode
                             ? "MCP controls are disabled while selecting a server to delete"
@@ -17453,7 +17453,7 @@ function McpPanel({
                         }
                       >
                         <span
-                          className="mcp-session-toggle-thumb"
+                          className="session-toggle-thumb"
                           aria-hidden="true"
                         />
                       </button>

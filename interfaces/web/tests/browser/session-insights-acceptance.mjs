@@ -77,7 +77,7 @@ const makeSession = () => ({
     stream: true, max_rounds: "64", bash_approval: "ask",
     work_instructions: "", api_key_configured: true,
   },
-  tools: [], mcp_server_ids: [],
+  tools: [], mcp_server_ids: ["active"],
   contexts: [{ context_id: "context-1", current_dir: "/work", worker_ids: ["worker-1"] }],
   workers: [worker()], active_context_id: "context-1", primary_worker_id: "worker-1",
   attachments: [], roles: [], messages: [],
@@ -123,7 +123,12 @@ const makeSnapshot = (session, resourceCaps = fullResourceCaps) => ({
       resource_caps: resourceCaps,
     },
     runtime_options: [], session_env_defaults: {}, workspace_dirs: ["/work"],
-    mcp_servers: [], model_endpoints: [headerEndpoint],
+    mcp_servers: ["active", "inactive"].map(id => ({
+      config: { id, name: id, enabled: true, request_timeout_ms: 1000,
+        transport: { type: "stdio", command: "fixture", args: [], env: {} } },
+      state: id === "active" ? "connected" : "disabled", tools: [],
+    })),
+    model_endpoints: [headerEndpoint],
   },
   sessions: [session], role_library: { roles: [], groups: [] }, session_groups: [],
 });
@@ -265,7 +270,15 @@ async function startHost(session) {
         peer.send({ type: "command_ack", command_id: command.command_id, status: "accepted" });
         peer.send({ type: "command_ack", command_id: command.command_id, status: "committed" });
       }
-      if (command.type === "session_endpoint_max_input_tokens_update") {
+      if (command.type === "skills" && command.action.op === "scan") {
+        const entries = ["first", "second"].map(name => ({
+          name, id: name, description: "Fixture", path: `/work/${name}/SKILL.md`, enabled: name === "first",
+        }));
+        peer.send({ type: "skill_result", session_id: command.session_id, request_id: command.command_id,
+          result: { kind: "catalog", catalog: { inactive: [], disabled: [], directories: [
+            { scope: "project", path: "/work", entries, skipped: 0, limited: false, unavailable: false },
+          ] } } });
+      } else if (command.type === "session_endpoint_max_input_tokens_update") {
         authoritative = withEndpointMaxInput(authoritative, command.endpoint_id, command.max_input_tokens);
         broadcastHello();
       } else if (command.type === "session_reasoning_effort_update") {
@@ -1115,9 +1128,36 @@ async function main() {
     })()`);
     assert(Math.abs(mcpPanelLayout.panel.right - mcpPanelLayout.button.right) <= 1, `MCP panel anchors to its trigger: ${JSON.stringify(mcpPanelLayout)}`);
     assert(mcpPanelLayout.panel.left > mcpPanelLayout.viewport / 2, `MCP panel opens on the right half: ${JSON.stringify(mcpPanelLayout)}`);
+    // Compare the rendered controls, including panel-specific style overrides, not CSS tokens.
+    const switchColors = panel => browser.evaluate(`(() => {
+      const root = document.documentElement;
+      const original = root.dataset.theme;
+      const colors = ['dark', 'light'].map(theme => {
+        root.dataset.theme = theme;
+        return [false, true].map(on => {
+          const button = document.querySelector('${panel} [role=switch][aria-checked="' + on + '"]');
+          button.getAnimations({ subtree: true }).forEach(animation => animation.finish());
+          const track = getComputedStyle(button);
+          return [track.backgroundColor, track.borderColor, getComputedStyle(button.firstElementChild).backgroundColor];
+        });
+      });
+      root.dataset.theme = original;
+      return colors;
+    })()`);
+    const mcpColors = await switchColors('.mcp-panel');
+    assert(mcpColors.every(([off, on]) => off[0] !== on[0]), "switch tracks distinguish on and off in both themes");
     const closeMcpPanelPoint = await center(browser, ".mcp-panel-header-actions .icon-button");
     await click(browser, closeMcpPanelPoint);
     await waitFor(() => browser.evaluate(`!document.querySelector('.mcp-panel')`), "MCP panel closes");
+
+    await click(browser, await center(browser, ".skills-button"));
+    await waitFor(() => browser.evaluate(`document.querySelectorAll('.skill-panel [role=switch]').length === 2`), "Skill catalog opens");
+    assert(await browser.evaluate(`!document.querySelector('.skill-panel .skill-explain')`), "Skill catalog omits internal loading instructions");
+    const skillColors = await switchColors('.skill-panel');
+    assert(JSON.stringify(skillColors) === JSON.stringify(mcpColors),
+      `Skill and MCP switches match in both themes: ${JSON.stringify({ skillColors, mcpColors })}`);
+    await click(browser, await center(browser, ".skill-panel header button:last-child"));
+    await waitFor(() => browser.evaluate(`!document.querySelector('.skill-panel')`), "Skill panel closes");
     // Timers and session info are anchored cards too. They must not replace
     // the worker-role sidebar or open inside the grid as a third column.
     for (const [buttonSelector, panelSelector] of [

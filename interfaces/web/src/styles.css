@@ -414,17 +414,18 @@ button:disabled { cursor: not-allowed; }
 .mcp-delete-select { position: absolute; right: 12px; top: 50%; width: 25px; height: 25px; display: grid; place-items: center; transform: translateY(-50%); border: 1px solid #66747a; border-radius: 6px; padding: 0; background: #172229; color: transparent; }
 .mcp-delete-select:hover:not(:disabled) { border-color: #c19a43; background: #30291d; }
 .mcp-delete-select.selected { border-color: #d4a73f; background: #8b6518; color: #fff2c9; }
-.mcp-session-toggle { position: relative; width: 32px; height: 18px; min-height: 18px; flex: none; margin-right: 7px; border: 1px solid #59646a; border-radius: 999px; padding: 0; background: #444b4e; transition: border-color .16s ease, background .16s ease, box-shadow .16s ease; }
-.mcp-session-toggle-thumb { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #dce5e8; box-shadow: 0 1px 2px #0006; transition: transform .16s ease, background .16s ease; pointer-events: none; }
-.mcp-session-toggle[aria-checked="true"] { border-color: #2563eb; background: #3b82f6; }
-.mcp-session-toggle[aria-checked="true"] .mcp-session-toggle-thumb { transform: translateX(14px); background: #fff; }
-.mcp-session-toggle:hover:not(:disabled) { border-color: #8ea3ad; }
-.mcp-session-toggle[aria-checked="true"]:hover:not(:disabled) { border-color: #4f8df7; background: #4b8df8; }
+.mcp-session-toggle { margin-right: 7px; }
+.session-toggle { position: relative; width: 32px; height: 18px; min-height: 18px; flex: none; border: 1px solid #59646a; border-radius: 999px; padding: 0; background: #444b4e; transition: border-color .16s ease, background .16s ease, box-shadow .16s ease; }
+.session-toggle-thumb { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #dce5e8; box-shadow: 0 1px 2px #0006; transition: transform .16s ease, background .16s ease; pointer-events: none; }
+.session-toggle[aria-checked="true"] { border-color: #2563eb; background: #3b82f6; }
+.session-toggle[aria-checked="true"] .session-toggle-thumb { transform: translateX(14px); background: #fff; }
+.session-toggle:hover:not(:disabled) { border-color: #8ea3ad; }
+.session-toggle[aria-checked="true"]:hover:not(:disabled) { border-color: #4f8df7; background: #4b8df8; }
 .mcp-session-toggle.connecting[aria-checked="true"] { box-shadow: 0 0 0 2px #3b82f626; }
 .mcp-session-toggle.failed[aria-checked="true"] { border-color: #d2a23b; background: #a97818; box-shadow: 0 0 0 2px #d8a52d24; }
 .mcp-session-toggle.failed[aria-checked="true"]:hover:not(:disabled) { border-color: #e5b84e; background: #b98721; }
-.mcp-session-toggle:focus-visible { outline: 2px solid #72a9c2; outline-offset: 2px; }
-.mcp-session-toggle:disabled { cursor: wait; opacity: .62; }
+.session-toggle:focus-visible { outline: 2px solid #72a9c2; outline-offset: 2px; }
+.session-toggle:disabled { cursor: wait; opacity: .62; }
 .mcp-add { min-height: 34px; display: flex; align-items: center; justify-content: center; gap: 7px; border: 1px dashed #3a5963; border-radius: 5px; background: #122129; color: #87b8ae; font-size: 12px; font-weight: 700; }
 .mcp-add:hover { border-color: #5b9488; background: #172c32; color: #c9eee6; }
 .mcp-editor { min-height: 0; overflow-y: auto; display: grid; gap: 10px; padding-top: 13px; }
@@ -533,8 +534,8 @@ button:disabled { cursor: not-allowed; }
 :root[data-theme="light"] .mcp-editor-actions .primary { background: #2d7060; color: #fff; box-shadow: 0 7px 18px #29443b35; }
 :root[data-theme="light"] .mcp-editor-actions .primary:hover:not(:disabled) { background: #245f51; box-shadow: 0 9px 22px #29443b42; }
 
-:root[data-theme="light"] .mcp-session-toggle { border-color: #aebcc2; background: #cad2d5; }
-:root[data-theme="light"] .mcp-session-toggle[aria-checked="true"] { border-color: #2563eb; background: #3b82f6; }
+:root[data-theme="light"] .session-toggle { border-color: #aebcc2; background: #cad2d5; }
+:root[data-theme="light"] .session-toggle[aria-checked="true"] { border-color: #2563eb; background: #3b82f6; }
 :root[data-theme="light"] .mcp-session-toggle.failed[aria-checked="true"] { border-color: #c99420; background: #e9b63f; box-shadow: 0 0 0 2px #d6a32324; }
 :root[data-theme="light"] .mcp-session-toggle.failed[aria-checked="true"]:hover:not(:disabled) { border-color: #b98316; background: #dda82f; }
 :root[data-theme="light"] .mcp-server-meta.connected { color: #477d70; }
@@ -586,7 +587,7 @@ button:disabled { cursor: not-allowed; }
   .user-message-navigation { gap: 5px; }
   .user-message-navigation button { width: 22px; height: 22px; border-radius: 6px; }
 }
-@media (prefers-reduced-motion: reduce) { .chat-scroll { scroll-behavior: auto; }.live-turn-usage, .pulse, .connection.offline, .session-row.working, .session-working-icon, .load-history.loading svg, .send-button.sending svg, .stop-button.sending svg, .decision-actions .primary.sending svg, .completion-toolgen.sending svg, .turn-assistant-frame.working, .working-chip.toolgen-working svg, .turn-work-item, .toolrepo-header-button.count-pulse .toolrepo-header-count, .attach-button.uploading:disabled, .attach-button.uploading svg, .toolrepo-search-pending, .toolrepo-empty.searching svg, .upload-dot { animation: none; }.mcp-session-toggle-thumb { transition: none; }.user-message-navigation, .user-message-navigation button, .session-row .session, .session-expand { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .chat-scroll { scroll-behavior: auto; }.live-turn-usage, .pulse, .connection.offline, .session-row.working, .session-working-icon, .load-history.loading svg, .send-button.sending svg, .stop-button.sending svg, .decision-actions .primary.sending svg, .completion-toolgen.sending svg, .turn-assistant-frame.working, .working-chip.toolgen-working svg, .turn-work-item, .toolrepo-header-button.count-pulse .toolrepo-header-count, .attach-button.uploading:disabled, .attach-button.uploading svg, .toolrepo-search-pending, .toolrepo-empty.searching svg, .upload-dot { animation: none; }.session-toggle-thumb { transition: none; }.user-message-navigation, .user-message-navigation button, .session-row .session, .session-expand { transition: none; } }
 @media (width < 1051px) { .app-shell, .app-shell:has(.toolrepo-side-panel) { grid-template-columns: 214px minmax(0, 1fr); }.side-panel-backdrop { display: block; position: fixed; z-index: 3; inset: 0; width: 100%; border: 0; background: #02060973; }.toolrepo-side-panel { position: fixed; z-index: 4; right: 0; top: 0; bottom: 0; width: min(360px, 88vw); } }
 @media (max-width: 720px) { .app-shell, .app-shell:has(.toolrepo-side-panel) { grid-template-columns: 1fr; } }
 @media (max-width: 720px) { .session-runtime-grid { grid-template-columns: 1fr; } }

@@ -126,8 +126,8 @@ function DirectoryGroup({ root, enabledNames, request, busy, filter }: {
           disabled={busy} onClick={() => request({ op: "content", id: entry.id })}>
           <strong dir="auto">{entry.name}</strong><span dir="auto">{entry.description}</span>
         </button>
-        <button className="skill-switch" type="button" role="switch" aria-checked={entry.enabled}
-          aria-label={t("skills.toggle", { name: entry.name })} disabled={busy} onClick={() => toggle(entry)}><span /></button>
+        <button className="skill-switch session-toggle" type="button" role="switch" aria-checked={entry.enabled}
+          aria-label={t("skills.toggle", { name: entry.name })} disabled={busy} onClick={() => toggle(entry)}><span className="session-toggle-thumb" aria-hidden="true" /></button>
       </div>)}
     </>}
   </section>;
@@ -192,7 +192,6 @@ export function SkillPanel(props: Props) {
         <code className="skill-path" dir="auto">{detail.path}</code>
         <pre className="skill-scroll skill-source" tabIndex={0}>{detail.text}</pre>
       </> : detail ? <ShareTargets key={detail.offset} page={detail} request={request} busy={busy} /> : <>
-        <p className="skill-explain">{t("skills.hint")}</p>
         <form onSubmit={event => { event.preventDefault(); if (directory.trim()) request({ op: "add_directory", path: directory }); }}>
           <input value={directory} maxLength={2048} disabled={busy} onChange={e => setDirectory(e.target.value)} placeholder={t("skills.placeholder")} aria-label={t("skills.placeholder")} />
           <button className="skill-primary" type="submit" disabled={busy || !directory.trim()}><FolderPlus size={15} />{t("skills.add")}</button>
