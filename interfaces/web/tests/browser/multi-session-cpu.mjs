@@ -130,7 +130,7 @@ const snapshot = {
     },
     runtime_options: [],
     session_env_defaults: {},
-    workspace_dirs: ["/work"],
+    workspace_dirs: ["/work", "/projects/beta/src", "/"],
     mcp_servers: [],
     model_endpoints: [
       {
@@ -480,7 +480,7 @@ try {
     }
     const fieldReads = await evaluate(`window.finishFieldProbe()`);
     const other = sessions[1];
-    const otherDir = "/projects/another";
+    const otherDir = "/workspaces/development/long-project-name/packages/client/projects/alpha/src";
     const update = {
       type: "semantic_event", event_seq: ++eventSequence,
       event: { type: "session_updated", session: {
@@ -501,6 +501,37 @@ try {
       return { draftKept, filter };
     })()`);
     await waitFor(() => evaluate(`document.querySelector('.session-modal input[list]').value === '${otherDir}'`), "choosing a directory did not update the form");
+    // Same leaf, different parents. Check the rendered text bounds, not a
+    // particular shortening algorithm: the left side may clip, never the end.
+    const checkPaths = async () => {
+      const paths = await evaluate(`(() => {
+        const list = document.querySelector('.session-workspace-list');
+        const frame = list.closest('fieldset');
+        const panel = list.closest('.session-modal-scroll');
+        const label = list.querySelector('[aria-pressed="true"] .session-workspace-path');
+        const node = document.createTreeWalker(label, NodeFilter.SHOW_TEXT).nextNode();
+        const start = node.data.lastIndexOf('/projects/alpha/src');
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        if (start >= 0) range.setStart(node, start);
+        const tail = range.getBoundingClientRect();
+        const box = label.getBoundingClientRect();
+        return {
+          labels: Array.from(list.querySelectorAll('.session-workspace-path'), el => el.textContent),
+          framed: frame && parseFloat(getComputedStyle(frame).borderLeftWidth) > 0,
+          fits: list.scrollWidth <= list.clientWidth && panel.scrollWidth <= panel.clientWidth,
+          tailVisible: start >= 0 && tail.left >= box.left && tail.right <= box.right + 1,
+        };
+      })()`);
+      assert.ok(paths.labels.includes('/projects/beta/src') && paths.labels.includes('/'), JSON.stringify(paths));
+      assert.ok(paths.labels.includes(otherDir), JSON.stringify(paths));
+      assert.ok(paths.framed && paths.fits && paths.tailVisible, JSON.stringify(paths));
+    };
+    await checkPaths();
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await checkPaths();
+    await call("Emulation.clearDeviceMetricsOverride");
+    console.log("PASS workspace choices: framed, distinct path tails on desktop and mobile");
     const colors = await evaluate(`(() => {
       const root = document.documentElement;
       const theme = root.dataset.theme;
@@ -553,6 +584,7 @@ try {
         return {
           name: name.labels[0].innerText.trim(), title: form.querySelector('h2').innerText,
           group: form.querySelector('p').innerText,
+          history: form.querySelector('legend')?.innerText,
           open: document.querySelector('.session-group-new').getAttribute('aria-label'),
           draft: [name.value, dir.value, approval.value],
           labels: [name.placeholder, dir.labels[0].innerText, dir.placeholder,
@@ -564,6 +596,7 @@ try {
       })()`);
       const zh = locale === "zh";
       assert.equal(ui.name, zh ? "名称" : "Name");
+      assert.equal(ui.history, zh ? "曾经用过" : "Previously used");
       assert.equal(ui.title, zh ? "新建会话" : "Start a session");
       assert.deepEqual(ui.draft, ["draft", otherDir, "ask"]);
       for (const label of [ui.group, ui.open]) assert.ok(label.includes(zh ? "未分组" : "Unsorted"), label);

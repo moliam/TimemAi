@@ -568,13 +568,16 @@ button:disabled { cursor: not-allowed; }
 /* A working session can repaint behind this dialog on every frame. Keep
    the theme's static veil without re-sampling the workspace for a blur. */
 .new-session-backdrop { backdrop-filter: none; -webkit-backdrop-filter: none; overscroll-behavior: none; }
-.session-workspace-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; max-height: 168px; overflow-y: auto; }
+.session-workspace-history { min-width: 0; margin: 12px 0 0; padding: 6px 8px 8px; border: 1px solid #404e47; border-radius: 8px; }
+.session-workspace-history legend { padding: 0 5px; color: #afbfb7; font-size: 11px; font-weight: 650; }
+.session-workspace-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; max-height: 168px; overflow-y: auto; }
 .session-workspace-item { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; border: 1px solid #38433e; border-radius: 5px; padding: 6px 9px; background: #262f2b; color: #d5e0dc; font-size: 12px; text-align: left; cursor: pointer; }
 .session-workspace-item:where(:hover:not(:disabled)) { border-color: #576d64; background: #303d37; }
 .session-workspace-item.selected { border-color: #68b8a7; background: #28483e; color: #e6f6f0; }
 .session-workspace-item:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
 .session-workspace-item:disabled { cursor: default; opacity: .7; }
-.session-workspace-path { flex: 1; min-width: 0; overflow: hidden; font: 12px/1.3 "SFMono-Regular", Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+/* Clip at the start, but isolate the path itself as LTR so separators stay in place. */
+.session-workspace-path { flex: 1; min-width: 0; direction: rtl; text-align: left; overflow: hidden; font: 12px/1.3 "SFMono-Regular", Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
 .session-workspace-tag { flex: none; border-radius: 3px; padding: 1px 6px; background: #35433d; color: #ccdad4; font-size: 10px; font-weight: 650; }
 .session-workspace-tag.current { background: #30594d; color: #b7f5df; }
 .session-workspace-working { flex: none; width: 6px; height: 6px; border-radius: 50%; background: #d3a75f; }
@@ -627,6 +630,8 @@ button:disabled { cursor: not-allowed; }
 :root[data-theme="light"] .session-rename-input { border-color: #4d9288; background: #fff; color: #172229; }
 :root[data-theme="light"] .session-pending { color: #2f7582; }
 :root[data-theme="light"] .session-profile { color: #71868f; }
+:root[data-theme="light"] .session-workspace-history { border-color: #c9d9d1; }
+:root[data-theme="light"] .session-workspace-history legend { color: #486457; }
 :root[data-theme="light"] .session-workspace-item { border-color: #dce6e1; background: #f3f7f5; color: #31473f; }
 :root[data-theme="light"] .session-workspace-item:where(:hover:not(:disabled)) { border-color: #a3bdb3; background: #e8efec; }
 :root[data-theme="light"] .session-workspace-item.selected { border-color: #4d9288; background: #dcefeb; color: #145f56; }

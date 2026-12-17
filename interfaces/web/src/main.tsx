@@ -274,7 +274,6 @@ import {
   sameWorkspaceSessions,
   suggestSessionWorkspaces,
   tailPath,
-  workspacePathLabel,
   toolActivityDisplayName,
   toolDisplayName,
   turnElapsedMs,
@@ -22479,43 +22478,46 @@ const NewSessionDialog = memo(function NewSessionDialog({
             </datalist>
           </label>
           {suggestions.length > 0 && (
-            <ul className="session-workspace-list" aria-label={t("beta.workspaceListAria")}>
-              {suggestions.map((item) => {
-                const selected = item.path === workspaceDir.trim();
-                return (
-                  <li key={item.path}>
-                    <button
-                      type="button"
-                      className={
-                        selected
-                          ? "session-workspace-item selected"
-                          : "session-workspace-item"
-                      }
-                      title={item.path}
-                      aria-pressed={selected}
-                      disabled={creating}
-                      onClick={() => setWorkspaceDir(item.path)}
-                    >
-                      <span className="session-workspace-path">
-                        {workspacePathLabel(item.path)}
-                      </span>
-                      {item.current ? (
-                        <span className="session-workspace-tag current">
-                          {t("beta.workspaceCurrent")}
+            <fieldset className="session-workspace-history">
+              <legend>{t("newSession.previouslyUsed")}</legend>
+              <ul className="session-workspace-list" aria-label={t("beta.workspaceListAria")}>
+                {suggestions.map((item) => {
+                  const selected = item.path === workspaceDir.trim();
+                  return (
+                    <li key={item.path}>
+                      <button
+                        type="button"
+                        className={
+                          selected
+                            ? "session-workspace-item selected"
+                            : "session-workspace-item"
+                        }
+                        title={item.path}
+                        aria-pressed={selected}
+                        disabled={creating}
+                        onClick={() => setWorkspaceDir(item.path)}
+                      >
+                        <span className="session-workspace-path">
+                          <bdi dir="ltr">{item.path}</bdi>
                         </span>
-                      ) : item.inUse > 0 ? (
-                        <span className="session-workspace-tag">
-                          {t("beta.workspaceInUse", { count: item.inUse })}
-                        </span>
-                      ) : null}
-                      {item.working && (
-                        <span className="session-workspace-working" aria-hidden="true" />
-                      )}
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+                        {item.current ? (
+                          <span className="session-workspace-tag current">
+                            {t("beta.workspaceCurrent")}
+                          </span>
+                        ) : item.inUse > 0 ? (
+                          <span className="session-workspace-tag">
+                            {t("beta.workspaceInUse", { count: item.inUse })}
+                          </span>
+                        ) : null}
+                        {item.working && (
+                          <span className="session-workspace-working" aria-hidden="true" />
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </fieldset>
           )}
           <p className="mem-hint">{t("beta.workspaceHint")}</p>
           <details className="session-runtime-overrides">

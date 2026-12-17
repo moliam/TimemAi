@@ -32,7 +32,10 @@ The New Session dialog suggests the current Session’s directory first, then
 other directories in use and configured workspaces. Directory choices and
 activity indicators stay live, but streaming text in other Sessions must not
 refresh the form or disturb typing. The overlay uses a static tint instead of
-blurring the changing page. Directory rows and badges follow the active theme.
+blurring the changing page. The “Previously used” group shows the existing
+suggestions, not a separate browser history. Each row shows the full path
+when it fits, clipping only the start on narrower screens. Hints and selection
+always use the full path. The frame, rows and badges follow the active theme.
 
 The dialog, session navigation hints and icon-only MCP button use the current
 UI language, including when it changes in another tab. Switching languages

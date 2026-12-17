@@ -99,7 +99,6 @@ import {
   upsertTurn,
   sameWorkspaceSessions,
   suggestSessionWorkspaces,
-  workspacePathLabel,
 } from "../src/view_model";
 
 const activeProjection = (
@@ -1580,16 +1579,6 @@ describe("web topic view model", () => {
     expect(rendered.startsWith("…")).toBe(true);
     expect(rendered.endsWith("project/packages/web-ui")).toBe(true);
     expect(rendered).toHaveLength(24);
-  });
-
-  it("keeps the complete workspace directory name in compact session labels", () => {
-    expect(workspacePathLabel("/Users/dev/my_code/timem_shell")).toBe(
-      "…/timem_shell",
-    );
-    expect(workspacePathLabel("/Users/dev/my_code/timem_shell/")).toBe(
-      "…/timem_shell",
-    );
-    expect(workspacePathLabel("timem_shell")).toBe("timem_shell");
   });
 
   it("orders live Turn stream items by authoritative sequence and legacy items stably", () => {
@@ -6138,6 +6127,12 @@ describe("new session workspace suggestions", () => {
     expect(result[0]).toEqual({ path: "/repo/one", inUse: 2, working: false, current: true });
     expect(result[1]).toEqual({ path: "/repo/two", inUse: 1, working: true, current: false });
     expect(result[2]).toEqual({ path: "/repo/three", inUse: 0, working: false, current: false });
+  });
+
+  it("preserves roots, separators and distinct parents for workspaces with the same leaf", () => {
+    const paths = ["/", "/projects/alpha/src", "/projects/beta/src/", "C:\\", "C:\\projects\\src", "src"];
+    const suggestions = suggestSessionWorkspaces([], paths, null);
+    expect(suggestions.map(({ path }) => path)).toEqual(paths);
   });
 
   it("puts the open session's directory first even when another one is working", () => {

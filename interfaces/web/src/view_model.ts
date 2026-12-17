@@ -394,12 +394,6 @@ export function tailPath(path: string, maxChars = 28) {
   return `…${path.slice(-(Math.max(2, maxChars) - 1))}`;
 }
 
-export function workspacePathLabel(path: string) {
-  const normalized = path.replace(/[\\/]+$/, "");
-  const leaf = normalized.split(/[\\/]/).at(-1) || normalized;
-  return normalized === leaf ? leaf : `…/${leaf}`;
-}
-
 export type SuggestedWorkspace = {
   path: string;
   /** Number of sessions whose `current_dir` is this path. */
