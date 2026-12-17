@@ -596,7 +596,7 @@ try {
       })()`);
       const zh = locale === "zh";
       assert.equal(ui.name, zh ? "名称" : "Name");
-      assert.equal(ui.history, zh ? "曾经用过" : "Previously used");
+      assert.equal(ui.history, zh ? "最近使用" : "Recently used");
       assert.equal(ui.title, zh ? "新建会话" : "Start a session");
       assert.deepEqual(ui.draft, ["draft", otherDir, "ask"]);
       for (const label of [ui.group, ui.open]) assert.ok(label.includes(zh ? "未分组" : "Unsorted"), label);

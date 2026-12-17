@@ -118,7 +118,7 @@ export const zh = {
     group: "所属分组：",
     name: "名称",
     workspace: "工作目录",
-    previouslyUsed: "曾经用过",
+    recentlyUsed: "最近使用",
     pathPlaceholder: "输入工作目录的绝对路径",
     create: "创建会话",
     creating: "正在创建会话…",

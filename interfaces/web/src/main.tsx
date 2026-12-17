@@ -22479,7 +22479,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
           </label>
           {suggestions.length > 0 && (
             <fieldset className="session-workspace-history">
-              <legend>{t("newSession.previouslyUsed")}</legend>
+              <legend>{t("newSession.recentlyUsed")}</legend>
               <ul className="session-workspace-list" aria-label={t("beta.workspaceListAria")}>
                 {suggestions.map((item) => {
                   const selected = item.path === workspaceDir.trim();

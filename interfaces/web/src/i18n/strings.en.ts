@@ -121,7 +121,7 @@ export const en: Strings = {
     group: "Group: ",
     name: "Name",
     workspace: "Workspace directory",
-    previouslyUsed: "Previously used",
+    recentlyUsed: "Recently used",
     pathPlaceholder: "/absolute/path/to/workspace",
     create: "Create session",
     creating: "Creating session…",
