@@ -9645,6 +9645,49 @@ async fn file_preview_fixture(name: &str, source: &[u8], query: &str) -> String 
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
+/// More simultaneous text previews than render slots must queue and all
+/// succeed; the slot limit bounds CPU work, it must not surface as `503` for
+/// a burst. This is the regression for the parallel-test flake where every
+/// preview past the fourth slot was rejected outright.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_preview_burst_beyond_render_slots_queues_instead_of_rejecting() {
+    let state = routing_test_state();
+    let dir = std::env::temp_dir().join(unique_web_id("preview_burst"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = file_preview::preview_roots(&dir, &[]);
+    let mut requests = tokio::task::JoinSet::new();
+    for index in 0..12 {
+        let path = dir.join(format!("burst_{index}.md"));
+        std::fs::write(&path, format!("# burst {index}\n\nbody {index}\n")).unwrap();
+        let token = state.file_previews.issue(path, roots.clone()).unwrap();
+        let uri = format!("/api/file-preview/{token}").parse().unwrap();
+        let request_state = state.clone();
+        requests.spawn(async move {
+            let response = file_preview::serve_file_preview(
+                State((request_state, TEST_PORT)),
+                axum::extract::Path(token),
+                Query::try_from_uri(&uri).unwrap(),
+            )
+            .await;
+            let status = response.status();
+            let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
+            (index, status)
+        });
+    }
+    // Drive every request at once so they really contend for the four slots.
+    let statuses = requests.join_all().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    let rejected: Vec<_> = statuses
+        .iter()
+        .filter(|(_, status)| *status != StatusCode::OK)
+        .collect();
+    assert_eq!(statuses.len(), 12);
+    assert!(
+        rejected.is_empty(),
+        "previews rejected under a burst: {rejected:?}"
+    );
+}
+
 #[tokio::test]
 async fn file_preview_highlights_source_across_languages() {
     for (name, source) in [

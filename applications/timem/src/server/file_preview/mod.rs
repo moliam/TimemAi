@@ -36,6 +36,10 @@ const MAX_IMAGE_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FILE_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PREVIEW_PATH_CHARS: usize = 4096;
 static TEXT_RENDER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+/// How long a preview waits for a render slot before it is rejected. Waiting
+/// keeps concurrent CPU-bound parses bounded without turning a burst of
+/// previews into `503`s; only a slot that never frees up is reported as busy.
+const TEXT_RENDER_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct FilePreviewTicket {
@@ -318,15 +322,20 @@ pub async fn serve_file_preview(
     }
     let view = detect::view(&query, kind);
     // Parsing source is CPU-bound. Keep it off the HTTP/WebSocket executor
-    // and do not queue unlimited jobs when several previews are opened.
-    let Ok(permit) = TEXT_RENDER_SLOTS.try_acquire() else {
-        return reader.error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            reader.label(
-                "预览繁忙，请稍后刷新。",
-                "Preview busy. Please refresh in a moment.",
-            ),
-        );
+    // and bound how many parses run at once. Waiting for a slot (instead of
+    // rejecting immediately) lets a burst of previews queue briefly instead
+    // of failing; only a slot that stays busy is reported as busy.
+    let permit = match tokio::time::timeout(TEXT_RENDER_WAIT, TEXT_RENDER_SLOTS.acquire()).await {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            return reader.error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                reader.label(
+                    "预览繁忙，请稍后刷新。",
+                    "Preview busy. Please refresh in a moment.",
+                ),
+            );
+        }
     };
     tokio::task::spawn_blocking(move || {
         let _permit = permit;

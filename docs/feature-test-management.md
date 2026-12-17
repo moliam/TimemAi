@@ -1508,4 +1508,5 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - Markdown 由 comrak 解析、ammonia 清洗：原始 HTML 转义、危险协议和相对链接降级、远程图片被 CSP 拦截；代码块复用 two-face/syntect 高亮。Markdown 输出上限 2 MiB，超限退回源码；`#L<n>` 强制源码，`view=source` / `view=rendered` 可切换。
 - CSV/TSV 用 `csv` crate 解析，首行作表头，单元格转义且不计算公式；最多 2,000 行、100 列，解析或预算失败退回源码。
 - 生命周期不变：点击时才渲染，渲染结果不缓存；票据最多 128 张、10 分钟后失效，Host 重启清空。聊天里的原链接长期有效，下次点击重新签发。
-- 测试看护：`file_preview_renders_markdown_safely`、`file_preview_markdown_line_opens_source_and_view_links_keep_context`、`file_preview_renders_csv_as_an_escaped_table`、`file_preview_misclassified_rich_files_fall_back_to_source`；Chrome `stream-preview-product.mjs` 覆盖 Markdown 实际渲染、安全断言和源码切换。
+- 测试看护：`file_preview_renders_markdown_safely`、`file_preview_markdown_line_opens_source_and_view_links_keep_context`、`file_preview_renders_csv_as_an_escaped_table`、`file_preview_misclassified_rich_files_fall_back_to_source`、`file_preview_burst_beyond_render_slots_queues_instead_of_rejecting`；Chrome `stream-preview-product.mjs` 覆盖 Markdown 实际渲染、安全断言和源码切换。
+- 渲染并发：文本/Markdown/CSV 解析是 CPU 密集，全局最多 4 个并发渲染槽；槽满时请求最多等待 5 秒排队而不是立即 `503`，只有槽位一直不释放才返回「预览繁忙」。原先 `try_acquire` 让第 5 个并发预览直接失败，用户同时打开多个文件预览会随机看到繁忙提示，也让 `timem` 并行测试随机失败（根因是进程级信号量被多个测试运行时共享）。
