@@ -538,7 +538,6 @@ export type SessionCreateDecision =
       command: Extract<ClientCommand, { type: "session_create" }>;
       displayName: string;
       workspaceDir: string;
-      env: Record<string, string>;
     };
 
 export type DraftSubmissionLock = { current: boolean };
@@ -978,7 +977,7 @@ export function sessionRenameDecision(
 export function sessionCreateDecision(
   displayNameDraft: string,
   workspaceDirDraft: string,
-  envDraft: Record<string, string>,
+  endpointId: string,
   groupId: string | null,
   creating: boolean,
   isMemSwitching = false,
@@ -988,22 +987,16 @@ export function sessionCreateDecision(
   const workspaceDir = workspaceDirDraft.trim();
   if (!workspaceDir) return { kind: "skip", reason: "empty_workspace" };
   const displayName = displayNameDraft.trim();
-  const env = Object.fromEntries(
-    Object.entries(envDraft)
-      .map(([key, value]) => [key, value.trim()])
-      .filter(([, value]) => value),
-  );
   return {
     kind: "send",
     displayName,
     workspaceDir,
-    env,
     command: {
       type: "session_create",
       ...(displayName ? { display_name: displayName } : {}),
       workspace_dir: workspaceDir,
       group_id: groupId,
-      env,
+      ...(endpointId ? { model_endpoint_id: endpointId } : {}),
     },
   };
 }

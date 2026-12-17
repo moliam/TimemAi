@@ -6524,7 +6524,7 @@ function TimemApp() {
             sessions={sessions}
             activeSessionId={activeSession?.session_id ?? null}
             workspaces={server?.workspace_dirs ?? []}
-            runtimeDefaults={server?.session_env_defaults ?? {}}
+            endpoints={server?.supports_session_create_endpoint ? server.model_endpoints : undefined}
             groupId={newSessionTarget.groupId}
             groupName={newSessionTarget.groupName}
             creating={creatingSession}
@@ -22009,39 +22009,6 @@ function runtimeSelectOptions(key: string): readonly string[] | null {
   }
 }
 
-// Keep translation keys, never translated strings, outside the render path.
-const SESSION_RUNTIME_FIELDS = [
-  ["TIMEM_MODEL", "headerModel.model", "text"],
-  ["TIMEM_API_PROTOCOL", "endpoints.apiProtocol"],
-  ["TIMEM_RESPONSE_PROTOCOL", "endpoints.responseProtocol"],
-  ["TIMEM_BASE_URL", "newSession.baseUrl", "text"],
-  ["TIMEM_API_KEY", "newSession.apiKey", "password"],
-  ["TIMEM_TIMEOUT", "newSession.timeout", "number"],
-  ["TIMEM_MAX_LLM_INPUT", "newSession.maxInput", "text"],
-  ["TIMEM_MAX_LLM_OUTPUT", "newSession.maxOutput", "text"],
-  ["TIMEM_BASH_APPROVAL", "newSession.bashApproval"],
-  ["TIMEM_WORK_INSTRUCTIONS", "newSession.workInstructions"],
-  ["TIMEM_INCLUDE_REASONING_IN_CONTEXT", "newSession.includeReasoning"],
-  ["TIMEM_ENABLE_THINKING", "newSession.enableThinking"],
-  ["TIMEM_REASONING_EFFORT", "endpoints.reasoningEffort", "text"],
-  ["TIMEM_STREAM", "newSession.stream"],
-] as const;
-
-// Only select choices have localized captions. Model names, URLs and protocol
-// identifiers must remain verbatim, even when a model happens to be named "on".
-function sessionOptionLabel(value: string) {
-  switch (value) {
-    case "ask": return t("newSession.ask");
-    case "approve": return t("newSession.approve");
-    case "silent": return t("newSession.silent");
-    case "on":
-    case "true": return t("newSession.on");
-    case "off":
-    case "false": return t("newSession.off");
-    default: return value;
-  }
-}
-
 const FAVORITE_CAPACITY_OPTIONS = [
   { label: "256 MB", bytes: 256 * 1024 * 1024 },
   { label: "1 GB", bytes: 1024 * 1024 * 1024 },
@@ -22326,7 +22293,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
   sessions,
   activeSessionId,
   workspaces,
-  runtimeDefaults,
+  endpoints,
   groupId,
   groupName,
   creating,
@@ -22337,7 +22304,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
   sessions: Session[];
   activeSessionId: string | null;
   workspaces: string[];
-  runtimeDefaults: Snapshot["server"]["session_env_defaults"];
+  endpoints?: ModelEndpoint[];
   groupId: string | null;
   groupName: string | null;
   creating: boolean;
@@ -22358,28 +22325,23 @@ const NewSessionDialog = memo(function NewSessionDialog({
   );
   const [displayName, setDisplayName] = useState("");
   const [workspaceDir, setWorkspaceDir] = useState(suggestions[0]?.path ?? "");
-  const [env, setEnv] = useState<Record<string, string>>({});
-  const updateEnv = (key: string, value: string) =>
-    setEnv((current) => ({ ...current, [key]: value }));
-  const resetEnv = (key: string) =>
-    setEnv((current) => {
-      const { [key]: _removed, ...rest } = current;
-      return rest;
-    });
+  const [endpointId, setEndpointId] = useState("");
+  // A removed choice must not turn into a silent fallback to Host defaults.
+  const endpointMissing = !!endpointId && !endpoints?.some(endpoint => endpoint.id === endpointId);
   const createDecision = sessionCreateDecision(
     displayName,
     workspaceDir,
-    env,
+    endpointId,
     groupId,
     creating,
     memSwitching,
   );
-  const canCreateSession = createDecision.kind === "send";
+  const canCreateSession = !endpointMissing && createDecision.kind === "send";
   const closeIfIdle = () => {
     if (!creating) onClose();
   };
   const submit = () => {
-    if (createDecision.kind === "send") onCreate(createDecision.command);
+    if (canCreateSession) onCreate(createDecision.command);
   };
   const descriptionId = "new-session-dialog-description";
   const statusId = "new-session-dialog-status";
@@ -22520,71 +22482,23 @@ const NewSessionDialog = memo(function NewSessionDialog({
             </fieldset>
           )}
           <p className="mem-hint">{t("beta.workspaceHint")}</p>
-          <details className="session-runtime-overrides">
-            <summary
-              data-expanded-label={t("sessions.overridesHide")}
-              data-collapsed-label={t("sessions.overridesShow")}
-            >
-              {t("beta.runtimeEnv")}
-            </summary>
-            <div className="session-runtime-grid">
-              {SESSION_RUNTIME_FIELDS.map(([key, labelKey, kind]) => {
-                const label = t(labelKey);
-                const options = runtimeSelectOptions(key);
-                const value = kind === "password" ? undefined : runtimeDefaults[key];
-                const inherited = value
-                  ? t("newSession.inherit", { value: options ? sessionOptionLabel(value) : value })
-                  : t("newSession.inheritDefault");
-                const resetLabel = env[key] !== undefined
-                  ? t("newSession.resetLabel", { name: label })
-                  : undefined;
-                return (
-                  <label key={key}>
-                    <span>
-                      {label}
-                      <small>{key}</small>
-                    </span>
-                    <div className="session-runtime-control">
-                      {options ? (
-                        <select
-                          value={env[key] ?? ""}
-                          disabled={creating}
-                          onChange={(event) => updateEnv(key, event.target.value)}
-                        >
-                          <option value="">{inherited}</option>
-                          {options.map((choice) => (
-                            <option value={choice} key={choice}>{sessionOptionLabel(choice)}</option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          type={kind}
-                          value={env[key] ?? ""}
-                          min={kind === "number" ? 1 : undefined}
-                          disabled={creating}
-                          autoComplete={kind === "password" ? "new-password" : undefined}
-                          placeholder={kind === "password" ? t("newSession.keyPlaceholder") : inherited}
-                          onChange={(event) => updateEnv(key, event.target.value)}
-                        />
-                      )}
-                      {resetLabel && (
-                        <button
-                          type="button"
-                          className="session-runtime-reset"
-                          title={resetLabel}
-                          aria-label={resetLabel}
-                          disabled={creating}
-                          onClick={() => resetEnv(key)}
-                        >
-                          {t("newSession.reset")}
-                        </button>
-                      )}
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-          </details>
+          {(endpoints || endpointMissing) && (
+            <label>
+              {t("newSession.endpoint")}
+              <select
+                value={endpointId}
+                aria-invalid={endpointMissing || undefined}
+                disabled={creating || (!endpointMissing && !endpoints?.length)}
+                onChange={(event) => setEndpointId(event.target.value)}
+              >
+                <option value="">{t("newSession.defaultEndpoint")}</option>
+                {endpointMissing && <option disabled value={endpointId}>{t("newSession.endpointMissing")}</option>}
+                {endpoints?.map(endpoint => (
+                  <option key={endpoint.id} value={endpoint.id}>{endpoint.name}</option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
         <div className="decision-actions">
           <button
@@ -22611,7 +22525,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
 }, (before, after) =>
   before.activeSessionId === after.activeSessionId &&
   before.workspaces === after.workspaces &&
-  before.runtimeDefaults === after.runtimeDefaults &&
+  before.endpoints === after.endpoints &&
   before.groupId === after.groupId &&
   before.groupName === after.groupName &&
   before.creating === after.creating &&

@@ -233,6 +233,13 @@ It must not contain:
 
 ### Model endpoint binding
 
+Hosts advertising `supports_session_create_endpoint` accept an optional
+`session_create.model_endpoint_id`. Resolve it in the current MEM before creating
+the Session. Its one-entry chain must be effective for the first worker, stored
+Session and `session_created` projection. Reject unknown IDs and combinations
+with nonempty `env`; when the ID is omitted, preserve Host defaults and legacy
+`env` handling. Clients never need the saved endpoint secrets to bind it.
+
 The Host projects the Session's durable model endpoint ID, not a browser-inferred
 configuration match. Endpoint edits update the complete route for idle bound
 Sessions. Selecting a different endpoint during an active Turn updates only the

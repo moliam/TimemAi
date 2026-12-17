@@ -40,9 +40,15 @@ so the choices stand out. The frame, rows and badges follow the active theme.
 
 The dialog, session navigation hints and icon-only MCP button use the current
 UI language, including when it changes in another tab. Switching languages
-preserves form edits. Only the built-in group label is translated: custom
-names, paths, protocol identifiers and submitted values stay unchanged. The
-optional Name field still maps to `display_name` on the wire.
+preserves form edits. Custom names, paths and saved endpoint names stay unchanged.
+The optional Name field still maps to `display_name` on the wire.
+
+New Session offers a single saved endpoint instead of individual runtime
+settings. Use defaults leaves the Session unbound with the Host defaults. A
+selected endpoint is submitted by ID in the same create command; the form never
+collects credentials. If the selection disappears, choose again before creating.
+The picker is hidden on older Hosts that cannot bind at creation time. Existing
+Sessions keep their model settings and endpoint chain controls.
 
 ## Authoritative state contract
 

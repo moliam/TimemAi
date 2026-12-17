@@ -685,6 +685,7 @@ export type Snapshot = {
     version: string;
     protocol_version: number;
     supports_skill_count?: boolean;
+    supports_session_create_endpoint?: boolean;
     port: number;
     bind_host: string;
     public_access: boolean;
@@ -1027,6 +1028,7 @@ export type ClientCommand =
       display_name?: string;
       workspace_dir?: string;
       group_id?: string | null;
+      model_endpoint_id?: string;
       env?: Record<string, string>;
     }
   | { type: "session_rename"; session_id: string; display_name: string }

@@ -13,6 +13,9 @@ export type SessionCreateFailure = { title: string; detail: string };
 /// surfaced verbatim so diagnostics are never swallowed.
 export function sessionCreateFailure(error: string | undefined): SessionCreateFailure {
   const code = error?.trim() ?? "";
+  if (code === "model_endpoint_not_found") {
+    return { title: t("sessions.createFailedTitle"), detail: t("newSession.endpointMissing") };
+  }
   const detail = code.startsWith("workspace_not_found")
     ? t("sessions.createErrorWorkspaceNotFound")
     : code.startsWith("workspace_must_be_absolute")

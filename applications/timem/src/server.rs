@@ -1756,6 +1756,7 @@ struct ServerInfo {
     version: String,
     protocol_version: u8,
     supports_skill_count: bool,
+    supports_session_create_endpoint: bool,
     port: u16,
     bind_host: String,
     public_access: bool,
@@ -1929,6 +1930,8 @@ enum ClientCommand {
         workspace_dir: Option<String>,
         #[serde(default)]
         group_id: Option<String>,
+        #[serde(default)]
+        model_endpoint_id: Option<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
     },
@@ -4834,10 +4837,17 @@ fn handle_command_with_id(
             display_name,
             workspace_dir,
             group_id,
+            model_endpoint_id,
             env,
         } => {
-            let session_id =
-                create_session_in_group(state, display_name, workspace_dir, group_id, env)?;
+            let session_id = create_session_in_group(
+                state,
+                display_name,
+                workspace_dir,
+                group_id,
+                model_endpoint_id.as_deref(),
+                env,
+            )?;
             let session = state
                 .sessions
                 .lock()
@@ -7841,6 +7851,7 @@ fn create_session(
         display_name,
         requested_workspace,
         None,
+        None,
         env_overrides,
     )
 }
@@ -7889,6 +7900,7 @@ fn create_session_in_group(
     display_name: Option<String>,
     requested_workspace: Option<String>,
     group_id: Option<String>,
+    model_endpoint_id: Option<&str>,
     env_overrides: BTreeMap<String, String>,
 ) -> Result<String, String> {
     if let Some(group_id) = group_id.as_deref() {
@@ -7900,15 +7912,25 @@ fn create_session_in_group(
             return Err("session_group_not_found".to_string());
         }
     }
+    // Resolve a single saved route before allocating a session or starting its worker.
+    // Legacy callers can still supply env overrides instead of a binding.
+    if model_endpoint_id.is_some() && !env_overrides.is_empty() {
+        return Err("session_endpoint_env_conflict".to_string());
+    }
+    let endpoint = model_endpoint_id
+        .map(|id| model_endpoint_config(state, id))
+        .transpose()?;
     let session_id = generate_session_id(state)?;
     let tool_repo = session_tool_repo(state, &session_id)?;
     let current_dir = state
         .template
         .resolve_workspace(requested_workspace.as_deref())?;
     let mut settings = state.template.session_settings(&env_overrides)?;
-    apply_session_sticky_key(&mut settings.config, &session_id);
+    if endpoint.is_none() {
+        apply_session_sticky_key(&mut settings.config, &session_id);
+    }
     let session_env = state.template.session_env(&settings, &env_overrides);
-    let runtime = WebSessionRuntime {
+    let mut runtime = WebSessionRuntime {
         model_endpoint_id: None,
         active_model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
@@ -7920,6 +7942,10 @@ fn create_session_in_group(
         env_overrides,
         forward_compatible_cache: BTreeMap::new(),
     };
+    if let Some(endpoint) = endpoint {
+        bind_endpoint_to_runtime(&mut runtime, &session_id, &endpoint)?;
+        runtime.model_endpoint_ids.push(endpoint.id);
+    }
     let max_llm_input_tokens = runtime.settings.config.max_llm_input_tokens;
     let runtime_profile = WebSessionRuntimeProfile::from_runtime(&runtime);
     let global_roles = current_mem_state(state)?.role_library.roles;
@@ -15840,49 +15866,43 @@ fn apply_session_endpoint_input_override(
     }
 }
 
+fn bind_endpoint_to_runtime(
+    runtime: &mut WebSessionRuntime,
+    session_id: &str,
+    endpoint: &ModelEndpointConfig,
+) -> Result<(), String> {
+    project_endpoint_onto_config(&mut runtime.settings.config, endpoint)?;
+    apply_session_sticky_key(&mut runtime.settings.config, session_id);
+    if let Some(tokens) = runtime.endpoint_max_input_tokens.get(&endpoint.id) {
+        runtime.settings.config.max_llm_input_tokens = *tokens;
+    }
+    let reasoning_override =
+        session_endpoint_reasoning_override(runtime, &endpoint.id).map(str::to_string);
+    apply_session_reasoning_override(&mut runtime.settings.config, reasoning_override.as_deref());
+
+    runtime.model_endpoint_id = Some(endpoint.id.clone());
+    runtime.active_model_endpoint_id = Some(endpoint.id.clone());
+    let endpoint_env = session_cached_env_values(&runtime.settings);
+    for key in ENDPOINT_OWNED_ENV_KEYS {
+        if let Some(value) = endpoint_env.get(key) {
+            runtime.env_overrides.insert(key.to_string(), value.clone());
+        }
+    }
+    runtime.env.extend(endpoint_env);
+    // A downgraded Host may have retained transport values it did not own.
+    // They must not override the newly selected endpoint on save.
+    for key in CACHED_MODEL_HTTP_TRANSPORT_ENV_KEYS {
+        runtime.forward_compatible_cache.remove(*key);
+    }
+    Ok(())
+}
+
 fn model_endpoint_session_candidate(
     session: &WebSession,
     endpoint: &ModelEndpointConfig,
 ) -> Result<WebSession, String> {
     let mut candidate = session.clone();
-    project_endpoint_onto_config(&mut candidate.runtime.settings.config, endpoint)?;
-    apply_session_sticky_key(
-        &mut candidate.runtime.settings.config,
-        &candidate.session_id,
-    );
-    let max_input_override = candidate
-        .runtime
-        .endpoint_max_input_tokens
-        .get(&endpoint.id)
-        .copied();
-    let reasoning_override =
-        session_endpoint_reasoning_override(&candidate.runtime, &endpoint.id).map(str::to_string);
-    if let Some(tokens) = max_input_override {
-        candidate.runtime.settings.config.max_llm_input_tokens = tokens;
-    }
-    apply_session_reasoning_override(
-        &mut candidate.runtime.settings.config,
-        reasoning_override.as_deref(),
-    );
-
-    candidate.runtime.model_endpoint_id = Some(endpoint.id.clone());
-    candidate.runtime.active_model_endpoint_id = Some(endpoint.id.clone());
-    let endpoint_env = session_cached_env_values(&candidate.runtime.settings);
-    candidate.runtime.env.extend(endpoint_env.clone());
-    for key in ENDPOINT_OWNED_ENV_KEYS {
-        if let Some(value) = endpoint_env.get(key).cloned() {
-            candidate
-                .runtime
-                .env_overrides
-                .insert(key.to_string(), value);
-        }
-    }
-    // These values may have been retained as forward-compatible cache by an
-    // older Host. The current Host owns their endpoint semantics and must not
-    // let stale cache entries override the newly selected endpoint on save.
-    for key in CACHED_MODEL_HTTP_TRANSPORT_ENV_KEYS {
-        candidate.runtime.forward_compatible_cache.remove(*key);
-    }
+    bind_endpoint_to_runtime(&mut candidate.runtime, &candidate.session_id, endpoint)?;
     candidate.max_llm_input_tokens = candidate.runtime.settings.config.max_llm_input_tokens;
     candidate.runtime_profile = WebSessionRuntimeProfile::from_runtime(&candidate.runtime);
     Ok(candidate)
@@ -20835,6 +20855,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: 1,
             supports_skill_count: true,
+            supports_session_create_endpoint: true,
             port,
             bind_host: web_bind_host(state.public_access).to_string(),
             public_access: state.public_access,

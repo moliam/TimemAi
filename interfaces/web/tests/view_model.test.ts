@@ -1457,54 +1457,42 @@ describe("web topic view model", () => {
   });
 
   it("builds a session create command from cleaned form input", () => {
-    expect(
-      sessionCreateDecision(
-        "  Research  ",
-        "  /work/project  ",
-        {
-          TIMEM_MODEL: " qwen-plus ",
-          TIMEM_API_KEY: "   ",
-          TIMEM_STREAM: " true ",
-        },
-        "group-research",
-        false,
-      ),
-    ).toEqual({
+    expect(sessionCreateDecision(
+      "  Research  ", "  /work/project  ", "ep-research", "group-research", false,
+    )).toEqual({
       kind: "send",
       displayName: "Research",
       workspaceDir: "/work/project",
-      env: { TIMEM_MODEL: "qwen-plus", TIMEM_STREAM: "true" },
       command: {
         type: "session_create",
         display_name: "Research",
         workspace_dir: "/work/project",
         group_id: "group-research",
-        env: { TIMEM_MODEL: "qwen-plus", TIMEM_STREAM: "true" },
-      },
-    });
-    expect(
-      sessionCreateDecision("   ", "/work/project", {}, null, false),
-    ).toMatchObject({
-      kind: "send",
-      command: {
-        type: "session_create",
-        workspace_dir: "/work/project",
-        env: {},
+        model_endpoint_id: "ep-research",
       },
     });
   });
 
+  it("leaves naming and runtime defaults to the Host when nothing is selected", () => {
+    expect(sessionCreateDecision("   ", "/work/project", "", null, false)).toEqual({
+      kind: "send",
+      displayName: "",
+      workspaceDir: "/work/project",
+      command: { type: "session_create", workspace_dir: "/work/project", group_id: null },
+    });
+  });
+
   it("blocks session creation while creating, mem switching, or missing a workspace", () => {
-    expect(sessionCreateDecision("name", "   ", {}, null, false)).toEqual({
+    expect(sessionCreateDecision("name", "   ", "", null, false)).toEqual({
       kind: "skip",
       reason: "empty_workspace",
     });
-    expect(sessionCreateDecision("name", "/work", {}, null, true)).toEqual({
+    expect(sessionCreateDecision("name", "/work", "", null, true)).toEqual({
       kind: "skip",
       reason: "creating",
     });
     expect(
-      sessionCreateDecision("name", "/work", {}, null, false, true),
+      sessionCreateDecision("name", "/work", "", null, false, true),
     ).toEqual({
       kind: "skip",
       reason: "mem_switching",

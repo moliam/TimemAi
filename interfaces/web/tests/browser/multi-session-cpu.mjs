@@ -109,6 +109,7 @@ const snapshot = {
   server: {
     version: "cpu-benchmark",
     protocol_version: 1,
+    supports_session_create_endpoint: true,
     port: 0,
     bind_host: "127.0.0.1",
     public_access: false,
@@ -171,6 +172,7 @@ function encodeFrame(event) {
   header.writeBigUInt64BE(BigInt(payload.length), 2);
   return Buffer.concat([header, payload]);
 }
+let createCommand;
 function makePeer(socket) {
   let buffer = Buffer.alloc(0);
   socket.on("data", (chunk) => {
@@ -195,6 +197,10 @@ function makePeer(socket) {
       const payload = Buffer.from(buffer.subarray(offset, offset + length));
       buffer = buffer.subarray(offset + length);
       if (mask) for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
+      if (opcode === 0x1) {
+        const command = JSON.parse(payload.toString());
+        if (command.type === "session_create") createCommand = command;
+      }
       if (opcode === 0x8) {
         socket.end();
         return;
@@ -566,13 +572,20 @@ try {
     console.log("PASS new session: live directory change, draft and focus, theme contrast and static veil");
 
     // Switch the language of the *open* form, as when another tab changes
-    // Settings. Labels should change, not the draft or the option values.
-    await evaluate(`(() => {
+    // Settings. Labels should change, not drafts or user-defined endpoint names.
+    const picker = await evaluate(`(() => {
       const form = document.querySelector('.session-modal');
-      form.querySelector('details').open = true;
-      const approval = form.querySelector('select:has(option[value="approve"])');
-      approval.value = 'ask';
-      approval.dispatchEvent(new Event('change', { bubbles: true }));
+      const endpoint = form.querySelector('select');
+      return { fields: form.querySelectorAll('input, select').length, value: endpoint?.value,
+        names: Array.from(endpoint?.options ?? [], option => option.text) };
+    })()`);
+    assert.equal(picker.fields, 3, "New Session only asks for name, directory and endpoint");
+    assert.equal(picker.value, "");
+    assert.ok(picker.names.includes("Benchmark endpoint"));
+    await evaluate(`(() => {
+      const endpoint = document.querySelector('.session-modal select');
+      endpoint.value = 'endpoint-1';
+      endpoint.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
     for (const locale of ["zh", "en", "zh"]) {
       const ui = await evaluate(`(async () => {
@@ -583,17 +596,17 @@ try {
         const form = document.querySelector('.session-modal');
         const name = form.querySelector('input');
         const dir = form.querySelector('input[list]');
-        const approval = form.querySelector('select:has(option[value="approve"])');
+        const endpoint = form.querySelector('select');
         return {
           name: name.labels[0].innerText.trim(), title: form.querySelector('h2').innerText,
           group: form.querySelector('p').innerText,
           history: form.querySelector('legend')?.innerText,
           open: document.querySelector('.session-group-new').getAttribute('aria-label'),
-          draft: [name.value, dir.value, approval.value],
+          draft: [name.value, dir.value, endpoint.value, endpoint.selectedOptions[0].text],
           labels: [name.placeholder, dir.labels[0].innerText, dir.placeholder,
             form.querySelector('.icon-button').getAttribute('aria-label'),
-            approval.selectedOptions[0].text, approval.options[0].text,
-            ...Array.from(form.querySelectorAll('.eyebrow, summary, .decision-actions button, .session-runtime-grid label > span, .session-runtime-reset'), el => el.innerText),
+            endpoint.labels[0].firstChild.textContent, endpoint.options[0].text,
+            ...Array.from(form.querySelectorAll('.eyebrow, .decision-actions button'), el => el.innerText),
           ],
         };
       })()`);
@@ -601,13 +614,37 @@ try {
       assert.equal(ui.name, zh ? "名称" : "Name");
       assert.equal(ui.history, zh ? "最近使用" : "Recently used");
       assert.equal(ui.title, zh ? "新建会话" : "Start a session");
-      assert.deepEqual(ui.draft, ["draft", otherDir, "ask"]);
+      assert.deepEqual(ui.draft, ["draft", otherDir, "endpoint-1", "Benchmark endpoint"]);
       for (const label of [ui.group, ui.open]) assert.ok(label.includes(zh ? "未分组" : "Unsorted"), label);
       for (const label of ui.labels) {
         assert.ok(label?.trim() && /\p{Script=Han}/u.test(label) === zh, `${locale}: ${label}`);
       }
     }
-    console.log("PASS new session: live Chinese/English switch with draft, directory and option values preserved");
+    console.log("PASS new session: live Chinese/English switch with draft, directory and endpoint preserved");
+    const updateEndpoints = endpoints => {
+      const event = { type: "model_endpoints_updated", endpoints };
+      const update = { type: "semantic_event", event_seq: ++eventSequence, event };
+      for (const peer of peers) peer.send(update);
+    };
+    updateEndpoints([]);
+    await waitFor(() => evaluate(`!!document.querySelector('.session-modal .primary:disabled')`), "deleted endpoint must not silently become the default");
+    await evaluate(`document.querySelector('.session-modal input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
+    updateEndpoints([{ ...snapshot.server.model_endpoints[0], id: "endpoint-2", name: "Other" }]);
+    await waitFor(() => evaluate(`!!document.querySelector('.session-modal option[value="endpoint-2"]')`), "new endpoint not offered");
+    assert.ok(!createCommand);
+    await evaluate(`(() => {
+      const endpoint = document.querySelector('.session-modal select');
+      endpoint.value = 'endpoint-2';
+      endpoint.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitFor(() => evaluate(`!!document.querySelector('.session-modal .primary:enabled')`), "endpoint choice unblocks creation");
+    await evaluate(`document.querySelector('.session-modal .primary').click()`);
+    await waitFor(() => createCommand, "missing create command");
+    assert.equal(createCommand.model_endpoint_id, "endpoint-2");
+    assert.equal(createCommand.display_name, "draft");
+    assert.equal(createCommand.workspace_dir, otherDir);
+    assert.ok(!("env" in createCommand), "endpoint settings belong to the Host");
+    console.log("PASS new session: stale choice blocked; single endpoint ID sent without overrides");
   }
 } finally {
   try { browser?.close(); } catch {}

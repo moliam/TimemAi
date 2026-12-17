@@ -4626,6 +4626,7 @@ fn runtime_update_propagates_to_existing_sessions_and_new_session_defaults() {
         &state,
         TEST_PORT,
         ClientCommand::SessionCreate {
+            model_endpoint_id: None,
             display_name: Some("Future defaults".to_string()),
             workspace_dir: None,
             group_id: None,
@@ -5003,6 +5004,7 @@ fn session_create_returns_the_complete_session_to_the_requesting_browser() {
         &state,
         TEST_PORT,
         ClientCommand::SessionCreate {
+            model_endpoint_id: None,
             display_name: Some("Review".to_string()),
             group_id: None,
             workspace_dir: Some(root.display().to_string()),
@@ -5142,6 +5144,7 @@ fn session_create_accepts_an_unregistered_absolute_workspace_directory() {
         &state,
         TEST_PORT,
         ClientCommand::SessionCreate {
+            model_endpoint_id: None,
             display_name: Some("Selected workspace".to_string()),
             group_id: None,
             workspace_dir: Some(selected.display().to_string()),
@@ -5209,6 +5212,7 @@ fn session_delete_stops_workers_and_removes_persisted_session() {
         &state,
         TEST_PORT,
         ClientCommand::SessionCreate {
+            model_endpoint_id: None,
             display_name: Some("Disposable".to_string()),
             group_id: None,
             workspace_dir: Some(root.display().to_string()),
@@ -5674,6 +5678,89 @@ fn session_creation_applies_independent_runtime_env_without_mutating_defaults() 
 }
 
 #[test]
+fn session_create_binds_saved_endpoint_before_first_projection_and_persistence() {
+    let state = routing_test_state();
+    let workspace = std::env::temp_dir().join(unique_web_id("session_create_endpoint"));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut input = endpoint_boundary_input("endpoint-boundary-b", "low");
+    input
+        .http_headers
+        .insert(SESSION_STICKY_HEADER.to_string(), "placeholder".to_string());
+    let id = upsert_model_endpoint(&state, input).unwrap();
+    let command = serde_json::from_value(json!({
+        "type": "session_create", "workspace_dir": workspace,
+        "model_endpoint_id": id,
+    }))
+    .unwrap();
+    let Some(WireEvent::SessionCreated { session }) =
+        handle_command(&state, TEST_PORT, command).unwrap()
+    else {
+        panic!("expected a complete session");
+    };
+    let profile = &session.runtime_profile;
+    assert_eq!(profile.model_endpoint_id.as_ref(), Some(&id));
+    assert_eq!(profile.active_model_endpoint_id.as_ref(), Some(&id));
+    assert_eq!(profile.model_endpoint_ids, std::slice::from_ref(&id));
+    assert_eq!(profile.model, "boundary-model-b");
+    assert_eq!(profile.reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(session.max_llm_input_tokens, 64_000);
+    let config = &session.runtime.settings.config;
+    assert_eq!(
+        config.http_headers[SESSION_STICKY_HEADER],
+        session_sticky_key(&session.session_id)
+    );
+    assert_eq!(config.request_fields["route"], "b");
+    assert_eq!(config.api_key, "boundary-secret-b");
+    assert_eq!(session.runtime.env["TIMEM_MODEL"], profile.model);
+    assert!(!serde_json::to_string(&session)
+        .unwrap()
+        .contains("boundary-secret-b"));
+    let stored = current_session_store(&state)
+        .unwrap()
+        .load_session(&session.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.model_endpoint_id.as_ref(), Some(&id));
+    assert_eq!(stored.model_endpoint_ids, [id]);
+    assert_eq!(
+        state.template.settings.lock().unwrap().config.model,
+        "test-model"
+    );
+}
+
+#[test]
+fn session_create_rejects_missing_or_conflicting_endpoint_without_creating_a_session() {
+    let state = routing_test_state();
+    let workspace = std::env::temp_dir().join(unique_web_id("session_create_stale_endpoint"));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let id = upsert_model_endpoint(
+        &state,
+        endpoint_boundary_input("endpoint-boundary-a", "medium"),
+    )
+    .unwrap();
+    let before = state.sessions.lock().unwrap().len();
+    for (endpoint, env, error) in [
+        ("deleted", json!({}), "model_endpoint_not_found"),
+        (
+            id.as_str(),
+            json!({"TIMEM_MODEL": "other"}),
+            "session_endpoint_env_conflict",
+        ),
+    ] {
+        let command = serde_json::from_value(json!({
+            "type": "session_create", "workspace_dir": workspace,
+            "model_endpoint_id": endpoint, "env": env,
+        }))
+        .unwrap();
+        assert_eq!(
+            handle_command(&state, TEST_PORT, command).unwrap_err(),
+            error
+        );
+        assert_eq!(state.sessions.lock().unwrap().len(), before);
+    }
+}
+
+#[test]
 fn session_create_command_returns_session_with_runtime_overrides_applied() {
     let mut state = routing_test_state();
     let root = std::env::temp_dir().join(format!("timem_web_session_cmd_env_{}", now_ms()));
@@ -5689,6 +5776,7 @@ fn session_create_command_returns_session_with_runtime_overrides_applied() {
         &state,
         TEST_PORT,
         ClientCommand::SessionCreate {
+            model_endpoint_id: None,
             display_name: Some("Override session".to_string()),
             group_id: None,
             workspace_dir: Some(root.display().to_string()),
@@ -7401,6 +7489,7 @@ fn session_groups_create_session_in_group_persist_and_reject_delete_while_nonemp
         &state,
         TEST_PORT,
         ClientCommand::SessionCreate {
+            model_endpoint_id: None,
             display_name: Some("Grouped work".to_string()),
             workspace_dir: Some(workspace.display().to_string()),
             group_id: Some(group_id.clone()),
@@ -7474,6 +7563,7 @@ fn session_create_rejects_unknown_group_without_leaving_a_session() {
         &state,
         TEST_PORT,
         ClientCommand::SessionCreate {
+            model_endpoint_id: None,
             display_name: Some("Invalid group".to_string()),
             workspace_dir: None,
             group_id: Some("missing-group".to_string()),
