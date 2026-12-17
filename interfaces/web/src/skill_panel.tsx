@@ -8,7 +8,6 @@ import "./skill_panel.css";
 export type SkillListener = (event: Extract<WireEvent, { type: "skill_result" | "skills_changed" | "command_ack" }>) => void;
 type Props = {
   sessionId: string;
-  name: string;
   listener: RefObject<SkillListener | null>;
   send: (command: ClientCommand, id: string) => boolean;
   onClose: () => void;
@@ -178,8 +177,7 @@ export function SkillPanel(props: Props) {
     <div className="skill-layout">
       <header>
         {detail ? <button type="button" className="skill-icon" disabled={busy} aria-label={t("skills.back")} onClick={back}><ArrowLeft size={18} /></button> : <PackageOpen size={20} />}
-        <div><h2 id="skill-title">{t(detail?.kind === "content" ? "skills.preview" : detail ? "skills.choose" : "skills.catalog")}</h2>
-          <span title={props.sessionId}>{props.name || props.sessionId}</span></div>
+        <h2 id="skill-title">{t(detail?.kind === "content" ? "skills.preview" : detail ? "skills.choose" : "skills.catalog")}</h2>
         {!detail && <>
           <button type="button" className="skill-icon" disabled={busy} title={t("skills.scan")} aria-label={t("skills.scan")} onClick={() => request({ op: "scan" })}><RefreshCw size={16} /></button>
           <button type="button" disabled={busy || !catalog} onClick={() => request({ op: "targets", offset: 0 })}><Share2 size={15} />{t("skills.share")}</button>

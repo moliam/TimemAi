@@ -5977,7 +5977,6 @@ function TimemApp() {
             <SkillPanel
               key={`${skillSession}:${activeSession.current_dir}`}
               sessionId={skillSession}
-              name={activeSession.display_name}
               send={sendCommand}
               listener={skillListener}
               onClose={() => setSkillSession(null)}

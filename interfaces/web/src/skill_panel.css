@@ -19,10 +19,8 @@
 .skill-panel :is(header, footer, form, .skill-tools, .skill-report, .skill-inactive, .skill-folder, .skill-row, .skill-target) { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .skill-panel svg { flex: none; }
 .skill-panel header > svg { color: var(--sk-accent); }
-.skill-panel header > div { min-width: 0; flex: 1; }
-.skill-panel h2 { font-size: 16px; font-weight: 650; margin: 0; }
-.skill-panel header span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.skill-panel :is(header span, p, footer span, .skill-tools, small, code) { color: var(--sk-muted); font-size: 12px; }
+.skill-panel h2 { min-width: 0; flex: 1; font-size: 16px; font-weight: 650; margin: 0; }
+.skill-panel :is(p, footer span, .skill-tools, small, code) { color: var(--sk-muted); font-size: 12px; }
 .skill-panel p { margin: 0; }
 .skill-panel button:where(:not(.session-toggle)), .skill-panel input:not([type=radio]) {
   border: 1px solid var(--sk-line); border-radius: 8px; padding: 7px 11px;

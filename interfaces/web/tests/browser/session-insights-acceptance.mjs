@@ -477,7 +477,8 @@ async function click(browser, point) {
 }
 
 async function main() {
-  const host = await startHost(makeSession());
+  const initialSession = makeSession();
+  const host = await startHost(initialSession);
   const resourceCaps = (cpuKernel, memKernel) => ({
     cpu: { enabled: cpuKernel === "applied", percent: 85, kernel: cpuKernel, limit: null, reason: null, escalation_required: false },
     mem: { enabled: memKernel === "applied", percent: 85, kernel: memKernel, limit: null, reason: null, escalation_required: false },
@@ -1153,6 +1154,9 @@ async function main() {
     await click(browser, await center(browser, ".skills-button"));
     await waitFor(() => browser.evaluate(`document.querySelectorAll('.skill-panel [role=switch]').length === 2`), "Skill catalog opens");
     assert(await browser.evaluate(`!document.querySelector('.skill-panel .skill-explain')`), "Skill catalog omits internal loading instructions");
+    const skillHeader = await browser.evaluate(`document.querySelector('.skill-panel header').innerText`);
+    assert(!skillHeader.includes(initialSession.display_name) && !skillHeader.includes(initialSession.session_id),
+      "Skill header must not repeat the current session name or ID");
     const skillColors = await switchColors('.skill-panel');
     assert(JSON.stringify(skillColors) === JSON.stringify(mcpColors),
       `Skill and MCP switches match in both themes: ${JSON.stringify({ skillColors, mcpColors })}`);
