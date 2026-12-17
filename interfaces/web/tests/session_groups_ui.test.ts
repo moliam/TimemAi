@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { en } from "../src/i18n/strings.en";
+import { zh } from "../src/i18n/strings.zh";
 
 const source = readFileSync(
   new URL("../src/main.tsx", import.meta.url),
@@ -14,15 +16,18 @@ describe("sortable Session group UI", () => {
   it("offers creation from every group heading without a Session count", () => {
     expect(source).toContain('className="session-group-new"');
     expect(source).toContain("groupId: bucket?.id ?? null");
-    expect(source).toContain('groupName: bucket?.name ?? "Unsorted"');
+    // Never cache a localized fallback in the creation target. A real group
+    // may itself be named "Unsorted" and must keep that name in both locales.
+    expect(source).toContain('groupName: bucket?.name ?? null');
+    expect(en.sessions.unsorted).toBe("Unsorted");
+    expect(zh.sessions.unsorted).toBe("未分组");
     expect(source).toContain("groupId={newSessionTarget.groupId}");
     expect(source).toContain("groupName={newSessionTarget.groupName}");
     expect(source).not.toContain("<small>{bucketSessions.length}</small>");
     expect(styles).toContain(".session-group-new {");
     expect(source).toContain("bucketSessions.length > 0");
-    expect(source).toContain(
-      "Delete every session in this group before deleting the group",
-    );
+    expect(source).toMatch(/bucketSessions\.length > 0\s*\? t\("sessions.emptyGroupFirst"\)/);
+    expect(en.sessions.emptyGroupFirst).toContain("Delete every session in this group before deleting the group");
     expect(source).toMatch(
       /\{bucket &&\s*sessionGroupEditor\?\.id !== bucket\.id && \(/,
     );
@@ -45,7 +50,8 @@ describe("sortable Session group UI", () => {
     expect(source).toContain("{collapsed && hasUnreadCompletion && (");
     expect(source).toContain('className="session-group-unread-dot"');
     expect(source).toContain("aria-expanded={!collapsed}");
-    expect(source).toContain("contains unread completed work");
+    expect(source).toMatch(/hasUnreadCompletion\s*\? "sessions.expandUnreadGroup"/);
+    expect(en.sessions.expandUnreadGroup).toContain("contains unread completed work");
     expect(source).not.toContain("collapsed && bucketSessions.length > 0");
     expect(source).not.toContain("session-group-content-indicator");
     expect(styles).toMatch(

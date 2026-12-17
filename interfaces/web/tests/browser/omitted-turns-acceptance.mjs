@@ -291,7 +291,7 @@ async function main() {
     let eventSeq = 0;
     const semantic = (event) => ({ type: "semantic_event", event_seq: ++eventSeq, event });
     await waitFor(async () => (await bodyText()).includes("正在加载会话内容"), "omitted session should show the loading placeholder");
-    assert(!(await bodyText()).includes("Ready when you are"), "omitted session must not fall back to the welcome page");
+    assert(await browser.evaluate(`!document.querySelector('.welcome')`), "omitted session must not fall back to the welcome page");
     await waitFor(() => commands.some((c) => c.type === "session_turns_load"), "client should request omitted turns on selection");
     peer.send(semantic({ type: "turn_started", session_id: "session-1", context_id: "context-1", worker_id: "worker-1", turn: liveTurn("first chunk") }));
     await waitFor(async () => (await bodyText()).includes("first chunk"), "live output should render while turns are still omitted");

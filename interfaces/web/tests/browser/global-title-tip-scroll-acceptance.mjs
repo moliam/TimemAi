@@ -284,6 +284,13 @@ async function main() {
   try {
     await waitFor(() => browser.evaluate(`Boolean(document.querySelector(".session-name"))`), "session row rendered");
 
+    const switchLanguage = (locale) => browser.evaluate(`(() => {
+      const key = 'timem-web-locale-v1';
+      localStorage.setItem(key, '${locale}');
+      window.dispatchEvent(new StorageEvent('storage', { key }));
+    })()`);
+    await switchLanguage("en");
+
     // 1. A pointer that lands directly on a titled element shows the tip at once.
     const center = await centerOf(browser, ".session-name");
     assert(center, "session-name present");
@@ -356,6 +363,32 @@ async function main() {
     //    produces via Tab navigation).
     await browser.evaluate(`document.querySelector(".brand-logo-toggle").focus()`);
     await waitFor(async () => (await tip(browser))?.text === "Hide session navigation", "tip appears via focusin");
+
+    // The portal temporarily borrows the title. A language change while
+    // focused must not leave the old text visible or put it back on blur.
+    await switchLanguage("zh");
+    await waitFor(async () => (await tip(browser))?.text === "隐藏会话导航", "focused tip follows the new language");
+    await browser.evaluate(`document.querySelector(".brand-logo-toggle").blur()`);
+    await waitFor(() => browser.evaluate(`document.querySelector(".brand-logo-toggle").title === "隐藏会话导航"`), "localized title restored on blur");
+
+    const hover = async (selector, expected) => {
+      const point = await centerOf(browser, selector);
+      assert(point, `${selector} present`);
+      await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point, button: "none", buttons: 0 });
+      await waitFor(async () => expected.test((await tip(browser))?.text ?? ""), `localized tip for ${selector}`);
+    };
+    await hover(".new-session-group", /新建会话分组/);
+    await hover(".session-group-new", /未分组.*新建会话/);
+    await hover(".session-name", /^Scroll tip acceptance$/);
+    await hover(".session-rename-button", /重命名.*Scroll tip acceptance/);
+    await hover(".mcp-button", /MCP.*已连接/);
+    assert(await browser.evaluate(`(() => {
+      const button = document.querySelector('.mcp-button');
+      return button.querySelector('svg') && !/MCP/i.test(button.textContent) &&
+        button.getAttribute('aria-label').includes('MCP');
+    })()`), "MCP keeps an accessible icon without a visible wordmark");
+    await switchLanguage("en");
+    await waitFor(async () => (await tip(browser))?.text.includes("Manage MCP servers"), "hovered MCP tip switches back to English");
 
     assert(pageErrors.length === 0, `unexpected page errors: ${pageErrors.slice(0, 3).join(" | ")}`);
     console.log("PASS global-title-tip-scroll-acceptance: hover tip appears, survives scroll bursts, re-anchors on real scroll, hides when the element scrolls away or the pointer leaves, and reappears on click focus.");

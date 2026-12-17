@@ -129,13 +129,8 @@ describe("header endpoint selector", () => {
     expect(styles).toContain(".context-donut-value { stroke: #7cd8c2;");
   });
   it("moves the current session name out of the header and into the collapsed sidebar", () => {
-    expect(source).not.toContain(
-      '<strong title={activeSession?.display_name ?? "No session"}>',
-    );
-    expect(source).toContain('className="collapsed-session-card"');
-    expect(source).toContain(
-      'title={activeSession?.display_name ?? "No session"}',
-    );
+    expect(source).not.toMatch(/<strong\s+title=\{activeSession\?\.display_name/);
+    expect(source).toMatch(/className="collapsed-session-card"\s+title=\{activeSession\?\.display_name \?\? t\("sessions.noSession"\)\}/);
     expect(styles).toContain(
       '.sidebar.collapsed > :not(.collapsed-brand, .collapsed-session-card, .sidebar-footer)',
     );

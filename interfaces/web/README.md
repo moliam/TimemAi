@@ -34,6 +34,12 @@ activity indicators stay live, but streaming text in other Sessions must not
 refresh the form or disturb typing. The overlay uses a static tint instead of
 blurring the changing page. Directory rows and badges follow the active theme.
 
+The dialog, session navigation hints and icon-only MCP button use the current
+UI language, including when it changes in another tab. Switching languages
+preserves form edits. Only the built-in group label is translated: custom
+names, paths, protocol identifiers and submitted values stay unchanged. The
+optional Name field still maps to `display_name` on the wire.
+
 ## Authoritative state contract
 
 Every WebSocket event is scoped by `session_id`; Context- and Worker-scoped topics
@@ -74,6 +80,7 @@ against the freshly built `dist`):
 pnpm --dir interfaces/web test
 pnpm --dir interfaces/web build
 node interfaces/web/tests/browser/multi-session-cpu.mjs
+node interfaces/web/tests/browser/global-title-tip-scroll-acceptance.mjs
 git diff --exit-code -- interfaces/web/dist
 cargo test -p timem
 ```

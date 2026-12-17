@@ -138,7 +138,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Appearance, applyAppearance, loadAppearance } from "./appearance";
-import { getLocale, setLocale, t, useT } from "./i18n";
+import { getLocale, setLocale, t, useLocale, useT } from "./i18n";
 import {
   createTurnHistoryHydrationQueue,
   enqueueTurnHistoryHydration,
@@ -858,7 +858,7 @@ function TimemApp() {
   const [mcpPanelAnchorRight, setMcpPanelAnchorRight] = useState<number | null>(null);
   const [newSessionTarget, setNewSessionTarget] = useState<{
     groupId: string | null;
-    groupName: string;
+    groupName: string | null;
   } | null>(null);
   const [deleteSessionCandidate, setDeleteSessionCandidate] =
     useState<Session | null>(null);
@@ -4315,7 +4315,10 @@ function TimemApp() {
   const clearContextLabel = t("context.clearTitle");
   const sessionBusy =
     activeSession?.state === "working" || !!activeSession?.pending_turn_id;
-  const mcpLabel = `Manage MCP servers · ${connectedMcpCount} connected${failedMcpCount ? ` · ${failedMcpCount} failed` : ""}`;
+  const mcpLabel = t(failedMcpCount ? "mcp.manageFailed" : "mcp.manage", {
+    connected: connectedMcpCount,
+    failed: failedMcpCount,
+  });
   const selectedRoleIdsForSession = activeSession
     ? (selectedRoleIds[activeSession.session_id] ?? [])
     : [];
@@ -4412,9 +4415,7 @@ function TimemApp() {
   const mailboxLabel = showMailbox
     ? t("mailbox.ariaLabel")
     : `${t("mailbox.ariaLabel")} · ${mailboxCountLabel}`;
-  const mobileSessionsLabel = showMobileSessions
-    ? "Close session navigation"
-    : "Open session navigation";
+  const mobileSessionsLabel = t(showMobileSessions ? "sessions.closeNavigation" : "sessions.openNavigation");
   const knownSessionGroupIds = new Set(sessionGroups.map((group) => group.id));
   const sessionBucketId = (session: Session) =>
     session.group_id && knownSessionGroupIds.has(session.group_id)
@@ -4563,8 +4564,8 @@ function TimemApp() {
         creatingSessionRef.current = false;
         setCreatingSession(false);
         reportUiError(
-          "Create session failed",
-          "Reconnect to Timem Web before creating a new session.",
+          t("sessions.createFailedTitle"),
+          t("sessions.createReconnect"),
           "system",
         );
       }
@@ -4691,7 +4692,7 @@ function TimemApp() {
               <button
                 type="button"
                 className="collapsed-brand brand-logo-toggle brand-logo-restore"
-                title="Show session navigation"
+                title={t("sessions.showNavigation")}
                 aria-label={t("sessions.showNavigation")}
                 onClick={() =>
                   setSidebarLayout((current) => ({
@@ -4713,8 +4714,10 @@ function TimemApp() {
               <button
                 type="button"
                 className="collapsed-session-card"
-                title={activeSession?.display_name ?? "No session"}
-                aria-label={`Current session: ${activeSession?.display_name ?? "No session"}. Show session navigation`}
+                title={activeSession?.display_name ?? t("sessions.noSession")}
+                aria-label={t("sessions.currentNavigation", {
+                  name: activeSession?.display_name ?? t("sessions.noSession"),
+                })}
                 onClick={() =>
                   setSidebarLayout((current) => ({
                     ...current,
@@ -4722,7 +4725,7 @@ function TimemApp() {
                   }))
                 }
               >
-                <span>{activeSession?.display_name ?? "No session"}</span>
+                <span>{activeSession?.display_name ?? t("sessions.noSession")}</span>
               </button>
             </>
           )}
@@ -4730,7 +4733,7 @@ function TimemApp() {
             <button
               type="button"
               className="sidebar-resize-handle left"
-              title="Resize session navigation"
+              title={t("sessions.resizeNavigation")}
               aria-label={t("sessions.resizeNavigation")}
               onPointerDown={(event) => startSidebarResize("left", event)}
             />
@@ -4739,7 +4742,7 @@ function TimemApp() {
             <button
               type="button"
               className="brand-logo-toggle"
-              title="Hide session navigation"
+              title={t("sessions.hideNavigation")}
               aria-label={t("sessions.hideNavigation")}
               onClick={() =>
                 setSidebarLayout((current) => ({
@@ -4750,7 +4753,7 @@ function TimemApp() {
             >
               <img
                 src="/timem_logo.png"
-                alt="Timem logo"
+                alt=""
                 className="brand-logo"
               />
               <span
@@ -4766,7 +4769,7 @@ function TimemApp() {
             <button
               type="button"
               className="mobile-sidebar-close"
-              title="Close sessions"
+              title={t("sessions.closePanel")}
               aria-label={t("sessions.closePanel")}
               onClick={() => closeMobileSidebar()}
             >
@@ -4780,7 +4783,7 @@ function TimemApp() {
               <button
                 type="button"
                 className="new-session-group"
-                title="New session group"
+                title={t("sessions.newGroup")}
                 aria-label={t("sessions.newGroup")}
                 disabled={runtimeLocked || sessionDeleteMode}
                 onClick={() => setSessionGroupEditor({ name: "" })}
@@ -4892,7 +4895,7 @@ function TimemApp() {
                     aria-live="polite"
                   >
                     <LoaderCircle size={18} aria-hidden="true" />
-                    <span>Loading sessions…</span>
+                    <span>{t("sessions.loading")}</span>
                   </div>
                 ) : (
                   sessionBuckets.map(
@@ -4902,9 +4905,19 @@ function TimemApp() {
                       sessions: bucketSessions,
                     }) => {
                       const collapsed = collapsedSessionGroupIds.has(bucketId);
+                      const groupName = bucket?.name ?? t("sessions.unsorted");
+                      const newSessionLabel = t("sessions.newInGroup", { name: groupName });
                       const hasUnreadCompletion = bucketSessions.some(
                         (session) =>
                           unreadCompletedSessionIds.has(session.session_id),
+                      );
+                      const toggleGroupLabel = t(
+                        !collapsed
+                          ? "sessions.collapseGroup"
+                          : hasUnreadCompletion
+                            ? "sessions.expandUnreadGroup"
+                            : "sessions.expandGroup",
+                        { name: groupName },
                       );
                       return (
                         <SortableSessionGroup
@@ -4937,7 +4950,7 @@ function TimemApp() {
                                     <input
                                       autoFocus
                                       value={sessionGroupEditor.name}
-                                      aria-label={`Rename ${bucket.name}`}
+                                      aria-label={t("sessions.renameGroup", { name: bucket.name })}
                                       onChange={(event) =>
                                         setSessionGroupEditor({
                                           id: bucket.id,
@@ -4969,8 +4982,8 @@ function TimemApp() {
                                   <button
                                     type="button"
                                     className="session-group-toggle"
-                                    title={`${collapsed ? "Expand" : "Collapse"} ${bucket?.name ?? "Unsorted"}${collapsed && hasUnreadCompletion ? "; contains unread completed work" : ""}`}
-                                    aria-label={`${collapsed ? "Expand" : "Collapse"} ${bucket?.name ?? "Unsorted"}${collapsed && hasUnreadCompletion ? ", contains unread completed work" : ""}`}
+                                    title={toggleGroupLabel}
+                                    aria-label={toggleGroupLabel}
                                     aria-expanded={!collapsed}
                                     onClick={() =>
                                       setCollapsedSessionGroupIds((current) => {
@@ -5009,12 +5022,12 @@ function TimemApp() {
                                       />
                                     )}
                                     <span className="session-group-name">
-                                      {bucket?.name ?? "Unsorted"}
+                                      {groupName}
                                     </span>
                                     {collapsed && hasUnreadCompletion && (
                                       <span
                                         className="session-group-unread-dot"
-                                        aria-label="Group contains unread completed work"
+                                        aria-label={t("sessions.unreadBadge")}
                                       />
                                     )}
                                   </button>
@@ -5022,15 +5035,15 @@ function TimemApp() {
                                 <button
                                   type="button"
                                   className="session-group-new"
-                                  title={`New session in ${bucket?.name ?? "Unsorted"}`}
-                                  aria-label={`New session in ${bucket?.name ?? "Unsorted"}`}
+                                  title={newSessionLabel}
+                                  aria-label={newSessionLabel}
                                   disabled={runtimeLocked || sessionDeleteMode}
                                   onClick={(event) => {
                                     newSessionButtonRef.current =
                                       event.currentTarget;
                                     setNewSessionTarget({
                                       groupId: bucket?.id ?? null,
-                                      groupName: bucket?.name ?? "Unsorted",
+                                      groupName: bucket?.name ?? null,
                                     });
                                     closeMobileSidebar(false);
                                   }}
@@ -5042,8 +5055,8 @@ function TimemApp() {
                                     <div className="session-group-actions">
                                       <button
                                         type="button"
-                                        title={`Rename ${bucket.name}`}
-                                        aria-label={`Rename ${bucket.name}`}
+                                        title={t("sessions.renameGroup", { name: bucket.name })}
+                                        aria-label={t("sessions.renameGroup", { name: bucket.name })}
                                         disabled={
                                           runtimeLocked || sessionDeleteMode
                                         }
@@ -5071,13 +5084,13 @@ function TimemApp() {
                                         }
                                         title={
                                           bucketSessions.length > 0
-                                            ? "Delete every session in this group before deleting the group"
+                                            ? t("sessions.emptyGroupFirst")
                                             : sessionGroupDeleteConfirmId ===
                                                 bucket.id
-                                              ? "Click again to delete this empty group"
-                                              : `Delete ${bucket.name}`
+                                              ? t("sessions.confirmDeleteGroup")
+                                              : t("sessions.deleteGroup", { name: bucket.name })
                                         }
-                                        aria-label={`Delete ${bucket.name}`}
+                                        aria-label={t("sessions.deleteGroup", { name: bucket.name })}
                                         onClick={() => {
                                           if (
                                             sessionGroupDeleteConfirmId ===
@@ -5119,6 +5132,19 @@ function TimemApp() {
                                         );
                                       const visuallyWorking =
                                         sessionVisuallyWorking(session);
+                                      const renameLabel = t("sessions.rename", { name: session.display_name });
+                                      const workersLabel = server?.debug_mode
+                                        ? t(
+                                            runtimeLocked
+                                              ? "sessions.workersLocked"
+                                              : session.workers.length === 0
+                                                ? "sessions.noWorkers"
+                                                : expandedSessionIds.has(session.session_id)
+                                                  ? "sessions.hideWorkers"
+                                                  : "sessions.showWorkers",
+                                            { name: session.display_name },
+                                          )
+                                        : undefined;
                                       // The Host keeps `active_model_endpoint_id`
                                       // on the failover target after the turn
                                       // settles (until the user re-applies an
@@ -5158,22 +5184,8 @@ function TimemApp() {
                                               <button
                                                 type="button"
                                                 className={`session-expand ${session.workers.length > 0 ? "available" : ""} ${expandedSessionIds.has(session.session_id) ? "expanded" : ""}`}
-                                                title={
-                                                  runtimeLocked
-                                                    ? "Session controls are temporarily locked"
-                                                    : session.workers.length ===
-                                                        0
-                                                      ? "No workers in this session"
-                                                      : `${expandedSessionIds.has(session.session_id) ? "Hide" : "Show"} workers`
-                                                }
-                                                aria-label={
-                                                  runtimeLocked
-                                                    ? `Workers locked while the runtime synchronizes for ${session.display_name}`
-                                                    : session.workers.length ===
-                                                        0
-                                                      ? `No workers for ${session.display_name}`
-                                                      : `${expandedSessionIds.has(session.session_id) ? "Hide" : "Show"} workers for ${session.display_name}`
-                                                }
+                                                title={workersLabel}
+                                                aria-label={workersLabel}
                                                 aria-expanded={
                                                   session.workers.length > 0 &&
                                                   expandedSessionIds.has(
@@ -5219,7 +5231,7 @@ function TimemApp() {
                                                 className="session-rename-input"
                                                 autoFocus
                                                 value={renameDraft}
-                                                aria-label={`Rename ${session.display_name}`}
+                                                aria-label={renameLabel}
                                                 disabled={runtimeLocked}
                                                 onChange={(event) =>
                                                   setRenameDraft(
@@ -5262,14 +5274,14 @@ function TimemApp() {
                                                 className={`session ${session.session_id === activeSession?.session_id ? "active" : ""}`}
                                                 title={
                                                   runtimeLocked
-                                                    ? "Session controls are temporarily locked"
+                                                    ? t("sessions.locked")
                                                     : session.display_name
                                                 }
                                                 aria-label={
                                                   runtimeLocked
-                                                    ? `${session.display_name} locked while the runtime synchronizes`
+                                                    ? t("sessions.lockedFor", { name: session.display_name })
                                                     : renamingSession
-                                                      ? `${session.display_name} rename is being saved`
+                                                      ? t("sessions.savingNameFor", { name: session.display_name })
                                                       : undefined
                                                 }
                                                 aria-current={
@@ -5310,21 +5322,26 @@ function TimemApp() {
                                                   <span
                                                     className="session-working-icon"
                                                     role="img"
-                                                    aria-label="Session working"
+                                                    title={t("sessions.workingBadge")}
+                                                    aria-label={t("sessions.workingBadge")}
                                                   />
                                                 ) : session.state ===
                                                   "interrupted" ? (
-                                                  <CircleStop
+                                                  <span
                                                     className="session-interrupted-icon"
-                                                    size={15}
-                                                    aria-label="Session interrupted by runtime restart"
-                                                  />
+                                                    role="img"
+                                                    title={t("sessions.restartInterruptedBadge")}
+                                                    aria-label={t("sessions.restartInterruptedBadge")}
+                                                  >
+                                                    <CircleStop size={15} aria-hidden="true" />
+                                                  </span>
                                                 ) : unreadCompletedSessionIds.has(
                                                     session.session_id,
                                                   ) ? (
                                                   <span
                                                     className="session-unread-dot"
-                                                    aria-label="Session has new completed work"
+                                                    title={t("sessions.completedBadge")}
+                                                    aria-label={t("sessions.completedBadge")}
                                                   />
                                                 ) : null}
                                                 <span className="session-identity">
@@ -5348,13 +5365,13 @@ function TimemApp() {
                                                   className={`session-endpoint-reveal ${renamingSession ? "pending" : ""}`}
                                                   title={
                                                     renamingSession
-                                                      ? "Saving name"
+                                                      ? t("sessions.savingName")
                                                       : sessionEndpointName
                                                   }
                                                 >
                                                   {renamingSession ? (
                                                     <span className="session-pending">
-                                                      Saving name...
+                                                      {t("sessions.savingName")}
                                                     </span>
                                                   ) : (
                                                     <span>
@@ -5363,7 +5380,7 @@ function TimemApp() {
                                                   )}
                                                 </span>
                                                 <span className="sr-only">
-                                                  Session state: {session.state}
+                                                  {t("sessions.state", { state: sessionStateLabel(session.state) })}
                                                 </span>
                                               </button>
                                             )}
@@ -5373,8 +5390,8 @@ function TimemApp() {
                                                 <button
                                                   type="button"
                                                   className="session-rename-button"
-                                                  title={`Rename ${session.display_name}`}
-                                                  aria-label={`Rename ${session.display_name}`}
+                                                  title={renameLabel}
+                                                  aria-label={renameLabel}
                                                   disabled={
                                                     runtimeLocked ||
                                                     renamingSession
@@ -5427,7 +5444,7 @@ function TimemApp() {
                                               <div
                                                 className="worker-list"
                                                 role="tree"
-                                                aria-label={`Workers for ${session.display_name}: ${session.workers.length} worker${session.workers.length === 1 ? "" : "s"}`}
+                                                aria-label={t("sessions.workerList", { name: session.display_name, count: session.workers.length })}
                                               >
                                                 {sessionWorkerTreeRows(
                                                   session.workers,
@@ -5446,7 +5463,12 @@ function TimemApp() {
                                                         role="treeitem"
                                                         aria-level={depth + 1}
                                                         key={worker.worker_id}
-                                                        title={`${workerName} · level ${depth + 1} · ${worker.worker_id} · ${worker.context_id}`}
+                                                        title={t("sessions.workerTitle", {
+                                                          name: workerName,
+                                                          level: depth + 1,
+                                                          worker: worker.worker_id,
+                                                          context: worker.context_id,
+                                                        })}
                                                         style={
                                                           {
                                                             "--worker-depth":
@@ -5465,7 +5487,7 @@ function TimemApp() {
                                                           <LoaderCircle
                                                             className="worker-working-icon"
                                                             size={12}
-                                                            aria-label={`${workerName} working`}
+                                                            aria-label={t("sessions.workerWorking", { name: workerName })}
                                                           />
                                                         ) : (
                                                           <span
@@ -5837,10 +5859,7 @@ function TimemApp() {
                   else setShowMcp(true);
                 }}
               >
-                <span className="mcp-button-stack" aria-hidden="true">
-                  <span className="mcp-button-label">MCP</span>
-                  <Plug size={11} />
-                </span>
+                <Plug size={17} aria-hidden="true" />
                 {connectedMcpCount > 0 && (
                   <span
                     className="header-count-badge mcp-count mcp-count-connected"
@@ -6736,6 +6755,17 @@ function TimemApp() {
     </AssistantRuntimeProvider>
     </TurnHistoryRequestContext.Provider>
   );
+}
+
+function sessionStateLabel(state: Session["state"]) {
+  switch (state) {
+    case "ready": return t("sessions.ready");
+    case "working": return t("sessions.working");
+    case "interrupted": return t("sessions.interrupted");
+    case "error": return t("sessions.error");
+    case "stopped": return t("sessions.stopped");
+    default: return state;
+  }
 }
 
 function SortableSessionGroup({
@@ -11074,9 +11104,7 @@ function TimemThread({
   const lockedControlHint = sessionInteractionLocked
     ? sessionInteractionLockReason
     : "";
-  const missingSessionHint = activeSession
-    ? ""
-    : "Create a session before using Timem";
+  const missingSessionHint = activeSession ? "" : t("composer.createSessionFirst");
   const uploadingAttachmentText = uploadingAttachmentFile
     ? t("composer.uploading", { name: uploadingAttachmentFile.name })
     : t("composer.uploadingFile");
@@ -11170,9 +11198,7 @@ function TimemThread({
         : next;
     });
   }, [activeSessionId, liveSessionKey]);
-  const welcomeTitle = activeSession
-    ? "Ready when you are."
-    : "Create a session to start.";
+  const welcomeTitle = t(activeSession ? "sessions.welcomeTitle" : "sessions.emptyTitle");
   // 省略 turns 的会话正在按需拉取：Hello 快照到达后给拉取一个宽限期；宽限期
   // 内仍为空就显示"加载失败 + 重试"，而不是让时间线看起来像"内容被删了"。
   // 宽限按"会话变为省略态"起算，不依赖拉取内部实现。
@@ -11185,9 +11211,7 @@ function TimemThread({
     return () => window.clearTimeout(timer);
   }, [turnsOmittedKey]);
   const turnsLoadExhausted = turnsOmittedKey !== null && turnsLoadExhaustedKey === turnsOmittedKey;
-  const welcomeText = activeSession
-    ? "Ask Timem to investigate, write, or work with you."
-    : "Use New session to choose a workspace and runtime profile.";
+  const welcomeText = t(activeSession ? "sessions.welcomeText" : "sessions.emptyText");
   const [userMessageNavigation, setUserMessageNavigation] = useState({
     previous: false,
     next: false,
@@ -21992,22 +22016,38 @@ function runtimeSelectOptions(key: string): readonly string[] | null {
   }
 }
 
+// Keep translation keys, never translated strings, outside the render path.
 const SESSION_RUNTIME_FIELDS = [
-  ["TIMEM_MODEL", "Model", "text"],
-  ["TIMEM_API_PROTOCOL", "API protocol", "api_protocol"],
-  ["TIMEM_RESPONSE_PROTOCOL", "Response protocol", "response_protocol"],
-  ["TIMEM_BASE_URL", "Base URL", "text"],
-  ["TIMEM_API_KEY", "API key", "password"],
-  ["TIMEM_TIMEOUT", "Timeout (seconds)", "number"],
-  ["TIMEM_MAX_LLM_INPUT", "Max input tokens", "text"],
-  ["TIMEM_MAX_LLM_OUTPUT", "Max output tokens", "text"],
-  ["TIMEM_BASH_APPROVAL", "Bash approval", "bash_approval"],
-  ["TIMEM_WORK_INSTRUCTIONS", "AGENTS/CLAUDE loading", "work_instructions"],
-  ["TIMEM_INCLUDE_REASONING_IN_CONTEXT", "Replay reasoning in context", "include_reasoning"],
-  ["TIMEM_ENABLE_THINKING", "Enable thinking", "boolean"],
-  ["TIMEM_REASONING_EFFORT", "Reasoning effort", "text"],
-  ["TIMEM_STREAM", "Stream response", "boolean"],
+  ["TIMEM_MODEL", "headerModel.model", "text"],
+  ["TIMEM_API_PROTOCOL", "endpoints.apiProtocol"],
+  ["TIMEM_RESPONSE_PROTOCOL", "endpoints.responseProtocol"],
+  ["TIMEM_BASE_URL", "newSession.baseUrl", "text"],
+  ["TIMEM_API_KEY", "newSession.apiKey", "password"],
+  ["TIMEM_TIMEOUT", "newSession.timeout", "number"],
+  ["TIMEM_MAX_LLM_INPUT", "newSession.maxInput", "text"],
+  ["TIMEM_MAX_LLM_OUTPUT", "newSession.maxOutput", "text"],
+  ["TIMEM_BASH_APPROVAL", "newSession.bashApproval"],
+  ["TIMEM_WORK_INSTRUCTIONS", "newSession.workInstructions"],
+  ["TIMEM_INCLUDE_REASONING_IN_CONTEXT", "newSession.includeReasoning"],
+  ["TIMEM_ENABLE_THINKING", "newSession.enableThinking"],
+  ["TIMEM_REASONING_EFFORT", "endpoints.reasoningEffort", "text"],
+  ["TIMEM_STREAM", "newSession.stream"],
 ] as const;
+
+// Only select choices have localized captions. Model names, URLs and protocol
+// identifiers must remain verbatim, even when a model happens to be named "on".
+function sessionOptionLabel(value: string) {
+  switch (value) {
+    case "ask": return t("newSession.ask");
+    case "approve": return t("newSession.approve");
+    case "silent": return t("newSession.silent");
+    case "on":
+    case "true": return t("newSession.on");
+    case "off":
+    case "false": return t("newSession.off");
+    default: return value;
+  }
+}
 
 const FAVORITE_CAPACITY_OPTIONS = [
   { label: "256 MB", bytes: 256 * 1024 * 1024 },
@@ -22317,7 +22357,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
   workspaces: string[];
   runtimeDefaults: Snapshot["server"]["session_env_defaults"];
   groupId: string | null;
-  groupName: string;
+  groupName: string | null;
   creating: boolean;
   memSwitching: boolean;
   onClose: () => void;
@@ -22366,14 +22406,14 @@ const NewSessionDialog = memo(function NewSessionDialog({
     <div
       className="modal-backdrop new-session-backdrop"
       role="presentation"
-      aria-label="Dismiss create session"
+      aria-label={t("newSession.close")}
       onClick={closeIfIdle}
     >
       <section
         className="decision-modal session-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Create session"
+        aria-labelledby="new-session-title"
         aria-describedby={describedBy}
         onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
@@ -22386,14 +22426,14 @@ const NewSessionDialog = memo(function NewSessionDialog({
       >
         <div className="modal-titlebar">
           <div>
-            <span className="eyebrow">NEW SESSION</span>
-            <h2>Start a session</h2>
+            <span className="eyebrow">{t("newSession.eyebrow")}</span>
+            <h2 id="new-session-title">{t("newSession.title")}</h2>
           </div>
           <button
             type="button"
             className="icon-button"
-            title="Close create session"
-            aria-label="Close create session"
+            title={t("newSession.close")}
+            aria-label={t("newSession.close")}
             disabled={creating}
             onClick={closeIfIdle}
           >
@@ -22401,8 +22441,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
           </button>
         </div>
         <p id={descriptionId}>
-          Create this session in <strong>{groupName}</strong>, then select a
-          known workspace or enter an existing absolute directory.
+          {t("newSession.group")}<strong>{groupName ?? t("sessions.unsorted")}</strong>
         </p>
         {creating && (
           <p
@@ -22411,16 +22450,16 @@ const NewSessionDialog = memo(function NewSessionDialog({
             role="status"
             aria-live="polite"
           >
-            Creating session…
+            {t("newSession.creating")}
           </p>
         )}
         <div className="session-modal-scroll">
           <label>
-            Display name
+            {t("newSession.name")}
             <input
               autoFocus
               value={displayName}
-              placeholder="Optional name"
+              placeholder={t("common.optional")}
               disabled={creating}
               onChange={(event) => setDisplayName(event.target.value)}
               onKeyDown={(event) => {
@@ -22432,13 +22471,13 @@ const NewSessionDialog = memo(function NewSessionDialog({
             />
           </label>
           <label>
-            Workspace directory
+            {t("newSession.workspace")}
             <input
               type="text"
               list="new-session-workspaces"
               value={workspaceDir}
               disabled={creating}
-              placeholder="/absolute/path/to/workspace"
+              placeholder={t("newSession.pathPlaceholder")}
               autoComplete="off"
               onChange={(event) => setWorkspaceDir(event.target.value)}
               onKeyDown={(event) => {
@@ -22497,125 +22536,68 @@ const NewSessionDialog = memo(function NewSessionDialog({
           )}
           <p className="mem-hint">{t("beta.workspaceHint")}</p>
           <details className="session-runtime-overrides">
-            <summary data-expanded-label={t("sessions.overridesHide")} data-collapsed-label={t("sessions.overridesShow")}>{t("beta.runtimeEnv")}</summary>
+            <summary
+              data-expanded-label={t("sessions.overridesHide")}
+              data-collapsed-label={t("sessions.overridesShow")}
+            >
+              {t("beta.runtimeEnv")}
+            </summary>
             <div className="session-runtime-grid">
-              {SESSION_RUNTIME_FIELDS.map(([key, label, kind]) => (
-                <label key={key}>
-                  <span>
-                    {label}
-                    <small>{key}</small>
-                  </span>
-                  <div className="session-runtime-control">
-                    {kind === "api_protocol" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "default"}
-                        </option>
-                        <option value="openai-compatible">
-                          openai-compatible
-                        </option>
-                        <option value="openai-responses">
-                          openai-responses
-                        </option>
-                        <option value="anthropic">anthropic</option>
-                      </select>
-                    ) : kind === "response_protocol" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "xml"}
-                        </option>
-                        <option value="xml">xml</option>
-                        <option value="json">json</option>
-                      </select>
-                    ) : kind === "bash_approval" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "ask"}
-                        </option>
-                        <option value="ask">ask</option>
-                        <option value="approve">approve</option>
-                      </select>
-                    ) : kind === "work_instructions" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "silent"}
-                        </option>
-                        <option value="silent">silent</option>
-                        <option value="ask">ask</option>
-                        <option value="off">off</option>
-                      </select>
-                    ) : kind === "include_reasoning" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "off"}
-                        </option>
-                        <option value="on">on</option>
-                        <option value="off">off</option>
-                      </select>
-                    ) : kind === "boolean" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "false"}
-                        </option>
-                        <option value="true">true</option>
-                        <option value="false">false</option>
-                      </select>
-                    ) : (
-                      <input
-                        type={kind}
-                        value={env[key] ?? ""}
-                        min={kind === "number" ? 1 : undefined}
-                        disabled={creating}
-                        autoComplete={
-                          kind === "password" ? "new-password" : undefined
-                        }
-                        placeholder={
-                          kind === "password"
-                            ? "Optional session-only key"
-                            : `Inherit · ${runtimeDefaults[key] ?? "default"}`
-                        }
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      />
-                    )}{" "}
-                    {env[key] !== undefined && (
-                      <button
-                        type="button"
-                        className="session-runtime-reset"
-                        title={`Reset ${label} to inherited value`}
-                        aria-label={`Reset ${label} to inherited value`}
-                        disabled={creating}
-                        onClick={() => resetEnv(key)}
-                      >
-                        Reset
-                      </button>
-                    )}
-                  </div>
-                </label>
-              ))}
+              {SESSION_RUNTIME_FIELDS.map(([key, labelKey, kind]) => {
+                const label = t(labelKey);
+                const options = runtimeSelectOptions(key);
+                const value = kind === "password" ? undefined : runtimeDefaults[key];
+                const inherited = value
+                  ? t("newSession.inherit", { value: options ? sessionOptionLabel(value) : value })
+                  : t("newSession.inheritDefault");
+                const resetLabel = env[key] !== undefined
+                  ? t("newSession.resetLabel", { name: label })
+                  : undefined;
+                return (
+                  <label key={key}>
+                    <span>
+                      {label}
+                      <small>{key}</small>
+                    </span>
+                    <div className="session-runtime-control">
+                      {options ? (
+                        <select
+                          value={env[key] ?? ""}
+                          disabled={creating}
+                          onChange={(event) => updateEnv(key, event.target.value)}
+                        >
+                          <option value="">{inherited}</option>
+                          {options.map((choice) => (
+                            <option value={choice} key={choice}>{sessionOptionLabel(choice)}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type={kind}
+                          value={env[key] ?? ""}
+                          min={kind === "number" ? 1 : undefined}
+                          disabled={creating}
+                          autoComplete={kind === "password" ? "new-password" : undefined}
+                          placeholder={kind === "password" ? t("newSession.keyPlaceholder") : inherited}
+                          onChange={(event) => updateEnv(key, event.target.value)}
+                        />
+                      )}
+                      {resetLabel && (
+                        <button
+                          type="button"
+                          className="session-runtime-reset"
+                          title={resetLabel}
+                          aria-label={resetLabel}
+                          disabled={creating}
+                          onClick={() => resetEnv(key)}
+                        >
+                          {t("newSession.reset")}
+                        </button>
+                      )}
+                    </div>
+                  </label>
+                );
+              })}
             </div>
           </details>
         </div>
@@ -22626,7 +22608,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
             disabled={creating}
             onClick={closeIfIdle}
           >
-            Cancel
+            {t("common.cancel")}
           </button>
           <button
             type="button"
@@ -22635,7 +22617,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
             onClick={submit}
           >
             {creating ? <LoaderCircle size={16} /> : <Plus size={16} />}{" "}
-            {creating ? "Creating…" : "Create session"}
+            {t(creating ? "newSession.creatingButton" : "newSession.create")}
           </button>
         </div>
       </section>
@@ -23219,6 +23201,7 @@ const GLOBAL_TITLE_TIP_MARGIN = 8;
 const GLOBAL_TITLE_TIP_GAP = 8;
 
 function GlobalTitleTip() {
+  const locale = useLocale();
   const [tip, setTip] = useState<{ text: string; rect: DOMRect } | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const activeRef = useRef<{ el: Element; title: string } | null>(null);
@@ -23231,13 +23214,17 @@ function GlobalTitleTip() {
     activeRef.current = null;
     setTip(null);
     setPos(null);
-    if (active.el.isConnected) active.el.setAttribute("title", active.title);
+    if (active.el.isConnected && !active.el.hasAttribute("title")) {
+      active.el.setAttribute("title", active.title);
+    }
   }, []);
 
   const activate = useCallback((el: Element) => {
     const active = activeRef.current;
-    if (active?.el === el) return;
-    if (active?.el.isConnected) active.el.setAttribute("title", active.title);
+    if (active?.el === el && !el.hasAttribute("title")) return;
+    if (active?.el.isConnected && !active.el.hasAttribute("title")) {
+      active.el.setAttribute("title", active.title);
+    }
     const title = el.getAttribute("title") ?? "";
     if (!title.trim()) {
       activeRef.current = null;
@@ -23249,6 +23236,13 @@ function GlobalTitleTip() {
     activeRef.current = { el, title };
     setTip({ text: title, rect: el.getBoundingClientRect() });
   }, []);
+
+  // React writes the translated title back to the focused/hovered element.
+  // Borrow the new value before paint, including for keyboard-only users.
+  useLayoutEffect(() => {
+    const active = activeRef.current;
+    if (active?.el.isConnected && active.el.hasAttribute("title")) activate(active.el);
+  }, [locale, activate]);
 
   useEffect(() => {
     const titleHolder = (node: EventTarget | null): Element | null =>
@@ -23313,7 +23307,7 @@ function GlobalTitleTip() {
       }
       // React re-renders may rewrite `title` while hovering; keep it removed
       // so the delayed native bubble can never fight the instant one.
-      if (active.el.hasAttribute("title")) active.el.removeAttribute("title");
+      if (active.el.hasAttribute("title")) activate(active.el);
     };
     const onScroll = () => {
       const active = activeRef.current;

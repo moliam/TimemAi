@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -529,6 +530,48 @@ try {
       throw new Error(`new session under streaming: ${JSON.stringify({ fieldReads, ...result, badColors })}`);
     }
     console.log("PASS new session: live directory change, draft and focus, theme contrast and static veil");
+
+    // Switch the language of the *open* form, as when another tab changes
+    // Settings. Labels should change, not the draft or the option values.
+    await evaluate(`(() => {
+      const form = document.querySelector('.session-modal');
+      form.querySelector('details').open = true;
+      const approval = form.querySelector('select:has(option[value="approve"])');
+      approval.value = 'ask';
+      approval.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    for (const locale of ["zh", "en", "zh"]) {
+      const ui = await evaluate(`(async () => {
+        const key = 'timem-web-locale-v1';
+        localStorage.setItem(key, '${locale}');
+        window.dispatchEvent(new StorageEvent('storage', { key }));
+        await new Promise(requestAnimationFrame);
+        const form = document.querySelector('.session-modal');
+        const name = form.querySelector('input');
+        const dir = form.querySelector('input[list]');
+        const approval = form.querySelector('select:has(option[value="approve"])');
+        return {
+          name: name.labels[0].innerText.trim(), title: form.querySelector('h2').innerText,
+          group: form.querySelector('p').innerText,
+          open: document.querySelector('.session-group-new').getAttribute('aria-label'),
+          draft: [name.value, dir.value, approval.value],
+          labels: [name.placeholder, dir.labels[0].innerText, dir.placeholder,
+            form.querySelector('.icon-button').getAttribute('aria-label'),
+            approval.selectedOptions[0].text, approval.options[0].text,
+            ...Array.from(form.querySelectorAll('.eyebrow, summary, .decision-actions button, .session-runtime-grid label > span, .session-runtime-reset'), el => el.innerText),
+          ],
+        };
+      })()`);
+      const zh = locale === "zh";
+      assert.equal(ui.name, zh ? "名称" : "Name");
+      assert.equal(ui.title, zh ? "新建会话" : "Start a session");
+      assert.deepEqual(ui.draft, ["draft", otherDir, "ask"]);
+      for (const label of [ui.group, ui.open]) assert.ok(label.includes(zh ? "未分组" : "Unsorted"), label);
+      for (const label of ui.labels) {
+        assert.ok(label?.trim() && /\p{Script=Han}/u.test(label) === zh, `${locale}: ${label}`);
+      }
+    }
+    console.log("PASS new session: live Chinese/English switch with draft, directory and option values preserved");
   }
 } finally {
   try { browser?.close(); } catch {}
