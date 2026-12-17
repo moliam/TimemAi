@@ -1775,6 +1775,137 @@ fn mem_guard_different_domains_do_not_block_each_other() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn scratch_store_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "timem_scratch_{name}_{}_{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn scratch_offload(store: &FileScratchStore, label: &str, size: usize) -> ScratchNoteRecord {
+    store
+        .write_record("context_offload", label, &"x".repeat(size), &[], &[])
+        .unwrap()
+}
+
+fn scratch_file_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::metadata(dir.join("scratch_notes.jsonl"))
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+#[test]
+fn scratch_context_offload_rolls_within_cap_and_keeps_notes() {
+    let dir = scratch_store_dir("offload_cap");
+    let store = FileScratchStore::new(&dir);
+    let note = store
+        .write_record("notes", "keep me", "note body", &[], &[])
+        .unwrap();
+
+    // Six 8 MiB offloads (~48 MiB serialized) must evict the oldest whole rows
+    // until the retained offload fits 32 MiB, i.e. exactly the first three;
+    // the note row is never a candidate.
+    let mut written = Vec::new();
+    for i in 0..6 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        written.push(scratch_offload(
+            &store,
+            &format!("chunk-{i}"),
+            8 * 1024 * 1024,
+        ));
+    }
+
+    let rows = store.read_all_unlocked().unwrap();
+    let offload: Vec<_> = rows
+        .iter()
+        .filter(|row| row.scratch_type == "context_offload")
+        .collect();
+    assert_eq!(offload.len(), 3, "three oldest offloads must be evicted");
+    assert_eq!(offload.first().unwrap().id, written[3].id);
+    assert_eq!(offload.last().unwrap().id, written[5].id);
+    assert_eq!(offload.last().unwrap().content.len(), 8 * 1024 * 1024);
+    let offload_bytes: usize = offload.iter().map(|row| serialized_row_bytes(row)).sum();
+    assert!(
+        offload_bytes <= MAX_CONTEXT_OFFLOAD_BYTES as usize,
+        "{offload_bytes}"
+    );
+    assert!(
+        offload_bytes + serialized_row_bytes(&written[2]) > MAX_CONTEXT_OFFLOAD_BYTES as usize,
+        "no retained row may be evicted unnecessarily: {offload_bytes}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.scratch_type == "notes")
+            .count(),
+        1
+    );
+    assert!(store.read(&note.id).unwrap().is_some());
+    for evicted in &written[..3] {
+        assert!(store.read(&evicted.id).unwrap().is_none());
+    }
+    for retained in &written[3..] {
+        assert!(store.read(&retained.id).unwrap().is_some());
+    }
+    assert!(scratch_file_bytes(&dir) <= MAX_CONTEXT_OFFLOAD_BYTES + 1024);
+
+    // A small offload under the cap must not trigger another rewrite or
+    // disturb the retained rows.
+    let before = scratch_file_bytes(&dir);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let small = scratch_offload(&store, "small", 64);
+    assert!(scratch_file_bytes(&dir) > before);
+    assert!(store.read(&small.id).unwrap().is_some());
+    assert!(store.read(&written[3].id).unwrap().is_some());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn scratch_context_offload_oversized_rows_keep_only_the_newest() {
+    let dir = scratch_store_dir("offload_oversize");
+    let store = FileScratchStore::new(&dir);
+    // 18 MiB + 18 MiB = 36 MiB > cap: the oldest row goes, the newest stays.
+    let first = scratch_offload(&store, "huge-first", 18 * 1024 * 1024);
+    let second = scratch_offload(&store, "huge-second", 18 * 1024 * 1024);
+    assert!(store.read(&first.id).unwrap().is_none(), "oldest evicted");
+    assert!(store.read(&second.id).unwrap().is_some(), "latest kept");
+
+    // A row bigger than the cap on its own is never self-evicted: the row
+    // just written must stay retrievable, otherwise compression offload would
+    // silently lose data. The cap bounds history, not the current record.
+    let huge = scratch_offload(&store, "huge-alone", 40 * 1024 * 1024);
+    assert!(
+        store.read(&second.id).unwrap().is_none(),
+        "previous evicted"
+    );
+    assert!(store.read(&huge.id).unwrap().is_some(), "newest survives");
+    let rows = store.read_all_unlocked().unwrap();
+    assert_eq!(rows.len(), 1, "only the oversized newest row remains");
+    assert_eq!(rows[0].content.len(), 40 * 1024 * 1024);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn scratch_notes_writes_do_not_trigger_rewrite() {
+    let dir = scratch_store_dir("notes_only");
+    let store = FileScratchStore::new(&dir);
+    for i in 0..3 {
+        store
+            .write_record("notes", &format!("n{i}"), "body", &[], &[])
+            .unwrap();
+    }
+    let rows = store.read_all_unlocked().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        scratch_file_bytes(&dir) as usize,
+        rows.iter().map(serialized_row_bytes).sum::<usize>()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn mem_guard_reads_do_not_wait_for_same_domain_writer() {
     let dir = std::env::temp_dir().join(format!(

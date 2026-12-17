@@ -1247,7 +1247,7 @@ pub fn model_request_audit_event(
     prepared_request: &PreparedModelRequest,
 ) -> Value {
     let body = redact_image_payloads_for_audit(&prepared_request.body);
-    json!({
+    let mut event = json!({
         "type": "llm_request",
         "model": config.model,
         "api_protocol": config.api_protocol.label(),
@@ -1259,8 +1259,15 @@ pub fn model_request_audit_event(
             "mark_count": prepared_request.cache_mark_count,
             "fallback": prepared_request.cache_fallback,
         },
-        "body": redact_value(&body),
-    })
+    });
+    if crate::audit::audit_request_bodies_enabled() {
+        event["body"] = redact_value(&body);
+    } else {
+        event["body_bytes"] = json!(serde_json::to_vec(&body)
+            .map(|bytes| bytes.len() as u64)
+            .unwrap_or(0));
+    }
+    event
 }
 
 pub fn model_response_audit_event(status: u16, raw_body: &Value) -> Value {

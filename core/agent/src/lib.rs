@@ -119,12 +119,13 @@ pub mod work_instructions;
 pub mod workspace;
 pub use audit::{
     api_audit_maintenance_hint_path, api_audit_stream_path, append_audit_event,
-    append_repair_output_event, configure_audit_storage, host_start_audit_event,
-    max_llm_output_increased_audit_event, model_input_overflow_recovery_audit_event,
-    model_repair_output_event, model_repair_request_audit_event, model_retry_audit_event,
-    prune_api_audit_before, read_api_audit_doc, round_limit_audit_event,
-    stale_context_choice_audit_event, turn_error_audit_event, turn_final_audit_event,
-    turn_start_audit_event, user_approval_audit_event, user_supplement_audit_event,
+    append_repair_output_event, audit_request_bodies_enabled, configure_audit_storage,
+    host_start_audit_event, max_llm_output_increased_audit_event,
+    model_input_overflow_recovery_audit_event, model_repair_output_event,
+    model_repair_request_audit_event, model_retry_audit_event, prune_api_audit_before,
+    read_api_audit_doc, round_limit_audit_event, stale_context_choice_audit_event,
+    turn_error_audit_event, turn_final_audit_event, turn_start_audit_event,
+    user_approval_audit_event, user_supplement_audit_event,
 };
 pub use config_edit::{
     apply_runtime_config_value, bash_approval_mode_from_sources, capabilities_dir_from_sources,
@@ -9741,6 +9742,13 @@ impl FileMemoryStore {
     }
 }
 
+/// `context_offload` scratch records are kept for retrieval after context
+/// compression, but they are write-only in practice (hundreds written, a
+/// handful ever read) and each one carries a full prompt delta. The cap bounds
+/// their on-disk footprint; whole oldest offload rows are evicted first and
+/// `notes` rows are never touched by it.
+const MAX_CONTEXT_OFFLOAD_BYTES: u64 = 32 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 struct FileScratchStore {
     file: PathBuf,
@@ -9825,18 +9833,58 @@ impl FileScratchStore {
             prompt_delta_ids: clean_delta_ids,
             prompt_slice_ids: clean_slice_ids,
         };
+        let serialized = serde_json::to_string(&record).unwrap_or_default();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.file)
             .map_err(|_| "scratch_open_failed".to_string())?;
-        writeln!(
-            file,
-            "{}",
-            serde_json::to_string(&record).unwrap_or_default()
-        )
-        .map_err(|_| "scratch_write_failed".to_string())?;
+        writeln!(file, "{serialized}").map_err(|_| "scratch_write_failed".to_string())?;
+        if scratch_type == "context_offload" {
+            self.enforce_offload_cap_unlocked()?;
+        }
         Ok(record)
+    }
+
+    /// Rewrites the file without the oldest `context_offload` rows until their
+    /// total serialized size fits the cap. Runs under the caller's write lock,
+    /// right after the new offload row was appended.
+    fn enforce_offload_cap_unlocked(&self) -> Result<(), String> {
+        let rows = self.read_all_unlocked()?;
+        let mut offload_bytes = rows
+            .iter()
+            .filter(|row| row.scratch_type == "context_offload")
+            .map(|row| serialized_row_bytes(row) as u64)
+            .sum::<u64>();
+        if offload_bytes <= MAX_CONTEXT_OFFLOAD_BYTES {
+            return Ok(());
+        }
+        let mut evict = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.scratch_type == "context_offload")
+            // Oldest first; ties keep file order so eviction is deterministic.
+            .map(|(index, row)| (row.created_at_ms, index))
+            .collect::<Vec<_>>();
+        evict.sort_unstable();
+        // The newest row is the one just written; it must survive its own
+        // eviction pass even when it alone exceeds the cap.
+        let newest = evict.last().map(|(_, index)| *index);
+        let mut evicted = std::collections::HashSet::new();
+        for (_, index) in evict {
+            if offload_bytes <= MAX_CONTEXT_OFFLOAD_BYTES || Some(index) == newest {
+                break;
+            }
+            offload_bytes -= serialized_row_bytes(&rows[index]) as u64;
+            evicted.insert(index);
+        }
+        let retained = rows
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !evicted.contains(index))
+            .map(|(_, row)| row)
+            .collect::<Vec<_>>();
+        self.write_all_unlocked(&retained)
     }
 
     fn read(&self, id: &str) -> Result<Option<ScratchNoteRecord>, String> {
@@ -9912,6 +9960,10 @@ impl FileScratchStore {
         }
         atomic_write_file(&self.file, &bytes).map_err(|_| "scratch_write_failed".to_string())
     }
+}
+
+fn serialized_row_bytes(row: &ScratchNoteRecord) -> usize {
+    serde_json::to_string(row).unwrap_or_default().len() + 1
 }
 
 #[derive(Debug, Clone)]

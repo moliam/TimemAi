@@ -39,7 +39,10 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   renderers may only transform the model-facing copy.
 - Model API wire-request planning and transport, including endpoint, headers,
   payload shape, cache-control fields, structured-output fields, HTTP execution,
-  response parsing, and audit redaction metadata. Hosts should not rebuild
+  response parsing, and audit redaction metadata. `llm_request` audit events
+  include the redacted body only when the host enabled `--debug` via
+  `configure_audit_storage`; otherwise they record `body_bytes` only, so
+  prompts never land in the production audit trail. Hosts should not rebuild
   model API protocol details, execute model HTTP, or reinterpret model HTTP
   response semantics.
 - Native HTTP uses a cached current-thread runtime and connection pool. Transport
@@ -155,7 +158,10 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   `keep` remain verbatim; every other live delta is removed after useful state
   is extracted into the authoritative summary. Optional `offload` ids are saved
   to scratch before removal and may not overlap `keep`; missing keep/offload ids
-  fail closed. Successful compaction action results stay minimal: the next model prompt gets
+  fail closed. Offload rows are bounded to 32 MiB in `scratch_notes.jsonl`: the
+  store evicts whole oldest offload rows after each offload append, never
+  touches `notes` rows, and always keeps the newest row so compression cannot
+  fail because of the cap. Successful compaction action results stay minimal: the next model prompt gets
   completion status and only actionable follow-up data such as an offload
   `scratch_id`, never the full discarded/offloaded delta-id lists, shrink
   counters, or post-shrink live-ref diagnostics. Detailed ids and token

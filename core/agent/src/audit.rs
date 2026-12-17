@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use std::{
@@ -26,6 +26,7 @@ pub(crate) const ACTION_AUDIT_MAX_BYTES: u64 = AUDIT_ROLLING_SLICE_BYTES;
 const API_AUDIT_BASE_MAX_BYTES: u64 = AUDIT_ROLLING_SLICE_BYTES;
 const REPAIR_OUTPUT_MAX_BYTES: u64 = AUDIT_ROLLING_SLICE_BYTES;
 static AUDIT_DIRECTORY_MAX_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_AUDIT_DIRECTORY_MAX_BYTES);
+static AUDIT_REQUEST_BODIES: AtomicBool = AtomicBool::new(false);
 
 pub fn configure_audit_storage(debug: bool) {
     AUDIT_DIRECTORY_MAX_BYTES.store(
@@ -36,6 +37,14 @@ pub fn configure_audit_storage(debug: bool) {
         },
         Ordering::Release,
     );
+    AUDIT_REQUEST_BODIES.store(debug, Ordering::Release);
+}
+
+/// Whether `llm_request` audit events should carry the full request body.
+/// Only `--debug` launches record it; production launches keep metadata and
+/// the serialized `body_bytes` size so prompts never land in the audit trail.
+pub fn audit_request_bodies_enabled() -> bool {
+    AUDIT_REQUEST_BODIES.load(Ordering::Acquire)
 }
 
 fn audit_directory_max_bytes() -> u64 {
