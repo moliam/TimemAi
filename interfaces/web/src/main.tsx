@@ -5189,6 +5189,9 @@ function TimemApp() {
                                       const groupHint = !byTime ? undefined
                                         : groupName === undefined ? t("sessions.unsorted")
                                         : t("sessions.timelineGroup", { name: groupName });
+                                      // Both sidebar views show the Session ID on hover/focus so a
+                                      // Session can be identified without opening the inspector.
+                                      const idHint = t("sessions.timelineId", { id: session.session_id });
                                       const renamingSession =
                                         pendingRenameSessionIds.has(
                                           session.session_id,
@@ -5343,9 +5346,9 @@ function TimemApp() {
                                                 title={
                                                   runtimeLocked
                                                     ? t("sessions.locked")
-                                                    : groupHint
-                                                      ? `${session.display_name}\n${groupHint}`
-                                                      : session.display_name
+                                                    : [session.display_name, groupHint, idHint]
+                                                      .filter(Boolean)
+                                                      .join("\n")
                                                 }
                                                 aria-description={groupHint}
                                                 aria-label={
@@ -5418,7 +5421,7 @@ function TimemApp() {
                                                 <span className="session-identity">
                                                   <span
                                                     className="session-name"
-                                                    title={byTime ? undefined : session.display_name}
+                                                    title={byTime ? undefined : [session.display_name, idHint].join("\n")}
                                                     onDoubleClick={() => {
                                                       if (
                                                         !runtimeLocked &&

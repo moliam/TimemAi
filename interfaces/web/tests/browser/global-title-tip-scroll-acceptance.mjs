@@ -42,6 +42,8 @@ async function waitFor(check, message, timeout = 12000) {
 }
 
 const SESSION_NAME = "Scroll tip acceptance";
+// Grouped view hover shows the name plus the Session ID line.
+const GROUPED_TIP = `${SESSION_NAME}\nID: session-1`;
 
 const worker = (state) => ({
   worker_id: "worker-1", context_id: "context-1", display_name: "Primary",
@@ -319,7 +321,7 @@ async function main() {
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 950, button: "none", buttons: 0 });
     await sleep(120);
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: center.x, y: center.y, button: "none", buttons: 0 });
-    await waitFor(async () => (await tip(browser))?.text === SESSION_NAME, "tip appears on hover");
+    await waitFor(async () => (await tip(browser))?.text === GROUPED_TIP, "tip appears on hover");
 
     // 2. The regression: scroll bursts from autoscrolling regions must not kill the tip.
     await browser.evaluate(`(() => {
@@ -328,7 +330,7 @@ async function main() {
     })()`);
     await sleep(450);
     const afterBurst = await tip(browser);
-    assert(afterBurst && afterBurst.text === SESSION_NAME, "tip survives injected scroll bursts");
+    assert(afterBurst && afterBurst.text === GROUPED_TIP, "tip survives injected scroll bursts");
 
     // 3. A real in-place scroll shifts the element but keeps it under the pointer:
     //    the tip must re-anchor to the moved rect (gap 8px above the element).
@@ -354,13 +356,13 @@ async function main() {
     // sleep budget.
     await waitFor(async () => {
       const followed = await tip(browser);
-      if (!followed || followed.text !== SESSION_NAME) return false;
+      if (!followed || followed.text !== GROUPED_TIP) return false;
       const nameTop = await browser.evaluate(`document.querySelector(".session-name").getBoundingClientRect().top`);
       // The tip floats 8px above the element: its bottom edge tracks rect.top.
       return Math.abs((followed.top + followed.height + 8) - nameTop) <= 3;
     }, "tip re-anchored above the moved element");
     const followed = await tip(browser);
-    assert(followed && followed.text === SESSION_NAME, "tip survives a real in-place scroll");
+    assert(followed && followed.text === GROUPED_TIP, "tip survives a real in-place scroll");
     const nameTop = await browser.evaluate(`document.querySelector(".session-name").getBoundingClientRect().top`);
     assert(Math.abs((followed.top + followed.height + 8) - nameTop) <= 3,
       `tip re-anchored above the moved element (tip.bottom=${followed.top + followed.height}, expected=${nameTop - 8})`);
@@ -374,7 +376,7 @@ async function main() {
     await sleep(150);
     const recenter = await centerOf(browser, ".session-name");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: recenter.x, y: recenter.y, button: "none", buttons: 0 });
-    await waitFor(async () => (await tip(browser))?.text === SESSION_NAME, "tip revives on re-entry");
+    await waitFor(async () => (await tip(browser))?.text === GROUPED_TIP, "tip revives on re-entry");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 950, button: "none", buttons: 0 });
     await waitFor(async () => !(await tip(browser)), "tip hides on pointerout");
 
@@ -423,7 +425,8 @@ async function main() {
     await browser.call("Emulation.setEmulatedMedia", { features: [] });
     await switchLanguage("zh");
     await hover(".session-group-new", /未分组.*新建会话/);
-    await hover(".session-name", /^Scroll tip acceptance$/);
+    // Grouped view appends the Session ID line; the exact text is checked above.
+    await hover(".session-name", /^Scroll tip acceptance\nID: session-1$/);
     await hover(".session-rename-button", /重命名.*Scroll tip acceptance/);
     await hover(".mcp-button", /MCP.*已连接/);
     assert(await browser.evaluate(`(() => {
@@ -440,7 +443,7 @@ async function main() {
     await browser.evaluate(`document.querySelector('${view}').click()`);
     await waitFor(() => browser.evaluate(`!!document.querySelector('.session-list[data-view="timeline"] .session-name')`), "timeline visible");
     const expectGroup = (label) => waitFor(
-      async () => (await tip(browser))?.text === `${SESSION_NAME}\n${label}`,
+      async () => (await tip(browser))?.text === `${SESSION_NAME}\n${label}\nID: session-1`,
       `timeline session tooltip: ${label}`,
     );
     await hover(".session-name", /未分组/);

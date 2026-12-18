@@ -79,6 +79,7 @@ export const en: Strings = {
     switchToTimeline: "Switch to timeline view. Current view: grouped",
     groupedHint: "Switch to grouped view",
     timelineGroup: "Group: {name}",
+    timelineId: "ID: {id}",
     timelineHint: "Switch to timeline view · Sorted by recent activity every 45 minutes",
     recent: "Recent",
     expandGroup: "Expand {name}",

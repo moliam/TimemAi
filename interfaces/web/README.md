@@ -31,8 +31,8 @@ Sessions, including those in collapsed groups, under one **Recent** heading.
 It orders them by creation, conversation messages, queued input and turn
 activity in 45-minute windows, newest first. Ties retain their displayed
 order. Opening a Session or restarting Timem never promotes it. Hover or
-focus a Session in Timeline to see its full name and group, or just
-“Unsorted” on the second line if no group is assigned.
+focus a Session to see its full name, its group (Timeline only; “Unsorted”
+when none is assigned) and its Session ID on the last line.
 Timeline does not change manual ordering or hydrate history.
 
 The + on a group preselects that group. The timeline + starts at Unsorted.
