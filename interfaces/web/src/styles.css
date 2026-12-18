@@ -8160,39 +8160,32 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .default-mcp-empty h4 { margin-top: 8px; }
 
 /* ---- Built-in tool banners (timer / memo / mail / memory / compression) ---- */
-/* Standalone status lines: never folded into "tools xN". The logo tile follows
-   the theme's muted teal-ink identity instead of saturated accents: a dark,
-   low-saturation well in dark mode and a pale tint in light mode, with the icon
-   carrying the family hue. Family hues stay close to the page palette and are
-   deliberately muted so the tile reads as an icon, not a highlight. */
-.tool-banner { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+/* One quiet palette per theme; the glyph and headline identify the tool. */
+.tool-banner {
+  --banner-ink: #b1c4d1;
+  --banner-well: #1c282f;
+  --banner-edge: #30414b;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+:root[data-theme="light"] .tool-banner {
+  --banner-ink: #405c70;
+  --banner-well: #eaf0f4;
+  --banner-edge: #d7e1e8;
+}
 .tool-banner-logo { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 22px; height: 22px; border-radius: 6px; color: var(--banner-ink); background: var(--banner-well); box-shadow: inset 0 0 0 1px var(--banner-edge); }
-.tool-banner-logo svg { display: block; }
-.tool-banner-logo .timer-tool-icon, .tool-banner-logo .mailbox-tool-icon, .tool-banner-logo .memory-search-icon,
-.tool-banner-logo .memory-tool-icon, .tool-banner-logo .self-tool-icon, .tool-banner-logo .memo-tool-icon,
-.tool-banner-logo .compress-tool-icon, .tool-banner-logo .task-finished-tool-icon { color: inherit; }
-.tool-banner-title { font-weight: 550; color: var(--banner-ink); white-space: nowrap; }
-.tool-banner-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8a97a3; font-size: 11px; }
+.tool-banner-logo svg { display: block; width: 14px; height: 14px; color: var(--banner-ink); }
+.tool-banner-title { flex: none; font-weight: 700; color: var(--banner-ink); white-space: nowrap; }
+.tool-banner-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8a97a3; font-size: .92em; font-weight: 400; }
 
-/* Family palette, dark mode: wells sit slightly below the row surface; the icon
-   ink is a desaturated tint of the family hue, never a saturated accent. */
-.tool-banner-blue   { --banner-ink: #8fc9bd; --banner-well: #16282a; --banner-edge: #24403f66; }
-.tool-banner-violet { --banner-ink: #b3a6d6; --banner-well: #221f31; --banner-edge: #3a335566; }
-.tool-banner-teal   { --banner-ink: #86c3b8; --banner-well: #14292a; --banner-edge: #22403f66; }
-.tool-banner-amber  { --banner-ink: #cfae7c; --banner-well: #2a2419; --banner-edge: #453a2466; }
-.tool-banner-slate  { --banner-ink: #9fb0ba; --banner-well: #1b2429; --banner-edge: #2f3c4466; }
-.tool-banner-rose   { --banner-ink: #cf9fa6; --banner-well: #291c20; --banner-edge: #45303666; }
-/* Light mode: pale family-tinted wells with darker, desaturated icon ink. */
 :root[data-theme="light"] .tool-banner-label { color: #5b6b78; }
-:root[data-theme="light"] .tool-banner-blue   { --banner-ink: #2b6b5f; --banner-well: #e3efec; --banner-edge: #c9ddd8; }
-:root[data-theme="light"] .tool-banner-violet { --banner-ink: #5b4b86; --banner-well: #ebe8f3; --banner-edge: #d8d2e8; }
-:root[data-theme="light"] .tool-banner-teal   { --banner-ink: #24685e; --banner-well: #e1efec; --banner-edge: #c6ddd8; }
-:root[data-theme="light"] .tool-banner-amber  { --banner-ink: #7a5a1f; --banner-well: #f2ebdc; --banner-edge: #e2d5bb; }
-:root[data-theme="light"] .tool-banner-slate  { --banner-ink: #46586a; --banner-well: #e7edf1; --banner-edge: #d2dde4; }
-:root[data-theme="light"] .tool-banner-rose   { --banner-ink: #8a3f4b; --banner-well: #f3e6e8; --banner-edge: #e4cfd3; }
-
-.tool-banner-details { display: grid; gap: 6px; padding: 4px 0 2px 30px; }
-.tool-banner-summary { color: #aaa; font-size: 12px; }
+.tool-activity summary:has(> .tool-banner) { display: flex; align-items: center; }
+.tool-activity summary > .tool-banner + .tool-activity-timing { flex: none; margin-left: auto; }
+.tool-banner-details { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 4px 0 2px 30px; }
+.tool-banner-summary { overflow-wrap: anywhere; white-space: pre-wrap; color: #aaa; font-size: 12px; }
 :root[data-theme="light"] .tool-banner-summary { color: #4c4c4c; }
 .tool-banner-params-title { color: #747474; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 2px; }
 .tool-banner-params-json { margin: 0; padding: 8px 10px; border-radius: 7px; background: #0d141b; color: #e6edf3; font: 11px/1.5 "SFMono-Regular", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 280px; overflow: auto; }

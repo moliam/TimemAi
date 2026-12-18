@@ -484,11 +484,9 @@ export type BuiltInToolBannerKind =
 
 export type BuiltInToolBanner = {
   kind: BuiltInToolBannerKind;
-  /** Logo color family; the stylesheet maps each family to a theme-aware hue. */
-  tone: "blue" | "violet" | "teal" | "amber" | "slate" | "rose";
   /** Catalog key for the headline; resolved by the component, not here. */
   titleKey: StringKey;
-  /** Short argument-derived label (timer name, mailbox recipient, search query). */
+  /** User-facing content from validated, redacted input; never a raw argument dump. */
   label?: string;
 };
 
@@ -516,36 +514,40 @@ export function builtInToolBanner(
   };
   if (p.timer) {
     return p.timer.kind === "delete"
-      ? { kind: "timer_delete", tone: "blue", titleKey: "tools.bannerTimerDelete", label: p.timer.name }
-      : { kind: "timer_new", tone: "blue", titleKey: "tools.bannerTimerNew", label: p.timer.name };
+      ? { kind: "timer_delete", titleKey: "tools.bannerTimerDelete", label: p.timer.name }
+      : { kind: "timer_new", titleKey: "tools.bannerTimerNew", label: p.timer.name };
   }
   if (p.memo) {
     const titleKey = p.memo.kind === "delete" ? "tools.bannerMemoDelete"
       : p.memo.kind === "create" ? "tools.bannerMemoCreate" : "tools.bannerMemoUpdate";
-    return { kind: p.memo.kind === "delete" ? "memo_delete" : p.memo.kind === "create" ? "memo_create" : "memo_update", tone: "violet", titleKey };
+    if (p.memo.kind === "delete") return { kind: "memo_delete", titleKey };
+    return { kind: p.memo.kind === "create" ? "memo_create" : "memo_update", titleKey, label: p.memo.text.trim() };
   }
   if (p.mailbox) {
     const mailbox = p.mailbox;
-    if (mailbox.kind === "send") return { kind: "mail_send", tone: "teal", titleKey: "tools.bannerMailSend", label: mailbox.to };
-    if (mailbox.kind === "read") return { kind: "mail_read", tone: "teal", titleKey: "tools.bannerMailRead" };
-    if (mailbox.kind === "search") return { kind: "mail_search", tone: "teal", titleKey: "tools.bannerMailSearch", label: mailbox.query };
-    return { kind: "mail_list", tone: "teal", titleKey: "tools.bannerMailList" };
+    if (mailbox.kind === "send") return { kind: "mail_send", titleKey: "tools.bannerMailSend", label: mailbox.to };
+    if (mailbox.kind === "read") return { kind: "mail_read", titleKey: "tools.bannerMailRead" };
+    if (mailbox.kind === "search") return { kind: "mail_search", titleKey: "tools.bannerMailSearch", label: mailbox.query };
+    return { kind: "mail_list", titleKey: "tools.bannerMailList" };
   }
   if (action === "memmgr") {
-    if (p.memory_search) return { kind: "memory_search", tone: "amber", titleKey: "tools.bannerMemorySearch" };
+    if (p.memory_search) return {
+      kind: "memory_search", titleKey: "tools.bannerMemorySearch",
+      label: p.memory_search.kind === "search" ? p.memory_search.query.trim() : undefined,
+    };
     if (!record(input)) return;
     const op = input.op;
-    if (op === "read") return { kind: "memory_read", tone: "amber", titleKey: "tools.bannerMemoryRead" };
-    if (op === "schema") return { kind: "memory_read", tone: "amber", titleKey: "tools.bannerMemorySchema" };
+    if (op === "read") return { kind: "memory_read", titleKey: "tools.bannerMemoryRead" };
+    if (op === "schema") return { kind: "memory_read", titleKey: "tools.bannerMemorySchema" };
     if (op === "insert" || op === "upsert" || op === "update" || op === "write" || op === "delete")
-      return { kind: "memory_write", tone: "amber", titleKey: "tools.bannerMemoryWrite" };
+      return { kind: "memory_write", titleKey: "tools.bannerMemoryWrite" };
     return;
   }
   if (action === "context_compress")
-    return { kind: "compress", tone: "slate", titleKey: "tools.bannerCompress" };
+    return { kind: "compress", titleKey: "tools.bannerCompress" };
   if (p.self_tool)
-    return { kind: "self_tool", tone: "slate", titleKey: "tools.bannerSelfTool" };
+    return { kind: "self_tool", titleKey: "tools.bannerSelfTool" };
   if (action === "task_finished")
-    return { kind: "task_finished", tone: "rose", titleKey: "tools.bannerTaskFinished" };
+    return { kind: "task_finished", titleKey: "tools.bannerTaskFinished" };
   return;
 }

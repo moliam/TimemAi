@@ -30,6 +30,7 @@ import {
   clearDecisionsForSession,
   clearDecisionsForWorker,
   coalesceActionLifecycle,
+  isMemoBannerEcho,
   completedModelEventsByRound,
   compareTurnTimelineItems,
   isTimerEntryText,
@@ -489,6 +490,29 @@ describe("web topic view model", () => {
     expect(
       activityFromTopic(restored.payload as unknown as CoreTopicEvent),
     ).toBeNull();
+  });
+
+  it("folds only a matching memo echo; never hides guards, failures or standalone notices", () => {
+    const row = (event: CoreTopicEvent) => ({
+      event: { event_id: event.topic.name, source: "core_topic", created_at_ms: 1, payload: { ...event } },
+      activity: activityFromTopic(event),
+    });
+    const action = (op: string, status = "completed") => row(topic("core.action", {
+      action: "memo", status, input: op === "delete" ? { op } : { op, text: "  检查配置  " },
+    }));
+    const notice = (op: string, text: string | null, worker_id?: string) =>
+      row({ ...topic("core.memo", { op, text }), worker_id });
+    const updated = notice("updated", "检查配置");
+    const change = action("update");
+    expect(isMemoBannerEcho(change, updated)).toBe(true);
+    expect(isMemoBannerEcho(action("create", "running"), notice("created", "检查配置"))).toBe(true);
+    expect(isMemoBannerEcho(action("delete"), notice("deleted", null))).toBe(true);
+    expect(isMemoBannerEcho(undefined, updated)).toBe(false);
+    expect(isMemoBannerEcho(action("update", "failed"), updated)).toBe(false);
+    expect(isMemoBannerEcho(change, notice("updated", "不同的内容"))).toBe(false);
+    expect(isMemoBannerEcho(change, notice("updated", "检查配置", "other"))).toBe(false);
+    expect(isMemoBannerEcho(change, notice("stops_finish", "检查配置"))).toBe(false);
+    expect(isMemoBannerEcho(action("delete"), notice("force_deleted", null))).toBe(false);
   });
 
   it("maps core.memo lifecycle ops to memo notice activities", () => {

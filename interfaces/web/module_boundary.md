@@ -171,8 +171,13 @@ third-party inputs. `readfile` uses `SquareText` with path and selector-aware
 line/byte/match summaries; historical `max_bytes` is validated only as a legacy
 input field and omitted from the primary summary while remaining in expanded
 redacted details. `memmgr` search/SQL uses `DatabaseSearch`, while its
-other operations use `Database`; `self_tool` uses `Info` with a schema-validated
-action summary. A recognized structured summary replaces raw parameters only in
+other operations use `Database`; `self_tool` uses `Eye` with a schema-validated
+action summary. Built-in banners share one muted palette per theme. The icon,
+bold operation and smaller regular text (e.g. memo text or search terms, not
+SQL or mail bodies) form one line. Bytes belong in the disclosure, not the
+banner. The presentation may omit a duplicate matching `core.memo` notice
+beside a memo action in the same scope. Keep standalone notices, forced
+removals and blocked finishes. Never infer or change the active memo here. A recognized structured summary replaces raw parameters only in
 the primary chat row: the expandable disclosure retains the complete redacted
 argument detail supplied by the Host projection. These are Interface affordances
 only and must not reinterpret action status, success, persistence or capability
@@ -193,20 +198,6 @@ model waiting keeps its existing star identity. System notices use their own hal
 contract. An in-progress context-compression notice is one concise status line
 (“Conversation compressing...” / “对话压缩中...”), without a duplicate category
 title and detail; completed notices retain their compression metrics.
-Built-in system-tool banners (`src/tool_banner.tsx`, identity in
-`builtInToolBanner`): timer, memo, mailbox, memmgr, context_compress, self_tool
-and task_finished actions render a muted logo tile (a dark low-saturation well in
-dark mode and a pale tint in light mode, with the icon carrying a desaturated
-family hue that follows the page's teal-ink palette rather than saturated
-accents) plus a localized headline that never embeds
-argument values; only a short label such as a timer name or mail recipient may
-follow. The banner is the disclosure target: expanding it shows the structured
-human summary and the complete redacted `tool_input` as JSON. Banner rows are
-standalone status lines in both the live stream and archived frames and are
-never absorbed into the foldable "tools xN" runs (`activity_groups.ts` and the
-stream grouping key on `Activity.banner`). Inputs that fail the validated shape
-yield no banner and keep the generic redacted argument string. Expansion is a
-pure UI transient state and must not be mistaken for action status.
 
 Browser acceptance startup evidence lives in `tests/browser/browser-startup.mjs`,
 not the application bundle. It preserves the 30-second startup gate and records

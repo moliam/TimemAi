@@ -166,7 +166,7 @@ describe("tool activity grouping", () => {
  // compression banners follow the same rule so "tools xN" never hides them.
  const banner = (tool_name: string, kind: string): Activity => ({
  ...activity(tool_name, "completed"),
- banner: { kind, tone: "blue", titleKey: "tools.bannerTimerNew" },
+ banner: { kind, titleKey: "tools.bannerTimerNew" },
  });
  const runs = summarizeConsecutiveToolActivities([
  activity("run_bash", "completed"),

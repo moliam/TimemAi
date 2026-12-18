@@ -2976,27 +2976,24 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
       const detail = command ? "" : formatToolArguments(input);
       // Built-in system tools (timer, memo, mailbox, memory, compression) keep
       // their structured redacted input for the banner parameter disclosure.
-      const banner = builtInToolBanner(action, redactedInput, {
+      const presentations = {
         timer: timerPresentation(action, redactedInput),
         mailbox: mailboxPresentation(action, redactedInput),
         memory_search: memorySearchPresentation(action, redactedInput),
         self_tool: selfToolPresentation(action, redactedInput),
         memo: memoPresentation(action, redactedInput),
-      });
+      };
+      const banner = builtInToolBanner(action, redactedInput, presentations);
       return {
         id: clientId(),
         sessionId: event.session_id,
         tone: "action",
         title: `${toolActivityDisplayName(action, toolMode)} · ${statusText}`,
         tool_name: action,
-        memory_search: memorySearchPresentation(action, redactedInput),
-        self_tool: selfToolPresentation(action, redactedInput),
+        ...presentations,
         readfile: readFilePresentation(action, redactedInput),
         run_bash_edit: runBashEditPresentation(action, redactedInput),
         edits: fileEditsPresentation(payload.edits),
-        timer: timerPresentation(action, redactedInput),
-        mailbox: mailboxPresentation(action, redactedInput),
-        memo: memoPresentation(action, redactedInput),
         tool_status: status,
         tool_mode: toolMode,
         elapsed_ms:
@@ -3154,13 +3151,33 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
         tone: "notice",
         kind: "memo_notice",
         title: `memo ${op}`,
-        detail: op === "deleted" ? "" : label(payload.text),
+        detail: op === "deleted" ? "" : redactSensitiveDisplayText(label(payload.text)),
         createdAt: Date.now(),
       };
     }
     default:
       return null;
   }
+}
+
+// core.memo reports the actual transition (a requested create can update an
+// existing memo). Fold only the matching display copy, never state or guards.
+// A truncated history with no banner must still show its standalone notice.
+type TimelineActivity = { event: WebTurnEvent; activity: Activity | null };
+export function isMemoBannerEcho(previous: TimelineActivity | undefined, item: TimelineActivity) {
+  if (item.activity?.kind !== "memo_notice" || item.event.source !== "core_topic") return false;
+  const action = previous?.activity;
+  if (!action?.memo || !action.banner || previous?.event.source !== "core_topic" ||
+      (action.tool_status !== "completed" && action.tool_status !== "running")) return false;
+  const source = previous.event.payload as unknown as CoreTopicEvent;
+  const notice = item.event.payload as unknown as CoreTopicEvent;
+  if (source.topic.name !== "core.action" || notice.topic.name !== "core.memo" ||
+      source.session_id !== notice.session_id || source.context_id !== notice.context_id ||
+      source.worker_id !== notice.worker_id) return false;
+  const { op, text } = notice.payload;
+  if (action.memo.kind === "delete") return op === "deleted" && text == null;
+  return (op === "created" || op === "updated") && typeof text === "string" &&
+    action.memo.text.trim() === item.activity.detail?.trim();
 }
 
 /**

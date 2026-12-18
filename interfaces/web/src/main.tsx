@@ -234,6 +234,7 @@ import {
   boundSessionHistory,
   clearDecisionsForWorker,
   coalesceActionLifecycle,
+  isMemoBannerEcho,
   compareTurnTimelineItems,
   compareTurnStreamItems,
   completionStopReasonText,
@@ -13850,7 +13851,7 @@ const TurnInteraction = memo(function TurnInteraction({
           event,
           activity: activity ? { ...activity, timelineSeq: event.timeline_seq, execution_order: event.execution_order, settled_order: event.settled_order } : activity,
         })),
-      ),
+      ).filter((item, index, items) => !isMemoBannerEcho(items[index - 1], item)),
     [lifecycleEvents, sessionId],
   );
   // The host folds this summary from the full turn history and ships it on the
@@ -15060,7 +15061,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
   // 用户反馈：run_bash 编辑行的标题曾只显示文件路径（与下方修改行重复），
   // 看起来像「没有标题」。命令文本存在时优先作为横幅标题。
   const invocationPreview = !structuredInvocation || !!activity.run_bash_edit ? toolInvocationPreview(activity) : undefined;
-  const detail = activity.detail?.trim();
+  const detail = activity.banner ? undefined : activity.detail?.trim();
   const [liveElapsedMs, setLiveElapsedMs] = useState(() =>
     Math.max(0, Date.now() - activity.createdAt),
   );
@@ -15106,7 +15107,8 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
   }, []);
   const open = expanded || interactionHeld;
   const editsAutoOpen = hasEdits && !manuallyToggled;
-  const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length || !!activity.tool_input;
+  const { size, detailSize } = toolResultSizes(activity);
+  const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length || !!activity.tool_input || !!detailSize;
   // 用户反馈：选中 diff / 输出里的文字时，不要顺带展开命令（会导致页面跳动）。
   const { onPointerDown: trackSelectionGesture, ignoreToggle } = useSelectionGestureGuard();
   const toggle = (event?: { clientX: number; clientY: number }) => {
@@ -15159,15 +15161,12 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
         {((running
           ? liveElapsedMs
           : activity.elapsed_ms) !== undefined ||
-          activity.tool_output_bytes !== undefined) && (() => {
+          size !== undefined) && (() => {
           const elapsed = running
             ? formatLiveElapsed(liveElapsedMs)
             : activity.elapsed_ms !== undefined
               ? formatToolElapsed(activity.elapsed_ms!)
               : undefined;
-          const size = activity.tool_output_bytes !== undefined
-            ? formatResultBytes(activity.tool_output_bytes)
-            : undefined;
           return (
             <span className="stream-tool-meta">
               {size !== undefined && (
@@ -15217,7 +15216,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
           )}
           {activity.edits?.length ? <FileEditsPanel edits={activity.edits} /> : null}
           {!editsAutoOpen && detail && <div className="stream-tool-detail">{detail}</div>}
-          {activity.banner && <ToolBannerDetails activity={activity} />}
+          {open && activity.banner && <ToolBannerDetails activity={activity} size={detailSize} />}
         </div>
       </div>
       {previewVisible && (
@@ -16957,11 +16956,12 @@ function ToolActivity({ activity }: { activity: Activity }) {
   const structuredInvocation = !!activity.banner || !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
   // 同流式行：run_bash 编辑行优先用命令文本作标题（路径仅在无命令文本时回退）。
   const invocationPreview = activity.tool_name === "sub_answer" || (structuredInvocation && !activity.run_bash_edit) ? undefined : toolInvocationPreview(activity);
-  const detail = activity.detail?.trim();
+  const detail = activity.banner ? undefined : activity.detail?.trim();
   const code = activity.code?.trim();
   // 折叠标题保留单行预览；展开后的命令体始终展示完整代码。
   const multilineCommand = commandHasMoreLines(activity);
-  const hasExpandableDetail = !!detail || !!code || !!activity.edits?.length || !!activity.tool_input;
+  const { size, detailSize } = toolResultSizes(activity);
+  const hasExpandableDetail = !!detail || !!code || !!activity.edits?.length || !!activity.tool_input || !!detailSize;
   const editsAutoOpen = hasEdits && !manuallyToggled;
   const collapseCommand = () => {
     // Dedicated collapse for the expanded command block: back to the
@@ -17006,7 +17006,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
       )}
       {!running && activity.edits?.length ? <FileEditsChip edits={activity.edits} /> : null}
       {(remainingWaitMs !== undefined || displayedElapsedMs !== undefined ||
-        activity.tool_output_bytes !== undefined) && (
+        size !== undefined) && (
         <span className="tool-activity-timing">
           {status === "background_running" && (
             <span className="tool-activity-background">{t("tools.statusBg")}</span>
@@ -17021,10 +17021,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
             );
           })()}
           {(displayedElapsedMs !== undefined ||
-            activity.tool_output_bytes !== undefined) && (() => {
-            const size = activity.tool_output_bytes !== undefined
-              ? formatResultBytes(activity.tool_output_bytes)
-              : undefined;
+            size !== undefined) && (() => {
             return (
               <span className="tool-activity-meta">
                 {size !== undefined && (
@@ -17115,7 +17112,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
             <pre className="stream-tool-command">{code}</pre>
           </div>
         )}
-        {activity.banner && <ToolBannerDetails activity={activity} />}
+        {open && activity.banner && <ToolBannerDetails activity={activity} size={detailSize} />}
         {activity.edits?.length ? <FileEditsPanel edits={activity.edits} /> : null}
       </div>
     </details>
@@ -20902,6 +20899,12 @@ function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.ceil(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// A built-in banner leads with the action. Only its expanded details show bytes.
+function toolResultSizes({ banner, tool_output_bytes: bytes }: Activity) {
+  const size = bytes !== undefined ? formatResultBytes(bytes) : undefined;
+  return { size: banner ? undefined : size, detailSize: banner ? size : undefined };
 }
 
 // Compact size form for pipe-delimited tool row metadata ("| 4KB | 1.2s");

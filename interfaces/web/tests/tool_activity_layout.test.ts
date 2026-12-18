@@ -266,7 +266,7 @@ it("shows generic tool arguments as a collapsed preview or expanded detail, neve
   expect(stream).toContain("const invocationPreview = !structuredInvocation || !!activity.run_bash_edit ? toolInvocationPreview(activity) : undefined;");
   // Built-in tool banners disclose their redacted parameters even when the
   // action carries no command, detail or edits.
-  expect(stream).toContain("const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length || !!activity.tool_input;");
+  expect(stream).toContain("const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length || !!activity.tool_input || !!detailSize;");
   // Edits auto-open is the documented exception: preview stays visible while
   // the fold shows only the diff panel, never the command detail.
   expect(stream).toContain("(!open || editsAutoOpen) && invocationPreview ? <span");

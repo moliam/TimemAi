@@ -437,19 +437,19 @@ describe("readable timer lifecycle presentation", () => {
 });
 
 describe("built-in tool banners", () => {
-  it("maps validated structured inputs to a banner identity without argument values", () => {
+  it("maps validated inputs to an operation and selected readable content", () => {
     expect(builtInToolBanner("timer_after", { prompt: "重绑接入点", delay_ms: 60000, name: "gpt63-rebind-check" }))
-      .toEqual({ kind: "timer_new", tone: "blue", titleKey: "tools.bannerTimerNew", label: "gpt63-rebind-check" });
+      .toEqual({ kind: "timer_new", titleKey: "tools.bannerTimerNew", label: "gpt63-rebind-check" });
     expect(builtInToolBanner("timer_cancel", { name: "old" })).toMatchObject({ kind: "timer_delete", label: "old" });
-    expect(builtInToolBanner("memo", { op: "create", text: "秘密计划" })).toEqual({ kind: "memo_create", tone: "violet", titleKey: "tools.bannerMemoCreate" });
+    expect(builtInToolBanner("memo", { op: "create", text: "秘密计划" })).toEqual({ kind: "memo_create", titleKey: "tools.bannerMemoCreate", label: "秘密计划" });
     expect(builtInToolBanner("memo", { op: "delete" })).toMatchObject({ kind: "memo_delete" });
-    expect(builtInToolBanner("mailbox", { to: "id_abc", msg: "正文不得出现在标题" })).toEqual({ kind: "mail_send", tone: "teal", titleKey: "tools.bannerMailSend", label: "id_abc" });
+    expect(builtInToolBanner("mailbox", { to: "id_abc", msg: "正文不得出现在标题" })).toEqual({ kind: "mail_send", titleKey: "tools.bannerMailSend", label: "id_abc" });
     expect(builtInToolBanner("mailbox", { action: "list" })).toMatchObject({ kind: "mail_list" });
     // memmgr SQL is a memory search by the existing DatabaseSearch identity.
     expect(builtInToolBanner("memmgr", { type: "durable", op: "sql", sql: "SELECT 1" })).toMatchObject({ kind: "memory_search", titleKey: "tools.bannerMemorySearch" });
     expect(builtInToolBanner("memmgr", { type: "raw_chat", op: "search", search_text: "kw" })).toMatchObject({ kind: "memory_search", titleKey: "tools.bannerMemorySearch" });
     expect(builtInToolBanner("memmgr", { type: "scratch", op: "write", content: "x", kind: "notes", label: "l" })).toMatchObject({ kind: "memory_write" });
-    expect(builtInToolBanner("context_compress", { summary: "s" })).toEqual({ kind: "compress", tone: "slate", titleKey: "tools.bannerCompress" });
+    expect(builtInToolBanner("context_compress", { summary: "s" })).toEqual({ kind: "compress", titleKey: "tools.bannerCompress" });
     expect(builtInToolBanner("self_tool", { type: "params" })).toMatchObject({ kind: "self_tool" });
     expect(builtInToolBanner("task_finished", { summary: "done" })).toMatchObject({ kind: "task_finished" });
   });
@@ -469,30 +469,43 @@ describe("built-in tool banners", () => {
     expect(builtInToolBanner("memmgr", { type: "unknown", op: "search" })).toBeUndefined();
   });
 
+  it("shows search words, never the SQL or a secret in banner labels", () => {
+    const label = (input: Record<string, unknown>) => activityFromTopic({
+      session_id: "s", topic: { name: "core.action" },
+      payload: { action: "memmgr", status: "completed", input },
+    } as CoreTopicEvent)?.banner?.label;
+    expect(label({ type: "raw_chat", op: "search", search_text: "部署步骤" })).toBe("部署步骤");
+    expect(label({ type: "scratch", op: "search", search_text: "note password=private-value" })).toBe("note password=****");
+    expect(label({ type: "durable", op: "sql", sql: "SELECT 1" })).toBeUndefined();
+    expect(label({ type: "scratch", op: "search", search_text: "" })).toBeFalsy();
+  });
+
   it("renders memo presentation from validated input", () => {
     expect(memoPresentation("memo", { op: "update", text: "新目标" })).toEqual({ kind: "update", text: "新目标" });
     expect(memoPresentation("memo", { op: "create", text: "" })).toBeUndefined();
     expect(memoPresentation("memo", { op: "delete", text: "x" })).toBeUndefined();
   });
 
-  it("renders the banner face without parameters and the disclosure with redacted input", () => {
-    const banner = builtInToolBanner("memo", { op: "create", text: "隐藏的备忘正文" })!;
+  it("shows readable memo text, keeping result size and raw parameters in details", () => {
+    const banner = builtInToolBanner("memo", { op: "create", text: "核对收件箱" })!;
     const face = renderToStaticMarkup(<ToolBanner banner={banner} />);
     expect(face).toContain("tool-banner-logo");
-    expect(face).toContain("tool-banner-violet");
+    expect(face).toContain("tool-banner-title");
     expect(face).toContain("lucide-clipboard-check");
-    expect(face).not.toContain("隐藏的备忘正文");
+    expect(face).toContain("核对收件箱");
+    expect(face).not.toContain("172B");
     expect(face).not.toContain("op=");
     const activity = activityFromTopic({
       session_id: "s",
       topic: { name: "core.action" },
-      payload: { action: "memo", status: "completed", input: { op: "create", text: "隐藏的备忘正文" } },
+      payload: { action: "memo", status: "completed", input: { op: "create", text: "核对收件箱" } },
     } as CoreTopicEvent)!;
     expect(activity.banner).toMatchObject({ kind: "memo_create" });
-    expect(activity.tool_input).toEqual({ op: "create", text: "隐藏的备忘正文" });
-    const details = renderToStaticMarkup(<ToolBannerDetails activity={activity} />);
+    expect(activity.tool_input).toEqual({ op: "create", text: "核对收件箱" });
+    const details = renderToStaticMarkup(<ToolBannerDetails activity={activity} size="172B" />);
+    expect(details).toContain("172B");
     expect(details).toContain("tool-banner-params-json");
-    expect(details).toContain("隐藏的备忘正文");
+    expect(details).toContain("核对收件箱");
     expect(details).not.toContain("op=&quot;");
   });
 
