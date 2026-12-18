@@ -108,6 +108,11 @@ The product Web host is split by internal responsibility under `src/server/`:
   changes Session state and the per-MEM Web instance lease under one epoch
   barrier, resets the bounded process-local dedup cache, and prevents old
   accepted work from executing in the new space.
+- Restart progress and partial snapshots keep the first timeline available.
+  Background rows can defer turns with `turns_omitted`, preserving messages,
+  activity hints and the direct `session_turns_load` path. The final Hello
+  reinstates the normal working-first/LRU budget. Fold the complete history
+  into turn evidence before selecting and projecting the bounded event tail.
 - Per-session browser upload storage and attachment metadata. Uploaded bytes
   remain host-local; the host only contributes their paths as session context.
 - Atomic, single-use persistence of Core-owned dynamic prompt-context snapshots

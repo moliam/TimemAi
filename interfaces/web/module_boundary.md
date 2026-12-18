@@ -80,6 +80,9 @@ It may contain:
   stall Host snapshots or paged replies; memoized turn
   subtrees; and browser layout/paint containment for completed offscreen turns.
   These presentation optimizations must not drop or reorder semantic events.
+  A restoring Hello is a preview: defer automatic process hydration until the
+  stable baseline, never an explicit expansion. Only a transition into the
+  folded state may reserve scroll space, not an already folded initial mount.
 - Portaled final-answer outline geometry coalesces resize invalidations by frame
   with a cancellable pending-only timer fallback. A collapsed sibling must not
   leave an old absolute outline position extending the scrollable area when
@@ -171,8 +174,10 @@ third-party inputs. `readfile` uses `SquareText` with path and selector-aware
 line/byte/match summaries; historical `max_bytes` is validated only as a legacy
 input field and omitted from the primary summary while remaining in expanded
 redacted details. `memmgr` search/SQL uses `DatabaseSearch`, while its
-other operations use `Database`; `self_tool` uses `Eye` with a schema-validated
-action summary. Built-in banners share one muted palette per theme. The icon,
+other operations use `Database`; `self_tool` queries use `Eye` with the query
+scope. A validated `cwd` with `new_path` uses `FolderInput` and an inline
+change-directory summary. The path is the requested target, never proof of a
+successful change. Built-in banners share one muted palette per theme. The icon,
 bold operation and smaller regular text (e.g. memo text or search terms, not
 SQL or mail bodies) form one line. Bytes belong in the disclosure, not the
 banner. The presentation may omit a duplicate matching `core.memo` notice

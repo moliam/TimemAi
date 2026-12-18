@@ -342,7 +342,7 @@ fn worker_role_snapshots_survive_raw_history_reconstruction() {
             .history_path_for_session("session_a"),
     )
     .unwrap();
-    let restored = restored_turns_from_history_records(&records);
+    let restored = restored_turns_from_history_records(records);
     let restored_entry = restored
         .iter()
         .find(|candidate| candidate.turn_id == turn.turn_id)
@@ -516,7 +516,7 @@ fn ledger_turn_edits_rows_replace_the_heuristic_fold() {
     });
     let rows = action_event_turn_edits(&payload).unwrap();
     assert!(rows.is_empty());
-    state.observe_net(&rows);
+    state.observe_net(rows);
     let summary = state.summary_if_any().unwrap();
     assert!(summary.edits.is_empty());
 
@@ -555,7 +555,7 @@ fn ledger_turn_edits_rows_carry_net_ops_with_kind_tags() {
         },
     });
     let rows = action_event_turn_edits(&payload).unwrap();
-    let summary = web_turn_file_changes_from_rows(&rows);
+    let summary = web_turn_file_changes_from_rows(rows);
     assert_eq!(summary.edits.len(), 2);
     assert_eq!(summary.edits[0].op, "modified");
     assert_eq!(summary.edits[1].op, "deleted");
@@ -669,7 +669,7 @@ fn final_model_response_turn_edits_ship_the_net_diff_once() {
         }]},
     });
     let rows = action_event_turn_edits(&payload).unwrap();
-    state.observe_net(&rows);
+    state.observe_net(rows);
     let summary = state.summary_if_any().unwrap();
     assert_eq!(
         summary.edits[0].diff.as_deref(),
@@ -716,7 +716,7 @@ fn snapshot_trimming_keeps_the_turn_file_change_summary() {
     events.extend((5..60).map(|index| action_event(index, None)));
     let mut state = TurnFileChangeAccumulator::default();
     for event in &events {
-        state.observe(&action_event_edits(&event.payload));
+        state.observe(action_event_edits(&event.payload));
     }
     let turn = WebTurn {
         preview: None,
@@ -864,6 +864,12 @@ fn snapshot_transport_trim_keeps_duplicated_ledger_and_huge_diffs_out_of_hello()
     assert!(!memory_edits[0].truncated);
 }
 
+fn slim_restored_turn_for_snapshot(turn: &WebTurn) -> WebTurn {
+    let mut projected = turn.clone();
+    slim_terminal_events(&mut projected);
+    projected
+}
+
 #[test]
 fn diagram_preview_restores_only_confirmed_images_through_bounded_history_and_snapshot() {
     let id = "svg_0123456789abcdef0123456789abcdef";
@@ -899,7 +905,7 @@ fn diagram_preview_restores_only_confirmed_images_through_bounded_history_and_sn
         delivery_state: None,
         content: format!("```timem-svg\n{id}\n```"),
     });
-    let restored = restored_turns_from_history_records(&records);
+    let restored = restored_turns_from_history_records(records);
     let snapshot = slim_restored_turn_for_snapshot(&restored[0]);
     assert_eq!(snapshot.events.len(), RESTORED_TURN_EVENT_LIMIT);
     assert_eq!(
@@ -987,7 +993,7 @@ fn restored_long_turns_keep_every_file_in_the_turn_summary() {
     // 长轮次：再堆 90 条不带修改的事件，事件窗口只剩最新的 40 条。
     records.extend((7..97).map(|index| event_record(index, None)));
 
-    let turns = restored_turns_from_history_records(&records);
+    let turns = restored_turns_from_history_records(records);
 
     assert_eq!(turns[0].events.len(), 40, "event window stays bounded");
     let summary = turns[0]
@@ -1022,6 +1028,37 @@ fn restored_long_turns_keep_every_file_in_the_turn_summary() {
     assert_eq!(binary.skip_reason.as_deref(), Some("binary"));
     assert_eq!(binary.size_bytes, Some(4096));
     assert!(binary.diff.is_none(), "non-text edits keep no diff");
+}
+
+#[test]
+fn restored_directory_banner_keeps_only_bounded_self_tool_inputs() {
+    let preview = |action: &str, input: Value| {
+        let raw = json!({
+            "topic": { "name": CORE_TOPIC_ACTION },
+            "payload": { "action": action, "input": input, "tool_output_preview": "large output" },
+        });
+        let compact =
+            slim_restored_action_event(truncate_restored_event_value(raw.clone(), 0), &raw);
+        let second =
+            slim_restored_action_event(truncate_restored_event_value(compact.clone(), 0), &compact);
+        assert_eq!(second, compact, "restoring then snapshotting is stable");
+        assert!(compact["payload"].get("tool_output_preview").is_none());
+        compact["payload"].get("input").cloned()
+    };
+    for input in [
+        json!({"type":"params"}),
+        json!({"type":"cwd"}),
+        json!({"type":"cwd","new_path":"/work/project"}),
+    ] {
+        assert_eq!(preview("self_tool", input.clone()), Some(input));
+    }
+    assert!(preview(
+        "self_tool",
+        json!({"type":"cwd","new_path":"x".repeat(300)})
+    )
+    .is_none());
+    assert!(preview("self_tool", json!({"type":"cwd","extra":"private"})).is_none());
+    assert!(preview("vendor.self_tool", json!({"type":"cwd"})).is_none());
 }
 
 #[test]
@@ -1088,7 +1125,7 @@ fn restored_action_events_keep_the_file_edit_evidence() {
         },
     ];
 
-    let turns = restored_turns_from_history_records(&records);
+    let turns = restored_turns_from_history_records(records);
     let entries = turns[0]
         .events
         .iter()
@@ -7270,7 +7307,7 @@ fn restored_web_turns_follow_history_time_not_turn_id_lexical_order() {
         },
     ];
 
-    let turns = restored_turns_from_history_records(&records);
+    let turns = restored_turns_from_history_records(records);
     assert_eq!(
         turns
             .iter()
@@ -7309,7 +7346,7 @@ fn restored_web_turns_recover_terminal_completion_without_an_assistant_message()
         },
     ];
 
-    let turns = restored_turns_from_history_records(&records);
+    let turns = restored_turns_from_history_records(records);
 
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].state, "completed");
@@ -7379,7 +7416,7 @@ fn restored_web_turns_preserve_user_entry_kinds() {
         },
     ];
 
-    let turns = restored_turns_from_history_records(&records);
+    let turns = restored_turns_from_history_records(records);
     assert_eq!(
         turns[0]
             .user_entries
@@ -10389,7 +10426,7 @@ fn session_turns_load_delivers_turns_directly_with_or_without_command_id() {
             content: "older task".to_string(),
         },
     ];
-    let turns = restored_turns_from_history_records(&records);
+    let turns = restored_turns_from_history_records(records);
     assert_eq!(turns.len(), 2);
     // Simulate a snapshot-omitted session: turns live in the Host, the client
     // only holds the `turns_omitted` marker and must fetch them on selection.
@@ -20552,7 +20589,7 @@ fn task_finished_outcome_persists_assistant_history_and_turn_final_answer() {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str::<ChatHistoryRecord>(line).unwrap())
         .collect::<Vec<_>>();
-    let restored = restored_turns_from_history_records(&records);
+    let restored = restored_turns_from_history_records(records);
     let restored_turn = restored
         .iter()
         .find(|turn| turn.final_answer.is_some())
@@ -20736,6 +20773,20 @@ async fn background_restore_publishes_sessions_newest_first() {
         let mut stored = store.load_session(&session_id).unwrap().unwrap();
         stored.updated_at_ms = 1_000 + index as i64;
         store.upsert_session(&stored).unwrap();
+        store
+            .append_history_record(
+                &session_id,
+                &ChatHistoryRecord::Message {
+                    role: ChatHistoryRole::User,
+                    turn_id: format!("turn_{index}"),
+                    created_at_ms: 1_000 + index as i64,
+                    kind: Some("task".into()),
+                    command_id: None,
+                    delivery_state: None,
+                    content: format!("task {index}"),
+                },
+            )
+            .unwrap();
     }
     state.sessions.lock().unwrap().clear();
 
@@ -20743,6 +20794,9 @@ async fn background_restore_publishes_sessions_newest_first() {
     restarted.sessions.lock().unwrap().clear();
     restarted.template = Arc::new(template);
     set_test_mem(&restarted, data_dir, space);
+    restarted
+        .session_restore_in_progress
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut receiver = restarted.events.subscribe();
 
     let restored = restore_stored_sessions(&restarted).unwrap();
@@ -20750,10 +20804,25 @@ async fn background_restore_publishes_sessions_newest_first() {
 
     // Each restored session must have been published progressively; the
     // newest session (updated_at_ms=1002) must arrive before the older ones.
+    let check_progress = |session: &WebSession| {
+        let index = ids.iter().position(|id| id == &session.session_id).unwrap();
+        assert_eq!(session.messages[0].text, format!("task {index}"));
+        if index == 2 {
+            assert!(!session.turns_omitted);
+            assert_eq!(session.turns[0].user_entries[0].text, "task 2");
+        } else {
+            assert!(session.turns_omitted && session.turns.is_empty());
+            assert_eq!(
+                session.omitted_turn_activity_at_ms,
+                Some(1_000 + index as u128)
+            );
+        }
+    };
     let mut published = Vec::new();
     loop {
         match receiver.try_recv() {
             Ok(WireEvent::SessionCreated { session }) => {
+                check_progress(&session);
                 published.push(session.session_id.clone());
             }
             Ok(WireEvent::SemanticEvent { event, .. })
@@ -20762,6 +20831,7 @@ async fn background_restore_publishes_sessions_newest_first() {
                 let WireEvent::SessionCreated { session } = *event else {
                     unreachable!()
                 };
+                check_progress(&session);
                 published.push(session.session_id.clone());
             }
             Ok(_) => continue,
@@ -20781,6 +20851,34 @@ async fn background_restore_publishes_sessions_newest_first() {
     let mut expected = ids.clone();
     expected.sort();
     assert_eq!(published_sorted, expected);
+
+    // A mid-restore connection and an early click see the same timeline as
+    // an existing subscriber, without waiting for the final baseline.
+    let partial = snapshot_for(&restarted, TEST_PORT);
+    assert!(partial.server.restoring);
+    assert_eq!(partial.sessions.len(), 3);
+    partial.sessions.iter().for_each(check_progress);
+    let Some(WireEvent::SessionTurns { turns, .. }) = handle_command(
+        &restarted,
+        TEST_PORT,
+        ClientCommand::SessionTurnsLoad {
+            session_id: ids[0].clone(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected direct timeline reply")
+    };
+    assert_eq!(turns[0].user_entries[0].text, "task 0");
+    restarted
+        .session_restore_in_progress
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let complete = snapshot_for(&restarted, TEST_PORT);
+    assert!(!complete.server.restoring);
+    assert_eq!(complete.sessions.len(), 3);
+    assert!(complete
+        .sessions
+        .iter()
+        .all(|s| !s.turns_omitted && s.turns.len() == 1));
 }
 
 #[test]
@@ -20898,7 +20996,7 @@ fn published_artifacts_survive_history_trimming_without_collecting_references_or
     }
     let store = current_session_store(&state).unwrap();
     let restored = restored_turns_from_history_records(
-        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
+        read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
     );
     let snapshot = slim_restored_turn_for_snapshot(
         restored.iter().find(|t| t.turn_id == turn.turn_id).unwrap(),
@@ -20999,7 +21097,7 @@ fn work_diagrams_survive_snapshot_and_restored_turn_trimming() {
         .expect("finished turn publishes its work diagrams");
     let store = current_session_store(&state).unwrap();
     let restored = restored_turns_from_history_records(
-        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
+        read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
     );
     let sessions = state.sessions.lock().unwrap();
     let live = sessions["session_a"]
@@ -21263,10 +21361,10 @@ fn restored_history_events_mark_events_slimmed_only_when_slimmed() {
     .unwrap();
     let store = current_session_store(&state).unwrap();
     let mut restored = restored_turns_from_history_records(
-        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
+        read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
     );
     restored.extend(restored_turns_from_history_records(
-        &read_all_history_records(&store.history_path_for_session("session_b")).unwrap(),
+        read_all_history_records(&store.history_path_for_session("session_b")).unwrap(),
     ));
     let long = restored
         .iter()
@@ -21316,7 +21414,7 @@ fn restored_final_response_turn_edits_do_not_mark_events_slimmed() {
     .unwrap();
     let store = current_session_store(&state).unwrap();
     let restored = restored_turns_from_history_records(
-        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
+        read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
     );
     let restored_turn = restored
         .iter()
@@ -21352,7 +21450,7 @@ fn restored_turns_report_the_pre_trim_event_count() {
     }
     let store = current_session_store(&state).unwrap();
     let restored = restored_turns_from_history_records(
-        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
+        read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
     );
     let restored_turn = restored
         .iter()
@@ -21367,6 +21465,44 @@ fn restored_turns_report_the_pre_trim_event_count() {
         restored_turn.history_event_count, 60,
         "clients need the untrimmed size to decide whether to hydrate"
     );
+}
+
+#[test]
+fn restored_history_keeps_sequence_across_trimmed_events_and_supplements() {
+    let mut records = Vec::new();
+    for index in 0..80 {
+        if index == 0 || index == 60 {
+            records.push(ChatHistoryRecord::Message {
+                role: ChatHistoryRole::User,
+                turn_id: "sequence".into(),
+                created_at_ms: 42,
+                kind: Some(if index == 0 { "task" } else { "supplement" }.into()),
+                command_id: None,
+                delivery_state: None,
+                content: format!("entry {index}"),
+            });
+        }
+        records.push(ChatHistoryRecord::Event {
+            role: ChatHistoryRole::System,
+            turn_id: "sequence".into(),
+            created_at_ms: 42,
+            kind: ChatHistoryEventKind::Progress,
+            content: String::new(),
+            extra: BTreeMap::from([("payload".into(), json!({"step":index}))]),
+        });
+    }
+    let turn = restored_turns_from_history_records(records).pop().unwrap();
+    assert!(
+        turn.events_slimmed,
+        "dropping whole events is also a lossy trim"
+    );
+    assert_eq!(turn.history_event_count, 80);
+    assert_eq!(turn.user_entries[0].timeline_seq, Some(0));
+    assert_eq!(turn.user_entries[1].timeline_seq, Some(61));
+    assert_eq!(turn.events[0].payload["step"], 40);
+    assert_eq!(turn.events[0].timeline_seq, Some(41));
+    assert_eq!(turn.events[20].timeline_seq, Some(62));
+    assert_eq!(turn.events.last().unwrap().timeline_seq, Some(81));
 }
 
 #[test]
@@ -21438,11 +21574,11 @@ fn restart_heavy_history_restores_chat_and_only_latest_consecutive_notice() {
     let page = store
         .read_history_page("session_a", None, SESSION_HISTORY_PAGE_LIMIT)
         .unwrap();
-    let turns = restored_turns_from_history_records(&page.records);
+    let messages = restored_messages_from_history_records(&page.records);
+    let turns = restored_turns_from_history_records(page.records);
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].user_entries[0].text, "legacy task");
     assert_eq!(turns[0].final_answer.as_deref(), Some("legacy answer"));
-    let messages = restored_messages_from_history_records(&page.records);
     assert_eq!(messages.len(), 3);
     assert_eq!(messages.last().unwrap().created_at_ms, 139);
     assert!(!page.has_more);
@@ -28531,7 +28667,7 @@ mod session_work_file_update_persistence_tests {
 
         // The persisted shape must round-trip through restore as a work-stream
         // notice, not as user input.
-        let restored = crate::server::restored_turns_from_history_records(&records);
+        let restored = crate::server::restored_turns_from_history_records(records);
         let restored_turn = restored
             .iter()
             .find(|turn| turn.turn_id == "turn-work-file")
@@ -28567,7 +28703,7 @@ mod session_work_file_update_persistence_tests {
             content: "Session work notes updated.".to_string(),
         }];
 
-        let turns = crate::server::restored_turns_from_history_records(&records);
+        let turns = crate::server::restored_turns_from_history_records(records);
 
         assert_eq!(turns.len(), 1);
         let turn = &turns[0];

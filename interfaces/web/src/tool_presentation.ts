@@ -256,6 +256,11 @@ export function formatTimerAt(iso: string): string {
     + `${p2(date.getHours())}:${p2(date.getMinutes())}:${p2(date.getSeconds())}`;
 }
 
+export function selfToolQueryKey(kind: Exclude<SelfToolPresentation["kind"], "change_cwd">): StringKey {
+  return kind === "path" ? "tools.inspectRuntimePaths"
+    : kind === "params" ? "tools.inspectRuntimeSettings" : "tools.inspectCurrentDirectory";
+}
+
 export function selfToolPresentation(
   action: string,
   input: unknown,
@@ -480,7 +485,7 @@ export type BuiltInToolBannerKind =
   | "memo_create" | "memo_update" | "memo_delete"
   | "mail_send" | "mail_read" | "mail_search" | "mail_list"
   | "memory_search" | "memory_read" | "memory_write"
-  | "compress" | "self_tool" | "task_finished";
+  | "compress" | "self_tool" | "change_cwd" | "task_finished";
 
 export type BuiltInToolBanner = {
   kind: BuiltInToolBannerKind;
@@ -488,6 +493,8 @@ export type BuiltInToolBanner = {
   titleKey: StringKey;
   /** User-facing content from validated, redacted input; never a raw argument dump. */
   label?: string;
+  /** Localize at render time when the summary is a category rather than a value. */
+  labelKey?: StringKey;
 };
 
 type BannerPresentations = {
@@ -515,38 +522,48 @@ export function builtInToolBanner(
   if (p.timer) {
     return p.timer.kind === "delete"
       ? { kind: "timer_delete", titleKey: "tools.bannerTimerDelete", label: p.timer.name }
-      : { kind: "timer_new", titleKey: "tools.bannerTimerNew", label: p.timer.name };
+      : { kind: "timer_new", titleKey: "tools.bannerTimerNew", label: p.timer.name ?? p.timer.prompt.trim() };
   }
   if (p.memo) {
     const titleKey = p.memo.kind === "delete" ? "tools.bannerMemoDelete"
       : p.memo.kind === "create" ? "tools.bannerMemoCreate" : "tools.bannerMemoUpdate";
-    if (p.memo.kind === "delete") return { kind: "memo_delete", titleKey };
+    if (p.memo.kind === "delete") return { kind: "memo_delete", titleKey, labelKey: "tools.bannerCurrentSession" };
     return { kind: p.memo.kind === "create" ? "memo_create" : "memo_update", titleKey, label: p.memo.text.trim() };
   }
   if (p.mailbox) {
     const mailbox = p.mailbox;
     if (mailbox.kind === "send") return { kind: "mail_send", titleKey: "tools.bannerMailSend", label: mailbox.to };
-    if (mailbox.kind === "read") return { kind: "mail_read", titleKey: "tools.bannerMailRead" };
+    if (mailbox.kind === "read") return { kind: "mail_read", titleKey: "tools.bannerMailRead", label: mailbox.mailId };
     if (mailbox.kind === "search") return { kind: "mail_search", titleKey: "tools.bannerMailSearch", label: mailbox.query };
-    return { kind: "mail_list", titleKey: "tools.bannerMailList" };
+    return { kind: "mail_list", titleKey: "tools.bannerMailList", labelKey: "tools.bannerRecentMail" };
   }
   if (action === "memmgr") {
-    if (p.memory_search) return {
-      kind: "memory_search", titleKey: "tools.bannerMemorySearch",
-      label: p.memory_search.kind === "search" ? p.memory_search.query.trim() : undefined,
-    };
     if (!record(input)) return;
+    const labelKey = input.type === "durable" ? "tools.bannerDurableMemory"
+      : input.type === "raw_chat" ? "tools.bannerChatHistory"
+      : input.type === "scratch" ? "tools.bannerScratchMemory" : undefined;
+    if (!labelKey) return;
+    if (p.memory_search) {
+      const label = p.memory_search.kind === "search" ? p.memory_search.query.trim() : undefined;
+      return { kind: "memory_search", titleKey: "tools.bannerMemorySearch", label, labelKey: label ? undefined : labelKey };
+    }
     const op = input.op;
-    if (op === "read") return { kind: "memory_read", titleKey: "tools.bannerMemoryRead" };
-    if (op === "schema") return { kind: "memory_read", titleKey: "tools.bannerMemorySchema" };
-    if (op === "insert" || op === "upsert" || op === "update" || op === "write" || op === "delete")
-      return { kind: "memory_write", titleKey: "tools.bannerMemoryWrite" };
+    if (op === "read") return { kind: "memory_read", titleKey: "tools.bannerMemoryRead", labelKey };
+    if (op === "schema") return { kind: "memory_read", titleKey: "tools.bannerMemorySchema", labelKey };
+    if (op === "delete") return { kind: "memory_write", titleKey: "tools.bannerMemoryDelete", labelKey };
+    if (op === "insert" || op === "upsert" || op === "update" || op === "write")
+      return { kind: "memory_write", titleKey: "tools.bannerMemoryWrite", labelKey };
     return;
   }
   if (action === "context_compress")
     return { kind: "compress", titleKey: "tools.bannerCompress" };
-  if (p.self_tool)
-    return { kind: "self_tool", titleKey: "tools.bannerSelfTool" };
+  if (p.self_tool) {
+    if (p.self_tool.kind === "change_cwd") return {
+      kind: "change_cwd", titleKey: "tools.bannerChangeDirectory",
+      label: p.self_tool.path,
+    };
+    return { kind: "self_tool", titleKey: "tools.bannerSelfTool", labelKey: selfToolQueryKey(p.self_tool.kind) };
+  }
   if (action === "task_finished")
     return { kind: "task_finished", titleKey: "tools.bannerTaskFinished" };
   return;

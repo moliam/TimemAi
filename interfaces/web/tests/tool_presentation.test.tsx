@@ -4,7 +4,7 @@ import { builtInToolBanner, isMemorySearch, mailboxPresentation, memoPresentatio
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, readFileRangeLabel, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerToolIcon, TimerInvocation } from "../src/tool_invocation";
 import { activityFromTopic } from "../src/view_model";
 import type { CoreTopicEvent } from "../src/protocol";
-import { t } from "../src/i18n";
+import { getLocale, setLocale, t } from "../src/i18n";
 import { ToolBanner, ToolBannerDetails } from "../src/tool_banner";
 
 const input = { ender: { line_nr: 15244 }, path: "applications/timem/tests/unit/web_host_tests.rs", starter: { line_nr: 15190 } };
@@ -529,6 +529,55 @@ describe("built-in tool banners", () => {
     } as CoreTopicEvent)!;
     expect(bash.banner).toBeUndefined();
     expect(bash.tool_input).toBeUndefined();
+  });
+
+  it("distinguishes a directory change from each runtime query on the collapsed face", () => {
+    const previous = getLocale();
+    const face = (input: Record<string, string>) => renderToStaticMarkup(
+      <ToolBanner banner={builtInToolBanner("self_tool", input)!} />,
+    );
+    try {
+      for (const locale of ["zh", "en"] as const) {
+        setLocale(locale);
+        const path = "/workspace/demo";
+        const changed = face({ type: "cwd", new_path: path });
+        expect(changed).toContain(t("tools.bannerChangeDirectory"));
+        expect(changed).toContain(`${t("tools.changeDirectoryTo")} ${path}`);
+        expect(changed).not.toContain(t("tools.bannerSelfTool"));
+        expect(changed).not.toContain("new_path");
+        for (const [type, key] of [["cwd", "tools.inspectCurrentDirectory"], ["path", "tools.inspectRuntimePaths"], ["params", "tools.inspectRuntimeSettings"]] as const) {
+          const inspected = face({ type });
+          expect(inspected).toContain(t("tools.bannerSelfTool"));
+          expect(inspected).toContain(t(key));
+          expect(inspected).not.toContain(t("tools.bannerChangeDirectory"));
+        }
+      }
+    } finally { setLocale(previous); }
+    expect(builtInToolBanner("self_tool", { type: "cwd", new_path: "   " })).toBeUndefined();
+    expect(builtInToolBanner("vendor.self_tool", { type: "cwd", new_path: "lib" })).toBeUndefined();
+  });
+
+  it("keeps readable, escaped and redacted banner text separate from raw arguments", () => {
+    const face = (action: string, input: unknown) => {
+      const activity = activityFromTopic({ session_id: "s", topic: { name: "core.action" },
+        payload: { action, status: "completed", input } } as CoreTopicEvent)!;
+      return renderToStaticMarkup(<ToolBanner banner={activity.banner!} />);
+    };
+    const change = face("self_tool", { type: "cwd", new_path: "dir/<b>/password=private-value" });
+    expect(change).toContain("dir/&lt;b&gt;/password=****");
+    expect(change).not.toContain("private-value");
+    const compressed = face("context_compress", { summary: "private checkpoint" });
+    expect(compressed).toContain(t("tools.bannerKeepSummary"));
+    expect(compressed).not.toContain("private checkpoint");
+    expect(face("memo", { op: "delete" })).toContain(t("tools.bannerCurrentSession"));
+    expect(face("timer_after", { delay_ms: 1000, prompt: "check build" })).toContain("check build");
+    expect(face("mailbox", { action: "read", mail_id: "id_ab" })).toContain("id_ab");
+    const query = face("memmgr", { type: "durable", op: "sql", sql: "SELECT 1" });
+    expect(query).toContain(t("tools.bannerDurableMemory"));
+    expect(query).not.toContain("SELECT");
+    const remove = face("memmgr", { type: "scratch", op: "delete", id: "x" });
+    expect(remove).toContain(t("tools.bannerMemoryDelete"));
+    expect(remove).toContain(t("tools.bannerScratchMemory"));
   });
 
   it("labels a mail send banner with the recipient only", () => {

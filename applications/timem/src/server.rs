@@ -752,7 +752,7 @@ impl Default for WebWorkInstructionView {
 struct WebSession {
     session_id: String,
     created_at_ms: i64,
-    /// Only on budget-trimmed snapshots. A sidebar must not load history or
+    /// Only on projections that omit turns. A sidebar must not load history or
     /// use the transport's view-focus LRU to place a session by activity.
     #[serde(skip_serializing_if = "Option::is_none")]
     omitted_turn_activity_at_ms: Option<u128>,
@@ -788,7 +788,7 @@ struct WebSession {
     consumed_attachment_ids: BTreeSet<String>,
     messages: Vec<WebChatMessage>,
     turns: Vec<WebTurn>,
-    /// 仅快照投影：turns 被 hello 预算省略时为 true，可经 `session_turns_load`
+    /// 仅传输投影：恢复期间或超出 Hello 预算时可省略 turns，经 `session_turns_load`
     /// 取回；权威内存会话中恒为 false。
     #[serde(skip_serializing_if = "is_false")]
     turns_omitted: bool,
@@ -1018,24 +1018,36 @@ const TURN_FILE_CHANGES_LIMIT: usize = 128;
 const TURN_FILE_CHANGE_DIFF_BYTES: usize = 1024 * 1024;
 
 /// The `edits` array of a `core.action` topic payload, if it carries one.
-fn action_event_edits(payload: &Value) -> Vec<Value> {
+fn action_event_edits(payload: &Value) -> &[Value] {
     if payload
         .get("topic")
         .and_then(|topic| topic.get("name"))
         .and_then(Value::as_str)
         != Some(CORE_TOPIC_ACTION)
     {
-        return Vec::new();
+        return &[];
     }
     payload
         .get("payload")
         .and_then(|inner| inner.get("edits"))
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default()
 }
 
 impl TurnFileChangeAccumulator {
+    /// Borrow the evidence before moving the event into history or its preview.
+    /// An explicitly empty ledger is authoritative too.
+    fn observe_payload(&mut self, payload: &Value) -> bool {
+        let edits = action_event_edits(payload);
+        self.observe(edits);
+        if let Some(rows) = action_event_turn_edits(payload) {
+            self.observe_net(rows);
+            return true;
+        }
+        !edits.is_empty()
+    }
+
     /// Fold one `core.action` payload's `edits` array into the turn summary.
     fn observe(&mut self, edits: &[Value]) {
         for edit in edits {
@@ -1132,7 +1144,7 @@ impl TurnFileChangeAccumulator {
 /// The `turn_edits` array of a `core.action` topic payload, when the event
 /// carries ledger rows. Presence (even empty) marks authoritative net
 /// evidence: a created-then-deleted file legitimately yields no row.
-fn action_event_turn_edits(payload: &Value) -> Option<Vec<Value>> {
+fn action_event_turn_edits(payload: &Value) -> Option<&[Value]> {
     let topic = payload
         .get("topic")
         .and_then(|topic| topic.get("name"))
@@ -1146,7 +1158,7 @@ fn action_event_turn_edits(payload: &Value) -> Option<Vec<Value>> {
         .get("payload")
         .and_then(|inner| inner.get("turn_edits"))
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
 }
 
 /// Clamp ledger rows into the same bounded summary shape as the fold.
@@ -6073,35 +6085,20 @@ fn handle_command_with_id(
             return Ok(None);
         }
         ClientCommand::SessionTurnsLoad { session_id } => {
-            let turns = state
+            let (mut turns, active, cancelling) = state
                 .sessions
                 .lock()
-                .map(|sessions| {
-                    sessions
-                        .get(&session_id)
-                        .map(|session| {
-                            let active_turn_id = session.active_turn_id.clone();
-                            let cancelling = session.cancelling_turn_id.clone();
-                            session
-                                .turns
-                                .iter()
-                                .map(|turn| {
-                                    let is_live = Some(turn.turn_id.clone()) == active_turn_id
-                                        || Some(turn.turn_id.clone()) == cancelling
-                                        || turn.state == "working";
-                                    let mut projected = if is_live {
-                                        turn.clone()
-                                    } else {
-                                        slim_restored_turn_for_snapshot(turn)
-                                    };
-                                    slim_turn_for_snapshot_transport(&mut projected);
-                                    projected
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default()
+                .map_err(|_| "session_store_poisoned")?
+                .get(&session_id)
+                .map(|session| {
+                    (
+                        session.turns.clone(),
+                        session.active_turn_id.clone(),
+                        session.cancelling_turn_id.clone(),
+                    )
                 })
                 .unwrap_or_default();
+            project_session_turns(&mut turns, active.as_deref(), cancelling.as_deref());
             return Ok(Some(WireEvent::SessionTurns { session_id, turns }));
         }
         ClientCommand::TurnHistoryPage {
@@ -8730,7 +8727,7 @@ fn restore_stored_sessions_with_runtime_restart_marker(
         match restore_stored_session(state, stored, record_runtime_restart) {
             Ok(()) => {
                 restored.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                publish_restored_session(state, &session_id);
+                publish_restored_session(state, &session_id, true);
             }
             Err(error) => eprintln!(
                 "[timem_web_session_restore_error] session_id={session_id:?} reason={error}"
@@ -8758,12 +8755,12 @@ fn restore_stored_sessions_with_runtime_restart_marker(
             let session_id = stored.session_id.clone();
             match restore_stored_session(&state, stored, record_runtime_restart) {
                 Ok(()) => {
-                    restored.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let first = restored.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                     // Progressive visibility: publish each restored session
                     // immediately so connected clients see the list fill up
                     // (newest first) instead of waiting for the whole
                     // background restore to finish.
-                    publish_restored_session(&state, &session_id);
+                    publish_restored_session(&state, &session_id, first);
                 }
                 Err(error) => eprintln!(
                     "[timem_web_session_restore_error] session_id={session_id:?} reason={error}"
@@ -8777,13 +8774,16 @@ fn restore_stored_sessions_with_runtime_restart_marker(
     Ok(restored.load(std::sync::atomic::Ordering::SeqCst))
 }
 
-fn publish_restored_session(state: &AppState, session_id: &str) {
-    if let Some(session) = state
+fn publish_restored_session(state: &AppState, session_id: &str, first: bool) {
+    let session = state
         .sessions
         .lock()
         .ok()
-        .and_then(|sessions| sessions.get(session_id).cloned())
-    {
+        .and_then(|sessions| sessions.get(session_id).cloned());
+    if let Some(mut session) = session {
+        // A final Hello will follow. Keep the landing page readable, but do
+        // not broadcast every background timeline twice or bypass diff caps.
+        project_session_history(&mut session, !first);
         publish_semantic(
             state,
             WireEvent::SessionCreated {
@@ -9242,7 +9242,7 @@ fn restore_stored_session(
     )?;
     let history_records = history_page.records;
     let messages = restored_messages_from_history_records(&history_records);
-    let mut turns = restored_turns_from_history_records(&history_records);
+    let mut turns = restored_turns_from_history_records(history_records);
     mark_restored_interrupted_turn(
         &mut turns,
         stored.state,
@@ -9580,6 +9580,7 @@ fn restored_messages_from_history_records(records: &[ChatHistoryRecord]) -> Vec<
     let mut seen_ids = BTreeSet::new();
     records
         .iter()
+        .filter(|record| matches!(record, ChatHistoryRecord::Message { .. }))
         .cloned()
         .filter_map(web_message_from_history_record)
         // Identical duplicated records must collapse to one message: client
@@ -9722,6 +9723,21 @@ fn slim_restored_action_event(payload: Value, raw_payload: &Value) -> Value {
     if let Some(command) = slim_attributes.get("command") {
         inner.insert("command".to_string(), command.clone());
     }
+    // A directory change and a read-only inspection have the same action
+    // name. Preserve just the bounded, structured discriminator and target
+    // so the preview can distinguish them without fetching raw tool history.
+    // Never truncate an input into a different operation or copy extra keys.
+    if inner.get("action").and_then(Value::as_str) == Some("self_tool") {
+        let input = &payload["payload"]["input"];
+        if input.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| {
+                matches!(key.as_str(), "type" | "new_path") && value.is_string()
+            })
+        }) && input == &raw_payload["payload"]["input"]
+        {
+            inner.insert("input".into(), input.clone());
+        }
+    }
     // 用户反馈：重启（或刷新）后「本轮文件修改」总结卡整块消失，只剩折叠的
     // Thought/Action——恢复时 core.action 被精简成白名单字段，edits（文件修改证据的
     // 唯一来源）被丢掉了。这里按恢复预算重建一份：文件、op、行数、skip 全留，
@@ -9786,9 +9802,15 @@ fn clamp_restored_diff(text: &str, limit: usize) -> (String, bool) {
     (prefix, true)
 }
 
-fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<WebTurn> {
+// Restoration appends contiguous sequence numbers in file order. Until the
+// final trim there are no previews, gaps or removals, unlike a live WebTurn.
+fn next_restored_timeline_seq(turn: &WebTurn) -> u64 {
+    (turn.user_entries.len() + turn.events.len()) as u64
+}
+
+fn restored_turns_from_history_records(records: Vec<ChatHistoryRecord>) -> Vec<WebTurn> {
     let mut turns = BTreeMap::<String, WebTurn>::new();
-    for record in records.iter().cloned() {
+    for record in records {
         match record {
             ChatHistoryRecord::Message {
                 role,
@@ -9832,7 +9854,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                         source: "ui_activity".to_string(),
                         payload: session_work_file_monitor::work_file_notice_payload(),
                         created_at_ms: created_at_ms as u128,
-                        timeline_seq: Some(next_turn_timeline_seq(turn)),
+                        timeline_seq: Some(next_restored_timeline_seq(turn)),
                     });
                     continue;
                 }
@@ -9842,7 +9864,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                         text: content,
                         attachments: Vec::new(),
                         created_at_ms: created_at_ms as u128,
-                        timeline_seq: Some(next_turn_timeline_seq(turn)),
+                        timeline_seq: Some(next_restored_timeline_seq(turn)),
                         command_id,
                         delivery_state,
                         worker_roles: Vec::new(),
@@ -9920,17 +9942,6 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                 let mut raw_payload = extra
                     .remove("payload")
                     .unwrap_or_else(|| json!({"kind": format!("{kind:?}")}));
-                let folded_edits = action_event_edits(&raw_payload);
-                let net_edits = action_event_turn_edits(&raw_payload);
-                let mut transport_payload = truncate_restored_event_value(raw_payload.clone(), 0);
-                strip_model_response_turn_edits_for_transport(&mut transport_payload);
-                let payload = slim_restored_action_event(transport_payload, &raw_payload);
-                // Removing the redundant `turn_edits` from transport is not a
-                // lossy trim: the full summary lives in `file_changes`. Compare
-                // against the raw event with that same field removed so a large
-                // final diff does not falsely trigger full-history hydration.
-                strip_model_response_turn_edits_for_transport(&mut raw_payload);
-                let events_slimmed = payload != raw_payload;
                 let source = extra
                     .remove("source")
                     .and_then(|value| value.as_str().map(str::to_string))
@@ -9958,22 +9969,19 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                     turn.completion = Some(completion);
                 }
                 turn.work_diagrams.observe(&source, &raw_payload);
-                turn.events_slimmed = turn.events_slimmed || events_slimmed;
-                if !folded_edits.is_empty() {
-                    turn.file_change_state.observe(&folded_edits);
-                }
-                if let Some(rows) = net_edits {
-                    turn.file_change_state.observe_net(&rows);
-                }
+                turn.file_change_state.observe_payload(&raw_payload);
+                // Removing the folded ledger is lossless; do it before the
+                // preview comparison so it cannot trigger a history fetch.
+                strip_model_response_turn_edits_for_transport(&mut raw_payload);
                 turn.events.push(WebTurnEvent {
                     event_id: format!(
                         "history_event_{turn_id}_{created_at_ms}_{}",
                         turn.events.len()
                     ),
                     source,
-                    payload,
+                    payload: raw_payload,
                     created_at_ms: created_at_ms as u128,
-                    timeline_seq: Some(next_turn_timeline_seq(turn)),
+                    timeline_seq: Some(next_restored_timeline_seq(turn)),
                 });
             }
         }
@@ -9986,7 +9994,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
         // The summary is folded from the complete history above, so trimming
         // the transport window can never shrink the reported file set.
         turn.file_changes = turn.file_change_state.summary_if_any();
-        trim_restored_turn_events(&mut turn.events);
+        slim_terminal_events(turn);
     }
     let mut restored = turns.into_values().collect::<Vec<_>>();
     restored.sort_by_key(|turn| turn.created_at_ms);
@@ -18267,8 +18275,9 @@ fn append_turn_event(
     let created_at_ms = now_ms();
     // Fold both summaries before the event window is trimmed for transport.
     turn.work_diagrams.observe(source, &payload);
-    let folded_edits = action_event_edits(&payload);
-    let net_edits = action_event_turn_edits(&payload);
+    if turn.file_change_state.observe_payload(&payload) {
+        turn.file_changes = turn.file_change_state.summary_if_any();
+    }
     let diagram_topic = payload["topic"]["name"].as_str();
     if diagram_topic == Some(diagram::RESULT) {
         turn.events.retain(|item| {
@@ -18290,15 +18299,6 @@ fn append_turn_event(
         created_at_ms,
         timeline_seq: Some(timeline_seq),
     });
-    if !folded_edits.is_empty() {
-        turn.file_change_state.observe(&folded_edits);
-    }
-    if let Some(rows) = net_edits {
-        turn.file_change_state.observe_net(&rows);
-        turn.file_changes = turn.file_change_state.summary_if_any();
-    } else if !folded_edits.is_empty() {
-        turn.file_changes = turn.file_change_state.summary_if_any();
-    }
     // Mid-run `core.action` "output" snapshots are live-only projection
     // events (capped per action): the authoritative finish event carries the
     // final bounded preview into history, so streaming updates stay transient.
@@ -21077,40 +21077,77 @@ fn slim_turn_for_snapshot_transport(turn: &mut WebTurn) {
     }
 }
 
-/// Snapshot-only projection: terminal (non-working) turns are rendered
-/// collapsed first, so their events only need the preview skeleton. The
-/// in-memory WebSession keeps full events for live delivery; this clone is
-/// slimmed right before serialization so a mid-work reconnect also gets a
-/// small hello frame. The active/working turn keeps full fidelity.
-fn slim_restored_turn_for_snapshot(turn: &WebTurn) -> WebTurn {
-    let mut slim = turn.clone();
-    let mut events_slimmed = slim.events_slimmed;
-    slim.events = slim
-        .events
-        .iter()
-        .map(|event| {
-            let payload = slim_restored_action_event(
-                truncate_restored_event_value(event.payload.clone(), 0),
-                &event.payload,
-            );
-            events_slimmed = events_slimmed || payload != event.payload;
-            WebTurnEvent {
-                event_id: event.event_id.clone(),
-                source: event.source.clone(),
-                payload,
-                created_at_ms: event.created_at_ms,
-                timeline_seq: event.timeline_seq,
-            }
-        })
-        .collect();
-    if trim_restored_turn_events(&mut slim.events) {
-        events_slimmed = true;
+/// All evidence has already been folded. Select the bounded window (including
+/// protected diagram events) *before* cloning or walking any JSON for preview.
+fn slim_terminal_events(turn: &mut WebTurn) {
+    turn.events_slimmed |= trim_restored_turn_events(&mut turn.events);
+    for event in &mut turn.events {
+        let payload = slim_restored_action_event(
+            truncate_restored_event_value(event.payload.clone(), 0),
+            &event.payload,
+        );
+        turn.events_slimmed |= payload != event.payload;
+        event.payload = payload;
     }
-    slim.events_slimmed = events_slimmed;
-    slim
+}
+
+/// Only project a detached session. An active/cancelling turn retains its
+/// stream; the live-only ledger and oversized diffs never ship in a snapshot.
+fn project_session_turns(turns: &mut [WebTurn], active: Option<&str>, cancelling: Option<&str>) {
+    for turn in turns {
+        let id = Some(turn.turn_id.as_str());
+        if id != active && id != cancelling && turn.state != "working" {
+            slim_terminal_events(turn);
+        }
+        slim_turn_for_snapshot_transport(turn);
+    }
+}
+
+fn omit_session_turns(session: &mut WebSession) {
+    session.omitted_turn_activity_at_ms = session.turns.last().map(|turn| {
+        let entries = turn.user_entries.iter().map(|entry| entry.created_at_ms);
+        let events = turn
+            .events
+            .iter()
+            .filter(|event| event.source != "ui_activity")
+            .map(|event| event.created_at_ms);
+        entries
+            .chain(events)
+            .chain(turn.interrupted_at_ms)
+            .max()
+            .unwrap_or_default()
+            .max(turn.created_at_ms)
+    });
+    session.turns = Vec::new();
+    session.turns_omitted = true;
+}
+
+/// Both the progress event and a client connecting mid-restore use this
+/// projection. Keep messages, activity and cursors; a click on a background
+/// row can request its turns immediately, even before the final Hello.
+fn project_session_history(session: &mut WebSession, defer_background: bool) {
+    if defer_background
+        && !session.turns.is_empty()
+        && session.state != "working"
+        && session.active_turn_id.is_none()
+        && session.cancelling_turn_id.is_none()
+    {
+        omit_session_turns(session);
+        return;
+    }
+    project_session_turns(
+        &mut session.turns,
+        session.active_turn_id.as_deref(),
+        session.cancelling_turn_id.as_deref(),
+    );
 }
 
 fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
+    // Sample before cloning so a partial baseline can never claim that the
+    // restore is complete if the last worker finishes during projection.
+    let restoring = state
+        .session_restore_in_progress
+        .load(std::sync::atomic::Ordering::SeqCst);
     let mut sessions: Vec<_> = state
         .sessions
         .lock()
@@ -21143,18 +21180,10 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
     // 明明装得下却要点击后再加载。现在每个会话独立判断装不装得下：装得下就装，
     // 预算总量不变。
     let mut turns_budget_bytes = 0usize;
-    for session in sessions.iter_mut() {
-        session.turns_omitted = false;
-        let active_turn_id = session.active_turn_id.clone();
-        let cancelling = session.cancelling_turn_id.clone();
-        for turn in session.turns.iter_mut() {
-            let is_live = Some(turn.turn_id.clone()) == active_turn_id
-                || Some(turn.turn_id.clone()) == cancelling
-                || turn.state == "working";
-            if !is_live {
-                *turn = slim_restored_turn_for_snapshot(turn);
-            }
-            slim_turn_for_snapshot_transport(turn);
+    for (index, session) in sessions.iter_mut().enumerate() {
+        project_session_history(session, restoring && index != 0);
+        if session.turns_omitted {
+            continue;
         }
         let turns_bytes = serde_json::to_vec(&session.turns)
             .map(|bytes| bytes.len())
@@ -21166,22 +21195,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
         if within_budget {
             turns_budget_bytes = turns_budget_bytes.saturating_add(turns_bytes);
         } else {
-            session.omitted_turn_activity_at_ms = session.turns.last().map(|turn| {
-                let entries = turn.user_entries.iter().map(|entry| entry.created_at_ms);
-                let events = turn
-                    .events
-                    .iter()
-                    .filter(|event| event.source != "ui_activity")
-                    .map(|event| event.created_at_ms);
-                entries
-                    .chain(events)
-                    .chain(turn.interrupted_at_ms)
-                    .max()
-                    .unwrap_or_default()
-                    .max(turn.created_at_ms)
-            });
-            session.turns = Vec::new();
-            session.turns_omitted = true;
+            omit_session_turns(session);
         }
     }
     let runtime_options = state
@@ -21258,9 +21272,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             public_access: state.public_access,
             debug_mode: state.debug.is_some(),
             performance_trace: state.runtime_log.enabled(),
-            restoring: state
-                .session_restore_in_progress
-                .load(std::sync::atomic::Ordering::SeqCst),
+            restoring,
             mem,
             runtime_options,
             session_env_defaults,

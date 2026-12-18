@@ -36,27 +36,28 @@ answer top. Classic folded mode keeps the answer-only outline unchanged.
 
 ## Restored history hydration
 
-Reload/reconnect restores past turns as slimmed previews: the Host caps restored
-event strings at 256 bytes (`…[truncated]`), reduces `core.action` events to
-skeletons, and keeps only the last 40 events per terminal turn in the snapshot,
-so a large session cannot turn the hello frame into megabytes. The projection
-marks such turns with `events_slimmed: true`; the full text always stays in raw
-chat history on disk. While Stream UI Mode is on and the archive sub-setting is
-off, the browser auto-hydrates every slimmed terminal turn of the active
-timeline through the existing bounded `turn_history_page` channel (64 records /
-2 MiB per page) and clears the flag once full events replace the previews, so
-the expanded stream never shows `…[truncated]`. Hydration requests are ordered
-newest turn first (`turnHistoryHydrationOrder`): the landing view shows the
-newest turn, and its reading outline needs hydrated free-talk detail, so an
-oldest-first order made the most visible directory wait behind every older
-turn's chained pages. Classic folded mode keeps slim
-previews and hydrates on expand as before; hidden timeline panes wait until
-they become active.
-Session-wise the hello itself is budgeted: sessions ship in
-LRU order (view-focus hints + last turn activity) and slimmed turns stop being
-embedded once the running total passes 8 MiB — over-budget sessions arrive with
-`turns_omitted` and hydrate their whole timeline through `session_turns_load`
-when the user opens them.
+During startup the first restored session carries its compact timeline. Other
+idle sessions publish messages, metadata, cursors and latest activity, marking
+non-empty deferred timelines `turns_omitted`. The same rule applies to a client
+connecting mid-restore. Selecting a deferred row can immediately request its
+timeline via the connection-local `session_turns_load` reply. The final Hello
+uses the normal 8 MiB turns budget: working first, then LRU; the first session
+always fits and each remaining session is considered independently.
+
+The Host folds file changes and diagrams across the full page, preserving
+original timeline sequence numbers and event counts. It then picks at most
+40 events per terminal turn (including protected diagram events) before
+building compact previews. Ordinary event strings are capped at 256 bytes.
+The action skeleton may retain the bounded `self_tool` type and target; a
+truncated path must never turn a change into a query. Raw history is unchanged.
+
+With Stream UI on and archive off, only the newest visible, slimmed terminal
+turn on the active timeline is auto-hydrated, up to 2,000 original events.
+Automatic `turn_history_page` requests (64 records / 2 MiB per page) wait for
+`server.restoring` to end: the final Hello replaces the provisional timeline.
+Manual expansion is still immediate. A tool group mounting already folded
+must not reserve a scroll gap or measure its height for collapse. An actual
+open-to-folded transition still preserves the scroll anchor.
 
 Sibling hydration and history prepends move portaled outlines without resizing
 their owners, so the timeline broadcasts `markdown-outline-layout-change` from

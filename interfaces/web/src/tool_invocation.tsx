@@ -2,7 +2,7 @@ import { DatabaseSearch } from "./database_search_icon";
 import { CalendarClock, createLucideIcon, Database, Eye, Mail, PenLine } from "lucide-react";
 import { t } from "./i18n";
 import type { FileSelector, MailboxPresentation, MemorySearchPresentation, ReadFilePresentation, RunBashEditPresentation, SelfToolPresentation, TimerPresentation } from "./tool_presentation";
-import { formatTimerAt, timerDelayParts } from "./tool_presentation";
+import { formatTimerAt, selfToolQueryKey, timerDelayParts } from "./tool_presentation";
 
 const SquareText = createLucideIcon("SquareText", [
   ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2", key: "square" }],
@@ -87,11 +87,7 @@ export function SelfToolIcon() {
 export function SelfToolInvocation({ operation }: { operation: SelfToolPresentation }) {
   if (operation.kind === "change_cwd")
     return <span className="self-tool-preview tool-invocation-preview">{t("tools.changeDirectoryTo")} <code>{operation.path}</code></span>;
-  const key = operation.kind === "path"
-    ? "tools.inspectRuntimePaths"
-    : operation.kind === "params"
-      ? "tools.inspectRuntimeSettings"
-      : "tools.inspectCurrentDirectory";
+  const key = selfToolQueryKey(operation.kind);
   return <span className="self-tool-preview tool-invocation-preview">{t(key)}</span>;
 }
 

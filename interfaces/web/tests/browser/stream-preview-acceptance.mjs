@@ -557,6 +557,54 @@ async function main() {
   const host = await startHost();
   const browser = await startBrowser(host.url);
   const contains = (selector, text) => browser.evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].some(n => n.textContent.includes(${JSON.stringify(text)}))`);
+  const thoughtEvent = (id, text, time) => ({
+    event_id: id, source: "core_topic", created_at_ms: time,
+    payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.model.response", attributes: {} }, payload: { free_talk: text } },
+  });
+  const toolEvent = (id, time, action = "run_bash", cmd = `echo ${id}`) => ({
+    event_id: id, source: "core_topic", created_at_ms: time,
+    payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: { action, action_id: id, status: "completed", input: { cmd } } },
+  });
+  // A progressive restart publishes the landing timeline before the final
+  // Hello. Opening it must neither fetch the same history twice nor reserve
+  // scroll space for groups which were already folded when mounted.
+  const verifyProgressiveRestore = async () => {
+    const restoredEvents = Array.from({ length: 97 }, (_, i) => i % 2
+      ? toolEvent(`restore-tool-${i}`, i + 1)
+      : thoughtEvent(`restore-${i}`, `RESTORE_STEP_${i}`, i + 1));
+    const historyRecords = restoredEvents.map(event => ({ type: "event", role: "system", turn_id: "turn-1",
+      created_at_ms: event.created_at_ms, kind: "progress", content: "", source: event.source, payload: event.payload }));
+    const restored = makeSession({ state: "ready", active_turn_id: null, workers: [worker("ready")],
+      turns: [{ ...turn("turn-1", "Restored task"), state: "completed", events_slimmed: true,
+        history_event_count: restoredEvents.length, events: restoredEvents.slice(-40), final_answer: "RESTORE_DONE" }] });
+    host.setSession({ ...restored, historyRecords });
+    const snapshot = makeSnapshot(restored);
+    const start = host.commands.length;
+    const offsets = () => host.commands.slice(start).filter(c => c.type === "turn_history_page").map(c => c.offset);
+    await browser.evaluate(`(() => {
+      const rect = Element.prototype.getBoundingClientRect;
+      window.restoreMeasurements = 0;
+      Element.prototype.getBoundingClientRect = function() {
+        if (this.classList.contains('stream-tool-run')) window.restoreMeasurements++;
+        return rect.call(this);
+      };
+      window.restoreRect = () => { Element.prototype.getBoundingClientRect = rect; };
+    })()`);
+    host.send({ type: "hello", snapshot: { ...snapshot, server: { ...snapshot.server, restoring: true }, sessions: [] } });
+    host.send({ type: "session_created", session: restored });
+    await waitFor(() => contains("body", "RESTORE_DONE"), "progressive landing page missing");
+    await browser.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
+    assert(offsets().length === 0, "progressive preview started a redundant history chain");
+    host.send({ type: "hello", snapshot });
+    await waitFor(() => contains("body", "RESTORE_STEP_0"), "final Hello did not hydrate the process");
+    assert(offsets().join() === "0,16,32,48,64,80,96", "expected one complete page chain: " + offsets());
+    const layout = await browser.evaluate(`(() => {
+      window.restoreRect();
+      return { reads: window.restoreMeasurements, groups: document.querySelectorAll('.stream-tool-run.merged').length };
+    })()`);
+    assert(layout.groups >= 40 && layout.reads === 0, "already folded history measured per group: " + JSON.stringify(layout));
+    console.log("PASS Chrome progressive restart: one history chain, no per-group collapse measurements");
+  };
   const publish = (revision, response, chat = [], interruption = null) => {
     const preview = { attempt: 1, revision, response: response ? { attempt: 1, revision, text: response, status: "streaming" } : null, chat, interruption };
     const session = host.getSession();
@@ -590,6 +638,10 @@ async function main() {
   };
   try {
     await waitFor(() => contains("body", "Long task"), "initial snapshot missing");
+    if (process.env.RESTORE_BENCH === "1") {
+      await verifyProgressiveRestore();
+      return;
+    }
     if (process.env.DIAGRAM_BENCH === "1") {
       const { verifyDiagramViewport } = await import("./diagram-viewport.mjs");
       await verifyDiagramViewport({ browser, host, makeSession, makeSnapshot, turn, worker, waitFor, sleep, assert });
@@ -646,14 +698,6 @@ async function main() {
     await waitFor(drawn, "reconnect lost the diagram");
     publish(5, null, []);
     await waitFor(async () => !(await contains(".response-preview", "early response")), "invalid response not retracted");
-    const thoughtEvent = (id, text, time) => ({
-      event_id: id, source: "core_topic", created_at_ms: time,
-      payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.model.response", attributes: {} }, payload: { free_talk: text } },
-    });
-    const toolEvent = (id, time, action = "run_bash", cmd = `echo ${id}`) => ({
-      event_id: id, source: "core_topic", created_at_ms: time,
-      payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: { action, action_id: id, status: "completed", input: { cmd } } },
-    });
     const setRound = async (events, text, working = true) => {
       const base = host.getSession();
       host.setSession({ ...base, turns: base.turns.map(t => ({ ...t,
@@ -721,6 +765,7 @@ async function main() {
     await waitFor(() => contains("body", "ORDER_NEW"), "incremental thought missing");
     assert(await browser.evaluate(`(() => { const text = document.querySelector('.turn-stream-tools').textContent;
       return text.indexOf('ORDER_OLD') < text.indexOf('ORDER_SUPPLEMENT') && text.indexOf('ORDER_SUPPLEMENT') < text.indexOf('ORDER_NEW'); })()`), "incremental wire moved new thought before snapshot items");
+    await verifyProgressiveRestore();
     // Paged archive recovery exercises the collapsed-frame path: enable the
     // archive sub-setting so the completed turn folds into Thought/Action.
     await browser.evaluate(`localStorage.setItem("timem-web-stream-archive-v1", "true")`);

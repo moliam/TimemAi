@@ -219,7 +219,7 @@ export type Session = {
   roles: WorkerRole[];
   messages: ChatMessage[];
   turns: WebTurn[];
-  /** True when the hello turns budget omitted this session's turns. */
+  /** Background restore or the Hello budget deferred the timeline to session_turns_load. */
   turns_omitted?: boolean;
   history_before_cursor?: string | null;
   history_has_more?: boolean;

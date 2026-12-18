@@ -1,8 +1,8 @@
 // One line: icon, operation and optional redacted content. The parent row
 // owns expand/collapse; technical metadata belongs in the disclosure.
 import type { ReactNode } from "react";
-import { ClipboardCheck, Gauge, CircleCheck } from "lucide-react";
-import { t } from "./i18n";
+import { ClipboardCheck, Gauge, CircleCheck, FolderInput } from "lucide-react";
+import { t, useT } from "./i18n";
 import type { Activity } from "./protocol";
 import type { BuiltInToolBanner } from "./tool_presentation";
 import { MailboxInvocation, MailboxIcon, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon } from "./tool_invocation";
@@ -30,15 +30,29 @@ function bannerIcon(banner: BuiltInToolBanner): ReactNode {
       return <span className="compress-tool-icon" title="context_compress"><Gauge size={14} aria-hidden="true" /><span className="sr-only">context_compress</span></span>;
     case "self_tool":
       return <SelfToolIcon />;
+    case "change_cwd":
+      return <FolderInput size={14} aria-hidden="true" />;
     case "task_finished":
       return <span className="task-finished-tool-icon" title="task_finished"><CircleCheck size={14} aria-hidden="true" /><span className="sr-only">task_finished</span></span>;
   }
 }
 
+// Never promote a compression checkpoint, answer body, SQL or mail body into
+// the collapsed row. Localize the operation and its safe summary together.
+function bannerLabel(banner: BuiltInToolBanner) {
+  if (banner.labelKey) return t(banner.labelKey);
+  if (banner.kind === "change_cwd" && banner.label) return `${t("tools.changeDirectoryTo")} ${banner.label}`;
+  if (banner.kind === "mail_send" && banner.label) return t("tools.bannerTo", { to: banner.label });
+  if (banner.kind === "compress") return t("tools.bannerKeepSummary");
+  if (banner.kind === "task_finished") return t("tools.bannerFinalAnswer");
+  return banner.label;
+}
+
 /** Labels are text, never HTML or Markdown from tool arguments. */
 export function ToolBanner({ banner }: { banner: BuiltInToolBanner }) {
+  const t = useT();
   const title = t(banner.titleKey);
-  const label = banner.kind === "mail_send" && banner.label ? t("tools.bannerTo", { to: banner.label }) : banner.label;
+  const label = bannerLabel(banner);
   return (
     <span className="tool-banner" data-banner-kind={banner.kind}>
       <span className="tool-banner-logo" aria-hidden="true">{bannerIcon(banner)}</span>

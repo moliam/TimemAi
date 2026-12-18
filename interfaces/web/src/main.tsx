@@ -4765,8 +4765,13 @@ function TimemApp() {
   // Stable context identity: SessionTimelinePane consumes this context, so a
   // fresh closure on every render would re-render every mounted timeline even
   // when its props are unchanged (memo cannot block context propagation).
+  // The final Hello replaces the progressive timeline, including any pages
+  // hydrated into it. Keep explicit expansion immediate, but fetch the newest
+  // process automatically only against the stable baseline.
+  const restoring = server?.restoring === true;
   const requestTurnHistory = useCallback(
     (sessionId: string, turnId: string, priority = false) => {
+      if (restoring && !priority) return;
       const queue = turnHydrationQueueRef.current;
       enqueueTurnHistoryHydration(
         queue,
@@ -4780,7 +4785,7 @@ function TimemApp() {
       );
       pumpTurnHistoryHydration(queue, startTurnHistoryChain);
     },
-    [startTurnHistoryChain],
+    [startTurnHistoryChain, restoring],
   );
   return (
     <TurnHistoryRequestContext.Provider value={requestTurnHistory}>
@@ -10573,8 +10578,6 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
   const streamUiMode = useStreamUiMode();
   const streamArchive = useStreamArchive();
   const requestTurnHistory = useContext(TurnHistoryRequestContext);
-  const requestTurnHistoryRef = useRef(requestTurnHistory);
-  requestTurnHistoryRef.current = requestTurnHistory;
   const sessionId = renderedSession.session_id;
   useEffect(() => {
     if (!streamUiMode || streamArchive || !active) return;
@@ -10583,9 +10586,9 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
     // the Host; oldest-first order made the directory the user is looking
     // at wait behind every older turn's chained history pages.
     for (const turn of turnsToAutoHydrate(visibleTurns, { streamUiMode, streamArchive, timelineActive: true })) {
-      requestTurnHistoryRef.current(sessionId, turn.turn_id);
+      requestTurnHistory(sessionId, turn.turn_id);
     }
-  }, [streamUiMode, streamArchive, active, visibleTurns, sessionId]);
+  }, [streamUiMode, streamArchive, active, visibleTurns, sessionId, requestTurnHistory]);
   const restartMarkers = useMemo(
     () =>
       visibleRuntimeRestartMarkers(
@@ -14927,8 +14930,13 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
   const folded = merged && completedIds.size === activities.length;
   // 收纳开始前按当前整块高度预留底部空槽，见 reserveStreamScrollGap：变化期间
   // 总高度不缩水，贴底状态下的 scrollTop 就不会被夹、上方内容不会整体下移。
+  // A restored group mounts already folded. There is no height to lose:
+  // reserving a gap here forces a layout read/write cycle for every group.
+  const wasMerged = useRef(merged);
   useLayoutEffect(() => {
-    const run = merged ? runRef.current : null;
+    const folding = merged && !wasMerged.current;
+    wasMerged.current = merged;
+    const run = folding ? runRef.current : null;
     const viewport = run?.closest<HTMLElement>(".chat-scroll");
     if (!run || !viewport) return;
     reserveStreamScrollGap(run.getBoundingClientRect().height, viewport);

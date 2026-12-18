@@ -403,6 +403,7 @@ async function main() {
     tool('memory-search','memmgr',{type:'raw_chat',op:'search',search_text:'project'},{elapsed_ms:300,tool_output_bytes:512}),
     tool('memory-delete','memmgr',{type:'scratch',op:'delete',id:'scratch-id'}),
     tool('self-inspect','self_tool',{type:'params'}),
+    tool('self-change','self_tool',{type:'cwd',new_path:'/work/project with spaces/frontend'},{elapsed_ms:0,tool_output_bytes:128}),
     tool('file-failed','readfile',{path:'missing.txt'},{status:'failed'}),
    ]}]}));
    await browser.call('Page.reload');
@@ -410,6 +411,14 @@ async function main() {
    assert(await browser.evaluate(`document.querySelectorAll('.memory-search-icon .lucide-database-search').length===1`),'memory search icon only for search');
    assert(await browser.evaluate(`document.querySelectorAll('.memory-tool-icon .lucide-database').length===1`),'other memory operations use Database');
    assert(await browser.evaluate(`document.querySelectorAll('.self-tool-icon .lucide-eye').length===1 && !document.querySelector('.self-tool-icon .lucide-info')`),'self_tool uses Eye');
+   assert(await browser.evaluate(`(() => {
+     const query=document.querySelector('[data-banner-kind=self_tool]');
+     const change=document.querySelector('[data-banner-kind=change_cwd]');
+     return query?.querySelector('.tool-banner-label')?.textContent==='查看运行设置' &&
+       change?.querySelector('.tool-banner-title')?.textContent==='切换工作目录' &&
+       change.querySelector('.tool-banner-label')?.title==='切换目录到 /work/project with spaces/frontend' &&
+       !change.textContent.includes('查看') && !change.textContent.includes('new_path');
+   })()`),'a directory change is an action, not runtime inspection');
    assert(await browser.evaluate(`document.querySelectorAll('.tool-failure-icon .lucide-circle-x').length===1 && !document.querySelector('.stream-tool-status,.tool-activity-status')`),'failed tool replaces its native icon with one CircleX and no extra verdict');
    assert(await browser.evaluate(`(() => {
      const rows=[...document.querySelectorAll('.stream-tool-head, .tool-activity > summary, .tool-activity-static')];
@@ -431,7 +440,7 @@ async function main() {
    const badges=await browser.evaluate(`[...document.querySelectorAll('${bytesSel}')].map(e=>({text:e.textContent.trim(),label:e.getAttribute('aria-label')||e.title,meta:e.closest('.stream-tool-meta,.tool-activity-meta')?.textContent}))`);
    assert(badges.length===1 && badges[0].text==='4KB' && badges[0].label.includes('4KB') && badges[0].meta==='|4KB|1.2s', 'ordinary tool keeps size and elapsed '+JSON.stringify(badges));
    assert(await browser.evaluate(`document.querySelectorAll('[data-banner-kind=memo_update]').length===1 && !document.querySelector('.memo-notice')`),'memo action and matching Host notice share a single row');
-   for (const [kind,content,elapsed,size] of [['memo_update',memoText,'0s','172B'],['memory_search','project','0.3s','512B']]) {
+   for (const [kind,content,elapsed,size] of [['memo_update',memoText,'0s','172B'],['memory_search','project','0.3s','512B'],['change_cwd','切换目录到 /work/project with spaces/frontend','0s','128B']]) {
     const head=`document.querySelector('[data-banner-kind=${kind}]').closest('.stream-tool-head,summary')`;
     const body=`(${head}).parentElement.querySelector('.tool-banner-details')`;
     const summary=await browser.evaluate(`(()=>{const h=${head};return {label:h.querySelector('.tool-banner-label')?.textContent,meta:h.querySelector('.stream-tool-meta,.tool-activity-meta')?.textContent,bytes:h.textContent.includes('${size}'),details:!!(${body})}})()`);
