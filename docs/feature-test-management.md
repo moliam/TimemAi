@@ -982,6 +982,8 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 ## 内置工具语义摘要与整行展开交互
 
+- `skills-product.mjs` 分别暂停批量应用的发送与报告回传，检查等待文案、不重发、只认私有报告；Host 锁序回归通过两个反序到达的票号验证后来的请求不会持锁等待前一个请求。
+
 - `readfile` 调用在普通工作详情和流式工具行统一显示 Lucide `FileText`、可截断目录、文件名和按真实选择器生成的行/字节/匹配范围；示例显示为 `applications/timem/tests/unit/web_host_tests.rs · 15190–15244 行`。`tail_out` 和编码可作为附加摘要；历史事件中的 `max_bytes` 仅做合法性校验并从主摘要省略，完整脱敏参数仍保留在展开详情中。非法、未知字段或第三方同名工具回退到原脱敏参数，不伪造成功语义。
 - `memmgr` 的 raw_chat/scratch search 与 durable/raw_chat SQL 查询显示 `DatabaseSearch`；其他 memory 读写、更新和删除显示 Lucide `Database`。当前依赖版本未导出 `DatabaseSearch`，使用 Lucide 官方SVG节点的本地 `createLucideIcon` 后向移植，并在源码保留ISC许可声明。
 - 工具行常态顺序统一为“状态 → 工具图标或名称 → 命令/参数摘要”。有详情时不常驻展开箭头，整行在 hover/focus 下呈现可点击反馈；鼠标、触屏、Enter/Space点击同一行切换展开/收起，文本选择不会误触折叠。无详情行不获得虚假按钮语义。

@@ -1,5 +1,5 @@
-import { setupSkills, verifySkills } from "./skills-product.mjs";
-import { createStartupDiagnostics } from "./browser-startup.mjs";
+import { prepareDefaultServers, setupSkills, verifySkills } from "./skills-product.mjs";
+import { createStartupDiagnostics, sessionButton } from "./browser-startup.mjs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
@@ -518,12 +518,17 @@ async function main() {
   const scenario = process.env.STREAM_PREVIEW_SCENARIO ?? "normal";
   const protocol = process.env.STREAM_PREVIEW_PROTOCOL ?? "xml";
   const readerFixture = protocol === "native" && process.env.STREAM_UI_MODE !== "false" && scenario === "normal";
-  const summary = readerFixture ? [
+  let svgId, chartId, draftId;
+  const diagramFixture = scenario === "diagram" && protocol === "native";
+  const svgDraft = (color) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 240"><rect width="480" height="240" fill="#ffffff"/><circle cx="100" cy="100" r="50" fill="${color}"/><text x="200" y="110" font-size="20" fill="#123456">Sensor position</text>${" ".repeat(120)}</svg>`;
+  const chart = "flowchart LR\nA[确认] --> B[完成]";
+  let summary = readerFixture ? [
     "HTTP final", "[reader.ts:1350](reader.ts#L1350) and [guide.md](guide.md)",
     "```mermaid\nflowchart LR\nA[确认] --> B[完成]\n```",
     "```mermaid\nbroken-graph\n```", "```text\nflowchart LR\nA --> B\n```",
   ].join("\n\n") : "HTTP final";
   if (readerFixture) {
+    await prepareDefaultServers(mem);
     const lines = Array.from({length: 1520}, (_, i) => `const value${i + 1}: number = ${i + 1};`);
     lines[1348] = "// Start here";
     lines[1349] = 'const answer: string = "<value>"; // result';
@@ -543,10 +548,11 @@ async function main() {
   const responses = process.env.STREAM_API_PROTOCOL === "openai-responses";
   const streamMode = process.env.STREAM_UI_MODE !== "false";
   assert(["xml", "json", "native"].includes(protocol), "unsupported preview protocol");
-  assert(["normal", "invalid", "network", "stop", "supplement", "interaction", "tools"].includes(scenario), "unsupported preview scenario");
-  assert(protocol === "xml" || scenario === "normal", "non-XML scenarios currently support normal only");
+  assert(["normal", "invalid", "network", "stop", "supplement", "interaction", "tools", "diagram"].includes(scenario), "unsupported preview scenario");
+  assert(protocol === "xml" || scenario === "normal" || diagramFixture, "non-XML scenarios currently support normal only");
   let release;
   let releaseFinal;
+  let releaseAnswer;
   let appendStreaming;
   let requests = 0;
   const modelInputs = [];
@@ -577,6 +583,65 @@ async function main() {
       res.write(`data: ${JSON.stringify(responses ? {type:"response.output_text.delta",delta:content} : {choices:[{delta:{content}}]})}\n\n`);
     };
     appendStreaming = write;
+    if (diagramFixture && requests === 1) {
+      const { messages, tools } = JSON.parse(body);
+      const system = JSON.stringify(messages.filter(m => m.role === "system" || m.role === "developer"));
+      assert(system.includes("`mermaid`") && !system.includes("TIMEM_CLI") && !system.includes("timem-artifact"), "CLI guide leaked into System");
+      assert(tools.some(t => t.function.name === "run_bash") && !tools.some(t => ["draw", "publish"].includes(t.function.name)), "diagram must use the existing shell schema");
+    }
+    if (diagramFixture && requests > 1) {
+      const { messages, tools } = JSON.parse(body);
+      const last = messages.filter(m => m.role === "tool").at(-1)?.content ?? "";
+      const action = (name, args) => {
+        const delta = { tool_calls: [{index:0,id:`call_${requests}`,type:"function",function:{name,arguments:JSON.stringify(args)}}] };
+        res.end(`data: ${JSON.stringify({choices:[{delta}]})}\n\ndata: [DONE]\n\n`);
+      };
+      assert(JSON.stringify(tools) === JSON.stringify(JSON.parse(modelInputs[0]).tools), "tools changed during CLI calls");
+      const shell = cmd => action("run_bash", {cmd, timeout_ms:15000});
+      const draw = (format, source) => shell(`"$TIMEM_CLI" diagram draw ${format} <<'DIAGRAM'\n${source}\nDIAGRAM`);
+      const publish = id => shell(`cd / && "$TIMEM_CLI" diagram publish ${id}`);
+      if (requests === 2) {
+        assert(body.includes("timem://skills/timem_diagram/SKILL.md") && !body.includes("viewBox 从 0 0"));
+        return action("readfile",{path:"timem://skills/timem_diagram/SKILL.md"});
+      }
+      if (requests === 3) {
+        assert(last.includes("viewBox 从 0 0") && last.includes("TIMEM_CLI"), "built-in CLI document was not loaded");
+        return draw("mermaid", chart);
+      }
+      const id = last.match(/art_[a-f0-9]{32}/)?.[0];
+      if (requests === 4) {
+        assert(id && last.includes("width") && last.includes("routes") && last.includes("draft"), `offline render failed: ${last}`);
+        chartId = id;
+        return draw("svg", svgDraft("#ffffff").replace(/<text.*<\/text>/, ""));
+      }
+      if (requests === 5) {
+        assert(!id && last.includes("render_failed"), `blank drawing was not rejected: ${last}`);
+        return draw("svg", svgDraft("#2266aa"));
+      }
+      if (requests === 6) {
+        assert(id && last.includes("draft") && last.includes("rendered"), `automatic verification missing: ${last}`);
+        draftId = id;
+        return draw("svg", svgDraft("#aa5544"));
+      }
+      if (requests === 7) {
+        assert(id && id !== draftId && last.includes("draft"), `draft identity lost: ${last}`);
+        svgId = id;
+        await new Promise(resolve => { releaseFinal = resolve; });
+        return publish(id);
+      }
+      if (requests === 8) {
+        assert(id === svgId && last.includes("published") && last.includes("timem-artifact"), `missing publish reference: ${last}`);
+        return action("readfile", {path:`timem://artifacts/${svgId}`});
+      }
+      if (requests === 9) {
+        assert(last.includes("#aa5544") && !last.includes("#2266aa") && last.includes("published") && last.includes("timem-artifact"), `readback wrong source: ${last}`);
+        return publish(chartId);
+      }
+      assert(requests === 10 && id === chartId && last.includes("published"), `Mermaid publish failed: ${last}`);
+      await new Promise(resolve => { releaseAnswer = resolve; });
+      summary = ["HTTP final", "Before diagram · "+svgId, "```timem-artifact\n"+svgId+"\n```", "After diagram · `"+svgId+"` · "+chartId, "```mermaid\n"+chart+"\n```"].join("\n\n");
+      return action("task_finished", {summary});
+    }
     if (protocol === "native" && responses) {
       assert(req.url === "/v1/responses", "wrong Responses route");
       assert(Array.isArray(JSON.parse(body).tools), "native tools missing from request");
@@ -598,7 +663,7 @@ async function main() {
     }
     if (protocol === "native") {
       if (requests === 1) {
-        write("HTTP early response");
+        write("HTTP early response" + (diagramFixture ? "\n\n```mermaid\nflowchart LR\nStart --> Done\n```" : ""));
         await new Promise(resolve => { release = resolve; });
       } else {
         if (scenario === "normal" || scenario === "tools") await new Promise(resolve => { releaseFinal = resolve; });
@@ -631,10 +696,19 @@ async function main() {
     res.end(responses ? `data: ${JSON.stringify({type:"response.completed",response:{status:"completed",model:"preview-test",output:[{type:"message",content:[{type:"output_text",text:fullText}]}],usage:{input_tokens:100,output_tokens:20,total_tokens:120}}})}\n\n` : "data: [DONE]\n\n");
   });
   await new Promise(resolve => model.listen(0,"127.0.0.1",resolve));
-  const child = spawn(resolve(root,"../../target/debug/timem"), ["--no-open","--space",mem,"--port","18987"], {
-    env:{PATH:process.env.PATH,HOME:mem,TIMEM_API_KEY:"dummy",TIMEM_API_PROTOCOL:responses ? "openai-responses" : "openai-compatible",TIMEM_RESPONSE_PROTOCOL:protocol === "native" ? "xml" : protocol,TIMEM_TOOL_CALL_MODE:protocol === "native" ? "native" : "inline",TIMEM_BASE_URL:`http://127.0.0.1:${model.address().port}/v1`,TIMEM_MODEL:"preview-test",TIMEM_WORK_INSTRUCTIONS:"off"}, stdio:["ignore","pipe","pipe"]
+  const hostBinary = process.env.TIMEM_STREAM_TEST_BINARY || resolve(root,"../../target/debug/timem");
+  const startHost = () => spawn(hostBinary, ["--no-open","--space",mem,"--port","18987",...(diagramFixture ? ["--bash-approval","approve"] : [])], {
+    ...(diagramFixture ? {cwd:mem} : {}),
+    env:{PATH:process.env.PATH,HOME:mem,USERPROFILE:mem,...(readerFixture ? {TIMEM_WORK_INSTRUCTION_HOME:join(mem,"home")} : {}),TIMEM_API_KEY:"dummy",TIMEM_API_PROTOCOL:responses ? "openai-responses" : "openai-compatible",TIMEM_RESPONSE_PROTOCOL:protocol === "native" ? "xml" : protocol,TIMEM_TOOL_CALL_MODE:protocol === "native" ? "native" : "inline",TIMEM_BASE_URL:`http://127.0.0.1:${model.address().port}/v1`,TIMEM_MODEL:"preview-test",TIMEM_WORK_INSTRUCTIONS:"off"}, stdio:["ignore","pipe","pipe"]
   });
-  let logs = ""; child.stdout.on("data",x=>logs+=x); child.stderr.on("data",x=>logs+=x);
+  let logs = "";
+  function launch() {
+    const host = startHost();
+    host.stdout.on("data",x=>logs+=x);
+    host.stderr.on("data",x=>logs+=x);
+    return host;
+  }
+  let child = launch();
   let browser, socket;
   const received = [];
   const assertSuccessfulFixtureReads = async () => {
@@ -673,9 +747,15 @@ async function main() {
     
     await browser.call("Page.reload",{ignoreCache:true});
     await waitFor(()=>browser.evaluate(`!!document.querySelector('textarea[aria-label="Message Timem"]')`),"composer missing");
-    await waitFor(() => browser.evaluate(`!!document.querySelector('button.session[title="HTTP streaming acceptance"]')`), "session button missing");
-    await browser.evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]')?.click()`);
+    await waitFor(() => browser.evaluate(`!!${sessionButton("HTTP streaming acceptance")}`), "session button missing");
+    await browser.evaluate(`${sessionButton("HTTP streaming acceptance")}?.click()`);
     if (readerFixture) await setupSkills(browser, mem, waitFor);
+    if (diagramFixture) {
+      await browser.evaluate(`document.querySelector('.skills-button').click()`);
+      const toggle = `Array.from(document.querySelectorAll('.skill-panel .skill-row')).find(row => row.textContent.includes('timem_diagram'))?.querySelector('.skill-switch:not(:disabled)')`;
+      await waitFor(() => browser.evaluate(`(${toggle})?.getAttribute('aria-checked') === 'true'`), "new session did not inherit the diagram default");
+      await browser.evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
+    }
     await browser.evaluate(`(() => { const e=document.querySelector('textarea[aria-label="Message Timem"]'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,'HTTP streaming acceptance'); e.dispatchEvent(new Event('input',{bubbles:true})); })()`);
     await browser.evaluate(`document.querySelector('textarea[aria-label="Message Timem"]').focus()`);
     await browser.call("Input.dispatchKeyEvent",{type:"keyDown",key:"Enter",code:"Enter",windowsVirtualKeyCode:13});
@@ -692,8 +772,8 @@ async function main() {
       await waitFor(() => browser.evaluate(`document.querySelector('.turn-final-delivery')?.textContent.includes('HTTP final')`), "non-stream final missing");
       await waitFor(() => browser.evaluate(`document.querySelector('button.work-title-chip')?.getAttribute('aria-expanded') === 'false'`), "non-stream completion did not collapse work");
       await browser.call("Page.reload", {ignoreCache:true});
-      await waitFor(() => browser.evaluate(`!!document.querySelector('button.session[title="HTTP streaming acceptance"]')`), "non-stream session missing after reload");
-      await browser.evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]').click()`);
+      await waitFor(() => browser.evaluate(`!!${sessionButton("HTTP streaming acceptance")}`), "non-stream session missing after reload");
+      await browser.evaluate(`${sessionButton("HTTP streaming acceptance")}.click()`);
       await waitFor(() => browser.evaluate(`document.querySelector('.turn-final-delivery')?.textContent.includes('HTTP final')`), "non-stream reload lost final");
       assert(await browser.evaluate(`!document.querySelector('.response-preview, .turn-stream-tools')`), "non-stream reload leaked stream UI");
       console.log(`PASS actual Host + HTTP SSE + Chrome: non-stream protocol=${protocol} scenario=${scenario}; final and reload`);
@@ -731,12 +811,12 @@ async function main() {
     }
     if (scenario === "normal") {
       await browser.call("Page.reload", {ignoreCache:true});
-      await waitFor(() => browser.evaluate(`!!document.querySelector('button.session[title="HTTP streaming acceptance"]')`), "session missing after reload");
-      await browser.evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]')?.click()`);
+      await waitFor(() => browser.evaluate(`!!${sessionButton("HTTP streaming acceptance")}`), "session missing after reload");
+      await browser.evaluate(`${sessionButton("HTTP streaming acceptance")}?.click()`);
       await waitFor(()=>browser.evaluate(`document.querySelector('.response-preview')?.textContent.includes('HTTP early response')`), "HTTP streaming reload lost response preview");
-      await browser.evaluate(`document.querySelector('button.session[title="Untitled 1"]')?.click()`);
+      await browser.evaluate(`${sessionButton("Untitled 1")}?.click()`);
       await waitFor(()=>browser.evaluate(`!document.querySelector('[data-session-timeline-active="true"] .response-preview')`), "preview leaked into other Session");
-      await browser.evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]')?.click()`);
+      await browser.evaluate(`${sessionButton("HTTP streaming acceptance")}?.click()`);
       await waitFor(()=>browser.evaluate(`document.querySelector('.response-preview')?.textContent.includes('HTTP early response')`), "switch back lost response preview");
       assert(await browser.evaluate(`(() => { const node=document.querySelector('.response-preview .markdown-body');const range=document.createRange();range.selectNodeContents(node);const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);return selection.toString()==='HTTP early response'; })()`), "partial response text cannot be selected");
     }
@@ -758,6 +838,40 @@ async function main() {
     }
     await browser.evaluate(`window.__previewNode = document.querySelector(".response-preview"); true`);
     release();
+    if (diagramFixture) {
+      // Nobody is asked to confirm: the probe paints offscreen and the turn
+      // continues. Only the rejected blank drawing surfaces, on its tool row,
+      // with the reason; checked drafts are never images in the stream.
+      // Exactly one failed tool row (readfile and draw succeeded), no
+      // decision UI, and the reason is readable on demand.
+      await waitFor(() => browser.evaluate(`document.querySelectorAll('.tool-failure-icon').length === 1 && !document.querySelector('.diagram-review, .inline-decision, .svg-diagram')`), "unexpected interaction or wrong failed tool count for the blank preview");
+      await browser.evaluate(`document.querySelector('.tool-failure-icon').closest('.stream-tool-head').click()`);
+      const reason = () => browser.evaluate(`(() => {
+        const row = document.querySelector('.tool-failure-icon')?.closest('.stream-tool-row');
+        const group = row?.closest('.stream-tool-run');
+        group?.querySelector('.stream-tool-run-toggle[aria-expanded=false]')?.click();
+        const reopen = row?.querySelector('.stream-tool-result-reopen');
+        if (reopen && !reopen.dataset.diagClicked) { reopen.dataset.diagClicked = '1'; reopen.click(); }
+        return row?.querySelector('.stream-tool-result-preview')?.innerText.includes('render_failed');
+      })()`);
+      await waitFor(reason, "render failure reason missing from the tool row");
+      await waitFor(() => !!releaseFinal, "valid draft did not complete");
+      assert(await browser.evaluate(`!document.querySelector('.published-artifact, .svg-diagram') && document.querySelectorAll('.turn-stream-tools .mermaid-diagram').length === 1`), "draft rendered before publish");
+      const api = (id, session = sessionId) => `http://127.0.0.1:18987/api/artifact?session_id=${session}&id=${id}`;
+      assert((await fetch(api(svgId))).status === 404, "draft accessible before publication");
+      releaseFinal();
+      await waitFor(() => !!releaseAnswer, "publication sequence did not finish");
+      const response = await fetch(api(svgId));
+      assert(response.ok && (await response.json()).source === svgDraft("#aa5544"), "wrong published bytes");
+      assert((await fetch(api(draftId))).status === 404 && (await fetch(api(svgId, "other"))).status === 404, "draft or foreign lookup succeeded");
+      for (const id of [svgId, chartId]) {
+        const item = `document.querySelector('.turn-stream-tools [data-artifact-id="${id}"]')`;
+        await waitFor(() => browser.evaluate(`!!${item}`), "publication missing in live stream");
+        await browser.evaluate(`${item}.scrollIntoView({block:'center',behavior:'instant'})`);
+        await waitFor(() => browser.evaluate(`${item}.querySelector('img')?.naturalWidth > 0`), "publication did not paint before answer");
+      }
+      releaseAnswer();
+    }
     if (scenario === "normal" || scenario === "tools") {
       await waitFor(() => !!releaseFinal, "next model request missing");
       assert(await browser.evaluate(`!document.querySelector('.live-interim-answer')`), "stale interim UI remained");
@@ -844,12 +958,42 @@ async function main() {
       return false;
     };
     await waitFor(() => persistedFinal(mem), "final not found in persisted JSON/JSONL records");
+    if (diagramFixture) {
+      // A fresh Host must restore the publication state and work order from disk,
+      // not from the provider conversation or any in-memory browser references.
+      socket.close();
+      child.kill("SIGTERM");
+      assert(await waitForProcessExit(child, 5000), "fixture Host did not stop");
+      child = launch();
+      await waitFor(async () => {
+        try { return (await fetch(`http://127.0.0.1:18987/api/artifact?session_id=${sessionId}&id=${svgId}`)).ok; }
+        catch { return false; }
+      }, "published artifact not available after a cold restart", 30000);
+    }
     await browser.call("Page.reload", {ignoreCache:true});
-    await waitFor(() => browser.evaluate(`!!document.querySelector('button.session[title="HTTP streaming acceptance"]')`), "session missing after final reload");
-    await browser.evaluate(`document.querySelector('button.session[title="HTTP streaming acceptance"]').click()`);
+    await waitFor(() => browser.evaluate(`!!${sessionButton("HTTP streaming acceptance")}`), "session missing after final reload");
+    await browser.evaluate(`${sessionButton("HTTP streaming acceptance")}.click()`);
     await waitFor(() => browser.evaluate(`document.querySelector('.turn-final-delivery')?.textContent.includes('HTTP final')`), "final lost on reload");
+    if (diagramFixture) {
+      await browser.evaluate(`document.querySelector('.turn-final-delivery').scrollIntoView({block:'center',behavior:'instant'})`);
+      await waitFor(() => browser.evaluate(`(() => {
+        const root = document.querySelector('.turn-final-delivery');
+        const img = root?.querySelector('.svg-diagram img');
+        return img?.naturalWidth > 0 && decodeURIComponent(img.src).includes('#aa5544') && root.querySelectorAll('.published-artifact').length === 1 &&
+          root.querySelectorAll('.mermaid-diagram').length === 1 && !root.querySelector('.svg-diagram svg:not(.lucide)') && root.textContent.includes('${chartId}') &&
+          root.textContent.split('${svgId}').length === 3 && root.querySelector('p code')?.textContent === '${svgId}' &&
+          img.closest('figure').previousElementSibling?.textContent.includes('Before diagram · ${svgId}') &&
+          img.closest('figure').nextElementSibling?.textContent.includes('After diagram · ${svgId}');
+      })()`), "reload did not restore exact in-place reference, plain ID and direct Mermaid");
+      const head = `document.querySelector('.turn-diagrams-summary-head')`;
+      await waitFor(() => browser.evaluate(`${head}?.textContent.includes('3')`), "gallery should count one direct work diagram and two publications, not the answer");
+      await browser.evaluate(`${head}.click()`);
+      await waitFor(() => browser.evaluate(`!!document.querySelector('.turn-diagrams-list > figure:first-child .mermaid-diagram')`), "earliest direct Mermaid missing from the gallery");
+      await waitFor(() => browser.evaluate(`Array.from(document.querySelectorAll('.turn-diagrams-summary .published-artifact'),n=>n.dataset.artifactId).join(',') === '${svgId},${chartId}'`),"published IDs not restored in order");
+    }
     const chatUrl = await browser.evaluate(`location.href`);
     if (readerFixture) {
+      assert(modelInputs.some(input => input.includes("`mermaid`")), "Markdown system prompt omitted diagram guidance");
       await verifyDiagram(browser);
       await verifySkills(browser, mem, waitFor, socket, modelInputs, sessionId);
     }
@@ -857,7 +1001,7 @@ async function main() {
     console.log(`PASS actual Host + HTTP SSE + Chrome: api=${responses ? "responses" : "chat"} protocol=${protocol} scenario=${scenario}; browser submission, early preview, final persisted and restored on reload`);
   } catch(error) { console.error(logs); console.error("product process", {pid:child.pid, exitCode:child.exitCode, signalCode:child.signalCode}); console.error("requests",requests); console.error("received event types", received.map(e => e.type)); console.error("command acknowledgements", JSON.stringify(received.filter(e => e.type === "command_ack"))); console.error("action evidence", JSON.stringify(received.flatMap(raw => { const e=raw.type === "semantic_event" ? raw.event : raw; return e.event?.topic?.name === "core.action" ? [e.event.payload] : []; }))); console.error("host errors", JSON.stringify(received.filter(e => JSON.stringify(e).includes("host_error")))); if(browser)console.error(await browser.evaluate("document.body.innerText")); throw error; }
   finally {
-    release?.(); releaseFinal?.(); socket?.close(); if(browser)await browser.close();
+    release?.(); releaseFinal?.(); releaseAnswer?.(); socket?.close(); if(browser)await browser.close();
     child.kill("SIGTERM"); await waitForProcessExit(child,5000);
     model.closeAllConnections(); await new Promise(resolve=>model.close(resolve));
     await rm(mem,{recursive:true,force:true});

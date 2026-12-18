@@ -1174,7 +1174,7 @@ async function main() {
     })()`);
     const mcpColors = await switchColors('.mcp-panel');
     assert(mcpColors.every(([off, on]) => off[0] !== on[0]), "switch tracks distinguish on and off in both themes");
-    const closeMcpPanelPoint = await center(browser, ".mcp-panel-header-actions .icon-button");
+    const closeMcpPanelPoint = await center(browser, '.mcp-panel-header-actions button[aria-label="Close MCP panel"]');
     await click(browser, closeMcpPanelPoint);
     await waitFor(() => browser.evaluate(`!document.querySelector('.mcp-panel')`), "MCP panel closes");
 

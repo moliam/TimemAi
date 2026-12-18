@@ -485,10 +485,7 @@ button:disabled { cursor: not-allowed; }
 .context-clear-button { flex: none; width: 26px; height: 26px; border-radius: 6px; color: #7e8b94; }
 .context-clear-button:hover:not(:disabled) { color: #e5b96b; border-color: #4a3f26; background: #2a2415; }
 .context-clear-button:disabled { opacity: .45; cursor: not-allowed; }
-.mcp-button { position: relative; flex: none; width: 30px; height: 30px; margin-left: 2px; overflow: visible; transition: color .16s ease, border-color .16s ease, background .16s ease, box-shadow .16s ease; }
-.mcp-button.enabled { border-color: transparent; background: #174b78; color: #e8f5ff; box-shadow: inset 0 0 0 1px #79b8ec1f, 0 1px 3px #0003; }
-.mcp-button.enabled:hover { border-color: transparent; background: #1c5a8d; color: #fff; }
-.mcp-button.enabled.selected { border-color: transparent; background: #23689f; box-shadow: inset 0 0 0 1px #b8dcf733, 0 0 0 2px #3988c326; }
+.mcp-button { position: relative; flex: none; width: 30px; height: 30px; margin-left: 2px; overflow: visible; }
 .header-count-badge {
   position: absolute; z-index: 2; top: -9px; right: -5px; pointer-events: none;
   display: grid; place-items: center; min-width: 16px; height: 16px; padding: 0 2px;
@@ -497,7 +494,7 @@ button:disabled { cursor: not-allowed; }
 }
 .mcp-failure-indicator { position: absolute; z-index: 3; right: 2px; bottom: 2px; width: 10px; height: 10px; display: grid; place-items: center; color: #f2bd4b; filter: drop-shadow(0 1px 1px #000b); pointer-events: none; }
 .mcp-failure-indicator svg { width: 9px; height: 9px; stroke-width: 2.25; }
-.mcp-button.has-failures:not(.enabled) { color: #c69a46; }
+.mcp-button.has-failures { color: #c69a46; }
 .mcp-panel { position: absolute; z-index: 10; top: 62px; right: var(--mcp-anchor-right, 24px); left: auto; width: min(520px, calc(100vw - 32px)); max-height: min(680px, calc(100vh - 84px)); display: flex; flex-direction: column; padding: 16px; border: 1px solid #38505c; border-radius: 7px; background: #111b23; box-shadow: 0 22px 60px #0009; }
 .mcp-panel > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding-bottom: 13px; border-bottom: 1px solid #263640; }
 .mcp-panel-header-actions { display: flex; align-items: center; gap: 5px; }
@@ -509,6 +506,9 @@ button:disabled { cursor: not-allowed; }
 .mcp-panel-header-actions .mcp-delete-cancel { border-color: #d5dadd; background: #f7f8f8; color: #111820; box-shadow: 0 2px 7px #0004; }
 .mcp-panel-header-actions .mcp-delete-cancel:hover:not(:disabled) { border-color: #fff; background: #fff; color: #050708; }
 .mcp-panel-header-actions > button:focus-visible { outline: 2px solid #72a9c2; outline-offset: 1px; }
+.mcp-panel-header-actions > .mcp-share-group:disabled { opacity: .45; cursor: not-allowed; }
+.mcp-following { margin: 8px 0 0; color: #7f929d; font-size: 11px; line-height: 1.45; }
+.mcp-share-report { margin: 8px 0 0; padding: 8px 10px; border: 1px solid #2f4a44; border-radius: 6px; color: #8fc4b6; font-size: 12px; line-height: 1.45; }
 .mcp-panel h2 { margin: 4px 0 0; font-size: 16px; } .mcp-session-name { color: #5fcab6; font-weight: 700; }
 .mcp-panel header p { max-width: 330px; margin: 5px 0 0; color: #7f929d; font-size: 11px; line-height: 1.45; }
 .mcp-list { min-height: 110px; overflow-y: auto; margin: 12px -4px 12px 0; padding-right: 4px; }
@@ -613,9 +613,7 @@ button:disabled { cursor: not-allowed; }
   .structured-field-row label:first-child { grid-column: 1 / -1; }
   .structured-field-row label:nth-child(2) { grid-column: 1; }
 }
-:root[data-theme="light"] .mcp-button.enabled { border-color: transparent; background: #dceffc; color: #165b8d; box-shadow: inset 0 0 0 1px #fff9, 0 1px 3px #254f6d1a; }
-:root[data-theme="light"] .mcp-button.enabled:hover { border-color: transparent; background: #cbe6f8; color: #0c4f80; }
-:root[data-theme="light"] .mcp-button.enabled.selected { border-color: transparent; background: #b9ddf5; color: #0b4b79; box-shadow: inset 0 0 0 1px #fff8, 0 0 0 2px #4d98ca26; }
+:root[data-theme="light"] .mcp-button.has-failures { color: #9a6a12; }
 :root[data-theme="light"] .mcp-panel { border-color: #cfd9dd; background: #fff; box-shadow: 0 22px 60px #24343d30; }
 :root[data-theme="light"] .mcp-panel > header,
 :root[data-theme="light"] .mcp-server { border-color: #e3e8ea; }
@@ -8097,6 +8095,70 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 @media (prefers-reduced-motion: reduce) {
   .stream-tool-result-preview-pulse { animation: none; }
 }
+
+/* The two default-selection pages share a type scale and vertical rhythm. */
+.defaults-settings {
+  --defaults-section: 16px; --defaults-name: 14px; --defaults-body: 13px; --defaults-meta: 12px;
+  --defaults-ink: #edf5f1; --defaults-muted: #a9bbb4; --defaults-accent: #91ddc6;
+  --defaults-card: #1d2421; --defaults-head: #26322e; --defaults-rule: #34433d;
+  --defaults-hover: #2b3a34; --defaults-tint: #213832; --defaults-keyline: #396357;
+  width: min(590px, 100%); margin: 0 auto; color: var(--defaults-ink);
+  font-size: var(--defaults-body); line-height: 1.55;
+}
+:root[data-theme="light"] .defaults-settings {
+  --defaults-ink: #182b24; --defaults-muted: #536961; --defaults-accent: #126550;
+  --defaults-card: #fff; --defaults-head: #e9f1ee; --defaults-rule: #d6e2dc;
+  --defaults-hover: #e3efe9; --defaults-tint: #e0f1eb; --defaults-keyline: #a5cfc1;
+}
+.defaults-tabs { display: flex; gap: 22px; margin-bottom: 20px; border-bottom: 1px solid var(--defaults-rule); }
+.defaults-tabs > button {
+  background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px;
+  padding: 3px 1px 10px; font-size: var(--defaults-name); font-weight: 600; line-height: 20px;
+  color: var(--defaults-muted);
+}
+.defaults-tabs > button:hover { color: var(--defaults-ink); }
+.defaults-tabs > button[aria-selected="true"] { color: var(--defaults-accent); border-color: currentColor; }
+.defaults-settings .defaults-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.defaults-settings h3 {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0;
+  color: var(--defaults-ink); font-size: 19px; line-height: 26px; font-weight: 700; letter-spacing: -.015em;
+}
+.defaults-settings h3 span {
+  background: var(--defaults-tint); border-radius: 6px; color: var(--defaults-accent); padding: 2px 7px;
+  font-size: var(--defaults-meta); line-height: 18px; font-weight: 600; letter-spacing: normal;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.defaults-settings .defaults-heading p, .default-mcp-empty p {
+  color: var(--defaults-muted); margin: 6px 0 0; font-size: var(--defaults-body); line-height: 20px;
+}
+.defaults-settings h4 { margin: 0; font-size: var(--defaults-section); font-weight: 650; line-height: 22px; }
+.defaults-settings :is(.skill-open strong, .default-mcp-name) {
+  color: var(--defaults-ink); font-size: var(--defaults-name); font-weight: 600; line-height: 20px;
+}
+.defaults-settings :is(.skill-open span, .default-mcp-info small) {
+  color: var(--defaults-muted); font-size: var(--defaults-body); font-weight: 400; line-height: 20px;
+}
+.defaults-settings :is(.skill-folder span, .default-mcp-group span) {
+  flex: none; color: var(--defaults-muted); font-size: var(--defaults-meta); line-height: 18px;
+  font-weight: 500; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.defaults-settings .session-toggle { width: 36px; height: 22px; }
+.defaults-settings .session-toggle-thumb { width: 14px; height: 14px; top: 3px; left: 3px; }
+.defaults-settings .session-toggle::after { content: ""; position: absolute; inset: -10px -5px; }
+.default-mcp-list, .default-mcp-empty {
+  margin-top: 20px; overflow: hidden; border: 1px solid var(--defaults-rule);
+  border-radius: 12px; background: var(--defaults-card);
+}
+.default-mcp-row, .default-mcp-group { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.default-mcp-group { padding: 10px 16px; background: var(--defaults-head); }
+.default-mcp-group svg, .default-mcp-empty svg { color: var(--defaults-accent); }
+.default-mcp-group span { margin-left: auto; }
+.default-mcp-row { padding: 12px 16px; border-top: 1px solid var(--defaults-rule); }
+.default-mcp-info { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.default-mcp-name { overflow-wrap: anywhere; }
+.default-mcp-empty { text-align: center; padding: 30px 18px; }
+.default-mcp-empty h4 { margin-top: 8px; }
+
 /* ---- Built-in tool banners (timer / memo / mail / memory / compression) ---- */
 /* Standalone status lines: never folded into "tools xN". The logo tile follows
    the theme's muted teal-ink identity instead of saturated accents: a dark,

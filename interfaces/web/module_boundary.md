@@ -57,11 +57,17 @@ It may contain:
   rename groups, and use dnd-kit for keyboard/pointer-accessible ordering and
   cross-group movement. The Host remains authoritative for persisted library
   state.
-- System settings presentation. The first-level System category may expose Host-owned, MEM-persisted configuration such as the exact per-tool model-visible result budget, plus stable browser presentation preferences such as showing answers while they are generated. Experimental switches remain grouped in a distinct Beta subsection. The browser sends intent and renders authoritative snapshot/events; it must not independently enforce Core prompt-size policy.
-- `skill_panel.tsx` renders the current Session’s enabled Skill count, directory, preview and share projections. The closed toolbar control queries only the count. Host replies are authoritative; only transient views and request correlation live in the browser.
+- System settings presentation. The first-level System category may expose Host-owned, MEM-persisted configuration such as the exact per-tool model-visible result budget, plus stable browser presentation preferences such as showing answers while they are generated. Experimental switches remain grouped in a distinct Beta subsection. The browser sends intent and renders authoritative snapshot/events; it must not independently enforce Core prompt-size policy. The Skills / MCP category has two Host-owned tabs: default Skills and default MCP. The default MCP tab lists the MEM's server definitions with a "default enabled" switch per definition; the switch is the browser's intent only and `mcp_defaults_changed` / snapshots are authoritative.
+- `skill_panel.tsx` renders the current Session’s enabled Skill count, directory, preview and share projections. The closed toolbar control queries only the count. The Open system settings shortcut opens the same built-in and user selection page as Settings. Editing defaults targets new Sessions only. The one-shot apply review uses the entire Host catalog, not the search results; the browser sends only its revision after confirmation and renders the private Host report. An accepted ACK can change the wait label only. No success, counts or automatic retries may come from ACKs, invalidation or a timeout. The Session panel refreshes on Session invalidation, not template edits. The share picker's "share to all Sessions in the same group" button sends one `share_group` action and renders the Host's count-only report; the browser never enumerates group members or merges selections itself. Host replies are authoritative; only transient views and request correlation live in the browser.
 - MCP server management presentation: transport-specific forms, connection and
   tool-count status, per-Session enable switches, reconnect/edit/delete
-  controls, responsive layout, and redacted secret placeholders.
+  controls, responsive layout, and redacted secret placeholders. The panel
+  shows whether the Session still follows the MEM default and offers an
+  "add to all Sessions in the same group" button whose merge runs on the Host;
+  the browser only renders the matching `mcp_group_share_result` count. Ordered
+  `mcp_updated` events carry both selection and default ownership. The header MCP
+  button mirrors the Skill button: a count badge only, never a tinted
+  background for selected servers; the failure marker is independent.
 - Bounded client history and revision-aware projection storage for WebSocket
   data, plus progressive DOM mounting and UI-owned scroll anchoring for long
   conversations. Agent lifecycle state is rendered from the authoritative Host

@@ -1,7 +1,7 @@
 import { ArtifactScope, PublishedArtifact } from "./published_artifact";
 import { confirmedDrawings, ConfirmedDiagrams, probeDiagram, renderProbe, SVG_REVIEW, SVG_RESULT, type DiagramReply } from "./svg_diagram";
 import { useThrottledValue } from "./use_throttled_value";
-import { SkillButton, type SkillListener } from "./skill_panel";
+import { DefaultSkillSettings, SkillButton, type SkillCommand, type SkillListener, type SkillTransport } from "./skill_panel";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon } from "./tool_invocation";
 import { ToolBanner, ToolBannerDetails } from "./tool_banner";
@@ -104,12 +104,14 @@ import {
   Send,
   Share2,
   Settings,
+  PackageOpen,
   Shield,
   Sparkles,
   Star,
   Terminal,
   SquareTerminal,
   TriangleAlert,
+  Users,
   Trash2,
   User,
   Wrench,
@@ -866,6 +868,7 @@ function TimemApp() {
     showAppearance && settingsSection === "memory";
   const [skillBaseline, setSkillBaseline] = useState(0);
   const skillListener = useRef<SkillListener | null>(null);
+  const defaultSkillListener = useRef<SkillListener | null>(null);
   const [showMcp, setShowMcp] = useState(false);
   const [mcpPanelAnchorRight, setMcpPanelAnchorRight] = useState<number | null>(null);
   const [newSessionTarget, setNewSessionTarget] = useState<{
@@ -931,6 +934,7 @@ function TimemApp() {
   const [revealedMcpSecrets, setRevealedMcpSecrets] = useState<
     Record<string, Record<string, string>>
   >({});
+  const [mcpGroupReport, setMcpGroupReport] = useState<{ sessionId: string; count: number } | null>(null);
   const [pendingHistorySessionIds, setPendingHistorySessionIds] = useState<
     Set<string>
   >(() => new Set());
@@ -1103,6 +1107,7 @@ function TimemApp() {
   const closeMcpPanel = useCallback((restoreFocus = true) => {
     setShowMcp(false);
     setRevealedMcpSecrets({});
+    setMcpGroupReport(null);
     if (restoreFocus) mcpButtonRef.current?.focus({ preventScroll: true });
   }, []);
   // Open the MCP panel next to its trigger instead of at a fixed left inset.
@@ -1432,7 +1437,7 @@ function TimemApp() {
     [snapshotReady],
   );
 
-  const sendSkillCommand = useCallback((command: Extract<ClientCommand, { type: "skills" }>, id: string) => {
+  const sendSkillCommand = useCallback((command: SkillCommand, id: string) => {
     if (!sendCommand(command, id)) return undefined;
     return () => { sentCommandsRef.current.delete(id); };
   }, [sendCommand]);
@@ -2021,6 +2026,7 @@ function TimemApp() {
     setDeleteEndpointCandidates([]);
     setRevealedSessionApiKeys({});
     setRevealedMcpSecrets({});
+    setMcpGroupReport(null);
     setPendingHistorySessionIds(new Set());
     setPendingUploadSessionIds(new Set());
     setPendingUploadFiles({});
@@ -2308,6 +2314,12 @@ function TimemApp() {
         eventCursorRef.current = event.event_seq;
         return;
       }
+      if (event.type === "default_skill_result" || event.type === "default_skills_changed") {
+        // Older hosts omitted the scope because some sessions followed every edit.
+        if (event.type === "default_skill_result" || event.sessions_changed !== true) defaultSkillListener.current?.(event);
+        if (event.type === "default_skills_changed" && event.sessions_changed !== false) skillListener.current?.(event);
+        return;
+      }
       if (event.type === "skill_result" || event.type === "skills_changed") {
         skillListener.current?.(event);
         return;
@@ -2320,13 +2332,30 @@ function TimemApp() {
         return;
       }
       if (event.type === "command_ack") {
-        if (event.status === "accepted") return;
+        if (event.status === "accepted") {
+          const pending = sentCommandsRef.current.get(event.command_id);
+          if (pending?.type === "default_skills" && pending.action.op === "apply_all") {
+            defaultSkillListener.current?.(event);
+          }
+          return;
+        }
         if (event.status === "rejected" && finishEndpointShare(
           event.command_id,
           { error: event.error ?? "model_endpoint_share_failed" },
         )) return;
         const completed = sentCommandsRef.current.get(event.command_id);
         sentCommandsRef.current.delete(event.command_id);
+        // Release only the matching command's click guard. ACKs never supply
+        // a selection, share count or server configuration.
+        if (completed?.type === "mcp_server_default_toggle") {
+          removePendingKey(pendingMcpKeysRef, setPendingMcpKeys, `mcp-default:${completed.server_id}`);
+        } else if (completed?.type === "mcp_session_share_group") {
+          removePendingKey(pendingMcpKeysRef, setPendingMcpKeys, "share-group");
+        }
+        if (completed?.type === "default_skills") {
+          if (event.status === "rejected") defaultSkillListener.current?.(event);
+          return;
+        }
         if (completed?.type === "skills") {
           if (event.status === "rejected") skillListener.current?.(event);
           return;
@@ -3172,9 +3201,27 @@ function TimemApp() {
         pushActivity(activity);
         return;
       }
+      if (event.type === "mcp_defaults_changed") {
+        // Only the definition list carries the flags. Each following Session's own
+        // selection arrives separately as its mcp_updated event.
+        setServer((current) =>
+          current ? { ...current, mcp_servers: event.servers } : current,
+        );
+        return;
+      }
+      if (event.type === "mcp_group_share_result") {
+        const request = sentCommandsRef.current.get(event.request_id);
+        if (request?.type === "mcp_session_share_group" && request.session_id === event.session_id) {
+          setMcpGroupReport({ sessionId: event.session_id, count: event.added });
+        }
+        return;
+      }
       if (event.type === "mcp_updated") {
-        pendingMcpKeysRef.current.clear();
-        setPendingMcpKeys(new Set());
+        // Peer updates may precede the private share receipt or a defaults update.
+        for (const key of pendingMcpKeysRef.current) {
+          if (key !== "share-group" && !key.startsWith("mcp-default:")) pendingMcpKeysRef.current.delete(key);
+        }
+        setPendingMcpKeys(new Set(pendingMcpKeysRef.current));
         setRevealedMcpSecrets({});
         setServer((current) =>
           current ? { ...current, mcp_servers: event.servers } : current,
@@ -3183,7 +3230,11 @@ function TimemApp() {
           setSessions((current) =>
             current.map((session) =>
               session.session_id === event.session_id
-                ? { ...session, mcp_server_ids: event.enabled_server_ids }
+                ? {
+                    ...session,
+                    mcp_server_ids: event.enabled_server_ids,
+                    mcp_selection_customized: event.mcp_selection_customized ?? session.mcp_selection_customized,
+                  }
                 : session,
             ),
           );
@@ -5934,6 +5985,10 @@ function TimemApp() {
                 supportsCount={server?.supports_skill_count === true}
                 send={sendSkillCommand}
                 listener={skillListener}
+                onDefaults={server?.supports_default_skills ? () => {
+                  setSettingsSection("skills");
+                  setShowAppearance(true);
+                } : undefined}
                 onOpen={() => {
                   setShowAppearance(false);
                   setShowRuntime(false);
@@ -5948,7 +6003,7 @@ function TimemApp() {
                 ref={mcpButtonRef}
                 title={mcpLabel}
                 aria-label={mcpLabel}
-                className={`icon-button mcp-button ${connectedMcpCount > 0 ? "enabled" : ""} ${failedMcpCount > 0 ? "has-failures" : ""} ${showMcp ? "selected" : ""}`}
+                className={`icon-button mcp-button ${failedMcpCount > 0 ? "has-failures" : ""}`}
                 aria-expanded={showMcp}
                 aria-controls="mcp-panel"
                 onClick={() => {
@@ -6028,6 +6083,21 @@ function TimemApp() {
           </header>
           {showAppearance && (
             <SettingsCenter
+              defaultSkillsSupported={server?.supports_default_skills === true}
+              mcpServers={server?.mcp_servers ?? []}
+              pendingMcpKeys={pendingMcpKeys}
+              onMcpDefaultToggle={(serverId, defaultEnabled) => {
+                const key = `mcp-default:${serverId}`;
+                if (!connected || !addPendingKey(pendingMcpKeysRef, setPendingMcpKeys, key)) return;
+                if (!sendCommand({
+                  type: "mcp_server_default_toggle",
+                  server_id: serverId,
+                  default_enabled: defaultEnabled,
+                })) removePendingKey(pendingMcpKeysRef, setPendingMcpKeys, key);
+              }}
+              skillBaseline={skillBaseline}
+              defaultSkillListener={defaultSkillListener}
+              sendSkillCommand={sendSkillCommand}
               panelRef={appearancePanelRef}
               section={settingsSection}
               onSectionChange={setSettingsSection}
@@ -6139,6 +6209,7 @@ function TimemApp() {
               session={activeSession}
               pendingKeys={pendingMcpKeys}
               revealedSecrets={revealedMcpSecrets}
+              groupReport={mcpGroupReport?.sessionId === activeSession?.session_id ? mcpGroupReport : null}
               onClose={closeMcpPanel}
               onCommand={(key, command) => {
                 if (
@@ -6146,6 +6217,7 @@ function TimemApp() {
                   !addPendingKey(pendingMcpKeysRef, setPendingMcpKeys, key)
                 )
                   return;
+                if (command.type === "mcp_session_share_group") setMcpGroupReport(null);
                 if (!sendCommand(command))
                   removePendingKey(pendingMcpKeysRef, setPendingMcpKeys, key);
               }}
@@ -17299,6 +17371,56 @@ function prefersReducedMotion() {
   );
 }
 
+/** MEM-level "Default MCP" page: which servers new and still-following Sessions enable. */
+function DefaultMcpSettings({ servers, pendingKeys, onToggle }: {
+  servers: McpServerReport[];
+  pendingKeys: Set<string>;
+  onToggle: (serverId: string, defaultEnabled: boolean) => void;
+}) {
+  const t = useT();
+  const selected = servers.filter(server => server.config.default_enabled === true).length;
+  return <section id="default-mcp-pane" className="settings-pane default-mcp-pane" role="tabpanel" aria-labelledby="defaults-mcp-tab">
+    <header className="defaults-heading">
+      <div>
+        <h3>{t("skills.mcpSelection")}
+          {servers.length > 0 && <span>{t("skills.mcpSelected", { count: selected })}</span>}
+        </h3>
+        <p>{t("skills.defaultsMcpHint")}</p>
+      </div>
+    </header>
+    {servers.length === 0 ? <div className="default-mcp-empty">
+      <Plug size={22} aria-hidden="true" />
+      <h4>{t("mcp.noServers")}</h4>
+      <p>{t("skills.mcpEmpty")}</p>
+    </div> : <section className="default-mcp-list" aria-labelledby="default-mcp-servers">
+      <div className="default-mcp-group">
+        <Plug size={16} aria-hidden="true" />
+        <h4 id="default-mcp-servers">{t("skills.mcpServers")}</h4>
+        <span>{t("skills.defaultOn")}</span>
+      </div>
+      {servers.map(server => {
+        const on = server.config.default_enabled === true;
+        const pending = pendingKeys.has(`mcp-default:${server.config.id}`);
+        const status = !server.config.enabled ? t("skills.serverDisabled")
+          : server.state === "connected" ? t("skills.serverConnected", { count: server.tools.length })
+          : server.state === "error" ? t("mcp.connectFailed")
+          : server.state === "connecting" ? t("mcp.connecting")
+          : server.state === "disconnected" ? t("skills.serverDisconnected") : null;
+        return <div className="default-mcp-row" key={server.config.id}>
+          <div className="default-mcp-info">
+            <strong className="default-mcp-name" dir="auto" title={server.config.name}>{server.config.name}</strong>
+            {status && <small>{status}</small>}
+          </div>
+          <button type="button" role="switch" aria-checked={on} disabled={pending}
+            className="session-toggle default-mcp-switch" title={t("skills.toggleDefaultMcp", { name: server.config.name })}
+            aria-label={t("skills.toggleDefaultMcp", { name: server.config.name })}
+            onClick={() => onToggle(server.config.id, !on)}><span className="session-toggle-thumb" aria-hidden="true" /></button>
+        </div>;
+      })}
+    </section>}
+  </section>;
+}
+
 function McpPanel({
   panelRef,
   anchorRight,
@@ -17306,6 +17428,7 @@ function McpPanel({
   session,
   pendingKeys,
   revealedSecrets,
+  groupReport,
   onClose,
   onCommand,
 }: {
@@ -17315,6 +17438,8 @@ function McpPanel({
   session: Session | undefined;
   pendingKeys: Set<string>;
   revealedSecrets: Record<string, Record<string, string>>;
+  /** Host reply of the last group-wide add: how many peer sessions were updated. */
+  groupReport: { count: number } | null;
   onClose: () => void;
   onCommand: (key: string, command: ClientCommand) => void;
 }) {
@@ -17322,6 +17447,8 @@ function McpPanel({
   const [deleteMode, setDeleteMode] = useState(false);
   const [selectedDeleteServerId, setSelectedDeleteServerId] = useState("");
   const enabled = new Set(session?.mcp_server_ids ?? []);
+  const shareKey = "share-group";
+  const sharePending = pendingKeys.has(shareKey);
   useEffect(() => {
     if (
       selectedDeleteServerId &&
@@ -17436,6 +17563,22 @@ function McpPanel({
           )}
           <button
             type="button"
+            className="icon-button mcp-share-group"
+            title={t("mcp.shareGroup")}
+            aria-label={t("mcp.shareGroup")}
+            disabled={!session || enabled.size === 0 || deleteMode || sharePending}
+            onClick={() => {
+              if (!session) return;
+              onCommand(shareKey, {
+                type: "mcp_session_share_group",
+                session_id: session.session_id,
+              });
+            }}
+          >
+            <Users size={16} />
+          </button>
+          <button
+            type="button"
             className="icon-button"
             title="Close MCP panel"
             aria-label="Close MCP panel"
@@ -17445,6 +17588,16 @@ function McpPanel({
           </button>
         </div>
       </header>
+      {!editing && session?.mcp_selection_customized !== undefined && (
+        <p className="mcp-following">{t(session.mcp_selection_customized ? "skills.independentMcp" : "skills.followingMcp")}</p>
+      )}
+      {groupReport && (
+        <p className="mcp-share-report" role="status">
+          {groupReport.count > 0
+            ? t("mcp.shareGroupDone", { count: groupReport.count })
+            : t("mcp.shareGroupNone")}
+        </p>
+      )}
       {editing ? (
         <McpEditor
           config={editing}
@@ -18131,11 +18284,21 @@ type SettingsSection =
   | "endpoints"
   | "memory"
   | "context"
+  | "skills"
+  | "defaults-mcp"
   | "chat"
   | "governance"
   | "about";
 
 type SettingsCenterProps = {
+  defaultSkillsSupported: boolean;
+  /** MEM-level MCP definitions, for the "Default MCP" settings page. */
+  mcpServers: McpServerReport[];
+  pendingMcpKeys: Set<string>;
+  onMcpDefaultToggle: (serverId: string, defaultEnabled: boolean) => void;
+  skillBaseline: number;
+  defaultSkillListener: SkillTransport["listener"];
+  sendSkillCommand: SkillTransport["send"];
   panelRef: MutableRefObject<HTMLElement | null>;
   section: SettingsSection;
   onSectionChange: (section: SettingsSection) => void;
@@ -18665,6 +18828,17 @@ const SettingsCenter = memo(function SettingsCenter(
                 <strong>{t("settings.context")}</strong>
               </span>
             </button>
+            {props.defaultSkillsSupported && <button
+              type="button"
+              aria-controls="defaults-pane"
+              className={section === "skills" || section === "defaults-mcp" ? "active" : ""}
+              aria-current={section === "skills" || section === "defaults-mcp" ? "page" : undefined}
+              disabled={switchPending}
+              onClick={() => selectSettingsSection("skills")}
+            >
+              <PackageOpen size={16} />
+              <span><strong>{t("skills.defaultsSection")}</strong></span>
+            </button>}
             <button
               type="button"
               className={section === "chat" ? "active" : ""}
@@ -18703,6 +18877,24 @@ const SettingsCenter = memo(function SettingsCenter(
             </button>
           </nav>
           <div className="settings-center-content">
+            {(section === "skills" || section === "defaults-mcp") && props.defaultSkillsSupported && connected && !switchPending && (
+              <div id="defaults-pane" className="defaults-settings">
+                <div className="defaults-tabs" role="tablist" aria-label={t("skills.defaultsSection")}>
+                  <button id="defaults-skills-tab" type="button" role="tab" aria-selected={section === "skills"}
+                    aria-controls={section === "skills" ? "default-skills-pane" : undefined}
+                    onClick={() => selectSettingsSection("skills")}>{t("skills.defaults")}</button>
+                  <button id="defaults-mcp-tab" type="button" role="tab" aria-selected={section === "defaults-mcp"}
+                    aria-controls={section === "defaults-mcp" ? "default-mcp-pane" : undefined}
+                    onClick={() => selectSettingsSection("defaults-mcp")}>{t("skills.defaultsMcp")}</button>
+                </div>
+                {section === "skills" ? (
+                  <DefaultSkillSettings key={props.skillBaseline} listener={props.defaultSkillListener} send={props.sendSkillCommand} />
+                ) : (
+                  <DefaultMcpSettings servers={props.mcpServers} pendingKeys={props.pendingMcpKeys}
+                    onToggle={props.onMcpDefaultToggle} />
+                )}
+              </div>
+            )}
             {section === "appearance" && (
               <section
                 className="settings-pane appearance-settings-pane"

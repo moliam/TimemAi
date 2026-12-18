@@ -9,6 +9,7 @@ import { WireEvent } from "./protocol";
 const DIRECT_EVENT_TYPES: ReadonlySet<WireEvent["type"]> = new Set([
   "command_ack",
   "skill_result",
+  "default_skill_result",
   "host_error",
   "runtime_notice",
   "history_page",
@@ -22,6 +23,7 @@ const DIRECT_EVENT_TYPES: ReadonlySet<WireEvent["type"]> = new Set([
   "favorite_capacity_reached",
   "favorite_capacity_updated",
   "favorite_deleted",
+  "mcp_group_share_result",
   "mcp_server_secrets_revealed",
   "model_endpoint_import_scanned",
   "model_endpoint_secret_revealed",

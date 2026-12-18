@@ -58,7 +58,9 @@ describe("production wire delivery contract", () => {
     { type: "favorite_capacity_updated", capacity: { used_bytes: 0, limit_bytes: null, used_percent: null } },
     { type: "favorite_deleted", favorite_id: "favorite-a" },
     { type: "session_api_key_revealed", session_id: "session-a", api_key: "secret" },
+    { type: "default_skill_result", request_id: "r", result: { kind: "changed" } },
     { type: "skill_result", request_id: "r", session_id: "s", result: { kind: "content", path: "SKILL.md", text: "preview" } },
+    { type: "mcp_group_share_result", request_id: "r", session_id: "s", added: 0 },
     { type: "mcp_server_secrets_revealed", server_id: "mcp-a", values: {} },
     { type: "model_endpoint_secret_revealed", endpoint_id: "endpoint-a", api_key: "secret" },
     { type: "model_endpoint_import_scanned", candidates: [], issues: [] },
@@ -86,7 +88,9 @@ describe("production wire delivery contract", () => {
     "attachment_removed",
     "tool_repo_updated",
     "mcp_updated",
+    "mcp_defaults_changed",
     "skills_changed",
+    "default_skills_changed",
   ] as WireEvent["type"][])("requires semantic envelopes for authoritative %s events", (type) => {
     const event = { type } as WireEvent;
     expect(isDirectWireEvent(event)).toBe(false);

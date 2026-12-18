@@ -169,6 +169,8 @@ export type Session = {
   restored_context_prompt_tokens?: number | null;
   tools: ToolSummary[];
   mcp_server_ids: string[];
+  /** False while this Session still follows the MEM default MCP selection. */
+  mcp_selection_customized?: boolean;
   runtime_profile?: {
     model_endpoint_id?: string | null;
     /** Host-observed route for the current request; pending snapshots apply before the next model API request. */
@@ -316,6 +318,8 @@ export type McpServerConfig = {
   id: string;
   name: string;
   enabled: boolean;
+  /** MEM default: new and still-following Sessions enable this server. */
+  default_enabled?: boolean;
   transport: McpTransport;
   request_timeout_ms: number;
 };
@@ -708,6 +712,7 @@ export type Snapshot = {
     version: string;
     protocol_version: number;
     supports_skill_count?: boolean;
+    supports_default_skills?: boolean;
     supports_session_create_endpoint?: boolean;
     port: number;
     bind_host: string;
@@ -760,17 +765,23 @@ export type SkillAction =
   | { op: "toggle"; id: string; enabled: boolean }
   | { op: "forget"; name: string }
   | { op: "targets"; offset: number }
-  | { op: "share"; target_session_id: string };
+  | { op: "share"; target_session_id: string }
+  | { op: "share_group" };
+
+export type DefaultSkillAction =
+  | Extract<SkillAction, { op: "scan" | "content" | "toggle" | "forget" }>
+  | { op: "apply_all"; revision: string };
 
 export type SkillEntry = {
   name: string; description: string; id: string; path: string; enabled: boolean;
 };
 export type SkillDirectory = {
-  path: string; scope: "project" | "user" | "custom"; entries: SkillEntry[];
+  path: string; scope: "project" | "user" | "custom" | "builtin"; entries: SkillEntry[];
   skipped: number; limited: boolean; unavailable: boolean;
 };
-export type SkillCatalog = { directories: SkillDirectory[]; inactive: string[]; disabled: string[] };
+export type SkillCatalog = { follows_defaults?: boolean; default_revision?: string; directories: SkillDirectory[]; inactive: string[]; disabled: string[] };
 export type SkillResult =
+  | { kind: "applied_all"; report: { updated: number; unchanged: number; failed: number } }
   | { kind: "enabled_count"; count: number }
   | { kind: "catalog"; catalog: SkillCatalog }
   | { kind: "content"; path: string; text: string }
@@ -778,9 +789,13 @@ export type SkillResult =
       targets: { session_id: string; display_name: string; question: string }[] }
   | { kind: "shared"; target_session_id: string;
       report: { directories_added: number; choices_added: number; kept: number; skipped: number } }
+  | { kind: "shared_group"; target_sessions: number;
+      report: { directories_added: number; choices_added: number; kept: number; skipped: number } }
   | { kind: "changed" };
 
 export type WireEvent =
+  | { type: "default_skill_result"; request_id: string; result: SkillResult }
+  | { type: "default_skills_changed"; sessions_changed?: boolean }
   | { type: "skill_result"; session_id: string; request_id: string; result: SkillResult }
   | { type: "skills_changed"; session_id: string }
   | {
@@ -1019,10 +1034,14 @@ export type WireEvent =
   | { type: "tool_repo_detail"; session_id: string; detail: ToolDetail }
   | {
       type: "mcp_updated";
+      mcp_selection_customized?: boolean;
       session_id?: string | null;
       servers: McpServerReport[];
       enabled_server_ids: string[];
     }
+  | { type: "mcp_group_share_result"; request_id: string; session_id: string; added: number }
+  /** MEM default flags changed. Session selections arrive in their own mcp_updated events. */
+  | { type: "mcp_defaults_changed"; servers: McpServerReport[] }
   | {
       type: "mcp_server_secrets_revealed";
       server_id: string;
@@ -1046,6 +1065,7 @@ export type WireEvent =
     };
 
 export type ClientCommand =
+  | { type: "default_skills"; action: DefaultSkillAction }
   | { type: "skills"; session_id: string; action: SkillAction }
   | {
       type: "session_create";
@@ -1313,6 +1333,8 @@ export type ClientCommand =
       enabled: boolean;
     }
   | { type: "mcp_server_reconnect"; session_id: string; server_id: string }
+  | { type: "mcp_server_default_toggle"; server_id: string; default_enabled: boolean }
+  | { type: "mcp_session_share_group"; session_id: string }
   | { type: "mcp_server_secrets_reveal"; server_id: string }
   | { type: "mem_switch"; path: string; stop_running: boolean }
   | {
