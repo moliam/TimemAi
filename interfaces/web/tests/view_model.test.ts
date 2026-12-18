@@ -4886,6 +4886,20 @@ describe("web topic view model", () => {
     expect(kept.turns[0]?.final_answer).toBe("streamed answer");
   });
 
+  it("uses terminal file changes for the matching turn, including an empty net result", () => {
+    const active = upsertTurn(upsertTurn(session("session_1"), turn("first")), turn("second"));
+    const changes = { edits: [{ path: "src/one.rs", op: "modified", added_lines: 1 }] };
+    const finished = finishTurn(active, "second", {}, "done", { file_changes: changes });
+    expect(finished.turns.find(t => t.turn_id === "second")?.file_changes).toEqual(changes);
+    expect(finished.turns.find(t => t.turn_id === "first")?.file_changes).toBeUndefined();
+
+    // An older Host omits the field; a revert explicitly replaces the snapshot.
+    const snapshot = upsertTurn(session("session_1"), { ...turn("second"), file_changes: changes });
+    expect(finishTurn(snapshot, "second", {}).turns[0].file_changes).toEqual(changes);
+    const reverted = finishTurn(snapshot, "second", {}, "done", { file_changes: { edits: [] } });
+    expect(reverted.turns[0].file_changes?.edits).toEqual([]);
+  });
+
   it("never lets a ToolGen child response replace the primary final answer", () => {
     const primary = topic("core.model.response", {
       status: "finished",

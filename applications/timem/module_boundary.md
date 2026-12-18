@@ -164,6 +164,9 @@ The product Web host is split by internal responsibility under `src/server/`:
   bounded `work_diagrams` projection travels on the Turn and terminal outcome.
   It stores no separate history, grants no permission to render SVG, and
   does not parse private reasoning, tools or final answers.
+- Fold file changes before trimming events. Deliver the bounded `file_changes`
+  on both the Turn snapshot and its terminal outcome, including an empty `edits`
+  list after a revert. Completion does not require a final model response topic.
 - Session-scoped ToolGen commands and ToolRepo projections. The Web host may
   start ToolGen manually for an exact completed turn, attach optional user
   guidance, list/search/detail/rename tools, and request opening a validated

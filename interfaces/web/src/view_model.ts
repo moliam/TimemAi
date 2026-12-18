@@ -1656,7 +1656,7 @@ export function finishTurn(
   turnId: string | null | undefined,
   completion: TurnCompletion,
   outcomeText?: string,
-  workDiagrams?: WebTurn["work_diagrams"],
+  summaries?: Pick<WebTurn, "work_diagrams" | "file_changes">,
 ): Session {
   const workers = session.workers.map((worker) =>
     worker.state === "working" ? { ...worker, state: "ready" } : worker,
@@ -1684,7 +1684,8 @@ export function finishTurn(
             state: "finished",
             completion,
             final_answer: turn.final_answer ?? (summary || undefined),
-            work_diagrams: workDiagrams ?? turn.work_diagrams,
+            work_diagrams: summaries?.work_diagrams ?? turn.work_diagrams,
+            file_changes: summaries?.file_changes ?? turn.file_changes,
           }
         : turn,
     ),

@@ -3593,7 +3593,7 @@ function TimemApp() {
                   event.turn_id,
                   event.outcome.completion ?? {},
                   event.outcome.text,
-                  event.outcome.work_diagrams,
+                  event.outcome,
                 )
               : session,
           ),

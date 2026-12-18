@@ -926,6 +926,7 @@ export type WireEvent =
         message_id?: string | null;
         completion?: TurnCompletion;
         work_diagrams?: WebWorkDiagrams | null;
+        file_changes?: WebTurnFileChanges;
       };
     }
   | {

@@ -20536,14 +20536,16 @@ fn handle_scoped_worker_event(
             } else {
                 None
             };
-            let (message_id, turn_id, work_diagrams) = if let Ok(mut sessions) =
-                state.sessions.lock()
-            {
+            let mut terminal_outcome = json!({
+                "text": outcome.text,
+                "completion": completion,
+                "work_diagrams": null,
+            });
+            let (message_id, turn_id) = if let Ok(mut sessions) = state.sessions.lock() {
                 sessions
                     .get_mut(session_id)
                     .map(|session| {
                         let turn_id = session.active_turn_id.take();
-                        let mut work_diagrams = None;
                         session.pending_turn_id = None;
                         session.cancelling_turn_id = None;
                         if let Some(active_turn_id) = turn_id.as_deref() {
@@ -20555,7 +20557,12 @@ fn handle_scoped_worker_event(
                                 turn.state = "finished".to_string();
                                 turn.completion = Some(completion.clone());
                                 if !turn.work_diagrams.is_empty() {
-                                    work_diagrams = Some(turn.work_diagrams.clone());
+                                    terminal_outcome["work_diagrams"] = json!(&turn.work_diagrams);
+                                }
+                                // Live clients may receive no further snapshot. Send the folded
+                                // projection even when a revert left an explicit empty edit list.
+                                if let Some(changes) = &turn.file_changes {
+                                    terminal_outcome["file_changes"] = json!(changes);
                                 }
                             }
                         }
@@ -20618,7 +20625,7 @@ fn handle_scoped_worker_event(
                                             message.id.clone()
                                         })
                                 });
-                        (message_id, turn_id, work_diagrams)
+                        (message_id, turn_id)
                     })
                     .unwrap_or_default()
             } else {
@@ -20641,13 +20648,14 @@ fn handle_scoped_worker_event(
                 );
             }
             let _ = persist_web_session(state, session_id);
+            terminal_outcome["message_id"] = json!(message_id);
             publish_core_semantic(
                 state,
                 session_id,
                 WireEvent::TurnFinished {
                     session_id: session_id.to_string(),
                     turn_id,
-                    outcome: json!({ "text": outcome.text, "message_id": message_id, "completion": completion, "work_diagrams": work_diagrams }),
+                    outcome: terminal_outcome,
                 },
             );
             // Accepted-but-unconsumed supplements belong to the just-finished

@@ -682,6 +682,64 @@ fn final_model_response_turn_edits_ship_the_net_diff_once() {
 }
 
 #[test]
+fn turn_finished_delivers_net_file_changes_without_an_intervening_snapshot() {
+    let state = routing_test_state();
+    for reverted in [false, true] {
+        let turn = start_web_turn(&state, "session_a", "edit task").unwrap();
+        let append = |body: Value| {
+            append_turn_event(
+                &state,
+                "session_a",
+                Some(&turn.turn_id),
+                "core_topic",
+                json!({"topic": {"name": CORE_TOPIC_ACTION}, "payload": body}),
+            )
+            .unwrap();
+        };
+        let path = "src/example.rs";
+        let row = json!({"path": path, "op": "modified", "added_lines": 1, "removed_lines": 1});
+        let mut edit = row.clone();
+        edit["diff"] = json!("@@ -1 +1 @@\n-old\n+new\n");
+        append(json!({"edits": [edit], "turn_edits": [row]}));
+        if reverted {
+            append(json!({"edits": [row], "turn_edits": []}));
+        }
+        // A native task_finished need not have a final model-response topic.
+        let mut receiver = state.events.subscribe();
+        handle_worker_event(
+            &state,
+            "session_a",
+            CoreSessionWorkerEvent::TurnFinished {
+                outcome: turn_finished_outcome("done", true),
+            },
+        );
+        let changes = std::iter::from_fn(|| receiver.try_recv().ok())
+            .find_map(|frame| {
+                let frame = serde_json::to_value(frame).unwrap();
+                let event = &frame["event"];
+                (event["type"] == "turn_finished" && event["turn_id"] == turn.turn_id)
+                    .then(|| event["outcome"]["file_changes"].clone())
+            })
+            .expect("terminal outcome");
+        let rows = changes["edits"]
+            .as_array()
+            .expect("authoritative file summary");
+        if reverted {
+            assert!(
+                rows.is_empty(),
+                "a reverted edit must clear earlier evidence"
+            );
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["path"], path);
+            assert_eq!(rows[0]["diff"], edit["diff"]);
+            assert_eq!(rows[0]["added_lines"], 1);
+            assert_eq!(rows[0]["removed_lines"], 1);
+        }
+    }
+}
+
+#[test]
 fn snapshot_trimming_keeps_the_turn_file_change_summary() {
     // 终态 turn 的快照只保留最新 40 个事件；「本轮文件修改」是 turn 自己的投影，
     // 不在事件窗口里推导，所以截断不能改变它列出的文件。

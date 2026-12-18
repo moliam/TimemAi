@@ -46,6 +46,9 @@ It may contain:
   ordered publication IDs and inline diagrams, or, for older history, closed diagram fences in public
   work Markdown. An SVG reference alone never authorizes an image. The
   collapsed panel mounts no renderer; the files panel starts expanded.
+  Use the matching Turn's Host-projected `file_changes` from completion or
+  snapshot, never the event tail. An empty list replaces earlier changes;
+  omission by an older Host leaves the snapshot intact.
 - Session selection and rename controls, composer behavior, file-picker UI,
   session-scoped inline decision queues, activity rendering, completion telemetry, and context
   compaction presentation. Destructive MEM-switch confirmation is isolated in
