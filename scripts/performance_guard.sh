@@ -39,6 +39,9 @@ cargo test --release -p timem_shell performance_guard --quiet
 echo "performance_guard: timem browser hot paths"
 pnpm --dir interfaces/web exec vitest run tests/performance_guard.test.ts
 
+echo "performance_guard: Chrome diagram visibility and render reuse"
+DIAGRAM_BENCH=1 pnpm --dir interfaces/web exec node tests/browser/stream-preview-acceptance.mjs
+
 echo "performance_guard: timem browser multi-session streaming CPU budget"
 pnpm --dir interfaces/web exec node tests/browser/multi-session-cpu.mjs --label perf-guard-multi-session-cpu
 

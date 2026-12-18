@@ -1,3 +1,4 @@
+import { isArtifactId } from "./artifact_reference";
 import { parseModelError } from "./model_error";
 import { builtInToolBanner, fileEditsPresentation, mailboxPresentation, memorySearchPresentation, memoPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation } from "./tool_presentation";
 import type { MarkdownOutlineItem } from "./markdown_outline";
@@ -129,8 +130,9 @@ export function boundedTurnEvents(events: WebTurnEvent[]): WebTurnEvent[] {
   while (excess > 0) {
     const event = events[index++];
     const topic = event.payload as unknown as CoreTopicEvent;
-    if (retained.length < 12 && event.source === "core_topic" &&
-        topic.topic?.name === "core.diagram.result" && topic.payload?.status === "confirmed") {
+    const name = topic.topic?.name;
+    const image = name === "core.diagram.published" || (name === "core.diagram.result" && topic.payload?.status === "confirmed");
+    if (event.source === "core_topic" && image && retained.length < 12) {
       retained.push(event);
     } else {
       excess--;
@@ -2081,6 +2083,11 @@ export function enqueueDecision(decisions: Decision[], incoming: Decision) {
   return exists ? decisions : [...decisions, incoming];
 }
 
+export function resolveDiagramReview(decisions: Decision[], event: CoreTopicEvent) {
+  return decisions.filter(({ event: item }) => !(item.topic.name === "core.diagram.review" &&
+    item.session_id === event.session_id && item.payload.request_id === event.payload.request_id));
+}
+
 export function decisionsFromSessions(sessions: readonly Session[]) {
   let decisions: Decision[] = [];
   for (const session of sessions) {
@@ -2088,10 +2095,12 @@ export function decisionsFromSessions(sessions: readonly Session[]) {
       if (turn.state !== "working") continue;
       for (const event of turn.events) {
         if (event.source !== "core_topic") continue;
-        const decision = requestDecision(
-          event.payload as unknown as CoreTopicEvent,
-          turn.turn_id,
-        );
+        const topic = event.payload as unknown as CoreTopicEvent;
+        if (topic.topic?.name === "core.diagram.result") {
+          decisions = resolveDiagramReview(decisions, topic);
+          continue;
+        }
+        const decision = requestDecision(topic, turn.turn_id);
         if (decision) decisions = enqueueDecision(decisions, decision);
       }
     }
@@ -2902,6 +2911,11 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
   const payload = event.payload;
   const label = (value: unknown) => (typeof value === "string" ? value : "");
   switch (event.topic.name) {
+    case "core.diagram.published":
+      return isArtifactId(payload.id) ? {
+        id: clientId(), sessionId: event.session_id, kind: "published_diagram", artifactId: payload.id,
+        title: "", tone: "notice", createdAt: Date.now(),
+      } : null;
     case "core.model.response": {
       const finalAnswer = label(payload.final_answer).trim();
       if (finalAnswer && payload.runtime_phase !== "toolgen") return null;

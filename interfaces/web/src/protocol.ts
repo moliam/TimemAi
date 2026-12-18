@@ -395,14 +395,15 @@ export type WebTurn = {
   /** Host-folded begin-to-end file changes of this turn. Authoritative: the
    * event list is a trimmed transport window and must not be re-aggregated. */
   file_changes?: WebTurnFileChanges | null;
-  /** Closed diagram fences from public work replies, before history trimming. */
+  /** Published IDs and inline work diagrams in display order before history trimming. */
   work_diagrams?: WebWorkDiagrams | null;
   final_answer?: string | null;
   completion?: TurnCompletion | null;
 };
 
 export type WebWorkDiagrams = {
-  items: { language: "mermaid" | "timem-svg"; source: string }[];
+  items: ({ language: "mermaid" | "timem-svg"; source: string; artifact_id?: never }
+    | { artifact_id: string; language?: never; source?: never })[];
   truncated: boolean;
 };
 
@@ -487,6 +488,7 @@ export type BashRepeatPresentation = {
 };
 
 export type Activity = {
+  artifactId?: string;
   id: string;
   sessionId: string;
   /** For `user_supplement`: the full user entry (text, attachments, roles)
@@ -535,6 +537,7 @@ export type Activity = {
     | "context_compress"
     | "toolgen"
     | "free_talk"
+    | "published_diagram"
     | "user_supplement"
     | "memo_notice"
     | "work_file_notice"

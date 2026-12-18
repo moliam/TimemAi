@@ -5,10 +5,19 @@
 // dollars are stripped again so leftover prose stays off the chunk. False
 // positives (e.g. dollars inside inline code) merely load the chunk early;
 // false negatives would show formula source text, so the patterns stay broad.
-const CODE_FENCE = /(^|\n) {0,3}(`{3,}|~{3,})/;
+// A diagram fence isn't a highlight.js language. Don't download the entire
+// enhancement chunk (and parse the answer twice) for diagrams alone. Only
+// skip unambiguous fences; unfamiliar syntax still takes the normal path.
+const CODE_FENCE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/gm;
+const DIAGRAM = /^[ \t]*(?:mermaid|timem-svg|timem-artifact)[ \t]*$/i;
 const MATH_DELIMITER = /\$\$|\$[^\n$]+\$|\\\(|\\\[|\[\/(?:math|inline)\]/;
 
 export function markdownNeedsHeavyEnhancement(normalizedMarkdown: string): boolean {
-  if (CODE_FENCE.test(normalizedMarkdown)) return true;
+  let diagram = "";
+  for (const [, marker, info] of normalizedMarkdown.matchAll(CODE_FENCE)) {
+    if (diagram && marker.startsWith(diagram) && !info.trim()) diagram = "";
+    else if (!diagram && DIAGRAM.test(info)) diagram = marker;
+    else return true;
+  }
   return MATH_DELIMITER.test(normalizedMarkdown.replace(/\\\$/g, ""));
 }

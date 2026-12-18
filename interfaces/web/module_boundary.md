@@ -12,10 +12,16 @@ It may contain:
 
 - React/assistant-ui components, Markdown and syntax highlighting, responsive
   layout, accessibility, themes, animation, and browser-local preferences.
+- `mermaid_render.ts` uses bounded, deterministic layout alternatives and crossing indicators without rewriting source. `svg_diagram.tsx` draws Core-confirmed static images as isolated images only and owns the background render probe: on a running `core.diagram.review` it decodes and paints the exact source offscreen, answers once with `confirmed` or `render_failed`, and renders no dialog; the user is never asked to confirm. Legacy `timem-svg` references require the matching confirmed source or ID from the same turn.
+- `published_artifact.tsx` resolves an ID via the authenticated Host only on visibility. The only inline reference syntax is a closed, standalone `timem-artifact` fence in assistant Markdown. Bare IDs, nested examples and user input must not gain artifact rendering. A direct Mermaid fence is not a publication but belongs in the summary when it occurs in intermediate prose.
 - A closed Markdown fence explicitly labeled `mermaid` may render as a diagram.
   This is presentation, not a model action: the source remains ordinary Markdown
   for copy, replay, and other clients. Run the local renderer in a bounded,
-  cancellable worker only near the viewport. Never insert diagram SVG into the live DOM,
+  cancellable worker only after a stable intersection with the foreground
+  scrollport. `diagram_visibility.ts` shares the viewport and theme observers;
+  `diagram_render.ts` merges identical active jobs and bounds the queue and
+  page-local URL cache. Cached pixels or URLs never authorize a reference.
+  Do not pre-decode offscreen SVG or insert diagram SVG into the live DOM,
   fetch an external rendering service, or apply diagram-supplied configuration.
   Keep source available on failure, unsupported syntax, and budget exhaustion.
   Zoom and pan are local to each viewport. Fullscreen reuses the isolated image,
@@ -37,7 +43,7 @@ It may contain:
   ID or Unsorted; only a Host projection establishes membership.
 - `turn_summary.tsx` gives each work summary an independent, keyboard-operable
   disclosure outside the work frame. `turn_diagrams.tsx` consumes the bounded
-  Host projection or, for older history only, closed diagram fences in public
+  ordered publication IDs and inline diagrams, or, for older history, closed diagram fences in public
   work Markdown. An SVG reference alone never authorizes an image. The
   collapsed panel mounts no renderer; the files panel starts expanded.
 - Session selection and rename controls, composer behavior, file-picker UI,

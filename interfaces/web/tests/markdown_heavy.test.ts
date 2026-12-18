@@ -14,6 +14,14 @@ describe("markdown heavy enhancement content gate", () => {
     expect(markdownNeedsHeavyEnhancement("Costs \\$5 today and \\$19.99 tomorrow.")).toBe(false);
   });
 
+  it("does not load highlighters for diagram fences alone, without masking adjacent math or code", () => {
+    const diagrams = "```mermaid\nflowchart LR\nA --> B\n````\n\n~~~TIMEM-SVG\r\nsvg_draft\r\n~~~";
+    expect(markdownNeedsHeavyEnhancement(diagrams)).toBe(false);
+    expect(markdownNeedsHeavyEnhancement(diagrams + "\n\n```js\nalert(1)\n```")).toBe(true);
+    expect(markdownNeedsHeavyEnhancement("$x$\n\n" + diagrams)).toBe(true);
+    expect(markdownNeedsHeavyEnhancement(diagrams + "\n\n```\nuntyped\n```")).toBe(true);
+  });
+
   it("requests the chunk for code fences and real math", () => {
     expect(markdownNeedsHeavyEnhancement("Example:\n```js\nconst x = 1;\n```")).toBe(true);
     expect(markdownNeedsHeavyEnhancement("Indented fence:\n~~~\nraw\n~~~")).toBe(true);

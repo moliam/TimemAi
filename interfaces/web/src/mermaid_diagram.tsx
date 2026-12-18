@@ -2,87 +2,55 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { createPortal } from "react-dom";
 import { Maximize2, Minimize2, Minus, Plus, Scan } from "lucide-react";
 import { useT } from "./i18n";
-import type { renderDiagram } from "./mermaid_render";
+import { requestDiagram, type Diagram } from "./diagram_render";
+import { observeDiagram } from "./diagram_visibility";
 
-type Diagram = Awaited<ReturnType<typeof renderDiagram>>;
-
-// Only near-viewport blocks request a render. Limit work across restored turns,
-// not just within a single message. Timeouts and unmounts release the worker.
-const waiting = new Set<() => void>();
-let running = 0;
-function schedule(source: string, dark: boolean, receive: (value: Diagram | null) => void) {
-  let worker: Worker | undefined;
-  let timeout: number | undefined;
-  function finish(value?: Diagram | null) {
-    if (waiting.delete(start)) return;
-    if (timeout === undefined) return;
-    clearTimeout(timeout);
-    timeout = undefined;
-    worker?.terminate();
-    running--;
-    if (value !== undefined) receive(value);
-    waiting.values().next().value?.();
-  }
-  function start() {
-    waiting.delete(start);
-    running++;
-    timeout = window.setTimeout(() => finish(null), 5000);
-    try {
-      worker = new Worker(new URL("./mermaid.worker.ts", import.meta.url), { type: "module" });
-      worker.onmessage = ({ data }: MessageEvent<Diagram | null>) => finish(data);
-      worker.onerror = worker.onmessageerror = () => finish(null);
-      worker.postMessage({ source, dark });
-    } catch {
-      finish(null);
+// When skimming back and forth, keep the mounted image briefly. Long histories
+// keep only geometry and viewer state offscreen, not an unbounded second cache.
+export function useDiagram(source: string, width?: number, height?: number) {
+  const container = useRef<HTMLDivElement>(null);
+  const [image, setImage] = useState<Diagram | null>();
+  useEffect(() => {
+    const svg = width !== undefined && height !== undefined ? { width, height } : undefined;
+    if (!svg && (source.length > 12000 || !source.trim())) {
+      setImage(null);
+      return;
     }
-  }
-  if (running < 2) start();
-  else if (waiting.size < 16) waiting.add(start);
-  else receive(null);
-  return () => finish();
+    let release: number | undefined;
+    let loaded: boolean | undefined;
+    const disconnect = observeDiagram(container.current!, !svg, dark => {
+      clearTimeout(release);
+      const cancel = loaded === dark ? undefined : requestDiagram(source, svg ?? dark, result => {
+        loaded = dark;
+        setImage(result);
+      });
+      return () => {
+        cancel?.();
+        if (loaded === undefined) return;
+        release = window.setTimeout(() => {
+          loaded = undefined;
+          setImage(current => current ? { ...current, src: "" } : current);
+        }, 1500);
+      };
+    });
+    return () => {
+      disconnect();
+      clearTimeout(release);
+    };
+  }, [source, width, height]);
+  return { container, image, onError: () => setImage(null) };
 }
 
 export function MermaidDiagram({ source, children }: { source: string; children: ReactNode }) {
   const t = useT();
-  const container = useRef<HTMLDivElement>(null);
-  const [image, setImage] = useState<Diagram | null>();
-  const [maximized, setMaximized] = useState(false);
-  useEffect(() => {
-    if (source.length > 12000 || !source.trim()) {
-      setImage(null);
-      return;
-    }
-    let cancel: (() => void) | undefined;
-    const root = document.documentElement;
-    let lastDark: boolean | undefined;
-    const render = () => {
-      const dark = root.dataset.theme !== "light";
-      if (lastDark === dark) return;
-      lastDark = dark;
-      cancel?.();
-      cancel = schedule(source, dark, setImage);
-    };
-    const theme = new MutationObserver(render);
-    const visible = new IntersectionObserver(entries => {
-      if (!entries[entries.length - 1]?.isIntersecting) {
-        theme.disconnect();
-        return;
-      }
-      theme.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
-      render();
-    }, { rootMargin: "300px" });
-    visible.observe(container.current!);
-    return () => { visible.disconnect(); theme.disconnect(); cancel?.(); };
-  }, [source]);
-  const onError = () => setImage(null);
+  const { container, image, onError } = useDiagram(source);
   return <div className="mermaid-diagram" ref={container} aria-busy={image === undefined}>
-    {image ? <DiagramViewer image={image} onError={onError} onMaximize={() => setMaximized(true)}>
+    {image ? <DiagramImage image={image} onError={onError}>
       {children}
-    </DiagramViewer> : <>
+    </DiagramImage> : <>
       <span className="mermaid-status">{image === null ? t("diagram.fallback") : t("diagram.loading")}</span>
       {children}
     </>}
-    {image && maximized && <DiagramFullscreen image={image} onError={onError} onExit={() => setMaximized(false)} />}
   </div>;
 }
 
@@ -94,9 +62,17 @@ export function diagramScales(image: Pick<Diagram, "width" | "height">, width: n
   return { fit: Math.min(fit, max), min: Math.min(0.1, fit / 2), max };
 }
 
-type ViewerProps = { image: Diagram; onError: () => void };
+type ViewerProps = { image: Diagram; onError: () => void; onLoad?: (image: HTMLImageElement) => void };
 
-function DiagramViewer({ image, onError, onMaximize, full = false, children }: ViewerProps & {
+export function DiagramImage({ children, ...props }: ViewerProps & { children: ReactNode }) {
+  const [maximized, setMaximized] = useState<Diagram>();
+  return <>
+    <DiagramViewer {...props} onMaximize={() => setMaximized(props.image)}>{children}</DiagramViewer>
+    {maximized && <DiagramFullscreen {...props} image={maximized} onExit={() => setMaximized(undefined)} />}
+  </>;
+}
+
+function DiagramViewer({ image, onError, onLoad, onMaximize, full = false, children }: ViewerProps & {
   onMaximize: () => void;
   full?: boolean;
   children?: ReactNode;
@@ -104,21 +80,22 @@ function DiagramViewer({ image, onError, onMaximize, full = false, children }: V
   const t = useT();
   const [showSource, setShowSource] = useState(false);
   const viewport = useRef<HTMLDivElement>(null);
+  const loaded = !!image.src;
   const [zoom, setZoom] = useState<number | null>(null);
   const [size, setSize] = useState({ width: 1, height: 1 });
   useLayoutEffect(() => {
     const view = viewport.current;
-    if (!view) return;
+    if (!view || !loaded) return;
     // Measure the stable outer box, not the image or its scrollbars.
     const measure = () => {
       const width = view.offsetWidth, height = view.offsetHeight;
-      if (width && height) setSize({ width, height });
+      if (width && height) setSize(old => old.width === width && old.height === height ? old : { width, height });
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(view, { box: "border-box" });
     return () => observer.disconnect();
-  }, [showSource]);
+  }, [showSource, loaded]);
   const { fit, min, max } = diagramScales(image, size.width, size.height, full);
   const scale = zoom ?? fit;
   const center = useRef({ x: 0.5, y: 0.5 });
@@ -155,7 +132,7 @@ function DiagramViewer({ image, onError, onMaximize, full = false, children }: V
           aria-label={t("diagram.zoomIn")} onClick={() => changeZoom(scale * 1.25)}><Plus size={16} /></button>
         <button type="button" className="mermaid-fit" title={t("diagram.fit")} aria-label={t("diagram.fit")}
           aria-pressed={zoom === null} onClick={() => changeZoom(null)}><Scan size={16} /></button>
-        <button type="button" className="mermaid-maximize" title={toggleLabel} aria-label={toggleLabel} onClick={onMaximize}>
+        <button type="button" className="mermaid-maximize" disabled={!loaded} title={toggleLabel} aria-label={toggleLabel} onClick={onMaximize}>
           {full ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
         </button>
       </div>}
@@ -190,7 +167,7 @@ function DiagramViewer({ image, onError, onMaximize, full = false, children }: V
           start.moved = true;
           viewport.current!.scrollTo(start.left + dx, start.top + dy);
         }}>
-        <img src={image.src} alt={t("diagram.alt")} draggable={false} onError={onError} />
+        {loaded && <img src={image.src} alt={t("diagram.alt")} draggable={false} onLoad={event => onLoad?.(event.currentTarget)} onError={onError} />}
       </button>
     </div>}
   </>;

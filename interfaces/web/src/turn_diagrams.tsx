@@ -4,6 +4,8 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { useT } from "./i18n";
 import { CodeBlock, remarkMermaid } from "./markdown_render";
 import type { CoreTopicEvent, WebTurn, WebTurnEvent, WebWorkDiagrams } from "./protocol";
+import { isArtifactId } from "./artifact_reference";
+import { PublishedArtifact } from "./published_artifact";
 import { TurnSummary } from "./turn_summary";
 
 const MAX_DIAGRAMS = 48;
@@ -19,6 +21,11 @@ function legacyWorkDiagrams(events: WebTurnEvent[]): WebWorkDiagrams {
   for (const event of events) {
     if (event.source !== "core_topic") continue;
     const { topic, payload } = event.payload as unknown as CoreTopicEvent;
+    if (topic?.name === "core.diagram.published" && isArtifactId(payload?.id)) {
+      if (items.length >= MAX_DIAGRAMS) return { items, truncated: true };
+      items.push({ artifact_id: payload.id });
+      continue;
+    }
     const texts = topic?.name === "core.model.response" ? [payload?.free_talk, payload?.progress]
       : topic?.name === "core.memo" && payload?.op === "stops_finish" ? [payload.summary] : [];
     for (const text of texts) {
@@ -47,7 +54,7 @@ function legacyWorkDiagrams(events: WebTurnEvent[]): WebWorkDiagrams {
   return { items, truncated: false };
 }
 
-export function turnWorkDiagrams(turn: WorkTurn, confirmed?: ConfirmedDrawings) {
+export function turnWorkDiagrams(turn: WorkTurn, confirmed?: ConfirmedDrawings): WebWorkDiagrams | undefined {
   const summary = turn.work_diagrams ?? legacyWorkDiagrams(turn.events);
   if (!Array.isArray(summary.items) || summary.items.length > MAX_DIAGRAMS) return;
   let remaining = MAX_SOURCE;
@@ -55,6 +62,10 @@ export function turnWorkDiagrams(turn: WorkTurn, confirmed?: ConfirmedDrawings) 
   const items: WebWorkDiagrams["items"] = [];
   const seen = new Set<string>();
   for (const item of summary.items) {
+    if (isArtifactId(item?.artifact_id)) {
+      items.push(item);
+      continue;
+    }
     if (!item || typeof item.source !== "string" || (item.language !== "mermaid" && item.language !== "timem-svg")) continue;
     const { language, source } = item;
     if (source.length > remaining) {
@@ -85,7 +96,8 @@ export function TurnDiagramsSummaryBox({ turn, confirmed }: { turn: WorkTurn; co
       </span>
     }>
       <div className="turn-diagrams-list markdown-body">
-        {summary.items.map(({ language, source }, index) => (
+        {summary.items.map(({ language, source, artifact_id }, index) => artifact_id
+          ? <PublishedArtifact key={`${index}:${artifact_id}`} id={artifact_id} /> : (
           <CodeBlock key={index}><code className={`language-${language}`} data-diagram={language}>{source + "\n"}</code></CodeBlock>
         ))}
       </div>

@@ -1,3 +1,5 @@
+import { ArtifactScope, PublishedArtifact } from "./published_artifact";
+import { confirmedDrawings, ConfirmedDiagrams, probeDiagram, renderProbe, SVG_REVIEW, SVG_RESULT, type DiagramReply } from "./svg_diagram";
 import { useThrottledValue } from "./use_throttled_value";
 import { SkillButton, type SkillListener } from "./skill_panel";
 import { compactThinkingTail } from "./thinking_preview";
@@ -240,6 +242,7 @@ import {
   turnInteractionPhase,
   decisionKey,
   decisionsFromSessions,
+  resolveDiagramReview,
   draftForSession,
   enqueueDecision,
   finishSessionDraftSubmission,
@@ -3571,6 +3574,28 @@ function TimemApp() {
         next[sessionIndex] = nextSession;
         return next;
       });
+      if (topic.topic.name === SVG_RESULT) setDecisions(current => resolveDiagramReview(current, topic));
+      // Automatic render probe for a preview Core accepted statically: paint the
+      // exact source offscreen and answer once. No dialog, no user decision.
+      const probe = renderProbe(topic, event.turn_id);
+      if (probe) {
+        const key = decisionKey({ event: topic, turnId: probe.turnId ?? undefined, title: "", detail: "" });
+        if (!pendingDecisionKeysRef.current.has(key)) {
+          pendingDecisionKeysRef.current.add(key);
+          probeDiagram(probe.drawing).then(ok => {
+            pendingDecisionKeysRef.current.delete(key);
+            sendCommandRef.current({
+              type: "topic_reply",
+              session_id: probe.sessionId,
+              worker_id: probe.workerId ?? undefined,
+              topic_name: SVG_REVIEW,
+              request_id: probe.requestId,
+              decision: ok ? "accept" : "decline",
+              payload: { result: ok ? "confirmed" : "render_failed" },
+            });
+          });
+        }
+      }
       const pendingDecision = requestDecision(topic, event.turn_id);
       if (pendingDecision)
         setDecisions((current) => enqueueDecision(current, pendingDecision));
@@ -4364,6 +4389,7 @@ function TimemApp() {
     (
       decision: Decision,
       decisionValue: "accept" | "decline" | "always_allow",
+      review?: DiagramReply,
     ) => {
       if (runtimeLocked) return;
       const key = decisionKey(decision);
@@ -4380,7 +4406,7 @@ function TimemApp() {
             ? event.payload.request_id
             : undefined,
         decision: decisionValue,
-        payload: { summary: decision.detail },
+        payload: review ?? { summary: decision.detail },
       });
       queueMicrotask(() => pendingDecisionKeysRef.current.delete(key));
       if (!sent) {
@@ -10353,6 +10379,7 @@ const VisibleTurnList = memo(function VisibleTurnList({
   onDecisionReply: (
     decision: Decision,
     reply: "accept" | "decline" | "always_allow",
+    review?: DiagramReply,
   ) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
@@ -10434,6 +10461,7 @@ type SessionTimelinePaneProps = {
   onDecisionReply: (
     decision: Decision,
     reply: "accept" | "decline" | "always_allow",
+    review?: DiagramReply,
   ) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
@@ -10747,6 +10775,7 @@ function TimemThread({
   onDecisionReply: (
     decision: Decision,
     reply: "accept" | "decline" | "always_allow",
+    review?: DiagramReply,
   ) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
@@ -13629,6 +13658,7 @@ type TurnInteractionProps = {
   onDecisionReply: (
     decision: Decision,
     reply: "accept" | "decline" | "always_allow",
+    review?: DiagramReply,
   ) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
@@ -14054,7 +14084,9 @@ const TurnInteraction = memo(function TurnInteraction({
     visibleUserEntries.length > 0 &&
     visibleUserEntries.every(({ systemKind }) => systemKind !== null);
 
+  const scope = useMemo(() => ({ sessionId, token: queryToken() }), [sessionId]);
   return (
+    <ArtifactScope value={scope}>
     <article
       className={`turn-interaction ${isWorking ? "active" : "completed"}`}
       data-turn-id={turn.turn_id}
@@ -14218,6 +14250,7 @@ const TurnInteraction = memo(function TurnInteraction({
                   {/* 展开态复用流式呈现：折叠只是折叠，不换另一套行渲染。 */}
                   <StreamWorkProvider value={isWorking}>
                     <StreamActivityPresentation
+                      events={turn.events}
                       activities={workItems.flatMap(({ activity }) =>
                         activity ? [activity] : [],
                       )}
@@ -14243,7 +14276,7 @@ const TurnInteraction = memo(function TurnInteraction({
                       })}
                     </button>
                   )}
-                  {decisions.map((decision, index) => (
+                  {decisions.filter(item => item.event.topic.name !== SVG_REVIEW).map((decision, index) => (
                     <InlineDecision
                       key={decisionKey(decision)}
                       decision={decision}
@@ -14281,7 +14314,9 @@ const TurnInteraction = memo(function TurnInteraction({
         <TurnEditsSummaryBox summary={turnEditsSummary} />
       )}
       {turn.state !== "working" && turn.state !== "pending" && (
-        <TurnDiagramsSummaryBox turn={turn} />
+        <ConfirmedDiagrams value={turn.events}>
+          <TurnDiagramsSummaryBox turn={turn} confirmed={confirmedDrawings} />
+        </ConfirmedDiagrams>
       )}
       {persistentToolGenItems.length > 0 && (
         <div className="turn-persistent-toolgen" aria-label="ToolGen result">
@@ -14354,6 +14389,7 @@ const TurnInteraction = memo(function TurnInteraction({
           </section>
         )}
     </article>
+    </ArtifactScope>
   );
 }, areTurnInteractionPropsEqual);
 
@@ -14607,7 +14643,8 @@ function ModelRetryStatusPill({ status }: { status: ActiveModelRetryStatus }) {
   );
 }
 
-function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activities, responseArriving }: {
+function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activities, responseArriving, events }: {
+  events: WebTurn["events"];
   responseArriving: boolean;
   thoughtText: string;
   thoughtTimelineSeq?: number;
@@ -14691,6 +14728,8 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
       // 已消费的空组截断回溯：更早文本已配给前面动作组，再向前会重复消费、
       // 同段文本渲染两遍（[remark1][remark2][动作][间隔][动作] 场景）。
       if (candidate.consumed) break;
+      // A publication separates prose on either side; never pull a remark across it.
+      if (groupHead(candidate)?.activity?.kind === "published_diagram") break;
       if (remarkSource === -1 && isRemarkGroup(candidate)) remarkSource = back;
       if (thoughtSource === -1 && isThoughtGroup(candidate)) thoughtSource = back;
       if (remarkSource !== -1) break;
@@ -14740,15 +14779,21 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
           ? streamChapterIndex++
           : -1;
         return <StreamToolRun key={key} activities={group.entries.map(entry => entry.activity!)} superseded={superseded} handoffIds={handoffIds}
-          lead={leadEntry ? { text: leadText, markdown: !!leadEntry.activity, chapterIndex: leadChapterIndex } : undefined} />;
+          lead={leadEntry ? { text: leadText, markdown: !!leadEntry.activity, chapterIndex: leadChapterIndex, events } : undefined} />;
       }
       const previewText = group.entries[0].thoughtText;
       if (previewText)
-        return <div key={key} className="stream-thought-text" aria-label="Model thought preview"><StreamText text={previewText} /></div>;
+        return <div key={key} className="stream-thought-text" aria-label="Model thought preview">
+          <ConfirmedDiagrams value={events}><StreamText text={previewText} /></ConfirmedDiagrams>
+        </div>;
       const isProcessChapter = activity?.kind === "free_talk" && !!(activity.detail ?? "").trim();
       const chapterIndex = isProcessChapter ? streamChapterIndex++ : -1;
       return activity?.kind === "free_talk"
-          ? <div key={key} className="stream-thought-text" {...(chapterIndex >= 0 ? { "data-stream-chapter": chapterIndex } : {})}><StreamMarkdown text={activity.detail ?? ""} /></div>
+          ? <div key={key} className="stream-thought-text" {...(chapterIndex >= 0 ? { "data-stream-chapter": chapterIndex } : {})}>
+              <ConfirmedDiagrams value={events}>
+                <StreamMarkdown text={activity.detail ?? ""} />
+              </ConfirmedDiagrams>
+            </div>
           : activity ? <ActivityView key={key} activity={activity} /> : null;
     })}
   </section>;
@@ -14758,7 +14803,7 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
   activities: Activity[];
   superseded: boolean;
   handoffIds: Set<string>;
-  lead?: { text: string; markdown: boolean; chapterIndex: number };
+  lead?: { text: string; markdown: boolean; chapterIndex: number; events: WebTurn["events"] };
 }) {
   const showResults = useToolResultStatus();
   const [expanded, setExpanded] = useState(false);
@@ -14855,7 +14900,9 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
       <div className={`stream-thought-text stream-tool-lead${leadInline ? " inline" : ""}`} {...(lead.chapterIndex >= 0 ? { "data-stream-chapter": lead.chapterIndex } : {})}>
         {leadInline
           ? <span className="stream-tool-lead-text">{lead.text}</span>
-          : lead.markdown ? <StreamMarkdown text={lead.text} /> : <StreamText text={lead.text} />}
+          : <ConfirmedDiagrams value={lead.events}>
+              {lead.markdown ? <StreamMarkdown text={lead.text} /> : <StreamText text={lead.text} />}
+            </ConfirmedDiagrams>}
         {leadInline ? toggleButton : null}
       </div>
     ) : null}
@@ -15326,6 +15373,7 @@ function TurnAnswerDelivery({
       {streamRetained && <StreamProcess closing={turn.state !== "working" && streamArchive} onArchived={onStreamArchived} hostId={processHostId}>
         <StreamWorkProvider value={streamWorking}>
           <StreamActivityPresentation
+            events={turn.events}
             thoughtText={intermediate && !retainedThought ? thoughtText : ""}
             thoughtTimelineSeq={preview?.timeline_seq}
             activities={streamTools}
@@ -15335,22 +15383,24 @@ function TurnAnswerDelivery({
       </StreamProcess>}
       {hasPreview && preview?.interruption && <div className="response-preview-interruption" role="status">{preview.interruption === "cancelled" ? t("interim.previewStopped") : preview.interruption === "network_error" ? t("interim.previewNetworkError") : t("interim.previewModelError")}</div>}
       {(hasFinal || !!previewText) && (
-        <FinalAnswerDelivery
-          text={deliveredText}
-          layoutKey={`${streamRetained}:${workExpanded}`}
-          processSections={processSections}
-          processHostId={streamRetained ? processHostId : undefined}
-          provisional={!hasFinal}
-          streaming={!hasFinal && preview?.response?.status === "streaming"}
-          completion={turn.completion}
-          toolGenPending={toolGenPending}
-          toolGenBlocked={toolGenBlocked}
-          favorite={favorite}
-          favoritePending={favoritePending}
-          onToggleFavorite={onToggleFavorite}
-          onToolGen={onToolGen}
-          onDelete={onDelete}
-        />
+        <ConfirmedDiagrams value={turn.events}>
+            <FinalAnswerDelivery
+              text={deliveredText}
+              layoutKey={`${streamRetained}:${workExpanded}`}
+              processSections={processSections}
+              processHostId={streamRetained ? processHostId : undefined}
+              provisional={!hasFinal}
+              streaming={!hasFinal && preview?.response?.status === "streaming"}
+              completion={turn.completion}
+              toolGenPending={toolGenPending}
+              toolGenBlocked={toolGenBlocked}
+              favorite={favorite}
+              favoritePending={favoritePending}
+              onToggleFavorite={onToggleFavorite}
+              onToolGen={onToolGen}
+              onDelete={onDelete}
+            />
+        </ConfirmedDiagrams>
       )}
       {streamUiMode && streamWorking && modelRetryStatus && (
         <ModelRetryStatusPill status={modelRetryStatus} />
@@ -16609,6 +16659,8 @@ function LiveTurnUsage({ turn }: { turn: WebTurn }) {
 }
 
 function ActivityView({ activity, enterPulse = false }: { activity: Activity; enterPulse?: boolean }) {
+  if (activity.kind === "published_diagram" && activity.artifactId)
+    return <div className="markdown-body"><PublishedArtifact id={activity.artifactId} /></div>;
   if (activity.kind === "reasoning_notice")
     return <div className="turn-work-item notice system-notice reasoning-notice" role="status">
       <span className="activity-mark" aria-hidden="true"><InfinityIcon size={13} /></span>

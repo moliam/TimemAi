@@ -13,6 +13,11 @@ const mainSource = readFileSync(new URL("../src/main.tsx", import.meta.url), "ut
 const revealSource = readFileSync(new URL("../src/stream_reveal.tsx", import.meta.url), "utf8");
 
 describe("stream reveal pacing", () => {
+  it("does not treat a pasted SVG as a publication", () => {
+    const text = "```timem-svg\n<svg/>\n```";
+    expect(renderToStaticMarkup(createElement(StreamText, { text }))).toContain("&lt;svg");
+  });
+
   it("emits nothing without elapsed time or backlog", () => {
     expect(streamRevealDelta(10, 10, 100)).toBe(0);
     expect(streamRevealDelta(15, 10, 100)).toBe(0);

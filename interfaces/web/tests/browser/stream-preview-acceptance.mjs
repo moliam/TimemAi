@@ -528,6 +528,27 @@ async function verifyTurnSummaries(browser, host) {
   await waitFor(() => evalJs(`${open(work)} === 'false' && !!document.querySelector('.turn-diagrams-summary .mermaid-diagram')`), "summary depended on a full history fetch");
   send(makeSession({ state: "ready", workers: [worker("ready")], active_turn_id: null, turns: [{ ...complete, work_diagrams: undefined, file_changes: undefined, final_answer: content }] }));
   await waitFor(() => evalJs(`!${head} && !${files} && !!document.querySelector('.mermaid-diagram')`), "final-only diagram created an empty or duplicate work summary");
+  const oldId = 'svg_' + 'a'.repeat(32);
+  const picture = color => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><circle cx="60" cy="40" r="20" fill="${color}"/></svg>`;
+  const legacy = picture('#345678'), source = picture('#6bb172');
+  const confirm = (name, drawing, origin) => ({event_id: name, source: 'core_topic', created_at_ms: 1,
+    payload: {...topic, topic: {name: 'core.diagram.result'}, payload: {request_id: 'svg_' + name.repeat(32), origin, status:'confirmed', diagram:{source:drawing, width:200, height:100}}}});
+  const items = [oldId, source, 'svg_' + 'c'.repeat(32), picture('#651212')].map(source => ({language:'timem-svg',source}));
+  const restored = { ...complete, turn_id: 'output-svg', file_changes: undefined, events: [confirm('a',legacy),confirm('b',source,'answer'),confirm('d',picture('#aa3322'))], work_diagrams:{items,truncated:false} };
+  const restore = t => send(makeSession({state:'ready', workers:[worker('ready')], active_turn_id:null, turns:[t]}));
+  restore(restored);
+  await waitFor(() => evalJs(`${open(head)} === 'false' && ${head}.textContent.includes('2') && !document.querySelector('.turn-diagrams-summary img')`), 'SVG count, scope or lazy rendering failed');
+  await evalJs(`${head}.click()`);
+  await waitFor(() => evalJs(`document.querySelectorAll('.turn-diagrams-summary .svg-diagram').length === 2`), 'expected both old/new SVG');
+  for (const [i, color] of ['#345678','#6bb172'].entries()) {
+    const card = `document.querySelectorAll('.turn-diagrams-summary .svg-diagram')[${i}]`;
+    await evalJs(`${card}.scrollIntoView({block:'center',behavior:'instant'})`);
+    await waitFor(() => evalJs(`!!${card}.querySelector('img')?.naturalWidth && decodeURIComponent(${card}.querySelector('img').src).includes('${color}')`), 'missing matching SVG artwork');
+  }
+  assert(await evalJs(`!document.querySelector('.turn-diagrams-summary svg:not(.lucide)')`), 'inline SVG injection');
+  restore({...restored, turn_id:'another-task', events:[]});
+  await waitFor(() => evalJs(`!${head}`), 'leaked another turn’s SVG approval');
+  console.log('PASS Chrome old/new SVG summaries, no draft, unknown, unconfirmed or cross-turn references');
   send(base);
   console.log("PASS Chrome independent turn summaries: live, keyboard, folded process, restored early diagram and final-only exclusion");
 }
@@ -569,6 +590,11 @@ async function main() {
   };
   try {
     await waitFor(() => contains("body", "Long task"), "initial snapshot missing");
+    if (process.env.DIAGRAM_BENCH === "1") {
+      const { verifyDiagramViewport } = await import("./diagram-viewport.mjs");
+      await verifyDiagramViewport({ browser, host, makeSession, makeSnapshot, turn, worker, waitFor, sleep, assert });
+      return;
+    }
     if (process.env.TURN_SUMMARY_ONLY === "1") {
       await verifyTurnSummaries(browser, host);
       return;
@@ -639,6 +665,48 @@ async function main() {
       await browser.call("Page.reload", { ignoreCache: true });
       await waitFor(() => contains("body", "Long task"), "round snapshot missing");
     };
+    // A native reply can put the only fenced reference in free_talk, with
+    // just a plain summary in task_finished. Keep the source scoped to its
+    // turn, including when the prose becomes the lead of a folded tool run.
+    {
+      const id = "svg_" + "1".repeat(32);
+      const ref = "```timem-svg\n" + id + "\n```";
+      const source = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160"><polygon points="120,20 20,140 220,140" fill="#118866"/></svg>';
+      const result = { event_id: "drawing", source: "core_topic", created_at_ms: 1, payload: {
+        session_id: "session-1", topic: { name: "core.diagram.result", attributes: {} }, state: { name: "running" },
+        payload: { request_id: id, status: "confirmed", diagram: { source, width: 240, height: 160 } },
+      } };
+      const prose = thoughtEvent("geometry", "## Geometry\n\n" + ref, 2);
+      const events = [result, prose];
+      const verify = async scope => {
+        await waitFor(() => browser.evaluate(`(() => {
+          const root = document.querySelector('[data-turn-id="turn-1"] ' + ${JSON.stringify(scope)});
+          const image = root?.querySelector('.svg-diagram img');
+          return image?.naturalWidth > 0 && decodeURIComponent(image.src.split(',')[1]) === ${JSON.stringify(source)} &&
+            root.querySelectorAll('.svg-diagram').length === 1;
+        })()`), `verified image missing from ${scope}`);
+      };
+      await setRound(events, "");
+      await verify(".stream-continuous-process");
+      events.push(toolEvent("after-geometry", 3));
+      const historyRecords = events.map(event => ({ type: "event", role: "system", turn_id: "turn-1",
+        created_at_ms: event.created_at_ms, kind: "runtime_notice", content: "", source: event.source, payload: event.payload }));
+      host.setSession(makeSession({ state: "ready", active_turn_id: null, historyRecords, turns: [
+        { ...turn("other"), state: "finished", final_answer: ref },
+        { ...turn("turn-1"), state: "finished", events: events.slice(-1), events_slimmed: true, final_answer: "Geometry complete: " + id },
+      ] }));
+      for (const archive of [false, true]) {
+        await browser.evaluate(`localStorage.setItem("timem-web-stream-archive-v1", "${archive}")`);
+        await browser.call("Page.reload", { ignoreCache: true });
+        await waitFor(() => contains("body", "Geometry complete"), "missing geometry turn");
+        if (archive) await browser.evaluate(`document.querySelector('[data-turn-id="turn-1"] .work-title-chip').click()`);
+        await verify(archive ? ".turn-work-content" : ".stream-continuous-process");
+        assert(await browser.evaluate(`!!document.querySelector('[data-turn-id="other"] pre code.language-timem-svg') && !document.querySelector('.turn-final-delivery .svg-diagram')`), "a plain ID or another turn reused the image");
+      }
+      await browser.evaluate(`localStorage.setItem("timem-web-stream-archive-v1", "false")`);
+      host.setSession(makeSession());
+      console.log("PASS Chrome: verified SVG in live prose, retained and expanded history, scoped to one turn");
+    }
     // Real incremental wire metadata must survive a full-turn update in between.
     const oldThought = { ...thoughtEvent("ordered-old", "ORDER_OLD", 1), timeline_seq: 1 };
     const ordered = makeSession({ turns: [{ ...turn("turn-1"), events: [oldThought],

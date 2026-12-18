@@ -1,4 +1,4 @@
-import { Children, isValidElement, memo, useEffect, useState, ReactNode } from "react";
+import { use, Children, isValidElement, memo, useEffect, useState, ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -11,6 +11,9 @@ import { markdownNeedsHeavyEnhancement } from "./markdown_heavy";
 import { extractMarkdownOutline, markdownHeadingId } from "./markdown_outline";
 import { safeMarkdownImageUrl } from "./markdown_security";
 import { MarkdownLink } from "./file_links";
+import { SvgDiagram, useAssistantDiagram, useConfirmedDiagram } from "./svg_diagram";
+import { ArtifactScope, PublishedArtifact } from "./published_artifact";
+import { isArtifactId } from "./artifact_reference";
 import { MermaidDiagram } from "./mermaid_diagram";
 
 // Heavy rehype plugins (highlight.js, KaTeX) load progressively: markdown
@@ -98,6 +101,7 @@ export const MarkdownContent = memo(function MarkdownContent({ text, headingIdPr
 interface CodeNode {
   type: string;
   lang?: string | null;
+  meta?: string | null;
   value?: string;
   position?: { start: { line: number }; end: { line: number; column: number } };
   data?: { hProperties?: Record<string, unknown> };
@@ -106,9 +110,12 @@ interface CodeNode {
 export function remarkMermaid() {
   return (tree: CodeNode, file: { value?: unknown }) => {
     const markdown = String(file.value ?? "");
-    if (!/mermaid/i.test(markdown)) return;
-    function visit(node: CodeNode) {
-      if (node.type === "code" && node.lang?.toLowerCase() === "mermaid") {
+    if (!/mermaid|timem-svg|timem-artifact/i.test(markdown)) return;
+    function visit(node: CodeNode, topLevel: boolean) {
+      // Only an exact, closed, top-level block is an artifact instruction.
+      // Bare IDs, examples in quotes, inline code and language metadata are text.
+      const reference = topLevel && node.lang === "timem-artifact" && !node.meta && isArtifactId(node.value);
+      if (node.type === "code" && (reference || /^(mermaid|timem-svg)$/i.test(node.lang ?? ""))) {
         // The parser excludes a closing fence from the code value. A
         // trailing newline in an open fence also ends on an extra line,
         // but that line cannot contain the required three markers.
@@ -117,11 +124,11 @@ export function remarkMermaid() {
         const lines = 1 + (node.value.match(/\r\n?|\n/g)?.length ?? 0);
         if (end.column >= 4 && end.line - start.line === lines + 1) {
           node.data ??= {};
-          node.data.hProperties = { ...node.data.hProperties, "data-diagram": "mermaid" };
+          node.data.hProperties = { ...node.data.hProperties, "data-diagram": node.lang?.toLowerCase() };
         }
-      } else node.children?.forEach(visit);
+      } else node.children?.forEach(child => visit(child, node === tree));
     }
-    visit(tree);
+    visit(tree, false);
   };
 }
 
@@ -129,18 +136,22 @@ export function CodeBlock({ children }: React.ComponentPropsWithoutRef<"pre">) {
   const child = Children.count(children) === 1 ? Children.only(children) : null;
   const className = isValidElement<{ className?: string }>(child) ? child.props.className ?? "" : "";
   const language = className.match(/(?:^|\s)language-([^\s]+)/)?.[1] ?? "text";
-  const diagram = language.toLowerCase() === "mermaid" && isValidElement<{ "data-diagram"?: string }>(child) && child.props["data-diagram"] === "mermaid";
+  const diagram = isValidElement<{ "data-diagram"?: string }>(child) ? child.props["data-diagram"] : undefined;
   const isPlainText = ["text", "plaintext", "txt"].includes(language.toLowerCase());
   const code = textFromNode(children).replace(/\n$/, "");
+  const scope = diagram ? use(ArtifactScope) : null;
+  const assistant = useAssistantDiagram();
+  const svg = useConfirmedDiagram(diagram === "timem-svg" ? code : "");
   const codeCopySubject = `${language} code`;
-  const { copyState, copy, copyLabel, copyClass } = useTimedClipboardCopy(code, {
+  const { copyState, copy, copyLabel, copyClass } = useTimedClipboardCopy(svg?.source ?? code, {
     idle: `Copy ${codeCopySubject}`,
     copied: `${codeCopySubject} copied`,
     failed: `Copy ${codeCopySubject} failed`,
   });
+  if (assistant && scope && diagram === "timem-artifact" && isArtifactId(code)) return <PublishedArtifact id={code} />;
   return <figure className={`code-block${isPlainText ? " code-block-text" : ""}`}>
     <figcaption><span title={language}>{language}</span><button type="button" className={copyClass} onClick={() => void copy()} title={copyLabel} aria-label={copyLabel}>{copyState === "copied" ? <CheckCheck size={14}/> : <Copy size={14}/>}</button></figcaption>
-    {diagram ? <MermaidDiagram key={code} source={code}><pre>{children}</pre></MermaidDiagram> : <pre>{children}</pre>}
+    {svg ? <SvgDiagram key={code} value={svg} /> : diagram === "mermaid" ? <MermaidDiagram key={code} source={code}><pre>{children}</pre></MermaidDiagram> : <pre>{children}</pre>}
   </figure>;
 }
 

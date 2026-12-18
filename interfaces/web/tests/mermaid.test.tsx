@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 import { MarkdownContent } from "../src/markdown_render";
 import { MarkdownContentFull } from "../src/markdown_pipeline";
 import { diagramScales } from "../src/mermaid_diagram";
-import { renderDiagram } from "../src/mermaid_render";
+import { clearerRoutes, measureRoutes } from "../src/diagram_routes";
+import { checkDiagram, renderDiagram } from "../src/mermaid_render";
 
 describe("Mermaid in Markdown answers", () => {
   it("only opts in explicit, complete Mermaid blocks, before and after syntax highlighting", () => {
@@ -75,5 +76,41 @@ describe("Mermaid viewport", () => {
     const image = { width: 180, height: 120 };
     expect(diagramScales(image, 900, 700, false).fit).toBe(1);
     expect(diagramScales(image, 900, 700, true).fit).toBeGreaterThan(1);
+  });
+});
+
+describe("timem_diagram clean and clear layout", () => {
+  it.each([
+    "flowchart TD\n  A[\"提交订单\"] --> B{\"库存充足？\"}\n  B -->|是| C[\"预留库存\"]\n  B -->|否| D[\"提示缺货\"]\n  C --> E[\"创建支付单\"]",
+    "sequenceDiagram\n  participant U as 用户\n  participant S as 服务\n  participant D as 数据库\n  U->>S: 查询订单\n  S->>D: 按编号读取\n  D-->>S: 返回记录\n  S-->>U: 展示结果",
+    "stateDiagram-v2\n  [*] --> Draft\n  Draft --> Review: 提交\n  Review --> Draft: 退回\n  Review --> Published: 通过\n  Published --> [*]",
+    "classDiagram\n  Reader <|-- FileReader\n  Reader <|-- StreamReader\n  Report --> Reader : uses",
+    "erDiagram\n  CUSTOMER ||--o{ ORDER : places\n  ORDER ||--|{ LINE_ITEM : contains",
+    "mindmap\n  root((发布准备))\n    验证\n      单元测试\n      回归测试\n    交付\n      发布说明\n      回滚方案",
+  ])("uses the same dimensions for local checks and real rendering in both themes: %#", async source => {
+    const light = await renderDiagram(source, false);
+    const dark = await renderDiagram(source, true);
+    expect(dark.src).not.toEqual(light.src);
+    expect(await checkDiagram(source)).toMatchObject({ ok: true, width: light.width, height: light.height });
+  });
+  it("distinguishes a crossing from a junction and ignores redundant collinear waypoints", () => {
+    const route = (...pairs: number[][]) => ({ points: pairs.map(([x,y]) => ({x,y})) });
+    const bar = route([0,50],[40,50],[100,50]);
+    const junction = measureRoutes([bar, route([40,0],[40,50])])!;
+    expect(junction).toMatchObject({crossings:0, bends:0, length:150});
+    const crossing = measureRoutes([bar, route([40,0],[40,100])])!;
+    expect(crossing.crossings).toBe(1);
+    const indirect = measureRoutes([route([0,0],[0,80],[70,80],[70,0])])!;
+    expect(indirect).toMatchObject({detours:1, bends:2, excess:160});
+    expect(clearerRoutes({ ...crossing, length:100 }, junction)).toBe(false);
+    expect(clearerRoutes({ ...indirect, length:120, excess:50, detours:0 }, indirect)).toBe(true);
+  });
+  it("flags dense relationships, preserves the direction and never echoes source in diagnostics", async () => {
+    const report = await checkDiagram("flowchart TD\nA & B & C --> D & E & F");
+    expect(report.routes?.crossings).toBeGreaterThan(0);
+    expect(report.warnings?.length).toBeGreaterThan(0);
+    const failed = await checkDiagram("flowchart LR\nprivate_label -->");
+    expect(failed.ok).toBe(false);
+    expect(JSON.stringify(failed)).not.toContain("private_label");
   });
 });

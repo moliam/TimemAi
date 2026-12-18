@@ -330,7 +330,10 @@ button:disabled { cursor: not-allowed; }
 .code-block figcaption button:hover { background: #22313b; color: #dce8ed; }
 /* Mermaid stays an isolated image. Only its scroll surface scales; the
    toolbar stays in reach, including on a narrow phone or in the top layer. */
-.mermaid-diagram { min-width: 0; padding: 6px 10px 12px; }
+.svg-diagram .mermaid-canvas { background: white; }
+.svg-diagram, .mermaid-diagram { min-width: 0; padding: 6px 10px 12px; }
+.svg-diagram[aria-busy=true], .mermaid-diagram[aria-busy=true] { min-height: min(172px, 40dvh); }
+.mermaid-diagram[aria-busy=true] pre { display: none; }
 .mermaid-status { color: var(--markdown-code-muted); font: 12px/1.5 var(--ui-font); }
 .mermaid-toolbar {
   display: flex;
@@ -381,7 +384,7 @@ button:disabled { cursor: not-allowed; }
   border-radius: 6px;
 }
 /* Leave room to inspect very wide, shallow charts after zooming. */
-.mermaid-diagram .mermaid-viewport { min-height: min(120px, 32dvh); }
+.svg-diagram .mermaid-viewport, .mermaid-diagram .mermaid-viewport { min-height: min(120px, 32dvh); }
 .mermaid-canvas {
   display: block;
   flex: none;

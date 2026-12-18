@@ -71,9 +71,19 @@ work diagrams without opening Thought/Action. This summary starts closed.
 **Files changed in this task** starts open; click its header to hide the list
 without losing the file and line totals. Enter and Space work on either header.
 
-Only closed `mermaid` and `timem-svg` blocks in intermediate model messages
+Simple `mermaid` blocks display directly without creating an artifact.
+For drafts the built-in `timem_diagram` Skill runs `timem diagram draw` and
+`timem diagram publish` through the existing foreground shell. The first checks
+a private draft; the second displays the chosen diagram immediately. The summary
+includes explicit publications in order alongside the direct work diagrams.
+Use the diagram copy button for the full artifact ID. The assistant can read
+back a Session diagram or insert the returned `timem-artifact` block in an
+answer without publishing again. A bare ID stays text. Closed panels do not
+fetch diagram sources.
+
+For inline diagrams, closed `mermaid` and legacy `timem-svg` blocks in work messages
 count. SVG needs a matching confirmation from the same task and a compatible
-viewer. Preview drafts and ordinary `svg` code are not included. Identical diagrams
+viewer. Preview drafts and ordinary `svg` code are not included. Identical inline diagrams
 appear once, revised versions stay in order, and a diagram in the final answer
 alone does not create a second card. The viewer uses the same source, copy,
 zoom and fullscreen controls as the answer. Empty summaries are omitted.
