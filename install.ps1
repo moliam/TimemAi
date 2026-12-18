@@ -123,9 +123,11 @@ function Invoke-TimemInstall {
 
     $timem = Join-Path $RootDir 'target\release\timem.exe'
     $tips = Join-Path $RootDir 'resources\reminder_tips.json'
-    foreach ($path in @($timem, $tips)) { if (-not (Test-Path $path)) { throw "Missing output: $path" } }
+    $diagram = Join-Path $RootDir 'resources\capabilities\skills\timem_diagram\SKILL.md'
+    foreach ($path in @($timem, $tips, $diagram)) { if (-not (Test-Path $path)) { throw "Missing output: $path" } }
     Install-CommandArtifacts $timem $InstallDir
     Copy-FileAtomically $tips (Join-Path $ResourceDir 'reminder_tips.json')
+    Copy-FileAtomically $diagram (Join-Path $ResourceDir 'skills\timem_diagram\SKILL.md')
     $pathAdded = -not $SkipPathUpdate -and (Add-UserPathEntry $InstallDir)
 
     Write-Host ''

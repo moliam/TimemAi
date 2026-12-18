@@ -366,6 +366,11 @@ main() {
   mkdir -p "$INSTALL_DIR"
   install_binary_atomically "$ROOT_DIR/target/release/$COMMAND_NAME" "$INSTALL_DIR/$COMMAND_NAME"
   install_resource_atomically "$REMINDER_TIPS_SOURCE" "$RESOURCE_DIR/reminder_tips.json"
+  # A pinned online release may predate the built-in diagram skill.
+  local diagram="$ROOT_DIR/resources/capabilities/skills/timem_diagram/SKILL.md"
+  if [ -f "$diagram" ]; then
+    install_resource_atomically "$diagram" "$RESOURCE_DIR/skills/timem_diagram/SKILL.md"
+  fi
 
   install_web_alias "$INSTALL_DIR/$WEB_ALIAS_NAME"
   rm -f "$INSTALL_DIR/$OLD_BIN_NAME" "$INSTALL_DIR/$OLD_WRAPPER_NAME"

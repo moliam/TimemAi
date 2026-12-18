@@ -85,6 +85,8 @@ stage_common() {
       ln -s timem "$stage/timem-web"
       ;;
   esac
+  mkdir -p "$stage/skills/timem_diagram"
+  cp resources/capabilities/skills/timem_diagram/SKILL.md "$stage/skills/timem_diagram/"
   cp resources/reminder_tips.json "$stage/reminder_tips.json"
 }
 
@@ -108,6 +110,9 @@ Contents:
   default mode; --shell selects the terminal UI)
 - timem-web: compatibility alias forwarding to timem (symlink on Unix,
   timem-web.cmd on Windows)
+- skills/timem_diagram/SKILL.md: reviewed built-in diagram guide, enabled by default in unconfigured sessions.
+  The diagram CLI ships inside the same executable (timem diagram --help).
+  Draw and publish run from a foreground Timem session, not a separate service.
 - reminder_tips.json: shipped default reminder schedules; user-level overrides
   under the OS configuration directory are never touched
 ${requirements}
@@ -144,15 +149,15 @@ package() {
       stage_common "$stage" "$bin_dir" "$kind" "$target"
       write_readme "$stage" "$version" "$target"
       assets="$out_dir/timem-v$version-$target.zip $out_dir/timem-v$version-$target.tar.gz"
-      make_zip "$stage" "$out_dir/timem-v$version-$target.zip" timem.exe timem-web.cmd reminder_tips.json README-ASSETS.txt
-      (cd "$stage" && tar -czf "$out_dir/timem-v$version-$target.tar.gz" timem.exe timem-web.cmd reminder_tips.json README-ASSETS.txt)
+      make_zip "$stage" "$out_dir/timem-v$version-$target.zip" timem.exe timem-web.cmd reminder_tips.json skills/timem_diagram/SKILL.md README-ASSETS.txt
+      (cd "$stage" && tar -czf "$out_dir/timem-v$version-$target.tar.gz" timem.exe timem-web.cmd reminder_tips.json skills/timem_diagram/SKILL.md README-ASSETS.txt)
       ;;
     *-apple-darwin | *-linux-*)
       kind="unix"
       stage_common "$stage" "$bin_dir" "$kind" "$target"
       write_readme "$stage" "$version" "$target"
       assets="$out_dir/timem-v$version-$target.tar.gz"
-      (cd "$stage" && tar -czf "$out_dir/timem-v$version-$target.tar.gz" timem timem-web reminder_tips.json README-ASSETS.txt)
+      (cd "$stage" && tar -czf "$out_dir/timem-v$version-$target.tar.gz" timem timem-web reminder_tips.json skills/timem_diagram/SKILL.md README-ASSETS.txt)
       ;;
     *)
       echo "unsupported target triple: $target" >&2
@@ -193,7 +198,7 @@ self_test() {
 import sys
 import zipfile
 
-expected = {"timem.exe", "timem-web.cmd", "reminder_tips.json", "README-ASSETS.txt"}
+expected = {"timem.exe", "timem-web.cmd", "reminder_tips.json", "skills/timem_diagram/SKILL.md", "README-ASSETS.txt"}
 with zipfile.ZipFile(sys.argv[1]) as archive:
     names = set(archive.namelist())
 if names != expected:
@@ -202,14 +207,14 @@ PYEOF
 
   local tar_names
   tar_names="$(tar -tzf "$tar_asset" | LC_ALL=C sort | tr '\n' ' ')"
-  if [ "$tar_names" != "README-ASSETS.txt reminder_tips.json timem timem-web " ]; then
+  if [ "$tar_names" != "README-ASSETS.txt reminder_tips.json skills/timem_diagram/SKILL.md timem timem-web " ]; then
     echo "tar member mismatch: $tar_names" >&2
     exit 1
   fi
 
   local win_tar_names
   win_tar_names="$(tar -tzf "$tmp/out/timem-v$version-x86_64-pc-windows-msvc.tar.gz" | LC_ALL=C sort | tr '\n' ' ')"
-  if [ "$win_tar_names" != "README-ASSETS.txt reminder_tips.json timem-web.cmd timem.exe " ]; then
+  if [ "$win_tar_names" != "README-ASSETS.txt reminder_tips.json skills/timem_diagram/SKILL.md timem-web.cmd timem.exe " ]; then
     echo "windows tar member mismatch: $win_tar_names" >&2
     exit 1
   fi

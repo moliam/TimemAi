@@ -69,7 +69,7 @@ each with a `.sha256` sidecar.
 
 Extract the archive, add the extracted directory to PATH, and run `timem`. The
 archive contains only the executable, the `timem-web` compatibility alias, the
-shipped `reminder_tips.json`, and a package README; Rust, build tools, and
+shipped `reminder_tips.json`, `skills/timem_diagram/SKILL.md`, and a package README; Rust, build tools, and
 Node.js are not required. Updates replace the executable only: exit Timem first
 on Windows, extract the newer archive over the same directory, and MEM
 workspaces, Sessions, credentials, and user configuration stay untouched.
@@ -148,6 +148,7 @@ They install:
 
 - `timem`: the single executable; Web is the default mode and `--shell` selects the terminal UI
 - `timem-web`: a compatibility symlink on macOS/Linux or forwarding `.cmd` shim on Windows, not a second executable
+- `resources/skills/timem_diagram/SKILL.md`: built-in [diagram Skill](session-skills.md) under the same installed product resource root. It is on by default unless the MEM has a saved default list or the session has its own selection. The catalog verifies the document against the executable; a standalone or binary-only update can use the embedded copy. No user or third-party Skill directory is modified. `timem diagram --help` verifies the CLI compiled into the same executable. Draw and publish use the current Timem Session through the foreground shell; no extra package, daemon, or PATH setup is needed.
 - `resources/reminder_tips.json`: runtime-loaded default reminder schedules, normally under `~/.local/share/timem/resources` on macOS/Linux or `%LOCALAPPDATA%\TimemAi\share\timem\resources` on Windows
 
 The completion message leads with `timem`. No env file is required to open the

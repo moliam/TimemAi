@@ -12,6 +12,8 @@ mkdir -p "$fixture/interfaces/web/dist" "$fixture/resources"
 printf 'lock\n' > "$fixture/Cargo.lock"
 printf '[workspace]\n' > "$fixture/Cargo.toml"
 printf 'web\n' > "$fixture/interfaces/web/dist/index.html"
+mkdir -p "$fixture/resources/capabilities/skills/timem_diagram"
+printf 'diagram fixture\n' > "$fixture/resources/capabilities/skills/timem_diagram/SKILL.md"
 printf '{"schedules":[]}\n' > "$fixture/resources/reminder_tips.json"
 printf 'template\n' > "$fixture/env_template"
 cat > "$fixture/install.sh" <<'INSTALL'
@@ -104,6 +106,8 @@ for mode in file pipe; do
   [ -x "$install_dir/timem" ]
   [ -L "$install_dir/timem-web" ]
   [ -f "$resource_dir/reminder_tips.json" ]
+  cmp "$fixture/resources/capabilities/skills/timem_diagram/SKILL.md" "$resource_dir/skills/timem_diagram/SKILL.md"
+  [ ! -x "$resource_dir/skills/timem_diagram/SKILL.md" ]
   grep -Fq 'Version:   v9.8.7' "$output"
   grep -Fq 'Run Timem:  timem' "$output"
   grep -Fq 'Update:    rerun the same one-line install command' "$output"

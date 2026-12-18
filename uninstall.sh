@@ -26,6 +26,8 @@ done
 
 rm -f "$INSTALL_DIR/$COMMAND_NAME" "$INSTALL_DIR/$WEB_ALIAS_NAME" "$INSTALL_DIR/$OLD_BIN_NAME" "$INSTALL_DIR/$OLD_WRAPPER_NAME"
 rm -f "$RESOURCE_DIR/reminder_tips.json"
+rm -f "$RESOURCE_DIR/skills/timem_diagram/SKILL.md"
+rmdir "$RESOURCE_DIR/skills/timem_diagram" "$RESOURCE_DIR/skills" 2>/dev/null || true
 rmdir "$RESOURCE_DIR" 2>/dev/null || true
 rmdir "$(dirname "$RESOURCE_DIR")" 2>/dev/null || true
 

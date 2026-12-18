@@ -10,7 +10,10 @@ foreach ($name in @('timem.exe','timem-web.cmd','timem-native-rs.exe','timem-web
     Remove-Item -LiteralPath (Join-Path $InstallDir $name) -Force -ErrorAction SilentlyContinue
 }
 Remove-Item -LiteralPath (Join-Path $ResourceDir 'reminder_tips.json') -Force -ErrorAction SilentlyContinue
-foreach ($directory in @($ResourceDir, (Split-Path $ResourceDir -Parent), $InstallDir)) {
+$skillsDir = Join-Path $ResourceDir 'skills'
+$diagramDir = Join-Path $skillsDir 'timem_diagram'
+Remove-Item -LiteralPath (Join-Path $diagramDir 'SKILL.md') -Force -ErrorAction SilentlyContinue
+foreach ($directory in @($diagramDir, $skillsDir, $ResourceDir, (Split-Path $ResourceDir -Parent), $InstallDir)) {
     if ((Test-Path $directory) -and -not (Get-ChildItem -LiteralPath $directory -Force | Select-Object -First 1)) {
         Remove-Item -LiteralPath $directory -Force
     }
