@@ -4442,7 +4442,7 @@ function TimemApp() {
     : `${t("mailbox.ariaLabel")} · ${mailboxCountLabel}`;
   const mobileSessionsLabel = t(showMobileSessions ? "sessions.closeNavigation" : "sessions.openNavigation");
   const byTime = sidebarLayout.sessionView === "timeline";
-  const timeline = useSessionTimeline(
+  const recentSessions = useSessionTimeline(
     byTime && snapshotReady ? server?.mem.space_dir ?? "" : null,
     sessions,
     sessionGroups,
@@ -4472,7 +4472,7 @@ function TimemApp() {
         left.session_id.localeCompare(right.session_id),
     );
   const sessionBuckets = byTime ? [
-    { id: "__timeline", group: undefined, sessions: timeline.ordered },
+    { id: "__timeline", group: undefined, sessions: recentSessions },
   ] : [
     ...sessionGroups.map((group) => ({
       id: group.id,
@@ -5172,6 +5172,9 @@ function TimemApp() {
                               </div>}
                               {!collapsed && (
                                 <div className="session-group-list">
+                                  {byTime && bucketSessions.length > 0 && (
+                                    <h3 className="session-recent-heading">{t("sessions.recent")}</h3>
+                                  )}
                                   <SortableContext
                                     items={bucketSessions.map(
                                       (session) =>
@@ -5180,7 +5183,6 @@ function TimemApp() {
                                     strategy={verticalListSortingStrategy}
                                   >
                                     {bucketSessions.map((session) => {
-                                      const day = timeline.headings?.get(session.session_id);
                                       const groupName = byTime && session.group_id
                                         ? sessionGroupNames.get(session.group_id)
                                         : undefined;
@@ -5229,7 +5231,6 @@ function TimemApp() {
                                           );
                                       return (
                                         <Fragment key={session.session_id}>
-                                          {day && <h3 className="session-day">{day}</h3>}
                                           <SortableSessionRow
                                             id={`session:${session.session_id}`}
                                             disabled={

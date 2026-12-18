@@ -30,9 +30,10 @@ It may contain:
   `docs/web-i18n-architecture.md`.
 - The browser remembers the grouped/timeline sidebar preference, not a copy
   of Session order. `session_navigation.ts` samples Host activity in local
-  45-minute windows, keeping ties stable. Only grouped view can request manual
-  sorting. New Session chooses a current Host group by ID or Unsorted; only a
-  Host projection establishes membership.
+  45-minute windows, keeping ties stable under one Recent heading. System
+  notices such as runtime restarts are not conversation activity. Only grouped
+  view can request manual sorting. New Session chooses a current Host group by
+  ID or Unsorted; only a Host projection establishes membership.
 - `turn_summary.tsx` gives each work summary an independent, keyboard-operable
   disclosure outside the work frame. `turn_diagrams.tsx` consumes the bounded
   Host projection or, for older history only, closed diagram fences in public

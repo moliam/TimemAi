@@ -1,12 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { getLocale, t } from "./i18n";
 import type { Session, SessionGroup } from "./protocol";
 
 export type SessionView = "grouped" | "timeline";
 export const ACTIVITY_WINDOW_MS = 45 * 60_000;
 
 // Align to local midnight, including in time zones whose UTC offset is not
-// a multiple of 45 minutes. A stable tie can never straddle two date labels.
+// a multiple of 45 minutes.
 export function activityWindow(ms: number) {
   const midnight = new Date(ms).setHours(0, 0, 0, 0);
   return midnight + Math.floor((ms - midnight) / ACTIVITY_WINDOW_MS) * ACTIVITY_WINDOW_MS;
@@ -28,7 +27,9 @@ export function sessionActivity(session: Session) {
   );
   for (let i = session.messages.length - 1; i >= 0; i--) {
     const message = session.messages[i];
-    if (message.local_timestamp) continue;
+    // The Host appends a system restart marker to every restored session.
+    // It separates history, but must not promote idle sessions.
+    if (message.local_timestamp || message.role === "system") continue;
     latest = Math.max(latest, timestamp(message.created_at_ms));
     break;
   }
@@ -86,29 +87,6 @@ export function timelinePositions(
   return rows.sort((a, b) => b.windowStart - a.windowStart);
 }
 
-export function timelineHeadings(rows: Position[], now: number) {
-  const today = new Date(now);
-  const yesterday = new Date(now);
-  yesterday.setDate(today.getDate() - 1);
-  const headings = new Map<string, string>();
-  let previousDay: string | undefined;
-  for (const { id, windowStart } of rows) {
-    const date = new Date(windowStart);
-    const day = windowStart ? date.toDateString() : "";
-    if (day === previousDay) continue;
-    previousDay = day;
-    const label = !day ? t("sessions.noActivityDate")
-      : day === today.toDateString() ? t("sessions.today")
-      : day === yesterday.toDateString() ? t("sessions.yesterday")
-      : date.toLocaleDateString(getLocale(), {
-          month: "short", day: "numeric",
-          year: date.getFullYear() === today.getFullYear() ? undefined : "numeric",
-        });
-    headings.set(id, label);
-  }
-  return headings;
-}
-
 export function useSessionTimeline(space: string | null, sessions: Session[], groups: SessionGroup[]) {
   const [windowStart, setWindowStart] = useState(() => activityWindow(Date.now()));
   useEffect(() => {
@@ -143,7 +121,5 @@ export function useSessionTimeline(space: string | null, sessions: Session[], gr
   useLayoutEffect(() => {
     previous.current = rows && space !== null ? { space, windowStart, rows } : null;
   }, [rows, space, windowStart]);
-  const locale = getLocale();
-  const headings = useMemo(() => rows ? timelineHeadings(rows, windowStart) : null, [rows, windowStart, locale]);
-  return { ordered: timeline?.sessions ?? [], headings };
+  return timeline?.sessions ?? [];
 }

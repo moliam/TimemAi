@@ -681,6 +681,8 @@ try {
     const row = (id, at, group_id) => ({
       ...sessions[0], session_id: id, display_name: id, group_id,
       state: "ready", turns: [], active_turn_id: null, created_at_ms: at,
+      // The Host restores all sessions with a fresh restart notice, including idle ones.
+      messages: [{ id: `restart-${id}`, role: "system", kind: "runtime_restart", text: "Restart", created_at_ms: start }],
     });
     const team = { id: "team", name: "Unsorted" };
     const archive = { id: "archive", name: "Archive" };
@@ -725,8 +727,9 @@ try {
     assert.equal(await evaluate(`document.querySelector('.sidebar').offsetWidth`), 180);
     assert.ok(await evaluate(fits), "grouped toolbar: switch left, create and delete right");
     await click(".session-view-switch");
-    await check(`${names} === 'Recent,Peer,Older' && !!window.nextWindow`, "timeline order or refresh missing");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.session-day'), n => n.textContent)`), ["今天", "昨天"]);
+    await check(`${names} === 'Recent,Peer,Older' && !!window.nextWindow`, "restart notices must not promote older sessions or suppress the refresh");
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.session-list h3'), n => n.textContent)`),
+      ["最近"], "one timeline heading even across different dates");
     assert.equal(await evaluate(`document.querySelectorAll('.session-row[aria-roledescription], .session-group-heading').length`), 0);
     assert.match(await evaluate(`${switchButton}.ariaLabel`), /切换到分组视图.*当前.*时序视图/);
     await check(`JSON.parse(localStorage.getItem('timem.sidebar-layout.v1')).sessionView === 'timeline'`, "view not saved");
@@ -801,7 +804,7 @@ try {
     assert.equal(createCommand.group_id, team.id);
     assert.equal(reorderCommands, 0);
     assert.deepEqual(pageErrors, []);
-    console.log("PASS session views: stable 45-minute refresh, grouped order, compact toolbar, live group choice and removal");
+    console.log("PASS session views: restart-safe recent order, stable 45-minute refresh, grouped order, compact toolbar, live group choice and removal");
   }
 } finally {
   try { browser?.close(); } catch {}

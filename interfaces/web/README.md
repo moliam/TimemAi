@@ -27,11 +27,12 @@ Click it or press Enter or Space to switch. Reduced motion skips the flip.
 Create and delete stay together on the right, with delete last. The sidebar
 remembers the last view on this browser. **Grouped**
 keeps the manual order of groups and their Sessions. **Timeline** (default) shows all
-Sessions, including those in collapsed groups, by recent activity with local
-date headings. It samples creation, messages, queued input and turn activity
-in 45-minute windows. Ties retain their displayed order. Opening a Session
-never promotes it. Hover or focus a Session in Timeline to see its full name
-and group, or just “Unsorted” on the second line if no group is assigned.
+Sessions, including those in collapsed groups, under one **Recent** heading.
+It orders them by creation, conversation messages, queued input and turn
+activity in 45-minute windows, newest first. Ties retain their displayed
+order. Opening a Session or restarting Timem never promotes it. Hover or
+focus a Session in Timeline to see its full name and group, or just
+“Unsorted” on the second line if no group is assigned.
 Timeline does not change manual ordering or hydrate history.
 
 The + on a group preselects that group. The timeline + starts at Unsorted.

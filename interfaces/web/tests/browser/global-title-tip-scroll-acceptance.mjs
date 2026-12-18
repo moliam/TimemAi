@@ -453,6 +453,8 @@ async function main() {
     await expectGroup("分组: 项目 Alpha");
     await switchLanguage("en");
     await expectGroup("Group: 项目 Alpha");
+    assert(await browser.evaluate(`document.querySelector('.session-list h3')?.textContent === 'Recent'`),
+      "the recent heading follows the live language switch");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 950, button: "none", buttons: 0 });
     await browser.evaluate(`document.querySelector('button.session').focus()`);
     await expectGroup("Group: 项目 Alpha");

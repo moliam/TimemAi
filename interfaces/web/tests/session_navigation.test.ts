@@ -1,9 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { appendTurnEvent } from "../src/view_model";
-import { setLocale } from "../src/i18n";
 import type { Session } from "../src/protocol";
 import {
-  activityWindow, ACTIVITY_WINDOW_MS as step, sessionActivity, timelineHeadings, timelinePositions,
+  activityWindow, ACTIVITY_WINDOW_MS as step, sessionActivity, timelinePositions,
 } from "../src/session_navigation";
 
 const noon = new Date(2026, 5, 4, 12).getTime();
@@ -77,19 +76,29 @@ describe("sidebar activity", () => {
     expect(ids(timelinePositions(interim, next, [], true))).toEqual(["b", "new", "a"]);
   });
 
-  it("inserts only local date changes, with an undated fallback for legacy Hosts", () => {
+  it("keeps older and undated sessions in order across local midnight", () => {
     const midnight = new Date(2026, 5, 4).getTime();
     const rows = timelinePositions([], byId(
       session("unknown", 0), session("late", midnight - 1), session("midnight", midnight),
       session("today", noon), session("old", new Date(2023, 5, 4).getTime()),
     ), [], true);
-    for (const locale of ["en", "zh"] as const) {
-      setLocale(locale);
-      const labels = timelineHeadings(rows, noon);
-      expect([...labels.keys()]).toEqual(["today", "late", "old", "unknown"]);
-      expect(labels.get("today")).toBe(locale === "en" ? "Today" : "今天");
-      expect(labels.get("late")).toBe(locale === "en" ? "Yesterday" : "昨天");
-      expect(labels.get("old")).toContain("2023");
-    }
+    expect(ids(rows)).toEqual(["today", "midnight", "late", "old", "unknown"]);
+  });
+
+  it("looks past repeated runtime restarts to the last conversation activity", () => {
+    const restart = (at: number) => ({
+      id: `restart-${at}`, role: "system" as const, kind: "runtime_restart", text: "Restart", created_at_ms: at,
+    });
+    const older = session("older", noon - 5 * step);
+    older.messages = [restart(noon), restart(noon + step)];
+    expect(sessionActivity(older)).toBe(older.created_at_ms);
+    older.messages.unshift({ id: "reply", role: "assistant", text: "Restart", created_at_ms: noon - 3 * step });
+    expect(sessionActivity(older)).toBe(noon - 3 * step);
+    const recent = session("recent", noon - step);
+    const sessions = byId(older, recent);
+    const rows = timelinePositions([], sessions, [], true);
+    expect(ids(rows)).toEqual(["recent", "older"]);
+    older.messages.push({ id: "task", role: "user", text: "Restart", created_at_ms: noon + step });
+    expect(ids(timelinePositions(rows, sessions, [], true))).toEqual(["older", "recent"]);
   });
 });
