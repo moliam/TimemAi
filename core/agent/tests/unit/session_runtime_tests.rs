@@ -10865,3 +10865,54 @@ fn mid_turn_supplement_images_reach_the_model_anchored_to_their_own_user_block()
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn session_turn_repeated_invalid_compaction_ids_stop_even_without_a_round_limit() {
+    let dir = tmp_dir("invalid_compaction_budget");
+    let audit = dir.join("audit.json");
+    let mut core = test_core("static", test_profile(), &dir);
+    let mut config = test_config();
+    core.set_max_llm_input_tokens(config.max_llm_input_tokens);
+    core.set_round_budget(crate::UNLIMITED_ROUND_BUDGET);
+    let mut model = ReplayModel::new((0..8).map(|_| Ok(llm(
+        r#"{"context_compress":{"keep":["resident_work"],"summary":"not accepted","keywords":"test"}}"#,
+        99_000, false,
+    ))));
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "keep working",
+            session: "test_session",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+    assert_eq!(
+        outcome.stop_reason,
+        Some(TurnStopReason::ProtocolRepairFailed)
+    );
+    assert_eq!(outcome.repair_issue.as_deref(), Some("invalid_prompt_refs"));
+    // Initial call, three corrections, then one non-compaction continuation.
+    assert_eq!(model.prompts.len(), 5);
+    for (index, prompt) in model.prompts.iter().enumerate().skip(1) {
+        assert!(prompt.contains(r#""missing_ids":["resident_work"]"#));
+        assert!(!prompt.contains("Your action's output is too large:"));
+        assert_eq!(
+            prompt.matches("[Context WARN]").count(),
+            usize::from(index < 4)
+        );
+    }
+    assert!(model
+        .prompts
+        .last()
+        .unwrap()
+        .contains("Retry limit reached"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

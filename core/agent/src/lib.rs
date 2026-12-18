@@ -35,6 +35,7 @@ mod mailbox;
 pub mod capmgr;
 pub mod chat_library;
 mod command_output;
+mod compaction_recovery;
 pub mod mcp;
 pub use capability::CapabilityHostProfile;
 use capability::CapabilityRegistry;
@@ -822,8 +823,8 @@ pub const MAX_PROTOCOL_REPAIR_ATTEMPTS: u32 = 20;
 /// Maximum consecutive model responses that ignore the automatic threshold
 /// compaction requirement before Core abandons it. A model that never runs
 /// `context_compress` must not loop model requests (and their cost) forever;
-/// the Exhausted latch afterwards blocks only new automatic cycles. Explicit
-/// user compaction requests are never abandoned by this gate.
+/// below the hard limit the Exhausted latch blocks new automatic cycles.
+/// Explicit requests have a separate (longer) limit.
 pub const MAX_CONSECUTIVE_FORCED_COMPACTION_REFUSALS: u32 = 2;
 const RUNTIME_CONFIG_CHANGED_NOTICE: &str =
     "User changes some runtime config, retrieve again when you need it.";
@@ -2254,9 +2255,12 @@ pub struct AgentCore {
     /// requests are built without it until the session restarts.
     reasoning_input_supported: bool,
     /// Consecutive model responses that ignored the forced-compaction
-    /// requirement. Reaching MAX_CONSECUTIVE_FORCED_COMPACTION_REFUSALS
-    /// abandons the automatic requirement instead of looping forever.
+    /// requirement. Both manual and automatic requests have a finite limit.
     forced_compaction_refusals: u32,
+    /// Invalid references consume a separate budget even for unsolicited calls.
+    invalid_compact_attempts: u32,
+    /// A single turn may never chain multiple destructive fallback batches.
+    emergency_trimmed: bool,
     /// True only when automatic context sizing crossed the forced-compaction
     /// threshold. This is the sole Core scheduling signal for an H1 request;
     /// manual compaction remains at the normal H0 baseline.
@@ -2468,6 +2472,8 @@ impl AgentCore {
             pending_model_reasoning: None,
             reasoning_input_supported: true,
             forced_compaction_refusals: 0,
+            invalid_compact_attempts: 0,
+            emergency_trimmed: false,
             threshold_compaction_reasoning_required: false,
             manual_compact_trailer_pending: false,
             pending_compact_request_notice: None,
@@ -4181,6 +4187,8 @@ impl AgentCore {
         self.memo_deleted_trailer_shown = false;
         self.touched_paths.clear();
         self.last_observed_prompt_tokens = 0;
+        self.invalid_compact_attempts = 0;
+        self.emergency_trimmed = false;
         self.context_compress_required = false;
         self.forced_compaction_refusals = 0;
         self.threshold_compaction_reasoning_required = false;
@@ -4715,6 +4723,12 @@ impl AgentCore {
         system_input: bool,
     ) -> CoreStep {
         self.refresh_session_skills();
+        if self.invalid_compact_attempts != 0 {
+            self.hide_prompt_slices_by_type("compaction_rejection");
+        }
+        self.invalid_compact_attempts = 0;
+        self.emergency_trimmed = false;
+        self.forced_compaction_refusals = 0;
         self.current_round = 0;
         self.round_budget = self.configured_round_budget;
         self.current_stats = UsageStats::zero();
@@ -5032,35 +5046,31 @@ impl AgentCore {
         if self.context_compress_required
             && (parsed.context_compresses.len() != 1 || parsed.repair_issue.is_some())
         {
-            // A user-initiated request keeps its manual wording across retries
-            // unconditionally; only the automatic threshold requirement is
-            // bounded, so a non-compliant model cannot loop requests forever.
-            if !self.manual_compact_trailer_pending {
-                self.forced_compaction_refusals = self.forced_compaction_refusals.saturating_add(1);
-            }
-            if self.manual_compact_trailer_pending
-                || self.forced_compaction_refusals < MAX_CONSECUTIVE_FORCED_COMPACTION_REFUSALS
-            {
+            self.forced_compaction_refusals = self.forced_compaction_refusals.saturating_add(1);
+            let limit = if self.manual_compact_trailer_pending {
+                compaction_recovery::MAX_COMPACTION_ATTEMPTS
+            } else {
+                MAX_CONSECUTIVE_FORCED_COMPACTION_REFUSALS
+            };
+            if self.forced_compaction_refusals < limit {
                 self.current_round = self.current_round.saturating_sub(1);
                 let rendered = self.render_request_prompt();
-                let prompt = self.with_compaction_trailer(&rendered);
                 return CoreStep::NeedModel {
-                    prompt,
+                    prompt: self.with_compaction_trailer(&rendered),
                     rounds_remaining: self.remaining_rounds(),
                 };
             }
-            // The model keeps refusing to run context_compress. Abandon the
-            // automatic requirement instead of looping model requests (and
-            // their cost) forever: honoring the response beats an unbounded
-            // forced-compaction loop. The Exhausted latch afterwards blocks
-            // only new automatic cycles; an explicit user compaction request
-            // stays allowed, so its pending state is dropped here.
-            self.forced_compaction_refusals = 0;
-            self.context_compress_required = false;
-            self.threshold_compaction_reasoning_required = false;
-            self.manual_compact_trailer_pending = false;
-            self.post_compaction_verification = None;
-            self.threshold_compaction_followup_state = ThresholdCompactionFollowupState::Exhausted;
+            // A suppressed response cannot authorize actions after an emergency
+            // trim. Only an ordinary, below-budget automatic refusal may fall
+            // through and be honored as before.
+            if self.manual_compact_trailer_pending || self.hard_over_budget() {
+                return self.compaction_exhausted(
+                    "context_compress_required",
+                    &response.usage,
+                    runtime,
+                );
+            }
+            self.abandon_compaction_requirement();
             self.submit_prompt_component(
                 PromptComponentRole::system(),
                 "forced_compaction_abandoned",
@@ -5205,6 +5215,10 @@ impl AgentCore {
         {
             slices.extend(self.assistant_response_slices(&raw_model_output, Some(&parsed), None));
         }
+        // Validate the entire inline batch before any rewrite or scratch write.
+        if let Some((compact, missing)) = self.invalid_compaction_refs(&parsed.context_compresses) {
+            return self.reject_compaction_refs(compact, &missing, &response, &parsed, runtime);
+        }
         let compact_result_slice_start = slices.len();
         let mut compacted_successfully = false;
         let mut successful_compact_summaries = Vec::new();
@@ -5216,7 +5230,6 @@ impl AgentCore {
             // offloaded id must still be live. Unlike the old discard list, a
             // missing keep id can silently destroy context, so it is never
             // treated as idempotent success.
-            let missing = self.missing_prompt_refs(&compact.delta_ids, &compact.slice_ids);
             let existing_delta_ids = self
                 .deltas
                 .iter()
@@ -5234,147 +5247,130 @@ impl AgentCore {
                 .cloned()
                 .collect::<Vec<_>>();
             let live_offload_ids = compact.offload_delta_ids.clone();
-            if missing.is_empty() {
-                let estimated_before = self.dynamic_context_token_estimate();
-                let offload_record = if live_offload_ids.is_empty() {
-                    None
-                } else {
-                    match self.collect_prompt_context_for_scratch(&live_offload_ids, &[]) {
-                        Ok(offload) => {
-                            match self.scratch.write_record(
-                                "context_offload",
-                                "context compress offload",
-                                &offload.content,
-                                &offload.delta_ids,
-                                &offload.slice_ids,
-                            ) {
-                                Ok(record) => Some(record),
-                                Err(err) => {
-                                    let outcome = ActionOutcome::failed(format!(
-                                        "The compression could not be completed: offloading \
+            let estimated_before = self.dynamic_context_token_estimate();
+            let offload_record = if live_offload_ids.is_empty() {
+                None
+            } else {
+                match self.collect_prompt_context_for_scratch(&live_offload_ids, &[]) {
+                    Ok(offload) => {
+                        match self.scratch.write_record(
+                            "context_offload",
+                            "context compress offload",
+                            &offload.content,
+                            &offload.delta_ids,
+                            &offload.slice_ids,
+                        ) {
+                            Ok(record) => Some(record),
+                            Err(err) => {
+                                let outcome = ActionOutcome::failed(format!(
+                                    "The compression could not be completed: offloading \
                                          the removed context into scratch storage failed \
                                          (detail: scratch_offload_failed: {err}). Retry the \
                                          compression."
-                                    ))
-                                    .with_runtime_metadata("error_type", "ScratchOffloadFailed");
-                                    let result = self.format_context_compress_outcome(
-                                        compact, &outcome, runtime,
-                                    );
-                                    slices.push(("result_of_llm_action".to_string(), result));
-                                    continue;
-                                }
+                                ))
+                                .with_runtime_metadata("error_type", "ScratchOffloadFailed");
+                                let result = self
+                                    .format_context_compress_outcome(compact, &outcome, runtime);
+                                slices.push(("result_of_llm_action".to_string(), result));
+                                continue;
                             }
                         }
-                        Err(err) => {
-                            let outcome = ActionOutcome::failed(format!(
-                                "The compression could not be completed: offloading the \
+                    }
+                    Err(err) => {
+                        let outcome = ActionOutcome::failed(format!(
+                            "The compression could not be completed: offloading the \
                                  removed context into scratch storage failed (detail: \
                                  scratch_offload_failed: {err}). Retry the compression."
-                            ))
-                            .with_runtime_metadata("error_type", "ScratchOffloadFailed");
-                            let result =
-                                self.format_context_compress_outcome(compact, &outcome, runtime);
-                            slices.push(("result_of_llm_action".to_string(), result));
-                            continue;
-                        }
+                        ))
+                        .with_runtime_metadata("error_type", "ScratchOffloadFailed");
+                        let result =
+                            self.format_context_compress_outcome(compact, &outcome, runtime);
+                        slices.push(("result_of_llm_action".to_string(), result));
+                        continue;
                     }
-                };
-                // The detailed shrink report and selected ids are internal accounting.
-                // Re-injecting them would immediately spend the context that compaction
-                // just recovered. A minimal runtime confirmation is enough for the
-                // model; only an offload scratch id remains actionable afterward.
-                let _shrink_report =
-                    self.apply_prompt_shrink(&discarded_delta_ids, &compact.slice_ids);
-                // Images are not deltas: the model names the ones it still
-                // needs by attachment id; everything else is released.
-                let _released_attachments =
-                    self.apply_attachment_keep_decision(&compact.keep_attachments);
-                if let Some(record) = offload_record.as_ref() {
-                    slices.push((
+                }
+            };
+            // The detailed shrink report and selected ids are internal accounting.
+            // Re-injecting them would immediately spend the context that compaction
+            // just recovered. A minimal runtime confirmation is enough for the
+            // model; only an offload scratch id remains actionable afterward.
+            let _shrink_report = self.apply_prompt_shrink(&discarded_delta_ids, &compact.slice_ids);
+            // Images are not deltas: the model names the ones it still
+            // needs by attachment id; everything else is released.
+            let _released_attachments =
+                self.apply_attachment_keep_decision(&compact.keep_attachments);
+            if let Some(record) = offload_record.as_ref() {
+                slices.push((
                         "runtime_note".to_string(),
                         format!(
                             "Context offload saved. Retrieve it with memmgr scratch read using scratch_id: {}",
                             record.id
                         ),
                     ));
-                }
-                let estimated_after = self.dynamic_context_token_estimate();
-                let summary_tokens = estimate_prompt_tokens(&compact.summary)
-                    .saturating_add(estimate_prompt_tokens(&compact.keywords));
-                let estimated_before_tokens = estimated_before.total_tokens();
-                let estimated_after_tokens = estimated_after
-                    .total_tokens()
-                    .saturating_add(summary_tokens);
-                let compact_report = host::CoreContextCompressTopic {
-                    estimated_before_tokens,
-                    estimated_after_tokens,
-                    estimated_text_before_tokens: estimated_before.text_tokens,
-                    estimated_text_after_tokens: estimated_after
-                        .text_tokens
-                        .saturating_add(summary_tokens),
-                    estimated_native_before_tokens: estimated_before.native_tokens,
-                    estimated_native_after_tokens: estimated_after.native_tokens,
-                    discarded_delta_ids: discarded_delta_ids.clone(),
-                    offloaded_delta_ids: compact.offload_delta_ids.clone(),
-                    scratch_id: offload_record.as_ref().map(|record| record.id.clone()),
-                };
-                runtime.on_core_topic_events(&[host::context_compress_topic_event(
-                    self.current_session_id(),
-                    &compact_report,
-                )]);
-                let verification = if threshold_compaction_requested {
-                    Some(
-                        if self.threshold_compaction_followup_state
-                            == ThresholdCompactionFollowupState::FollowupPending
-                        {
-                            PostCompactionVerification::Followup
-                        } else {
-                            PostCompactionVerification::Initial
-                        },
-                    )
-                } else {
-                    None
-                };
-                let (force_followup, quality_note) = self.threshold_compaction_quality_note(
-                    threshold_compaction_requested,
-                    estimated_before_tokens,
-                    estimated_after_tokens,
-                );
-                if threshold_compaction_requested && !force_followup && quality_note.is_none() {
-                    self.post_compaction_verification = verification;
-                } else if threshold_compaction_requested {
-                    // A locally poor result already takes the existing bounded
-                    // follow-up/warning path; there is no normal post-compact
-                    // response to verify before that maintenance request.
-                    self.post_compaction_verification = None;
-                }
-                threshold_followup_required |= force_followup;
-                if let Some(note) = quality_note {
-                    slices.push(("runtime_note".to_string(), note));
-                }
-                successful_compact_summaries.push(compact.summary.trim().to_string());
-                successful_compact_keywords.push(compact.keywords.trim().to_string());
-                compacted_successfully = true;
-            } else {
-                let outcome = ActionOutcome::failed(format!(
-                    "The compression was rejected: some referenced delta ids no longer exist, \
-                     so nothing was removed. Re-run context_compress with `keep` limited to the \
-                     current live refs listed below (detail: invalid_prompt_refs).\nmissing_ids: \
-                     {}\ncurrent_live_delta_refs:\n{}",
-                    missing.join(", "),
-                    self.live_delta_refs_hint()
-                ))
-                .with_runtime_metadata("error_type", "InvalidPromptRefs")
-                .with_runtime_metadata("missing_ids", json!(missing));
-                let result = self.format_context_compress_outcome(compact, &outcome, runtime);
-                slices.push(("result_of_llm_action".to_string(), result));
             }
+            let estimated_after = self.dynamic_context_token_estimate();
+            let summary_tokens = estimate_prompt_tokens(&compact.summary)
+                .saturating_add(estimate_prompt_tokens(&compact.keywords));
+            let estimated_before_tokens = estimated_before.total_tokens();
+            let estimated_after_tokens = estimated_after
+                .total_tokens()
+                .saturating_add(summary_tokens);
+            let compact_report = host::CoreContextCompressTopic {
+                estimated_before_tokens,
+                estimated_after_tokens,
+                estimated_text_before_tokens: estimated_before.text_tokens,
+                estimated_text_after_tokens: estimated_after
+                    .text_tokens
+                    .saturating_add(summary_tokens),
+                estimated_native_before_tokens: estimated_before.native_tokens,
+                estimated_native_after_tokens: estimated_after.native_tokens,
+                discarded_delta_ids: discarded_delta_ids.clone(),
+                offloaded_delta_ids: compact.offload_delta_ids.clone(),
+                scratch_id: offload_record.as_ref().map(|record| record.id.clone()),
+            };
+            runtime.on_core_topic_events(&[host::context_compress_topic_event(
+                self.current_session_id(),
+                &compact_report,
+            )]);
+            let verification = if threshold_compaction_requested {
+                Some(
+                    if self.threshold_compaction_followup_state
+                        == ThresholdCompactionFollowupState::FollowupPending
+                    {
+                        PostCompactionVerification::Followup
+                    } else {
+                        PostCompactionVerification::Initial
+                    },
+                )
+            } else {
+                None
+            };
+            let (force_followup, quality_note) = self.threshold_compaction_quality_note(
+                threshold_compaction_requested,
+                estimated_before_tokens,
+                estimated_after_tokens,
+            );
+            if threshold_compaction_requested && !force_followup && quality_note.is_none() {
+                self.post_compaction_verification = verification;
+            } else if threshold_compaction_requested {
+                // A locally poor result already takes the existing bounded
+                // follow-up/warning path; there is no normal post-compact
+                // response to verify before that maintenance request.
+                self.post_compaction_verification = None;
+            }
+            threshold_followup_required |= force_followup;
+            if let Some(note) = quality_note {
+                slices.push(("runtime_note".to_string(), note));
+            }
+            successful_compact_summaries.push(compact.summary.trim().to_string());
+            successful_compact_keywords.push(compact.keywords.trim().to_string());
+            compacted_successfully = true;
         }
         if compacted_successfully {
             // The request succeeded; superseded maintenance instructions and
             // past failure echoes would only pollute future compactions.
             self.hide_prompt_slices_matching("force_shrink_required");
-            self.hide_prompt_slices_matching("invalid_prompt_refs");
+            self.hide_prompt_slices_by_type("compaction_rejection");
             self.hide_prompt_slices_matching("scratch_offload_failed");
         }
         if compacted_successfully {
@@ -5383,6 +5379,7 @@ impl AgentCore {
             // the compact trailers (discard stale deltas/tool noise, extract
             // a valuable short summary) rather than a numeric gate.
             self.forced_compaction_refusals = 0;
+            self.invalid_compact_attempts = 0;
             self.context_compress_required = threshold_followup_required;
             self.threshold_compaction_reasoning_required = threshold_followup_required;
             self.manual_compact_trailer_pending = false;
@@ -5507,15 +5504,7 @@ impl AgentCore {
             self.submit_running_job_updates_for_session(&self.current_session_id(), runtime);
             self.append_delta_with_action_output_budget(slices);
             self.append_in_turn_shrink_review_if_needed();
-            if self.remaining_rounds() == 0 {
-                return CoreStep::RoundLimitReached {
-                    max_rounds: self.round_budget,
-                };
-            }
-            return CoreStep::NeedModel {
-                prompt: self.render_request_prompt(),
-                rounds_remaining: self.remaining_rounds(),
-            };
+            return self.compaction_continuation();
         }
         if compacted_successfully && !native_calls.is_empty() {
             // The compact call rewrites its own context and is represented by the
@@ -6876,11 +6865,7 @@ impl AgentCore {
         let projected_tokens = base_tokens
             .saturating_add(pending_tokens)
             .saturating_add(PROMPT_DELTA_RENDER_OVERHEAD_TOKENS);
-        let safety_limit = self
-            .max_llm_input_tokens
-            .saturating_mul(ACTION_OUTPUT_CONTEXT_SAFETY_PERCENT)
-            / 100;
-        if projected_tokens <= safety_limit {
+        if projected_tokens <= self.action_output_safety_limit() {
             return false;
         }
 
@@ -7339,11 +7324,7 @@ Runtime tool_call ids:",
         let projected_tokens = current_tokens
             .saturating_add(candidate_tokens)
             .saturating_add(PROMPT_DELTA_RENDER_OVERHEAD_TOKENS);
-        let safety_limit = self
-            .max_llm_input_tokens
-            .saturating_mul(ACTION_OUTPUT_CONTEXT_SAFETY_PERCENT)
-            / 100;
-        if projected_tokens <= safety_limit {
+        if projected_tokens <= self.action_output_safety_limit() {
             self.append_delta(slice_texts);
             return false;
         }
@@ -7361,13 +7342,21 @@ Runtime tool_call ids:",
         );
         self.pending_prompt_components
             .retain(|component| component.prompt_type() != "result_of_llm_action");
-        slice_texts.clear();
+        // Only Core's bounded control receipt survives a mixed batch. Never
+        // infer this privilege by parsing an untrusted tool result's contents.
+        slice_texts.retain(|(kind, _)| kind == "compaction_rejection");
         slice_texts.push((
             "runtime_note".to_string(),
             action_output_too_large_note(action_output_bytes, remaining_tokens),
         ));
         self.append_delta(slice_texts);
         true
+    }
+
+    fn action_output_safety_limit(&self) -> u32 {
+        self.max_llm_input_tokens
+            .saturating_mul(ACTION_OUTPUT_CONTEXT_SAFETY_PERCENT)
+            / 100
     }
 
     fn current_prompt_token_baseline(&self) -> u32 {
@@ -7558,8 +7547,7 @@ Runtime tool_call ids:",
         // The dynamic (compressible) context and the provider-reported usage
         // drive the hard retry; the static system portion cannot shrink, so
         // counting it here would fire the retry on every small-budget test.
-        let hard_over_budget = self.last_observed_prompt_tokens >= self.max_llm_input_tokens
-            || self.dynamic_context_estimated_tokens() >= self.max_llm_input_tokens;
+        let hard_over_budget = self.hard_over_budget();
         let effective_prompt_tokens = estimated_prompt_tokens.max(self.last_observed_prompt_tokens);
         if !threshold_crossed && !hard_over_budget && !self.context_compress_required {
             self.threshold_compaction_followup_state = ThresholdCompactionFollowupState::Available;
@@ -8219,7 +8207,11 @@ Runtime tool_call ids:",
         let action = ParsedAction {
             action: "context_compress".to_string(),
             name: None,
-            call_id: compact.call_id.clone(),
+            call_id: if compact.call_id.len() <= 128 {
+                compact.call_id.clone()
+            } else {
+                "[oversized call id]".into()
+            },
             raw_input: json!({}),
         };
         self.format_action_outcome_with_runtime(&action, outcome, runtime)
@@ -9120,7 +9112,7 @@ Runtime tool_call ids:",
     /// when lifecycle cleanup must not reinterpret or match user/model text.
     fn hide_prompt_slices_by_type(&mut self, prompt_type: &str) {
         for delta in &mut self.deltas {
-            for slice in prompt_render::render_delta_slices(delta) {
+            for slice in &delta.slices {
                 if slice.prompt_type == prompt_type
                     && !delta.hidden_slice_ids.contains(&slice.slice_id)
                 {
@@ -9229,50 +9221,20 @@ Runtime tool_call ids:",
         )
     }
 
-    /// Current authoritative delta ids with their text+native token hints for
-    /// invalid-reference repair. Native exchanges share the visible id of their
-    /// owning delta, including owners with no visible text slices.
-    fn live_delta_refs_hint(&self) -> String {
-        self.deltas
-            .iter()
-            .filter(|delta| {
-                self.native_exchanges
-                    .iter()
-                    .any(|exchange| exchange.delta_id == delta.delta_id)
-            })
-            .rev()
-            .take(12)
-            .map(|delta| {
-                let text_tokens = prompt_render::render_delta_slices(delta)
-                    .iter()
-                    .map(|slice| estimate_prompt_tokens(&slice.text))
-                    .sum::<u32>();
-                let native_tokens = self
-                    .native_exchanges
-                    .iter()
-                    .filter(|exchange| exchange.delta_id == delta.delta_id)
-                    .map(estimate_native_exchange_tokens)
-                    .fold(0_u32, u32::saturating_add);
-                format!(
-                    "- delta_id={} (text {} + tool_exchanges {})",
-                    delta.delta_id, text_tokens, native_tokens
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     fn missing_prompt_refs(&self, delta_ids: &[String], slice_ids: &[String]) -> Vec<String> {
         let existing_delta_ids = self
             .deltas
             .iter()
             .map(|delta| delta.delta_id.clone())
             .collect::<HashSet<_>>();
-        let existing_slice_ids = self
-            .render_prompt_slices()
-            .into_iter()
-            .map(|slice| slice.slice_id)
-            .collect::<HashSet<_>>();
+        let existing_slice_ids = if slice_ids.is_empty() {
+            HashSet::new()
+        } else {
+            self.render_prompt_slices()
+                .into_iter()
+                .map(|slice| slice.slice_id)
+                .collect()
+        };
         let mut missing = Vec::new();
         for id in delta_ids
             .iter()

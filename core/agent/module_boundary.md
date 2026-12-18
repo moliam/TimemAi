@@ -167,6 +167,22 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   counters, or post-shrink live-ref diagnostics. Detailed ids and token
   accounting remain available to structured host topics; failed compaction may
   include missing ids and current live refs so the model can repair its call.
+  `compaction_recovery` validates inline batches before mutation. A typed,
+  bounded `compaction_rejection` survives the ordinary 95% output guard;
+  only the newest receipt is visible. The first invalid reference and at most
+  three corrections share one budget across automatic, manual and voluntary
+  calls until success or a new turn. Below the hard limit the last receipt
+  asks for normal work instead; another invalid call stops the turn. Ignoring
+  a required call has a separate limit (two automatic, four manual).
+  Only after exhaustion AND provider-observed or dynamic usage at least 100%
+  may Core trim once per turn without a checkpoint. Rank the older half of
+  eligible tool-history deltas by visible text plus owned Native exchange
+  tokens, remove at most five whole units. Exclude mixed/protected or ambiguous
+  history, incomplete exchanges and pending approvals. Preserve residents,
+  attachments, user inputs and checkpoints. Never run later actions in the
+  failed response. Emit `core.context.compress` phase `emergency_trimmed`, not
+  `completed`; no successful-compaction hooks. No safe candidates or insufficient
+  net savings yield a structured stop, not another deletion round.
   Current MCP schemas are request-level capability state rather than prompt
   history: they have no delta id, are not selectable by `keep`/`offload`, and
   remain available after compression without reinjection. The full rendered

@@ -205,7 +205,7 @@ fn visible_role(prompt_type: &str) -> VisiblePromptRole {
 }
 
 fn is_action_result_prompt_type(prompt_type: &str) -> bool {
-    prompt_type == "result_of_llm_action"
+    matches!(prompt_type, "result_of_llm_action" | "compaction_rejection")
 }
 
 fn is_raw_xml_assistant_response(prompt_type: &str, boundaries: &PromptBoundarySpec) -> bool {

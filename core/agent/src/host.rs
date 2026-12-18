@@ -911,6 +911,23 @@ pub fn context_compress_topic_event(
     session_id: impl Into<String>,
     report: &CoreContextCompressTopic,
 ) -> CoreTopicEvent {
+    context_reduction_event(session_id, report, "completed")
+}
+
+/// History was reduced, but no checkpoint was accepted. This must not fire
+/// the Host's normal after_compression, attachment or resident refresh hooks.
+pub(crate) fn emergency_trim_topic_event(
+    session_id: impl Into<String>,
+    report: &CoreContextCompressTopic,
+) -> CoreTopicEvent {
+    context_reduction_event(session_id, report, "emergency_trimmed")
+}
+
+fn context_reduction_event(
+    session_id: impl Into<String>,
+    report: &CoreContextCompressTopic,
+    phase: &str,
+) -> CoreTopicEvent {
     CoreTopicEvent::new(
         session_id,
         CoreTopic::new(
@@ -921,7 +938,7 @@ pub fn context_compress_topic_event(
         ),
         CoreSessionState::Running,
         json!({
-            "phase": "completed",
+            "phase": phase,
             "estimated_before_tokens": report.estimated_before_tokens,
             "estimated_after_tokens": report.estimated_after_tokens,
             "estimated_text_before_tokens": report.estimated_text_before_tokens,

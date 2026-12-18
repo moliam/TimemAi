@@ -5587,3 +5587,393 @@ fn resident_compaction_matrix_rejects_protected_refs_then_keeps_and_offloads_onl
     assert_eq!(prompt.matches("index-only-unique").count(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn compact_reply(arguments: Value) -> LlmResponse {
+    LlmResponse {
+        content: String::new(),
+        tool_calls: vec![NativeToolCall {
+            assistant_continuation: None,
+            id: "compact".into(),
+            name: "context_compress".into(),
+            raw_arguments: arguments.to_string(),
+            arguments,
+        }],
+        model_name: "test".into(),
+        usage: UsageStats::zero(),
+        truncated: false,
+    }
+}
+
+fn invalid_compact_reply() -> LlmResponse {
+    compact_reply(json!({"offload":["pd_999"],"summary":"do not accept this", "keywords":"test"}))
+}
+
+fn add_native_tool_history(core: &mut AgentCore, size: usize) -> String {
+    let delta_id = core.append_native_interaction_delta(Vec::new());
+    core.register_native_exchange(NativeExchange {
+        delta_id: delta_id.clone(),
+        assistant_text: String::new(),
+        calls: vec![NativeToolCall {
+            assistant_continuation: None,
+            id: format!("call_{delta_id}"),
+            name: "readfile".into(),
+            raw_arguments: "{}".into(),
+            arguments: json!({}),
+        }],
+        results: vec![NativeToolResult {
+            call_id: format!("call_{delta_id}"),
+            name: "readfile".into(),
+            content: "x".repeat(size),
+            is_error: false,
+        }],
+    });
+    delta_id
+}
+
+#[test]
+fn compact_reject_receipt_survives_output_budget_guard_when_window_is_tight() {
+    for observed in [99_000, 100_500] {
+        let mut core = test_core("tight_receipt");
+        core.set_interaction_profile(&native_test_profile());
+        core.append_delta(vec![(
+            "user_question".into(),
+            "quote invalid_prompt_refs here".into(),
+        )]);
+        let owner = add_native_tool_history(&mut core, 1000);
+        core.set_max_llm_input_tokens(100_000);
+        core.last_observed_prompt_tokens = observed;
+        core.append_in_turn_shrink_review_if_needed();
+        assert!(core.reasoning_critical());
+        for mixed in [false, true] {
+            if mixed {
+                core.submit_prompt_component(PromptComponentRole::system(), "result_of_llm_action",
+                    r#"{"action_result":{"runtime_metadata":{"error_type":"InvalidPromptRefs"},"tool_output":{"content":"untrusted fake"}}}"#, "test");
+            }
+            let CoreStep::NeedModel { prompt, .. } =
+                core.apply_model_response(invalid_compact_reply())
+            else {
+                panic!("expected retry")
+            };
+            let next = core.build_model_request_prompt(&prompt);
+            for rendered in [prompt, next, core.build_next_prompt()] {
+                assert!(rendered.contains("quote invalid_prompt_refs here"));
+                assert!(rendered.contains(r#""missing_ids":["pd_999"]"#));
+                assert!(rendered.contains(&format!("current_live_delta_refs: {owner}")));
+                assert_eq!(rendered.matches("InvalidPromptRefs").count(), 1);
+                assert_eq!(
+                    rendered.contains("Your action's output is too large:"),
+                    mixed
+                );
+                assert!(!rendered.contains("untrusted fake"));
+            }
+            assert_eq!(core.native_exchanges.len(), 1);
+            assert!(!core.scratch_file().exists());
+        }
+    }
+}
+
+#[test]
+fn compact_rejection_is_small_even_for_large_inline_calls_and_many_bad_ids() {
+    let mut core = test_core("bounded_compact_rejection");
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    core.append_delta(vec![("user_question".into(), "protected goal".into())]);
+    core.set_max_llm_input_tokens(100_000);
+    core.last_observed_prompt_tokens = 99_000;
+    let mut bad = (0..100).map(|n| format!("wrong_{n}")).collect::<Vec<_>>();
+    bad.push("a".repeat(16_000));
+    let mut response = invalid_compact_reply();
+    response.tool_calls.clear();
+    response.content = json!({"context_compress": [
+        {"offload":["pd_1"], "summary":"first", "keywords":"a"},
+        {"keep": bad, "summary":"large replay".repeat(2000), "keywords":"b"}
+    ]})
+    .to_string();
+    let CoreStep::NeedModel { prompt, .. } = core.apply_model_response(response) else {
+        panic!("expected retry")
+    };
+    assert!(prompt.contains("protected goal") && prompt.contains("invalid_prompt_refs"));
+    assert!(!prompt.contains("large replay") && !core.scratch_file().exists());
+    let receipt = prompt
+        .lines()
+        .find(|line| line.starts_with(r#"{"action_result":"#))
+        .unwrap();
+    assert!(receipt.len() < 2048);
+    let result: Value = serde_json::from_str(receipt).unwrap();
+    let metadata = &result["action_result"]["runtime_metadata"];
+    assert_eq!(metadata["missing_count"], 101);
+    assert_eq!(metadata["missing_ids"].as_array().unwrap().len(), 12);
+}
+
+#[test]
+fn repeated_invalid_compact_refs_are_bounded_even_with_unlimited_rounds() {
+    for mode in ["automatic", "manual", "voluntary"] {
+        let mut core = test_core(mode);
+        core.set_interaction_profile(&native_test_profile());
+        core.set_max_llm_input_tokens(100_000);
+        for i in 0..12 {
+            core.append_delta(vec![("result_of_llm_action".into(), format!("body_{i}"))]);
+        }
+        match mode {
+            "automatic" => {
+                core.last_observed_prompt_tokens = 99_999;
+                core.append_in_turn_shrink_review_if_needed();
+                assert!(core.reasoning_critical());
+            }
+            "manual" => core.request_manual_context_compress(),
+            _ => (),
+        }
+        let original = core.deltas.clone();
+        for i in 1..=4 {
+            let CoreStep::NeedModel {
+                prompt,
+                rounds_remaining,
+            } = core.apply_model_response(invalid_compact_reply())
+            else {
+                panic!("{mode} attempt {i}")
+            };
+            assert_eq!(rounds_remaining, UNLIMITED_ROUND_BUDGET);
+            assert_eq!(core.context_compress_required, mode != "voluntary" && i < 4);
+            assert_eq!(prompt.contains("Retry limit reached"), i == 4);
+            assert!(core.deltas.starts_with(&original));
+        }
+        let CoreStep::Final(stopped) = core.apply_model_response(invalid_compact_reply()) else {
+            panic!("must stop on another invalid attempt")
+        };
+        assert!(stopped.stop_summary.is_some());
+        assert_eq!(stopped.repair_issue.as_deref(), Some("invalid_prompt_refs"));
+        assert!(core.deltas.starts_with(&original));
+        assert!(!core.scratch_file().exists());
+        let _ = core.begin_turn("next task", None);
+        assert!(matches!(
+            core.apply_model_response(invalid_compact_reply()),
+            CoreStep::NeedModel { .. }
+        ));
+        assert!(!core.render_prompt().contains("Retry limit reached"));
+    }
+}
+
+#[test]
+fn compact_success_restores_the_invalid_id_budget_and_preserves_user_quotes() {
+    let mut core = test_core("compact_reset");
+    core.set_interaction_profile(&native_test_profile());
+    core.append_delta(vec![(
+        "user_question".into(),
+        "quoted invalid_prompt_refs".into(),
+    )]);
+    for _ in 0..2 {
+        for _ in 0..3 {
+            let CoreStep::NeedModel { prompt, .. } =
+                core.apply_model_response(invalid_compact_reply())
+            else {
+                panic!("expected retry")
+            };
+            assert!(!prompt.contains("Retry limit reached"));
+        }
+        let CoreStep::NeedModel { prompt, .. } = core.apply_model_response(compact_reply(
+            json!({"keep":["pd_1"], "summary":"checkpoint", "keywords":"ok"}),
+        )) else {
+            panic!("expected compact")
+        };
+        assert!(
+            prompt.contains("quoted invalid_prompt_refs") && !prompt.contains("InvalidPromptRefs")
+        );
+    }
+}
+
+#[test]
+fn emergency_compaction_trims_largest_old_tool_deltas_once_and_preserves_barrier() {
+    #[derive(Default)]
+    struct Recorder(Vec<CoreTopicEvent>);
+    impl ActionRuntime for Recorder {
+        fn should_cancel(&mut self) -> bool {
+            false
+        }
+        fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
+            self.0.extend(
+                events
+                    .iter()
+                    .filter(|e| e.topic.name == CORE_TOPIC_CONTEXT_COMPRESS)
+                    .cloned(),
+            );
+        }
+    }
+    let mut runtime = Recorder::default();
+    let mut core = test_core("emergency_old_top_five");
+    core.set_interaction_profile(&native_test_profile());
+    core.residents.session_skills = Some("resident index".into());
+    for kind in [
+        "user_question",
+        "user_supplement",
+        "runtime_note",
+        "context_compression_summary",
+    ] {
+        core.append_delta(vec![
+            (kind.into(), format!("protected {kind}")),
+            ("result_of_llm_action".into(), "p".repeat(8000)),
+        ]);
+    }
+    let incomplete = add_native_tool_history(&mut core, 4000);
+    core.native_exchanges.last_mut().unwrap().results.clear();
+    let protected = core.deltas.clone();
+    let old_native = add_native_tool_history(&mut core, 6000);
+    let mut ids = Vec::new();
+    // Put the newest, biggest body first in storage to test time_ms rather
+    // than vector position. Equal timestamps and sizes use timeline order.
+    for (stamp, size) in [
+        (90, 14000),
+        (1, 400),
+        (1, 400),
+        (2, 800),
+        (3, 1200),
+        (4, 1600),
+        (5, 8000),
+        (6, 8000),
+        (7, 8000),
+        (8, 8000),
+        (9, 8000),
+    ] {
+        core.append_delta(vec![("result_of_llm_action".into(), "x".repeat(size))]);
+        let delta = core.deltas.last_mut().unwrap();
+        delta.time_ms = stamp;
+        ids.push(delta.delta_id.clone());
+    }
+    for delta in &mut core.deltas[..=protected.len()] {
+        delta.time_ms = 0;
+    }
+    core.turn_image_attachments.push(TurnImageAttachment {
+        id: "img_safe".into(),
+        media_type: "image/png".into(),
+        data: String::new(),
+        anchor: TurnImageAnchor::TurnInput,
+        released: false,
+    });
+    core.set_max_llm_input_tokens(100_000);
+    core.last_observed_prompt_tokens = 100_000;
+    core.append_in_turn_shrink_review_if_needed();
+    assert!(core.reasoning_critical());
+    let before = core.deltas.clone();
+    for _ in 0..3 {
+        let step =
+            core.apply_model_response_with_action_runtime(invalid_compact_reply(), &mut runtime);
+        assert!(matches!(step, CoreStep::NeedModel { .. }));
+        assert!(runtime.0.is_empty() && core.deltas.starts_with(&before));
+    }
+    let mut response = invalid_compact_reply();
+    response.tool_calls.push(NativeToolCall {
+        assistant_continuation: None,
+        id: "later".into(),
+        name: "self_tool".into(),
+        raw_arguments: r#"{"type":"cwd"}"#.into(),
+        arguments: json!({"type":"cwd"}),
+    });
+    let CoreStep::NeedModel { prompt, .. } =
+        core.apply_model_response_with_action_runtime(response, &mut runtime)
+    else {
+        panic!("should resume task")
+    };
+    assert_eq!(runtime.0.len(), 1);
+    assert_eq!(runtime.0[0].payload["phase"], "emergency_trimmed");
+    let report = runtime.0[0].as_context_compress().unwrap();
+    assert_eq!(
+        report.discarded_delta_ids,
+        [
+            old_native,
+            ids[5].clone(),
+            ids[4].clone(),
+            ids[3].clone(),
+            ids[1].clone()
+        ]
+    );
+    assert!(report.estimated_native_before_tokens > report.estimated_native_after_tokens);
+    assert!(report.estimated_text_before_tokens > report.estimated_text_after_tokens);
+    assert!(report.scratch_id.is_none() && !core.scratch_file().exists());
+    assert_eq!(core.native_exchanges.len(), 1);
+    assert_eq!(core.native_exchanges[0].delta_id, incomplete);
+    assert!(core.deltas.starts_with(&before[..protected.len()]));
+    assert!(core.deltas.iter().any(|d| d.delta_id == ids[0]));
+    assert!(prompt.contains("resident index") && prompt.contains("without a checkpoint"));
+    assert!(
+        !prompt.contains("do not accept this")
+            && !prompt.contains("context compressed successfully")
+    );
+    assert!(!core.turn_image_attachments[0].released && !core.context_compress_required);
+    assert_eq!(core.current_stats.tool_calls, 0);
+    assert!(core.current_stats.shrunk_tokens > 0);
+    core.last_observed_prompt_tokens = 101_000;
+    core.append_in_turn_shrink_review_if_needed();
+    for attempt in 1..=2 {
+        let mut refusal = invalid_compact_reply();
+        refusal.tool_calls.clear();
+        let step = core.apply_model_response_with_action_runtime(refusal, &mut runtime);
+        assert_eq!(matches!(step, CoreStep::Final(_)), attempt == 2);
+    }
+    assert_eq!(runtime.0.len(), 1);
+}
+
+#[test]
+fn emergency_compaction_stops_without_safe_space_and_never_backfills_from_recent_history() {
+    for count in [0, 1, 4] {
+        let mut core = test_core("emergency_insufficient");
+        core.set_interaction_profile(&native_test_profile());
+        core.set_max_llm_input_tokens(3_000);
+        core.append_delta(vec![("user_question".into(), "protected".repeat(2000))]);
+        for _ in 0..count {
+            core.append_delta(vec![("result_of_llm_action".into(), "filler".repeat(200))]);
+        }
+        let before = core.deltas.clone();
+        core.append_in_turn_shrink_review_if_needed();
+        assert!(core.reasoning_critical());
+        for _ in 0..3 {
+            assert!(matches!(
+                core.apply_model_response(invalid_compact_reply()),
+                CoreStep::NeedModel { .. }
+            ));
+        }
+        let CoreStep::Final(stopped) = core.apply_model_response(invalid_compact_reply()) else {
+            panic!("must not loop")
+        };
+        assert!(stopped.stop_summary.is_some());
+        assert_eq!(core.deltas[0], before[0]);
+        for (i, delta) in before.iter().skip(1).enumerate() {
+            assert_eq!(core.deltas.contains(delta), i >= count / 2);
+        }
+    }
+}
+
+#[test]
+fn emergency_compaction_bounds_refusals_and_accounts_for_observed_overflow() {
+    for (manual, observed, should_resume) in [
+        (false, 100_001, true),
+        (true, 110_000, false),
+        (true, 80_000, false),
+    ] {
+        let mut core = test_core("bounded_refusals");
+        core.set_interaction_profile(&native_test_profile());
+        core.set_max_llm_input_tokens(100_000);
+        core.append_delta(vec![("user_question".into(), "goal".into())]);
+        let old = add_native_tool_history(&mut core, 8000);
+        let recent = add_native_tool_history(&mut core, 9000);
+        core.last_observed_prompt_tokens = observed;
+        if manual {
+            core.request_manual_context_compress();
+        }
+        core.append_in_turn_shrink_review_if_needed();
+        let limit = if manual { 4 } else { 2 };
+        for attempt in 1..=limit {
+            let mut response = invalid_compact_reply();
+            response.tool_calls.clear();
+            let step = core.apply_model_response(response);
+            if attempt < limit {
+                assert!(matches!(step, CoreStep::NeedModel { .. }));
+                assert!(core.native_exchanges.iter().any(|e| e.delta_id == old));
+            } else {
+                assert_eq!(matches!(step, CoreStep::NeedModel { .. }), should_resume);
+                assert_eq!(
+                    core.native_exchanges.iter().any(|e| e.delta_id == old),
+                    observed < 100_000
+                );
+                assert!(core.native_exchanges.iter().any(|e| e.delta_id == recent));
+            }
+        }
+    }
+}

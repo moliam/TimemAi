@@ -40,7 +40,7 @@ impl PromptComponentRole {
                 "context_compressed" => "context_compressed".to_string(),
                 // Ordinary RUNTIME text. Keep its origin so a quote in a user
                 // message or checkpoint cannot suppress a live warning.
-                "resource_caps" => kind.to_string(),
+                "resource_caps" | "compaction_rejection" => kind.to_string(),
                 "runtime_note"
                 | "user_interrupted_work"
                 | "turn_progress_reminder"
