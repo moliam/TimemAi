@@ -4455,8 +4455,8 @@ function TimemApp() {
     setSessionGroupDeleteConfirmId("");
     setSidebarLayout((current) => ({ ...current, sessionView }));
   };
-  const knownSessionGroupIds = useMemo(
-    () => new Set(sessionGroups.map((group) => group.id)),
+  const sessionGroupNames = useMemo(
+    () => new Map(sessionGroups.map(({ id, name }) => [id, name])),
     [sessionGroups],
   );
   const orderedSessions = (items: Session[]) =>
@@ -4479,7 +4479,7 @@ function TimemApp() {
       id: "__ungrouped",
       group: undefined,
       sessions: orderedSessions(
-        sessions.filter((session) => !session.group_id || !knownSessionGroupIds.has(session.group_id)),
+        sessions.filter((session) => !session.group_id || !sessionGroupNames.has(session.group_id)),
       ),
     },
   ];
@@ -5175,6 +5175,12 @@ function TimemApp() {
                                   >
                                     {bucketSessions.map((session) => {
                                       const day = timeline.headings?.get(session.session_id);
+                                      const groupName = byTime && session.group_id
+                                        ? sessionGroupNames.get(session.group_id)
+                                        : undefined;
+                                      const groupHint = !byTime ? undefined
+                                        : groupName === undefined ? t("sessions.unsorted")
+                                        : t("sessions.timelineGroup", { name: groupName });
                                       const renamingSession =
                                         pendingRenameSessionIds.has(
                                           session.session_id,
@@ -5330,8 +5336,11 @@ function TimemApp() {
                                                 title={
                                                   runtimeLocked
                                                     ? t("sessions.locked")
-                                                    : session.display_name
+                                                    : groupHint
+                                                      ? `${session.display_name}\n${groupHint}`
+                                                      : session.display_name
                                                 }
+                                                aria-description={groupHint}
                                                 aria-label={
                                                   runtimeLocked
                                                     ? t("sessions.lockedFor", { name: session.display_name })
@@ -5402,7 +5411,7 @@ function TimemApp() {
                                                 <span className="session-identity">
                                                   <span
                                                     className="session-name"
-                                                    title={session.display_name}
+                                                    title={byTime ? undefined : session.display_name}
                                                     onDoubleClick={() => {
                                                       if (
                                                         !runtimeLocked &&

@@ -113,6 +113,7 @@ function makePeer(socket, onJson) {
 
 async function startHost() {
   const peers = new Set();
+  let cursor = 40;
   const mime = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2",
@@ -147,12 +148,16 @@ async function startHost() {
     socket.on("close", () => peers.delete(peer));
     peer.send({
       type: "hello", snapshot: makeSnapshot(),
-      event_cursor: 40, event_replay_floor: 0,
+      event_cursor: cursor, event_replay_floor: 0,
     });
   });
   await new Promise((settle) => server.listen(0, "127.0.0.1", settle));
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
+    publish(event) {
+      const frame = { type: "semantic_event", event_seq: ++cursor, event };
+      for (const peer of peers) peer.send(frame);
+    },
     close() { return new Promise((settle) => server.close(settle)); },
   };
 }
@@ -411,6 +416,31 @@ async function main() {
     })()`), "MCP keeps an accessible icon without a visible wordmark");
     await switchLanguage("en");
     await waitFor(async () => (await tip(browser))?.text.includes("Manage MCP servers"), "hovered MCP tip switches back to English");
+
+    // The timeline hides group headings. The name and the rest of the row
+    // share a tooltip that follows the Host even under a stationary pointer.
+    await switchLanguage("zh");
+    await browser.evaluate(`document.querySelector('${view}').click()`);
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.session-list[data-view="timeline"] .session-name')`), "timeline visible");
+    const expectGroup = (label) => waitFor(
+      async () => (await tip(browser))?.text === `${SESSION_NAME}\n${label}`,
+      `timeline session tooltip: ${label}`,
+    );
+    await hover(".session-name", /未分组/);
+    await expectGroup("未分组");
+    const groups = name => host.publish({ type: "session_groups_updated", groups: [{ id: "g1", name }] });
+    groups("Client A");
+    host.publish({ type: "session_group_changed", session_id: "session-1", group_id: "g1" });
+    await expectGroup("分组: Client A");
+    groups("项目 Alpha");
+    await expectGroup("分组: 项目 Alpha");
+    await switchLanguage("en");
+    await expectGroup("Group: 项目 Alpha");
+    await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 950, button: "none", buttons: 0 });
+    await browser.evaluate(`document.querySelector('button.session').focus()`);
+    await expectGroup("Group: 项目 Alpha");
+    host.publish({ type: "session_groups_updated", groups: [] });
+    await expectGroup("Unsorted");
 
     assert(pageErrors.length === 0, `unexpected page errors: ${pageErrors.slice(0, 3).join(" | ")}`);
     console.log("PASS global-title-tip-scroll-acceptance: hover tip appears, survives scroll bursts, re-anchors on real scroll, hides when the element scrolls away or the pointer leaves, and reappears on click focus.");

@@ -75,6 +75,7 @@ export const zh = {
     switchToGrouped: "切换到分组视图，当前为时序视图",
     switchToTimeline: "切换到时序视图，当前为分组视图",
     groupedHint: "切换到分组视图",
+    timelineGroup: "分组: {name}",
     timelineHint: "切换到时序视图 · 每 45 分钟按最近活动排序",
     today: "今天",
     yesterday: "昨天",

@@ -30,7 +30,9 @@ keeps the manual order of groups and their Sessions. **Timeline** shows all
 Sessions, including those in collapsed groups, by recent activity with local
 date headings. It samples creation, messages, queued input and turn activity
 in 45-minute windows. Ties retain their displayed order. Opening a Session
-never promotes it. Timeline does not change manual ordering or hydrate history.
+never promotes it. Hover or focus a Session in Timeline to see its full name
+and group, or just “Unsorted” on the second line if no group is assigned.
+Timeline does not change manual ordering or hydrate history.
 
 The + on a group preselects that group. The timeline + starts at Unsorted.
 With custom groups, choose the destination before creating; if a selected

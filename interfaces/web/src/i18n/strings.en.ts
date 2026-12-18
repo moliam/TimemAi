@@ -78,6 +78,7 @@ export const en: Strings = {
     switchToGrouped: "Switch to grouped view. Current view: timeline",
     switchToTimeline: "Switch to timeline view. Current view: grouped",
     groupedHint: "Switch to grouped view",
+    timelineGroup: "Group: {name}",
     timelineHint: "Switch to timeline view · Sorted by recent activity every 45 minutes",
     today: "Today",
     yesterday: "Yesterday",
