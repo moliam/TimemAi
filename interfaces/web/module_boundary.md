@@ -28,6 +28,11 @@ It may contain:
   User-visible inline strings and CSS `content` literals outside the catalog
   are defects (guarded by `tests/i18n_source_guard.test.ts`); see
   `docs/web-i18n-architecture.md`.
+- The browser remembers the grouped/timeline sidebar preference, not a copy
+  of Session order. `session_navigation.ts` samples Host activity in local
+  45-minute windows, keeping ties stable. Only grouped view can request manual
+  sorting. New Session chooses a current Host group by ID or Unsorted; only a
+  Host projection establishes membership.
 - Session selection and rename controls, composer behavior, file-picker UI,
   session-scoped inline decision queues, activity rendering, completion telemetry, and context
   compaction presentation. Destructive MEM-switch confirmation is isolated in

@@ -708,16 +708,16 @@ Web:
   long local action still holds the turn, Timem interrupts that local action and sends a
   state-aware follow-up containing current running work plus the supplement instead of
   waiting for the action to finish.
-- The sidebar supports persistent Session groups. Groups can be created,
-  renamed, collapsed, and deleted only while empty. Group order is fixed by
-  creation order and cannot be dragged or otherwise reordered. A Group that
-  contains Sessions cannot be deleted. **Unsorted** is a permanent built-in
-  group: it can be collapsed and used to create Sessions, but cannot be renamed,
-  reordered, or deleted. Each group heading has its own New Session button; the
-  selected group is fixed when
-  the Session is created and Sessions cannot later be moved between groups.
-  Sessions restored from older metadata without a `group_id` appear in
-  **Unsorted** without any migration prompt.
+- The folder and clock buttons switch the Session sidebar between **Grouped**
+  (default) and **Timeline**. The browser remembers the choice. Timeline shows
+  recent activity first and refreshes every 45 minutes, keeping the order of
+  Sessions in the same interval. Viewing a Session does not count as activity.
+- In Grouped, create, rename, collapse or reorder groups, reorder Sessions
+  within a group, and delete empty groups. **Unsorted** is permanent and
+  fixed at the end. A group's + preselects that group; the timeline + starts
+  at **Unsorted**. Select a different group in New Session if needed. Group
+  membership is fixed on creation. Older Sessions without a `group_id` appear
+  in **Unsorted** without a migration prompt.
 - Attachments are stored under the active MEM and passed to the active
   turn.
 - Stop cancels all workers in the active Session; the next send starts from the

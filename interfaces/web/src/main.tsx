@@ -395,6 +395,7 @@ import { MarkdownContent } from "./markdown_render";
 import { FileLinkProvider } from "./file_links";
 import { BrowserPerformanceTrace } from "./performance_trace";
 import { createFrameTask, FrameTask } from "./frame_task";
+import { useSessionTimeline, type SessionView } from "./session_navigation";
 import { reconcileSessionTimelineCache } from "./session_timeline_cache";
 import { requestTimelineNavigationWork } from "./timeline_navigation_work";
 import { selectedUserMessageText, useTimedClipboardCopy } from "./clipboard_copy";
@@ -579,6 +580,7 @@ function makeMessage(
 ): ChatMessage {
   return {
     id: id ?? `${role}-${clientId()}`,
+    local_timestamp: true,
     role,
     text,
     created_at_ms: Date.now(),
@@ -639,6 +641,7 @@ const RIGHT_SIDEBAR_MIN_WIDTH = 180;
 const RIGHT_SIDEBAR_MAX_WIDTH = 480;
 
 type SidebarLayout = {
+  sessionView: SessionView;
   leftWidth: number;
   rightWidth: number;
   leftCollapsed: boolean;
@@ -650,7 +653,8 @@ function clampSidebarWidth(value: number, minimum: number, maximum: number) {
 }
 
 function loadSidebarLayout(): SidebarLayout {
-  const fallback = {
+  const fallback: SidebarLayout = {
+    sessionView: "grouped",
     leftWidth: 200,
     rightWidth: 200,
     leftCollapsed: false,
@@ -664,6 +668,7 @@ function loadSidebarLayout(): SidebarLayout {
     ) as Partial<SidebarLayout> | null;
     if (!stored) return fallback;
     return {
+      sessionView: stored.sessionView === "timeline" ? "timeline" : "grouped",
       leftWidth: clampSidebarWidth(
         Number(stored.leftWidth) || fallback.leftWidth,
         LEFT_SIDEBAR_MIN_WIDTH,
@@ -857,7 +862,6 @@ function TimemApp() {
   const [mcpPanelAnchorRight, setMcpPanelAnchorRight] = useState<number | null>(null);
   const [newSessionTarget, setNewSessionTarget] = useState<{
     groupId: string | null;
-    groupName: string | null;
   } | null>(null);
   const [deleteSessionCandidate, setDeleteSessionCandidate] =
     useState<Session | null>(null);
@@ -991,6 +995,8 @@ function TimemApp() {
   const pendingToolgenRequestsRef = useRef<Set<string>>(new Set());
   const fileInput = useRef<HTMLInputElement | null>(null);
   const newSessionButtonRef = useRef<HTMLButtonElement | null>(null);
+  const sessionListRef = useRef<HTMLElement | null>(null);
+  const sessionViewOffsets = useRef({ grouped: 0, timeline: 0 });
   const appearancePanelRef = useRef<HTMLElement | null>(null);
   const mcpButtonRef = useRef<HTMLButtonElement | null>(null);
   const mcpPanelRef = useRef<HTMLElement | null>(null);
@@ -1159,6 +1165,11 @@ function TimemApp() {
     if (restoreFocus)
       mobileSessionButtonRef.current?.focus({ preventScroll: true });
   }, []);
+  const openNewSessionDialog = (button: HTMLButtonElement, groupId: string | null) => {
+    newSessionButtonRef.current = button;
+    setNewSessionTarget({ groupId });
+    closeMobileSidebar(false);
+  };
   const closeNewSessionDialog = useCallback((restoreFocus = true) => {
     setNewSessionTarget(null);
     if (!restoreFocus) return;
@@ -2635,6 +2646,13 @@ function TimemApp() {
           event.session.tools.length,
         );
         if (userInitiated) {
+          const target = event.session.group_id ?? "__ungrouped";
+          setCollapsedSessionGroupIds((current) => {
+            if (!current.has(target)) return current;
+            const next = new Set(current);
+            next.delete(target);
+            return next;
+          });
           setActiveSessionId(event.session.session_id);
         }
         // Progressive background restore publishes sessions before the final
@@ -3444,6 +3462,7 @@ function TimemApp() {
           source: "worker_activity",
           payload: event.event,
           created_at_ms: event.created_at_ms ?? Date.now(),
+          local_timestamp: event.created_at_ms == null ? true : undefined,
           timeline_seq: event.timeline_seq ?? undefined,
         };
         const workerState =
@@ -3534,6 +3553,7 @@ function TimemApp() {
             source: "core_topic",
             payload: topic as unknown as Record<string, unknown>,
             created_at_ms: event.created_at_ms ?? Date.now(),
+            local_timestamp: event.created_at_ms == null ? true : undefined,
             timeline_seq: event.timeline_seq ?? undefined,
           }),
           topic,
@@ -4415,13 +4435,29 @@ function TimemApp() {
     ? t("mailbox.ariaLabel")
     : `${t("mailbox.ariaLabel")} · ${mailboxCountLabel}`;
   const mobileSessionsLabel = t(showMobileSessions ? "sessions.closeNavigation" : "sessions.openNavigation");
-  const knownSessionGroupIds = new Set(sessionGroups.map((group) => group.id));
-  const sessionBucketId = (session: Session) =>
-    session.group_id && knownSessionGroupIds.has(session.group_id)
-      ? session.group_id
-      : "__ungrouped";
-  const ungroupedSessions = sessions.filter(
-    (session) => sessionBucketId(session) === "__ungrouped",
+  const byTime = sidebarLayout.sessionView === "timeline";
+  const timeline = useSessionTimeline(
+    byTime && snapshotReady ? server?.mem.space_dir ?? "" : null,
+    sessions,
+    sessionGroups,
+  );
+  useLayoutEffect(() => {
+    sessionViewOffsets.current = { grouped: 0, timeline: 0 };
+  }, [server?.mem.space_dir]);
+  useLayoutEffect(() => {
+    if (sessionListRef.current) {
+      sessionListRef.current.scrollTop = sessionViewOffsets.current[sidebarLayout.sessionView];
+    }
+  }, [sidebarLayout.sessionView, server?.mem.space_dir]);
+  const selectSessionView = (sessionView: SessionView) => {
+    if (sidebarLayout.sessionView === sessionView) return;
+    sessionViewOffsets.current[sidebarLayout.sessionView] = sessionListRef.current?.scrollTop ?? 0;
+    setSessionGroupDeleteConfirmId("");
+    setSidebarLayout((current) => ({ ...current, sessionView }));
+  };
+  const knownSessionGroupIds = useMemo(
+    () => new Set(sessionGroups.map((group) => group.id)),
+    [sessionGroups],
   );
   const orderedSessions = (items: Session[]) =>
     [...items].sort(
@@ -4429,7 +4465,9 @@ function TimemApp() {
         left.ordinal - right.ordinal ||
         left.session_id.localeCompare(right.session_id),
     );
-  const sessionBuckets = [
+  const sessionBuckets = byTime ? [
+    { id: "__timeline", group: undefined, sessions: timeline.ordered },
+  ] : [
     ...sessionGroups.map((group) => ({
       id: group.id,
       group,
@@ -4440,7 +4478,9 @@ function TimemApp() {
     {
       id: "__ungrouped",
       group: undefined,
-      sessions: orderedSessions(ungroupedSessions),
+      sessions: orderedSessions(
+        sessions.filter((session) => !session.group_id || !knownSessionGroupIds.has(session.group_id)),
+      ),
     },
   ];
   const sessionNavigationSensors = useSensors(
@@ -4452,6 +4492,7 @@ function TimemApp() {
     }),
   );
   const handleSessionNavigationDragEnd = (event: DragEndEvent) => {
+    if (byTime) return;
     const activeId = String(event.active.id);
     const overId = event.over ? String(event.over.id) : "";
     if (!overId || activeId === overId || runtimeLocked || sessionDeleteMode)
@@ -4782,12 +4823,36 @@ function TimemApp() {
               <button
                 type="button"
                 className="new-session-group"
-                title={t("sessions.newGroup")}
-                aria-label={t("sessions.newGroup")}
+                title={t(byTime ? "newSession.title" : "sessions.newGroup")}
+                aria-label={t(byTime ? "newSession.title" : "sessions.newGroup")}
                 disabled={runtimeLocked || sessionDeleteMode}
-                onClick={() => setSessionGroupEditor({ name: "" })}
+                onClick={(event) => byTime
+                  ? openNewSessionDialog(event.currentTarget, null)
+                  : setSessionGroupEditor({ name: "" })}
               >
-                <FolderPlus size={16} />
+                {byTime ? <Plus size={17} /> : <FolderPlus size={16} />}
+              </button>
+            </div>
+            <div className="session-view-switch" role="group" aria-label={t("sessions.view")}>
+              <button
+                type="button"
+                title={t("sessions.groupedView")}
+                aria-label={t("sessions.groupedView")}
+                aria-pressed={!byTime}
+                disabled={sessionDeleteMode || !!sessionGroupEditor}
+                onClick={() => selectSessionView("grouped")}
+              >
+                <Folder size={15} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                title={t("sessions.timelineHint")}
+                aria-label={t("sessions.timelineView")}
+                aria-pressed={byTime}
+                disabled={sessionDeleteMode || !!sessionGroupEditor}
+                onClick={() => selectSessionView("timeline")}
+              >
+                <Clock3 size={15} aria-hidden="true" />
               </button>
             </div>
             <div className="session-delete-actions">
@@ -4874,7 +4939,9 @@ function TimemApp() {
             </form>
           )}
           <nav
+            ref={sessionListRef}
             className="session-list"
+            data-view={sidebarLayout.sessionView}
             aria-label={t("nav.sessions")}
             aria-busy={!snapshotReady}
           >
@@ -4903,7 +4970,7 @@ function TimemApp() {
                       group: bucket,
                       sessions: bucketSessions,
                     }) => {
-                      const collapsed = collapsedSessionGroupIds.has(bucketId);
+                      const collapsed = !byTime && collapsedSessionGroupIds.has(bucketId);
                       const groupName = bucket?.name ?? t("sessions.unsorted");
                       const newSessionLabel = t("sessions.newInGroup", { name: groupName });
                       const hasUnreadCompletion = bucketSessions.some(
@@ -4932,7 +4999,7 @@ function TimemApp() {
                         >
                           {({ attributes, listeners }) => (
                             <>
-                              <div
+                              {!byTime && <div
                                 className="session-group-heading"
                                 {...attributes}
                                 {...listeners}
@@ -5037,15 +5104,9 @@ function TimemApp() {
                                   title={newSessionLabel}
                                   aria-label={newSessionLabel}
                                   disabled={runtimeLocked || sessionDeleteMode}
-                                  onClick={(event) => {
-                                    newSessionButtonRef.current =
-                                      event.currentTarget;
-                                    setNewSessionTarget({
-                                      groupId: bucket?.id ?? null,
-                                      groupName: bucket?.name ?? null,
-                                    });
-                                    closeMobileSidebar(false);
-                                  }}
+                                  onClick={(event) =>
+                                    openNewSessionDialog(event.currentTarget, bucket?.id ?? null)
+                                  }
                                 >
                                   <Plus size={14} />
                                 </button>
@@ -5110,7 +5171,7 @@ function TimemApp() {
                                       </button>
                                     </div>
                                   )}
-                              </div>
+                              </div>}
                               {!collapsed && (
                                 <div className="session-group-list">
                                   <SortableContext
@@ -5121,6 +5182,7 @@ function TimemApp() {
                                     strategy={verticalListSortingStrategy}
                                   >
                                     {bucketSessions.map((session) => {
+                                      const day = timeline.headings?.get(session.session_id);
                                       const renamingSession =
                                         pendingRenameSessionIds.has(
                                           session.session_id,
@@ -5163,9 +5225,11 @@ function TimemApp() {
                                           );
                                       return (
                                         <Fragment key={session.session_id}>
+                                          {day && <h3 className="session-day">{day}</h3>}
                                           <SortableSessionRow
                                             id={`session:${session.session_id}`}
                                             disabled={
+                                              byTime ||
                                               runtimeLocked ||
                                               sessionDeleteMode ||
                                               renamingSessionId ===
@@ -6526,7 +6590,7 @@ function TimemApp() {
             workspaces={server?.workspace_dirs ?? []}
             endpoints={server?.supports_session_create_endpoint ? server.model_endpoints : undefined}
             groupId={newSessionTarget.groupId}
-            groupName={newSessionTarget.groupName}
+            groups={sessionGroups}
             creating={creatingSession}
             memSwitching={runtimeLocked}
             onClose={dismissNewSessionDialog}
@@ -6838,7 +6902,7 @@ function SortableSessionRow({
         zIndex: sortable.isDragging ? 5 : undefined,
       }}
       {...props}
-      {...sortable.attributes}
+      {...(disabled ? undefined : sortable.attributes)}
       {...sortable.listeners}
     >
       {children}
@@ -22294,8 +22358,8 @@ const NewSessionDialog = memo(function NewSessionDialog({
   activeSessionId,
   workspaces,
   endpoints,
-  groupId,
-  groupName,
+  groupId: initialGroupId,
+  groups,
   creating,
   memSwitching,
   onClose,
@@ -22306,7 +22370,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
   workspaces: string[];
   endpoints?: ModelEndpoint[];
   groupId: string | null;
-  groupName: string | null;
+  groups: SessionGroup[];
   creating: boolean;
   memSwitching: boolean;
   onClose: () => void;
@@ -22326,6 +22390,10 @@ const NewSessionDialog = memo(function NewSessionDialog({
   const [displayName, setDisplayName] = useState("");
   const [workspaceDir, setWorkspaceDir] = useState(suggestions[0]?.path ?? "");
   const [endpointId, setEndpointId] = useState("");
+  const [groupId, setGroupId] = useState(initialGroupId);
+  const selectedGroup = groups.find(group => group.id === groupId);
+  const groupMissing = groupId !== null && !selectedGroup;
+  const showGroupChoice = groups.length > 0 || groupMissing;
   // A removed choice must not turn into a silent fallback to Host defaults.
   const endpointMissing = !!endpointId && !endpoints?.some(endpoint => endpoint.id === endpointId);
   const createDecision = sessionCreateDecision(
@@ -22336,7 +22404,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
     creating,
     memSwitching,
   );
-  const canCreateSession = !endpointMissing && createDecision.kind === "send";
+  const canCreateSession = !groupMissing && !endpointMissing && createDecision.kind === "send";
   const closeIfIdle = () => {
     if (!creating) onClose();
   };
@@ -22345,7 +22413,8 @@ const NewSessionDialog = memo(function NewSessionDialog({
   };
   const descriptionId = "new-session-dialog-description";
   const statusId = "new-session-dialog-status";
-  const describedBy = creating ? `${descriptionId} ${statusId}` : descriptionId;
+  const describedBy = [!showGroupChoice && descriptionId, creating && statusId]
+    .filter(Boolean).join(" ") || undefined;
   return (
     <div
       className="modal-backdrop new-session-backdrop"
@@ -22384,9 +22453,26 @@ const NewSessionDialog = memo(function NewSessionDialog({
             <X size={16} />
           </button>
         </div>
-        <p id={descriptionId}>
-          {t("newSession.group")}<strong>{groupName ?? t("sessions.unsorted")}</strong>
-        </p>
+        {showGroupChoice ? (
+          <label className="session-group-choice">
+            <span>{t("newSession.groupLabel")}</span>
+            <select
+              value={groupId ?? ""}
+              disabled={creating}
+              aria-invalid={groupMissing || undefined}
+              title={groupMissing ? t("newSession.groupMissing") : selectedGroup?.name ?? t("sessions.unsorted")}
+              onChange={(event) => setGroupId(event.target.value || null)}
+            >
+              <option value="">{t("sessions.unsorted")}</option>
+              {groupMissing && <option value={groupId} disabled>{t("newSession.groupMissing")}</option>}
+              {groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
+            </select>
+          </label>
+        ) : (
+          <p id={descriptionId}>
+            {t("newSession.group")}<strong>{t("sessions.unsorted")}</strong>
+          </p>
+        )}
         {creating && (
           <p
             id={statusId}
@@ -22527,7 +22613,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
   before.workspaces === after.workspaces &&
   before.endpoints === after.endpoints &&
   before.groupId === after.groupId &&
-  before.groupName === after.groupName &&
+  before.groups === after.groups &&
   before.creating === after.creating &&
   before.memSwitching === after.memSwitching &&
   before.onClose === after.onClose &&

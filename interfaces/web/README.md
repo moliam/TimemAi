@@ -22,11 +22,18 @@ The browser does not own model calls, prompt parsing, memory, tools, command
 approval policy, Session scheduling, or Turn lifecycle. It does not persist a
 command outbox or replay business commands after refresh.
 
-Session groups are selected at Session creation and then fixed. The Host validates
-and persists that selection. Sessions restored from older metadata without a
-`group_id` appear in the permanent built-in Unsorted group; there is no Session
-move interaction. Persisted groups keep creation order and cannot be dragged or
-otherwise reordered; they can be deleted only while empty.
+The sidebar remembers the last view on this browser. **Grouped** (default)
+keeps the manual order of groups and their Sessions. **Timeline** shows all
+Sessions, including those in collapsed groups, by recent activity with local
+date headings. It samples creation, messages, queued input and turn activity
+in 45-minute windows. Ties retain their displayed order. Opening a Session
+never promotes it. Timeline does not change manual ordering or hydrate history.
+
+The + on a group preselects that group. The timeline + starts at Unsorted.
+With custom groups, choose the destination before creating; if a selected
+group disappears, choose again. The Host validates and persists the group ID.
+Sessions cannot later move between groups. Unsorted is permanent and receives
+legacy Sessions without `group_id`. Only empty custom groups can be deleted.
 
 The New Session dialog suggests the current Session’s directory first, then
 other directories in use and configured workspaces. Directory choices and

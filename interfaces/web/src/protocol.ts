@@ -1,4 +1,6 @@
 export type ChatMessage = {
+  /** UI timestamp fallback, not Host activity. */
+  local_timestamp?: true;
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
@@ -148,6 +150,10 @@ export type MessageQueueProjection = {
 
 export type Session = {
   session_id: string;
+  /** Host creation time; older Hosts may omit it. */
+  created_at_ms?: number;
+  /** Latest turn activity when the hello budget omits turns. Not view focus. */
+  omitted_turn_activity_at_ms?: number;
   display_name: string;
   group_id?: string | null;
   ordinal: number;
@@ -421,6 +427,8 @@ export type WebTurnUserEntry = {
   timeline_seq?: number;
 };
 export type WebTurnEvent = {
+  /** UI timestamp fallback, not Host activity. */
+  local_timestamp?: true;
   event_id: string;
   source: "core_topic" | "worker_activity" | string;
   payload: Record<string, unknown>;

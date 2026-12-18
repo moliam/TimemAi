@@ -1546,7 +1546,15 @@ export function appendTurnEvent(
   if (!turnId) return session;
   if (!turnEventBelongsToSession(session, event)) return session;
   const turnIndex = session.turns.findIndex((turn) => turn.turn_id === turnId);
-  if (turnIndex < 0) return session;
+  if (turnIndex < 0) {
+    // An over-budget hello omits the turn, not later activity. Retain just
+    // the Host timestamp without loading history or fabricating a turn.
+    if (session.turns_omitted && !event.local_timestamp && event.source !== "ui_activity" &&
+        event.created_at_ms > (session.omitted_turn_activity_at_ms ?? 0)) {
+      return { ...session, omitted_turn_activity_at_ms: event.created_at_ms };
+    }
+    return session;
+  }
   const target = session.turns[turnIndex];
   if (target.events.some((existing) => existing.event_id === event.event_id))
     return session;

@@ -10143,6 +10143,8 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
     };
     WebSession {
         session_id: session_id.to_string(),
+        created_at_ms: 1,
+        omitted_turn_activity_at_ms: None,
         turns_omitted: false,
         group_id: None,
         display_name,
@@ -28380,6 +28382,16 @@ fn restored_sessions_keep_work_instruction_selection() {
 }
 
 #[test]
+fn web_session_creation_time_survives_metadata_saves_without_turns() {
+    let state = routing_test_state();
+    let mut session = test_web_session("empty", 1, "Empty".into());
+    session.created_at_ms = 42;
+    session.display_name = "Renamed".into();
+    let saved = stored_session_from_web_session(&state, &session);
+    assert_eq!(saved.created_at_ms, 42);
+}
+
+#[test]
 fn snapshot_orders_sessions_by_lru_and_fits_each_turns_independently() {
     // 用户反馈：hello 按 session LRU 排序装载，8MiB turns 预算内的随帧携带，
     // 超限会话置空 turns 并标记 `turns_omitted`，客户端选中时按需拉取。
@@ -28419,10 +28431,9 @@ fn snapshot_orders_sessions_by_lru_and_fits_each_turns_independently() {
             "zz_big_keep".to_string(),
             mk_session("zz_big_keep", 800, 8_000, Some(big_answer.clone())),
         );
-        sessions.insert(
-            "zz_big_omit".to_string(),
-            mk_session("zz_big_omit", 700, 7_000, Some(big_answer)),
-        );
+        let mut omitted = mk_session("zz_big_omit", 700, 7_000, Some(big_answer));
+        omitted.turns[0].interrupted_at_ms = Some(7_500);
+        sessions.insert("zz_big_omit".to_string(), omitted);
         sessions.insert(
             "zz_empty".to_string(),
             mk_session("zz_empty", 600, 6_000, None),
@@ -28464,6 +28475,8 @@ fn snapshot_orders_sessions_by_lru_and_fits_each_turns_independently() {
     );
     // 第四个 3M 会把总量推到 9.4M，超出 8MiB：只省略它自己。
     let omitted = find("zz_big_omit");
+    assert_eq!(omitted.omitted_turn_activity_at_ms, Some(7_500));
+    assert_eq!(find("zz_empty").omitted_turn_activity_at_ms, None);
     assert!(
         omitted.turns_omitted && omitted.turns.is_empty(),
         "超预算会话置空 turns 并标记 turns_omitted"

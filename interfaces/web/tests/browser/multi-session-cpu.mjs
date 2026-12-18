@@ -173,6 +173,7 @@ function encodeFrame(event) {
   return Buffer.concat([header, payload]);
 }
 let createCommand;
+let reorderCommands = 0;
 function makePeer(socket) {
   let buffer = Buffer.alloc(0);
   socket.on("data", (chunk) => {
@@ -200,6 +201,7 @@ function makePeer(socket) {
       if (opcode === 0x1) {
         const command = JSON.parse(payload.toString());
         if (command.type === "session_create") createCommand = command;
+        if (["session_groups_reorder", "session_reorder", "session_group_move"].includes(command.type)) reorderCommands++;
       }
       if (opcode === 0x8) {
         socket.end();
@@ -645,6 +647,141 @@ try {
     assert.equal(createCommand.workspace_dir, otherDir);
     assert.ok(!("env" in createCommand), "endpoint settings belong to the Host");
     console.log("PASS new session: stale choice blocked; single endpoint ID sent without overrides");
+
+    // Test the two views outside the CPU measurement, with a real WebSocket
+    // projection and a controlled wall clock. Only the 45-minute timer is faked.
+    const send = event => {
+      const frame = { type: "semantic_event", event_seq: ++eventSequence, event };
+      for (const peer of peers) peer.send(frame);
+    };
+    const check = (expr, message) => waitFor(() => evaluate(expr), message, 4000);
+    const click = selector => evaluate(`document.querySelector('${selector}').click()`);
+    const names = `Array.from(document.querySelectorAll('.session-row .session-name'), n => n.textContent).join(',')`;
+    const group = ".session-group-choice select";
+    const selectGroup = id => evaluate(`(() => {
+      const field = document.querySelector('${group}');
+      field.value = '${id}';
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    const start = await evaluate(`(() => {
+      const start = new Date().setHours(12, 0, 0, 0);
+      window.clock = start;
+      Date.now = () => window.clock;
+      const realTimer = window.setTimeout;
+      window.setTimeout = (fn, ms, ...args) => {
+        if (ms === 45 * 60_000) { window.nextWindow = fn; return -1; }
+        return realTimer(fn, ms, ...args);
+      };
+      document.querySelector('.app-shell').style.setProperty('--left-sidebar-width', '180px');
+      return start;
+    })()`);
+    const row = (id, at, group_id) => ({
+      ...sessions[0], session_id: id, display_name: id, group_id,
+      state: "ready", turns: [], active_turn_id: null, created_at_ms: at,
+    });
+    const team = { id: "team", name: "Unsorted" };
+    const archive = { id: "archive", name: "Archive" };
+    const hour = 3_600_000;
+    const older = row("Older", start - 24 * hour, team.id);
+    const recent = row("Recent", start - hour, team.id);
+    const peerRow = row("Peer", start - hour + 1_000, null);
+    send({ type: "session_created", session: older });
+    createCommand = null;
+    const projected = { ...snapshot, sessions: [peerRow, older, recent], session_groups: [team, archive] };
+    for (const peer of peers) peer.send({ type: "hello", snapshot: projected, event_cursor: eventSequence, event_replay_floor: 0 });
+    await check(`${names} === 'Older,Recent,Peer'`, "original manual order not shown");
+    await click(".session-group-toggle");
+    await check(`${names} === 'Peer'`, "group did not collapse");
+    await click(".session-group-new");
+    await check(`document.querySelector('${group}').value === 'team'`, "group action did not preselect its own ID");
+    assert.deepEqual(await evaluate(`Array.from(document.querySelector('${group}').options, o => o.text)`),
+      ["未分组", "Unsorted", "Archive"], "only built-in group names are translated");
+    await selectGroup("");
+    await check(`document.querySelector('${group}').value === ''`, "cannot override group with Unsorted");
+    await click(".session-modal .secondary");
+    await click(".session-view-switch button:last-child");
+    await check(`${names} === 'Recent,Peer,Older' && !!window.nextWindow`, "timeline order or refresh missing");
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.session-day'), n => n.textContent)`), ["今天", "昨天"]);
+    assert.equal(await evaluate(`document.querySelectorAll('.session-row[aria-roledescription], .session-group-heading').length`), 0);
+    assert.equal(await evaluate(`document.querySelector('.session-view-switch button[aria-pressed=true]').ariaLabel`), "时序视图");
+    await check(`JSON.parse(localStorage.getItem('timem.sidebar-layout.v1')).sessionView === 'timeline'`, "view not saved");
+    const fits = `(() => {
+      const bar = document.querySelector('.session-management-actions');
+      const buttons = Array.from(bar.querySelectorAll('button'), e => e.getBoundingClientRect());
+      return bar.scrollWidth <= bar.clientWidth && buttons.every((r,i) => r.width >= 24 && r.height >= 24 && (!i || r.left >= buttons[i-1].right));
+    })()`;
+    assert.equal(await evaluate(`document.querySelector('.sidebar').offsetWidth`), 180);
+    assert.ok(await evaluate(fits), "toolbar overflow");
+    const viewColors = await evaluate(`(() => {
+      const root = document.documentElement;
+      const before = root.dataset.theme;
+      const selected = document.querySelector('.session-view-switch button[aria-pressed=true]');
+      selected.style.transition = 'none';
+      const samples = ['dark', 'light'].map(mode => {
+        root.dataset.theme = mode;
+        const css = getComputedStyle(selected);
+        return { mode, text: css.color, background: css.backgroundColor };
+      });
+      root.dataset.theme = before;
+      selected.style.transition = '';
+      return samples;
+    })()`);
+    for (const { text, background } of viewColors) {
+      const bg = luminance(background), fg = luminance(text);
+      assert.ok((Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05) >= 3, JSON.stringify(viewColors));
+    }
+    assert.notEqual(viewColors[0].text, viewColors[1].text);
+    await click(".session-delete-manage");
+    await check(`!!document.querySelector('.session-delete-cancel')`, "missing delete cancel");
+    assert.ok(await evaluate(fits), "toolbar overflow while deleting");
+    await click(".session-delete-cancel");
+    await evaluate(`document.querySelectorAll('.session-row .session')[2].click()`);
+    await check(`document.querySelector('.session-row.active .session-name').textContent === 'Older'`, "selection changed");
+    const live = { ...older, display_name: "Live", messages: [{ id: "msg", role: "user", text: "hello", created_at_ms: start }] };
+    send({ type: "session_updated", session: live });
+    await check(`${names} === 'Recent,Peer,Live'`, "live data stale or list shuffled mid-window");
+    await evaluate(`window.clock += 45 * 60_000; window.nextWindow()`);
+    await check(`${names} === 'Live,Recent,Peer'`, "new activity not promoted at the boundary");
+    await click(".session-view-switch button:first-child");
+    await check(`${names} === 'Peer'`, "view switch lost collapsed state");
+    await click(".session-group-toggle");
+    await check(`${names} === 'Live,Recent,Peer'`, "manual order lost");
+    const many = Array.from({ length: 60 }, (_, i) => row(`Many-${i}`, start - 2 * hour, null));
+    projected.sessions = [live, peerRow, recent, ...many];
+    for (const peer of peers) peer.send({ type: "hello", snapshot: projected, event_cursor: eventSequence, event_replay_floor: 0 });
+    await check(`document.querySelectorAll('.session-row').length === 63`, "long list missing");
+    const scroll = `document.querySelector('.session-list').scrollTop`;
+    await evaluate(`${scroll} = 260`);
+    await check(`${scroll} === 260`, "group list not scrollable");
+    await click(".session-view-switch button:last-child");
+    await check(`${scroll} === 0`, "timeline should open at recent activity");
+    await evaluate(`${scroll} = 112`);
+    await click(".session-view-switch button:first-child");
+    await check(`${scroll} === 260`, "grouped offset lost");
+    await click(".session-view-switch button:last-child");
+    await check(`${scroll} === 112`, "timeline offset lost");
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await click(".mobile-session-button");
+    await check(`!!document.querySelector('.sidebar.mobile-open')`, "mobile sidebar did not open");
+    assert.ok(await evaluate(fits), "mobile toolbar overflow");
+    await click(".session-create-actions button");
+    await check(`document.querySelector('${group}').value === ''`, "timeline did not default to Unsorted");
+    assert.ok(await evaluate(`document.querySelector('.session-modal').scrollWidth <= document.querySelector('.session-modal').clientWidth`));
+    await selectGroup("archive");
+    send({ type: "session_groups_updated", groups: [team, { ...archive, name: "Renamed" }] });
+    await check(`document.querySelector('${group}').selectedOptions[0].text === 'Renamed'`, "group name stale during creation");
+    send({ type: "session_groups_updated", groups: [team] });
+    await check(`!!document.querySelector('.session-modal .primary:disabled') && document.querySelector('${group}').ariaInvalid === 'true'`, "deleted group silently fell back");
+    await evaluate(`document.querySelector('.session-modal input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
+    await selectGroup("team");
+    await check(`!!document.querySelector('.session-modal .primary:enabled')`, "valid group did not unblock submission");
+    assert.ok(!createCommand);
+    await click(".session-modal .primary");
+    await waitFor(() => createCommand, "no grouped creation command");
+    assert.equal(createCommand.group_id, team.id);
+    assert.equal(reorderCommands, 0);
+    assert.deepEqual(pageErrors, []);
+    console.log("PASS session views: stable 45-minute refresh, grouped order, compact toolbar, live group choice and removal");
   }
 } finally {
   try { browser?.close(); } catch {}

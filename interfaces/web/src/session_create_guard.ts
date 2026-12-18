@@ -13,6 +13,9 @@ export type SessionCreateFailure = { title: string; detail: string };
 /// surfaced verbatim so diagnostics are never swallowed.
 export function sessionCreateFailure(error: string | undefined): SessionCreateFailure {
   const code = error?.trim() ?? "";
+  if (code === "session_group_not_found") {
+    return { title: t("sessions.createFailedTitle"), detail: t("newSession.groupMissing") };
+  }
   if (code === "model_endpoint_not_found") {
     return { title: t("sessions.createFailedTitle"), detail: t("newSession.endpointMissing") };
   }

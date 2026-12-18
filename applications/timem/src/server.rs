@@ -748,6 +748,11 @@ impl Default for WebWorkInstructionView {
 #[derive(Debug, Clone, Serialize)]
 struct WebSession {
     session_id: String,
+    created_at_ms: i64,
+    /// Only on budget-trimmed snapshots. A sidebar must not load history or
+    /// use the transport's view-focus LRU to place a session by activity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omitted_turn_activity_at_ms: Option<u128>,
     display_name: String,
     group_id: Option<String>,
     ordinal: u32,
@@ -7989,6 +7994,8 @@ fn create_session_in_group(
             WebSession {
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: session_id.clone(),
+                created_at_ms: now_ms_i64(),
+                omitted_turn_activity_at_ms: None,
                 turns_omitted: false,
                 group_id,
                 display_name: session_display_name,
@@ -8982,6 +8989,8 @@ fn restore_stored_session(
             WebSession {
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: stored.session_id.clone(),
+                created_at_ms: stored.created_at_ms,
+                omitted_turn_activity_at_ms: None,
                 turns_omitted: false,
                 group_id: stored.group_id.clone(),
                 display_name: stored.display_name.clone(),
@@ -13391,11 +13400,7 @@ fn stored_session_from_web_session_with_store(
             .and_then(|value| i64::try_from(value).ok()),
         session_id: session.session_id.clone(),
         display_name: session.display_name.clone(),
-        created_at_ms: session
-            .turns
-            .first()
-            .map(|turn| turn.created_at_ms as i64)
-            .unwrap_or_else(now_ms_i64),
+        created_at_ms: session.created_at_ms,
         updated_at_ms: now_ms_i64(),
         current_dir: session.current_dir.clone(),
         profile: StoredSessionProfile {
@@ -20784,6 +20789,20 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
         if within_budget {
             turns_budget_bytes = turns_budget_bytes.saturating_add(turns_bytes);
         } else {
+            session.omitted_turn_activity_at_ms = session.turns.last().map(|turn| {
+                let entries = turn.user_entries.iter().map(|entry| entry.created_at_ms);
+                let events = turn
+                    .events
+                    .iter()
+                    .filter(|event| event.source != "ui_activity")
+                    .map(|event| event.created_at_ms);
+                entries
+                    .chain(events)
+                    .chain(turn.interrupted_at_ms)
+                    .max()
+                    .unwrap_or_default()
+                    .max(turn.created_at_ms)
+            });
             session.turns = Vec::new();
             session.turns_omitted = true;
         }

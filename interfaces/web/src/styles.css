@@ -247,6 +247,14 @@ button:disabled { cursor: not-allowed; }
 .secondary:disabled { opacity: .45; cursor: default; }
 .session-modal { width: min(460px, 100%); }
 .session-modal label + label { margin-top: 12px; }
+.session-modal .session-group-choice {
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  margin: 0 4px 15px 0;
+}
+.session-group-choice select { text-overflow: ellipsis; }
+.session-modal .session-group-choice select[aria-invalid] { border-color: #cd785f; }
 .mem-validation { margin: 8px 0 0 !important; color: #e0b66f !important; font-size: 12px; }
 @keyframes breathe { 50% { opacity: .4; transform: scale(.82); } }
 @keyframes connection-retry { 50% { opacity: .45; transform: scale(.78); } }
@@ -2992,6 +3000,53 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
 .session-create-actions,
 .session-delete-actions { display: flex; align-items: center; gap: 5px; }
 .session-create-actions { grid-template-columns: none; }
+.session-management-actions .session-view-switch {
+  flex: none;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--management-text) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--management-border) 70%, transparent);
+}
+.session-view-switch button {
+  width: 30px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--management-muted);
+  background: transparent;
+}
+.session-view-switch button:hover:not(:disabled) { color: var(--management-text); }
+.session-view-switch button[aria-pressed="true"] {
+  color: var(--management-accent-hover);
+  background: var(--management-panel);
+  box-shadow: 0 1px 3px #0003, inset 0 0 0 1px var(--management-accent-border);
+}
+.session-view-switch button:disabled { opacity: .6; }
+.session-management-actions.deleting .session-view-switch button { width: 24px; }
+@media (prefers-reduced-motion: no-preference) {
+  .session-view-switch button { transition: color .14s, background-color .14s, box-shadow .14s; }
+}
+.session-day {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 7px 4px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--management-muted) 75%, var(--management-text));
+}
+.session-day:first-child { margin-top: 3px; }
+.session-day::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: color-mix(in srgb, var(--management-border) 75%, transparent);
+}
 .new-session,
 .new-session-group,
 .session-delete-manage,
@@ -6030,7 +6085,7 @@ body.workspace-modal-open .app-shell { user-select: none; }
 .session-group:not(.dragging),
 .session-row:not(.dragging) { touch-action: pan-y; }
 .session-group:not(.dragging) > .session-group-heading,
-.session-row:not(.dragging) { cursor: grab; }
+.session-list[data-view="grouped"] .session-row:not(.dragging) { cursor: grab; }
 .session-group.dragging,
 .session-row.dragging { cursor: grabbing; opacity: .78; }
 .session-group.dragging > .session-group-heading { box-shadow: 0 8px 20px #0007, inset 0 0 0 1px #62998a66; }

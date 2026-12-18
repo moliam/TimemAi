@@ -54,7 +54,11 @@ The product Web host is split by internal responsibility under `src/server/`:
 - Platform-backed secure random generation and diagnostic file leases. Web owns
   access-token and single-instance policy, while `core/platform` owns OS random,
   permissions, sharing, and lock primitives.
-- Session worker orchestration and browser-facing snapshots.
+- Session worker orchestration and browser-facing snapshots. Preserve the
+  original `created_at_ms` across metadata saves, even with no turns. When
+  hello omits turns for size, project `omitted_turn_activity_at_ms` from the
+  latest turn's timestamps. This is distinct from the view-focus LRU used for
+  transport priority. Neither field determines execution or manual ordering.
 - HTTP/WebSocket Bridge projection delivery that converts Core projection changes into
   revisioned, self-sufficient browser snapshots/updates while preserving Core
   Turn identity, input admission, activity, and immutable outcome exactly. The

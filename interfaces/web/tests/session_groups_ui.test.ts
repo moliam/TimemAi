@@ -15,14 +15,14 @@ const styles = readFileSync(
 describe("sortable Session group UI", () => {
   it("offers creation from every group heading without a Session count", () => {
     expect(source).toContain('className="session-group-new"');
-    expect(source).toContain("groupId: bucket?.id ?? null");
+    expect(source).toContain("openNewSessionDialog(event.currentTarget, bucket?.id ?? null)");
     // Never cache a localized fallback in the creation target. A real group
     // may itself be named "Unsorted" and must keep that name in both locales.
-    expect(source).toContain('groupName: bucket?.name ?? null');
+    expect(source).not.toContain('groupName: bucket?.name');
     expect(en.sessions.unsorted).toBe("Unsorted");
     expect(zh.sessions.unsorted).toBe("未分组");
     expect(source).toContain("groupId={newSessionTarget.groupId}");
-    expect(source).toContain("groupName={newSessionTarget.groupName}");
+    expect(source).toContain("groups={sessionGroups}");
     expect(source).not.toContain("<small>{bucketSessions.length}</small>");
     expect(styles).toContain(".session-group-new {");
     expect(source).toContain("bucketSessions.length > 0");
