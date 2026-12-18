@@ -289,6 +289,23 @@ async function main() {
   try {
     await waitFor(() => browser.evaluate(`Boolean(document.querySelector(".session-name"))`), "session row rendered");
 
+    const layoutKey = 'timem.sidebar-layout.v1';
+    const reloadView = async (view) => {
+      await browser.evaluate(`window.beforeViewReload = true`);
+      await browser.call("Page.reload");
+      await waitFor(() => browser.evaluate(`!window.beforeViewReload &&
+        !!document.querySelector('.session-list[data-view="${view}"] .session-name')`), `${view} after reload`);
+    };
+    // Older layouts saved the sidebar width but had no view preference.
+    await browser.evaluate(`localStorage.setItem('${layoutKey}', JSON.stringify({ leftWidth: 246 }))`);
+    await reloadView("timeline");
+    assert(await browser.evaluate(`document.querySelector('.app-shell').style.getPropertyValue('--left-sidebar-width') === '246px'`),
+      "defaulting the view preserves the stored width");
+    await browser.evaluate(`document.querySelector('.session-view-switch').click()`);
+    await waitFor(() => browser.evaluate(`JSON.parse(localStorage.getItem('${layoutKey}')).sessionView === 'grouped'`),
+      "explicit grouped view saved");
+    await reloadView("grouped");
+
     const switchLanguage = (locale) => browser.evaluate(`(() => {
       const key = 'timem-web-locale-v1';
       localStorage.setItem(key, '${locale}');

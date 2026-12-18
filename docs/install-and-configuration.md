@@ -709,7 +709,7 @@ Web:
   state-aware follow-up containing current running work plus the supplement instead of
   waiting for the action to finish.
 - The folded icon in the Session sidebar shows the current view: a folder for
-  **Grouped** (default) or a clock for **Timeline**. Click it to switch views.
+  **Grouped** or a clock for **Timeline** (default). Click it to switch views.
   The browser remembers the choice. Timeline shows
   recent activity first and refreshes every 45 minutes, keeping the order of
   Sessions in the same interval. Viewing a Session does not count as activity.

@@ -656,7 +656,7 @@ function clampSidebarWidth(value: number, minimum: number, maximum: number) {
 
 function loadSidebarLayout(): SidebarLayout {
   const fallback: SidebarLayout = {
-    sessionView: "grouped",
+    sessionView: "timeline",
     leftWidth: 200,
     rightWidth: 200,
     leftCollapsed: false,
@@ -670,7 +670,10 @@ function loadSidebarLayout(): SidebarLayout {
     ) as Partial<SidebarLayout> | null;
     if (!stored) return fallback;
     return {
-      sessionView: stored.sessionView === "timeline" ? "timeline" : "grouped",
+      sessionView:
+        stored.sessionView === "grouped" || stored.sessionView === "timeline"
+          ? stored.sessionView
+          : fallback.sessionView,
       leftWidth: clampSidebarWidth(
         Number(stored.leftWidth) || fallback.leftWidth,
         LEFT_SIDEBAR_MIN_WIDTH,

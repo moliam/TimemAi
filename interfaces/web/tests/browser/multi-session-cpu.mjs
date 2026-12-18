@@ -365,6 +365,7 @@ try {
     20000,
   );
   await waitFor(() => evaluate(`Boolean(document.querySelector(".chat-scroll"))`), "chat did not render");
+  assert.equal(await evaluate(`document.querySelector('.session-list').dataset.view`), "timeline", "fresh browser defaults to timeline");
   await evaluate(`window.__benchLongTasks = 0; new PerformanceObserver((list) => { window.__benchLongTasks += list.getEntries().length; }).observe({ entryTypes: ["longtask"] }); true`);
 
   let eventSequence = 40;
@@ -460,6 +461,8 @@ try {
   // other sessions stream here; a real cwd update must still reach the list.
   if (sessionCount > 1) {
     await call("Page.bringToFront");
+    await evaluate(`document.querySelector(".session-view-switch").click()`);
+    await waitFor(() => evaluate(`!!document.querySelector(".session-group-new")`), "grouped actions did not appear");
     await evaluate(`document.querySelector(".session-group-new").click()`);
     await waitFor(
       () => evaluate(`document.activeElement === document.querySelector(".session-modal input")`),
