@@ -94,6 +94,16 @@ if [[ "$(uname -s)" == "Linux" ]]; then
       "$exact_test_name" -- --exact --test-threads=1
   done
 
+  echo "== Linux subreaper and Session prompt isolation =="
+  isolation_test=model_requests_isolate_runtime_adoptions_from_session_jobs
+  isolation_tests="$(cargo test -p agent_core --test process_prompt_isolation --locked -- --list)"
+  grep -Fxq "$isolation_test: test" <<<"$isolation_tests" || {
+    echo "error: missing Linux process isolation test: $isolation_test" >&2
+    exit 1
+  }
+  cargo test -p agent_core --test process_prompt_isolation --locked \
+    "$isolation_test" -- --exact --test-threads=1
+
   echo "== Linux run_bash supervision tests =="
   agent_test_list="$(cargo test -p agent_core --lib --locked -- --list)"
   for test_name in \
@@ -110,6 +120,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     read_only_running_query_never_consumes_a_terminal_update \
     concurrent_refresh_delivers_each_terminal_update_exactly_once \
     concurrent_session_refreshes_never_cross_deliver_updates \
+    model_prompt_does_not_attribute_a_live_group_to_a_historical_pid \
     repeated_refresh_across_completion_windows_loses_no_jobs
   do
     exact_test_name="$(sed -n 's/: test$//p' <<<"$agent_test_list" | grep -E "(^|::)${test_name}$" || true)"

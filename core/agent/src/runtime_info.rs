@@ -19,9 +19,6 @@ pub struct RuntimeInfoInputs {
     pub updates: Vec<JobExitSnapshot>,
     /// Previous Runtime scopes for this Session that still contain live work.
     pub stale_process_scopes: Vec<StaleProcessScopeSnapshot>,
-    /// Live descendants watched by the Runtime fallback chain after their
-    /// original supervision chain ended.
-    pub fallback_processes: Vec<FallbackProcessSnapshot>,
     /// Delta-based disk pressure notice produced by DiskPressureTracker at
     /// its latest sampled observation point, if it triggered.
     pub disk_pressure_notice: Option<String>,
@@ -41,14 +38,6 @@ pub struct RunningJobSnapshot {
     pub elapsed_ms: i64,
     /// Concise platform-native observation location, if one is available.
     pub notes: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FallbackProcessSnapshot {
-    pub notes: String,
-    pub pid: u32,
-    pub process_name: String,
-    pub zombie: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,10 +135,8 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// jobmanager reporter: STILL RUNNING table, job exits with orphan hints,
-/// and escaped processes. Returns None when all jobs finished cleanly and
-/// nothing escaped (normal results already reach the model via action
-/// results).
+/// Report running Jobs and stale scopes for this Session. Process adoption
+/// by the Runtime is not evidence of Job or Session ownership.
 pub fn jobmanager_report(inputs: &RuntimeInfoInputs) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
 
@@ -180,34 +167,6 @@ pub fn jobmanager_report(inputs: &RuntimeInfoInputs) -> Option<String> {
         {
             table.push_str("\n\nneed to check whether long running job is making progress");
         }
-        parts.push(table);
-    }
-
-    if !inputs.fallback_processes.is_empty() {
-        let mut table = String::from(
-            "unowned child processes:\n\n| pid | process | state | model decision | notes |\n|---:|---|---|---|---|",
-        );
-        for process in &inputs.fallback_processes {
-            let name = process.process_name.replace('|', "\\|").replace('\n', " ");
-            let state = if process.zombie { "zombie" } else { "active" };
-            let decision = if process.zombie {
-                "inspect parent/reaper health; do not signal an already-dead process"
-            } else {
-                "inspect purpose/progress, then keep observing or terminate"
-            };
-            let _ = writeln!(
-                table,
-                "\n| {} | `{}` | `{}` | {} | {} |",
-                process.pid,
-                name,
-                state,
-                decision,
-                process.notes.replace('|', "\\|").replace('\n', " ")
-            );
-        }
-        table.push_str(
-            "\n\nThese child processes are still running, but no task ownership record is available. Inspect their purpose and progress, then keep observing or terminate them. Do not infer ownership from timing alone.",
-        );
         parts.push(table);
     }
 
@@ -474,20 +433,6 @@ mod tests {
                 notes: String::new(),
             }],
             stale_process_scopes: vec![StaleProcessScopeSnapshot { owner_pid: 7, notes: "cgroup: /sys/fs/cgroup/test-stale".into() }],
-            fallback_processes: vec![
-                FallbackProcessSnapshot {
-                    notes: "cgroup membership: /proc/77/cgroup".into(),
-                    pid: 77,
-                    process_name: "worker-helper".into(),
-                    zombie: false,
-                },
-                FallbackProcessSnapshot {
-                    notes: "cgroup membership: /proc/78/cgroup".into(),
-                    pid: 78,
-                    process_name: "dead-helper".into(),
-                    zombie: true,
-                },
-            ],
             disk_pressure_notice: Some(
                 "DISK_PRESSURE: total free space across the working disks dropped within the last 15 observation points".into(),
             ),
@@ -508,11 +453,8 @@ mod tests {
             out.contains("| 42 | `1m10s` | `call_1` | `sleep 100` |"),
             "{out}"
         );
-        assert!(out.contains("unowned child processes"), "{out}");
-        assert!(out.contains("`active`"), "{out}");
-        assert!(out.contains("worker-helper"), "{out}");
-        assert!(out.contains("`zombie`"), "{out}");
-        assert!(out.contains("dead-helper"), "{out}");
+        assert!(!out.contains("unowned child processes"), "{out}");
+        assert!(out.contains("/sys/fs/cgroup/test-stale"), "{out}");
         assert!(
             out.contains("stale process scopes from previous Runtime owners"),
             "{out}"

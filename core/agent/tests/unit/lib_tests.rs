@@ -4233,6 +4233,28 @@ fn controlled_request_base() -> String {
     )
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn model_prompt_does_not_attribute_a_live_group_to_a_historical_pid() {
+    use std::process::{Command, Stdio};
+    // Simulate a recycled leader number without waiting for actual PID wrap.
+    let mut command = Command::new("cat");
+    command.stdin(Stdio::piped());
+    crate::os::configure_child_process_group(&mut command);
+    let mut child = command.spawn().unwrap();
+    let pid = child.id();
+    let _registration = crate::os::register_managed_child(pid);
+    assert!(crate::os::list_live_process_group_members(pid).contains(&pid));
+    let mut exit = controlled_job_exit(pid);
+    exit.capture_error = Some("output_capture_incomplete".into());
+    let report = AgentCore::format_running_job_updates(&[exit]).unwrap();
+    assert!(child.wait().unwrap().success()); // closes stdin
+    assert!(report.contains("output_capture_incomplete"), "{report}");
+    assert!(report.contains(&format!("output-{pid}")), "{report}");
+    assert!(!report.contains("ORPHAN_PROCESS"), "{report}");
+    assert!(!report.contains("kill <pid>"), "{report}");
+}
+
 #[test]
 fn model_prompt_job_finished_before_first_scan_has_only_exit_update() {
     let mut core = test_core("job_status_before_first_scan");
@@ -4247,12 +4269,7 @@ fn model_prompt_job_finished_before_first_scan_has_only_exit_update() {
         prompt.contains("BASE_TOOL_RESULT: finished normally"),
         "{prompt}"
     );
-    // Other tests' adopted orphans may legitimately add ORPHAN_PROCESS, so
-    // assert no running-table rows instead of the whole section's absence.
-    assert!(
-        !prompt.contains("| pid | created by tool_call id"),
-        "{prompt}"
-    );
+    assert!(!prompt.contains("still running jobs:"), "{prompt}");
     assert_eq!(prompt.matches("RUNNING_JOB_UPDATE").count(), 1, "{prompt}");
     assert!(prompt.contains("Exit status: 0"), "{prompt}");
     assert!(prompt.contains("output-101"), "{prompt}");
@@ -4329,8 +4346,7 @@ fn model_prompt_job_finished_after_final_scan_moves_exit_to_next_request() {
         (Vec::new(), vec![controlled_job_exit(303)]),
         || (Vec::new(), Vec::new()),
     );
-    // Other tests' adopted orphans may legitimately add ORPHAN_PROCESS, so
-    // assert this job's running-table row is gone, not the whole section.
+    assert!(!second.contains("still running jobs:"), "{second}");
     assert!(!second.contains("| 303 |"), "{second}");
     assert_eq!(second.matches("RUNNING_JOB_UPDATE").count(), 1, "{second}");
     assert!(second.contains("Exit status: 0"), "{second}");
@@ -4787,74 +4803,6 @@ fn long_running_progress_check_is_inside_still_running_runtime_info() {
     assert_eq!(prompt, base);
 }
 
-#[test]
-#[cfg(target_os = "linux")]
-fn model_prompt_reports_setsid_escaped_process_as_runtime_info() {
-    use std::process::{Command, Stdio};
-    // Without the subreaper the orphan would go to init and stay invisible.
-    assert!(crate::os::install_process_subreaper());
-    // A tool job that exits while its setsid --fork descendant survives it.
-    let mut wrapper = Command::new("setsid")
-        .arg("--fork")
-        .arg("bash")
-        .arg("-c")
-        .arg("i=0; while [ $i -lt 400 ]; do i=$((i+1)); sleep 0.1; done")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn setsid");
-    let _ = wrapper.wait();
-
-    let self_pid = std::process::id();
-    let stat_ppid = |pid: u32| -> Option<u32> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let rest = stat.rsplit(')').next()?;
-        rest.split_whitespace().nth(1)?.parse().ok()
-    };
-    let mut escapee = None;
-    for _ in 0..100 {
-        if let Some(pid) = crate::os::reparented_detached_child_pids()
-            .iter()
-            .find(|pid| stat_ppid(**pid) == Some(self_pid))
-        {
-            escapee = Some(*pid);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let escapee = escapee.expect("expected an adopted escapee pid");
-
-    let inputs = crate::runtime_info::RuntimeInfoInputs {
-        fallback_processes: vec![crate::runtime_info::FallbackProcessSnapshot {
-            notes: crate::os::process_observation_note(escapee),
-            pid: escapee,
-            process_name: "bash".to_string(),
-            zombie: false,
-        }],
-        ..Default::default()
-    };
-    let mut registry = crate::runtime_info::RuntimeInfoRegistry::new();
-    registry.register(crate::runtime_info::RuntimeInfoReporter {
-        name: "jobmanager",
-        report: crate::runtime_info::jobmanager_report,
-    });
-    let out = registry.render(&inputs).expect("expected RUNTIME");
-    assert!(out.starts_with("## RUNTIME"), "{out}");
-    assert!(!out.contains("### RUNTIME_INFO"), "{out}");
-    assert!(out.contains("unowned child processes"), "{out}");
-    assert!(out.contains("`active`"), "{out}");
-    assert!(out.contains(&escapee.to_string()), "{out}");
-
-    // Cleanup: terminate the escapee, then close.
-    unsafe {
-        libc::kill(escapee as i32, libc::SIGKILL);
-    }
-    let _ = crate::os::try_reap_child_process(escapee);
-    assert!(crate::os::reparented_detached_child_pids()
-        .iter()
-        .all(|pid| *pid != escapee));
-}
-
 #[cfg(unix)]
 #[test]
 fn model_prompt_reports_sigkilled_job_in_runtime_info_sysstat() {
@@ -5161,20 +5109,10 @@ fn process_decision_reports_preserve_observation_paths() {
             owner_pid: 7,
             notes: "cgroup: /sys/fs/cgroup/stale-test".into(),
         }],
-        fallback_processes: vec![FallbackProcessSnapshot {
-            pid: 9,
-            process_name: "worker".into(),
-            zombie: false,
-            notes: "cgroup membership: /proc/9/cgroup".into(),
-        }],
         ..Default::default()
     })
     .unwrap();
-    for path in [
-        "/sys/fs/cgroup/job-test",
-        "/sys/fs/cgroup/stale-test",
-        "/proc/9/cgroup",
-    ] {
+    for path in ["/sys/fs/cgroup/job-test", "/sys/fs/cgroup/stale-test"] {
         assert!(report.contains(path), "{report}");
     }
 }

@@ -233,11 +233,11 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   background job ids, persisted status/output files, polling, cancellation,
   timeout handling, process termination, and action evidence for command-bound
   tool jobs. For `run_bash`, core owns the session running-pid set for
-  background jobs and timed-out normal commands. `run_bash` prompt evidence
-  shows the running transition once, core injects one-time job-exit updates on
-  status transition, and core injects a full running-job snapshot only after
-  large context shrink/compact. Hosts may render progress/status, but they must
-  not own the lifecycle for model-requested jobs.
+  background jobs and timed-out normal commands. Model requests may report
+  the current Session's running Jobs, one-time exit updates and exact-Session
+  stale scopes. Never project or drain Runtime-wide reaper diagnostics into
+  a Session, or attribute a live group from a historical exit PID. Hosts may
+  render progress/status, but they must not own the lifecycle for model-requested jobs.
 - Model-requested local tool execution, including `run_bash`, command approval
   application, process execution, command output/evidence shaping, and tool
   audit. Hosts may provide user decisions and cancellation signals, but the

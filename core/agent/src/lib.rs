@@ -3108,24 +3108,10 @@ impl AgentCore {
             updates
                 .iter()
                 .map(|update| {
-                    let orphan_hint = {
-                        let members = os::list_live_process_group_members(update.pid);
-                        if members.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                "\nORPHAN_PROCESS: the exited job pid={} left these programs still running: [{}]. They will keep running until stopped. Check what they are (e.g. `ps -fp <pid>`) and stop them with `kill <pid>` if they are leftovers.",
-                                update.pid,
-                                members
-                                    .iter()
-                                    .map(|pid| pid.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )
-                        }
-                    };
+                    // A terminal update is historical evidence. Its PID may now
+                    // name an unrelated group; never rediscover ownership from it.
                     format!(
-                        "RUNNING_JOB_UPDATE: pid={}, {}, cmd={}, now exits. elapsed time={}ms\nExit status: {}{}\n{}:\n{}{}",
+                        "RUNNING_JOB_UPDATE: pid={}, {}, cmd={}, now exits. elapsed time={}ms\nExit status: {}{}\n{}:\n{}",
                         update.pid,
                         update.description(),
                         compact_text(&update.command, 500),
@@ -3134,7 +3120,6 @@ impl AgentCore {
                         update.capture_error.as_ref().map(|error| format!("\nCapture error: {error}; output is partial; out-of-scope processes may still be running.")).unwrap_or_default(),
                         if update.capture_error.is_some() { "Captured output (partial)" } else { "Final output" },
                         compact_text(&update.output, 4000),
-                        orphan_hint,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -3349,11 +3334,9 @@ impl AgentCore {
         // Model API request observation point for disk pressure sampling.
         let api_disk_notice = self.observe_disk_pressure(&running_snapshot_for_info);
         let runtime_info = {
-            // Adoption/reap transitions are internal lifecycle bookkeeping.
-            // Drain them so the bounded queue cannot accumulate, but expose
-            // only current actionable state below (live/zombie fallback
-            // children and stale process scopes).
-            let _ = os::take_orphan_process_events();
+            // Only Session-scoped process facts belong here. The Runtime-wide
+            // reaper can adopt helpers still owned by any Session's Job;
+            // its snapshots and event queue are platform diagnostics only.
             let session_id = self.current_session_id();
             let inputs = runtime_info::RuntimeInfoInputs {
                 running: running_snapshot_for_info,
@@ -3363,15 +3346,6 @@ impl AgentCore {
                     .map(|scope| runtime_info::StaleProcessScopeSnapshot {
                         owner_pid: scope.owner_pid,
                         notes: scope.observation_note,
-                    })
-                    .collect(),
-                fallback_processes: os::fallback_process_snapshots()
-                    .into_iter()
-                    .map(|process| runtime_info::FallbackProcessSnapshot {
-                        pid: process.pid,
-                        notes: os::process_observation_note(process.pid),
-                        process_name: process.process_name,
-                        zombie: process.zombie,
                     })
                     .collect(),
                 disk_pressure_notice: api_disk_notice,

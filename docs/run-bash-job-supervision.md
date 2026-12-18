@@ -51,7 +51,9 @@ Timem may ask the user for the minimum permission needed to create this subtree.
 
 Synchronous `Command` users must use the platform `command_status` or `command_output` helpers, which preserve the registered owner's exit status.
 
-Linux subreaper supervision remains a runtime-wide fallback for descendants whose normal ownership chain is broken. It uses repeated `(PID, process start time)` observations, bounded state, and exact `waitpid`. Only current actionable fallback state (live or zombie awaiting final reap) is model-visible and is not attributed to the most recently completed Job. Normal adopted-to-reaped history is internal bookkeeping and is not injected into model context. Per-Job code never sweeps all adopted children.
+Linux subreaper supervision remains a Runtime-wide fallback for descendants whose parent exited. It uses repeated `(PID, process start time)` observations, bounded state, and exact `waitpid`. A detached helper can have the Runtime as its parent and still belong to an active Job. Even when no Job is known, adoption cannot identify a Session. Live and zombie snapshots and the bounded transition queue are platform diagnostics only. Model requests neither read these snapshots nor drain the queue. Per-Job code never sweeps all adopted children.
+
+The model sees running Jobs and terminal updates from the current Session's supervisor, plus stale scopes for this exact Session. An exit update preserves capture failures but must not rescan the old PID as a process group or recommend signalling its current members. That number may have been reused by unrelated work.
 
 The three layers are intentionally not interchangeable: the Job backend answers membership/control/completion, direct-child registration reserves exit status for the owning supervisor, and the subreaper fallback performs final Unix reaping when no registered owner remains. Job termination does not reap zombies; `waitpid` ownership does not identify or contain a descendant tree.
 
@@ -178,5 +180,6 @@ Tests must cover:
 - timeout handoff leaving an owned `setsid` descendant running until explicit cancellation;
 - terminal delivery waiting for an owned `setsid` descendant to exit;
 - internal command timeout/error cleanup of all owned descendants;
-- exact `adopted -> fallback_active -> reaped` lifecycle for genuinely unowned fallback processes;
+- exact `adopted -> fallback_active -> reaped` lifecycle and two-Session request isolation while an adopted helper is still inside a running Job;
+- historical exit PID collision with a live group, without misattribution or loss of partial-output diagnostics;
 - synchronous command helpers preserving exit status and captured streams.
