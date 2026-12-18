@@ -395,8 +395,15 @@ export type WebTurn = {
   /** Host-folded begin-to-end file changes of this turn. Authoritative: the
    * event list is a trimmed transport window and must not be re-aggregated. */
   file_changes?: WebTurnFileChanges | null;
+  /** Closed diagram fences from public work replies, before history trimming. */
+  work_diagrams?: WebWorkDiagrams | null;
   final_answer?: string | null;
   completion?: TurnCompletion | null;
+};
+
+export type WebWorkDiagrams = {
+  items: { language: "mermaid" | "timem-svg"; source: string }[];
+  truncated: boolean;
 };
 
 export type WebTurnFileChange = {
@@ -900,6 +907,7 @@ export type WireEvent =
         text?: string;
         message_id?: string | null;
         completion?: TurnCompletion;
+        work_diagrams?: WebWorkDiagrams | null;
       };
     }
   | {

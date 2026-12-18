@@ -118,10 +118,25 @@ export const MAX_AUTO_HYDRATE_EVENTS = 2000;
 /// quadratically as its event list grows.
 export const MAX_CLIENT_TURN_EVENTS = 2000;
 
-function boundedTurnEvents(events: WebTurnEvent[]): WebTurnEvent[] {
-  return events.length > MAX_CLIENT_TURN_EVENTS
-    ? events.slice(-MAX_CLIENT_TURN_EVENTS)
-    : events;
+// Keep the Core results needed by diagram references inside the same event
+// budget. This is retention, not validation: the viewer still checks the
+// source and the turn-local reference. Normal live appends inspect one row.
+export function boundedTurnEvents(events: WebTurnEvent[]): WebTurnEvent[] {
+  let excess = events.length - MAX_CLIENT_TURN_EVENTS;
+  if (excess <= 0) return events;
+  const retained: WebTurnEvent[] = [];
+  let index = 0;
+  while (excess > 0) {
+    const event = events[index++];
+    const topic = event.payload as unknown as CoreTopicEvent;
+    if (retained.length < 12 && event.source === "core_topic" &&
+        topic.topic?.name === "core.diagram.result" && topic.payload?.status === "confirmed") {
+      retained.push(event);
+    } else {
+      excess--;
+    }
+  }
+  return retained.length ? retained.concat(events.slice(index)) : events.slice(index);
 }
 
 export function turnNeedsFullEventFetch(
@@ -1212,7 +1227,7 @@ export function boundSessionHistory(session: Session): Session {
     messages: trimMessages(sortMessagesStable(session.messages)),
     turns: trimTurns(session.turns).map((turn) => ({
       ...turn,
-      events: turn.events,
+      events: boundedTurnEvents(turn.events),
     })),
   };
 }
@@ -1639,6 +1654,7 @@ export function finishTurn(
   turnId: string | null | undefined,
   completion: TurnCompletion,
   outcomeText?: string,
+  workDiagrams?: WebTurn["work_diagrams"],
 ): Session {
   const workers = session.workers.map((worker) =>
     worker.state === "working" ? { ...worker, state: "ready" } : worker,
@@ -1666,6 +1682,7 @@ export function finishTurn(
             state: "finished",
             completion,
             final_answer: turn.final_answer ?? (summary || undefined),
+            work_diagrams: workDiagrams ?? turn.work_diagrams,
           }
         : turn,
     ),

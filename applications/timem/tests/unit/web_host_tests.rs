@@ -731,6 +731,7 @@ fn snapshot_trimming_keeps_the_turn_file_change_summary() {
         events_slimmed: false,
         history_event_count: 0,
         file_changes: state.summary_if_any(),
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: state,
     };
 
@@ -808,6 +809,7 @@ fn snapshot_transport_trim_keeps_duplicated_ledger_and_huge_diffs_out_of_hello()
         events_slimmed: false,
         history_event_count: 0,
         file_changes: Some(file_changes),
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     };
     let state = routing_test_state();
@@ -2282,6 +2284,7 @@ fn restored_interrupted_session_marks_every_unfinished_turn() {
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         },
         WebTurn {
@@ -2298,6 +2301,7 @@ fn restored_interrupted_session_marks_every_unfinished_turn() {
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         },
     ];
@@ -2329,6 +2333,7 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         history_event_count: 0,
 
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     };
     let unfinished = WebTurn {
@@ -2345,6 +2350,7 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         history_event_count: 0,
 
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     };
     let mut turns = vec![unfinished, terminal];
@@ -2368,6 +2374,7 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         history_event_count: 0,
 
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     }];
     mark_restored_interrupted_turn(
@@ -2447,6 +2454,7 @@ fn interrupted_session_persists_without_an_active_or_pending_turn() {
         history_event_count: 0,
 
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     });
 
@@ -2686,6 +2694,7 @@ fn stale_turn_started_without_command_id_cannot_revive_an_interrupted_session() 
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         });
     }
@@ -2761,6 +2770,7 @@ fn stale_turn_started_cannot_revive_an_interrupted_turn_but_new_pending_turn_can
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         });
     }
@@ -5463,6 +5473,7 @@ fn session_runtime_update_is_allowed_during_an_active_turn() {
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         });
     }
@@ -5532,6 +5543,7 @@ fn session_api_key_update_is_rejected_during_an_active_turn() {
         history_event_count: 0,
 
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     });
     drop(sessions);
@@ -14771,6 +14783,7 @@ fn background_exit_event_is_appended_to_its_original_turn() {
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         });
         session.active_turn_id = Some("turn_newer".to_string());
@@ -19731,6 +19744,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         });
     }
@@ -20736,6 +20750,158 @@ fn restored_final_response_turn_edits_do_not_mark_events_slimmed() {
         .diff
         .as_deref()
         .is_some_and(|diff| diff.contains("+new")));
+}
+
+#[test]
+fn work_diagrams_survive_snapshot_and_restored_turn_trimming() {
+    let state = routing_test_state();
+    let turn = start_web_turn(&state, "session_a", "diagram task").unwrap();
+    let append = |name: &str, body: Value| {
+        append_turn_event(
+            &state,
+            "session_a",
+            Some(&turn.turn_id),
+            "core_topic",
+            json!({"topic": {"name": name}, "payload": body}),
+        )
+        .unwrap();
+    };
+    let source = "flowchart LR\nA --> B";
+    let first = format!(
+        "{}\n```mermaid\n{source}\n```",
+        "long introduction ".repeat(80)
+    );
+    append(CORE_TOPIC_MODEL_RESPONSE, json!({"free_talk": first}));
+    append(CORE_TOPIC_MODEL_RESPONSE, json!({"progress": first}));
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"progress": "> ~~~Mermaid\r\n> flowchart LR\r\n> A --> C\r\n> ~~~"}),
+    );
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"free_talk": "```mermaid\nno closing fence"}),
+    );
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"free_talk": "````text\n```mermaid\nliteral example\n```\n````"}),
+    );
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"final_answer": "```mermaid\nanswer only\n```"}),
+    );
+    append(
+        CORE_TOPIC_ACTION,
+        json!({"free_talk": "```mermaid\ntool data\n```"}),
+    );
+    let svg = "svg_0123456789abcdef0123456789abcdef";
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"free_talk": format!("{}\n```timem-svg\n{svg}\n```", "prefix".repeat(80))}),
+    );
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"free_talk": "```svg\nnot a reference\n```"}),
+    );
+    for _ in 0..45 {
+        append(CORE_TOPIC_MODEL_RESPONSE, json!({"free_talk": "more work"}));
+    }
+    let mut receiver = state.events.subscribe();
+    handle_worker_event(
+        &state,
+        "session_a",
+        CoreSessionWorkerEvent::TurnFinished {
+            outcome: TurnOutcome::final_response(
+                "Done",
+                UsageStats::zero(),
+                None,
+                None,
+                Duration::ZERO,
+            ),
+        },
+    );
+    let published = std::iter::from_fn(|| receiver.try_recv().ok())
+        .find_map(|frame| {
+            let frame = serde_json::to_value(frame).unwrap();
+            let event = &frame["event"];
+            (event["type"] == "turn_finished" && event["turn_id"] == turn.turn_id)
+                .then(|| event["outcome"]["work_diagrams"].clone())
+        })
+        .expect("finished turn publishes its work diagrams");
+    let store = current_session_store(&state).unwrap();
+    let restored = restored_turns_from_history_records(
+        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
+    );
+    let sessions = state.sessions.lock().unwrap();
+    let live = sessions["session_a"]
+        .turns
+        .iter()
+        .find(|t| t.turn_id == turn.turn_id)
+        .unwrap();
+    let restored = restored.iter().find(|t| t.turn_id == turn.turn_id).unwrap();
+    for snapshot in [
+        slim_restored_turn_for_snapshot(live),
+        slim_restored_turn_for_snapshot(restored),
+    ] {
+        assert_eq!(snapshot.events.len(), RESTORED_TURN_EVENT_LIMIT);
+        let wire = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(wire["work_diagrams"], published);
+        let items = wire["work_diagrams"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[2]["language"], "timem-svg");
+        assert_eq!(items[2]["source"], svg);
+        assert_eq!(items[0]["language"], "mermaid");
+        assert_eq!(items[0]["source"], source);
+        assert_eq!(items[1]["source"], "flowchart LR\nA --> C");
+        assert!(!wire.to_string().contains("long introduction"));
+    }
+}
+
+#[test]
+fn work_diagrams_bound_count_and_bytes_and_ignore_unrelated_data() {
+    let mut summary = WorkDiagrams::default();
+    let event = |text: &str| json!({"topic":{"name": CORE_TOPIC_MODEL_RESPONSE}, "payload":{"free_talk":text}});
+    let example = "~~~mermaid\ngraph LR; A-->B\n~~~";
+    summary.observe("worker_activity", &event(example));
+    summary.observe(
+        "core_topic",
+        &json!({"topic":{"name":"core.model.preview"}, "payload":{"free_talk":example}}),
+    );
+    assert!(summary.is_empty());
+    summary.observe(
+        "core_topic",
+        &json!({"topic":{"name":"core.memo"}, "payload":{"op":"stops_finish", "summary":example}}),
+    );
+    assert!(!summary.is_empty());
+    for i in 0..100 {
+        summary.observe(
+            "core_topic",
+            &event(&format!("```mermaid\ngraph LR; A-->B{i}\n```")),
+        );
+    }
+    let value = serde_json::to_value(summary).unwrap();
+    assert_eq!(value["items"].as_array().unwrap().len(), 48);
+    assert_eq!(value["truncated"], true);
+    let mut large = WorkDiagrams::default();
+    for i in 0..32 {
+        large.observe(
+            "core_topic",
+            &event(&format!(
+                "```mermaid\ngraph LR; A-->B{i}\n%% {}\n```",
+                "x".repeat(10000)
+            )),
+        );
+    }
+    let value = serde_json::to_value(large).unwrap();
+    assert_eq!(value["truncated"], true);
+    assert!(
+        value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["source"].as_str().unwrap().len())
+            .sum::<usize>()
+            <= 128 * 1024
+    );
 }
 
 #[test]
@@ -27891,6 +28057,7 @@ mod session_work_file_update_persistence_tests {
                 history_event_count: 0,
 
                 file_changes: None,
+                work_diagrams: WorkDiagrams::default(),
                 file_change_state: TurnFileChangeAccumulator::default(),
             });
         }
@@ -28413,6 +28580,7 @@ fn snapshot_orders_sessions_by_lru_and_fits_each_turns_independently() {
         events_slimmed: false,
         history_event_count: 0,
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     };
     let mk_session = |id: &str, ordinal: u32, created_at_ms: u128, answer: Option<String>| {
@@ -28513,6 +28681,7 @@ fn snapshot_ships_working_sessions_before_lru_within_turns_budget() {
         events_slimmed: false,
         history_event_count: 0,
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     };
     let mk_session = |id: &str, ordinal: u32, created_at_ms: u128, answer: Option<String>| {
@@ -28606,6 +28775,7 @@ fn session_view_recency_prefers_the_latest_of_focus_and_turn_activity() {
         events_slimmed: false,
         history_event_count: 0,
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     }];
     assert_eq!(session_view_recency(&focus, &session), 5_000);

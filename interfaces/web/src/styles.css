@@ -7746,23 +7746,41 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
   padding-left: 10px;
   padding-right: 10px;
 }
-.turn-edits-summary {
+.turn-summary {
   margin: 10px 0 0;
-  padding: 8px 10px 10px;
   border: 1px solid rgba(255, 255, 255, 0.07);
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.02);
   min-width: 0;
 }
-.turn-edits-summary-head {
+.turn-edits-summary-head .stream-tool-edits-chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.turn-summary-head {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 4px 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
   font-size: 12px;
   color: #9aabb3;
 }
-.turn-edits-summary-head b { color: #c9d6de; font-weight: 650; }
+.turn-summary-head b { display: inline-flex; gap: 5px; align-items: center; color: #c9d6de; font-weight: 650; }
+.turn-summary-head[aria-expanded="true"] b svg { transform: rotate(90deg); }
+.turn-summary-head:hover { background: rgba(128, 155, 170, .1); }
+.turn-summary-head:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.turn-summary-body:not([hidden]) { padding-bottom: 8px; }
+.turn-diagrams-count { display: inline-flex; gap: 4px; align-items: center; padding: 1px 8px; font-size: 11px; line-height: 16px; border-radius: 10px; background: rgba(98, 172, 230, .13); color: #9ed1fa; }
+.turn-diagrams-list { padding: 0 8px; }
+.turn-diagrams-list .code-block { margin: 0; }
+.turn-diagrams-list .code-block + .code-block { margin-top: 8px; }
+.turn-summary-notice { padding: 4px 10px; font-size: 12px; }
+@media (pointer: coarse) { .turn-summary-head { min-height: 44px; } }
 .turn-edits-summary .file-edits-panel {
   margin-top: 6px;
   padding: 0;
@@ -7772,9 +7790,7 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 }
 /* 用户反馈：diff 要和正文一样宽。总结卡改用「零内边距 + 头部/提示各自内缩」，
    展开的 diff 就能铺满阅读列，不再被卡的 10px 内边距压窄。 */
-.turn-edits-summary { padding: 8px 0; }
-.turn-edits-summary-head { padding: 0 10px; }
-.turn-edits-summary > .file-edit-notice { padding-left: 10px; padding-right: 10px; }
+.turn-edits-summary .turn-summary-body > .file-edit-notice { padding-left: 10px; padding-right: 10px; }
 .file-edit-head {
   display: flex;
   align-items: center;
@@ -7941,12 +7957,13 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .stream-tool-row .file-edits-more,
 .turn-edits-summary .file-edits-more { margin-left: 10px; }
 :root[data-theme="light"] .stream-tool-edits-chip { background: #e5f5ec; color: #1c7a4e; }
-:root[data-theme="light"] .turn-edits-summary {
+:root[data-theme="light"] .turn-summary {
   border-color: rgba(20, 40, 50, 0.1);
   background: rgba(20, 40, 50, 0.02);
 }
-:root[data-theme="light"] .turn-edits-summary-head { color: #5c6f7a; }
-:root[data-theme="light"] .turn-edits-summary-head b { color: #24333a; }
+:root[data-theme="light"] .turn-diagrams-count { color: #235f89; }
+:root[data-theme="light"] .turn-summary-head { color: #5c6f7a; }
+:root[data-theme="light"] .turn-summary-head b { color: #24333a; }
 :root[data-theme="light"] .file-edits-panel {
   background: rgba(20, 40, 50, 0.02);
 }

@@ -486,6 +486,52 @@ async function verifyDiagramViewer(browser) {
   console.log(`PASS Chrome Mermaid fit, zoom, drag, exit (native=${native}), denied fullscreen, resize, touch pan and Escape`);
 }
 
+async function verifyTurnSummaries(browser, host) {
+  const base = host.getSession();
+  await browser.evaluate(`localStorage.setItem('timem-web-stream-archive-v1', 'true'); localStorage.setItem('timem-web-stream-ui-mode-v1', 'true')`);
+  const diagram = "flowchart LR\nA[Start] --> B[End]";
+  const content = "A hidden work note\n```mermaid\n" + diagram + "\n```";
+  const topic = { session_id: "session-1", topic: { name: "core.model.response" }, state: { name: "running" }, payload: { free_talk: content } };
+  const task = { ...turn("summary", "Summary test"), events: [{ event_id: "d", source: "core_topic", payload: topic, created_at_ms: 1 }],
+    file_changes: { edits: [{ path: "src/one.rs", op: "modified", added_lines: 1, removed_lines: 1, truncated: false, skip_reason: null, diff: "@@ -1 +1 @@\n-old\n+new\n" }] } };
+  const send = session => { host.setSession(session); host.send({ type: "hello", snapshot: makeSnapshot(session) }); };
+  const evalJs = expr => browser.evaluate(expr);
+  const head = `document.querySelector('.turn-diagrams-summary-head')`;
+  const files = `document.querySelector('.turn-edits-summary-head')`;
+  const work = `document.querySelector('.work-collapse-toggle')`;
+  const open = selector => `${selector}?.getAttribute('aria-expanded')`;
+  send(makeSession({ turns: [task], active_turn_id: task.turn_id }));
+  await waitFor(() => evalJs(`document.body.innerText.includes('Summary test')`), "work summary fixture missing");
+  assert(await evalJs(`!${head} && !${files}`), "a summary leaked while working");
+  const work_diagrams = { items: [{ language: "mermaid", source: diagram }], truncated: false };
+  host.send({ type: "turn_finished", session_id: "session-1", turn_id: task.turn_id, outcome: { text: "Short conclusion", work_diagrams, completion: {} } });
+  await waitFor(() => evalJs(`${open(head)} === 'false' && ${open(files)} === 'true'`), "default summary states: diagrams closed, files open");
+  assert(await evalJs(`!document.querySelector('.turn-diagrams-summary figure') && ${head}.textContent.includes('1')`), "collapsed diagrams mounted a renderer or lost count");
+  await evalJs(`${files}.click()`);
+  await waitFor(() => evalJs(`${open(files)} === 'false' && !document.querySelector('.turn-edits-summary .file-edits-panel') && ${files}.textContent.includes('+1')`), "file fold lost counts or kept heavy rows");
+  await evalJs(`${head}.focus()`);
+  assert(await evalJs(`document.activeElement === ${head}`), "diagram header did not receive focus");
+  for (const type of ["keyDown", "keyUp"]) await browser.call("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: type === "keyDown" ? "\r" : "" });
+  await waitFor(() => evalJs(`${open(head)} === 'true' && !!document.querySelector('.turn-diagrams-summary .mermaid-diagram')`), "keyboard expansion failed");
+  await evalJs(`document.querySelector('.turn-diagrams-summary').scrollIntoView({block:'center',behavior:'instant'})`);
+  await waitFor(() => evalJs(`document.querySelector('.turn-diagrams-summary .mermaid-viewport img')?.naturalWidth > 0`), "summary diagram failed to paint");
+  assert(await evalJs(`${open(files)} === 'false' && !document.querySelector('.turn-diagrams-summary').textContent.includes('hidden work note')`), "diagram disclosure opened files or repeated work prose");
+  await evalJs(`${head}.click(); ${files}.click()`);
+  await waitFor(() => evalJs(`!document.querySelector('.turn-diagrams-summary figure') && !!document.querySelector('.turn-edits-summary .file-edit-section')`), "second toggle did not close diagrams and restore files");
+  const complete = { ...task, state: "finished", completion: {}, final_answer: "Done", work_diagrams, history_event_count: 67, events_slimmed: true,
+    events: [{ ...task.events[0], payload: { ...topic, payload: { free_talk: "later work" } } }] };
+  send(makeSession({ state: "ready", workers: [worker("ready")], active_turn_id: null, turns: [complete] }));
+  await evalJs(`localStorage.setItem('timem-web-stream-archive-v1', 'true'); localStorage.setItem('timem-web-stream-ui-mode-v1', 'true')`);
+  await browser.call("Page.reload", {ignoreCache:true});
+  await waitFor(() => evalJs(`${open(work)} === 'false' && ${open(head)} === 'false'`), "archived reload hid summary or expanded work");
+  await evalJs(`${head}.click()`);
+  await waitFor(() => evalJs(`${open(work)} === 'false' && !!document.querySelector('.turn-diagrams-summary .mermaid-diagram')`), "summary depended on a full history fetch");
+  send(makeSession({ state: "ready", workers: [worker("ready")], active_turn_id: null, turns: [{ ...complete, work_diagrams: undefined, file_changes: undefined, final_answer: content }] }));
+  await waitFor(() => evalJs(`!${head} && !${files} && !!document.querySelector('.mermaid-diagram')`), "final-only diagram created an empty or duplicate work summary");
+  send(base);
+  console.log("PASS Chrome independent turn summaries: live, keyboard, folded process, restored early diagram and final-only exclusion");
+}
+
 async function main() {
   const host = await startHost();
   const browser = await startBrowser(host.url);
@@ -523,6 +569,10 @@ async function main() {
   };
   try {
     await waitFor(() => contains("body", "Long task"), "initial snapshot missing");
+    if (process.env.TURN_SUMMARY_ONLY === "1") {
+      await verifyTurnSummaries(browser, host);
+      return;
+    }
     if (process.env.STREAM_CPU_BENCH === "1") {
       await browser.evaluate(`localStorage.setItem("timem-web-stream-ui-mode-v1", "true")`);
       await browser.call("Page.reload", {ignoreCache:true});
@@ -1906,6 +1956,7 @@ async function main() {
         `far scrollbar scroll-up was pulled down: ${JSON.stringify({ beforeFar, afterFar })}`);
       console.log("PASS Chrome scrollbar-drag scroll-up detaches inside the near-bottom band");
     }
+    await verifyTurnSummaries(browser, host);
     console.log("PASS Chrome visual interaction: stable completed groups, selection protection, failure toggle, 390/768px overflow");
     console.log("PASS Chrome continuous stream: multi-round DOM stability, completed adjacency merge/reopen, terminal animation and interruption archive");
     console.log("PASS Chrome interim continuity: deduplicated deliveries, earlier thought/answers retained, reload and typography");

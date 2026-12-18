@@ -33,6 +33,11 @@ It may contain:
   45-minute windows, keeping ties stable. Only grouped view can request manual
   sorting. New Session chooses a current Host group by ID or Unsorted; only a
   Host projection establishes membership.
+- `turn_summary.tsx` gives each work summary an independent, keyboard-operable
+  disclosure outside the work frame. `turn_diagrams.tsx` consumes the bounded
+  Host projection or, for older history only, closed diagram fences in public
+  work Markdown. An SVG reference alone never authorizes an image. The
+  collapsed panel mounts no renderer; the files panel starts expanded.
 - Session selection and rename controls, composer behavior, file-picker UI,
   session-scoped inline decision queues, activity rendering, completion telemetry, and context
   compaction presentation. Destructive MEM-switch confirmation is isolated in

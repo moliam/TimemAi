@@ -133,6 +133,11 @@ The product Web host is split by internal responsibility under `src/server/`:
   connection status without blocking agent work. The host must not mutate a
   running worker capability set, parse MCP arguments, or execute MCP tool calls
   itself.
+- `server/work_diagrams.rs` projects closed diagram blocks only from public
+  intermediate model Markdown before history preview trimming. The ordered,
+  bounded `work_diagrams` projection travels on the Turn and terminal outcome.
+  It stores no separate history, grants no permission to render SVG, and
+  does not parse private reasoning, tools or final answers.
 - Session-scoped ToolGen commands and ToolRepo projections. The Web host may
   start ToolGen manually for an exact completed turn, attach optional user
   guidance, list/search/detail/rename tools, and request opening a validated

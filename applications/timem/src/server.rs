@@ -12,6 +12,8 @@ mod session_work_file_monitor;
 mod skills;
 use timem_session::skills::{SkillAction, SkillResult};
 mod websocket_delivery;
+mod work_diagrams;
+use work_diagrams::WorkDiagrams;
 
 #[cfg(test)]
 use command_dedup::COMMAND_DEDUP_CAPACITY;
@@ -952,6 +954,9 @@ struct WebTurn {
     /// fact from an event stream that is trimmed for transport.
     #[serde(skip_serializing_if = "Option::is_none")]
     file_changes: Option<WebTurnFileChanges>,
+    /// Closed diagram blocks from the work stream, independent of the event tail.
+    #[serde(skip_serializing_if = "WorkDiagrams::is_empty")]
+    work_diagrams: WorkDiagrams,
     /// Folding state behind `file_changes`; transport-only, never serialized.
     #[serde(skip)]
     file_change_state: TurnFileChangeAccumulator,
@@ -8802,6 +8807,7 @@ fn interrupted_turn_from_queued_message(
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         },
     )
@@ -9482,6 +9488,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                     history_event_count: 0,
 
                     file_changes: None,
+                    work_diagrams: WorkDiagrams::default(),
                     file_change_state: TurnFileChangeAccumulator::default(),
                 });
                 turn.created_at_ms = turn.created_at_ms.min(created_at_ms as u128);
@@ -9614,6 +9621,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                     history_event_count: 0,
 
                     file_changes: None,
+                    work_diagrams: WorkDiagrams::default(),
                     file_change_state: TurnFileChangeAccumulator::default(),
                 });
                 turn.created_at_ms = turn.created_at_ms.min(created_at_ms as u128);
@@ -9621,6 +9629,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                     turn.state = "completed".to_string();
                     turn.completion = Some(completion);
                 }
+                turn.work_diagrams.observe(&source, &raw_payload);
                 turn.events_slimmed = turn.events_slimmed || events_slimmed;
                 if !folded_edits.is_empty() {
                     turn.file_change_state.observe(&folded_edits);
@@ -17430,6 +17439,7 @@ fn start_web_turn_with_selected_attachments_and_roles(
         history_event_count: 0,
 
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     };
     session.pending_turn_id = Some(turn.turn_id.clone());
@@ -17607,6 +17617,7 @@ fn start_web_toolgen_turn(
         history_event_count: 0,
 
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     };
     session.pending_turn_id = Some(turn.turn_id.clone());
@@ -17924,8 +17935,8 @@ fn append_turn_event(
         next_turn_timeline_seq(turn)
     };
     let created_at_ms = now_ms();
-    // Fold file-change evidence in the same step the event enters the turn, so
-    // the client renders an authoritative summary instead of re-deriving it.
+    // Fold both summaries before the event window is trimmed for transport.
+    turn.work_diagrams.observe(source, &payload);
     let folded_edits = action_event_edits(&payload);
     let net_edits = action_event_turn_edits(&payload);
     let is_transient_action_output = is_transient_action_output_event(&payload);
@@ -19244,6 +19255,7 @@ fn activate_core_started_turn(
                 history_event_count: 0,
 
                 file_changes: None,
+                work_diagrams: WorkDiagrams::default(),
                 file_change_state: TurnFileChangeAccumulator::default(),
             };
             session.turns.push(turn);
@@ -20182,11 +20194,14 @@ fn handle_scoped_worker_event(
             } else {
                 None
             };
-            let (message_id, turn_id) = if let Ok(mut sessions) = state.sessions.lock() {
+            let (message_id, turn_id, work_diagrams) = if let Ok(mut sessions) =
+                state.sessions.lock()
+            {
                 sessions
                     .get_mut(session_id)
                     .map(|session| {
                         let turn_id = session.active_turn_id.take();
+                        let mut work_diagrams = None;
                         session.pending_turn_id = None;
                         session.cancelling_turn_id = None;
                         if let Some(active_turn_id) = turn_id.as_deref() {
@@ -20197,6 +20212,9 @@ fn handle_scoped_worker_event(
                             {
                                 turn.state = "finished".to_string();
                                 turn.completion = Some(completion.clone());
+                                if !turn.work_diagrams.is_empty() {
+                                    work_diagrams = Some(turn.work_diagrams.clone());
+                                }
                             }
                         }
                         let reported_session_working = session
@@ -20258,11 +20276,11 @@ fn handle_scoped_worker_event(
                                             message.id.clone()
                                         })
                                 });
-                        (message_id, turn_id)
+                        (message_id, turn_id, work_diagrams)
                     })
-                    .unwrap_or((None, None))
+                    .unwrap_or_default()
             } else {
-                (None, None)
+                Default::default()
             };
             if let Some(turn_id) = turn_id.as_deref() {
                 let mut extra = BTreeMap::new();
@@ -20287,7 +20305,7 @@ fn handle_scoped_worker_event(
                 WireEvent::TurnFinished {
                     session_id: session_id.to_string(),
                     turn_id,
-                    outcome: json!({ "text": outcome.text, "message_id": message_id, "completion": completion }),
+                    outcome: json!({ "text": outcome.text, "message_id": message_id, "completion": completion, "work_diagrams": work_diagrams }),
                 },
             );
             // Accepted-but-unconsumed supplements belong to the just-finished
@@ -20479,6 +20497,7 @@ fn submit_unconsumed_supplement_handoff(
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         };
         session.pending_turn_id = Some(turn.turn_id.clone());

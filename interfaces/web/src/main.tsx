@@ -246,7 +246,7 @@ import {
   finishTurn,
   groupDecisionsBySessionTurn,
   manualToolGenCommand,
-  MAX_CLIENT_TURN_EVENTS,
+  boundedTurnEvents,
   parseMailboxEntryText,
   parseTimerEntryText,
   prependHistoryRecords,
@@ -393,6 +393,7 @@ import {
   formatLiveElapsed,
 } from "./tool_status";
 import { MarkdownContent } from "./markdown_render";
+import { TurnDiagramsSummaryBox } from "./turn_diagrams";
 import { FileLinkProvider } from "./file_links";
 import { BrowserPerformanceTrace } from "./performance_trace";
 import { createFrameTask, FrameTask } from "./frame_task";
@@ -3336,7 +3337,7 @@ function TimemApp() {
           turnHistoryPagesRef.current.delete(key);
           if (restored) setSessions((current) => current.map((session) => session.session_id !== event.session_id ? session : {
             ...session, turns: session.turns.map((turn) => turn.turn_id === event.turn_id && turn.state !== "working"
-              ? { ...turn, events: restored.events.length > MAX_CLIENT_TURN_EVENTS ? restored.events.slice(-MAX_CLIENT_TURN_EVENTS) : restored.events, events_slimmed: false, user_entries: turn.user_entries.map((entry) => ({ ...entry, timeline_seq: undefined })) } : turn),
+              ? { ...turn, events: boundedTurnEvents(restored.events), events_slimmed: false, user_entries: turn.user_entries.map((entry) => ({ ...entry, timeline_seq: undefined })) } : turn),
           }));
           else {
             // No stored records survived retention rotation for this turn; it
@@ -3534,6 +3535,7 @@ function TimemApp() {
                   event.turn_id,
                   event.outcome.completion ?? {},
                   event.outcome.text,
+                  event.outcome.work_diagrams,
                 )
               : session,
           ),
@@ -14263,6 +14265,9 @@ const TurnInteraction = memo(function TurnInteraction({
           哪些文件的独立信息，不该取决于过程区怎么展示，所以两种布局都渲染。 */}
       {showWorkFrame && !isWorking && turnEditsSummary.edits.length > 0 && (
         <TurnEditsSummaryBox summary={turnEditsSummary} />
+      )}
+      {turn.state !== "working" && turn.state !== "pending" && (
+        <TurnDiagramsSummaryBox turn={turn} />
       )}
       {persistentToolGenItems.length > 0 && (
         <div className="turn-persistent-toolgen" aria-label="ToolGen result">

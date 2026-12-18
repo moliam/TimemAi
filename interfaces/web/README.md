@@ -62,6 +62,24 @@ collects credentials. If the selection disappears, choose again before creating.
 The picker is hidden on older Hosts that cannot bind at creation time. Existing
 Sessions keep their model settings and endpoint chain controls.
 
+## Turn output summaries
+
+At the end of a task, click the **Diagrams from this task** header to view
+work diagrams without opening Thought/Action. This summary starts closed.
+**Files changed in this task** starts open; click its header to hide the list
+without losing the file and line totals. Enter and Space work on either header.
+
+Only closed `mermaid` and `timem-svg` blocks in intermediate model messages
+count. SVG needs a matching confirmation from the same task and a compatible
+viewer. Preview drafts and ordinary `svg` code are not included. Identical diagrams
+appear once, revised versions stay in order, and a diagram in the final answer
+alone does not create a second card. The viewer uses the same source, copy,
+zoom and fullscreen controls as the answer. Empty summaries are omitted.
+The Host extracts the closed fences before trimming event previews, up to
+48 blocks and 128 KiB of source per task (256 KiB per input message). The
+panel indicates a limit was reached. Older Hosts can only show diagrams in
+the available events; expanding the summary never downloads the entire log.
+
 ## Authoritative state contract
 
 Every WebSocket event is scoped by `session_id`; Context- and Worker-scoped topics
