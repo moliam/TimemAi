@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { WebTurn, WebTurnUserEntry } from "../src/protocol";
 import {
+  isStreamMailEntry,
   isSystemTriggeredUserEntry,
   previewUserMessageText,
   userMessageHistoryItems,
@@ -28,6 +29,30 @@ function turn(
     events: [],
   } as WebTurn;
 }
+
+describe("stream mail placement", () => {
+  const mail = entry("id_peer 发来 mail:\nplease review", "mailbox", 2);
+  const status = entry("[mailbox] id_peer 已读", "mailbox_status", 3);
+  const timer = entry("timer: 每小时检查", "timer", 4);
+
+  it("moves mid-turn mail into the work stream when a human started the turn", () => {
+    const t = turn("t1", [entry("fix the bug"), mail, status]);
+    expect(isStreamMailEntry(mail, t)).toBe(true);
+    expect(isStreamMailEntry(status, t)).toBe(true);
+    expect(isStreamMailEntry(t.user_entries[0], t)).toBe(false);
+  });
+
+  it("keeps mail in the opening bubble when the mail itself started the turn", () => {
+    const t = turn("t2", [mail, status]);
+    expect(isStreamMailEntry(mail, t)).toBe(false);
+    expect(isStreamMailEntry(status, t)).toBe(false);
+  });
+
+  it("does not move timers or legacy [mailbox] text without a human entry", () => {
+    expect(isStreamMailEntry(timer, turn("t3", [timer]))).toBe(false);
+    expect(isStreamMailEntry(timer, turn("t4", [entry("go"), timer]))).toBe(false);
+  });
+});
 
 describe("user message history", () => {
   it("emits one item per rendered user bubble and keeps turn order", () => {

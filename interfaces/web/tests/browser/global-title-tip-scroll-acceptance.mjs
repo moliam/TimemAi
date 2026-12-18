@@ -454,9 +454,11 @@ async function main() {
     await expectGroup("分组: Client A");
     groups("项目 Alpha");
     await expectGroup("分组: 项目 Alpha");
+    assert(await browser.evaluate(`document.querySelector('.session-list .session-recent-heading')?.textContent === '最近'`),
+      "the recent heading is shown in Chinese");
     await switchLanguage("en");
     await expectGroup("Group: 项目 Alpha");
-    assert(await browser.evaluate(`document.querySelector('.session-list h3')?.textContent === 'Recent'`),
+    assert(await browser.evaluate(`document.querySelector('.session-list .session-recent-heading')?.textContent === 'Recent'`),
       "the recent heading follows the live language switch");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 950, button: "none", buttons: 0 });
     await browser.evaluate(`document.querySelector('button.session').focus()`);

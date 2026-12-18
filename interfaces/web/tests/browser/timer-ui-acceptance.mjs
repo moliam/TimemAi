@@ -61,6 +61,9 @@ const plainTaskTurn = () => ({
     { kind: "task", text: "手动输入的任务", created_at_ms: now },
     { kind: "approval", text: "internal approval", created_at_ms: now },
     { kind: "supplement", text: "[timer:示例] 这是用户原文", created_at_ms: now + 1 },
+    // Mail that lands while a human-requested Turn is running belongs to the
+    // work stream, like the supplement above; the bubble keeps only the task.
+    { kind: "mailbox", text: "id_peer 发来 mail:\n请顺便检查 README。", created_at_ms: now + 2 },
     { kind: "mailbox_status", text: "[mailbox] 已读通知", created_at_ms: now + 2 },
     { kind: "resource_observation", text: "资源使用提醒", created_at_ms: now + 3 },
   ],
@@ -363,8 +366,16 @@ async function main() {
       assert(body === text, `${selector} changed user text: ${JSON.stringify(body)}`);
     }
     assert(!await exists(".turn-user-entry:not(.timer) .timer-entry-badge"), "alarm on non-timer entry");
-    const receipt = await browser.evaluate(`document.querySelector('.turn-user-entry.mailbox')?.textContent`);
-    assert(receipt === "已读通知", `mailbox receipt missing or duplicated: ${JSON.stringify(receipt)}`);
+    // Mid-turn mail and its receipt sit in the work stream only; the user
+    // bubble of a human-started Turn no longer carries them.
+    const plain = '[data-turn-id="turn-plain-task"]';
+    assert(!await exists(`${plain} .turn-user-entry.mailbox`), "mid-turn mail leaked into the user bubble");
+    assert(await exists(`${plain} .user-supplement-line .mailbox-entry-head`), "mid-turn mail missing from the work stream");
+    const streamMail = await browser.evaluate(`Array.from(document.querySelectorAll('${plain} .user-supplement-line')).filter(line => line.querySelector('.mailbox-entry-head')).map(line => line.textContent)`);
+    assert(streamMail.length === 2, `expected the mail and its receipt in the stream: ${JSON.stringify(streamMail)}`);
+    assert(streamMail.some(text => text.includes("id_peer") && text.includes("请顺便检查 README。")), `mail sender/body missing: ${JSON.stringify(streamMail)}`);
+    assert(streamMail.includes("已读通知"), `mailbox receipt missing or duplicated: ${JSON.stringify(streamMail)}`);
+    assert(await exists('[data-turn-id="turn-timer-fired"] .turn-user-entry.timer'), "timer-only turn must keep its bubble entry");
     const observation = await browser.evaluate(`document.querySelector('.turn-user-entry.resource_observation .system-entry-text-body')?.textContent`);
     assert(observation === "资源使用提醒", "resource notification body missing");
 

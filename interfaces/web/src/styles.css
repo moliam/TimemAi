@@ -4425,22 +4425,9 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   overflow: visible;
   color: #7aa5bf;
   animation: thread-working-spin 1.8s linear infinite;
-  /* `scale` is a standalone property, so the spin keyframes on `transform`
-     stay untouched while the orbit radius eases between memo states. */
   scale: .7;
   transform-origin: 50% 50%;
-  transition: scale .35s cubic-bezier(.2,.8,.2,1);
   will-change: transform;
-}
-/* With a memo pinned, the orbit grows to full size so the sticky-note glyph
-   fits inside; without one it settles into a tighter inner circle. */
-.thread-working-mark:has(.thread-working-pin) .thread-working-arc {
-  scale: 1;
-  opacity: .62;
-}
-@keyframes thread-working-memo-pop {
-  from { opacity: 0; scale: .4; }
-  to { opacity: 1; scale: 1; }
 }
 .thread-working-arc circle {
   fill: none;
@@ -4449,29 +4436,30 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   stroke-linecap: round;
   stroke-dasharray: 18 82;
   opacity: .82;
-  /* `non-scaling-stroke` keeps the ring thickness constant on screen while
-     the standalone `scale` above eases only the orbit radius between memo
-     states (0.7 inner circle vs full-size ring). */
   vector-effect: non-scaling-stroke;
 }
-/* When a memo is active, the working dot core is replaced by a larger memo
-   glyph. The rotating arc remains visible as a subdued background layer while
-   the glyph stays crisp in the foreground. */
-.thread-working-pin {
-  position: relative;
-  z-index: 1;
-  display: inline-flex;
-  align-items: center;
-  color: #a9c9dd;
-  opacity: 1;
-  animation: thread-working-memo-pop .3s cubic-bezier(.2,.8,.2,1) both;
+/* Memo replaces the spinner. Only the background layer changes opacity;
+   the clipboard, focus ring and hit target stay still and fully legible. */
+.thread-working-mark:has(.thread-working-pin) .thread-working-arc {
+  display: none;
+  animation: none;
 }
-/* Do NOT set a static transform here: the arc's spin keyframes animate
-   `transform: rotate()` on the same element, and a mismatched base transform
-   (e.g. scale) breaks the rotation interpolation. The 14px memo icon remains
-   inside the arc's inner radius; only adjust spacing, never transform. */
-.thread-working-mark:has(.thread-working-pin) .thread-working-pin {
-  margin-top: -1px;
+.thread-working-pin {
+  display: inline-flex;
+  color: #b9d8eb;
+}
+.thread-working-away.is-working:has(.thread-working-pin)::before {
+  background: #446986;
+  opacity: .5;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .thread-working-away.is-working:has(.thread-working-pin)::before {
+    animation: thread-memo-breathe 2.6s ease-in-out infinite;
+  }
+}
+@keyframes thread-memo-breathe {
+  0%, 100% { opacity: .2; }
+  50% { opacity: .8; }
 }
 /* Instant memo tooltip for the working indicator: native `title` has a
    ~1s browser delay; a CSS tooltip appears immediately on hover. */
@@ -4580,7 +4568,8 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   box-shadow: 0 1px 3px #26364024, 0 0 12px #4f88aa2b !important;
 }
 :root[data-theme="light"] .thread-working-away.is-working .thread-working-arc { color: #527f99; }
-:root[data-theme="light"] .thread-working-pin { color: #527f99; }
+:root[data-theme="light"] .thread-working-away.is-working:has(.thread-working-pin)::before { background: #adcfe6; }
+:root[data-theme="light"] .thread-working-pin { color: #34607d; }
 :root[data-theme="light"] .thread-working-away:hover { border-color: #82939d !important; background: #f7f8f8 !important; box-shadow: 0 2px 4px #26364024, inset 0 1px #fff !important; }
 :root[data-theme="light"] .thread-working-away.is-working:hover { border: 0 !important; box-shadow: 0 2px 4px #26364024, 0 0 14px #4f88aa38 !important; }
 
@@ -4591,7 +4580,6 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   .worker-working-icon,
   .thread-working-away.is-working,
   .thread-working-away.is-working .thread-working-arc { animation: none; transition: none; }
-  .thread-working-pin { animation: none; }
   .thread-working-away,
   .thread-working-away::before,
   .thread-working-core { transition: none; }

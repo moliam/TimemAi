@@ -20,7 +20,7 @@ import { FlippingTime } from "./flipping_time";
 import { UserText } from "./user_text";
 import { CollapsibleSystemEntryText } from "./collapsible_system_entry";
 import { formatUserEntryTime } from "./user_entry_time";
-import { isVisibleUserEntry, systemEntryKind, userMessageHistoryItems } from "./user_message_history";
+import { isStreamMailEntry, isVisibleUserEntry, systemEntryKind, userMessageHistoryItems } from "./user_message_history";
 import {
   AssistantRuntimeProvider,
   ThreadMessageLike,
@@ -13706,7 +13706,9 @@ const TurnInteraction = memo(function TurnInteraction({
   const lastWorkScrollMetricsRef = useRef<ScrollMetrics | null>(null);
   const previousUpdateCount = useRef(
     turn.events.length +
-      turn.user_entries.filter((entry) => entry.kind === "supplement").length +
+      turn.user_entries.filter(
+        (entry) => entry.kind === "supplement" || isStreamMailEntry(entry, turn),
+      ).length +
       decisions.length,
   );
   const previousTurnState = useRef(turn.state);
@@ -13760,7 +13762,10 @@ const TurnInteraction = memo(function TurnInteraction({
     () =>
       turn.user_entries
         .map((entry, roleIndex) => ({ entry, roleIndex }))
-        .filter(({ entry }) => entry.kind === "supplement")
+        .filter(
+          ({ entry }) =>
+            entry.kind === "supplement" || isStreamMailEntry(entry, turn),
+        )
         .map(({ entry, roleIndex }) => ({
           type: "supplement" as const,
           key: `user-supplement-${entry.created_at_ms}-${roleIndex}`,
@@ -14042,7 +14047,9 @@ const TurnInteraction = memo(function TurnInteraction({
 
   const visibleUserEntries = turn.user_entries
     .map((entry, roleIndex) => ({ entry, roleIndex, systemKind: systemEntryKind(entry) }))
-    .filter(({ entry }) => isVisibleUserEntry(entry));
+    .filter(
+      ({ entry }) => isVisibleUserEntry(entry) && !isStreamMailEntry(entry, turn),
+    );
   const systemOnlyFrame =
     visibleUserEntries.length > 0 &&
     visibleUserEntries.every(({ systemKind }) => systemKind !== null);

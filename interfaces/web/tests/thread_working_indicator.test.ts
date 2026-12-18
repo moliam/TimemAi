@@ -60,12 +60,13 @@ describe("thread working indicator", () => {
     );
   });
 
-  it("keeps the active memo icon larger and above the subdued rotating arc", () => {
-    const mark = rule(".thread-working-mark");
-    const arc = rule(".thread-working-arc");
+  it("replaces the spinner with a still clipboard while a working memo is active", () => {
     const memoArc = rule(".thread-working-mark:has(.thread-working-pin) .thread-working-arc");
-    const pin = rule(".thread-working-pin");
-
+    expect(memoArc).toContain("display: none");
+    expect(memoArc).toContain("animation: none");
+    expect(rule(".thread-working-pin")).not.toMatch(/\banimation\s*:/);
+    // Browser acceptance exercises the live background, reduced motion and
+    // the return to a rotating arc without a memo in both themes.
     expect(source).toContain("ClipboardCheck,");
     expect(source).toContain("return <ClipboardCheck size={size} />;");
     // 导航列统一缩小一档：working 圆钮里的图标 16.8 → 14；移出导航列的 memo chip 12。
@@ -73,11 +74,6 @@ describe("thread working indicator", () => {
     expect(source).toContain('<MemoIcon size={14} />');
     expect(source.match(/<MemoIcon size=\{12\} \/>/g)).toHaveLength(1);
     expect(source).toContain('<MemoIcon size={13} />');
-    expect(mark).toContain("isolation: isolate");
-    expect(arc).toContain("z-index: 0");
-    expect(memoArc).toContain("opacity: .62");
-    expect(pin).toContain("z-index: 1");
-    expect(pin).toContain("opacity: 1");
     // 用户反馈：导航列只有 上下箭头/下一箭头/圆钮 三个控件才可能比输入框矮，
     // memo 指示器因此移到输入区操作行，不再参与导航列高度。
     const nav = source.slice(

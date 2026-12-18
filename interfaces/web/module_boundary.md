@@ -118,6 +118,12 @@ It must not contain:
 - Direct lifecycle decisions from `turn_started`, `turn_finished`, `core_topic`,
   or `worker_activity`; those events may populate a timeline only after Pod/Core
   has assigned them to an authoritative Turn projection.
+- Placement of Host-authored user entries is presentation only and follows the
+  entry kinds Core sent: supplements, and mail (or mail receipts) that arrived
+  while a human-requested Turn was running, render in the work stream at their
+  `timeline_seq`; a Turn the mail itself started keeps it as the opening bubble
+  entry; timers stay bubble entries. `user_message_history.ts` owns that rule so
+  the bubble, the stream and the message-history anchors agree.
 - Model service/model networking, prompt or response-protocol parsing, memory/tool
   execution, command approval policy, or audit persistence.
 - Reinterpretation of core topic semantics from unstructured strings when a

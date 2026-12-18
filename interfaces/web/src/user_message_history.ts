@@ -35,6 +35,23 @@ export function isSystemTriggeredUserEntry(entry: WebTurnUserEntry): boolean {
   return systemEntryKind(entry) !== null;
 }
 
+/** Mail that arrives while a human-requested Turn is running belongs to the
+ * work stream (next to the supplements it answers with), not to the user
+ * bubble. A Turn started by the mail itself has no stream position before the
+ * work, so there it stays the opening entry of the bubble. */
+export function isStreamMailEntry(
+  entry: WebTurnUserEntry,
+  turn: Pick<WebTurn, "user_entries">,
+): boolean {
+  if (systemEntryKind(entry) !== "mailbox") return false;
+  return turn.user_entries.some(
+    (other) =>
+      other !== entry &&
+      !isSystemTriggeredUserEntry(other) &&
+      isVisibleUserEntry(other),
+  );
+}
+
 export type UserMessageHistoryItem = {
   turnId: string;
   /** 完整文本，用于 title 与无障碍说明。 */
