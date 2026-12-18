@@ -576,9 +576,32 @@ fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
             "fixed guidance grew to {} bytes",
             prompt.len()
         );
+        assert!(prompt.contains("`mermaid`"));
+        assert!(!prompt.contains("TIMEM_CLI") && !prompt.contains("timem-artifact"));
         for marker in ["pd_*", "resident_*", "temp_*", "keep", "offload"] {
             assert!(prompt.contains(marker), "missing context rule for {marker}");
         }
+    }
+}
+
+#[test]
+fn non_markdown_answers_never_advertise_mermaid_rendering() {
+    let capabilities = CapabilityRegistry::builtin();
+    for preferences in [
+        InterfacePreferences::plain_text(),
+        InterfacePreferences::default(),
+    ] {
+        let prompt = render_static_prompt_for_mode_with_preferences(
+            include_str!("../../../../resources/system_prompt/system_prompt.md"),
+            &capabilities,
+            &JsonSuiteV1,
+            "ASSISTANT",
+            ToolCallMode::Native,
+            preferences,
+        );
+        assert!(!prompt.contains("`mermaid`"));
+        assert!(!prompt.contains("`timem-artifact`"));
+        assert!(!prompt.contains("{{MARKDOWN_DIAGRAM_GUIDANCE}}"));
     }
 }
 

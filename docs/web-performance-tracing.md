@@ -57,6 +57,14 @@ Therefore, never subtract `timestamp_ms` across browser and server records. Use
 browser `elapsed_ms` for browser end-to-end duration and the named server duration
 fields for server-local segments.
 
+For a default Skill batch apply, filter Host events by `kind=default_skills_apply_all`
+and group by `command_id`. `queue_ms` measures admission to worker start;
+`wait_ms` measures worker start to handler entry (including FIFO and barrier waits)
+and is **part of** `execute_ms`, not an additional duration. These are Host-only
+measurements. To check the round trip, time the browser send, accepted ACK and
+private `applied_all` report on one browser clock. Never use file modification
+times or another command's timing as the click-to-result duration.
+
 Command stages:
 
 | Stage | Meaning |

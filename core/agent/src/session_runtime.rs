@@ -763,6 +763,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         let continue_supplements_after_final_answer =
                             ui.continue_supplements_after_final_answer();
                         let mut action_runtime = TurnActionRuntime::new(ui);
+                        action_runtime.projection = Some(&mut turn_projection);
                         action_runtime.preview =
                             Some((&mut response_preview, request.session, &turn_id));
                         step = core.apply_model_response_with_repair_audit_and_runtime(
@@ -999,6 +1000,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     continue;
                 }
                 let mut action_runtime = TurnActionRuntime::new(ui);
+                action_runtime.projection = Some(&mut turn_projection);
                 step = core.resolve_user_approval_with_audit_and_runtime(
                     &approval,
                     approved,
@@ -1229,6 +1231,7 @@ fn is_terminal_stop(step: &CoreStep) -> bool {
 }
 
 struct TurnActionRuntime<'a> {
+    projection: Option<&'a mut TurnProjectionState>,
     ui: &'a mut dyn TurnUi,
     pending_supplements: Vec<String>,
     user_wait: Duration,
@@ -1241,6 +1244,7 @@ impl<'a> TurnActionRuntime<'a> {
     fn new(ui: &'a mut dyn TurnUi) -> Self {
         Self {
             ui,
+            projection: None,
             pending_supplements: Vec::new(),
             user_wait: Duration::ZERO,
             model_response_progress: None,
@@ -1287,6 +1291,14 @@ impl ActionRuntime for TurnActionRuntime<'_> {
 
     fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
         self.ui.on_core_topic_events(events);
+    }
+
+    /// Background render probe, not a user decision: the turn keeps running and
+    /// the user is never asked to confirm. A client that cannot answer in time
+    /// simply leaves the static validation as the verdict.
+    fn request_diagram_review(&mut self, event: &CoreTopicEvent) -> Option<crate::TopicReply> {
+        self.projection.as_ref()?;
+        self.ui.request_diagram_review(event)
     }
 
     fn request_mail_send(&mut self, event: &CoreTopicEvent) -> Option<crate::MailSendReply> {

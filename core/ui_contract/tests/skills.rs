@@ -28,3 +28,28 @@ fn skill_preview_is_identity_based_and_never_a_path_request() {
         json!({"kind":"content","path":"SKILL.md","text":"file"})
     );
 }
+
+#[test]
+fn default_skill_actions_are_not_session_or_path_commands() {
+    use timem_ui_contract::skills::DefaultSkillAction;
+    for action in [
+        json!({"op":"scan"}),
+        json!({"op":"apply_all", "revision":"snapshot"}),
+        json!({"op":"toggle", "id":"id", "enabled":true}),
+        json!({"op":"forget", "name":"lost"}),
+        json!({"op":"content", "id":"id"}),
+    ] {
+        let parsed: DefaultSkillAction = serde_json::from_value(action.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), action);
+    }
+    for action in [
+        json!({"op":"apply_all"}),
+        json!({"op":"apply_all", "revision":"snapshot", "session_id":"s"}),
+        json!({"op":"apply_all", "revision":"snapshot", "choices":[]}),
+        json!({"op":"share","target_session_id":"s"}),
+        json!({"op":"add_directory", "path":"project"}),
+        json!({"op":"toggle", "id":"id", "enabled":true,"path":"file"}),
+    ] {
+        assert!(serde_json::from_value::<DefaultSkillAction>(action).is_err());
+    }
+}

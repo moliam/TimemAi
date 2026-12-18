@@ -251,6 +251,319 @@ fn native_final_keeps_structured_tool_history_before_final_replay() {
     );
 }
 
+#[derive(Default)]
+struct ReplyDiagramRuntime {
+    probes: usize,
+    fail_at: Option<usize>,
+    cancel_after_probe: bool,
+    results: Vec<serde_json::Value>,
+    publications: Vec<serde_json::Value>,
+}
+
+impl ActionRuntime for ReplyDiagramRuntime {
+    fn should_cancel(&mut self) -> bool {
+        self.cancel_after_probe && self.probes > 0
+    }
+
+    fn request_diagram_review(&mut self, event: &CoreTopicEvent) -> Option<TopicReply> {
+        self.probes += 1;
+        let (decision, status) = if self.fail_at == Some(self.probes) {
+            (HostDecision::Decline, "render_failed")
+        } else {
+            (HostDecision::Accept, "confirmed")
+        };
+        Some(
+            TopicReply::new(
+                &event.session_id,
+                &event.topic.name,
+                decision,
+                json!({"result":status}),
+            )
+            .with_request_id(event.request_id().unwrap()),
+        )
+    }
+
+    fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
+        for event in events {
+            if event.topic.name == diagram::RESULT {
+                self.results.push(event.payload.clone());
+            } else if event.topic.name == diagram::PUBLISHED {
+                self.publications.push(event.payload.clone());
+            }
+        }
+    }
+}
+
+const REPLY_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><circle cx='80' cy='50' r='20'/></svg>";
+
+fn reply_diagram_core() -> AgentCore {
+    let mut core = test_core("reply_diagram");
+    core.set_capability_registry(CapabilityRegistry::builtin());
+    core.interface_preferences.assistant_response_format = AssistantResponseFormat::Markdown;
+    core.bind_diagram_renderer("test");
+    core.diagram_selected = true;
+    core.set_interaction_profile(&native_test_profile());
+    std::fs::create_dir_all(core.memory_dir.join("sessions/first")).unwrap();
+    core.record_turn_start_audit(&core.memory_dir.join("audit"), "first", "t1", "geometry");
+    core.begin_turn("geometry", None);
+    core
+}
+
+fn diagram_read(core: &mut AgentCore, runtime: &mut ReplyDiagramRuntime, path: &str) -> String {
+    let arguments = json!({"path":path});
+    let step = core.apply_model_response_with_action_runtime(
+        LlmResponse {
+            content: String::new(),
+            tool_calls: vec![NativeToolCall {
+                assistant_continuation: None,
+                id: super::unique_id("call"),
+                name: "readfile".into(),
+                raw_arguments: arguments.to_string(),
+                arguments,
+            }],
+            model_name: "test".into(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        },
+        runtime,
+    );
+    let CoreStep::NeedModel { .. } = step else {
+        panic!("expected tool continuation")
+    };
+    core.native_exchanges.last().unwrap().results[0]
+        .content
+        .clone()
+}
+
+#[test]
+fn diagram_skill_upgrade_and_toggle_preserve_native_tools_and_gate_document_reads() {
+    let mut core = reply_diagram_core();
+    let mut runtime = ReplyDiagramRuntime::default();
+    let store = session_store::SessionStore::new(&core.memory_dir);
+    let library = store
+        .skill_library(
+            "first",
+            skills::SkillLocations::from(None).with_builtin_skills(),
+        )
+        .unwrap();
+    library.initialize().unwrap();
+    let path = core.memory_dir.join("sessions/first/skills.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // The legacy hash of the Markdown no longer matches after a binary update.
+    settings["choices"]["timem_diagram"]["id"] = json!("a".repeat(64));
+    let legacy = settings.to_string();
+    std::fs::write(&path, &legacy).unwrap();
+    core.bind_skill_library(library.clone());
+    let uri = "timem://skills/timem_diagram/SKILL.md";
+    let request = core.model_interaction_request(core.render_prompt());
+    assert!(
+        request.rendered_prompt.contains(uri) && !request.rendered_prompt.contains("TIMEM_CLI")
+    );
+    assert!(request
+        .tools
+        .iter()
+        .any(|t| t.name == crate::os::local_shell_tool_name()));
+    assert!(request
+        .tools
+        .iter()
+        .all(|t| !matches!(t.name.as_str(), "draw" | "publish")));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        legacy,
+        "no eager settings rewrite"
+    );
+    assert!(diagram_read(&mut core, &mut runtime, uri).contains("TIMEM_CLI"));
+    let cwd = core.current_prompt_cwd().to_owned();
+    let entry = library
+        .catalog(&cwd)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|d| d.entries)
+        .find(|e| e.name == "timem_diagram")
+        .unwrap();
+    assert!(entry.enabled);
+    library.toggle(&cwd, &entry.id, false).unwrap();
+    core.bind_skill_library(library.clone());
+    let disabled = core.model_interaction_request(core.render_prompt());
+    assert_eq!(disabled.tools, request.tools);
+    assert!(crate::diagram_cli::Scope::current(&core).is_none());
+    assert!(!diagram_read(&mut core, &mut runtime, uri).contains("TIMEM_CLI"));
+    library.toggle(&cwd, &entry.id, true).unwrap();
+    core.bind_skill_library(library);
+    assert_eq!(
+        core.model_interaction_request(core.render_prompt()).tools,
+        request.tools
+    );
+    assert!(crate::diagram_cli::Scope::current(&core).is_some());
+}
+
+#[test]
+fn diagram_saved_native_history_restores_without_registering_or_reexecuting_calls() {
+    let mut core = reply_diagram_core();
+    let store = session_store::SessionStore::new(&core.memory_dir);
+    let path = store.prompt_context_path_for_session("first");
+    let id = "art_0123456789abcdef0123456789abcdef";
+    let commands = [
+        ("draw", json!({"format":"svg","source":REPLY_SVG}), "draft"),
+        ("publish", json!({"id":id}), "published"),
+    ];
+    let exchanges:Vec<_> = commands.into_iter().enumerate().map(|(i,(name,arguments,status))| {
+        json!({"delta_id":format!("pd_{i}"),"assistant_text":"",
+            "calls":[{"id":name,"name":name,"raw_arguments":arguments.to_string(),"arguments":arguments}],
+            "results":[{"call_id":name,"name":name,"content":json!({"id":id,"status":status}).to_string(),"is_error":false}]})
+    }).collect();
+    let history = json!({"deltas":[{"delta_id":"pd_0","time_ms":1,"slices":[],"hidden_slice_ids":[]},
+        {"delta_id":"pd_1","time_ms":2,"slices":[],"hidden_slice_ids":[]}],"native_exchanges":exchanges,"last_observed_prompt_tokens":0});
+    std::fs::write(&path, history.to_string()).unwrap();
+    let before = core.model_interaction_request("").tools;
+    core.import_dynamic_context(serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap());
+    let request = core.model_interaction_request(core.render_prompt());
+    assert_eq!(
+        serde_json::to_value(request.native_exchanges).unwrap(),
+        history["native_exchanges"]
+    );
+    assert_eq!(request.tools, before);
+    assert!(request
+        .tools
+        .iter()
+        .all(|tool| !matches!(tool.name.as_str(), "draw" | "publish")));
+    assert!(!core
+        .memory_dir
+        .join("sessions/first/artifacts.sqlite")
+        .exists());
+}
+
+#[test]
+fn diagram_drafts_readback_and_publications_are_session_scoped() {
+    let mut core = reply_diagram_core();
+    let mut runtime = ReplyDiagramRuntime::default();
+    let scope = crate::diagram_cli::Scope::current(&core).unwrap();
+    let draft = scope.draw("svg", REPLY_SVG, &mut runtime).unwrap();
+    let prompt = draft.to_string();
+    assert!(
+        !prompt.contains("<circle"),
+        "draw must not echo the drawing"
+    );
+    assert_eq!(runtime.results.len(), 1, "{prompt}");
+    assert!(runtime.results[0].get("diagram").is_none() && runtime.publications.is_empty());
+    let id = draft["id"].as_str().unwrap().to_owned();
+    assert_eq!(draft["uri"], format!("timem://artifacts/{id}"));
+    assert!(diagram::valid_id(&id), "{prompt}");
+    let store = session_store::SessionStore::new(&core.memory_dir);
+    assert!(store.published_diagram("first", &id).is_err());
+    let uri = format!("timem://artifacts/{id}");
+    let read = |core: &AgentCore, uri: &str| {
+        readfile::execute_action_outcome(
+            core,
+            &ParsedAction {
+                action: "readfile".into(),
+                name: None,
+                call_id: "read".into(),
+                raw_input: json!({"path":uri}),
+            },
+        )
+    };
+    let draft = read(&core, &uri);
+    assert!(draft.text.contains(REPLY_SVG));
+    assert_eq!(draft.runtime_metadata["artifact"]["status"], "draft");
+    assert!(draft.runtime_metadata["artifact"]
+        .get("reference")
+        .is_none());
+    assert!(!read(&core, &format!("{uri}/..")).text.contains(REPLY_SVG));
+    assert!(store.published_diagram("first", &id).is_err());
+    std::fs::create_dir_all(core.memory_dir.join("sessions/second")).unwrap();
+    core.current_session_id = Some("second".into());
+    assert!(!read(&core, &uri).text.contains(REPLY_SVG));
+    assert!(crate::diagram_cli::Scope::current(&core)
+        .unwrap()
+        .publish(&id, &mut runtime)
+        .is_err());
+    assert!(runtime.publications.is_empty());
+    // A fresh agent with no prompt history can read the original and publish it.
+    let mut next = reply_diagram_core();
+    next.memory_dir = core.memory_dir.clone();
+    let prompt = diagram_read(&mut next, &mut runtime, &uri);
+    assert!(prompt.contains("<circle"), "{prompt}");
+    let scope = crate::diagram_cli::Scope::current(&next).unwrap();
+    let prompt = scope.publish(&id, &mut runtime).unwrap().to_string();
+    assert!(prompt.contains("```timem-artifact"), "{prompt}");
+    assert!(
+        !prompt.contains("<circle"),
+        "publish must not return the source"
+    );
+    assert_eq!(runtime.publications, vec![json!({"id":id,"format":"svg"})]);
+    assert_eq!(
+        store.published_diagram("first", &id).unwrap().source,
+        REPLY_SVG
+    );
+    let published = read(&next, &uri);
+    assert_eq!(
+        published.runtime_metadata["artifact"]["status"],
+        "published"
+    );
+    assert_eq!(
+        published.runtime_metadata["artifact"]["reference"],
+        crate::artifacts::reference(&id)
+    );
+    assert!(store.published_diagram("second", &id).is_err());
+    scope.publish(&id, &mut runtime).unwrap();
+    // Citing a known ID is presentation only. A fresh model request with no
+    // original exchange must not gain a readfile call or the stored source.
+    let mut citing = reply_diagram_core();
+    citing.memory_dir = core.memory_dir.clone();
+    let reference = format!("```timem-artifact\n{id}\n```");
+    let step = citing.apply_model_response_with_action_runtime(
+        LlmResponse {
+            content: format!("{id}\n\n{reference}"),
+            tool_calls: Vec::new(),
+            model_name: "test".into(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        },
+        &mut runtime,
+    );
+    let CoreStep::NeedModel { prompt, .. } = step else {
+        panic!("ordinary prose expected")
+    };
+    assert!(!prompt.contains("<circle"));
+    assert!(citing
+        .native_exchanges
+        .iter()
+        .all(|exchange| exchange.calls.is_empty() && exchange.results.is_empty()));
+    assert_eq!(runtime.publications.len(), 2);
+    assert_eq!(runtime.probes, 1);
+}
+
+#[test]
+fn diagram_bad_source_failed_probe_and_cancellation_never_create_drafts() {
+    let core = reply_diagram_core();
+    let mut runtime = ReplyDiagramRuntime {
+        fail_at: Some(1),
+        ..Default::default()
+    };
+    let scope = crate::diagram_cli::Scope::current(&core).unwrap();
+    assert!(scope
+        .draw("svg", "<svg><script/></svg>", &mut runtime)
+        .is_err());
+    assert_eq!(runtime.probes, 0);
+    assert!(scope.draw("svg", REPLY_SVG, &mut runtime).is_err());
+    assert_eq!(runtime.results[0]["status"], "render_failed");
+    let mut cancelled = ReplyDiagramRuntime {
+        cancel_after_probe: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        scope.draw("svg", REPLY_SVG, &mut cancelled).unwrap_err(),
+        "cancelled"
+    );
+    assert_eq!(cancelled.results[0]["status"], "cancelled");
+    assert!(!core
+        .memory_dir
+        .join("sessions/first/artifacts.sqlite")
+        .exists());
+}
+
 #[test]
 fn task_finished_does_not_add_to_an_ordinary_tool_call_count() {
     let mut core = test_core("task_finished_tool_call_count");
@@ -5076,6 +5389,50 @@ fn action_finish_topic_reports_tool_output_bytes_excluding_metadata() {
         reported < line_end - anchor,
         "badge bytes must be smaller than the full envelope line"
     );
+}
+
+#[test]
+fn worker_refreshes_applied_defaults_only_on_new_tasks() {
+    let mut core = test_core("inherited_skills");
+    let root = core.memory_dir.clone();
+    let home = root.join("home");
+    let folder = home.join(".agents/skills/guide");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("SKILL.md"),
+        "---\nname: guide\ndescription: Read the inherited guide.\n---\nPRIVATE-BODY",
+    )
+    .unwrap();
+    let store = session_store::SessionStore::new(&root);
+    let defaults = store.default_skills(Some(home.clone()));
+    let id = &defaults.catalog().unwrap().directories[0].entries[0].id;
+    defaults.toggle(id, true).unwrap();
+    let library = store.skill_library("owner", Some(home.clone())).unwrap();
+    library.initialize().unwrap();
+    core.bind_skill_library(library);
+    defaults.toggle(id, false).unwrap();
+    let CoreStep::NeedModel { prompt, .. } = core.begin_turn("first", None) else {
+        panic!("expected first request");
+    };
+    assert!(prompt.contains("Read the inherited guide.") && !prompt.contains("PRIVATE-BODY"));
+    let revision = defaults.catalog().unwrap().default_revision.unwrap();
+    let applied = store
+        .apply_default_skills(
+            Some(home).into(),
+            &revision,
+            &[("owner".into(), root.clone())],
+        )
+        .unwrap();
+    assert_eq!(applied.updated, 1);
+    let Some(CoreStep::NeedModel { prompt, .. }) = core.append_user_supplement("more") else {
+        panic!("expected continuation");
+    };
+    assert!(prompt.contains("Read the inherited guide."));
+    let CoreStep::NeedModel { prompt, .. } = core.begin_turn("next", None) else {
+        panic!("expected next request");
+    };
+    assert!(!prompt.contains("Read the inherited guide."));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -39,6 +39,7 @@ mod compaction_recovery;
 pub mod mcp;
 pub use capability::CapabilityHostProfile;
 use capability::CapabilityRegistry;
+mod artifacts;
 pub mod config_edit;
 pub mod config_report;
 pub mod context;
@@ -46,6 +47,9 @@ pub mod context;
 pub mod context_compress;
 pub mod context_policy;
 pub mod data_layout;
+pub mod diagram;
+#[path = "../../../resources/capabilities/skills/timem_diagram/cli.rs"]
+pub mod diagram_cli;
 pub mod executor;
 #[path = "../../../resources/capabilities/tools/file_edits.rs"]
 pub mod file_edits;
@@ -1466,6 +1470,10 @@ pub trait ActionRuntime {
 
     fn on_core_topic_events(&mut self, _events: &[host::CoreTopicEvent]) {}
 
+    fn request_diagram_review(&mut self, _event: &CoreTopicEvent) -> Option<TopicReply> {
+        None
+    }
+
     /// Sends a mailbox send request to the runtime-owned mailbox ledger and
     /// returns the mail id it assigned. Hosts without a mailbox return None;
     /// callers must not invent an id in that case.
@@ -1607,6 +1615,10 @@ impl ActionRuntime for RunningOutputBridge<'_> {
 
     fn on_core_topic_events(&mut self, events: &[host::CoreTopicEvent]) {
         self.inner.on_core_topic_events(events);
+    }
+
+    fn request_diagram_review(&mut self, event: &CoreTopicEvent) -> Option<TopicReply> {
+        self.inner.request_diagram_review(event)
     }
 
     fn request_mail_send(&mut self, event: &host::CoreTopicEvent) -> Option<host::MailSendReply> {
@@ -2203,6 +2215,9 @@ pub struct AgentCore {
     static_prompt: String,
     runtime_system_context: String,
     skill_library: Option<skills::SkillLibrary>,
+    diagram_renderer: Option<diagram::Renderer>,
+    diagram_selected: bool,
+    diagram_budget: Arc<diagram_cli::Budget>,
     residents: prompt_render::ResidentDeltas,
     rendered_static_prompt: String,
     interface_preferences: InterfacePreferences,
@@ -2435,6 +2450,9 @@ impl AgentCore {
             static_prompt,
             runtime_system_context: String::new(),
             skill_library: None,
+            diagram_renderer: None,
+            diagram_selected: false,
+            diagram_budget: Arc::default(),
             residents: Default::default(),
             rendered_static_prompt,
             interface_preferences,
@@ -2824,6 +2842,7 @@ impl AgentCore {
         fork.current_prompt_cwd = cwd.as_ref().to_path_buf();
         fork.tool_repo_session_id = self.tool_repo_session_id.clone();
         fork.skill_library = self.skill_library.clone();
+        fork.diagram_renderer = self.diagram_renderer;
         fork.refresh_session_skills();
         fork.refresh_rendered_static_prompt();
         fork
@@ -3574,7 +3593,13 @@ impl AgentCore {
     ) {
         self.self_tool.set_env_value(key, value);
     }
-    /// A replaceable session delta. Its reserved ID never enters the compressible timeline.
+    /// Called by the product with its compiled, standalone validation program.
+    /// Never accept a renderer from a model, user document, or filesystem overlay.
+    pub fn bind_diagram_renderer(&mut self, program: &'static str) {
+        self.diagram_renderer = Some(diagram::Renderer(program));
+        self.refresh_session_skills();
+    }
+
     pub fn bind_skill_library(&mut self, library: skills::SkillLibrary) {
         self.skill_library = Some(library);
         self.refresh_session_skills();
@@ -3585,12 +3610,20 @@ impl AgentCore {
             return;
         };
         let next = library
-            .prompt(&self.current_prompt_cwd)
+            .prompt(
+                &self.current_prompt_cwd,
+                self.diagram_renderer.is_some()
+                    && self
+                        .capabilities
+                        .contains_tool(crate::os::local_shell_tool_name())
+                    && self.capabilities.contains_tool("readfile"),
+            )
             .unwrap_or_else(|error| {
                 eprintln!("[timem_skill_warning] {error}");
-                None
+                skills::SkillPrompt::default()
             });
-        self.residents.session_skills = next;
+        self.residents.session_skills = next.index;
+        self.diagram_selected = next.diagram;
     }
 
     fn refresh_rendered_static_prompt(&mut self) {
@@ -3614,6 +3647,7 @@ impl AgentCore {
     }
     pub fn set_capability_registry(&mut self, capabilities: CapabilityRegistry) {
         self.capabilities = capabilities.without_tool("toolgen");
+        self.refresh_session_skills();
         self.refresh_rendered_static_prompt();
     }
 
@@ -4199,6 +4233,7 @@ impl AgentCore {
         self.current_round = 0;
         self.current_stats = UsageStats::zero();
         self.repair_attempted = false;
+        self.diagram_budget = Arc::default();
         self.repair_attempts = 0;
         self.last_repair_issue = None;
         self.pending_approval = None;
@@ -4733,6 +4768,7 @@ impl AgentCore {
         self.round_budget = self.configured_round_budget;
         self.current_stats = UsageStats::zero();
         self.repair_attempted = false;
+        self.diagram_budget = Arc::default();
         self.repair_attempts = 0;
         self.last_repair_issue = None;
         self.pending_approval = None;
@@ -6300,7 +6336,7 @@ impl AgentCore {
                     *tail_out,
                     edited_files,
                     &pending.request,
-                    &self.shell_jobs,
+                    &ShellJobManager::for_action(self, false),
                     runtime,
                 ),
                 PendingApprovedAction::ToolgenPublish { repo, draft_path } => {
@@ -7764,6 +7800,9 @@ Runtime tool_call ids:",
         if outcome.status != ActionStatus::Completed || evidence.error_type.is_some() {
             return String::new();
         }
+        if evidence.path.starts_with("timem://") {
+            return String::new();
+        }
         self.first_touch_note_for_paths(vec![PathBuf::from(&evidence.path)])
     }
 
@@ -8305,6 +8344,7 @@ Runtime tool_call ids:",
         let action_for_thread = action.clone();
         let cwd = self.current_prompt_cwd().to_path_buf();
         let model_tool_result_bytes = self.model_tool_result_bytes;
+        let scope = readfile::resource_scope(self, &action.raw_input);
         if action_counts_as_tool_call(&action.action) {
             self.current_stats.tool_calls += 1;
         }
@@ -8312,7 +8352,8 @@ Runtime tool_call ids:",
             let wall_start = Instant::now();
             let cpu_start = thread_cpu_time();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                readfile::execute_with_timeout_outcome_and_limit(
+                readfile::execute_scoped(
+                    scope,
                     &cwd,
                     &action_for_thread.raw_input,
                     readfile::DEFAULT_TIMEOUT,
@@ -8368,7 +8409,7 @@ Runtime tool_call ids:",
             ),
         };
         let pending_for_thread = pending.clone();
-        let shell_jobs = self.shell_jobs.clone();
+        let shell_jobs = ShellJobManager::for_action(self, true);
         if action_counts_as_tool_call(&action.action) {
             self.current_stats.tool_calls += 1;
         }
@@ -8439,7 +8480,7 @@ Runtime tool_call ids:",
         cancel_requested: Arc<AtomicBool>,
     ) -> ParallelActionHandle {
         let action_for_audit = action.clone();
-        let shell_jobs = self.shell_jobs.clone();
+        let shell_jobs = ShellJobManager::for_action(self, true);
         let session_id = self.current_session_id();
         let turn_id = self.current_action_turn_id();
         let cwd = self.current_prompt_cwd().to_path_buf();
@@ -8506,6 +8547,12 @@ Runtime tool_call ids:",
         while !handles.is_empty() {
             if runtime.should_cancel() {
                 cancel_requested.store(true, Ordering::SeqCst);
+            } else if self.diagram_selected {
+                self.shell_jobs.poll_parallel_cli(
+                    self.current_session_id.as_deref(),
+                    self.current_action_turn_id.as_deref(),
+                    runtime,
+                );
             }
             let Some(position) = handles.iter().position(thread::JoinHandle::is_finished) else {
                 thread::sleep(Duration::from_millis(20));
@@ -8543,6 +8590,12 @@ Runtime tool_call ids:",
         while !handles.is_empty() {
             if runtime.should_cancel() {
                 cancel_requested.store(true, Ordering::SeqCst);
+            } else if self.diagram_selected {
+                self.shell_jobs.poll_parallel_cli(
+                    self.current_session_id.as_deref(),
+                    self.current_action_turn_id.as_deref(),
+                    runtime,
+                );
             }
             let Some(position) = handles.iter().position(thread::JoinHandle::is_finished) else {
                 thread::sleep(Duration::from_millis(20));

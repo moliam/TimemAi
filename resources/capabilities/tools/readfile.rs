@@ -123,13 +123,17 @@ impl ReadfileError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReadfileSuccess {
+    artifact: Option<Value>,
     text: String,
     evidence: ReadfileResultEvidence,
 }
 
 fn readfile_error_type(code: &str) -> &'static str {
     match code {
-        "path_not_found" => "NotFound",
+        "path_not_found" | "artifact_not_found" => "NotFound",
+        "artifact_session_unavailable" | "artifact_store_unavailable" => "Unavailable",
+        "artifact_store_busy" => "Busy",
+        "artifact_store_failure" | "artifact_corrupt" => "IoError",
         "permission_denied" => "PermissionDenied",
         "not_regular_file" => "NotRegularFile",
         "scan_limit_exceeded" => "LimitExceeded",
@@ -172,7 +176,8 @@ fn readfile_error_evidence(
 }
 
 pub(crate) fn execute_action_outcome(core: &AgentCore, action: &ParsedAction) -> ActionOutcome {
-    execute_with_timeout_outcome_and_limit(
+    execute_scoped(
+        resource_scope(core, &action.raw_input),
         core.current_prompt_cwd(),
         &action.raw_input,
         DEFAULT_TIMEOUT,
@@ -195,13 +200,43 @@ pub(crate) fn execute_with_timeout_outcome_and_limit(
     timeout: Duration,
     runtime_read_budget: usize,
 ) -> ActionOutcome {
+    execute_scoped(None, cwd, input, timeout, runtime_read_budget)
+}
+
+const ARTIFACT_PREFIX: &str = "timem://artifacts/";
+pub(crate) enum ResourceScope {
+    Artifacts { root: PathBuf, session: String },
+    Skill(&'static str),
+}
+
+pub(crate) fn resource_scope(core: &AgentCore, input: &Value) -> Option<ResourceScope> {
+    let path = input_path(input)?;
+    if path.starts_with(ARTIFACT_PREFIX) {
+        return Some(ResourceScope::Artifacts {
+            root: core.memory_dir.clone(),
+            session: core.current_session_id.clone()?,
+        });
+    }
+    if core.diagram_selected {
+        return crate::skills::builtin_document(path).map(ResourceScope::Skill);
+    }
+    None
+}
+
+pub(crate) fn execute_scoped(
+    scope: Option<ResourceScope>,
+    cwd: &Path,
+    input: &Value,
+    timeout: Duration,
+    runtime_read_budget: usize,
+) -> ActionOutcome {
     let cwd = cwd.to_path_buf();
     let input = input.clone();
     let runtime_read_budget = runtime_read_budget.min(MAX_MODEL_TOOL_RESULT_BYTES);
     let path = input_path(&input).unwrap_or("<unknown>").to_string();
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let outcome = execute_outcome_with_limit(&cwd, &input, runtime_read_budget);
+        let outcome = execute_outcome_with_limit(scope.as_ref(), &cwd, &input, runtime_read_budget);
         let _ = sender.send(outcome);
     });
 
@@ -241,20 +276,29 @@ pub fn execute(cwd: &Path, input: &Value) -> String {
 }
 
 pub(crate) fn execute_outcome(cwd: &Path, input: &Value) -> ActionOutcome {
-    execute_outcome_with_limit(cwd, input, DEFAULT_MODEL_TOOL_RESULT_BYTES)
+    execute_outcome_with_limit(None, cwd, input, DEFAULT_MODEL_TOOL_RESULT_BYTES)
 }
 
 fn execute_outcome_with_limit(
+    scope: Option<&ResourceScope>,
     cwd: &Path,
     input: &Value,
     runtime_read_budget: usize,
 ) -> ActionOutcome {
     match execute_inner(
+        scope,
         cwd,
         input,
         runtime_read_budget.min(MAX_MODEL_TOOL_RESULT_BYTES),
     ) {
-        Ok(result) => ActionOutcome::completed(result.text).with_readfile_result(result.evidence),
+        Ok(result) => {
+            let outcome =
+                ActionOutcome::completed(result.text).with_readfile_result(result.evidence);
+            match result.artifact {
+                Some(meta) => outcome.with_runtime_metadata("artifact", meta),
+                None => outcome,
+            }
+        }
         Err(error) => {
             let path = input_path(input).unwrap_or("<unknown>");
             let error_type = readfile_error_type(error.code);
@@ -265,6 +309,7 @@ fn execute_outcome_with_limit(
 }
 
 fn execute_inner(
+    scope: Option<&ResourceScope>,
     cwd: &Path,
     input: &Value,
     runtime_read_budget: usize,
@@ -298,35 +343,40 @@ fn execute_inner(
     let starter = parse_selector(object.get("starter"), "starter")?;
     let ender = parse_selector(object.get("ender"), "ender")?;
     let requested_encoding = parse_encoding_label(object.get("encoding"))?;
-    let candidate = resolve_path(cwd, path_text);
-    #[cfg(test)]
-    let _test_parallel_probe = begin_test_parallel_read_probe(&candidate);
-    let (mut file, metadata) = open_regular_file(&candidate)?;
-    if metadata.len() > MAX_SCAN_BYTES {
-        return Err(ReadfileError::new(
-            "scan_limit_exceeded",
-            format!(
-                "The file is {} bytes; readfile scans at most {} bytes. Narrow or split the file before reading it.",
-                metadata.len(),
-                MAX_SCAN_BYTES
-            ),
-        ));
-    }
-
-    let mut raw = Vec::with_capacity(metadata.len().min(MAX_SCAN_BYTES) as usize);
-    file.by_ref()
-        .take(MAX_SCAN_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|error| map_read_error("read_failed", &candidate, error))?;
-    if raw.len() as u64 > MAX_SCAN_BYTES {
-        return Err(ReadfileError::new(
-            "scan_limit_exceeded",
-            format!(
-                "The file grew beyond the {} byte scan limit while it was being read.",
-                MAX_SCAN_BYTES
-            ),
-        ));
-    }
+    // The reserved namespace never falls through to the filesystem, even for a
+    // missing document or traversal attempt. Use the same range and budget logic.
+    let mut artifact = None;
+    let (canonical, raw) = if let Some(id) = path_text.strip_prefix(ARTIFACT_PREFIX) {
+        let Some(ResourceScope::Artifacts { root, session }) = scope else {
+            return Err(ReadfileError::new(
+                "artifact_session_unavailable",
+                "No Session is bound to this read.",
+            ));
+        };
+        let image = crate::session_store::SessionStore::new(root)
+            .read_artifact(session, id)
+            .map_err(|code| {
+                ReadfileError::new(code, "Cannot read the artifact in this Session.")
+            })?;
+        let mut meta = serde_json::json!({"id":id,"format":image.format,"status": if image.published {"published"} else {"draft"}});
+        if image.published {
+            meta["reference"] = Value::String(crate::artifacts::reference(id));
+        }
+        artifact = Some(meta);
+        (PathBuf::from(path_text), image.source.into_bytes())
+    } else if path_text.starts_with("timem://") {
+        let Some(ResourceScope::Skill(text)) = scope else {
+            return Err(ReadfileError::new(
+                "path_not_found",
+                "Unknown or disabled built-in resource.",
+            ));
+        };
+        (PathBuf::from(path_text), text.as_bytes().to_vec())
+    } else {
+        let candidate = resolve_path(cwd, path_text);
+        let raw = read_local_file(&candidate)?;
+        (fs::canonicalize(&candidate).unwrap_or(candidate), raw)
+    };
 
     let (encoding, bom_len) = select_encoding(&raw, requested_encoding)?;
     let (decoded, had_errors) = encoding.decode_with_bom_removal(&raw);
@@ -410,7 +460,6 @@ fn execute_inner(
     } else {
         content.to_string()
     };
-    let canonical = fs::canonicalize(&candidate).unwrap_or(candidate);
     let canonical_path = canonical.to_string_lossy();
     let file_name = canonical
         .file_name()
@@ -449,6 +498,7 @@ fn execute_inner(
         selected_end_line(text, 0, text.len())
     };
     Ok(ReadfileSuccess {
+        artifact,
         text: result_text,
         evidence: ReadfileResultEvidence {
             path: canonical_path.into_owned(),
@@ -465,6 +515,38 @@ fn execute_inner(
             error_type: None,
         },
     })
+}
+
+fn read_local_file(candidate: &Path) -> Result<Vec<u8>, ReadfileError> {
+    #[cfg(test)]
+    let _test_parallel_probe = begin_test_parallel_read_probe(candidate);
+    let (mut file, metadata) = open_regular_file(candidate)?;
+    if metadata.len() > MAX_SCAN_BYTES {
+        return Err(ReadfileError::new(
+            "scan_limit_exceeded",
+            format!(
+                "The file is {} bytes; readfile scans at most {} bytes. Narrow or split the file before reading it.",
+                metadata.len(),
+                MAX_SCAN_BYTES
+            ),
+        ));
+    }
+
+    let mut raw = Vec::with_capacity(metadata.len().min(MAX_SCAN_BYTES) as usize);
+    file.by_ref()
+        .take(MAX_SCAN_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|error| map_read_error("read_failed", candidate, error))?;
+    if raw.len() as u64 > MAX_SCAN_BYTES {
+        return Err(ReadfileError::new(
+            "scan_limit_exceeded",
+            format!(
+                "The file grew beyond the {} byte scan limit while it was being read.",
+                MAX_SCAN_BYTES
+            ),
+        ));
+    }
+    Ok(raw)
 }
 
 fn parse_tail_out(value: Option<&Value>) -> Result<bool, ReadfileError> {

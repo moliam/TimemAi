@@ -315,6 +315,17 @@ pub(super) fn execute_browser_command(
     let direct_result = command.result_is_direct();
     let waits_for_core_acceptance = command.waits_for_core_acceptance();
     let mutation_lane = command.mutation_lane();
+    // Across sockets, a later ticket may reach the worker first. Never
+    // hold the global barrier while waiting for the command ahead of us:
+    // it may need that very barrier to advance this lane.
+    let _lane_guard = match accepted_lane
+        .as_ref()
+        .map(|accepted| accepted.lane.enter(accepted.ticket))
+        .transpose()
+    {
+        Ok(guard) => guard,
+        Err(error) => return rejected_browser_command(state, command_id.as_deref(), error),
+    };
     let _global_write_guard;
     let _global_read_guard;
     if mutation_lane.is_some() && command.uses_global_mutation_barrier() {
@@ -345,14 +356,6 @@ pub(super) fn execute_browser_command(
         _global_write_guard = None;
         _global_read_guard = None;
     }
-    let _lane_guard = match accepted_lane
-        .as_ref()
-        .map(|accepted| accepted.lane.enter(accepted.ticket))
-        .transpose()
-    {
-        Ok(guard) => guard,
-        Err(error) => return rejected_browser_command(state, command_id.as_deref(), error),
-    };
     let is_mem_switch = matches!(command, ClientCommand::MemSwitch { .. });
     let mem_epoch_guard = if is_mem_switch {
         None
@@ -370,6 +373,7 @@ pub(super) fn execute_browser_command(
             "command_mem_epoch_stale".to_string(),
         );
     }
+    let handler_started_ms = now_ms();
     let handled = handle_command_with_id(state, port, command_id.as_deref(), command);
     if trace_kind != "other" {
         state.runtime_log.record(
@@ -379,6 +383,7 @@ pub(super) fn execute_browser_command(
                 "session_id": trace_session_id,
                 "command_id": command_id,
                 "execute_ms": now_ms().saturating_sub(execute_started_ms),
+                "wait_ms": handler_started_ms.saturating_sub(execute_started_ms),
                 "ok": handled.is_ok(),
             }),
         );
@@ -517,6 +522,7 @@ fn durable_command_result(event: &WireEvent) -> Option<Value> {
     if matches!(
         event,
         WireEvent::SkillResult { .. }
+            | WireEvent::DefaultSkillResult { .. }
             | WireEvent::SessionApiKeyRevealed { .. }
             | WireEvent::McpServerSecretsRevealed { .. }
             | WireEvent::ModelEndpointSecretRevealed { .. }

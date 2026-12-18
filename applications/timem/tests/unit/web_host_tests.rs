@@ -865,6 +865,54 @@ fn snapshot_transport_trim_keeps_duplicated_ledger_and_huge_diffs_out_of_hello()
 }
 
 #[test]
+fn diagram_preview_restores_only_confirmed_images_through_bounded_history_and_snapshot() {
+    let id = "svg_0123456789abcdef0123456789abcdef";
+    let source = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 120'><circle r='20'/>{}</svg>",
+        " ".repeat(320)
+    );
+    let record = |index: i64, status: &str| ChatHistoryRecord::Event {
+        role: ChatHistoryRole::System,
+        turn_id: "diagram".into(),
+        created_at_ms: index,
+        kind: ChatHistoryEventKind::RuntimeNotice,
+        content: "diagram result".into(),
+        extra: BTreeMap::from([
+            ("source".into(), json!("core_topic")),
+            (
+                "payload".into(),
+                json!({
+                    "topic":{"name":diagram::RESULT}, "state":{"name":"running"},
+                    "payload":{"request_id":id,"status":status,"diagram":{"width":240,"height":120,"source":source}}
+                }),
+            ),
+        ]),
+    };
+    let mut records = vec![record(1, "confirmed")];
+    records.extend((2..80).map(|i| record(i, "declined")));
+    records.push(ChatHistoryRecord::Message {
+        role: ChatHistoryRole::Assistant,
+        turn_id: "diagram".into(),
+        created_at_ms: 80,
+        kind: Some("final_answer".into()),
+        command_id: None,
+        delivery_state: None,
+        content: format!("```timem-svg\n{id}\n```"),
+    });
+    let restored = restored_turns_from_history_records(&records);
+    let snapshot = slim_restored_turn_for_snapshot(&restored[0]);
+    assert_eq!(snapshot.events.len(), RESTORED_TURN_EVENT_LIMIT);
+    assert_eq!(
+        snapshot.events[0].payload["payload"]["diagram"]["source"],
+        source
+    );
+    for event in &snapshot.events[1..] {
+        assert_eq!(event.payload["topic"]["name"], diagram::RESULT);
+        assert!(event.payload["payload"].get("diagram").is_none());
+    }
+}
+
+#[test]
 fn restored_long_turns_keep_every_file_in_the_turn_summary() {
     // 用户反馈：重启后「本轮文件修改」只剩最后一个文件。恢复时先在完整历史上折叠出
     // turn 级总结，再裁剪事件窗口，所以窗口变短不会让早改过的文件消失；非文本修改
@@ -1755,6 +1803,55 @@ fn skipped_queue_full_ticket_does_not_block_the_next_accepted_command() {
     drop(first);
     entered_rx.recv().unwrap();
     waiter.join().unwrap();
+}
+
+#[test]
+fn queued_default_skill_apply_leaves_the_global_barrier_free_for_earlier_commands() {
+    // Two connections can enqueue in order but reach the blocking pool in
+    // reverse order. A later ApplyAll must not own the barrier while waiting
+    // for an earlier global ticket whose handler needs that same barrier.
+    let state = routing_test_state();
+    let command = ClientCommand::DefaultSkills {
+        action: DefaultSkillAction::ApplyAll {
+            revision: "stale".into(),
+        },
+    };
+    let (key, lane) = command_lane(&state, &command).unwrap();
+    let first = lane.issue().unwrap();
+    let later = BrowserCommand {
+        command_id: Some("later-apply".into()),
+        command,
+        accepted_mem_epoch: 1,
+        accepted_lane: Some(AcceptedCommandLane {
+            key,
+            ticket: lane.issue().unwrap(),
+            lane: lane.clone(),
+            lanes: state.command_lanes.clone(),
+        }),
+        accepted_at_ms: now_ms(),
+        performance_sent_at_ms: None,
+    };
+    let (notify, observed) = std::sync::mpsc::sync_channel(1);
+    lane.on_wait.set(notify).unwrap();
+    let worker = state.clone();
+    let waiting = thread::spawn(move || execute_browser_command(&worker, TEST_PORT, later));
+    let reached_lane = observed.recv_timeout(Duration::from_secs(3)).is_ok();
+    let predecessor = lane.enter(first).unwrap();
+    // Try rather than block: even a regression must release the worker before asserting.
+    let available = state.command_global_barrier.try_write().is_ok();
+    drop(predecessor);
+    let completion = waiting.join().unwrap();
+    assert!(
+        reached_lane && available,
+        "a queued apply must not block its predecessor"
+    );
+    assert!(matches!(
+        completion.ack,
+        Some(WireEvent::CommandAck {
+            status: CommandAckStatus::Rejected,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -20752,6 +20849,231 @@ fn task_finished_hands_manual_compact_off_to_direct_resume() {
     manager.shutdown_all().unwrap();
 }
 
+#[tokio::test]
+async fn artifact_lookup_requires_auth_before_disclosing_session_or_artifact_existence() {
+    let mut state = routing_test_state();
+    state.public_access = true;
+    let request = |token| {
+        published_artifact(
+            State((state.clone(), 13764)),
+            Query(ArtifactQuery {
+                token,
+                session_id: "session_a".into(),
+                id: "art_0123456789abcdef0123456789abcdef".into(),
+            }),
+            HeaderMap::new(),
+            remote_client(),
+        )
+    };
+    assert_eq!(request(None).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        request(Some("test".into())).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[test]
+fn published_artifacts_survive_history_trimming_without_collecting_references_or_sources() {
+    let state = routing_test_state();
+    let turn = start_web_turn(&state, "session_a", "illustrate").unwrap();
+    let append = |name: &str, body: Value| {
+        append_turn_event(
+            &state,
+            "session_a",
+            Some(&turn.turn_id),
+            "core_topic",
+            json!({"topic":{"name":name},"payload":body}),
+        )
+        .unwrap();
+    };
+    let id = "art_0123456789abcdef0123456789abcdef";
+    let example = format!("```mermaid\nflowchart LR\nA --> B\n```\n\n```timem-artifact\n{id}\n```");
+    append(CORE_TOPIC_MODEL_RESPONSE, json!({"free_talk":example}));
+    append(CORE_TOPIC_ACTION, json!({"action":"draw","id":id}));
+    for _ in 0..2 {
+        append(diagram::PUBLISHED, json!({"id":id,"format":"svg"}));
+    }
+    for _ in 0..45 {
+        append(CORE_TOPIC_MODEL_RESPONSE, json!({"free_talk":"work"}));
+    }
+    let store = current_session_store(&state).unwrap();
+    let restored = restored_turns_from_history_records(
+        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
+    );
+    let snapshot = slim_restored_turn_for_snapshot(
+        restored.iter().find(|t| t.turn_id == turn.turn_id).unwrap(),
+    );
+    let summary = serde_json::to_value(snapshot.work_diagrams).unwrap();
+    assert_eq!(
+        summary["items"],
+        json!([
+            {"language":"mermaid","source":"flowchart LR\nA --> B"},
+            {"artifact_id":id},{"artifact_id":id}
+        ])
+    );
+    assert_eq!(
+        snapshot
+            .events
+            .iter()
+            .filter(|e| e.payload["topic"]["name"] == diagram::PUBLISHED)
+            .count(),
+        2
+    );
+    assert_eq!(snapshot.events.len(), RESTORED_TURN_EVENT_LIMIT);
+}
+
+#[test]
+fn work_diagrams_survive_snapshot_and_restored_turn_trimming() {
+    let state = routing_test_state();
+    let turn = start_web_turn(&state, "session_a", "diagram task").unwrap();
+    let append = |name: &str, body: Value| {
+        append_turn_event(
+            &state,
+            "session_a",
+            Some(&turn.turn_id),
+            "core_topic",
+            json!({"topic": {"name": name}, "payload": body}),
+        )
+        .unwrap();
+    };
+    let source = "flowchart LR\nA --> B";
+    let first = format!(
+        "{}\n```mermaid\n{source}\n```",
+        "long introduction ".repeat(80)
+    );
+    append(CORE_TOPIC_MODEL_RESPONSE, json!({"free_talk": first}));
+    append(CORE_TOPIC_MODEL_RESPONSE, json!({"progress": first}));
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"progress": "> ~~~Mermaid\r\n> flowchart LR\r\n> A --> C\r\n> ~~~"}),
+    );
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"free_talk": "```mermaid\nno closing fence"}),
+    );
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"free_talk": "````text\n```mermaid\nliteral example\n```\n````"}),
+    );
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"final_answer": "```mermaid\nanswer only\n```"}),
+    );
+    append(
+        CORE_TOPIC_ACTION,
+        json!({"free_talk": "```mermaid\ntool data\n```"}),
+    );
+    let svg = "svg_0123456789abcdef0123456789abcdef";
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"free_talk": format!("{}\n```timem-svg\n{svg}\n```", "prefix".repeat(80))}),
+    );
+    append(
+        CORE_TOPIC_MODEL_RESPONSE,
+        json!({"free_talk": "```svg\nnot a reference\n```"}),
+    );
+    for _ in 0..45 {
+        append(CORE_TOPIC_MODEL_RESPONSE, json!({"free_talk": "more work"}));
+    }
+    let mut receiver = state.events.subscribe();
+    handle_worker_event(
+        &state,
+        "session_a",
+        CoreSessionWorkerEvent::TurnFinished {
+            outcome: TurnOutcome::final_response(
+                "Done",
+                UsageStats::zero(),
+                None,
+                None,
+                Duration::ZERO,
+            ),
+        },
+    );
+    let published = std::iter::from_fn(|| receiver.try_recv().ok())
+        .find_map(|frame| {
+            let frame = serde_json::to_value(frame).unwrap();
+            let event = &frame["event"];
+            (event["type"] == "turn_finished" && event["turn_id"] == turn.turn_id)
+                .then(|| event["outcome"]["work_diagrams"].clone())
+        })
+        .expect("finished turn publishes its work diagrams");
+    let store = current_session_store(&state).unwrap();
+    let restored = restored_turns_from_history_records(
+        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
+    );
+    let sessions = state.sessions.lock().unwrap();
+    let live = sessions["session_a"]
+        .turns
+        .iter()
+        .find(|t| t.turn_id == turn.turn_id)
+        .unwrap();
+    let restored = restored.iter().find(|t| t.turn_id == turn.turn_id).unwrap();
+    for snapshot in [
+        slim_restored_turn_for_snapshot(live),
+        slim_restored_turn_for_snapshot(restored),
+    ] {
+        assert_eq!(snapshot.events.len(), RESTORED_TURN_EVENT_LIMIT);
+        let wire = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(wire["work_diagrams"], published);
+        let items = wire["work_diagrams"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[2]["language"], "timem-svg");
+        assert_eq!(items[2]["source"], svg);
+        assert_eq!(items[0]["language"], "mermaid");
+        assert_eq!(items[0]["source"], source);
+        assert_eq!(items[1]["source"], "flowchart LR\nA --> C");
+        assert!(!wire.to_string().contains("long introduction"));
+    }
+}
+
+#[test]
+fn work_diagrams_bound_count_and_bytes_and_ignore_unrelated_data() {
+    let mut summary = WorkDiagrams::default();
+    let event = |text: &str| json!({"topic":{"name": CORE_TOPIC_MODEL_RESPONSE}, "payload":{"free_talk":text}});
+    let example = "~~~mermaid\ngraph LR; A-->B\n~~~";
+    summary.observe("worker_activity", &event(example));
+    summary.observe(
+        "core_topic",
+        &json!({"topic":{"name":"core.model.preview"}, "payload":{"free_talk":example}}),
+    );
+    assert!(summary.is_empty());
+    summary.observe(
+        "core_topic",
+        &json!({"topic":{"name":"core.memo"}, "payload":{"op":"stops_finish", "summary":example}}),
+    );
+    assert!(!summary.is_empty());
+    for i in 0..100 {
+        summary.observe(
+            "core_topic",
+            &event(&format!("```mermaid\ngraph LR; A-->B{i}\n```")),
+        );
+    }
+    let value = serde_json::to_value(summary).unwrap();
+    assert_eq!(value["items"].as_array().unwrap().len(), 48);
+    assert_eq!(value["truncated"], true);
+    let mut large = WorkDiagrams::default();
+    for i in 0..32 {
+        large.observe(
+            "core_topic",
+            &event(&format!(
+                "```mermaid\ngraph LR; A-->B{i}\n%% {}\n```",
+                "x".repeat(10000)
+            )),
+        );
+    }
+    let value = serde_json::to_value(large).unwrap();
+    assert_eq!(value["truncated"], true);
+    assert!(
+        value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["source"].as_str().unwrap().len())
+            .sum::<usize>()
+            <= 128 * 1024
+    );
+}
+
 #[test]
 fn idle_manual_compact_broadcasts_requested_event_inside_turn_snapshot() {
     let state = routing_test_state();
@@ -21012,158 +21334,6 @@ fn restored_final_response_turn_edits_do_not_mark_events_slimmed() {
         .diff
         .as_deref()
         .is_some_and(|diff| diff.contains("+new")));
-}
-
-#[test]
-fn work_diagrams_survive_snapshot_and_restored_turn_trimming() {
-    let state = routing_test_state();
-    let turn = start_web_turn(&state, "session_a", "diagram task").unwrap();
-    let append = |name: &str, body: Value| {
-        append_turn_event(
-            &state,
-            "session_a",
-            Some(&turn.turn_id),
-            "core_topic",
-            json!({"topic": {"name": name}, "payload": body}),
-        )
-        .unwrap();
-    };
-    let source = "flowchart LR\nA --> B";
-    let first = format!(
-        "{}\n```mermaid\n{source}\n```",
-        "long introduction ".repeat(80)
-    );
-    append(CORE_TOPIC_MODEL_RESPONSE, json!({"free_talk": first}));
-    append(CORE_TOPIC_MODEL_RESPONSE, json!({"progress": first}));
-    append(
-        CORE_TOPIC_MODEL_RESPONSE,
-        json!({"progress": "> ~~~Mermaid\r\n> flowchart LR\r\n> A --> C\r\n> ~~~"}),
-    );
-    append(
-        CORE_TOPIC_MODEL_RESPONSE,
-        json!({"free_talk": "```mermaid\nno closing fence"}),
-    );
-    append(
-        CORE_TOPIC_MODEL_RESPONSE,
-        json!({"free_talk": "````text\n```mermaid\nliteral example\n```\n````"}),
-    );
-    append(
-        CORE_TOPIC_MODEL_RESPONSE,
-        json!({"final_answer": "```mermaid\nanswer only\n```"}),
-    );
-    append(
-        CORE_TOPIC_ACTION,
-        json!({"free_talk": "```mermaid\ntool data\n```"}),
-    );
-    let svg = "svg_0123456789abcdef0123456789abcdef";
-    append(
-        CORE_TOPIC_MODEL_RESPONSE,
-        json!({"free_talk": format!("{}\n```timem-svg\n{svg}\n```", "prefix".repeat(80))}),
-    );
-    append(
-        CORE_TOPIC_MODEL_RESPONSE,
-        json!({"free_talk": "```svg\nnot a reference\n```"}),
-    );
-    for _ in 0..45 {
-        append(CORE_TOPIC_MODEL_RESPONSE, json!({"free_talk": "more work"}));
-    }
-    let mut receiver = state.events.subscribe();
-    handle_worker_event(
-        &state,
-        "session_a",
-        CoreSessionWorkerEvent::TurnFinished {
-            outcome: TurnOutcome::final_response(
-                "Done",
-                UsageStats::zero(),
-                None,
-                None,
-                Duration::ZERO,
-            ),
-        },
-    );
-    let published = std::iter::from_fn(|| receiver.try_recv().ok())
-        .find_map(|frame| {
-            let frame = serde_json::to_value(frame).unwrap();
-            let event = &frame["event"];
-            (event["type"] == "turn_finished" && event["turn_id"] == turn.turn_id)
-                .then(|| event["outcome"]["work_diagrams"].clone())
-        })
-        .expect("finished turn publishes its work diagrams");
-    let store = current_session_store(&state).unwrap();
-    let restored = restored_turns_from_history_records(
-        &read_all_history_records(&store.history_path_for_session("session_a")).unwrap(),
-    );
-    let sessions = state.sessions.lock().unwrap();
-    let live = sessions["session_a"]
-        .turns
-        .iter()
-        .find(|t| t.turn_id == turn.turn_id)
-        .unwrap();
-    let restored = restored.iter().find(|t| t.turn_id == turn.turn_id).unwrap();
-    for snapshot in [
-        slim_restored_turn_for_snapshot(live),
-        slim_restored_turn_for_snapshot(restored),
-    ] {
-        assert_eq!(snapshot.events.len(), RESTORED_TURN_EVENT_LIMIT);
-        let wire = serde_json::to_value(snapshot).unwrap();
-        assert_eq!(wire["work_diagrams"], published);
-        let items = wire["work_diagrams"]["items"].as_array().unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[2]["language"], "timem-svg");
-        assert_eq!(items[2]["source"], svg);
-        assert_eq!(items[0]["language"], "mermaid");
-        assert_eq!(items[0]["source"], source);
-        assert_eq!(items[1]["source"], "flowchart LR\nA --> C");
-        assert!(!wire.to_string().contains("long introduction"));
-    }
-}
-
-#[test]
-fn work_diagrams_bound_count_and_bytes_and_ignore_unrelated_data() {
-    let mut summary = WorkDiagrams::default();
-    let event = |text: &str| json!({"topic":{"name": CORE_TOPIC_MODEL_RESPONSE}, "payload":{"free_talk":text}});
-    let example = "~~~mermaid\ngraph LR; A-->B\n~~~";
-    summary.observe("worker_activity", &event(example));
-    summary.observe(
-        "core_topic",
-        &json!({"topic":{"name":"core.model.preview"}, "payload":{"free_talk":example}}),
-    );
-    assert!(summary.is_empty());
-    summary.observe(
-        "core_topic",
-        &json!({"topic":{"name":"core.memo"}, "payload":{"op":"stops_finish", "summary":example}}),
-    );
-    assert!(!summary.is_empty());
-    for i in 0..100 {
-        summary.observe(
-            "core_topic",
-            &event(&format!("```mermaid\ngraph LR; A-->B{i}\n```")),
-        );
-    }
-    let value = serde_json::to_value(summary).unwrap();
-    assert_eq!(value["items"].as_array().unwrap().len(), 48);
-    assert_eq!(value["truncated"], true);
-    let mut large = WorkDiagrams::default();
-    for i in 0..32 {
-        large.observe(
-            "core_topic",
-            &event(&format!(
-                "```mermaid\ngraph LR; A-->B{i}\n%% {}\n```",
-                "x".repeat(10000)
-            )),
-        );
-    }
-    let value = serde_json::to_value(large).unwrap();
-    assert_eq!(value["truncated"], true);
-    assert!(
-        value["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item["source"].as_str().unwrap().len())
-            .sum::<usize>()
-            <= 128 * 1024
-    );
 }
 
 #[test]
@@ -29780,6 +29950,12 @@ fn mid_turn_screenshot_supplement_reaches_the_model_as_an_image_part() {
 #[test]
 fn skill_commands_limit_targets_to_this_mem_and_send_private_results_only_to_requester() {
     let state = routing_test_state();
+    current_session_store(&state)
+        .unwrap()
+        .skill_library("session_a", SkillLocations::from_env())
+        .unwrap()
+        .initialize()
+        .unwrap();
     start_web_turn(&state, "session_b", &"提问".repeat(100)).unwrap();
     {
         let mut sessions = state.sessions.lock().unwrap();
@@ -29803,7 +29979,7 @@ fn skill_commands_limit_targets_to_this_mem_and_send_private_results_only_to_req
     assert!(matches!(
         handle_command_with_id(&state, TEST_PORT, Some("count"), count).unwrap(),
         Some(WireEvent::SkillResult {
-            session_id, request_id, result: SkillResult::EnabledCount { count: 0 }
+            session_id, request_id, result: SkillResult::EnabledCount { count: 1 }
         }) if session_id == "session_a" && request_id == "count"
     ));
     assert!(events.try_recv().is_err());
@@ -29841,4 +30017,262 @@ fn skill_commands_limit_targets_to_this_mem_and_send_private_results_only_to_req
         "skill_target_invalid"
     );
     assert!(events.try_recv().is_err());
+}
+
+fn skill_catalog_paths(state: &AppState, session_id: &str) -> Vec<String> {
+    let WireEvent::SkillResult {
+        result: SkillResult::Catalog { catalog },
+        ..
+    } = handle_command_with_id(
+        state,
+        TEST_PORT,
+        Some("catalog"),
+        ClientCommand::Skills {
+            session_id: session_id.into(),
+            action: SkillAction::Scan,
+        },
+    )
+    .unwrap()
+    .unwrap()
+    else {
+        panic!("missing catalog")
+    };
+    catalog
+        .directories
+        .into_iter()
+        .filter(|d| d.path.contains("custom"))
+        .flat_map(|d| d.entries)
+        .map(|e| e.name)
+        .collect()
+}
+
+#[test]
+fn skill_share_group_merges_into_every_group_peer_once_and_leaves_others_alone() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_web_skill_share_group"));
+    let dirs: Vec<_> = ["a", "b", "c"].iter().map(|name| root.join(name)).collect();
+    for dir in &dirs {
+        std::fs::create_dir_all(dir.join("custom").join("from-a")).unwrap();
+        std::fs::write(
+            dir.join("custom").join("from-a").join("SKILL.md"),
+            "---\nname: from-a\ndescription: shared\n---\n",
+        )
+        .unwrap();
+    }
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut("session_a").unwrap();
+        session.current_dir = dirs[0].display().to_string();
+        session.group_id = Some("group_1".into());
+        let session = sessions.get_mut("session_b").unwrap();
+        session.current_dir = dirs[1].display().to_string();
+        session.group_id = Some("group_1".into());
+        sessions.insert(
+            "session_c".to_string(),
+            test_web_session("session_c", 2, "Agent 2".to_string()),
+        );
+        let session = sessions.get_mut("session_c").unwrap();
+        session.current_dir = dirs[2].display().to_string();
+    }
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("add"),
+        ClientCommand::Skills {
+            session_id: "session_a".into(),
+            action: SkillAction::AddDirectory {
+                path: "custom".into(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(skill_catalog_paths(&state, "session_a"), ["from-a"]);
+    let mut events = state.events.subscribe();
+
+    // An ungrouped Session has no group: nothing is shared, nobody is told.
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.get_mut("session_a").unwrap().group_id = Some("group_other".into());
+    }
+    let share_group = || ClientCommand::Skills {
+        session_id: "session_a".into(),
+        action: SkillAction::ShareGroup,
+    };
+    assert!(share_group().uses_global_mutation_barrier());
+    assert!(matches!(
+        handle_command_with_id(&state, TEST_PORT, Some("alone"), share_group()).unwrap(),
+        Some(WireEvent::SkillResult {
+            request_id,
+            result: SkillResult::SharedGroup {
+                report,
+                target_sessions: 0
+            },
+            ..
+        }) if request_id == "alone" && report.directories_added == 0
+    ));
+    assert!(events.try_recv().is_err());
+    assert_eq!(
+        skill_catalog_paths(&state, "session_b"),
+        Vec::<String>::new()
+    );
+
+    // Same group: every peer receives the missing directory exactly once, and only
+    // those peers are asked to refresh their selection.
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("session_a")
+        .unwrap()
+        .group_id = Some("group_1".into());
+    assert!(matches!(
+        handle_command_with_id(&state, TEST_PORT, Some("group"), share_group()).unwrap(),
+        Some(WireEvent::SkillResult {
+            request_id,
+            result: SkillResult::SharedGroup {
+                report,
+                target_sessions: 1
+            },
+            ..
+        }) if request_id == "group" && report.directories_added == 1
+    ));
+    assert_eq!(skill_catalog_paths(&state, "session_b"), ["from-a"]);
+    assert_eq!(
+        skill_catalog_paths(&state, "session_c"),
+        Vec::<String>::new(),
+        "a Session outside the group is not touched"
+    );
+    let mut refreshed = Vec::new();
+    while let Ok(WireEvent::SemanticEvent { event, .. }) = events.try_recv() {
+        if let WireEvent::SkillsChanged { session_id } = *event {
+            refreshed.push(session_id);
+        }
+    }
+    assert_eq!(refreshed, ["session_b"]);
+
+    // Sharing again adds nothing: the peer's own selection is kept.
+    assert!(matches!(
+        handle_command_with_id(&state, TEST_PORT, Some("again"), share_group()).unwrap(),
+        Some(WireEvent::SkillResult {
+            result: SkillResult::SharedGroup {
+                report,
+                target_sessions: 1
+            },
+            ..
+        }) if report.directories_added == 0 && report.choices_added == 0
+    ));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn skill_defaults_freeze_at_creation_and_restore_and_apply_once_across_groups() {
+    let _home = home_sandbox_guard();
+    let mut state = routing_test_state();
+    let root = state.template.data_dir.clone();
+    std::fs::create_dir_all(&root).unwrap();
+    let mut template = (*state.template).clone();
+    template.current_dir = root.clone();
+    template.workspace_dirs = vec![root.clone()];
+    state.template = Arc::new(template);
+    state.sessions.lock().unwrap().clear();
+    let store = current_session_store(&state).unwrap();
+    let create = || create_session(&state, None, None, BTreeMap::new()).unwrap();
+    let count = |id: &str| {
+        store
+            .skill_library(id, SkillLocations::from_env())
+            .unwrap()
+            .enabled_count(&root)
+            .unwrap()
+    };
+    let defaults = |action| {
+        let command = ClientCommand::DefaultSkills { action };
+        assert!(command.uses_global_mutation_barrier() && command.result_is_direct());
+        handle_command_with_id(&state, TEST_PORT, Some("defaults"), command)
+    };
+    let scan = || {
+        let Some(WireEvent::DefaultSkillResult {
+            result: SkillResult::Catalog { catalog },
+            ..
+        }) = defaults(DefaultSkillAction::Scan).unwrap()
+        else {
+            panic!("missing default catalog")
+        };
+        catalog
+    };
+    let original = create();
+    let legacy = create();
+    std::fs::remove_file(
+        store
+            .metadata_path_for_session(&legacy)
+            .with_file_name("skills.json"),
+    )
+    .unwrap();
+    state.sessions.lock().unwrap().clear();
+    assert_eq!(restore_stored_sessions(&state).unwrap(), 2);
+    let catalog = scan();
+    let diagram = catalog
+        .directories
+        .iter()
+        .flat_map(|d| &d.entries)
+        .find(|e| e.enabled && e.name == "timem_diagram")
+        .unwrap();
+    let toggle = |enabled| {
+        defaults(DefaultSkillAction::Toggle {
+            id: diagram.id.clone(),
+            enabled,
+        })
+    };
+    let apply = |revision| defaults(DefaultSkillAction::ApplyAll { revision });
+    let mut events = state.events.subscribe();
+    state
+        .session_restore_in_progress
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(toggle(false).unwrap_err(), "skill_sessions_restoring");
+    assert_eq!(
+        apply(catalog.default_revision.clone().unwrap()).unwrap_err(),
+        "skill_sessions_restoring"
+    );
+    state
+        .session_restore_in_progress
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    toggle(false).unwrap();
+    assert!(
+        matches!(events.try_recv(), Ok(WireEvent::SemanticEvent {event, ..}) if matches!(*event, WireEvent::DefaultSkillsChanged { sessions_changed: false }))
+    );
+    assert_eq!(
+        apply(catalog.default_revision.unwrap()).unwrap_err(),
+        "skill_stale"
+    );
+    assert_eq!((count(&original), count(&legacy)), (1, 1));
+    let fresh = create();
+    assert_eq!(count(&fresh), 0);
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&legacy)
+        .unwrap()
+        .group_id = Some("group_1".into());
+    let revision = scan().default_revision.unwrap();
+    let mut events = state.events.subscribe();
+    assert!(
+        matches!(apply(revision.clone()).unwrap(), Some(WireEvent::DefaultSkillResult {
+        request_id, result: SkillResult::AppliedAll { report }
+    }) if request_id == "defaults" && (report.updated, report.unchanged, report.failed) == (2, 1, 0))
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(WireEvent::SemanticEvent {event, ..}) if matches!(*event, WireEvent::DefaultSkillsChanged { sessions_changed: true }))
+    );
+    assert!(
+        matches!(apply(revision).unwrap(), Some(WireEvent::DefaultSkillResult {
+        result: SkillResult::AppliedAll { report }, ..
+    }) if report.unchanged == 3)
+    );
+    assert!(events.try_recv().is_err());
+    toggle(true).unwrap();
+    state.sessions.lock().unwrap().clear();
+    assert_eq!(restore_stored_sessions(&state).unwrap(), 3);
+    assert_eq!((count(&original), count(&legacy), count(&fresh)), (0, 0, 0));
+    assert_eq!(count(&create()), 1);
+    let _ = std::fs::remove_dir_all(root);
 }

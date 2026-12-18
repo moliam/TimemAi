@@ -13,6 +13,8 @@ use std::{
 pub(super) struct TicketCommandLane {
     state: Mutex<TicketCommandLaneState>,
     ready: Condvar,
+    #[cfg(test)]
+    pub(super) on_wait: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +45,10 @@ impl TicketCommandLane {
             .lock()
             .map_err(|_| "command_lane_poisoned".to_string())?;
         while state.serving_ticket != ticket {
+            #[cfg(test)]
+            if let Some(observer) = self.on_wait.get() {
+                let _ = observer.try_send(());
+            }
             state = self
                 .ready
                 .wait(state)

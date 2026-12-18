@@ -5,7 +5,8 @@ It contains no presentation, transport, persistence, model execution, or Session
 
 ## Current layout
 
-- `src/skills`: UI-neutral Skill actions, catalogs, share targets, reports and request replies. No file access or policy.
+- `SkillScope::Builtin` identifies product-provided documents independently of a user's directory or display name.
+- `src/skills`: UI-neutral Session and default Skill actions, catalogs with a default selection revision and legacy inheritance status, one-shot apply and share counts, share targets and request replies. No file access or policy.
 - `src/preferences`: Interface-declared, UI-neutral startup preferences. Core maps these typed values to safe model instructions; arbitrary prompt text is not part of the contract.
 - `src/commands`: UI-neutral Session requests. It currently owns the ToolGen request contract.
 - `src/projections`: authoritative UI-readable state shapes. It currently owns the Turn projection

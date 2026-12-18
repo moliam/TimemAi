@@ -6,7 +6,8 @@ semantics out of `core/agent`.
 
 ## Current layout
 
-- `src/skills.rs`: dispatches Session-scoped Skill operations using authoritative cwd and local share-target lookups.
+- Worker UI routes diagram review replies on the scoped topic channel, observes cancellation and cannot promote an image review to shell approval.
+- `src/skills.rs`: dispatches built-in and user-root MEM default actions independently of any Session, and Session-scoped Skill operations using authoritative cwd and local share-target lookups. `ApplyAll` alone requests an authoritative target snapshot for a one-shot, revision-checked template update. `ShareGroup` resolves every same-group target before the first write so a failed lookup cannot leave a partially merged group, sums the merge report and names no Session.
 - `src/lib.rs`: per-context worker runtime, handles, events, and multi-worker manager. A single pending resident work refresh is not a queued input and is never handed off after a final answer.
   It forwards Core capability-probe persistence records as typed worker events without classifying,
   keying, or storing them itself.

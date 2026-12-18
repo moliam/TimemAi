@@ -17,6 +17,8 @@ real TTY stories, real Chrome acceptance, release builds, and OS-specific smoke.
 
 ## Release interpretation
 
+The product diagram gate checks that only the selected, reviewed `timem_diagram` can activate the bundled `timem diagram` CLI. `diagram_cli_tests` executes the shipping binary, exercises approvals and parallel foreground callbacks, reports lost publication receipts without retrying, and rejects out-of-session invocation or scope overrides. Missing MEM settings start with that Skill; saved opt-outs win. New Sessions snapshot the template; legacy followers freeze on restore. Only explicit apply-all updates existing Sessions, and a live worker adopts the update on its next task. Tool definitions remain identical across Skill toggles; only the resident index changes. Check legacy built-in digests, disabled guide reads and inline shell payloads. Draft reads, cross-Session isolation, append-only publication, history trimming and legacy confirmation recovery are tested. `stream-preview-product.mjs` (diagram) covers the real Host, offline renderer, automatic SVG probe, published-only browser reads, direct Mermaid, in-place references and replay.
+
 Passing this matrix means the named self-capability contracts are present and
 executable; it does **not** prove that every possible user workflow is bug-free.
 The broader release claim also requires the complete production CI gate on

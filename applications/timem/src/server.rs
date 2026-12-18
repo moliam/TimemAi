@@ -10,7 +10,7 @@ mod self_upgrade;
 mod session_resource_monitor;
 mod session_work_file_monitor;
 mod skills;
-use timem_session::skills::{SkillAction, SkillResult};
+use timem_session::skills::{DefaultSkillAction, SkillAction, SkillLocations, SkillResult};
 mod websocket_delivery;
 mod work_diagrams;
 use work_diagrams::WorkDiagrams;
@@ -54,6 +54,7 @@ use crate::{
 use agent_core::chat_library::{
     ChatFavorite, ChatLibrary, ChatLibraryCapacity, ChatSearchHit, CreateFavoriteOutcome,
 };
+use agent_core::diagram;
 use agent_core::mcp::{McpRuntime, McpServerConfig, McpServerReport, McpStore, McpTool};
 use agent_core::session_store::{
     ChatCommandDeliveryState, ChatHistoryEventKind, ChatHistoryRecord, ChatHistoryRole,
@@ -956,7 +957,7 @@ struct WebTurn {
     /// fact from an event stream that is trimmed for transport.
     #[serde(skip_serializing_if = "Option::is_none")]
     file_changes: Option<WebTurnFileChanges>,
-    /// Closed diagram blocks from the work stream, independent of the event tail.
+    /// Ordered publications and direct diagrams, independent of the event tail.
     #[serde(skip_serializing_if = "WorkDiagrams::is_empty")]
     work_diagrams: WorkDiagrams,
     /// Folding state behind `file_changes`; transport-only, never serialized.
@@ -1410,6 +1411,13 @@ fn session_view_recency(view_focus: &BTreeMap<String, u64>, session: &WebSession
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireEvent {
+    DefaultSkillResult {
+        request_id: String,
+        result: SkillResult,
+    },
+    DefaultSkillsChanged {
+        sessions_changed: bool,
+    },
     SkillResult {
         session_id: String,
         request_id: String,
@@ -1780,6 +1788,7 @@ struct ServerInfo {
     version: String,
     protocol_version: u8,
     supports_skill_count: bool,
+    supports_default_skills: bool,
     supports_session_create_endpoint: bool,
     port: u16,
     bind_host: String,
@@ -1939,6 +1948,9 @@ struct ModelEndpointInput {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientCommand {
+    DefaultSkills {
+        action: DefaultSkillAction,
+    },
     Skills {
         session_id: String,
         action: SkillAction,
@@ -2384,8 +2396,9 @@ enum ClientCommand {
 impl ClientCommand {
     fn mutation_lane(&self) -> Option<String> {
         match self {
-            Self::Skills {
-                action: SkillAction::Share { .. },
+            Self::DefaultSkills { .. }
+            | Self::Skills {
+                action: SkillAction::Share { .. } | SkillAction::ShareGroup,
                 ..
             } => Some("global".to_string()),
             Self::Skills { session_id, .. } => Some(format!("session:{session_id}")),
@@ -2492,10 +2505,12 @@ impl ClientCommand {
     fn uses_global_mutation_barrier(&self) -> bool {
         matches!(
             self,
-            Self::Skills {
-                action: SkillAction::Share { .. },
-                ..
-            } | Self::RuntimeUpdate { .. }
+            Self::DefaultSkills { .. }
+                | Self::Skills {
+                    action: SkillAction::Share { .. } | SkillAction::ShareGroup,
+                    ..
+                }
+                | Self::RuntimeUpdate { .. }
                 | Self::MemSwitch { .. }
                 | Self::MemTemporaryRetentionUpdate { .. }
                 | Self::MemConversationCapacityUpdate { .. }
@@ -2531,7 +2546,9 @@ impl ClientCommand {
     fn result_is_sensitive(&self) -> bool {
         matches!(
             self,
-            Self::Skills {
+            Self::DefaultSkills {
+                action: DefaultSkillAction::Scan | DefaultSkillAction::Content { .. },
+            } | Self::Skills {
                 action: SkillAction::Content { .. }
                     | SkillAction::EnabledCount
                     | SkillAction::Scan
@@ -2547,7 +2564,7 @@ impl ClientCommand {
     fn result_is_direct(&self) -> bool {
         matches!(
             self,
-            Self::Skills { .. } | Self::ModelEndpointShareImport { .. }
+            Self::DefaultSkills { .. } | Self::Skills { .. } | Self::ModelEndpointShareImport { .. }
                 | Self::TurnHistoryPage { .. }
                 | Self::HistoryPage { .. }
                 | Self::SessionTurnLocate { .. }
@@ -3573,6 +3590,9 @@ fn debug_html_response(body: axum::body::Bytes) -> Response {
 }
 fn client_command_trace_fields(command: &ClientCommand) -> (&'static str, Option<String>) {
     match command {
+        ClientCommand::DefaultSkills {
+            action: DefaultSkillAction::ApplyAll { .. },
+        } => ("default_skills_apply_all", None),
         ClientCommand::TurnSubmit { session_id, .. } => ("turn_submit", Some(session_id.clone())),
         ClientCommand::TurnSupplement { session_id, .. } => {
             ("turn_supplement", Some(session_id.clone()))
@@ -3956,6 +3976,7 @@ fn build_router(state: AppState, port: u16) -> Router {
             health: get(health),
             snapshot: get(snapshot),
             attach_sessions: get(attach_sessions),
+            artifact: get(published_artifact),
             upload: post(upload_file),
             performance_trace: post(performance_trace),
             debug_browse: get(debug_browse),
@@ -4040,6 +4061,47 @@ async fn attach_sessions(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(json!({ "sessions": attach_sessions_snapshot(&state) })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ArtifactQuery {
+    token: Option<String>,
+    session_id: String,
+    id: String,
+}
+
+async fn published_artifact(
+    State((state, _)): State<(AppState, u16)>,
+    Query(query): Query<ArtifactQuery>,
+    headers: HeaderMap,
+    connect_info: ConnectInfo<SocketAddr>,
+) -> Response {
+    if !authorized_api_request(&state, query.token.as_deref(), &headers, *connect_info) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !diagram::valid_id(&query.id) || ensure_session_exists(&state, &query.session_id).is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(store) = current_session_store(&state) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    // Return data to the viewer, never an SVG document in the application origin.
+    match tokio::task::spawn_blocking(move || store.published_diagram(&query.session_id, &query.id))
+        .await
+    {
+        Ok(Ok(image)) => (
+            [
+                ("cache-control", "private, no-store"),
+                ("x-content-type-options", "nosniff"),
+            ],
+            Json(image),
+        )
+            .into_response(),
+        Ok(Err("artifact_not_found" | "artifact_session_unavailable")) => {
+            StatusCode::NOT_FOUND.into_response()
+        }
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn upload_file(
@@ -4868,6 +4930,9 @@ fn handle_command_with_id(
     command: ClientCommand,
 ) -> Result<Option<WireEvent>, String> {
     match command {
+        ClientCommand::DefaultSkills { action } => {
+            return skills::handle_defaults(state, command_id, action)
+        }
         ClientCommand::Skills { session_id, action } => {
             return skills::handle(state, command_id, session_id, action)
         }
@@ -6169,6 +6234,43 @@ fn handle_command_with_id(
                 "decline" => HostDecision::Decline,
                 _ => return Err("invalid_topic_reply_decision".to_string()),
             };
+            if topic_name == diagram::REVIEW {
+                let Some((id, worker)) = request_id.as_deref().zip(worker_id.as_deref()) else {
+                    return Err("diagram_reply_missing_scope".into());
+                };
+                if always_allow || !diagram::valid_reply(decision, &payload) {
+                    return Err("invalid_diagram_reply".into());
+                }
+                let pending = {
+                    let sessions = state
+                        .sessions
+                        .lock()
+                        .map_err(|_| "session_store_poisoned")?;
+                    sessions
+                        .get(&session_id)
+                        .and_then(|session| {
+                            let active = session.active_turn_id.as_deref()?;
+                            session.turns.iter().find(|turn| turn.turn_id == active)
+                        })
+                        .is_some_and(|turn| {
+                            turn.events.iter().rev().any(|item| {
+                                item.source == "core_topic"
+                                    && item.payload["topic"]["name"] == diagram::REVIEW
+                                    && item.payload["worker_id"] == worker
+                                    && item.payload["payload"]["request_id"] == id
+                            })
+                        })
+                };
+                if !pending {
+                    return Err("stale_diagram_reply".into());
+                }
+                let reply = TopicReply::new(session_id.clone(), topic_name, decision, payload)
+                    .with_request_id(id);
+                relay_topic_reply_to_requesting_worker(state, &session_id, Some(worker), reply)?;
+                // Do not synthesize shell approval history. Only the worker's
+                // matching result determines whether a reference is valid.
+                return Ok(None);
+            }
             let approval_summary = decision_summary(&topic_name, decision, &payload);
             if topic_name == CORE_TOPIC_WORK_INSTRUCTION_LOAD {
                 if resolve_work_instruction_decision(
@@ -8152,6 +8254,10 @@ fn create_session_in_group(
     )?;
     // Get the current default before acquiring the Session lock.
     let mcp_server_ids = default_mcp_server_ids(state)?;
+    // Snapshot before publication, even if the session never opens its Skill panel.
+    current_session_store(state)?
+        .skill_library(&session_id, SkillLocations::from_env())?
+        .initialize()?;
     {
         let mut sessions = state
             .sessions
@@ -9041,6 +9147,17 @@ fn restore_stored_session(
     if record_runtime_restart {
         append_runtime_restart_history_marker(state, &stored.session_id)?;
     }
+    // Migrate legacy followers once before exposing them. A broken Skill file must
+    // not prevent access to session history or grant fallback permissions.
+    if let Err(error) = current_session_store(state)?
+        .skill_library(&stored.session_id, SkillLocations::from_env())?
+        .initialize()
+    {
+        eprintln!(
+            "[timem_skill_restore_failed] session_id={:?} reason={error}",
+            stored.session_id
+        );
+    }
     let explicit_overrides = stored.env_overrides.clone().unwrap_or_default();
     let stored_env = if stored.env.is_empty() {
         explicit_overrides.clone()
@@ -9479,7 +9596,27 @@ fn restored_messages_from_history_records(records: &[ChatHistoryRecord]) -> Vec<
 const RESTORED_EVENT_TEXT_LIMIT_BYTES: usize = 256;
 const RESTORED_EVENT_DEPTH_LIMIT: usize = 12;
 
-fn truncate_restored_event_value(value: Value, depth: usize) -> Value {
+fn truncate_restored_event_value(mut value: Value, depth: usize) -> Value {
+    // A reviewed SVG is answer content, not an action preview. Preserve only
+    // its bounded, revalidated source, not arbitrary extra history fields.
+    if depth == 0 && value["topic"]["name"] == diagram::RESULT {
+        let confirmed = diagram::confirmed_source(&value["payload"]).is_some();
+        // Keep the topic envelope even for declined or invalid drafts. A null
+        // event would violate the wire contract for every snapshot consumer.
+        let diagram = value
+            .get_mut("payload")
+            .and_then(Value::as_object_mut)
+            .and_then(|inner| inner.remove("diagram"));
+        let mut projection = truncate_restored_event_value(value, 1);
+        if confirmed {
+            if let Some(mut diagram) = diagram {
+                projection["payload"]["diagram"] = json!({
+                    "width":diagram["width"], "height":diagram["height"], "source":diagram["source"].take()
+                });
+            }
+        }
+        return projection;
+    }
     match value {
         Value::String(text) => {
             if text.len() <= RESTORED_EVENT_TEXT_LIMIT_BYTES {
@@ -14336,9 +14473,10 @@ fn attach_worker_to_session_context(
         state
             .template
             .new_core_at(&mem, &current_dir, &runtime.settings, runtime.env.clone())?;
+    core.bind_diagram_renderer(DIAGRAM_PROGRAM);
     core.bind_skill_library(
         mem.session_store
-            .skill_library(session_id, work_instruction_home())?,
+            .skill_library(session_id, SkillLocations::from_env())?,
     );
     let mcp_configs = mem
         .mcp_configs
@@ -18131,7 +18269,16 @@ fn append_turn_event(
     turn.work_diagrams.observe(source, &payload);
     let folded_edits = action_event_edits(&payload);
     let net_edits = action_event_turn_edits(&payload);
-    let is_transient_action_output = is_transient_action_output_event(&payload);
+    let diagram_topic = payload["topic"]["name"].as_str();
+    if diagram_topic == Some(diagram::RESULT) {
+        turn.events.retain(|item| {
+            !(item.payload["topic"]["name"] == diagram::REVIEW
+                && item.payload["payload"]["request_id"] == payload["payload"]["request_id"])
+        });
+    }
+    let is_transient_action_output = is_transient_action_output_event(&payload)
+        || diagram_topic == Some(diagram::REVIEW)
+        || (diagram_topic == Some(diagram::RESULT) && payload["payload"]["status"] != "confirmed");
     let history_event =
         (!is_transient_action_output).then(|| (created_at_ms as i64, payload.clone()));
     let mut event_payload = payload;
@@ -18334,6 +18481,9 @@ fn chat_history_kind_for_source(source: &str, payload: &Value) -> ChatHistoryEve
 }
 
 fn history_event_content(source: &str, payload: &Value) -> String {
+    if payload["topic"]["name"] == diagram::RESULT {
+        return format!("{source}: confirmed diagram");
+    }
     let compact = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
     format!("{source}: {}", compact_text_for_history(&compact, 2_000))
 }
@@ -20859,7 +21009,23 @@ fn trim_restored_turn_events(events: &mut Vec<WebTurnEvent>) -> bool {
     if excess == 0 {
         return false;
     }
-    events.drain(0..excess);
+    let mut protected = diagram::MAX_PUBLICATIONS;
+    let mut drop_count = excess;
+    events.retain(|item| {
+        if drop_count == 0 {
+            return true;
+        }
+        if protected > 0
+            && (item.payload["topic"]["name"] == diagram::PUBLISHED
+                || (item.payload["topic"]["name"] == diagram::RESULT
+                    && item.payload["payload"]["status"] == "confirmed"))
+        {
+            protected -= 1;
+            return true;
+        }
+        drop_count -= 1;
+        false
+    });
     true
 }
 
@@ -21085,6 +21251,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: 1,
             supports_skill_count: true,
+            supports_default_skills: true,
             supports_session_create_endpoint: true,
             port,
             bind_host: web_bind_host(state.public_access).to_string(),
@@ -22363,7 +22530,7 @@ pub(crate) fn print_version() {
 }
 
 fn print_help() {
-    println!("Timem Web\n\nUsage: timem [options]\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
+    println!("Timem Web\n\nUsage: timem [options]\n       timem diagram --help       built-in diagram Skill CLI\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
 }
 
 fn public_access_url(configured_host: Option<&str>, port: u16, token: &str) -> Option<String> {

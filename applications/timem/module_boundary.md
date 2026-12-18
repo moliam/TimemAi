@@ -94,7 +94,10 @@ The product Web host is split by internal responsibility under `src/server/`:
   growing memory. The Host does not create a per-command ledger or
   `web_command_dedup.json`. Same-Session mutations are FIFO across sockets,
   independent Sessions may execute in parallel, and global mutations exclude
-  Session mutations through the global barrier.
+  Session mutations through the global barrier. Workers must enter their FIFO
+  lane **before** acquiring either side of that barrier. Different sockets can
+  reach a worker out of ticket order; a waiting ticket must not exclude its
+  predecessor. Recheck the MEM epoch under the barrier before dispatch.
 - Ordered semantic event delivery. After authoritative state is persisted,
   mutations and Core topics enter one in-memory linearization point that assigns
   `event_seq` and broadcasts the envelope without filesystem I/O. WebSocket
@@ -121,7 +124,9 @@ The product Web host is split by internal responsibility under `src/server/`:
   continues to store immutable Role snapshots so past prompts remain readable.
 - MEM-owned System settings such as the validated per-tool model-visible result budget. The Host persists the exact allowed value, projects it in snapshots/events, applies it to new Core workers, and queues updates for existing workers without moving the actual result-envelope gate out of Core.
 - Host-only settings and UI command validation.
-- `server/skills.rs` adapts authenticated Skill commands to Session operations, resolves current Host Sessions and returns previews/target excerpts only to the requester. Only Session invalidation is broadcast.
+- `main.rs` dispatches `timem diagram` to the compiled Skill CLI before starting any Host or acquiring a MEM lock. The product ships one executable; no PATH lookup, script installation or additional service. Standalone help works without a Session; operations require a live foreground capability.
+- Build embeds the local diagram worker as a trusted renderer program for AgentCore. Host correlates automatic `core.diagram.review` render-probe replies (only `confirmed`/`render_failed`, never a user decision or always-allow) to active worker requests; the Session waits at most `RENDER_PROBE_TIMEOUT` so a shell or disconnected browser cannot park the worker. The draft probe and result are transient. `GET /api/artifact` authenticates the request, checks the Session and reads only a published artifact via Core off the async executor. Return JSON, never active HTML or SVG.
+- `server/skills.rs` adapts authenticated Skill commands to Session operations, resolves current Host Sessions and returns previews/target excerpts only to the requester. Built-in and user defaults are addressed without a Session. Initialize independent Skill selections before Session publication, including legacy restore. Default mutations use the global barrier after restore. Only `apply_all` resolves the bounded set of current MEM Sessions, never a page or a client list. Only Session or MEM-wide scope invalidation is broadcast. `share_group` resolves the source Session's group members on the Host (same group id, ungrouped → none), merges into every member under the global barrier, and broadcasts `skills_changed` only to members that may have changed; the report carries counts only.
 - MCP configuration projection and Session enablement routing. Server
   definitions are persisted in the active mem, secrets remain server-side and
   are redacted in browser snapshots, and each Session carries its own enabled
@@ -147,7 +152,9 @@ The product Web host is split by internal responsibility under `src/server/`:
   connection status without blocking agent work. The host must not mutate a
   running worker capability set, parse MCP arguments, or execute MCP tool calls
   itself.
-- `server/work_diagrams.rs` projects closed diagram blocks only from public
+- `server/work_diagrams.rs` preserves the order of `core.diagram.published` IDs
+  and inline diagrams. Protect up to twelve publications (or legacy confirmations)
+  inside the event tail. Collect direct closed diagram fences only from public
   intermediate model Markdown before history preview trimming. The ordered,
   bounded `work_diagrams` projection travels on the Turn and terminal outcome.
   It stores no separate history, grants no permission to render SVG, and

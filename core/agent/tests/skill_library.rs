@@ -245,3 +245,429 @@ fn replacing_a_custom_root_with_a_symlink_does_not_redirect_discovery() {
     assert!(catalog.directories[0].unavailable);
     assert!(catalog.directories[0].entries.is_empty());
 }
+
+#[test]
+fn session_skills_snapshot_defaults_once_and_apply_only_on_request() {
+    let f = Fixture::new();
+    let store = SessionStore::new(f.0.join("mem"));
+    let home = f.0.join("home");
+    let cwd = f.0.join("project");
+    f.write("project/.claude/skills/local", "project-only");
+    f.write("home/.agents/skills/a", "one");
+    let file = f.write("home/.codex/skills/b", "two");
+    let defaults = store.default_skills(Some(home.clone()));
+    let old = f.library("old");
+    old.initialize().unwrap();
+    let independent = f.library("independent");
+    let local = &old.catalog(&cwd).unwrap().directories[0].entries[0];
+    independent.toggle(&cwd, &local.id, true).unwrap();
+    assert!(defaults.toggle(&local.id, true).is_err());
+    assert!(defaults.content(&local.id).is_err());
+    let catalog = defaults.catalog().unwrap();
+    assert_eq!(catalog.directories.len(), 2);
+    let first = &catalog.directories[0].entries[0];
+    let second = &catalog.directories[1].entries[0];
+    assert!(defaults
+        .content(&first.id)
+        .unwrap()
+        .1
+        .contains("Unloaded body"));
+    assert_eq!(old.enabled_count(&cwd).unwrap(), 0);
+    defaults.toggle(&first.id, true).unwrap();
+    // Creation is the boundary, not first use, scan, or the next restart.
+    old.initialize().unwrap();
+    assert!(enabled(&old, &cwd).is_empty());
+    assert!(!old.catalog(&cwd).unwrap().follows_defaults);
+    assert!(old.toggle(&cwd, "unknown", true).is_err());
+    let fresh = f.library("fresh");
+    fresh.initialize().unwrap();
+    assert_eq!(enabled(&fresh, &cwd), ["one"]);
+    fresh.toggle(&cwd, &first.id, false).unwrap();
+    assert!(!fresh.catalog(&cwd).unwrap().follows_defaults);
+    let revision = || defaults.catalog().unwrap().default_revision.unwrap();
+    let old_revision = revision();
+    defaults.toggle(&second.id, true).unwrap();
+    assert!(enabled(&fresh, &cwd).is_empty());
+    fresh.forget("one").unwrap();
+    f.library("fresh").initialize().unwrap();
+    assert!(
+        enabled(&f.library("fresh"), &cwd).is_empty(),
+        "saved empty is explicit"
+    );
+    assert!(enabled(&old, &cwd).is_empty());
+    assert_eq!(enabled(&independent, &cwd), ["project-only"]);
+    let fork = f.library("fork");
+    fork.initialize().unwrap();
+    fork.toggle(&cwd, &local.id, true).unwrap();
+    defaults.toggle(&first.id, false).unwrap();
+    assert_eq!(enabled(&fork, &cwd), ["project-only", "one", "two"]);
+    let targets = ["old", "fresh", "independent", "fork"].map(|id| (id.to_owned(), cwd.clone()));
+    let apply = |rev: &str| store.apply_default_skills(Some(home.clone()).into(), rev, &targets);
+    assert_eq!(apply(&old_revision).unwrap_err(), "skill_stale");
+    let invalid_targets = [
+        ("old".into(), cwd.clone()),
+        ("../other".into(), cwd.clone()),
+    ];
+    assert_eq!(
+        store
+            .apply_default_skills(Some(home.clone()).into(), &revision(), &invalid_targets)
+            .unwrap_err(),
+        "session_id_invalid"
+    );
+    assert!(enabled(&old, &cwd).is_empty());
+    assert_eq!(apply(&revision()).unwrap().updated, 4);
+    assert_eq!(apply(&revision()).unwrap().unchanged, 4);
+    assert_eq!(enabled(&fork, &cwd), ["project-only", "two"]);
+    assert_eq!(enabled(&independent, &cwd), ["project-only", "two"]);
+    assert_eq!(enabled(&f.library("fresh"), &cwd), ["two"]);
+    assert_eq!(enabled(&old, &cwd), ["two"]);
+    let other = SessionStore::new(f.0.join("other"))
+        .skill_library("old", Some(home.clone()))
+        .unwrap();
+    assert!(enabled(&other, &cwd).is_empty());
+    let reviewed = revision();
+    fs::write(file, "---\nname: two\ndescription: New version\n---\n").unwrap();
+    assert_eq!(apply(&reviewed).unwrap_err(), "skill_stale");
+    assert_eq!(old.enabled_count(&cwd).unwrap(), 0);
+    assert_eq!(defaults.catalog().unwrap().inactive, ["two"]);
+    assert!(defaults.content(&second.id).is_err());
+    defaults.forget("two").unwrap();
+    assert_eq!(old.catalog(&cwd).unwrap().inactive, ["two"]);
+    assert_eq!(apply(&revision()).unwrap().updated, 4);
+    assert!(old.catalog(&cwd).unwrap().inactive.is_empty());
+    assert_eq!(enabled(&independent, &cwd), ["project-only"]);
+    fs::write(
+        store
+            .metadata_path_for_session("fresh")
+            .with_file_name("skills.json"),
+        b"broken",
+    )
+    .unwrap();
+    defaults.toggle(&first.id, true).unwrap();
+    let report = apply(&revision()).unwrap();
+    assert_eq!((report.updated, report.failed), (3, 1));
+    assert_eq!(
+        fresh.enabled_count(&cwd).unwrap_err(),
+        "skill_settings_read"
+    );
+}
+
+#[test]
+fn user_roots_and_relocated_tools_are_independent_of_the_session_cwd() {
+    use agent_core::skills::SkillLocations;
+    use timem_ui_contract::skills::SkillScope;
+    let f = Fixture::new();
+    let home = f.0.join("Home 用户");
+    let store = SessionStore::new(f.0.join("mem"));
+    for (dir, name) in [
+        ("Home 用户/.claude", "claude"),
+        ("Home 用户/.agents", "agents"),
+        ("Home 用户/.codex", "codex"),
+        ("Claude Config", "outside"),
+        ("Codex Profile", "work"),
+    ] {
+        f.write(&format!("{dir}/skills/demo"), name);
+    }
+    let locations = SkillLocations::new(
+        Some(home.clone()),
+        Some(f.0.join("Claude Config")),
+        Some(f.0.join("Codex Profile")),
+    );
+    let defaults = store.default_skills(locations.clone());
+    let catalog = defaults.catalog().unwrap();
+    assert_eq!(catalog.directories.len(), 5);
+    assert!(catalog
+        .directories
+        .iter()
+        .all(|r| r.scope == SkillScope::User));
+    for root in &catalog.directories {
+        defaults.toggle(&root.entries[0].id, true).unwrap();
+    }
+    let session = store.skill_library("live", locations).unwrap();
+    session.initialize().unwrap();
+    assert_eq!(session.enabled_count(&home).unwrap(), 5);
+    assert_eq!(session.enabled_count(&f.0).unwrap(), 5);
+    let relocated = SkillLocations::new(
+        Some(home.clone()),
+        Some(home.join(".claude")),
+        Some(PathBuf::from("relative")),
+    );
+    let after = store.default_skills(relocated).catalog().unwrap();
+    assert_eq!(after.directories.len(), 3);
+    assert_eq!(after.inactive, ["outside", "work"]);
+    assert!(store
+        .default_skills(None)
+        .catalog()
+        .unwrap()
+        .directories
+        .is_empty());
+}
+
+// Exercise the native Host's path rules in a subprocess: never mutate the test
+// runner's environment, and never enumerate the real account's skill folders.
+#[test]
+fn skill_locations_resolve_host_home_and_tool_overrides() {
+    use agent_core::skills::SkillLocations;
+    use std::process::Command;
+    const MODE: &str = "TIMEM_TEST_SKILL_ROOTS";
+    if let Ok(expected) = std::env::var(MODE) {
+        let lib = SessionStore::new(std::env::current_dir().unwrap())
+            .default_skills(SkillLocations::from_env());
+        let catalog = lib.catalog().unwrap();
+        let product = catalog
+            .directories
+            .iter()
+            .find(|d| d.scope == timem_ui_contract::skills::SkillScope::Builtin)
+            .unwrap();
+        let (path, body) = lib.content(&product.entries[0].id).unwrap();
+        let installed = std::env::current_dir()
+            .unwrap()
+            .join("resources/skills/timem_diagram/SKILL.md");
+        if std::env::var_os("TIMEM_WORK_INSTRUCTION_HOME").is_some() {
+            assert_ne!(Path::new(&path), installed);
+        } else {
+            assert_eq!(Path::new(&path), installed);
+        }
+        assert_eq!(
+            body,
+            include_str!("../../../resources/capabilities/skills/timem_diagram/SKILL.md")
+        );
+        let mut names: Vec<_> = catalog
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .map(|e| e.name)
+            .collect();
+        names.sort();
+        assert_eq!(names.join(","), expected);
+        return;
+    }
+    let f = Fixture::new();
+    f.write("account/.agents/skills/shared", "shared");
+    f.write("claude-profile/skills/one", "first");
+    f.write("codex-profile/skills/two", "second");
+    f.write("sandbox/.claude/skills/test", "isolated");
+    let installed = f.0.join("resources/skills/timem_diagram/SKILL.md");
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    fs::write(
+        &installed,
+        include_str!("../../../resources/capabilities/skills/timem_diagram/SKILL.md"),
+    )
+    .unwrap();
+    let home = f.0.join("account");
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "skill_locations_resolve_host_home_and_tool_overrides",
+            "--nocapture",
+        ])
+        .current_dir(&f.0)
+        .env_remove("TIMEM_WORK_INSTRUCTION_HOME")
+        .env("TIMEM_RESOURCES_DIR", f.0.join("resources"))
+        .env("CLAUDE_CONFIG_DIR", f.0.join("claude-profile"))
+        .env("CODEX_HOME", f.0.join("codex-profile"))
+        .env(
+            "HOME",
+            if cfg!(windows) {
+                f.0.join("sandbox")
+            } else {
+                home.clone()
+            },
+        )
+        .env(
+            "USERPROFILE",
+            if cfg!(windows) {
+                home.clone()
+            } else {
+                f.0.join("sandbox")
+            },
+        )
+        .env(MODE, "first,second,shared,timem_diagram");
+    assert!(child.status().unwrap().success());
+    #[cfg(windows)]
+    {
+        let account = home.to_str().unwrap().trim_start_matches(r"\\?\");
+        child
+            .env_remove("USERPROFILE")
+            .env("HOMEDRIVE", &account[..2])
+            .env("HOMEPATH", &account[2..]);
+        assert!(child.status().unwrap().success());
+    }
+    fs::write(&installed, "untrusted change").unwrap();
+    child
+        .env("TIMEM_WORK_INSTRUCTION_HOME", f.0.join("sandbox"))
+        .env(MODE, "isolated,timem_diagram");
+    assert!(child.status().unwrap().success());
+}
+
+#[test]
+fn timem_diagram_requires_the_selected_product_document_and_supports_local_off() {
+    use agent_core::{readfile, skills::SkillLocations, AgentCore, CoreProfile};
+    let f = Fixture::new();
+    let cwd = f.0.join("home");
+    f.write("home/.agents/skills/drawing", "timem_diagram");
+    let store = SessionStore::new(f.0.join("mem"));
+    let locations = SkillLocations::from(Some(cwd.clone())).with_builtin_skills();
+    let defaults = store.default_skills(locations.clone());
+    let catalog = defaults.catalog().unwrap();
+    let builtin = catalog
+        .directories
+        .iter()
+        .find(|d| d.scope == timem_ui_contract::skills::SkillScope::Builtin)
+        .unwrap();
+    let entry = &builtin.entries[0];
+    assert_eq!(entry.name, "timem_diagram");
+    assert!(entry.enabled);
+    let local = catalog
+        .directories
+        .iter()
+        .flat_map(|d| &d.entries)
+        .find(|e| e.id != entry.id)
+        .unwrap();
+    assert!(!local.enabled);
+    let lib = store.skill_library("drawing", locations.clone()).unwrap();
+    lib.initialize().unwrap();
+    assert!(!lib.catalog(&cwd).unwrap().follows_defaults);
+    assert_eq!(enabled(&lib, &cwd), ["timem_diagram"]);
+    let mut core = AgentCore::new_with_interface_preferences(
+        "{{MARKDOWN_DIAGRAM_GUIDANCE}}",
+        CoreProfile {
+            model: "test".into(),
+        },
+        f.0.join("mem"),
+        agent_core::InterfacePreferences::markdown(),
+    );
+    core.change_prompt_cwd(cwd.display().to_string()).unwrap();
+    let uri = "timem://skills/timem_diagram/SKILL.md";
+    core.bind_skill_library(lib.clone());
+    let tool_count = core.capability_tool_count();
+    assert!(!core.render_prompt().contains(uri));
+    core.bind_diagram_renderer("test");
+    let prompt = core.render_prompt();
+    assert_eq!(core.capability_tool_count(), tool_count);
+    let guide = include_str!("../../../resources/capabilities/skills/timem_diagram/SKILL.md");
+    let instructions = guide.split_once("\n---\n").unwrap().1.trim();
+    assert!(prompt.contains(uri) && !prompt.contains(instructions));
+    let (_, body) = lib.content(&cwd, &entry.id).unwrap();
+    assert!(
+        body.contains(instructions)
+            && body.contains("timem-artifact")
+            && body.contains("TIMEM_CLI")
+    );
+    // Out-of-session reads must not authorize a stale link from conversation history.
+    for other in [
+        uri.to_owned(),
+        format!("{uri}/../SKILL.md"),
+        format!("{uri}.old"),
+    ] {
+        assert!(!readfile::execute(&cwd, &serde_json::json!({"path":other})).contains(instructions));
+    }
+    for name in ["draw", "publish"] {
+        assert!(!core.capability_contains_tool(name));
+    }
+    lib.toggle(&cwd, &entry.id, false).unwrap();
+    core.bind_skill_library(store.skill_library("drawing", locations).unwrap());
+    assert!(!core.capability_contains_tool("draw"));
+    assert!(!core.render_prompt().contains(uri));
+    assert!(core.render_prompt().contains("`mermaid`"));
+    lib.toggle(&cwd, &local.id, true).unwrap();
+    core.bind_skill_library(lib);
+    assert!(!core.capability_contains_tool("publish"));
+    assert!(core.render_prompt().contains("Help with testing"));
+    assert!(!core.render_prompt().contains(uri));
+}
+
+#[test]
+fn diagram_system_default_only_seeds_a_missing_allowlist() {
+    use agent_core::skills::SkillLocations;
+    let f = Fixture::new();
+    let store = SessionStore::new(f.0.join("mem"));
+    let locations = SkillLocations::from(None).with_builtin_skills();
+    let defaults = store.default_skills(locations.clone());
+    let initial = store.skill_library("initial", locations.clone()).unwrap();
+    let independent = store
+        .skill_library("independent", locations.clone())
+        .unwrap();
+    let id = &defaults.catalog().unwrap().directories[0].entries[0].id;
+    initial.initialize().unwrap();
+    let other = SessionStore::new(f.0.join("another_mem"));
+    let revision = defaults.catalog().unwrap().default_revision.unwrap();
+    assert_eq!(
+        other
+            .apply_default_skills(
+                locations.clone(),
+                &revision,
+                &[("initial".into(), f.0.clone())]
+            )
+            .unwrap_err(),
+        "skill_stale"
+    );
+    assert_eq!(enabled(&initial, &f.0), ["timem_diagram"]);
+    let file = store.root().join("default_skills.json");
+    assert!(
+        !file.exists(),
+        "creating a session must not materialize MEM defaults"
+    );
+    independent.toggle(&f.0, id, true).unwrap();
+    defaults.toggle(id, false).unwrap();
+    assert_eq!(enabled(&initial, &f.0), ["timem_diagram"]);
+    assert_eq!(enabled(&independent, &f.0), ["timem_diagram"]);
+    let reopened = SessionStore::new(store.root());
+    let fresh = reopened.skill_library("fresh", locations.clone()).unwrap();
+    fresh.initialize().unwrap();
+    assert!(enabled(&fresh, &f.0).is_empty());
+    assert!(!fresh.catalog(&f.0).unwrap().follows_defaults);
+    reopened
+        .default_skills(locations.clone())
+        .toggle(id, true)
+        .unwrap();
+    assert_eq!(enabled(&initial, &f.0), ["timem_diagram"]);
+    fresh.initialize().unwrap();
+    assert!(enabled(&fresh, &f.0).is_empty());
+    fs::write(file, b"invalid").unwrap();
+    let new = reopened.skill_library("new", locations).unwrap();
+    assert_eq!(new.initialize().unwrap_err(), "skill_settings_read");
+    assert!(enabled(&new, &f.0).is_empty());
+    assert!(enabled(&fresh, &f.0).is_empty());
+    assert_eq!(enabled(&independent, &f.0), ["timem_diagram"]);
+}
+
+#[test]
+fn apply_all_preserves_custom_and_same_name_local_choices() {
+    let f = Fixture::new();
+    let store = SessionStore::new(f.0.join("mem"));
+    let home = f.0.join("home");
+    let cwd = f.0.join("project");
+    f.write("project/.agents/skills/local", "shared");
+    f.write("project/extras/local", "extra");
+    f.write("home/.agents/skills/user", "shared");
+    f.write("home/.codex/skills/new", "added");
+    let library = f.library("local");
+    library.add_directory(&cwd, "extras").unwrap();
+    let catalog = library.catalog(&cwd).unwrap();
+    let project = &catalog.directories[0].entries[0];
+    let custom = &catalog.directories.last().unwrap().entries[0];
+    library.toggle(&cwd, &project.id, true).unwrap();
+    library.toggle(&cwd, &custom.id, true).unwrap();
+    let defaults = store.default_skills(Some(home.clone()));
+    for dir in defaults.catalog().unwrap().directories {
+        defaults.toggle(&dir.entries[0].id, true).unwrap();
+    }
+    let revision = defaults.catalog().unwrap().default_revision.unwrap();
+    let apply = || {
+        store
+            .apply_default_skills(
+                Some(home.clone()).into(),
+                &revision,
+                &[("local".into(), cwd.clone())],
+            )
+            .unwrap()
+    };
+    assert_eq!(apply().updated, 1);
+    assert_eq!(enabled(&library, &cwd), ["shared", "added", "extra"]);
+    assert!(library.catalog(&cwd).unwrap().directories[0].entries[0].enabled);
+    library.toggle(&cwd, &project.id, false).unwrap();
+    assert_eq!(apply().unchanged, 1);
+    assert_eq!(enabled(&library, &cwd), ["added", "extra"]);
+}

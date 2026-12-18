@@ -1,5 +1,6 @@
-//! Keep the diagram code blocks in public intermediate replies intact when
+//! Preserve published artifact IDs and direct diagrams in work order when
 //! the event window is trimmed. No tool arguments, reasoning or preview text.
+use agent_core::diagram;
 use comrak::{nodes::NodeValue, parse_document, Arena, Options};
 use serde::Serialize;
 use serde_json::Value;
@@ -17,9 +18,15 @@ pub(super) struct WorkDiagrams {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct Diagram {
-    language: &'static str,
-    source: String,
+#[serde(untagged)]
+enum Diagram {
+    Inline {
+        language: &'static str,
+        source: String,
+    },
+    Published {
+        artifact_id: String,
+    },
 }
 
 // This projection holds Markdown, never an SVG approval. Only the separate
@@ -37,11 +44,24 @@ impl WorkDiagrams {
     }
 
     pub(super) fn observe(&mut self, source: &str, event: &Value) {
-        if source != "core_topic" || self.items.len() >= MAX_DIAGRAMS && self.truncated {
+        if source != "core_topic" {
             return;
         }
         let body = &event["payload"];
         match event["topic"]["name"].as_str() {
+            Some(diagram::PUBLISHED) => {
+                if let Some(id) = body["id"].as_str().filter(|id| diagram::valid_id(id)) {
+                    // Each explicit publish is a new occurrence, even for the same ID.
+                    if self.items.len() < MAX_DIAGRAMS {
+                        self.items.push(Diagram::Published {
+                            artifact_id: id.to_owned(),
+                        });
+                    } else {
+                        self.truncated = true;
+                    }
+                }
+            }
+            _ if self.items.len() >= MAX_DIAGRAMS && self.truncated => {}
             Some(super::CORE_TOPIC_MODEL_RESPONSE) => {
                 for field in ["free_talk", "progress"] {
                     if let Some(text) = body[field].as_str() {
@@ -94,7 +114,7 @@ impl WorkDiagrams {
                 || self
                     .items
                     .iter()
-                    .any(|item| item.language == language && item.source == source)
+                    .any(|item| matches!(item, Diagram::Inline {language: lang, source: text} if *lang==language && text==source))
             {
                 continue;
             }
@@ -107,7 +127,7 @@ impl WorkDiagrams {
                 continue;
             }
             self.bytes += source.len();
-            self.items.push(Diagram {
+            self.items.push(Diagram::Inline {
                 language,
                 source: source.to_owned(),
             });

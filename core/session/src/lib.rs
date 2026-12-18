@@ -461,6 +461,9 @@ struct SupplementMailbox {
 /// A manual compaction request should not wait behind long local work as
 /// long as a normal supplement: 10s is enough for a user-visible hint.
 const MANUAL_CONTEXT_COMPRESS_DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// A connected client paints the SVG in the background and answers within this
+/// bound; otherwise the static validation stands and the worker continues.
+const RENDER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct QueuedSupplement {
     text: String,
@@ -2821,6 +2824,34 @@ fn apply_worker_runtime_update(
 }
 
 impl WorkerTurnUi {
+    fn wait_for_topic_reply(
+        &self,
+        event: CoreTopicEvent,
+        timeout: Option<Duration>,
+    ) -> Option<agent_core::TopicReply> {
+        self.event_tx
+            .send(CoreSessionWorkerEvent::Topics(vec![event.clone()]))
+            .ok()?;
+        let deadline = timeout.map(|t| Instant::now() + t);
+        while !self.cancel_requested.load(Ordering::SeqCst) {
+            let poll = Duration::from_millis(50);
+            let wait = match deadline {
+                Some(end) => end.checked_duration_since(Instant::now())?.min(poll),
+                None => poll,
+            };
+            match self.reply_rx.recv_timeout(wait) {
+                Ok(reply) if agent_core::resolve_topic_reply(&event, None, &reply).is_ok() => {
+                    return Some(reply)
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl WorkerTurnUi {
     fn take_pending_model_service_route(
         &mut self,
     ) -> Option<(ModelServiceConfig, Vec<ModelServiceConfig>)> {
@@ -3102,39 +3133,31 @@ impl TurnUi for WorkerTurnUi {
             event.topic.attributes["runtime_phase"] = serde_json::json!(phase);
             event.payload["runtime_phase"] = serde_json::json!(phase);
         }
-        let _ = self
-            .event_tx
-            .send(CoreSessionWorkerEvent::Topics(vec![event.clone()]));
-        let timeout = request.timeout();
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
-        loop {
-            if self.cancel_requested.load(Ordering::SeqCst) {
-                return request.safe_default().into();
-            }
-            let wait_for = match deadline {
-                Some(deadline) => {
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        return request.safe_default().into();
-                    };
-                    remaining.min(Duration::from_millis(50))
-                }
-                None => Duration::from_millis(50),
-            };
-            let reply = match self.reply_rx.recv_timeout(wait_for) {
-                Ok(reply) => Some(reply),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return request.safe_default().into(),
-            };
-            let Some(reply) = reply else {
-                continue;
-            };
-            if let Ok(decision) = agent_core::resolve_topic_reply(&event, None, &reply) {
+        self.wait_for_topic_reply(event, request.timeout())
+            .map(|reply| {
                 if reply.always_allow {
                     self.pending_bash_always_allow = true;
                 }
-                return decision;
-            }
+                reply.decision
+            })
+            .unwrap_or_else(|| request.safe_default().into())
+    }
+
+    fn request_diagram_review(&mut self, event: &CoreTopicEvent) -> Option<agent_core::TopicReply> {
+        if event.topic.name != agent_core::diagram::REVIEW {
+            return None;
         }
+        let mut scoped = event
+            .clone()
+            .with_worker_scope(&self.context_id, &self.worker_id);
+        scoped.session_id = self.session_id.clone();
+        // Bounded probe: no client (shell, disconnected browser) must not park
+        // the worker; the static validation then stands as the verdict.
+        let mut reply = self.wait_for_topic_reply(scoped, Some(RENDER_PROBE_TIMEOUT))?;
+        // The agent may be a fork; only translate back after checking the
+        // external session, worker channel, topic and exact request id.
+        reply.session_id = event.session_id.clone();
+        Some(reply)
     }
 
     /// Sends a mailbox send topic and waits for the Host-owned mailbox ledger

@@ -328,7 +328,15 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
         AssistantResponseFormat::Markdown => "Markdown",
         AssistantResponseFormat::PlainText => "plain-text",
     };
-    let with_protocol = static_prompt.replace("{{UI_PREFERENCE}}", ui_preference);
+    let diagram_guidance = match interface_preferences.assistant_response_format {
+        AssistantResponseFormat::Markdown => {
+            "\n- Use a `mermaid` fence directly for simple diagrams."
+        }
+        _ => "",
+    };
+    let with_protocol = static_prompt
+        .replace("{{UI_PREFERENCE}}", ui_preference)
+        .replace("{{MARKDOWN_DIAGRAM_GUIDANCE}}", diagram_guidance);
     let tool_discovery_instruction = if interface_preferences.claude_codex_tool_discovery {
         r#"If a task appears to involve some specific skill out of your scope, maybe in third-party agent's reusable skill or tool, search:
 1. Infer the required capability from intent, not a named skill.

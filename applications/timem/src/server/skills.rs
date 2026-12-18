@@ -1,6 +1,6 @@
 //! Authenticated request/reply adapter. Keep documents and question snippets off broadcasts.
 use super::*;
-use timem_session::skills::{execute, SkillTarget};
+use timem_session::skills::{execute, execute_defaults, SkillTarget};
 
 const PAGE_SIZE: usize = 50;
 
@@ -61,6 +61,75 @@ fn targets(
     Ok((page, total))
 }
 
+/// Other Sessions that share the source Session's group. An ungrouped Session has
+/// none: "same group" never widens to unrelated Sessions of this memory space.
+fn group_sessions(state: &AppState, source: &str) -> Result<Vec<String>, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?;
+    let source = sessions
+        .get(source)
+        .ok_or_else(|| "session_not_found".to_string())?;
+    let Some(group_id) = source.group_id.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let mut members: Vec<_> = sessions
+        .values()
+        .filter(|session| {
+            session.session_id != source.session_id && session.group_id.as_deref() == Some(group_id)
+        })
+        .map(|session| (session.ordinal, session.session_id.clone()))
+        .collect();
+    members.sort_unstable();
+    Ok(members.into_iter().map(|(_, id)| id).collect())
+}
+
+pub(super) fn handle_defaults(
+    state: &AppState,
+    request_id: Option<&str>,
+    action: DefaultSkillAction,
+) -> Result<Option<WireEvent>, String> {
+    let request_id = request_id.ok_or("skill_request_id_required")?.to_string();
+    // Restore publishes progressively and freezes legacy selections as it goes.
+    // Do not change the template or target a partial set until that finishes.
+    if !matches!(
+        action,
+        DefaultSkillAction::Scan | DefaultSkillAction::Content { .. }
+    ) && state
+        .session_restore_in_progress
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err("skill_sessions_restoring".into());
+    }
+    let result = execute_defaults(
+        &current_session_store(state)?,
+        SkillLocations::from_env(),
+        action,
+        || {
+            let sessions = state
+                .sessions
+                .lock()
+                .map_err(|_| "session_store_poisoned")?;
+            // Bound the target snapshot. Never silently truncate to the visible page.
+            const MAX_APPLY_TARGETS: usize = 4096;
+            if sessions.len() > MAX_APPLY_TARGETS {
+                return Err("skill_target_limit".into());
+            }
+            Ok(sessions
+                .values()
+                .map(|s| (s.session_id.clone(), PathBuf::from(&s.current_dir)))
+                .collect())
+        },
+    )?;
+    let sessions_changed =
+        matches!(&result, SkillResult::AppliedAll { report } if report.updated > 0);
+    if matches!(result, SkillResult::Changed) || sessions_changed {
+        publish_semantic(state, WireEvent::DefaultSkillsChanged { sessions_changed });
+    }
+    Ok(Some(WireEvent::DefaultSkillResult { request_id, result }))
+}
+
 pub(super) fn handle(
     state: &AppState,
     request_id: Option<&str>,
@@ -70,7 +139,7 @@ pub(super) fn handle(
     let request_id = request_id.ok_or("skill_request_id_required")?.to_string();
     let result = execute(
         &current_session_store(state)?,
-        work_instruction_home(),
+        SkillLocations::from_env(),
         &session_id,
         action,
         |id| {
@@ -83,22 +152,22 @@ pub(super) fn handle(
                 .ok_or_else(|| "skill_target_invalid".into())
         },
         |offset| targets(state, &session_id, offset),
+        || group_sessions(state, &session_id),
     )?;
-    let changed = match &result {
-        SkillResult::Changed => Some(&session_id),
+    // Tell every client whose saved selection may have changed to re-query it. The
+    // requester additionally gets the private merge report below.
+    match &result {
+        SkillResult::Changed => vec![session_id.clone()],
         SkillResult::Shared {
             target_session_id, ..
-        } => Some(target_session_id),
-        _ => None,
-    };
-    if let Some(id) = changed {
-        publish_semantic(
-            state,
-            WireEvent::SkillsChanged {
-                session_id: id.clone(),
-            },
-        );
+        } => vec![target_session_id.clone()],
+        SkillResult::SharedGroup { .. } => group_sessions(state, &session_id)?,
+        _ => Vec::new(),
     }
+    .into_iter()
+    .for_each(|id| {
+        publish_semantic(state, WireEvent::SkillsChanged { session_id: id });
+    });
     Ok(Some(WireEvent::SkillResult {
         session_id,
         request_id,

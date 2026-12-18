@@ -95,7 +95,7 @@ pub fn default_resources_dir() -> PathBuf {
     .unwrap_or_else(|| PathBuf::from("resources"))
 }
 
-fn resource_dir_candidates() -> Vec<PathBuf> {
+pub(crate) fn resource_dir_candidates() -> Vec<PathBuf> {
     resource_dir_candidates_from_values(
         std::env::var_os(TIMEM_RESOURCES_DIR_ENV).as_deref(),
         std::env::current_exe().ok().as_deref(),

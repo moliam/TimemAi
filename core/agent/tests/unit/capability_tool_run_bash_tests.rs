@@ -255,6 +255,8 @@ fn synthetic_managed_job(delivery: ShellJobDelivery) -> ManagedShellJob {
         created_at_ms: now_ms(),
         stdout: Arc::new(Mutex::new(BoundedShellOutput::new(false))),
         stderr: Arc::new(Mutex::new(BoundedShellOutput::new(false))),
+        cli: Mutex::new(None),
+        parallel: false,
         state: Mutex::new(ShellJobState {
             delivery,
             lifecycle: ShellJobLifecycle::Running,

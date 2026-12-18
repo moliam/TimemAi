@@ -1,4 +1,6 @@
-use super::{document, read_regular, valid_path, Choice, Settings, SkillLibrary, MAX_DOCUMENT};
+use super::{
+    builtin, document, read_regular, valid_path, Choice, Settings, SkillLocations, MAX_DOCUMENT,
+};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -64,6 +66,12 @@ impl Root {
 }
 
 pub(super) fn selected(roots: &[Root], name: &str, choice: &Choice) -> Option<SkillEntry> {
+    if builtin::is_reference(&choice.root, &choice.path)
+        && roots.iter().any(|r| r.scope == SkillScope::Builtin)
+    {
+        let entry = builtin::entry();
+        return (entry.id == choice.id && entry.name == name).then_some(entry);
+    }
     let root = roots
         .iter()
         .find(|r| r.path == choice.root && r.available())?;
@@ -71,8 +79,8 @@ pub(super) fn selected(roots: &[Root], name: &str, choice: &Choice) -> Option<Sk
     (entry.id == choice.id && entry.name == name).then_some(entry)
 }
 
-impl SkillLibrary {
-    pub(super) fn roots(&self, cwd: &Path, settings: &Settings) -> Vec<Root> {
+impl SkillLocations {
+    pub(super) fn roots(&self, cwd: Option<&Path>, custom: &[PathBuf]) -> Vec<Root> {
         let mut roots = Vec::new();
         let mut seen = BTreeSet::new();
         let mut add = |path: PathBuf, scope, project| {
@@ -84,26 +92,43 @@ impl SkillLibrary {
                 });
             }
         };
-        if let Ok(cwd) = cwd.canonicalize() {
+        if let Some(cwd) = cwd.and_then(|p| p.canonicalize().ok()) {
             for sub in [".claude/skills", ".agents/skills"] {
-                add(cwd.join(sub), SkillScope::Project, Some(cwd.clone()));
+                let root = cwd.join(sub);
+                // When cwd is HOME, user roots must still allow linked installs.
+                if !self.user_roots.contains(&root) {
+                    add(root, SkillScope::Project, Some(cwd.clone()));
+                }
             }
         }
-        if let Some(home) = &self.home {
-            for sub in [".claude/skills", ".agents/skills", ".codex/skills"] {
-                add(home.join(sub), SkillScope::User, None);
-            }
+        for root in &self.user_roots {
+            add(root.clone(), SkillScope::User, None);
         }
-        for root in &settings.custom {
+        for root in custom {
             add(root.clone(), SkillScope::Custom, None);
+        }
+        if self.bundled {
+            let slot = roots
+                .iter()
+                .position(|r| r.scope == SkillScope::Custom)
+                .unwrap_or(roots.len());
+            roots.insert(
+                slot,
+                Root {
+                    path: builtin::ROOT.into(),
+                    scope: SkillScope::Builtin,
+                    project: None,
+                },
+            );
         }
         roots
     }
+}
 
+impl Settings {
     pub(super) fn scan(
         &self,
-        cwd: &Path,
-        config: &Settings,
+        roots: &[Root],
         preview_id: Option<&str>,
     ) -> (SkillCatalog, Option<(String, String)>) {
         let mut directories = Vec::new();
@@ -111,7 +136,36 @@ impl SkillLibrary {
         let mut active = BTreeSet::new();
         let mut files = 0;
         let mut bytes = 0;
-        for root in self.roots(cwd, config) {
+        for root in roots {
+            if root.scope == SkillScope::Builtin {
+                let mut entry = builtin::entry();
+                entry.enabled = self.choices.get(&entry.name).is_some_and(|c| {
+                    c.enabled && builtin::is_reference(&c.root, &c.path) && c.id == entry.id
+                });
+                if entry.enabled {
+                    active.insert(entry.name.clone());
+                }
+                let installed = builtin::installed_path();
+                if let Some(path) = installed.as_deref().and_then(Path::to_str) {
+                    entry.path = path.to_owned();
+                }
+                if Some(entry.id.as_str()) == preview_id {
+                    preview = Some((entry.path.clone(), builtin::TEXT.into()));
+                }
+                directories.push(SkillDirectory {
+                    path: installed
+                        .as_deref()
+                        .and_then(|p| p.parent()?.parent()?.to_str())
+                        .unwrap_or(builtin::ROOT)
+                        .to_owned(),
+                    scope: SkillScope::Builtin,
+                    entries: vec![entry],
+                    skipped: 0,
+                    limited: false,
+                    unavailable: false,
+                });
+                continue;
+            }
             let mut directory = SkillDirectory {
                 path: root.path.to_string_lossy().into_owned(),
                 scope: root.scope,
@@ -132,7 +186,7 @@ impl SkillLibrary {
             }
             // Re-check enabled documents even if discovery is exhausted. They are already
             // bounded by MAX_CHOICES and the same check is performed by prompt rendering.
-            let selected_paths: BTreeSet<_> = config
+            let selected_paths: BTreeSet<_> = self
                 .choices
                 .values()
                 .filter(|choice| choice.enabled && choice.root == root.path)
@@ -190,7 +244,7 @@ impl SkillLibrary {
                     directory.skipped += 1;
                     continue;
                 };
-                entry.enabled = config
+                entry.enabled = self
                     .choices
                     .get(&entry.name)
                     .is_some_and(|c| c.enabled && c.root == root.path && c.id == entry.id);
@@ -204,7 +258,7 @@ impl SkillLibrary {
             }
             directories.push(directory);
         }
-        let inactive = config
+        let inactive = self
             .choices
             .iter()
             .filter(|(n, c)| c.enabled && !active.contains(*n))
@@ -212,9 +266,11 @@ impl SkillLibrary {
             .collect();
         (
             SkillCatalog {
+                follows_defaults: false,
+                default_revision: None,
                 directories,
                 inactive,
-                disabled: config
+                disabled: self
                     .choices
                     .iter()
                     .filter(|(_, c)| !c.enabled)

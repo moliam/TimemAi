@@ -1392,7 +1392,10 @@ pub fn resolve_topic_reply(
     expected_request_id: Option<&str>,
     reply: &TopicReply,
 ) -> Result<HostDecision, TopicReplyError> {
-    if !request_event.is_blocking_request() {
+    // Correlate by topic and request id, not by the Session state: a running
+    // background probe (diagram render check) expects a reply just like a user
+    // decision, while a plain notification never does.
+    if !request_event.expects_reply() {
         return Err(TopicReplyError::NotBlockingRequest);
     }
     if reply.session_id != request_event.session_id {
@@ -2087,6 +2090,13 @@ pub trait TurnUi {
     }
 
     fn on_core_topic_events(&mut self, _events: &[CoreTopicEvent]) {}
+
+    /// Background render probe for a diagram preview. Hosts without a client
+    /// that can paint answer None; the static validation then stands and the
+    /// worker continues. This is never a shell approval.
+    fn request_diagram_review(&mut self, _event: &CoreTopicEvent) -> Option<TopicReply> {
+        None
+    }
 
     /// Sends a mailbox send request and returns the mail id the Host assigned
     /// after persisting the envelope. Hosts without a mailbox return None.
