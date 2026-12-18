@@ -368,6 +368,16 @@ async function main() {
     const observation = await browser.evaluate(`document.querySelector('.turn-user-entry.resource_observation .system-entry-text-body')?.textContent`);
     assert(observation === "资源使用提醒", "resource notification body missing");
 
+    const checkQueueAlignment = async () => {
+      const edges = await browser.evaluate(`(() => {
+        const queue = document.querySelector('.queued-message-list').getBoundingClientRect();
+        const composer = document.querySelector('.composer').getBoundingClientRect();
+        return { viewport: innerWidth, left: queue.left - composer.left, right: queue.right - composer.right };
+      })()`);
+      assert(Math.abs(edges.left) <= 1 && Math.abs(edges.right) <= 1,
+        `queued panel must align with the input box, not the navigation buttons: ${JSON.stringify(edges)}`);
+    };
+
     // A queued timer row keeps the host's alarm identity, shows the timer
     // name, strips the raw wire prefix from its body, and keeps a live
     // countdown to the queue-wait deadline.
@@ -396,6 +406,7 @@ async function main() {
     // The collapsed one-line queue summary keeps the same timer identity.
     await click(`document.querySelector('.queued-message-panel-toggle')?.click()`);
     await waitFor(() => exists(".queued-message-summary .queued-message-timer"), "collapsed queued timer badge missing");
+    await checkQueueAlignment();
     assert(
       await browser.evaluate(`document.querySelector('.queued-message-summary .queued-message-timer-name')?.textContent === '每日提醒'`),
       "collapsed queued timer name missing",
@@ -811,6 +822,7 @@ async function main() {
           };
         })()`);
         assert(queueBounds, `queued timer row missing at ${theme}/${width}`);
+        await checkQueueAlignment();
         assert(
           queueBounds.listLeft >= -1 && queueBounds.listRight <= queueBounds.viewport + 1,
           `queued message panel overflow at ${theme}/${width}: ${JSON.stringify(queueBounds)}`,

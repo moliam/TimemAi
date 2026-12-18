@@ -1319,12 +1319,10 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 边界：审批并行路径在 spawn 工作线程前登记基线；后台任务的净结果在其退出事件处刷新，若任务跨轮存活且维护表已被新一轮重置，则不产出（该轮总结保持已下发状态）；轮次总结不再记录「捕获次数」（用户反馈：没必要），×N 徽章、`capture_count` 字段与 i18n 文案全部移除。
 - 测试看护：`file_edits_tests.rs` 六例（临时树净空、多次修改合并、删除重建、二进制只报存在性、跨轮重置与旧轮刷新失效、条目硬上限）；`capability_tool_run_bash_tests.rs` 端到端（真实 AgentCore 走 turn 循环，事件同时带 per-call `edits` 与 `turn_edits`，新建后删除净空，跨轮基线重取）；`web_host_tests.rs` 三例（净行整体替换且后到 per-call 事件不能复活折叠、净行沿用 64 上限与类型标签、topic 校验）；web `file_edits.test.ts` 断言 `capture_count` 已非合法字段。验证：agent_core lib 1050、timem lib 538、web vitest 1069、tsc、module_boundary、test_contract、architecture_guard、`git diff --check` 全过。
 
-## 2026-11-23 待发送队列与输入框外框同宽、同左缘
+## 待发送队列与输入框外框同宽、同左缘
 
-- 用户反馈：待发送队列的左缘对齐的是输入框左侧那颗按钮的左缘，要的是与输入框外框、也就是聊天内容列的左缘对齐，宽度相同。
-- 排查：已提交源码里 `.queued-message-list` 本来就是 `width: 100%`（与输入框外框同宽同左缘）；「右移一个导航列 gutter（`--composer-nav-gutter`＝24px 按钮＋10px 间距）」只存在于一段**未提交**的工作树改动里，并被带进了某次 dist 构建，用户运行的正是那份产物。
-- 处理：撤销工作树里这段与诉求相反的未提交偏移（连同 `--composer-nav-gutter` 变量及其 720px 媒体查询覆盖），按已提交源码重建 dist，队列回到与输入框外框对齐。
-- 测试看护：`composer_scroll.test.ts` 新增断言 `width: 100%` 且样式表不得再出现 `composer-nav-gutter`，防止同类未提交偏移再次混入。
+- 对齐目标是 `.composer` 的左右边框，不是包含左侧导航按钮的 `.composer-wrap`。队列占满整个容器会比输入框向左多出一列按钮和间距。
+- 队列和输入框共用响应式导航尺寸与列间距。`timer-ui-acceptance.mjs` 用浏览器实测展开和折叠时的边框位置，覆盖桌面、窄屏及深浅主题。
 
 ## 2026-11-23 工具收拢的底部空槽不再能被滚进空白，总量限制在两个视口高
 
