@@ -711,9 +711,11 @@ Web:
 - The folded icon in the Session sidebar shows the current view: a folder for
   **Grouped** or a clock for **Timeline** (default). Click it to switch views.
   The browser remembers the choice. Timeline lists all Sessions under **Recent**,
-  newest activity first. It refreshes every 45 minutes, keeping the order of
-  Sessions in the same interval. Neither viewing a Session nor a runtime
-  restart counts as activity.
+  newest activity first. The order updates immediately using 45-minute time
+  slots starting at local midnight. Sessions in the same slot keep their
+  relative order. For example, 12:00 and 12:44 share a slot, but activity at
+  12:45 moves ahead of both. Viewing a Session and restarting Timem do not
+  count as activity.
 - In Grouped, create, rename, collapse or reorder groups, reorder Sessions
   within a group, and delete empty groups. **Unsorted** is permanent and
   fixed at the end. A group's + preselects that group; the timeline + starts

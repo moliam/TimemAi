@@ -77,7 +77,7 @@ export const zh = {
     groupedHint: "切换到分组视图",
     timelineGroup: "分组: {name}",
     timelineId: "ID: {id}",
-    timelineHint: "切换到时序视图 · 每 45 分钟按最近活动排序",
+    timelineHint: "切换到时序视图 · 按最近活动排序，同一 45 分钟时段内保持原顺序",
     recent: "最近",
     expandGroup: "展开「{name}」",
     collapseGroup: "收起「{name}」",

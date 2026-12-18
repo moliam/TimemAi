@@ -10,8 +10,7 @@ const groups = [{ id: "g", name: "Team" }];
 const session = (id: string, at: number, ordinal = 0, group?: string) => ({
   session_id: id, group_id: group, ordinal, created_at_ms: at, turns: [], messages: [],
 } as unknown as Session);
-const byId = (...sessions: Session[]) => new Map(sessions.map(s => [s.session_id, s]));
-const ids = (rows: { id: string }[]) => rows.map(row => row.id);
+const ids = (rows: ReturnType<typeof timelinePositions>) => rows.map(row => row.session.session_id);
 
 describe("sidebar activity", () => {
   it("uses Host timestamps, not local topic fallbacks, UI notices or working state", () => {
@@ -59,29 +58,42 @@ describe("sidebar activity", () => {
     const a = session("a", noon, 1, "g");
     const b = session("b", noon + step - 1, 2, "g");
     const c = session("c", noon + step, 0);
-    const rows = timelinePositions([], byId(b, c, a), groups, true);
+    const rows = timelinePositions([], [b, c, a], groups);
     expect(ids(rows)).toEqual(["c", "a", "b"]);
-    const changed = byId(b, { ...a, created_at_ms: noon + step + 10 }, c);
-    expect(timelinePositions(rows, changed, groups, false)).toBe(rows);
-    expect(ids(timelinePositions(rows, changed, groups, true))).toEqual(["c", "a", "b"]);
+    const updated = { ...a, display_name: "Updated", omitted_turn_activity_at_ms: noon + step + 10 };
+    const next = timelinePositions(rows, [b, updated, c], groups);
+    expect(ids(next)).toEqual(["c", "a", "b"]);
+    expect(next[1].session.display_name).toBe("Updated");
   });
 
-  it("inserts and removes promptly without moving existing rows before a refresh", () => {
+  it("moves a session immediately on a new window, even with simultaneous additions and removals", () => {
     const a = session("a", noon);
     const b = session("b", noon - step);
-    const rows = timelinePositions([], byId(b, a, session("gone", noon)), [], true);
-    const next = byId(session("new", noon + step), a, { ...b, created_at_ms: noon + step * 2 });
-    const interim = timelinePositions(rows, next, [], false);
-    expect(ids(interim)).toEqual(["new", "a", "b"]);
-    expect(ids(timelinePositions(interim, next, [], true))).toEqual(["b", "new", "a"]);
+    const rows = timelinePositions([], [b, a, session("gone", noon)], []);
+    const active = { ...b, omitted_turn_activity_at_ms: noon + step * 2 };
+    const next = timelinePositions(rows, [session("new", noon + step), a, active], []);
+    expect(ids(next)).toEqual(["b", "new", "a"]);
+  });
+
+  it("uses Host activity, not elapsed wall time, to cross a 45-minute boundary", () => {
+    const a = session("a", noon, 1);
+    const b = { ...session("b", noon, 2), turns_omitted: true };
+    const rows = timelinePositions([], [a, b], []);
+    const event = { event_id: "e", source: "worker_activity", created_at_ms: noon + step - 1, payload: {} };
+    const within = appendTurnEvent(b, "turn", event);
+    const tied = timelinePositions(rows, [within, a], []);
+    expect(ids(tied)).toEqual(["a", "b"]);
+    expect(tied[1].session.omitted_turn_activity_at_ms).toBe(noon + step - 1);
+    const crossed = appendTurnEvent(within, "turn", { ...event, event_id: "e2", created_at_ms: noon + step });
+    expect(ids(timelinePositions(tied, [a, crossed], []))).toEqual(["b", "a"]);
   });
 
   it("keeps older and undated sessions in order across local midnight", () => {
     const midnight = new Date(2026, 5, 4).getTime();
-    const rows = timelinePositions([], byId(
+    const rows = timelinePositions([], [
       session("unknown", 0), session("late", midnight - 1), session("midnight", midnight),
       session("today", noon), session("old", new Date(2023, 5, 4).getTime()),
-    ), [], true);
+    ], []);
     expect(ids(rows)).toEqual(["today", "midnight", "late", "old", "unknown"]);
   });
 
@@ -95,10 +107,10 @@ describe("sidebar activity", () => {
     older.messages.unshift({ id: "reply", role: "assistant", text: "Restart", created_at_ms: noon - 3 * step });
     expect(sessionActivity(older)).toBe(noon - 3 * step);
     const recent = session("recent", noon - step);
-    const sessions = byId(older, recent);
-    const rows = timelinePositions([], sessions, [], true);
+    const rows = timelinePositions([], [older, recent], []);
     expect(ids(rows)).toEqual(["recent", "older"]);
-    older.messages.push({ id: "task", role: "user", text: "Restart", created_at_ms: noon + step });
-    expect(ids(timelinePositions(rows, sessions, [], true))).toEqual(["older", "recent"]);
+    const task = { id: "task", role: "user" as const, text: "Restart", created_at_ms: noon + step };
+    const active = { ...older, messages: [...older.messages, task] };
+    expect(ids(timelinePositions(rows, [active, recent], []))).toEqual(["older", "recent"]);
   });
 });

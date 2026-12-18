@@ -29,8 +29,9 @@ It may contain:
   are defects (guarded by `tests/i18n_source_guard.test.ts`); see
   `docs/web-i18n-architecture.md`.
 - The browser remembers the grouped/timeline sidebar preference, not a copy
-  of Session order. `session_navigation.ts` samples Host activity in local
-  45-minute windows, keeping ties stable under one Recent heading. System
+  of Session order. `session_navigation.ts` orders new Host projections
+  immediately under one Recent heading. Local 45-minute windows are stable
+  sort keys, not refresh timers. Unchanged Sessions reuse their keys. System
   notices such as runtime restarts are not conversation activity. Only grouped
   view can request manual sorting. New Session chooses a current Host group by
   ID or Unsorted; only a Host projection establishes membership.

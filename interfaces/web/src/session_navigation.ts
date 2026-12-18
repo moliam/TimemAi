@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef } from "react";
 import type { Session, SessionGroup } from "./protocol";
 
 export type SessionView = "grouped" | "timeline";
@@ -49,33 +49,29 @@ export function sessionActivity(session: Session) {
   return latest;
 }
 
-type Position = { id: string; windowStart: number };
+type Position = { session: Session; windowStart: number };
 
-// Keep only ids and coarse timestamps. Streaming changes to names, unread
-// markers, etc. must render immediately without shuffling existing rows.
-export function timelinePositions(
-  previous: Position[],
-  byId: Map<string, Session>,
-  groups: SessionGroup[],
-  refresh: boolean,
-): Position[] {
-  if (!refresh && previous.length === byId.size && previous.every(({ id }) => byId.has(id))) {
-    return previous;
-  }
-  const position = (session: Session) => {
-    const ms = sessionActivity(session);
-    return { id: session.session_id, windowStart: ms ? activityWindow(ms) : 0 };
-  };
-  const remaining = new Map(byId);
+function position(session: Session): Position {
+  const ms = sessionActivity(session);
+  return { session, windowStart: ms ? activityWindow(ms) : 0 };
+}
+
+// 45 minutes is the sort key's resolution, not a refresh timer. Reuse the
+// key for unchanged immutable projections; never hide new same-window data.
+export function timelinePositions(previous: Position[], sessions: Session[], groups: SessionGroup[]) {
+  const remaining = new Map(sessions.map(session => [session.session_id, session]));
   const rows: Position[] = [];
+  let needsSort = false;
   for (const row of previous) {
-    const session = remaining.get(row.id);
+    const session = remaining.get(row.session.session_id);
     if (!session) continue;
-    rows.push(refresh ? position(session) : row);
-    remaining.delete(row.id);
+    const next = session === row.session ? row : position(session);
+    if (next.windowStart !== row.windowStart) needsSort = true;
+    rows.push(next);
+    remaining.delete(session.session_id);
   }
   // Start ties in the existing group/manual order, not hello transport LRU.
-  // Subsequent stable sorts keep the last visible order, even on catch-up.
+  // Subsequent stable sorts keep the last visible order within each window.
   if (remaining.size) {
     const rank = new Map(groups.map(({ id }, index) => [id, index]));
     const groupRank = (s: Session) => rank.get(s.group_id ?? "") ?? groups.length;
@@ -83,43 +79,20 @@ export function timelinePositions(
       groupRank(a) - groupRank(b) || a.ordinal - b.ordinal || a.session_id.localeCompare(b.session_id),
     );
     for (const session of additions) rows.push(position(session));
+    needsSort = true;
   }
-  return rows.sort((a, b) => b.windowStart - a.windowStart);
+  return needsSort ? rows.sort((a, b) => b.windowStart - a.windowStart) : rows;
 }
 
 export function useSessionTimeline(space: string | null, sessions: Session[], groups: SessionGroup[]) {
-  const [windowStart, setWindowStart] = useState(() => activityWindow(Date.now()));
-  useEffect(() => {
-    if (space === null) return;
-    let timer: number;
-    const schedule = () => {
-      window.clearTimeout(timer);
-      if (document.hidden) return;
-      const now = Date.now();
-      const start = activityWindow(now);
-      setWindowStart(start);
-      const midnight = new Date(now).setHours(24, 0, 0, 0);
-      timer = window.setTimeout(schedule, Math.min(midnight, start + ACTIVITY_WINDOW_MS) - now);
-    };
-    schedule();
-    document.addEventListener("visibilitychange", schedule);
-    return () => {
-      document.removeEventListener("visibilitychange", schedule);
-      window.clearTimeout(timer);
-    };
-  }, [space]);
-
-  const previous = useRef<{ space: string; windowStart: number; rows: Position[] } | null>(null);
-  const timeline = useMemo(() => {
-    if (space === null) return null;
-    const last = previous.current?.space === space ? previous.current : null;
-    const byId = new Map(sessions.map(session => [session.session_id, session]));
-    const rows = timelinePositions(last?.rows ?? [], byId, groups, last?.windowStart !== windowStart);
-    return { rows, sessions: rows.map(({ id }) => byId.get(id)!) };
-  }, [space, sessions, groups, windowStart]);
-  const rows = timeline?.rows;
+  const previous = useRef<{ space: string; rows: Position[] } | null>(null);
+  const rows = useMemo(() => {
+    if (space === null) return [];
+    const last = previous.current?.space === space ? previous.current.rows : [];
+    return timelinePositions(last, sessions, groups);
+  }, [space, sessions, groups]);
   useLayoutEffect(() => {
-    previous.current = rows && space !== null ? { space, windowStart, rows } : null;
-  }, [rows, space, windowStart]);
-  return timeline?.sessions ?? [];
+    previous.current = space === null ? null : { space, rows };
+  }, [rows, space]);
+  return useMemo(() => rows.map(row => row.session), [rows]);
 }

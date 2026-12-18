@@ -651,8 +651,8 @@ try {
     assert.ok(!("env" in createCommand), "endpoint settings belong to the Host");
     console.log("PASS new session: stale choice blocked; single endpoint ID sent without overrides");
 
-    // Test the two views outside the CPU measurement, with a real WebSocket
-    // projection and a controlled wall clock. Only the 45-minute timer is faked.
+    // Drive the views through WebSocket projections outside the CPU measurement.
+    // Only activity timestamps change; ordering must not wait for a timer.
     const send = event => {
       const frame = { type: "semantic_event", event_seq: ++eventSequence, event };
       for (const peer of peers) peer.send(frame);
@@ -666,18 +666,8 @@ try {
       field.value = '${id}';
       field.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
-    const start = await evaluate(`(() => {
-      const start = new Date().setHours(12, 0, 0, 0);
-      window.clock = start;
-      Date.now = () => window.clock;
-      const realTimer = window.setTimeout;
-      window.setTimeout = (fn, ms, ...args) => {
-        if (ms === 45 * 60_000) { window.nextWindow = fn; return -1; }
-        return realTimer(fn, ms, ...args);
-      };
-      document.querySelector('.app-shell').style.setProperty('--left-sidebar-width', '180px');
-      return start;
-    })()`);
+    const start = await evaluate(`new Date(2026, 5, 4, 12).getTime()`);
+    await evaluate(`document.querySelector('.app-shell').style.setProperty('--left-sidebar-width', '180px')`);
     const row = (id, at, group_id) => ({
       ...sessions[0], session_id: id, display_name: id, group_id,
       state: "ready", turns: [], active_turn_id: null, created_at_ms: at,
@@ -727,7 +717,7 @@ try {
     assert.equal(await evaluate(`document.querySelector('.sidebar').offsetWidth`), 180);
     assert.ok(await evaluate(fits), "grouped toolbar: switch left, create and delete right");
     await click(".session-view-switch");
-    await check(`${names} === 'Recent,Peer,Older' && !!window.nextWindow`, "restart notices must not promote older sessions or suppress the refresh");
+    await check(`${names} === 'Recent,Peer,Older'`, "restart notices must not promote older sessions");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.session-list h3'), n => n.textContent)`),
       ["最近"], "one timeline heading even across different dates");
     assert.equal(await evaluate(`document.querySelectorAll('.session-row[aria-roledescription], .session-group-heading').length`), 0);
@@ -760,11 +750,19 @@ try {
     await click(".session-delete-cancel");
     await evaluate(`document.querySelectorAll('.session-row .session')[2].click()`);
     await check(`document.querySelector('.session-row.active .session-name').textContent === 'Older'`, "selection changed");
-    const live = { ...older, display_name: "Live", messages: [{ id: "msg", role: "user", text: "hello", created_at_ms: start }] };
+    const withMessage = (session, name, at) => ({
+      ...session, display_name: name,
+      messages: [...session.messages, { id: `msg-${name}`, role: "user", text: "hello", created_at_ms: at }],
+    });
+    const live = withMessage(older, "Live", start);
     send({ type: "session_updated", session: live });
-    await check(`${names} === 'Recent,Peer,Live'`, "live data stale or list shuffled mid-window");
-    await evaluate(`window.clock += 45 * 60_000; window.nextWindow()`);
-    await check(`${names} === 'Live,Recent,Peer'`, "new activity not promoted at the boundary");
+    await check(`${names} === 'Live,Recent,Peer'`, "a newer activity window must promote the session immediately");
+    const sameWindow = withMessage(peerRow, "Peer updated", start + 45 * 60_000 - 1);
+    send({ type: "session_updated", session: sameWindow });
+    await check(`${names} === 'Live,Peer updated,Recent'`, "the updated peer joins the current window without passing Live");
+    const nextWindow = withMessage(sameWindow, "Peer", start + 45 * 60_000);
+    send({ type: "session_updated", session: nextWindow });
+    await check(`${names} === 'Peer,Live,Recent'`, "crossing the boundary by 1 ms must reorder without advancing the clock");
     await click(".session-view-switch");
     await check(`${names} === 'Peer'`, "view switch lost collapsed state");
     await click(".session-group-toggle");
@@ -804,7 +802,7 @@ try {
     assert.equal(createCommand.group_id, team.id);
     assert.equal(reorderCommands, 0);
     assert.deepEqual(pageErrors, []);
-    console.log("PASS session views: restart-safe recent order, stable 45-minute refresh, grouped order, compact toolbar, live group choice and removal");
+    console.log("PASS session views: restart-safe recent order, immediate updates in stable 45-minute windows, grouped order, compact toolbar, live group choice and removal");
   }
 } finally {
   try { browser?.close(); } catch {}
