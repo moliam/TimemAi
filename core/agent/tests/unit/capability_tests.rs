@@ -307,6 +307,26 @@ fn description_only_contract_preserves_result_semantics_and_fails_closed() {
 }
 
 #[test]
+fn readfile_advertises_session_artifact_access_without_a_drawing_skill() {
+    let registry = CapabilityRegistry::builtin();
+    let readfile = registry
+        .native_tool_definitions()
+        .into_iter()
+        .find(|tool| tool.name == "readfile")
+        .unwrap();
+    let check = |description: &str| {
+        assert!(description.contains("timem://artifacts/"));
+        assert!(description.contains("runtime_metadata.artifact"));
+    };
+    check(&readfile.description);
+    for protocol in ["JSON", "XML", "Markdown"] {
+        let catalog = registry.render_tool_catalog_markdown_for_protocol(protocol);
+        let (_, section) = catalog.split_once("#### `readfile`").unwrap();
+        check(section.split("\n#### `").next().unwrap());
+    }
+}
+
+#[test]
 fn readfile_synopsis_is_rendered_in_the_active_response_protocol() {
     let registry =
         CapabilityRegistry::builtin_for_host(CapabilityHostProfile::with_local_command_execution());
