@@ -405,7 +405,7 @@ import { BrowserPerformanceTrace } from "./performance_trace";
 import { createFrameTask, FrameTask } from "./frame_task";
 import { useSessionTimeline, type SessionView } from "./session_navigation";
 import { reconcileSessionTimelineCache } from "./session_timeline_cache";
-import { requestTimelineNavigationWork } from "./timeline_navigation_work";
+import { observeTimelineContent, requestTimelineNavigationWork } from "./timeline_navigation_work";
 import { selectedUserMessageText, useTimedClipboardCopy } from "./clipboard_copy";
 import { resultTailLines } from "./result_preview";
 import "./styles.css";
@@ -11991,8 +11991,7 @@ function TimemThread({
         layout: userMessageNavigationLayoutTaskRef.current,
       });
     update();
-    const mutationObserver = new MutationObserver(update);
-    mutationObserver.observe(viewport, { childList: true, subtree: true });
+    const mutationObserver = observeTimelineContent(viewport, update);
     const resizeObserver =
       typeof ResizeObserver === "undefined"
         ? undefined
@@ -15999,8 +15998,7 @@ function FinalAnswerContent({ text, provisional = false, layoutKey, processSecti
         : new ResizeObserver(refresh);
     resizeObserver?.observe(content);
     resizeObserver?.observe(viewport);
-    const mutationObserver = new MutationObserver(refresh);
-    mutationObserver.observe(content, { childList: true, subtree: true });
+    const mutationObserver = observeTimelineContent(content, refresh);
     return () => {
       setScrollListening(false);
       window.removeEventListener(

@@ -331,8 +331,20 @@ button:disabled { cursor: not-allowed; }
 /* Mermaid stays an isolated image. Only its scroll surface scales; the
    toolbar stays in reach, including on a narrow phone or in the top layer. */
 .svg-diagram .mermaid-canvas { background: white; }
-.svg-diagram, .mermaid-diagram { min-width: 0; padding: 6px 10px 12px; }
-.svg-diagram[aria-busy=true], .mermaid-diagram[aria-busy=true] { min-height: min(172px, 40dvh); }
+/* Only the slot participates in transcript flow. Mounting controls, decoding
+   or releasing an image must not size the surrounding turns again. */
+.diagram-slot { position: relative; contain: strict; }
+.diagram-slot > :is(.svg-diagram, .mermaid-diagram, .mermaid-status) {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 6px 10px 12px;
+  contain: strict;
+}
+.diagram-slot > .mermaid-status, .diagram-slot [aria-busy=true] { justify-content: center; text-align: center; }
+.diagram-slot .mermaid-toolbar { flex: none; }
+.diagram-slot pre { min-height: 0; }
 .mermaid-diagram[aria-busy=true] pre { display: none; }
 .mermaid-status { color: var(--markdown-code-muted); font: 12px/1.5 var(--ui-font); }
 .mermaid-toolbar {
@@ -384,7 +396,7 @@ button:disabled { cursor: not-allowed; }
   border-radius: 6px;
 }
 /* Leave room to inspect very wide, shallow charts after zooming. */
-.svg-diagram .mermaid-viewport, .mermaid-diagram .mermaid-viewport { min-height: min(120px, 32dvh); }
+.diagram-slot .mermaid-viewport { flex: 1; }
 .mermaid-canvas {
   display: block;
   flex: none;

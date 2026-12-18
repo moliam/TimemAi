@@ -5,6 +5,9 @@ import { useT } from "./i18n";
 import { requestDiagram, type Diagram } from "./diagram_render";
 import { observeDiagram } from "./diagram_visibility";
 
+const MAX_MERMAID_LENGTH = 12000;
+const MAX_PREVIEW_HEIGHT = 640;
+
 // When skimming back and forth, keep the mounted image briefly. Long histories
 // keep only geometry and viewer state offscreen, not an unbounded second cache.
 export function useDiagram(source: string, width?: number, height?: number) {
@@ -12,7 +15,7 @@ export function useDiagram(source: string, width?: number, height?: number) {
   const [image, setImage] = useState<Diagram | null>();
   useEffect(() => {
     const svg = width !== undefined && height !== undefined ? { width, height } : undefined;
-    if (!svg && (source.length > 12000 || !source.trim())) {
+    if (!svg && (source.length > MAX_MERMAID_LENGTH || !source.trim())) {
       setImage(null);
       return;
     }
@@ -39,6 +42,22 @@ export function useDiagram(source: string, width?: number, height?: number) {
     };
   }, [source, width, height]);
   return { container, image, onError: () => setImage(null) };
+}
+
+// Reserve space before the visibility observer starts. The cap is a compact
+// size hint, not a parser: never lay out a graph just to size its placeholder.
+// A published reference has no source yet and keeps the same slot after fetch.
+export function DiagramSlot({ mermaid, svgHeight, children }: {
+  mermaid?: string; svgHeight?: number; children: ReactNode;
+}) {
+  // Allow the previous 65% / 640px image budget plus toolbar and padding.
+  // Only short sources need a smaller hint; stop counting after 16 lines.
+  const preview = mermaid !== undefined && mermaid.length <= MAX_MERMAID_LENGTH
+    ? 128 + 32 * mermaid.split("\n", 16).length
+    : Math.min(svgHeight ?? MAX_PREVIEW_HEIGHT, MAX_PREVIEW_HEIGHT);
+  return <div className="diagram-slot" style={{ height: `calc(60px + clamp(160px, 65svh, ${preview}px))` }}>
+    {children}
+  </div>;
 }
 
 export function MermaidDiagram({ source, children }: { source: string; children: ReactNode }) {
@@ -137,8 +156,7 @@ function DiagramViewer({ image, onError, onLoad, onMaximize, full = false, child
         </button>
       </div>}
     </div>
-    {showSource ? children : <div ref={viewport} className="mermaid-viewport" tabIndex={0}
-      style={full ? undefined : { aspectRatio: `${image.width} / ${image.height}`, maxHeight: `min(65dvh, 640px, ${image.height}px)` }}>
+    {showSource ? children : <div ref={viewport} className="mermaid-viewport" tabIndex={0}>
       <button type="button" className="mermaid-canvas" aria-label={`${t("diagram.alt")} · ${imageAction}`}
         style={{ width: image.width * scale, height: image.height * scale, cursor: scale > fit ? "zoom-out" : "zoom-in" }}
         onClick={event => {

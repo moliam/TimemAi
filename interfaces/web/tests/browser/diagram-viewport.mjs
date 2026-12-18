@@ -47,10 +47,23 @@ export async function verifyDiagramViewport({ browser, host, makeSession, makeSn
   await evaluate('toEnd()');
   await sleep(350);
   await count(0, "hidden tab");
+  // Loading and releasing diagrams must not push later prose away while scrolling.
+  const geometry = () => evaluate(`(() => {
+    const chat = document.querySelector('.chat-scroll');
+    const cardsInOrder = [document.querySelector('.svg-diagram'), ...cards().slice(-2)];
+    return [chat.scrollHeight, ...cardsInOrder.map(node => node.offsetHeight)];
+  })()`);
+  const pending = await geometry();
+  const stable = async stage => {
+    const actual = await geometry();
+    assert(actual.every((value, i) => Math.abs(value - pending[i]) <= 1),
+      `${stage}: diagram load moved the transcript: ${pending} -> ${actual}`);
+  };
   await call("Page.bringToFront");
   await call("Target.closeTarget", {targetId: tab.targetId});
   await waitFor(() => evaluate('!document.hidden && cards().slice(-2).every(drawn)'), "visible pair did not render");
   await count(1, "two visible copies of the same diagram");
+  await stable("Mermaid ready");
   assert(await evaluate(`!performance.getEntriesByType('resource').some(e => e.name.includes('/markdown_plugins-'))`), "diagram-only history fetched syntax highlighters");
   assert(await evaluate(`!document.querySelector('.svg-diagram img') && cards().slice(0,-2).every(el => !drawn(el))`), "decoded an offscreen diagram");
   await evaluate(`cards().at(-1).querySelector('.mermaid-plus').click()`);
@@ -63,11 +76,42 @@ export async function verifyDiagramViewport({ browser, host, makeSession, makeSn
   await count(1, "rapid scroll through unique sources");
   await evaluate(`document.querySelector('.svg-diagram').scrollIntoView({block:'start',behavior:'instant'})`);
   await waitFor(() => evaluate(`drawn(document.querySelector('.svg-diagram')) && !cards().some(drawn)`), "no visible SVG or offscreen image not released");
+  await stable("SVG ready and Mermaid released");
   assert(await evaluate(`cards().at(-1).querySelector('.mermaid-maximize').disabled`), "empty fullscreen available during release");
   await evaluate('toEnd()');
   await waitFor(() => evaluate('cards().slice(-2).every(drawn)'), "cached pair missing on return");
   assert(zoom === await evaluate(`cards().at(-1).querySelector('.mermaid-scale').textContent`), "lost zoom after scrolling");
   await count(1, "scroll back");
+  await stable("scroll back");
+  // Measure real navigation work, not observer callbacks. A source toggle is
+  // local, but a batch that also edits prose must refresh anchor offsets.
+  const [localReads, mixedReads] = await evaluate(`(async () => {
+    const frame = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    const card = cards().at(-1);
+    const anchor = document.querySelector('[data-session-timeline-active=true] [data-user-message-anchor]');
+    await frame();
+    let reads = 0;
+    const rect = anchor.getBoundingClientRect;
+    anchor.getBoundingClientRect = () => { reads++; return rect.call(anchor); };
+    try {
+      card.querySelector('.mermaid-toggle').click();
+      await frame();
+      if (!card.querySelector('pre')?.offsetHeight) throw Error('missing diagram source');
+      card.querySelector('.mermaid-toggle').click();
+      await frame();
+      const local = reads;
+      const marker = document.createElement('span');
+      card.append(marker);
+      card.closest('figure').after(marker);
+      marker.remove();
+      await frame();
+      return [local, reads - local];
+    } finally {
+      delete anchor.getBoundingClientRect;
+    }
+  })()`);
+  assert(localReads === 0 && mixedReads > 0, `navigation reads: local=${localReads} mixed=${mixedReads}`);
+  await stable("source toggle");
   const select = async (name, session) => {
     await evaluate(`${sessionButton(name)}.click()`);
     await waitFor(() => evaluate(`!!document.querySelector('[data-session-timeline-id="${session}"][data-session-timeline-active=true]')`), "session switch missing");

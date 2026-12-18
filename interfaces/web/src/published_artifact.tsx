@@ -3,7 +3,7 @@ import { CheckCheck, Copy } from "lucide-react";
 import { useTimedClipboardCopy } from "./clipboard_copy";
 import { useT } from "./i18n";
 import { observeDiagram } from "./diagram_visibility";
-import { MermaidDiagram } from "./mermaid_diagram";
+import { DiagramSlot, MermaidDiagram } from "./mermaid_diagram";
 import { drawing, SvgDiagram, type Drawing } from "./svg_diagram";
 import { isArtifactId } from "./artifact_reference";
 
@@ -56,9 +56,11 @@ function ArtifactView({ scope: { sessionId, token }, id }: { scope: Scope; id: s
       <button type="button" className={copyClass} onClick={() => void copy()} title={copyLabel} aria-label={copyLabel}>
         {copyState === "copied" ? <CheckCheck size={14} /> : <Copy size={14} />}
       </button></figcaption>
-    {content === undefined ? <span className="mermaid-status">{t("diagram.loading")}</span>
-      : content === null ? <span className="mermaid-status" role="alert">{t("diagram.unavailable")}</span>
-      : content.format === "svg" ? <SvgDiagram value={content.value} />
-      : <MermaidDiagram source={content.source}><pre><code>{content.source}</code></pre></MermaidDiagram>}
+    <DiagramSlot>
+      {content === undefined ? <span className="mermaid-status">{t("diagram.loading")}</span>
+        : content === null ? <span className="mermaid-status" role="alert">{t("diagram.unavailable")}</span>
+        : content.format === "svg" ? <SvgDiagram value={content.value} />
+        : <MermaidDiagram source={content.source}><pre><code>{content.source}</code></pre></MermaidDiagram>}
+    </DiagramSlot>
   </figure>;
 }

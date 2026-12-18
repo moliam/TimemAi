@@ -24,6 +24,11 @@ It may contain:
   Do not pre-decode offscreen SVG or insert diagram SVG into the live DOM,
   fetch an external rendering service, or apply diagram-supplied configuration.
   Keep source available on failure, unsupported syntax, and budget exhaustion.
+  Reserve the inline diagram slot before visibility checks and artifact fetches.
+  Drawing, source fallback, zoom and offscreen release must stay inside that
+  box and must not move the surrounding transcript. Navigation may skip anchor
+  measurements only for mutations within those boxes, not changes to the
+  surrounding prose, slot insertion/removal or viewport resize.
   Zoom and pan are local to each viewport. Fullscreen reuses the isolated image,
   fits it to the available space on entry and resize, and leaves the inline view
   intact. Denied or unsupported fullscreen falls back to a full-window dialog.

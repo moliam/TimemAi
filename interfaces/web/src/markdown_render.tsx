@@ -14,7 +14,7 @@ import { MarkdownLink } from "./file_links";
 import { SvgDiagram, useAssistantDiagram, useConfirmedDiagram } from "./svg_diagram";
 import { ArtifactScope, PublishedArtifact } from "./published_artifact";
 import { isArtifactId } from "./artifact_reference";
-import { MermaidDiagram } from "./mermaid_diagram";
+import { DiagramSlot, MermaidDiagram } from "./mermaid_diagram";
 
 // Heavy rehype plugins (highlight.js, KaTeX) load progressively: markdown
 // text renders synchronously first, math highlighting/code colors enhance
@@ -151,7 +151,10 @@ export function CodeBlock({ children }: React.ComponentPropsWithoutRef<"pre">) {
   if (assistant && scope && diagram === "timem-artifact" && isArtifactId(code)) return <PublishedArtifact id={code} />;
   return <figure className={`code-block${isPlainText ? " code-block-text" : ""}`}>
     <figcaption><span title={language}>{language}</span><button type="button" className={copyClass} onClick={() => void copy()} title={copyLabel} aria-label={copyLabel}>{copyState === "copied" ? <CheckCheck size={14}/> : <Copy size={14}/>}</button></figcaption>
-    {svg ? <SvgDiagram key={code} value={svg} /> : diagram === "mermaid" ? <MermaidDiagram key={code} source={code}><pre>{children}</pre></MermaidDiagram> : <pre>{children}</pre>}
+    {svg ? <DiagramSlot svgHeight={svg.height}><SvgDiagram key={code} value={svg} /></DiagramSlot>
+      : diagram === "mermaid" ? <DiagramSlot mermaid={code}>
+        <MermaidDiagram key={code} source={code}><pre>{children}</pre></MermaidDiagram>
+      </DiagramSlot> : <pre>{children}</pre>}
   </figure>;
 }
 
