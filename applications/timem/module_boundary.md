@@ -125,7 +125,21 @@ The product Web host is split by internal responsibility under `src/server/`:
 - MCP configuration projection and Session enablement routing. Server
   definitions are persisted in the active mem, secrets remain server-side and
   are redacted in browser snapshots, and each Session carries its own enabled
-  server-id set. UI changes advance a Session-local desired revision. Worker
+  server-id set. Each definition also carries a MEM-level `default_enabled`
+  flag (separate from `enabled`, which gates whether the definition can be
+  used at all). A Session created after the default layer records
+  `mcp_selection_customized=false` and follows the default; its first own
+  toggle (including turning the last server off) makes it independent. Stored
+  files without the field are legacy Sessions that keep their list and are
+  never rewritten. Default toggles run under the global barrier, rewrite only
+  following Sessions, and are announced with `mcp_defaults_changed`; never
+  reuse `mcp_updated` for this, because clients prune ids on that event.
+  `mcp_session_share_group` unions the source Session's enabled ids into each
+  other member of the same explicit group. Only actual additions make a peer
+  independent. Send only the count (including zero) to the requester as a
+  correlated `mcp_group_share_result`; broadcast the new selection and ownership
+  together via `mcp_updated`. The default flag never invalidates the connection
+  cache. UI changes advance a Session-local desired revision. Worker
   creation, Session restore, and new-turn submission must not wait on external
   MCP I/O: they apply only an exact connected tool cache and schedule missing
   discovery on a deduplicated background task. Successful discovery advances a

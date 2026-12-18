@@ -768,6 +768,8 @@ struct WebSession {
     max_llm_input_tokens: u32,
     tools: Vec<ToolSummary>,
     mcp_server_ids: Vec<String>,
+    /// False while the Session still follows the MEM default MCP selection.
+    mcp_selection_customized: bool,
     #[serde(skip)]
     mcp_config_revision: u64,
     #[serde(skip)]
@@ -1673,10 +1675,22 @@ enum WireEvent {
         session_id: String,
         detail: ToolDetail,
     },
+    /// MEM default flags changed; no Session selection is implied by this event.
+    McpDefaultsChanged {
+        servers: Vec<McpServerReport>,
+    },
     McpUpdated {
         session_id: Option<String>,
         servers: Vec<McpServerReport>,
         enabled_server_ids: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp_selection_customized: Option<bool>,
+    },
+    /// Connection-local receipt. Session selections travel in ordered updates instead.
+    McpGroupShareResult {
+        request_id: String,
+        session_id: String,
+        added: usize,
     },
     McpServerSecretsRevealed {
         server_id: String,
@@ -2299,6 +2313,15 @@ enum ClientCommand {
         server_id: String,
         enabled: bool,
     },
+    /// Enable the source Session's MCP servers in every other Session of its group.
+    McpSessionShareGroup {
+        session_id: String,
+    },
+    /// MEM-level default: whether new and still-following Sessions enable this server.
+    McpServerDefaultToggle {
+        server_id: String,
+        default_enabled: bool,
+    },
     McpServerReconnect {
         session_id: String,
         server_id: String,
@@ -2423,6 +2446,7 @@ impl ClientCommand {
             } => Some("session-groups".to_string()),
             Self::SessionCreate { .. } => Some("session:create".to_string()),
             Self::McpServerUpsert { config, .. } => Some(format!("mcp:{}", config.id)),
+            Self::McpServerDefaultToggle { server_id, .. } => Some(format!("mcp:{server_id}")),
             Self::SessionRename { session_id, .. }
             | Self::SessionRestartCwdResolve { session_id, .. }
             | Self::SessionApiKeyUpdate { session_id, .. }
@@ -2454,6 +2478,7 @@ impl ClientCommand {
             | Self::ModelEndpointApply { session_id, .. }
             | Self::ModelEndpointChainApply { session_id, .. }
             | Self::McpSessionToggle { session_id, .. }
+            | Self::McpSessionShareGroup { session_id }
             | Self::McpServerReconnect { session_id, .. }
             | Self::TimerCreate { session_id, .. }
             | Self::TimerDelete { session_id, .. }
@@ -2484,6 +2509,8 @@ impl ClientCommand {
                 | Self::SystemResourceCapsEscalate { .. }
                 | Self::MemTemporaryItemsDelete { .. }
                 | Self::McpServerDelete { .. }
+                | Self::McpSessionShareGroup { .. }
+                | Self::McpServerDefaultToggle { .. }
                 | Self::ModelEndpointUpsert { .. }
                 | Self::ModelEndpointDelete { .. }
                 | Self::ModelEndpointDeleteMany { .. }
@@ -2541,6 +2568,7 @@ impl ClientCommand {
                 | Self::ModelEndpointSecretReveal { .. }
                 | Self::ModelEndpointShareExport { .. }
                 | Self::ModelEndpointImportScan { .. }
+                | Self::McpSessionShareGroup { .. }
                 | Self::MemTemporaryItemsList
                 | Self::MemTemporaryItemsDelete { .. }
                 | Self::MemStorageUsageQuery
@@ -6572,6 +6600,46 @@ fn handle_command_with_id(
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
+        ClientCommand::McpServerDefaultToggle {
+            server_id,
+            default_enabled,
+        } => {
+            {
+                let mut mem = state
+                    .mem
+                    .lock()
+                    .map_err(|_| "mem_state_poisoned".to_string())?;
+                let mut configs = mem.mcp_configs.clone();
+                let config = configs
+                    .iter_mut()
+                    .find(|config| config.id == server_id)
+                    .ok_or_else(|| "mcp_server_not_found".to_string())?;
+                config.default_enabled = default_enabled;
+                mem.mcp_store.save(&configs)?;
+                mem.mcp_configs = configs;
+            }
+            // Sessions that never chose their own set keep following the new default.
+            for session_id in apply_default_mcp_to_following_sessions(state)? {
+                persist_web_session(state, &session_id)?;
+                let event = mcp_updated_event(state, Some(session_id))?;
+                publish_semantic(state, event);
+            }
+            // Everyone needs the new flag; only the definition list changes here.
+            let event = WireEvent::McpDefaultsChanged {
+                servers: mcp_reports(&current_mem_state(state)?),
+            };
+            publish_semantic(state, event.clone());
+            return Ok(Some(event));
+        }
+        ClientCommand::McpSessionShareGroup { session_id } => {
+            let request_id = command_id.ok_or("mcp_request_id_required")?.to_string();
+            let added = share_mcp_with_group(state, &session_id)?;
+            return Ok(Some(WireEvent::McpGroupShareResult {
+                request_id,
+                session_id,
+                added,
+            }));
+        }
         ClientCommand::McpServerReconnect {
             session_id,
             server_id,
@@ -7374,7 +7442,12 @@ fn mcp_reports(mem: &WebMemState) -> Vec<McpServerReport> {
         .map(|config| {
             mem.mcp_reports
                 .get(&config.id)
+                .filter(|report| report.config.same_connection(config))
                 .cloned()
+                .map(|mut report| {
+                    report.config.default_enabled = config.default_enabled;
+                    report
+                })
                 .unwrap_or_else(|| McpServerReport {
                     config: config.clone(),
                     state: if config.enabled {
@@ -7397,7 +7470,11 @@ fn upsert_mcp_server(state: &AppState, mut config: McpServerConfig) -> Result<()
         .mem
         .lock()
         .map_err(|_| "mem_state_poisoned".to_string())?;
+    // Only the dedicated default toggle may change the MEM policy. In particular,
+    // an older client or a stale editor must not overwrite someone else's toggle.
+    config.default_enabled = false;
     if let Some(existing) = mem.mcp_configs.iter().find(|item| item.id == config.id) {
+        config.default_enabled = existing.default_enabled;
         merge_redacted_mcp_values(&mut config, existing);
     }
     if let Some(existing) = mem.mcp_configs.iter_mut().find(|item| item.id == config.id) {
@@ -7527,6 +7604,102 @@ fn delete_mcp_server(state: &AppState, server_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Ids of definitions enabled for Sessions that have not chosen their own set.
+fn default_mcp_server_ids(state: &AppState) -> Result<Vec<String>, String> {
+    let mem = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned".to_string())?;
+    let mut ids: Vec<_> = mem
+        .mcp_configs
+        .iter()
+        .filter(|config| config.enabled && config.default_enabled)
+        .map(|config| config.id.clone())
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
+/// Called under the global mutation barrier. An absent group is not a shared
+/// group. A no-op must not turn a follower into a customized Session.
+fn share_mcp_with_group(state: &AppState, session_id: &str) -> Result<usize, String> {
+    let (group, mut server_ids) = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned".to_string())?;
+        let source = sessions.get(session_id).ok_or("session_not_found")?;
+        let Some(group) = source.group_id.clone() else {
+            return Ok(0);
+        };
+        (group, source.mcp_server_ids.clone())
+    };
+    {
+        let mem = state
+            .mem
+            .lock()
+            .map_err(|_| "mem_state_poisoned".to_string())?;
+        server_ids.retain(|id| {
+            mem.mcp_configs
+                .iter()
+                .any(|config| config.enabled && &config.id == id)
+        });
+    }
+    if server_ids.is_empty() {
+        return Ok(0);
+    }
+    let changed = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned".to_string())?;
+        let mut changed = Vec::new();
+        for peer in sessions.values_mut() {
+            if peer.session_id == session_id || peer.group_id.as_ref() != Some(&group) {
+                continue;
+            }
+            let before = peer.mcp_server_ids.len();
+            for id in &server_ids {
+                if !peer.mcp_server_ids.contains(id) {
+                    peer.mcp_server_ids.push(id.clone());
+                }
+            }
+            if peer.mcp_server_ids.len() != before {
+                peer.mcp_server_ids.sort();
+                peer.mcp_selection_customized = true;
+                peer.mcp_config_revision = peer.mcp_config_revision.saturating_add(1);
+                changed.push(peer.session_id.clone());
+            }
+        }
+        changed
+    };
+    for peer in &changed {
+        persist_web_session(state, peer)?;
+        publish_semantic(state, mcp_updated_event(state, Some(peer.clone()))?);
+    }
+    Ok(changed.len())
+}
+
+/// A Session that still follows the default must see a changed default on its next
+/// turn, so the new set is written into its effective selection.
+fn apply_default_mcp_to_following_sessions(state: &AppState) -> Result<Vec<String>, String> {
+    let default_ids = default_mcp_server_ids(state)?;
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned".to_string())?;
+    let mut changed = Vec::new();
+    for session in sessions.values_mut() {
+        if session.mcp_selection_customized || session.mcp_server_ids == default_ids {
+            continue;
+        }
+        session.mcp_server_ids = default_ids.clone();
+        session.mcp_config_revision = session.mcp_config_revision.saturating_add(1);
+        changed.push(session.session_id.clone());
+    }
+    Ok(changed)
+}
+
 fn enable_mcp_for_session(
     state: &AppState,
     session_id: &str,
@@ -7560,6 +7733,8 @@ fn enable_mcp_for_session(
     if session.mcp_server_ids != before {
         session.mcp_config_revision = session.mcp_config_revision.saturating_add(1);
     }
+    // Choosing is what makes a Session independent, even when the choice changes nothing.
+    session.mcp_selection_customized = true;
     Ok(())
 }
 
@@ -7608,11 +7783,9 @@ fn schedule_mcp_server_refresh(state: &AppState, server_id: &str) -> Result<bool
         if !config.enabled {
             return Ok(false);
         }
-        if mem
-            .mcp_reports
-            .get(server_id)
-            .is_some_and(|report| report.config == config && report.state == "connecting")
-        {
+        if mem.mcp_reports.get(server_id).is_some_and(|report| {
+            report.config.same_connection(&config) && report.state == "connecting"
+        }) {
             return Ok(false);
         }
         mem.mcp_reports.insert(
@@ -7649,7 +7822,12 @@ fn schedule_mcp_server_refresh(state: &AppState, server_id: &str) -> Result<bool
             };
             let connected = report.state == "connected";
             let accepted = state.mem.lock().ok().is_some_and(|mut mem| {
-                if mem.space != space || !mem.mcp_configs.iter().any(|current| current == &config) {
+                if mem.space != space
+                    || !mem
+                        .mcp_configs
+                        .iter()
+                        .any(|current| current.same_connection(&config))
+                {
                     return false;
                 }
                 mem.mcp_reports.insert(config.id.clone(), report);
@@ -7766,7 +7944,7 @@ fn sync_session_mcp(state: &AppState, session_id: &str) -> Result<(), String> {
     for config in &configs {
         let cached = cached_reports
             .get(&config.id)
-            .filter(|report| report.config == *config && report.state == "connected")
+            .filter(|report| report.config.same_connection(config) && report.state == "connected")
             .map(|report| report.tools.clone());
         if let Some(discovered) = cached {
             tools.extend(discovered);
@@ -7820,20 +7998,26 @@ fn sync_session_mcp(state: &AppState, session_id: &str) -> Result<(), String> {
 
 fn mcp_updated_event(state: &AppState, session_id: Option<String>) -> Result<WireEvent, String> {
     let servers = mcp_reports(&current_mem_state(state)?);
-    let enabled_server_ids = match session_id.as_deref() {
+    let (enabled_server_ids, mcp_selection_customized) = match session_id.as_deref() {
         Some(session_id) => state
             .sessions
             .lock()
             .map_err(|_| "session_store_poisoned".to_string())?
             .get(session_id)
-            .map(|session| session.mcp_server_ids.clone())
+            .map(|session| {
+                (
+                    session.mcp_server_ids.clone(),
+                    Some(session.mcp_selection_customized),
+                )
+            })
             .ok_or_else(|| "session_not_found".to_string())?,
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
     Ok(WireEvent::McpUpdated {
         session_id,
         servers,
         enabled_server_ids,
+        mcp_selection_customized,
     })
 }
 
@@ -7966,6 +8150,8 @@ fn create_session_in_group(
         runtime.settings.work_instruction_mode,
         None,
     )?;
+    // Get the current default before acquiring the Session lock.
+    let mcp_server_ids = default_mcp_server_ids(state)?;
     {
         let mut sessions = state
             .sessions
@@ -7977,9 +8163,6 @@ fn create_session_in_group(
             .max()
             .map(|value| value.saturating_add(1))
             .unwrap_or(0);
-        // MCP definitions are mem-scoped, but enablement is Session-scoped.
-        // New Sessions start empty and users opt in explicitly from the MCP panel.
-        let mcp_server_ids = Vec::new();
         let (mcp_config_revision, applied_mcp_config_revision) =
             initial_mcp_revisions(&mcp_server_ids);
         let session_display_name = display_name
@@ -8017,6 +8200,7 @@ fn create_session_in_group(
                 max_llm_input_tokens,
                 tools: tool_repo.list()?,
                 mcp_server_ids,
+                mcp_selection_customized: false,
                 mcp_config_revision,
                 applied_mcp_config_revision,
                 runtime_profile,
@@ -8955,8 +9139,14 @@ fn restore_stored_session(
         .map(|debug| debug.session_dir(&stored.session_id))
         .transpose()?
         .map(|path| path.display().to_string());
-    let (mcp_config_revision, applied_mcp_config_revision) =
-        initial_mcp_revisions(&stored.mcp_server_ids);
+    // The default can change while a follower is offline. Its stored list is
+    // only the last effective selection, not an independent choice.
+    let mcp_server_ids = if stored.mcp_selection_customized {
+        stored.mcp_server_ids.clone()
+    } else {
+        default_mcp_server_ids(state)?
+    };
+    let (mcp_config_revision, applied_mcp_config_revision) = initial_mcp_revisions(&mcp_server_ids);
     let restored_message_queue = load_message_queue_resilient(state, &stored.session_id);
     // A real process restart keeps the queued, never-dispatched user input in
     // the message queue instead of flushing it into chat history: the user
@@ -9018,7 +9208,8 @@ fn restore_stored_session(
                 debug_dir,
                 max_llm_input_tokens,
                 tools,
-                mcp_server_ids: stored.mcp_server_ids.clone(),
+                mcp_server_ids,
+                mcp_selection_customized: stored.mcp_selection_customized,
                 mcp_config_revision,
                 applied_mcp_config_revision,
                 runtime_profile,
@@ -13449,6 +13640,7 @@ fn stored_session_from_web_session_with_store(
                 .collect(),
         ),
         mcp_server_ids: session.mcp_server_ids.clone(),
+        mcp_selection_customized: session.mcp_selection_customized,
         state: if session.state == "error" {
             StoredSessionState::Error
         } else if session.active_turn_id.is_some()
@@ -14160,7 +14352,7 @@ fn attach_worker_to_session_context(
         if let Some(report) = mem
             .mcp_reports
             .get(&config.id)
-            .filter(|report| report.config == *config && report.state == "connected")
+            .filter(|report| report.config.same_connection(config) && report.state == "connected")
         {
             mcp_tools.extend(report.tools.clone());
             if let Some(instructions) = report.instructions.as_ref() {

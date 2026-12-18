@@ -207,7 +207,11 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   hosts can resume model service configuration. The local Session index may contain
   an API key and must be owner-only; secrets must never be copied into history,
   prompts, topics, snapshots, or audit records.
-  Session persistence includes the MCP server ids enabled for that Session;
+  Session persistence includes the MCP server ids enabled for that Session
+  and `mcp_selection_customized`: `new_stored_session` writes `false` (follows
+  the MEM default); a stored file without the field is a legacy Session and
+  deserializes as customized so later default changes never rewrite it. MCP
+  definitions carry `default_enabled` separately from `enabled`;
   server definitions and credentials remain in the active mem and are not
   embedded in chat history or topic payloads.
 - Session ToolRepo persistence and ToolGen retrospective execution. Core owns

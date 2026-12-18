@@ -873,6 +873,7 @@ fn mcp_action_runs_through_protocol_registry_and_executor() {
         id: "demo".to_string(),
         name: "Demo MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "/bin/sh".to_string(),
             args: vec![
@@ -954,6 +955,7 @@ fn native_mode_lists_builtin_names_in_static_and_mcp_descriptions_in_api_field()
         id: "demo".to_string(),
         name: "Demo MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "unused".to_string(),
             args: Vec::new(),
@@ -1111,6 +1113,7 @@ fn mcp_server_error_becomes_action_evidence_instead_of_protocol_repair() {
         id: "failing".to_string(),
         name: "Failing MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "/bin/sh".to_string(),
             args: vec![
@@ -1161,6 +1164,7 @@ fn unresponsive_mcp_tool_times_out_as_action_evidence_and_agent_continues() {
         id: "unresponsive".to_string(),
         name: "Unresponsive MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "/bin/sh".to_string(),
             args: vec![
@@ -11831,6 +11835,7 @@ fn native_mcp_summaries_stop_repeating_until_the_tool_set_changes() {
         id: "demo".to_string(),
         name: "Demo MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "unused".to_string(),
             args: Vec::new(),

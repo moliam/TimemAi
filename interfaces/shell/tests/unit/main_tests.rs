@@ -2365,6 +2365,7 @@ fn shell_session_resume_uses_shared_store_and_notice_format() {
         ),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: false,
         state: StoredSessionState::Ready,
         last_turn_id: None,
         raw_chat_history_path: store
@@ -2448,6 +2449,7 @@ fn shell_start_recovers_valid_session_from_partially_corrupt_index() {
         env: BTreeMap::new(),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: false,
         state: StoredSessionState::Interrupted,
         last_turn_id: None,
         raw_chat_history_path: store
@@ -2530,6 +2532,7 @@ fn shell_resume_uses_stored_session_cwd_for_core_prompt_context() {
             ),
             env_overrides: None,
             mcp_server_ids: Vec::new(),
+            mcp_selection_customized: false,
             state: StoredSessionState::Ready,
             last_turn_id: None,
             raw_chat_history_path: store
@@ -2618,6 +2621,7 @@ fn shell_resume_prefers_non_empty_launch_env_then_cli_over_stored_session_env() 
         ]),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: false,
         state: StoredSessionState::Ready,
         last_turn_id: None,
         raw_chat_history_path: root
@@ -2679,6 +2683,7 @@ fn shell_resume_ignores_empty_launch_env_values_instead_of_clearing_cache() {
         ]),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: false,
         state: StoredSessionState::Ready,
         last_turn_id: None,
         raw_chat_history_path: String::new(),
@@ -2858,6 +2863,7 @@ fn shell_can_resume_web_style_session_history() {
             ),
             env_overrides: None,
             mcp_server_ids: Vec::new(),
+            mcp_selection_customized: false,
             state: StoredSessionState::Ready,
             last_turn_id: Some("turn_web_1".to_string()),
             raw_chat_history_path: store

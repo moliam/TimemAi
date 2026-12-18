@@ -707,6 +707,8 @@ fn new_shell_session(
         ),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        // The shell keeps its explicit empty selection; it has no MCP panel.
+        mcp_selection_customized: true,
         state: StoredSessionState::Ready,
         last_turn_id: None,
         raw_chat_history_path: session_store

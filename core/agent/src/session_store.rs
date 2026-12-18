@@ -12,6 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const DEFAULT_HISTORY_PAGE_LIMIT: usize = 200;
 const MAX_SESSION_INDEX_RECORD_BYTES: usize = 1024 * 1024;
 
+/// Old stored files have no `mcp_selection_customized`; such Sessions never
+/// followed a MEM default and must not be rewritten by later default changes.
+fn legacy_session_owns_its_mcp_selection() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredSession {
     pub session_id: String,
@@ -44,6 +50,12 @@ pub struct StoredSession {
     pub env_overrides: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub mcp_server_ids: Vec<String>,
+    /// Set once the Session chooses its own MCP servers. Before that it follows
+    /// the MEM default. Absent in old files: those Sessions predate the default
+    /// layer and keep exactly what they had instead of inheriting retroactively,
+    /// so the field must not default to "follows the default" when deserializing.
+    #[serde(default = "legacy_session_owns_its_mcp_selection")]
+    pub mcp_selection_customized: bool,
     pub state: StoredSessionState,
     pub last_turn_id: Option<String>,
     pub raw_chat_history_path: String,
@@ -1935,6 +1947,7 @@ pub fn new_stored_session(
         env: BTreeMap::new(),
         env_overrides: Some(BTreeMap::new()),
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: false,
         state: StoredSessionState::Ready,
         last_turn_id: None,
         raw_chat_history_path: history_path.as_ref().display().to_string(),

@@ -1543,6 +1543,7 @@ fn corrupt_session_index_record_is_backed_up_while_valid_sessions_remain_usable(
         env: BTreeMap::new(),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: false,
         state: StoredSessionState::Ready,
         last_turn_id: None,
         raw_chat_history_path: memory_dir
@@ -3494,6 +3495,7 @@ fn mcp_definition_is_mem_scoped_and_session_enablement_is_isolated() {
         id: "demo".to_string(),
         name: "Demo MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: agent_core::mcp::McpTransportConfig::Stdio {
             command: "/bin/sh".to_string(),
             args: vec![
@@ -3568,6 +3570,7 @@ fn mcp_toggle_is_deferred_until_the_next_new_turn_boundary() {
             id: "deferred".to_string(),
             name: "Deferred".to_string(),
             enabled: true,
+            default_enabled: false,
             transport: agent_core::mcp::McpTransportConfig::Stdio {
                 command: "/bin/false".to_string(),
                 args: Vec::new(),
@@ -3612,6 +3615,7 @@ fn deleting_mcp_definition_removes_it_from_every_session() {
             id: "gone".to_string(),
             name: "Gone".to_string(),
             enabled: false,
+            default_enabled: false,
             transport: agent_core::mcp::McpTransportConfig::Stdio {
                 command: "/bin/false".to_string(),
                 args: Vec::new(),
@@ -3648,6 +3652,7 @@ fn mcp_snapshot_redacts_secrets_and_edit_preserves_unmodified_values() {
         id: "remote".to_string(),
         name: "Remote".to_string(),
         enabled: false,
+        default_enabled: false,
         transport: agent_core::mcp::McpTransportConfig::StreamableHttp {
             url: "https://example.invalid/mcp".to_string(),
             headers: BTreeMap::from([
@@ -3705,6 +3710,7 @@ fn legacy_sse_snapshot_redacts_sensitive_headers() {
             id: "legacy".to_string(),
             name: "Legacy SSE".to_string(),
             enabled: true,
+            default_enabled: false,
             transport: agent_core::mcp::McpTransportConfig::Sse {
                 url: "https://example.invalid/sse".to_string(),
                 headers: BTreeMap::from([
@@ -5083,9 +5089,9 @@ fn unnamed_sessions_use_the_next_available_untitled_number() {
 }
 
 #[test]
-fn new_session_does_not_inherit_mem_enabled_mcp_servers() {
+fn mcp_default_is_followed_by_new_sessions_and_only_by_them() {
     let mut state = routing_test_state();
-    let root = std::env::temp_dir().join(unique_web_id("timem_web_new_session_mcp"));
+    let root = std::env::temp_dir().join(unique_web_id("timem_web_mcp_default"));
     std::fs::create_dir_all(&root).unwrap();
     let data_dir = root.join("data");
     let mut template = (*state.template).clone();
@@ -5093,46 +5099,274 @@ fn new_session_does_not_inherit_mem_enabled_mcp_servers() {
     template.workspace_dirs = vec![root.clone()];
     template.data_dir = data_dir.clone();
     state.template = Arc::new(template);
-    set_test_mem(&state, data_dir, "new_session_mcp_mem");
+    set_test_mem(&state, data_dir, "mcp_default_mem");
     state.sessions.lock().unwrap().clear();
-    {
-        let mut mem = state.mem.lock().unwrap();
-        mem.mcp_configs.push(McpServerConfig {
-            id: "available".to_string(),
-            name: "Available MCP".to_string(),
-            enabled: true,
-            transport: agent_core::mcp::McpTransportConfig::Stdio {
-                command: "/bin/false".to_string(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-            },
-            request_timeout_ms: 10,
-        });
-        mem.mcp_store.save(&mem.mcp_configs).unwrap();
-    }
+    add_test_mcp(&state, "plain", "Plain", false);
+    add_test_mcp(&state, "preset", "Preset", true);
 
-    let session_id = create_session(
+    // A new Session starts from the MEM default: only the definition flagged default.
+    let follower = create_session(
         &state,
-        Some("No inherited MCP".to_string()),
+        Some("Follows default".to_string()),
         Some(root.display().to_string()),
         BTreeMap::new(),
     )
     .unwrap();
+    assert_eq!(mcp_ids(&state, &follower), ["preset"]);
+    assert!(
+        !state.sessions.lock().unwrap()[&follower].mcp_selection_customized,
+        "a new Session has not made its own choice"
+    );
 
-    let sessions = state.sessions.lock().unwrap();
-    let session = &sessions[&session_id];
-    assert!(session.mcp_server_ids.is_empty());
-    assert_eq!(session.mcp_config_revision, 0);
-    assert_eq!(session.applied_mcp_config_revision, 0);
-    drop(sessions);
+    // A Session that predates the default layer keeps exactly what it had.
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.insert(
+            "legacy".to_string(),
+            test_web_session("legacy", 9, "Legacy".to_string()),
+        );
+        assert!(sessions["legacy"].mcp_server_ids.is_empty());
+        assert!(sessions["legacy"].mcp_selection_customized);
+    }
 
-    let stored = current_session_store(&state)
+    // A cached connection must never hide the new default from the UI.
+    {
+        let mut mem = state.mem.lock().unwrap();
+        let cached = mcp_reports(&mem)
+            .into_iter()
+            .find(|r| r.config.id == "plain")
+            .unwrap();
+        mem.mcp_reports.insert("plain".into(), cached);
+    }
+    // Changing the default reaches only Sessions that still follow it.
+    let response = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::McpServerDefaultToggle {
+            server_id: "plain".to_string(),
+            default_enabled: true,
+        },
+    )
+    .unwrap();
+    let Some(WireEvent::McpDefaultsChanged { servers }) = response else {
+        panic!("expected defaults update");
+    };
+    assert!(servers
+        .iter()
+        .any(|r| r.config.id == "plain" && r.config.default_enabled));
+    assert_eq!(mcp_ids(&state, &follower), ["plain", "preset"]);
+    assert!(
+        mcp_ids(&state, "legacy").is_empty(),
+        "legacy stays untouched"
+    );
+    assert!(
+        mem_mcp_default(&state, "plain"),
+        "the flag is persisted in the MEM store"
+    );
+
+    let mut stale = state
+        .mem
+        .lock()
         .unwrap()
-        .load_session(&session_id)
+        .mcp_configs
+        .iter()
+        .find(|c| c.id == "plain")
         .unwrap()
-        .unwrap();
-    assert!(stored.mcp_server_ids.is_empty());
+        .clone();
+    stale.default_enabled = false;
+    upsert_mcp_server(&state, stale).unwrap();
+    assert!(
+        mem_mcp_default(&state, "plain"),
+        "a stale definition edit preserves the default"
+    );
+
+    // Opting out in the Session makes it independent, even when nothing is left.
+    let event = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::McpSessionToggle {
+            session_id: follower.clone(),
+            server_id: "preset".to_string(),
+            enabled: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        event,
+        Some(WireEvent::McpUpdated {
+            mcp_selection_customized: Some(true),
+            ..
+        })
+    ));
+    assert_eq!(mcp_ids(&state, &follower), ["plain"]);
+    assert!(
+        state.sessions.lock().unwrap()[&follower].mcp_selection_customized,
+        "the first own choice ends following"
+    );
+
+    // A later default change no longer reaches the independent Session.
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::McpServerDefaultToggle {
+            server_id: "preset".to_string(),
+            default_enabled: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        mcp_ids(&state, &follower),
+        ["plain"],
+        "independent Session is not rewritten"
+    );
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn mem_mcp_default(state: &AppState, id: &str) -> bool {
+    current_mem_state(state)
+        .unwrap()
+        .mcp_configs
+        .iter()
+        .find(|config| config.id == id)
+        .unwrap()
+        .default_enabled
+}
+
+#[test]
+fn mcp_group_share_adds_missing_servers_to_group_peers_only() {
+    let state = routing_test_state();
+    add_test_mcp(&state, "a", "A", false);
+    add_test_mcp(&state, "b", "B", false);
+    add_test_mcp(&state, "c", "C", false);
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let group = Some("g1".to_string());
+        sessions.get_mut("session_a").unwrap().group_id = group.clone();
+        sessions.get_mut("session_b").unwrap().group_id = group;
+        // The peer already uses "a"; the source has "a" and "b".
+        sessions.get_mut("session_a").unwrap().mcp_server_ids = vec!["a".into(), "b".into()];
+        sessions.get_mut("session_b").unwrap().mcp_server_ids = vec!["a".into(), "c".into()];
+        // A third Session in another group must stay untouched.
+        sessions.insert(
+            "elsewhere".to_string(),
+            test_web_session("elsewhere", 7, "Elsewhere".to_string()),
+        );
+    }
+    let mut events = state.events.subscribe();
+    let completion = execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: Some("share".into()),
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: ClientCommand::McpSessionShareGroup {
+                session_id: "session_a".into(),
+            },
+        },
+    );
+    assert!(matches!(completion.event,
+        Some(WireEvent::McpGroupShareResult {request_id, session_id, added: 1})
+        if request_id == "share" && session_id == "session_a"));
+    // Union, never a replacement: the peer keeps "c".
+    assert_eq!(mcp_ids(&state, "session_b"), ["a", "b", "c"]);
+    assert_eq!(
+        mcp_ids(&state, "session_a"),
+        ["a", "b"],
+        "the source is unchanged"
+    );
+    assert!(
+        mcp_ids(&state, "elsewhere").is_empty(),
+        "other groups are untouched"
+    );
+    assert!(
+        events.try_recv().is_ok(),
+        "the peer's clients are told to refresh"
+    );
+
+    // Sharing again changes nothing: the merge is idempotent.
+    let again = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("share-again"),
+        ClientCommand::McpSessionShareGroup {
+            session_id: "session_a".to_string(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        again,
+        WireEvent::McpGroupShareResult { added: 0, .. }
+    ));
+    assert!(
+        events.try_recv().is_err(),
+        "no private reports or redundant updates are broadcast"
+    );
+    assert_eq!(mcp_ids(&state, "session_b"), ["a", "b", "c"]);
+}
+
+#[test]
+fn mcp_group_share_without_a_group_or_servers_changes_nothing() {
+    let state = routing_test_state();
+    // Even a populated source must not share with another ungrouped Session.
+    add_test_mcp(&state, "a", "A", false);
+    enable_mcp_for_session(&state, "session_a", true, Some("a")).unwrap();
+    let reply = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("ungrouped"),
+        ClientCommand::McpSessionShareGroup {
+            session_id: "session_a".to_string(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        reply,
+        WireEvent::McpGroupShareResult { added: 0, .. }
+    ));
+    assert!(mcp_ids(&state, "session_b").is_empty());
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        for session in sessions.values_mut() {
+            session.group_id = Some("group".into());
+            session.mcp_selection_customized = false;
+        }
+    }
+    // Empty source, then identical selection: neither makes a follower independent.
+    for source in ["session_b", "session_a"] {
+        let reply = handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some("no-change"),
+            ClientCommand::McpSessionShareGroup {
+                session_id: source.into(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            reply,
+            Some(WireEvent::McpGroupShareResult { added: 0, .. })
+        ));
+        let mut sessions = state.sessions.lock().unwrap();
+        assert!(sessions.values().all(|s| !s.mcp_selection_customized));
+        sessions.get_mut("session_b").unwrap().mcp_server_ids = vec!["a".into()];
+    }
+    assert_eq!(
+        handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some("missing"),
+            ClientCommand::McpSessionShareGroup {
+                session_id: "missing".to_string()
+            }
+        )
+        .unwrap_err(),
+        "session_not_found"
+    );
 }
 
 #[test]
@@ -5883,6 +6117,7 @@ fn missing_workspace_session_restores_with_silent_fallback_without_losing_metada
             env: BTreeMap::new(),
             env_overrides: None,
             mcp_server_ids: Vec::new(),
+            mcp_selection_customized: false,
             state: StoredSessionState::Ready,
             last_turn_id: Some("turn_before_workspace_removal".to_string()),
             raw_chat_history_path: history_path.display().to_string(),
@@ -6484,6 +6719,7 @@ fn session_create_and_restore_defer_unavailable_mcp_discovery_until_send() {
             id: "blocking-on-connect".to_string(),
             name: "Blocking on connect".to_string(),
             enabled: true,
+            default_enabled: false,
             transport: agent_core::mcp::McpTransportConfig::Stdio {
                 command: "/bin/sh".to_string(),
                 args: vec![
@@ -8264,6 +8500,7 @@ fn corrupt_snapshot_degrades_to_history_only_restore_without_blocking_session() 
             env: BTreeMap::new(),
             env_overrides: None,
             mcp_server_ids: Vec::new(),
+            mcp_selection_customized: false,
             state: StoredSessionState::Ready,
             last_turn_id: Some("turn_before_corruption".to_string()),
             raw_chat_history_path: history_path.display().to_string(),
@@ -10139,6 +10376,30 @@ fn session_turns_load_delivers_turns_directly_with_or_without_command_id() {
     assert_eq!(turns.len(), 2);
 }
 
+/// Register an MCP definition in the test MEM without touching the network.
+fn add_test_mcp(state: &AppState, id: &str, name: &str, default_enabled: bool) {
+    let mut mem = state.mem.lock().unwrap();
+    mem.mcp_configs.push(McpServerConfig {
+        id: id.to_string(),
+        name: name.to_string(),
+        enabled: true,
+        default_enabled,
+        transport: agent_core::mcp::McpTransportConfig::Stdio {
+            command: "/bin/false".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        },
+        request_timeout_ms: 10,
+    });
+    mem.mcp_store.save(&mem.mcp_configs).unwrap();
+}
+
+fn mcp_ids(state: &AppState, session_id: &str) -> Vec<String> {
+    state.sessions.lock().unwrap()[session_id]
+        .mcp_server_ids
+        .clone()
+}
+
 fn set_test_mem(state: &AppState, data_dir: PathBuf, space: &str) {
     *state.mem.lock().unwrap() = WebMemState::new(data_dir, space.to_string()).unwrap();
 }
@@ -10169,6 +10430,7 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
         max_llm_input_tokens: 10_000,
         tools: Vec::new(),
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: true,
         mcp_config_revision: 0,
         applied_mcp_config_revision: 0,
         runtime_profile: test_runtime_profile(),

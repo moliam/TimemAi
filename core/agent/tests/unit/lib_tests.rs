@@ -2915,6 +2915,7 @@ fn test_mcp_server() -> mcp::McpServerConfig {
         id: "filesystem".to_string(),
         name: "Filesystem MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: mcp::McpTransportConfig::default(),
         request_timeout_ms: 1_000,
     }
