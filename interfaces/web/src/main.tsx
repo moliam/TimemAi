@@ -4819,20 +4819,6 @@ function TimemApp() {
           <div
             className={`session-management-actions ${sessionDeleteMode ? "deleting" : ""}`}
           >
-            <div className="session-create-actions">
-              <button
-                type="button"
-                className="new-session-group"
-                title={t(byTime ? "newSession.title" : "sessions.newGroup")}
-                aria-label={t(byTime ? "newSession.title" : "sessions.newGroup")}
-                disabled={runtimeLocked || sessionDeleteMode}
-                onClick={(event) => byTime
-                  ? openNewSessionDialog(event.currentTarget, null)
-                  : setSessionGroupEditor({ name: "" })}
-              >
-                {byTime ? <Plus size={16} /> : <FolderPlus size={15} />}
-              </button>
-            </div>
             <button
               type="button"
               className="session-view-switch"
@@ -4847,6 +4833,20 @@ function TimemApp() {
                 <Clock3 size={14} />
               </span>
             </button>
+            <div className="session-create-actions">
+              <button
+                type="button"
+                className="new-session-group"
+                title={t(byTime ? "newSession.title" : "sessions.newGroup")}
+                aria-label={t(byTime ? "newSession.title" : "sessions.newGroup")}
+                disabled={runtimeLocked || sessionDeleteMode}
+                onClick={(event) => byTime
+                  ? openNewSessionDialog(event.currentTarget, null)
+                  : setSessionGroupEditor({ name: "" })}
+              >
+                {byTime ? <Plus size={16} /> : <FolderPlus size={15} />}
+              </button>
+            </div>
             <div className="session-delete-actions">
               {sessionDeleteMode && (
                 <button

@@ -2756,15 +2756,15 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
 
 /* Session organization */
 .session-management-actions {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  display: flex;
+  gap: 6px;
   align-items: center;
   flex: none;
   padding: 1px 2px;
 }
 .session-create-actions,
 .session-delete-actions { display: flex; align-items: center; gap: 4px; }
-.session-delete-actions { justify-self: end; }
+.session-view-switch { margin-inline-end: auto; }
 .session-management-actions :where(button) {
   width: 26px;
   height: 26px;

@@ -701,25 +701,33 @@ try {
     await click(".session-modal .secondary");
     const switchButton = `document.querySelector('button.session-view-switch')`;
     assert.equal(await evaluate(`document.querySelectorAll('.session-management-actions button').length`), 3,
-      "create, a single view switch, delete");
+      "a single view switch, create, delete");
     assert.match(await evaluate(`${switchButton}.ariaLabel`), /切换到时序视图.*当前.*分组视图/);
+    // Native tab order must follow the visible layout in both views, even
+    // when delete mode adds a cancel button to the right-hand cluster.
+    const fits = `(() => {
+      const bar = document.querySelector('.session-management-actions');
+      const bounds = bar.getBoundingClientRect();
+      const controls = [...bar.querySelectorAll('button')];
+      const buttons = controls.map(button => button.getBoundingClientRect());
+      const [view, create] = buttons;
+      const remove = buttons.at(-1);
+      const min = matchMedia('(pointer: coarse), (max-width: 720px)').matches ? 32 : 24;
+      return bar.scrollWidth <= bar.clientWidth && controls[0] === ${switchButton} &&
+        controls[1].matches('.new-session-group') && controls.at(-1).matches('.session-delete-manage') &&
+        view.left - bounds.left < view.width / 2 && bounds.right - remove.right < remove.width / 2 &&
+        create.left - view.right > buttons[2].left - create.right &&
+        buttons.every((r,i) => r.width >= min && r.height >= min && (!i || r.left >= buttons[i-1].right));
+    })()`;
+    assert.equal(await evaluate(`document.querySelector('.sidebar').offsetWidth`), 180);
+    assert.ok(await evaluate(fits), "grouped toolbar: switch left, create and delete right");
     await click(".session-view-switch");
     await check(`${names} === 'Recent,Peer,Older' && !!window.nextWindow`, "timeline order or refresh missing");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.session-day'), n => n.textContent)`), ["今天", "昨天"]);
     assert.equal(await evaluate(`document.querySelectorAll('.session-row[aria-roledescription], .session-group-heading').length`), 0);
     assert.match(await evaluate(`${switchButton}.ariaLabel`), /切换到分组视图.*当前.*时序视图/);
     await check(`JSON.parse(localStorage.getItem('timem.sidebar-layout.v1')).sessionView === 'timeline'`, "view not saved");
-    const fits = `(() => {
-      const bar = document.querySelector('.session-management-actions');
-      const buttons = Array.from(bar.querySelectorAll('button'), e => e.getBoundingClientRect());
-      const center = r => r.left + r.width / 2;
-      const min = matchMedia('(pointer: coarse), (max-width: 720px)').matches ? 32 : 24;
-      return bar.scrollWidth <= bar.clientWidth &&
-        Math.abs(center(${switchButton}.getBoundingClientRect()) - center(bar.getBoundingClientRect())) <= 1 &&
-        buttons.every((r,i) => r.width >= min && r.height >= min && (!i || r.left >= buttons[i-1].right));
-    })()`;
-    assert.equal(await evaluate(`document.querySelector('.sidebar').offsetWidth`), 180);
-    assert.ok(await evaluate(fits), "toolbar overflow");
+    assert.ok(await evaluate(fits), "timeline toolbar: switch left, create and delete right");
     const viewColors = await evaluate(`(() => {
       const root = document.documentElement;
       const before = root.dataset.theme;

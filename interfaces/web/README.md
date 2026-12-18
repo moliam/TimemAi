@@ -22,8 +22,9 @@ The browser does not own model calls, prompt parsing, memory, tools, command
 approval policy, Session scheduling, or Turn lifecycle. It does not persist a
 command outbox or replay business commands after refresh.
 
-The folded-corner button shows the current view (folder or clock). Click it
-or press Enter or Space to switch. Reduced motion skips the flip. The sidebar
+The folded-corner button on the left shows the current view (folder or clock).
+Click it or press Enter or Space to switch. Reduced motion skips the flip.
+Create and delete stay together on the right, with delete last. The sidebar
 remembers the last view on this browser. **Grouped** (default)
 keeps the manual order of groups and their Sessions. **Timeline** shows all
 Sessions, including those in collapsed groups, by recent activity with local
