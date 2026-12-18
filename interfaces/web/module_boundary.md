@@ -175,8 +175,10 @@ contract. An in-progress context-compression notice is one concise status line
 title and detail; completed notices retain their compression metrics.
 Built-in system-tool banners (`src/tool_banner.tsx`, identity in
 `builtInToolBanner`): timer, memo, mailbox, memmgr, context_compress, self_tool
-and task_finished actions render a colored logo tile (the project's blue
-identity for timers, hue per family) plus a localized headline that never embeds
+and task_finished actions render a muted logo tile (a dark low-saturation well in
+dark mode and a pale tint in light mode, with the icon carrying a desaturated
+family hue that follows the page's teal-ink palette rather than saturated
+accents) plus a localized headline that never embeds
 argument values; only a short label such as a timer name or mail recipient may
 follow. The banner is the disclosure target: expanding it shows the structured
 human summary and the complete redacted `tool_input` as JSON. Banner rows are
