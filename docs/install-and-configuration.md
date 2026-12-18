@@ -708,8 +708,9 @@ Web:
   long local action still holds the turn, Timem interrupts that local action and sends a
   state-aware follow-up containing current running work plus the supplement instead of
   waiting for the action to finish.
-- The folder and clock buttons switch the Session sidebar between **Grouped**
-  (default) and **Timeline**. The browser remembers the choice. Timeline shows
+- The folded icon in the Session sidebar shows the current view: a folder for
+  **Grouped** (default) or a clock for **Timeline**. Click it to switch views.
+  The browser remembers the choice. Timeline shows
   recent activity first and refreshes every 45 minutes, keeping the order of
   Sessions in the same interval. Viewing a Session does not count as activity.
 - In Grouped, create, rename, collapse or reorder groups, reorder Sessions

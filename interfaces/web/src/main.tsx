@@ -138,7 +138,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Appearance, applyAppearance, loadAppearance } from "./appearance";
-import { getLocale, setLocale, t, useLocale, useT } from "./i18n";
+import { getLocale, setLocale, t, useT } from "./i18n";
 import {
   createTurnHistoryHydrationQueue,
   enqueueTurnHistoryHydration,
@@ -4449,8 +4449,8 @@ function TimemApp() {
       sessionListRef.current.scrollTop = sessionViewOffsets.current[sidebarLayout.sessionView];
     }
   }, [sidebarLayout.sessionView, server?.mem.space_dir]);
-  const selectSessionView = (sessionView: SessionView) => {
-    if (sidebarLayout.sessionView === sessionView) return;
+  const toggleSessionView = () => {
+    const sessionView = byTime ? "grouped" : "timeline";
     sessionViewOffsets.current[sidebarLayout.sessionView] = sessionListRef.current?.scrollTop ?? 0;
     setSessionGroupDeleteConfirmId("");
     setSidebarLayout((current) => ({ ...current, sessionView }));
@@ -4830,31 +4830,23 @@ function TimemApp() {
                   ? openNewSessionDialog(event.currentTarget, null)
                   : setSessionGroupEditor({ name: "" })}
               >
-                {byTime ? <Plus size={17} /> : <FolderPlus size={16} />}
+                {byTime ? <Plus size={16} /> : <FolderPlus size={15} />}
               </button>
             </div>
-            <div className="session-view-switch" role="group" aria-label={t("sessions.view")}>
-              <button
-                type="button"
-                title={t("sessions.groupedView")}
-                aria-label={t("sessions.groupedView")}
-                aria-pressed={!byTime}
-                disabled={sessionDeleteMode || !!sessionGroupEditor}
-                onClick={() => selectSessionView("grouped")}
-              >
-                <Folder size={15} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                title={t("sessions.timelineHint")}
-                aria-label={t("sessions.timelineView")}
-                aria-pressed={byTime}
-                disabled={sessionDeleteMode || !!sessionGroupEditor}
-                onClick={() => selectSessionView("timeline")}
-              >
-                <Clock3 size={15} aria-hidden="true" />
-              </button>
-            </div>
+            <button
+              type="button"
+              className="session-view-switch"
+              data-view={sidebarLayout.sessionView}
+              title={t(byTime ? "sessions.groupedHint" : "sessions.timelineHint")}
+              aria-label={t(byTime ? "sessions.switchToGrouped" : "sessions.switchToTimeline")}
+              disabled={sessionDeleteMode || !!sessionGroupEditor}
+              onClick={toggleSessionView}
+            >
+              <span className="session-view-icon" aria-hidden="true">
+                <Folder size={14} />
+                <Clock3 size={14} />
+              </span>
+            </button>
             <div className="session-delete-actions">
               {sessionDeleteMode && (
                 <button
@@ -4902,7 +4894,7 @@ function TimemApp() {
                 {sessionDeleteMode ? (
                   <Check size={15} strokeWidth={2.25} />
                 ) : (
-                  <Trash2 size={15} />
+                  <Trash2 size={14} />
                 )}
               </button>
             </div>
@@ -23186,7 +23178,6 @@ const GLOBAL_TITLE_TIP_MARGIN = 8;
 const GLOBAL_TITLE_TIP_GAP = 8;
 
 function GlobalTitleTip() {
-  const locale = useLocale();
   const [tip, setTip] = useState<{ text: string; rect: DOMRect } | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const activeRef = useRef<{ el: Element; title: string } | null>(null);
@@ -23222,12 +23213,19 @@ function GlobalTitleTip() {
     setTip({ text: title, rect: el.getBoundingClientRect() });
   }, []);
 
-  // React writes the translated title back to the focused/hovered element.
-  // Borrow the new value before paint, including for keyboard-only users.
+  // A toggle or locale change can replace the borrowed title while the
+  // pointer and keyboard focus stay still. Watch only the active control.
   useLayoutEffect(() => {
     const active = activeRef.current;
-    if (active?.el.isConnected && active.el.hasAttribute("title")) activate(active.el);
-  }, [locale, activate]);
+    if (!active) return;
+    const observer = new MutationObserver(() => {
+      if (activeRef.current === active && active.el.isConnected && active.el.hasAttribute("title")) {
+        activate(active.el);
+      }
+    });
+    observer.observe(active.el, { attributes: true, attributeFilter: ["title"] });
+    return () => observer.disconnect();
+  }, [tip, activate]);
 
   useEffect(() => {
     const titleHolder = (node: EventTarget | null): Element | null =>

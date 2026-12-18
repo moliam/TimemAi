@@ -699,23 +699,31 @@ try {
     await selectGroup("");
     await check(`document.querySelector('${group}').value === ''`, "cannot override group with Unsorted");
     await click(".session-modal .secondary");
-    await click(".session-view-switch button:last-child");
+    const switchButton = `document.querySelector('button.session-view-switch')`;
+    assert.equal(await evaluate(`document.querySelectorAll('.session-management-actions button').length`), 3,
+      "create, a single view switch, delete");
+    assert.match(await evaluate(`${switchButton}.ariaLabel`), /切换到时序视图.*当前.*分组视图/);
+    await click(".session-view-switch");
     await check(`${names} === 'Recent,Peer,Older' && !!window.nextWindow`, "timeline order or refresh missing");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.session-day'), n => n.textContent)`), ["今天", "昨天"]);
     assert.equal(await evaluate(`document.querySelectorAll('.session-row[aria-roledescription], .session-group-heading').length`), 0);
-    assert.equal(await evaluate(`document.querySelector('.session-view-switch button[aria-pressed=true]').ariaLabel`), "时序视图");
+    assert.match(await evaluate(`${switchButton}.ariaLabel`), /切换到分组视图.*当前.*时序视图/);
     await check(`JSON.parse(localStorage.getItem('timem.sidebar-layout.v1')).sessionView === 'timeline'`, "view not saved");
     const fits = `(() => {
       const bar = document.querySelector('.session-management-actions');
       const buttons = Array.from(bar.querySelectorAll('button'), e => e.getBoundingClientRect());
-      return bar.scrollWidth <= bar.clientWidth && buttons.every((r,i) => r.width >= 24 && r.height >= 24 && (!i || r.left >= buttons[i-1].right));
+      const center = r => r.left + r.width / 2;
+      const min = matchMedia('(pointer: coarse), (max-width: 720px)').matches ? 32 : 24;
+      return bar.scrollWidth <= bar.clientWidth &&
+        Math.abs(center(${switchButton}.getBoundingClientRect()) - center(bar.getBoundingClientRect())) <= 1 &&
+        buttons.every((r,i) => r.width >= min && r.height >= min && (!i || r.left >= buttons[i-1].right));
     })()`;
     assert.equal(await evaluate(`document.querySelector('.sidebar').offsetWidth`), 180);
     assert.ok(await evaluate(fits), "toolbar overflow");
     const viewColors = await evaluate(`(() => {
       const root = document.documentElement;
       const before = root.dataset.theme;
-      const selected = document.querySelector('.session-view-switch button[aria-pressed=true]');
+      const selected = ${switchButton}.firstElementChild;
       selected.style.transition = 'none';
       const samples = ['dark', 'light'].map(mode => {
         root.dataset.theme = mode;
@@ -734,6 +742,7 @@ try {
     await click(".session-delete-manage");
     await check(`!!document.querySelector('.session-delete-cancel')`, "missing delete cancel");
     assert.ok(await evaluate(fits), "toolbar overflow while deleting");
+    assert.ok(await evaluate(`${switchButton}.disabled`), "view switch must not disrupt delete selection");
     await click(".session-delete-cancel");
     await evaluate(`document.querySelectorAll('.session-row .session')[2].click()`);
     await check(`document.querySelector('.session-row.active .session-name').textContent === 'Older'`, "selection changed");
@@ -742,7 +751,7 @@ try {
     await check(`${names} === 'Recent,Peer,Live'`, "live data stale or list shuffled mid-window");
     await evaluate(`window.clock += 45 * 60_000; window.nextWindow()`);
     await check(`${names} === 'Live,Recent,Peer'`, "new activity not promoted at the boundary");
-    await click(".session-view-switch button:first-child");
+    await click(".session-view-switch");
     await check(`${names} === 'Peer'`, "view switch lost collapsed state");
     await click(".session-group-toggle");
     await check(`${names} === 'Live,Recent,Peer'`, "manual order lost");
@@ -753,12 +762,12 @@ try {
     const scroll = `document.querySelector('.session-list').scrollTop`;
     await evaluate(`${scroll} = 260`);
     await check(`${scroll} === 260`, "group list not scrollable");
-    await click(".session-view-switch button:last-child");
+    await click(".session-view-switch");
     await check(`${scroll} === 0`, "timeline should open at recent activity");
     await evaluate(`${scroll} = 112`);
-    await click(".session-view-switch button:first-child");
+    await click(".session-view-switch");
     await check(`${scroll} === 260`, "grouped offset lost");
-    await click(".session-view-switch button:last-child");
+    await click(".session-view-switch");
     await check(`${scroll} === 112`, "timeline offset lost");
     await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await click(".mobile-session-button");

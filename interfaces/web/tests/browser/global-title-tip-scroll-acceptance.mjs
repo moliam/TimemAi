@@ -378,6 +378,28 @@ async function main() {
       await waitFor(async () => expected.test((await tip(browser))?.text ?? ""), `localized tip for ${selector}`);
     };
     await hover(".new-session-group", /新建会话分组/);
+    // The button stays mounted and focused as it flips. Without moving the
+    // pointer, the tooltip must name the next action, not the one just taken.
+    const view = ".session-view-switch";
+    await hover(view, /切换到时序视图.*45/);
+    const point = await centerOf(browser, view);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await browser.call("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+    }
+    await waitFor(async () => (await tip(browser))?.text === "切换到分组视图", "tip follows the switch under a stationary pointer");
+    await switchLanguage("en");
+    await waitFor(async () => (await tip(browser))?.text === "Switch to grouped view", "localized next view");
+    assert(await browser.evaluate(`document.activeElement.matches('${view}') && document.activeElement.ariaLabel.includes('timeline')`),
+      "switch keeps keyboard focus and names the current view");
+    await browser.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    for (const type of ["keyDown", "keyUp"]) {
+      await browser.call("Input.dispatchKeyEvent", { type, key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+    }
+    await waitFor(async () => (await tip(browser))?.text.startsWith("Switch to timeline view"), "keyboard toggles the same control");
+    assert(await browser.evaluate(`document.querySelector('${view}').getAnimations({ subtree: true }).length === 0`),
+      "reduced motion changes view without animation");
+    await browser.call("Emulation.setEmulatedMedia", { features: [] });
+    await switchLanguage("zh");
     await hover(".session-group-new", /未分组.*新建会话/);
     await hover(".session-name", /^Scroll tip acceptance$/);
     await hover(".session-rename-button", /重命名.*Scroll tip acceptance/);
