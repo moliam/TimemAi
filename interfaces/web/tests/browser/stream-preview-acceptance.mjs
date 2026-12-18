@@ -1755,6 +1755,15 @@ async function main() {
       assert(await browser.evaluate(`document.querySelectorAll('.file-edit-section').length === 2 && document.querySelectorAll('.file-edit-index').length === 2`), "multi-file panel must number its sections");
       // 用户反馈：工作过程中展开文件修改展示框（默认开）——工具行已折叠，diff 仍打开。
       assert(await browser.evaluate(`document.querySelectorAll('.file-edit-diff').length === 2`), "diff sections must stay expanded while the turn is working");
+      for (const theme of ["dark", "light"]) {
+        assert(await browser.evaluate(`(() => {
+          document.documentElement.dataset.theme = "${theme}";
+          const range = getComputedStyle(document.querySelector('.file-edit-row-hunk'));
+          const meta = getComputedStyle(document.querySelector('.file-edit-row-meta'));
+          return range.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+            range.color === meta.color && range.fontWeight === meta.fontWeight;
+        })()`), `${theme}: diff ranges should look like plain file metadata without a highlight`);
+      }
       await browser.evaluate(`localStorage.setItem("timem-web-file-edits-during-work-v1", "false")`);
       await browser.call("Page.reload", {ignoreCache: true});
       await waitFor(() => browser.evaluate(`document.querySelectorAll('.file-edit-section').length === 2`), "diff sections missing after switching the setting off");
