@@ -985,7 +985,7 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 - `self_tool` 的 `cwd + new_path` 用切换工作目录图标、动作标题和一行小字「切换目录到 …」；只读查询显示查看的对象。目标是请求参数，不更新实际目录。`restored_directory_banner_keeps_only_bounded_self_tool_inputs` 验证预览只保留有界类型和路径；`tool_presentation.test.tsx` 覆盖中英文、敏感信息与非法参数回退。未命名定时器、记忆操作与邮箱等使用任务或作用范围作为摘要，不把邮件正文、SQL、压缩检查点提升到标题行。
 
-- `tool-presentation-e2e.mjs` 随浏览器套件验证普通与流式两种布局、亮暗主题、宽屏/窄屏：同色图标、粗体类别、小号常规正文、备忘单行、搜索词、展开查看大小与参数。普通工具仍显示大小与耗时。`view_model.test.ts` 保护独立备忘、强制删除和阻止结束通知。
+- `tool-presentation-e2e.mjs` 随浏览器套件验证普通与流式两种布局、亮暗主题、宽屏/窄屏：同色图标、粗体类别、小号常规正文、备忘单行、搜索词、展开查看大小与参数。普通工具仍显示大小与耗时。逐行测量内置工具、普通命令和含全宽 diff 卡片的混合组，耗时右缘误差小于 1px，展开命令时不漂移。行尾无常驻眼睛，点击、Enter 或空格可展开查看结果；覆盖无入参结果、复制及收起后重开。`view_model.test.ts` 保护独立备忘、强制删除和阻止结束通知。
 - `skills-product.mjs` 分别暂停批量应用的发送与报告回传，检查等待文案、不重发、只认私有报告；Host 锁序回归通过两个反序到达的票号验证后来的请求不会持锁等待前一个请求。
 
 - `readfile` 调用在普通工作详情和流式工具行统一显示 Lucide `FileText`、可截断目录、文件名和按真实选择器生成的行/字节/匹配范围；示例显示为 `applications/timem/tests/unit/web_host_tests.rs · 15190–15244 行`。`tail_out` 和编码可作为附加摘要；历史事件中的 `max_bytes` 仅做合法性校验并从主摘要省略，完整脱敏参数仍保留在展开详情中。非法、未知字段或第三方同名工具回退到原脱敏参数，不伪造成功语义。
@@ -1227,7 +1227,7 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 ## 2026-11 工具结果预览框（仅观察瞬时窗口）+ diff 卡片简化 + 悬浮工具计数徽章
 
-- 工具结果预览框：非 edit 类工具的自身 result 现在以只读预览框展示（默认仅尾 16 行、4KiB 硬上限，前导 `…` 行标记被省略内容）。运行中任务通过新的 `core.action` "output" 事件实时更新 tail（最小间隔 3s、文本变化才发、单 action 硬上限 240 条、不写入 chat history）；finish 事件携带最终 tail（`tool_output_preview`）并照常入历史。视觉与文件编辑卡明确区分：虚线边框 + 眼睛徽章 + 呼吸点（运行中）+ 等宽暗底只读文本；结束自动收起，徽章按钮可再次展开；文本允许复制，渲染前逐行敏感信息脱敏。流式工具行与归档帧工具行两处挂载，turn 归档后预览入口不消失。运行中输出事件在 shell 折叠 UI 中被忽略（`stream_ui.rs`），不污染工具折叠状态。
+- 工具结果预览框：非 edit 类工具的自身 result 现在以只读预览框展示（默认仅尾 16 行、4KiB 硬上限，前导 `…` 行标记被省略内容）。运行中任务通过新的 `core.action` "output" 事件实时更新 tail（最小间隔 3s、文本变化才发、单 action 硬上限 240 条、不写入 chat history）；finish 事件携带最终 tail（`tool_output_preview`）并照常入历史。视觉与文件编辑卡明确区分：无框色块、运行中呼吸点和等宽只读文本；整行展开查看结果；文本允许复制，渲染前逐行敏感信息脱敏。流式工具行与归档帧工具行两处挂载，turn 归档后预览入口不消失。运行中输出事件在 shell 折叠 UI 中被忽略（`stream_ui.rs`），不污染工具折叠状态。
 - Core 侧：`emit_action_finish_topic` 附带 `tool_output_preview`（`tool_output_preview_text`：stdout+stderr 依序合并、content 回退、`retain_tail_preview` 有界化）；`ActionRuntime::report_running_output` 新 trait 钩子 + `RunningOutputBridge`（registry 本地 shell 执行处包装，负责 action 身份、节流与上限）；前台等待循环与轮询循环在暖机（3s）后提供有界快照，runtime 返回 false 即停止快照。
 - diff 卡片简化：文件名列表不再渲染为每文件一个框（纯文本行、op 徽章改纯色文字）；仅展开的 diff 正文保留内层框；面板顶部栏新增所有文件合计的 `+N −M` 与文件数；turn 总结框内的面板不再双重描边。
 - 悬浮工具计数徽章：流式视图折叠态的 `+ tools xN` 徽章不再占独立行——悬浮于最近文本行尾（右缘、上移一个自身高度），按钮保持可点击；展开态恢复常规行布局。
@@ -1239,11 +1239,11 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 命令预览（2026-11-25 修订，用户反馈）：工具行折叠时 head 只显示命令首行，多行时追加 `…` 提示；展开后命令体始终渲染完整命令，超过 200px 在框内滚动，不再截断为 5 行或单行。`commandHasMoreLines` 与 `toolInvocationPreview` 同源判定首行之外是否还有内容；移除 `commandPreviewText`/`COMMAND_PREVIEW_MAX_LINES` 与底部渐隐。
 - diff 卡片序号：面板内每个文件段头部按 1-based 顺序标注 `1.` `2.`（等宽数字、弱化色，排在 op 徽章前）。
 - diff 框与文本同宽（用户反馈）：内层 diff 独立框（border+圆角+底色）取消，diff 行直接铺满外层卡片；卡片本身与文本列同宽，turn 总结框内不再双重描边。滚动（横向滚动、max-height 420px）行为保留在 `.file-edit-diff` 容器。
-- 结果预览修订（用户反馈）：预览不再以小按钮呈现——运行中与未收纳行自动展开常驻，随流式快照持续刷新 tail（aria-live + 呼吸点）；移除「结果预览」标题标签，内容优先（仅保留呼吸点与复制/收起）；被收纳或手动收起后，重开徽章不再单独占行，内联在工具行头部行尾（图标按钮，aria-label 保留）；外框由虚线框改为无框色块；文案「结果预览」统一改为「结果」（zh/en 同步）。
+- 结果预览修订：自动预览默认关闭。开启时，组尾的运行中或未收纳工具随快照刷新 tail（aria-live + 呼吸点），文件修改优先显示 diff。结果随手动展开工具行显示，不在行尾另设按钮。`stream-preview-acceptance.mjs` 验证开关、手动重开、收纳、diff 优先级与切回差异视图；`stream-preview-product.mjs` 验证真实 Host 的失败原因可从工具行读取。
 - 修复 9b38b593 设置重组回归：思维链显示偏好默认值被改为关（`=== "1"`），违反先前交付的「显示思维链默认开」与验收契约——恢复 `!== "0"`（显式 "0" 才关闭）。验收脚本同步适配新设置分组：显示思维链开关与「即时显示回答」（归档子设置）位于「聊天界面」面板、系统资源管控位于「管控」面板；同名 `system-thinking-chain` / `system-feature-card` 多实例按可见性与文案锚定，不再用首个匹配。
 - 验收稳定性加固：stop-ui 在首个 evaluate 前等待应用外壳与初始 WS 连接（about:blank 无 localStorage 会抛 SecurityError）；classic 模式 pin 的 reload 使连接基线确定为 2，后续断线守护断言以该基线比较；Page.reload 后等待 composer 再输入。resource-caps 导航改为「管控 / Governance」。
 - 悬浮徽章验收改为真实几何契约：量按钮整体（非内部 + 号芯片），断言按钮右缘贴组右、视觉底缘=锚线上移一个自身高度（translateY(-100%)）、折叠组零占位、完全位于运行行上方。旧「与运行行同行左对齐」断言对应已废弃的行内布局。
-- 测试看护：web 单测 1029 过（新增/更新：命令 5 行截断与收纳单行契约、head `…` hint、diff 序号标注与样式、diff 无框无虚线契约、预览自动展开 `previewVisible`/无标签/行内图标徽章、i18n「结果」同步）；真 Chrome `test:browser` 11 个脚本全绿（acceptance 跑两次：默认与 CPU bench/perf guard）；tsc 过；dist 已重建提交。
+- 测试看护：web 单测 1029 过（新增/更新：命令 5 行截断与收纳单行契约、head `…` hint、diff 序号标注与样式、diff 无框无虚线契约、预览自动展开 `previewVisible`/无标签、i18n「结果」同步）；真 Chrome `test:browser` 11 个脚本全绿（acceptance 跑两次：默认与 CPU bench/perf guard）；tsc 过；dist 已重建提交。
 
 ## 2026-11-23 GLM-5.4 模板（官方模型页未发布期）纳入内置目录
 

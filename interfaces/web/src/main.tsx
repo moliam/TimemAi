@@ -14999,7 +14999,7 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
         inert={hidden}>
         {/* 一次性收缩：行一旦被收纳（完成且 handoff/superseded），命令预览永久单行 */}
         {/* 用户反馈：多条命令的结果框同时展开再一起收起，是收拢幅度和跳动的大头。
-            只让最下面一条自动展开结果预览；上面几条保留行尾眼睛徽章可手动展开。 */}
+            只让最下面一条自动预览；其余结果随工具行手动展开。 */}
         <div><StreamToolRow activity={activity} previewLead={index === activities.length - 1} absorbed={!isToolActivityRunning(activity.tool_status || TOOL_STATUS_RUNNING) && (superseded || handoffIds.has(activity.id))} /></div>
       </div>;
     })}
@@ -15086,17 +15086,13 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
   const hasEdits = !!activity.edits?.length;
   const [expanded, setExpanded] = useState(() => hasEdits);
   const [manuallyToggled, setManuallyToggled] = useState(false);
-  // 用户反馈：结果预览自动展开显示（运行中/未收纳常驻 tail，持续刷新）；不展示
-  // 「结果预览」标签；被收纳或手动收起后仅在工具行尾保留图标徽章可再展开。
+  // 手动展开工具行同时查看结果。只允许组尾自动预览，收纳动画结束再撤掉；
+  // 选中文字临时撑开折叠区、自动展示 diff 都不是用户请求查看输出。
   const resultPreview = activity.result_preview;
-  const [previewReopened, setPreviewReopened] = useState(false);
-  const [previewDismissed, setPreviewDismissed] = useState(false);
-  // 用户反馈：带文件修改证据的命令优先显示 diff 框，不再默认展开结果预览；
-  // 预览只在用户主动点行尾眼睛徽章后出现。
-  // 只有组里最下面那条命令自动展开结果预览（previewLead）；其余行默认收起，
-  // 避免多条结果框同时占据高度、再一起收起时的整页跳动。
   const previewDuringWork = useToolPreviewDuringWork();
-  const previewVisible = !!resultPreview && !previewDismissed && (previewReopened || (previewDuringWork && previewLead && !hasEdits && (running || !settledAbsorbed)));
+  const previewVisible = !!resultPreview && (manuallyToggled
+    ? expanded
+    : previewDuringWork && previewLead && !hasEdits && (running || !settledAbsorbed));
   const rowRef = useRef<HTMLDivElement>(null);
   const [interactionHeld, setInteractionHeld] = useState(false);
   useEffect(() => {
@@ -15116,7 +15112,9 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
   const open = expanded || interactionHeld;
   const editsAutoOpen = hasEdits && !manuallyToggled;
   const { size, detailSize } = toolResultSizes(activity);
-  const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length || !!activity.tool_input || !!detailSize;
+  const hasDetail = !!code || !!detail || !!activity.edits?.length || !!activity.tool_input || !!detailSize;
+  const hasExpandableDetail = hasDetail || !!resultPreview;
+  const outputOpen = hasDetail ? open : previewVisible;
   // 用户反馈：选中 diff / 输出里的文字时，不要顺带展开命令（会导致页面跳动）。
   const { onPointerDown: trackSelectionGesture, ignoreToggle } = useSelectionGestureGuard();
   const toggle = (event?: { clientX: number; clientY: number }) => {
@@ -15129,7 +15127,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
       return;
     }
     setManuallyToggled(true);
-    setExpanded(current => !current);
+    setExpanded(!outputOpen);
   };
   const revealDiffOnly = () => {
     // Back to the diff-only auto state while the fold stays open: used by the
@@ -15142,8 +15140,8 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
     <div ref={rowRef} className={`stream-tool-row${running ? " running" : ""}`}>
       <div className={`stream-tool-head${hasExpandableDetail ? " stream-tool-toggle" : ""}`}
         role={hasExpandableDetail ? "button" : undefined} tabIndex={hasExpandableDetail ? 0 : undefined}
-        aria-expanded={hasExpandableDetail ? open : undefined}
-        aria-label={hasExpandableDetail ? (open ? t("tools.collapseOutput") : t("tools.expandOutput")) : undefined}
+        aria-expanded={hasExpandableDetail ? outputOpen : undefined}
+        aria-label={hasExpandableDetail ? (outputOpen && !editsAutoOpen ? t("tools.collapseOutput") : t("tools.expandOutput")) : undefined}
         onPointerDown={hasExpandableDetail ? trackSelectionGesture : undefined}
         onClick={hasExpandableDetail ? event => toggle(event) : undefined}
         onKeyDown={hasExpandableDetail ? event => {
@@ -15196,19 +15194,6 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
             </span>
           );
         })()}
-        {!running && resultPreview && !previewVisible && (
-          <button
-            type="button"
-            className="stream-tool-result-reopen"
-            onClick={event => {
-              event.stopPropagation();
-              setPreviewReopened(true);
-            }}
-            aria-label={t("tools.resultPreview")}
-          >
-            <Eye size={12} aria-hidden="true" />
-          </button>
-        )}
       </div>
       <div className={`stream-tool-fold${open ? " expanded" : ""}`} inert={!open}>
         <div>
@@ -15231,13 +15216,16 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
         <StreamToolResultPreview
           text={resultPreview}
           running={running}
-          onCollapse={() => setPreviewDismissed(true)}
+          onCollapse={hasEdits ? revealDiffOnly : () => {
+            setManuallyToggled(true);
+            setExpanded(false);
+          }}
         />
       )}
     </div>
   );
 }, (previous, next) => {
-  if (previous.absorbed !== next.absorbed) return false;
+  if (previous.absorbed !== next.absorbed || previous.previewLead !== next.previewLead) return false;
   const a = previous.activity;
   const b = next.activity;
   return a.id === b.id && a.tool_status === b.tool_status && a.tool_name === b.tool_name &&
@@ -15250,7 +15238,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
 });
 
 // 结果预览框：内容优先（不渲染「结果预览」标题），运行中持续刷新 tail
-// （aria-live + 呼吸点），可随时手动收起；重新展开由工具行尾的图标徽章承担。
+// （aria-live + 呼吸点），可随时手动收起，点击工具行重新展开。
 // 仅展示 tail；文本允许复制，展示前逐行执行敏感信息脱敏，与 diff 行为一致。
 const StreamToolResultPreview = memo(function StreamToolResultPreview({
   text,
@@ -16937,9 +16925,11 @@ function ToolActivity({ activity }: { activity: Activity }) {
   const [manuallyToggled, setManuallyToggled] = useState(false);
   // 选中文字（diff、命令、输出）只做选择，不翻转命令的展开状态。
   const { onPointerDown: trackSelectionGesture, ignoreToggle } = useSelectionGestureGuard();
-  // 结果预览：运行中常驻实时 tail；结束自动收起（瞬时窗口），点击徽章可再次展开。
   const resultPreview = activity.result_preview;
-  const [previewReopened, setPreviewReopened] = useState(false);
+  const previewDuringWork = useToolPreviewDuringWork();
+  const previewVisible = !!resultPreview && (manuallyToggled
+    ? open
+    : previewDuringWork && !hasEdits && running);
   useEffect(() => {
     if (hasEdits) setOpen(true);
   }, [hasEdits]);
@@ -16969,7 +16959,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
   // 折叠标题保留单行预览；展开后的命令体始终展示完整代码。
   const multilineCommand = commandHasMoreLines(activity);
   const { size, detailSize } = toolResultSizes(activity);
-  const hasExpandableDetail = !!detail || !!code || !!activity.edits?.length || !!activity.tool_input || !!detailSize;
+  const hasExpandableDetail = !!detail || !!code || !!activity.edits?.length || !!activity.tool_input || !!detailSize || !!resultPreview;
   const editsAutoOpen = hasEdits && !manuallyToggled;
   const collapseCommand = () => {
     // Dedicated collapse for the expanded command block: back to the
@@ -16987,7 +16977,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
       ? Math.max(0, waitBudgetMs - liveElapsedMs)
       : undefined;
   const summaryLabel = t("tools.detailSummary", {
-    action: open ? t("tools.detailCollapse") : t("tools.detailExpand"),
+    action: open && !editsAutoOpen ? t("tools.detailCollapse") : t("tools.detailExpand"),
     name: toolName,
   });
   const summaryContent = (
@@ -17081,7 +17071,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary
-        title={open ? t("tools.detailCollapse") : t("tools.detailExpand")}
+        title={open && !editsAutoOpen ? t("tools.detailCollapse") : t("tools.detailExpand")}
         aria-label={summaryLabel}
         onPointerDown={trackSelectionGesture}
         onClick={event => {
@@ -17124,26 +17114,16 @@ function ToolActivity({ activity }: { activity: Activity }) {
         {activity.edits?.length ? <FileEditsPanel edits={activity.edits} /> : null}
       </div>
     </details>
-      {resultPreview && (running || previewReopened) && (
-        <StreamToolResultPreview
-          text={resultPreview}
-          running={running}
-          onCollapse={() => setPreviewReopened(false)}
-        />
-      )}
-      {!running && resultPreview && !previewReopened && (
-        <button
-          type="button"
-          className="stream-tool-result-reopen"
-          onClick={event => {
-            event.stopPropagation();
-            setPreviewReopened(true);
-          }}
-          aria-label={t("tools.resultPreview")}
-        >
-          <Eye size={12} aria-hidden="true" />
-        </button>
-      )}
+    {previewVisible && (
+      <StreamToolResultPreview
+        text={resultPreview}
+        running={running}
+        onCollapse={hasEdits ? collapseCommand : () => {
+          setManuallyToggled(true);
+          setOpen(false);
+        }}
+      />
+    )}
     </>
   );
 }

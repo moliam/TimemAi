@@ -266,7 +266,7 @@ it("shows generic tool arguments as a collapsed preview or expanded detail, neve
   expect(stream).toContain("const invocationPreview = !structuredInvocation || !!activity.run_bash_edit ? toolInvocationPreview(activity) : undefined;");
   // Built-in tool banners disclose their redacted parameters even when the
   // action carries no command, detail or edits.
-  expect(stream).toContain("const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length || !!activity.tool_input || !!detailSize;");
+  expect(stream).toContain("!!activity.tool_input || !!detailSize");
   // Edits auto-open is the documented exception: preview stays visible while
   // the fold shows only the diff panel, never the command detail.
   expect(stream).toContain("(!open || editsAutoOpen) && invocationPreview ? <span");
@@ -408,7 +408,7 @@ it("renders pipe-delimited result size before elapsed in both tool views", () =>
   expect(source).toContain("return `${Math.ceil(bytes / 1024)}KB`;");
   expect(styles).toContain(".stream-tool-meta {");
   expect(styles).toContain(".tool-activity-meta,");
-  expect(styles).toContain(".tool-activity-duration-slot { display: none; }");
+  expect(styles).not.toMatch(/\.tool-activity-duration-slot\s*\{[^}]*display:\s*none/);
   expect(styles).toContain(".tool-activity summary .tool-activity-sep { display: none; }");
 });
 
@@ -434,7 +434,8 @@ describe("command preview and expanded body", () => {
 
   it("keeps absorbed stream rows stable and archive rows expandable", () => {
     expect(stream).toContain("absorbed?: boolean");
-    expect(stream).toContain("if (previous.absorbed !== next.absorbed) return false;");
+    expect(stream).toContain("previous.absorbed !== next.absorbed");
+    expect(stream).toContain("previous.previewLead !== next.previewLead");
     expect(source).toContain("absorbed={!isToolActivityRunning(activity.tool_status || TOOL_STATUS_RUNNING) && (superseded || handoffIds.has(activity.id))}");
     expect(ordinary).not.toContain("fencedCode");
   });

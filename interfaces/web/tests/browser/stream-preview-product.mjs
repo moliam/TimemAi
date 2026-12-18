@@ -850,8 +850,6 @@ async function main() {
         const row = document.querySelector('.tool-failure-icon')?.closest('.stream-tool-row');
         const group = row?.closest('.stream-tool-run');
         group?.querySelector('.stream-tool-run-toggle[aria-expanded=false]')?.click();
-        const reopen = row?.querySelector('.stream-tool-result-reopen');
-        if (reopen && !reopen.dataset.diagClicked) { reopen.dataset.diagClicked = '1'; reopen.click(); }
         return row?.querySelector('.stream-tool-result-preview')?.innerText.includes('render_failed');
       })()`);
       await waitFor(reason, "render failure reason missing from the tool row");

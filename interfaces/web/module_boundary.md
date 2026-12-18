@@ -189,11 +189,15 @@ only and must not reinterpret action status, success, persistence or capability
 semantics. Ordinary and stream presentations share the same identity and summary. Tool
 surfaces use the locally bundled IBM Plex Mono face, are 90% of the prose width
 on wider viewports (full width on narrow screens), and keep elapsed metadata at
-the right edge. Running rows alone show a muted leading execution dot; successful
+one shared right edge, including standalone banners and commands in full-width
+file-edit groups. Running rows alone show a muted leading execution dot; successful
 rows omit both the marker and its layout slot so tool identity shifts left and
 returns to the stronger settled color, while failures retain an explicit status.
 Rows with details are the disclosure target themselves, with hover/focus feedback,
-keyboard activation and selection protection rather than a persistent arrow.
+keyboard activation and selection protection rather than a persistent arrow or
+result icon. The row also opens a read-only Host result preview when available,
+even without command arguments. Automatic previews are opt-in; auto-opened
+file edits show the diff first, not command output.
 Live elapsed and countdown values use fixed-width, tabular digit cells: only
 changed digits perform a short clipped vertical roll, labels and units remain
 stationary, and outgoing/incoming glyphs never cross-fade in the same pixels.

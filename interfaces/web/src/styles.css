@@ -1883,7 +1883,6 @@ button:disabled { cursor: not-allowed; }
   .chat-scroll { padding-inline: 12px; }
   .turn-work-item.thinking, .turn-work-item.thinking .message-content { font-size: var(--content-size); }
   .tool-activity summary { grid-template-columns: max-content max-content minmax(0, 1fr); }
-  .tool-activity summary .tool-activity-duration-slot { display: none; }
   .tool-activity summary .tool-activity-sep { display: none; }
 }
 
@@ -6930,6 +6929,7 @@ body.workspace-modal-open .app-shell { user-select: none; }
 /* Tool rows are deliberately narrower than answer prose. Keep the left edge
    aligned with the reading column and pull only the right edge inward. */
 .stream-tool-run,
+.stream-tool-banner-item,
 .tool-activity-group,
 .turn-work-content > .tool-activity {
   width: 90%;
@@ -6941,6 +6941,7 @@ body.workspace-modal-open .app-shell { user-select: none; }
 /* Tools use one locally bundled mono face. The half-pixel increase is explicit
    so changing the global reading-size preference does not erase the hierarchy. */
 .stream-tool-run,
+.stream-tool-banner-item,
 .tool-activity-group,
 .tool-activity {
   font-family: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
@@ -7035,6 +7036,7 @@ body.workspace-modal-open .app-shell { user-select: none; }
 
 @media (max-width: 720px) {
   .stream-tool-run,
+  .stream-tool-banner-item,
   .tool-activity-group,
   .turn-work-content > .tool-activity { width: 100%; max-width: 100%; }
 }
@@ -7043,6 +7045,7 @@ body.workspace-modal-open .app-shell { user-select: none; }
    Keep the whole tool surface on the same face rather than only its container.
    用户反馈：流式时"思考"是 agent 字体，折叠进 run 后被这条 !important 变成
    等宽——"先对后错"。思考文本及其后代属于正文，不属于工具面，必须排除。 */
+.stream-tool-banner-item :where(button, span, b, code, pre, div),
 .stream-tool-run :where(button, span, b, code, pre, div):not(.stream-thought-text):not(.stream-thought-text *),
 .tool-activity-group :where(summary, span, b, code, pre, div):not(.stream-thought-text):not(.stream-thought-text *),
 .tool-activity :where(summary, span, b, code, pre, div):not(.stream-thought-text):not(.stream-thought-text *) {
@@ -7650,6 +7653,20 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
    展开态预览已占满时这段 auto margin 自然为 0，不改变现有对齐。 */
 .stream-tool-head > .stream-tool-edits-chip,
 .stream-tool-head > .stream-tool-meta { margin-left: auto; }
+/* 普通组和独立横幅已缩到 90%。带 diff 的组占满正文，但耗时仍对齐同一列，
+   卡片已有的 9px 内边距和 1px 边框计入右侧留白。窄屏只保留卡片边距。 */
+.stream-tool-head > .stream-tool-meta {
+  margin-right: calc(var(--tool-time-inset, 0px) - var(--tool-card-inset, 0px));
+}
+@media (max-width: 720px) {
+  .turn-stream-tools { --tool-time-inset: 10px; }
+}
+@media (width > 720px) {
+  .stream-tool-run:has(.file-edits-panel) {
+    container-type: inline-size;
+    --tool-time-inset: 10cqi;
+  }
+}
 /* 用户反馈：点 diff 缩略框要展开 diff，所以它自己就是可点控件。 */
 .stream-tool-edits-chip-action { cursor: pointer; }
 .stream-tool-edits-chip-action:hover { background: rgba(64, 180, 120, 0.2); }
@@ -7682,6 +7699,7 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 /* 用户反馈：带 diff 的命令要和 diff 卡片共用一个色块——同一命令是一个整体；
    相邻命令由下方独立间距分开。卡片自身那层底色去掉，避免色块套色块。 */
 .stream-tool-row:has(.file-edits-panel) {
+  --tool-card-inset: 10px;
   padding: 6px 9px 9px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
@@ -7981,7 +7999,7 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 :root[data-theme="light"] .file-edits-more:hover { background: rgba(20, 40, 50, 0.06); color: #24333a; }
 
 /* 结果预览：仅观察的瞬时窗口。无框圆角色块承载 tail（无虚线、无左侧粗色条），
-   运行中带呼吸点实时刷新，结束自动收起，行尾图标徽章可再次展开，文本允许复制。
+   运行中带呼吸点实时刷新，点击工具行可查看结果，文本允许复制。
    收起时的高度变化同样由 useStreamLayoutAnchor 补偿，阅读位置不移动。 */
 .stream-tool-result-preview {
   margin: 6px 0 0;
@@ -8049,23 +8067,6 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
   overflow: auto;
   user-select: text;
 }
-/* 用户反馈：Eye 徽章不单独占行——内联在工具行头部行尾（margin-left:auto 靠右）。 */
-.stream-tool-result-reopen {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  width: 20px;
-  height: 20px;
-  margin: 0 0 0 auto;
-  padding: 0;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: #8fa3ad;
-  cursor: pointer;
-}
-.stream-tool-result-reopen:hover { color: #c9d6de; }
 :root[data-theme="light"] .stream-tool-result-preview {
   background: rgba(20, 40, 50, 0.05);
 }
@@ -8081,12 +8082,6 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 :root[data-theme="light"] .stream-tool-result-preview-copy.copy-failed { color: #b23a31; }
 :root[data-theme="light"] .stream-tool-result-preview-body {
   color: #43545e;
-}
-:root[data-theme="light"] .stream-tool-result-reopen {
-  color: #5c6f7a;
-}
-:root[data-theme="light"] .stream-tool-result-reopen:hover {
-  color: #24333a;
 }
 @media (prefers-reduced-motion: reduce) {
   .stream-tool-result-preview-pulse { animation: none; }

@@ -1814,11 +1814,12 @@ async function main() {
       await waitFor(() => browser.evaluate(`document.querySelectorAll('.file-edit-section').length === 2`), "diff sections missing after switching the setting off");
       assert(await browser.evaluate(`document.querySelectorAll('.file-edit-diff').length === 0`), "switching the work expansion off must fold the diff sections");
       await browser.evaluate(`localStorage.removeItem("timem-web-file-edits-during-work-v1")`);
-      assert(await browser.evaluate(`!document.querySelector('.stream-tool-result-preview') && !!document.querySelector('.stream-tool-result-reopen')`), "completed edit row re-opened the result preview instead of offering the eye badge");
+      assert(await browser.evaluate(`!document.querySelector('.stream-tool-result-preview, .stream-tool-head .lucide-eye')`), "completed edit row must initially show only the diff without a result icon");
       await browser.evaluate(`document.querySelector('.stream-tool-head').click()`);
       await waitFor(() => browser.evaluate(`!!document.querySelector('.stream-tool-command-shell')`), "row head must still expand the command view");
+      assert(await browser.evaluate(`document.querySelector('.stream-tool-result-preview-body')?.textContent.includes('2 files changed')`), "manual edit row disclosure should also show the result");
       await browser.evaluate(`document.querySelector('.stream-tool-edits-chip').click()`);
-      await waitFor(() => browser.evaluate(`!document.querySelector('.stream-tool-command-shell')`), "diff chip click must return to the diff view");
+      await waitFor(() => browser.evaluate(`!document.querySelector('.stream-tool-command-shell, .stream-tool-result-preview')`), "diff chip click must return to the diff view");
       assert(await browser.evaluate(`!!document.querySelector('.stream-tool-fold.expanded') && document.querySelectorAll('.file-edit-section').length === 2`), "diff chip click collapsed the fold or hid the diff");
       const singleAction = {...editAction("completed"), action_id: "edit-single", edits: [editEntry("src/solo.rs", "--- a/src/solo.rs\n+++ b/src/solo.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n")]};
       const singleEvent = { event_id: "edit-single", source: "core_topic", created_at_ms: 4,
@@ -1858,16 +1859,20 @@ async function main() {
           rows: document.querySelectorAll('.stream-tool-row').length,
           heads: document.querySelectorAll('.stream-tool-head').length,
           runHeight: Math.round(document.querySelector('.stream-tool-run').getBoundingClientRect().height)})`;
-        // 用户反馈：新增「工作过程中预览工具输出结果」开关，默认关——工作过程中
-        // 多条命令不再一起展开结果框（那是收拢幅度和跳动的大头），行尾只留眼睛徽章。
+        // 自动预览默认关；仍可用同一工具行展开、收起并重开结果。
         await setRound(finishedA, "");
         await sleep(300);
         assert(await browser.evaluate(`!document.querySelector('.stream-tool-result-preview')`),
           "work preview must stay off by default");
-        assert(await browser.evaluate(`!!document.querySelector('.stream-tool-result-reopen')`),
-          "default-off row must still offer the eye badge");
+        assert(await browser.evaluate(`!document.querySelector('.stream-tool-head .lucide-eye')`), "no trailing preview icon");
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await browser.evaluate(`document.querySelector('.stream-tool-head').click()`);
+          await waitFor(() => browser.evaluate(`document.querySelector('.stream-tool-result-preview-body')?.textContent === ${JSON.stringify(preview)}`), "row must show the command result");
+          await browser.evaluate(`document.querySelector('.stream-tool-result-preview-collapse').click()`);
+          await waitFor(() => browser.evaluate(`!document.querySelector('.stream-tool-result-preview') && document.querySelector('.stream-tool-head').getAttribute('aria-expanded') === 'false'`), "result collapse must restore the compact row");
+        }
         await browser.evaluate(`localStorage.setItem("timem-web-tool-preview-during-work-v1", "true"); window.dispatchEvent(new StorageEvent("storage", {key:"timem-web-tool-preview-during-work-v1"}));`);
-        console.log("PASS Chrome work preview setting: default off leaves the eye badge only, switch turns the preview back on");
+        console.log("PASS Chrome work preview setting: manual row disclosure and reopen with automatic previews off");
         const probes = {};
         for (const mode of ["following", "reading"]) {
           await setRound(finishedA, "");
