@@ -168,6 +168,18 @@ model waiting keeps its existing star identity. System notices use their own hal
 contract. An in-progress context-compression notice is one concise status line
 (“Conversation compressing...” / “对话压缩中...”), without a duplicate category
 title and detail; completed notices retain their compression metrics.
+Built-in system-tool banners (`src/tool_banner.tsx`, identity in
+`builtInToolBanner`): timer, memo, mailbox, memmgr, context_compress, self_tool
+and task_finished actions render a colored logo tile (the project's blue
+identity for timers, hue per family) plus a localized headline that never embeds
+argument values; only a short label such as a timer name or mail recipient may
+follow. The banner is the disclosure target: expanding it shows the structured
+human summary and the complete redacted `tool_input` as JSON. Banner rows are
+standalone status lines in both the live stream and archived frames and are
+never absorbed into the foldable "tools xN" runs (`activity_groups.ts` and the
+stream grouping key on `Activity.banner`). Inputs that fail the validated shape
+yield no banner and keep the generic redacted argument string. Expansion is a
+pure UI transient state and must not be mistaken for action status.
 
 Browser acceptance startup evidence lives in `tests/browser/browser-startup.mjs`,
 not the application bundle. It preserves the 30-second startup gate and records

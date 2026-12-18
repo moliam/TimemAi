@@ -124,9 +124,10 @@ export function summarizeConsecutiveToolActivities(
 
   activities.forEach((activity, index) => {
     if (activity === null) return;
-    // Timer lifecycle rows render as standalone system-status lines and must
-    // not be absorbed into collapsed tool groups.
-    if (activity.tone === "action" && !activity.timer) {
+    // Built-in system-tool banners (timer, memo, mail, memory, compression)
+    // render as standalone status lines and must not be absorbed into the
+    // collapsed "tools xN" frame.
+    if (activity.tone === "action" && !activity.banner) {
       if (startIndex < 0) startIndex = index;
       tools.push(activity);
       return;

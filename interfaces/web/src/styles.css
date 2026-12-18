@@ -8090,3 +8090,29 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 @media (prefers-reduced-motion: reduce) {
   .stream-tool-result-preview-pulse { animation: none; }
 }
+/* ---- Built-in tool banners (timer / memo / mail / memory / compression) ---- */
+/* Standalone status lines: never folded into "tools xN". The logo tile reuses
+   the project's blue identity (#2563eb / #3b82f6) and shifts hue per family. */
+.tool-banner { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.tool-banner-logo { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 22px; height: 22px; border-radius: 6px; color: #fff; background: #2563eb; box-shadow: inset 0 -1px 0 #ffffff26; }
+.tool-banner-logo svg { display: block; }
+.tool-banner-logo .timer-tool-icon, .tool-banner-logo .mailbox-tool-icon, .tool-banner-logo .memory-search-icon,
+.tool-banner-logo .memory-tool-icon, .tool-banner-logo .self-tool-icon, .tool-banner-logo .memo-tool-icon,
+.tool-banner-logo .compress-tool-icon, .tool-banner-logo .task-finished-tool-icon { color: inherit; }
+.tool-banner-title { font-weight: 550; color: var(--tool-banner-ink, #9cc4e2); white-space: nowrap; }
+.tool-banner-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8a97a3; font-size: 11px; }
+.tool-banner-violet .tool-banner-logo { background: #7c3aed; }
+.tool-banner-teal .tool-banner-logo { background: #0f766e; }
+.tool-banner-amber .tool-banner-logo { background: #b45309; }
+.tool-banner-slate .tool-banner-logo { background: #475569; }
+.tool-banner-rose .tool-banner-logo { background: #be123c; }
+:root[data-theme="light"] .tool-banner-title { color: #1d4ed8; }
+:root[data-theme="light"] .tool-banner-label { color: #5b6b78; }
+.tool-banner-details { display: grid; gap: 6px; padding: 4px 0 2px 30px; }
+.tool-banner-summary { color: #aaa; font-size: 12px; }
+.tool-banner-params-title { color: #747474; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 2px; }
+.tool-banner-params-json { margin: 0; padding: 8px 10px; border-radius: 7px; background: #0d141b; color: #e6edf3; font: 11px/1.5 "SFMono-Regular", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 280px; overflow: auto; }
+:root[data-theme="light"] .tool-banner-params-json { background: #f3f6f8; color: #1f2a33; }
+.stream-tool-banner-item .stream-tool-head { cursor: pointer; }
+.stream-tool-banner-item .stream-tool-head:hover .tool-banner-title { color: #cfe3f5; }
+:root[data-theme="light"] .stream-tool-banner-item .stream-tool-head:hover .tool-banner-title { color: #1e40af; }

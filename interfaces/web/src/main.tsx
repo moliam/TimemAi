@@ -2,6 +2,7 @@ import { useThrottledValue } from "./use_throttled_value";
 import { SkillButton, type SkillListener } from "./skill_panel";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon } from "./tool_invocation";
+import { ToolBanner, ToolBannerDetails } from "./tool_banner";
 import { EMPTY_TURN_EDITS_SUMMARY, FileEditsChip, FileEditsPanel, TurnEditsSummaryBox, turnFileChangesSummary } from "./file_edits_view";
 import { insideMergeableStreamRow, useSelectionGestureGuard } from "./selection_gesture";
 import { EndpointSharePanel, type ShareTransport, type ShareResult } from "./endpoint_share";
@@ -14628,10 +14629,11 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
   // turn-stream-tools 容器，否则非流式验收会看到泄漏的 provisional UI。
   if (uniqueEntries.length === 0) return null;
   const groups: (typeof entries)[] = [];
-  // Timer lifecycle rows are standalone system-status lines in stream mode
-  // too: they never merge into the foldable tool runs.
-  const foldable = (entry: { activity?: { tone?: string; timer?: unknown } | null } | undefined) =>
-    entry?.activity?.tone === "action" && !entry.activity.timer;
+  // Built-in system-tool banners (timer, memo, mail, memory, compression) are
+  // standalone status lines in stream mode too: they never merge into the
+  // foldable "tools xN" runs and stay visible in the rendering area.
+  const foldable = (entry: { activity?: { tone?: string; banner?: unknown } | null } | undefined) =>
+    entry?.activity?.tone === "action" && !entry.activity.banner;
   for (const entry of uniqueEntries) {
     const previous = groups.at(-1);
     if (previous && foldable(entry) && foldable(previous[0])) previous.push(entry);
@@ -14658,7 +14660,7 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
   };
   const isFoldableActionGroup = (group: (typeof renderedGroups)[number]) => {
     const head = groupHead(group);
-    return head?.activity?.tone === "action" && !head.activity.timer;
+    return head?.activity?.tone === "action" && !head.activity.banner;
   };
   for (let index = 0; index < renderedGroups.length; index++) {
     const next = renderedGroups[index];
@@ -14701,9 +14703,9 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
     {visibleGroups.map((group, index) => {
       const { key, activity } = group.entries[0];
       if (activity?.tone === "action") {
-        if (activity.timer)
+        if (activity.banner)
           return (
-            <div key={key} className="stream-tool-merged-item">
+            <div key={key} className="stream-tool-merged-item stream-tool-banner-item">
               <div><StreamToolRow activity={activity} /></div>
             </div>
           );
@@ -14900,7 +14902,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
     activity.tool_name || activity.title,
     activity.tool_mode,
   );
-  const structuredInvocation = !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
+  const structuredInvocation = !!activity.banner || !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
   const code = activity.code?.trim();
   // 收纳前（运行中或新近完成）命令体最多 5 行；收纳后永久单行。
   // 用户反馈：收纳要连续、不能瞬移——先把整块平滑收拢，收拢结束再换成收纳后的
@@ -14966,7 +14968,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
   }, []);
   const open = expanded || interactionHeld;
   const editsAutoOpen = hasEdits && !manuallyToggled;
-  const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length;
+  const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length || !!activity.tool_input;
   // 用户反馈：选中 diff / 输出里的文字时，不要顺带展开命令（会导致页面跳动）。
   const { onPointerDown: trackSelectionGesture, ignoreToggle } = useSelectionGestureGuard();
   const toggle = (event?: { clientX: number; clientY: number }) => {
@@ -15005,10 +15007,16 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
             <span className="stream-tool-dot" aria-hidden="true" />
           </span>
         )}
+        {activity.banner ? (
+          <ToolBanner banner={activity.banner} />
+        ) : (
+          <>
         <b><ToolActivityIcon activity={activity} toolName={toolName} failed={isToolActivityFailed(status)} /></b>
         {status === "background_running" && <span className="stream-tool-background">(bg)</span>}
         {/* 标题层级：命令文本 > run_bash 编辑路径（无命令文本时）> 结构化调用 > 首个文件名回退。 */}
-        {(!open || editsAutoOpen) && invocationPreview ? <span className="stream-tool-command-preview tool-invocation-preview" title={invocationPreview}>{invocationPreview.replace(/\s+/g, " ")}{multilineCommand ? " …" : ""}</span> : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? <span className="stream-tool-command-preview tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</span> : null}
+            {(!open || editsAutoOpen) && invocationPreview ? <span className="stream-tool-command-preview tool-invocation-preview" title={invocationPreview}>{invocationPreview.replace(/\s+/g, " ")}{multilineCommand ? " …" : ""}</span> : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? <span className="stream-tool-command-preview tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</span> : null}
+          </>
+        )}
         {!running && activity.edits?.length ? <FileEditsChip edits={activity.edits} onActivate={revealDiffOnly} /> : null}
         {((running
           ? liveElapsedMs
@@ -15071,6 +15079,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
           )}
           {activity.edits?.length ? <FileEditsPanel edits={activity.edits} /> : null}
           {!editsAutoOpen && detail && <div className="stream-tool-detail">{detail}</div>}
+          {activity.banner && <ToolBannerDetails activity={activity} />}
         </div>
       </div>
       {previewVisible && (
@@ -15089,6 +15098,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
   return a.id === b.id && a.tool_status === b.tool_status && a.tool_name === b.tool_name &&
     a.tool_mode === b.tool_mode && a.title === b.title && a.code === b.code && a.detail === b.detail &&
     a.tool_output_bytes === b.tool_output_bytes && a.result_preview === b.result_preview && a.elapsed_ms === b.elapsed_ms && JSON.stringify(a.memory_search) === JSON.stringify(b.memory_search) &&
+    a.detail === b.detail && JSON.stringify(a.banner) === JSON.stringify(b.banner) && JSON.stringify(a.tool_input) === JSON.stringify(b.tool_input) &&
     JSON.stringify(a.self_tool) === JSON.stringify(b.self_tool) && JSON.stringify(a.readfile) === JSON.stringify(b.readfile) &&
     JSON.stringify(a.run_bash_edit) === JSON.stringify(b.run_bash_edit) &&
     JSON.stringify(a.edits) === JSON.stringify(b.edits);
@@ -16801,14 +16811,14 @@ function ToolActivity({ activity }: { activity: Activity }) {
     const timer = window.setInterval(updateElapsed, 1_000);
     return () => window.clearInterval(timer);
   }, [activity.createdAt, pollingActivity, running, waitBudgetMs]);
-  const structuredInvocation = !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
+  const structuredInvocation = !!activity.banner || !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
   // 同流式行：run_bash 编辑行优先用命令文本作标题（路径仅在无命令文本时回退）。
   const invocationPreview = activity.tool_name === "sub_answer" || (structuredInvocation && !activity.run_bash_edit) ? undefined : toolInvocationPreview(activity);
   const detail = activity.detail?.trim();
   const code = activity.code?.trim();
   // 折叠标题保留单行预览；展开后的命令体始终展示完整代码。
   const multilineCommand = commandHasMoreLines(activity);
-  const hasExpandableDetail = !!detail || !!code || !!activity.edits?.length;
+  const hasExpandableDetail = !!detail || !!code || !!activity.edits?.length || !!activity.tool_input;
   const editsAutoOpen = hasEdits && !manuallyToggled;
   const collapseCommand = () => {
     // Dedicated collapse for the expanded command block: back to the
@@ -16836,15 +16846,21 @@ function ToolActivity({ activity }: { activity: Activity }) {
           <span className="tool-activity-dot" aria-hidden="true" />
         </span>
       )}
+      {activity.banner ? (
+        <ToolBanner banner={activity.banner} />
+      ) : (
+        <>
       <b><ToolActivityIcon activity={activity} toolName={toolName} failed={isToolActivityFailed(status)} /></b>
       {/* 标题层级同流式行：命令文本 > 编辑路径 > 结构化调用 > 文件名回退。 */}
-        {(!open || editsAutoOpen) && invocationPreview ? (
-        <code className="tool-activity-command tool-invocation-preview" title={invocationPreview}>
-          {invocationPreview}{multilineCommand ? " …" : ""}
-        </code>
-      ) : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? (
-        <code className="tool-activity-command tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</code>
-      ) : null}
+      {(!open || editsAutoOpen) && invocationPreview ? (
+      <code className="tool-activity-command tool-invocation-preview" title={invocationPreview}>
+        {invocationPreview}{multilineCommand ? " …" : ""}
+      </code>
+    ) : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? (
+      <code className="tool-activity-command tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</code>
+    ) : null}
+        </>
+      )}
       {!running && activity.edits?.length ? <FileEditsChip edits={activity.edits} /> : null}
       {(remainingWaitMs !== undefined || displayedElapsedMs !== undefined ||
         activity.tool_output_bytes !== undefined) && (
@@ -16956,6 +16972,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
             <pre className="stream-tool-command">{code}</pre>
           </div>
         )}
+        {activity.banner && <ToolBannerDetails activity={activity} />}
         {activity.edits?.length ? <FileEditsPanel edits={activity.edits} /> : null}
       </div>
     </details>

@@ -1,5 +1,5 @@
 import { parseModelError } from "./model_error";
-import { fileEditsPresentation, mailboxPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation } from "./tool_presentation";
+import { builtInToolBanner, fileEditsPresentation, mailboxPresentation, memorySearchPresentation, memoPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation } from "./tool_presentation";
 import type { MarkdownOutlineItem } from "./markdown_outline";
 import {
   Activity,
@@ -2943,6 +2943,15 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
           ? (kind[name] as number)
           : undefined;
       const detail = command ? "" : formatToolArguments(input);
+      // Built-in system tools (timer, memo, mailbox, memory, compression) keep
+      // their structured redacted input for the banner parameter disclosure.
+      const banner = builtInToolBanner(action, redactedInput, {
+        timer: timerPresentation(action, redactedInput),
+        mailbox: mailboxPresentation(action, redactedInput),
+        memory_search: memorySearchPresentation(action, redactedInput),
+        self_tool: selfToolPresentation(action, redactedInput),
+        memo: memoPresentation(action, redactedInput),
+      });
       return {
         id: clientId(),
         sessionId: event.session_id,
@@ -2956,6 +2965,7 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
         edits: fileEditsPresentation(payload.edits),
         timer: timerPresentation(action, redactedInput),
         mailbox: mailboxPresentation(action, redactedInput),
+        memo: memoPresentation(action, redactedInput),
         tool_status: status,
         tool_mode: toolMode,
         elapsed_ms:
@@ -2983,6 +2993,8 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
             : undefined,
         execution_started:
           payload.event === "execution_start" || payload.event === "finish",
+        banner,
+        tool_input: banner && isRecordValue(redactedInput) ? redactedInput : undefined,
         detail,
         code: command ? redactSensitiveDisplayText(command) : undefined,
         code_language: command
@@ -3212,6 +3224,10 @@ export function toolDisplayName(name: string) {
   if (name === "self_tool") return "Self Tool";
   if (name === "timer_after" || name === "timer_every" || name === "timer_on" || name === "timer_cancel") return "Timer";
   return name;
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 function formatToolArguments(input: Record<string, unknown> | undefined) {

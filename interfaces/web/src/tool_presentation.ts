@@ -1,3 +1,4 @@
+import type { StringKey } from "./i18n";
 // Interface-only summaries derived from structured, already-redacted inputs.
 // Never parse the human-readable argument string or infer execution outcomes.
 export type FileSelector = { line_nr: number } | { byte_nr: number } | { match: string };
@@ -447,4 +448,104 @@ export function parseDiffRows(diff: string): DiffRow[] {
     rows.push({ kind: "meta", text: line });
   }
   return rows;
+}
+
+
+// ---- Built-in tool banners -------------------------------------------------
+// Interface-only identity for system tools (timer, memo, mailbox, memory,
+// compression). The banner headline names the operation in user terms and never
+// embeds argument values; the disclosure keeps the redacted input for inspection.
+// Malformed, unknown or vendor-shaped inputs yield no banner so the generic
+// redacted argument string remains the only description.
+
+export type MemoPresentation =
+  | { kind: "create" | "update"; text: string }
+  | { kind: "delete" };
+
+export function memoPresentation(action: string, input: unknown): MemoPresentation | undefined {
+  if (action !== "memo" || !record(input)) return;
+  const op = input.op;
+  if (op === "delete") {
+    if (Object.keys(input).some(key => key !== "op")) return;
+    return { kind: "delete" };
+  }
+  if (op !== "create" && op !== "update") return;
+  if (Object.keys(input).some(key => key !== "op" && key !== "text")) return;
+  if (typeof input.text !== "string" || !input.text.trim()) return;
+  return { kind: op, text: input.text };
+}
+
+export type BuiltInToolBannerKind =
+  | "timer_new" | "timer_delete"
+  | "memo_create" | "memo_update" | "memo_delete"
+  | "mail_send" | "mail_read" | "mail_search" | "mail_list"
+  | "memory_search" | "memory_read" | "memory_write"
+  | "compress" | "self_tool" | "task_finished";
+
+export type BuiltInToolBanner = {
+  kind: BuiltInToolBannerKind;
+  /** Logo color family; the stylesheet maps each family to a theme-aware hue. */
+  tone: "blue" | "violet" | "teal" | "amber" | "slate" | "rose";
+  /** Catalog key for the headline; resolved by the component, not here. */
+  titleKey: StringKey;
+  /** Short argument-derived label (timer name, mailbox recipient, search query). */
+  label?: string;
+};
+
+type BannerPresentations = {
+  timer?: TimerPresentation;
+  mailbox?: MailboxPresentation;
+  memory_search?: MemorySearchPresentation;
+  self_tool?: SelfToolPresentation;
+  memo?: MemoPresentation;
+};
+
+export function builtInToolBanner(
+  action: string,
+  input: unknown,
+  presentations?: BannerPresentations,
+): BuiltInToolBanner | undefined {
+  // Callers that already computed the structured presentations pass them in so
+  // schema validation runs once; otherwise derive them here.
+  const p: BannerPresentations = presentations ?? {
+    timer: timerPresentation(action, input),
+    mailbox: mailboxPresentation(action, input),
+    memory_search: memorySearchPresentation(action, input),
+    self_tool: selfToolPresentation(action, input),
+    memo: memoPresentation(action, input),
+  };
+  if (p.timer) {
+    return p.timer.kind === "delete"
+      ? { kind: "timer_delete", tone: "blue", titleKey: "tools.bannerTimerDelete", label: p.timer.name }
+      : { kind: "timer_new", tone: "blue", titleKey: "tools.bannerTimerNew", label: p.timer.name };
+  }
+  if (p.memo) {
+    const titleKey = p.memo.kind === "delete" ? "tools.bannerMemoDelete"
+      : p.memo.kind === "create" ? "tools.bannerMemoCreate" : "tools.bannerMemoUpdate";
+    return { kind: p.memo.kind === "delete" ? "memo_delete" : p.memo.kind === "create" ? "memo_create" : "memo_update", tone: "violet", titleKey };
+  }
+  if (p.mailbox) {
+    const mailbox = p.mailbox;
+    if (mailbox.kind === "send") return { kind: "mail_send", tone: "teal", titleKey: "tools.bannerMailSend", label: mailbox.to };
+    if (mailbox.kind === "read") return { kind: "mail_read", tone: "teal", titleKey: "tools.bannerMailRead" };
+    if (mailbox.kind === "search") return { kind: "mail_search", tone: "teal", titleKey: "tools.bannerMailSearch", label: mailbox.query };
+    return { kind: "mail_list", tone: "teal", titleKey: "tools.bannerMailList" };
+  }
+  if (action === "memmgr") {
+    if (p.memory_search) return { kind: "memory_search", tone: "amber", titleKey: "tools.bannerMemorySearch" };
+    if (!record(input)) return;
+    const op = input.op;
+    if (op === "read") return { kind: "memory_read", tone: "amber", titleKey: "tools.bannerMemoryRead" };
+    if (op === "schema") return { kind: "memory_read", tone: "amber", titleKey: "tools.bannerMemorySchema" };
+    if (op === "insert" || op === "upsert" || op === "update" || op === "write" || op === "delete")
+      return { kind: "memory_write", tone: "amber", titleKey: "tools.bannerMemoryWrite" };
+    return;
+  }
+  if (action === "context_compress")
+    return { kind: "compress", tone: "slate", titleKey: "tools.bannerCompress" };
+  if (p.self_tool)
+    return { kind: "self_tool", tone: "slate", titleKey: "tools.bannerSelfTool" };
+  if (action === "task_finished")
+    return { kind: "task_finished", tone: "rose", titleKey: "tools.bannerTaskFinished" };
+  return;
 }

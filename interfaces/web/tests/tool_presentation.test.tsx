@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { isMemorySearch, mailboxPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation, timerDelayParts, formatTimerAt } from "../src/tool_presentation";
+import { builtInToolBanner, isMemorySearch, mailboxPresentation, memoPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation, timerDelayParts, formatTimerAt } from "../src/tool_presentation";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, readFileRangeLabel, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerToolIcon, TimerInvocation } from "../src/tool_invocation";
 import { activityFromTopic } from "../src/view_model";
 import type { CoreTopicEvent } from "../src/protocol";
 import { t } from "../src/i18n";
+import { ToolBanner, ToolBannerDetails } from "../src/tool_banner";
 
 const input = { ender: { line_nr: 15244 }, path: "applications/timem/tests/unit/web_host_tests.rs", starter: { line_nr: 15190 } };
 describe("mailbox tool presentation", () => {
@@ -432,5 +433,95 @@ describe("readable timer lifecycle presentation", () => {
     const text = formatTimerAt("2026-10-16T01:02:03Z");
     expect(text).toMatch(/^2026-10-1[56] \d{2}:\d{2}:\d{2}$/);
     expect(formatTimerAt("garbage")).toBe("garbage");
+  });
+});
+
+describe("built-in tool banners", () => {
+  it("maps validated structured inputs to a banner identity without argument values", () => {
+    expect(builtInToolBanner("timer_after", { prompt: "重绑接入点", delay_ms: 60000, name: "gpt63-rebind-check" }))
+      .toEqual({ kind: "timer_new", tone: "blue", titleKey: "tools.bannerTimerNew", label: "gpt63-rebind-check" });
+    expect(builtInToolBanner("timer_cancel", { name: "old" })).toMatchObject({ kind: "timer_delete", label: "old" });
+    expect(builtInToolBanner("memo", { op: "create", text: "秘密计划" })).toEqual({ kind: "memo_create", tone: "violet", titleKey: "tools.bannerMemoCreate" });
+    expect(builtInToolBanner("memo", { op: "delete" })).toMatchObject({ kind: "memo_delete" });
+    expect(builtInToolBanner("mailbox", { to: "id_abc", msg: "正文不得出现在标题" })).toEqual({ kind: "mail_send", tone: "teal", titleKey: "tools.bannerMailSend", label: "id_abc" });
+    expect(builtInToolBanner("mailbox", { action: "list" })).toMatchObject({ kind: "mail_list" });
+    // memmgr SQL is a memory search by the existing DatabaseSearch identity.
+    expect(builtInToolBanner("memmgr", { type: "durable", op: "sql", sql: "SELECT 1" })).toMatchObject({ kind: "memory_search", titleKey: "tools.bannerMemorySearch" });
+    expect(builtInToolBanner("memmgr", { type: "raw_chat", op: "search", search_text: "kw" })).toMatchObject({ kind: "memory_search", titleKey: "tools.bannerMemorySearch" });
+    expect(builtInToolBanner("memmgr", { type: "scratch", op: "write", content: "x", kind: "notes", label: "l" })).toMatchObject({ kind: "memory_write" });
+    expect(builtInToolBanner("context_compress", { summary: "s" })).toEqual({ kind: "compress", tone: "slate", titleKey: "tools.bannerCompress" });
+    expect(builtInToolBanner("self_tool", { type: "params" })).toMatchObject({ kind: "self_tool" });
+    expect(builtInToolBanner("task_finished", { summary: "done" })).toMatchObject({ kind: "task_finished" });
+  });
+
+  it("yields no banner for malformed, vendor or ordinary work tools", () => {
+    // Malformed structured inputs keep the generic redacted argument string.
+    expect(builtInToolBanner("timer_after", { prompt: "x", delay_ms: -1 })).toBeUndefined();
+    expect(builtInToolBanner("mailbox", { to: "a", msg: "" })).toBeUndefined();
+    expect(builtInToolBanner("mailbox", { action: "send", to: "a", msg: "b", extra: 1 })).toBeUndefined();
+    expect(builtInToolBanner("memo", { op: "create" })).toBeUndefined();
+    expect(builtInToolBanner("memo", { op: "create", text: "x", other: 1 })).toBeUndefined();
+    // Vendor-qualified names never borrow a built-in identity.
+    expect(builtInToolBanner("vendor.timer_after", { prompt: "x", delay_ms: 1 })).toBeUndefined();
+    // Ordinary work tools are not system banners.
+    expect(builtInToolBanner("readfile", { path: "/x" })).toBeUndefined();
+    expect(builtInToolBanner("run_bash", { cmd: "ls" })).toBeUndefined();
+    expect(builtInToolBanner("memmgr", { type: "unknown", op: "search" })).toBeUndefined();
+  });
+
+  it("renders memo presentation from validated input", () => {
+    expect(memoPresentation("memo", { op: "update", text: "新目标" })).toEqual({ kind: "update", text: "新目标" });
+    expect(memoPresentation("memo", { op: "create", text: "" })).toBeUndefined();
+    expect(memoPresentation("memo", { op: "delete", text: "x" })).toBeUndefined();
+  });
+
+  it("renders the banner face without parameters and the disclosure with redacted input", () => {
+    const banner = builtInToolBanner("memo", { op: "create", text: "隐藏的备忘正文" })!;
+    const face = renderToStaticMarkup(<ToolBanner banner={banner} />);
+    expect(face).toContain("tool-banner-logo");
+    expect(face).toContain("tool-banner-violet");
+    expect(face).toContain("lucide-clipboard-check");
+    expect(face).not.toContain("隐藏的备忘正文");
+    expect(face).not.toContain("op=");
+    const activity = activityFromTopic({
+      session_id: "s",
+      topic: { name: "core.action" },
+      payload: { action: "memo", status: "completed", input: { op: "create", text: "隐藏的备忘正文" } },
+    } as CoreTopicEvent)!;
+    expect(activity.banner).toMatchObject({ kind: "memo_create" });
+    expect(activity.tool_input).toEqual({ op: "create", text: "隐藏的备忘正文" });
+    const details = renderToStaticMarkup(<ToolBannerDetails activity={activity} />);
+    expect(details).toContain("tool-banner-params-json");
+    expect(details).toContain("隐藏的备忘正文");
+    expect(details).not.toContain("op=&quot;");
+  });
+
+  it("projects the redacted input only for banner tools and falls back otherwise", () => {
+    // Unknown keys fail the validated shape: no banner, no structured input;
+    // the generic redacted argument string remains the only description.
+    const malformed = activityFromTopic({
+      session_id: "s",
+      topic: { name: "core.action" },
+      payload: { action: "memo", status: "completed", input: { op: "create", text: "x", api_key: "sk-leak" } },
+    } as CoreTopicEvent)!;
+    expect(malformed.banner).toBeUndefined();
+    expect(malformed.tool_input).toBeUndefined();
+    expect(malformed.detail).toContain('api_key="****"');
+    expect(malformed.detail).not.toContain("sk-leak");
+    // Ordinary work tools never grow a structured parameter copy.
+    const bash = activityFromTopic({
+      session_id: "s",
+      topic: { name: "core.action" },
+      payload: { action: "run_bash", status: "completed", input: { cmd: "ls" } },
+    } as CoreTopicEvent)!;
+    expect(bash.banner).toBeUndefined();
+    expect(bash.tool_input).toBeUndefined();
+  });
+
+  it("labels a mail send banner with the recipient only", () => {
+    const banner = builtInToolBanner("mailbox", { to: "id_rxtjar", msg: "正文" })!;
+    const html = renderToStaticMarkup(<ToolBanner banner={banner} />);
+    expect(html).toContain("id_rxtjar");
+    expect(html).not.toContain("正文");
   });
 });

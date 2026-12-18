@@ -264,7 +264,9 @@ it("shows generic tool arguments as a collapsed preview or expanded detail, neve
 
   expect(stream).toContain("const code = activity.code?.trim();");
   expect(stream).toContain("const invocationPreview = !structuredInvocation || !!activity.run_bash_edit ? toolInvocationPreview(activity) : undefined;");
-  expect(stream).toContain("const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length;");
+  // Built-in tool banners disclose their redacted parameters even when the
+  // action carries no command, detail or edits.
+  expect(stream).toContain("const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length || !!activity.tool_input;");
   // Edits auto-open is the documented exception: preview stays visible while
   // the fold shows only the diff panel, never the command detail.
   expect(stream).toContain("(!open || editsAutoOpen) && invocationPreview ? <span");
@@ -375,9 +377,10 @@ it("renders timer lifecycle rows as standalone system-status lines", () => {
   expect(source).not.toContain('timer-row-');
   // Grouping never absorbs timer rows in either mode.
   const grouping = readFileSync(new URL("../src/activity_groups.ts", import.meta.url), "utf8");
-  expect(grouping).toContain('activity.tone === "action" && !activity.timer');
+  // Built-in tool banners (timer included) stay standalone in both modes.
+  expect(grouping).toContain('activity.tone === "action" && !activity.banner');
   expect(source).toContain('if (previous && foldable(entry) && foldable(previous[0])) previous.push(entry);');
-  expect(source).toMatch(/if \(activity\.timer\)\s*\n?\s*return \(\s*\n\s*<div key=\{key\} className="stream-tool-merged-item">/);
+  expect(source).toMatch(/if \(activity\.banner\)\s*\n?\s*return \(\s*\n\s*<div key=\{key\} className="stream-tool-merged-item stream-tool-banner-item">/);
   expect(styles).toContain(', .timer-tool-preview) { grid-column: 2; }');
   expect(styles).toContain('.timer-tool-icon { color: #8bc8ba; }');
 });

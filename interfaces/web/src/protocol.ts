@@ -500,6 +500,11 @@ export type Activity = {
   run_bash_edit?: import("./tool_presentation").RunBashEditPresentation;
   edits?: import("./tool_presentation").FileEditsPresentation;
   timer?: import("./tool_presentation").TimerPresentation;
+  memo?: import("./tool_presentation").MemoPresentation;
+  /** Built-in system-tool banner identity (timer, memo, mail, memory, compression). */
+  banner?: import("./tool_presentation").BuiltInToolBanner;
+  /** Redacted structured input for built-in tool banners (parameter disclosure). */
+  tool_input?: Record<string, unknown>;
   mailbox?: import("./tool_presentation").MailboxPresentation;
   elapsed_ms?: number;
   /** Bytes of the tool's own result output injected into the next prompt (runtime metadata excluded). */
