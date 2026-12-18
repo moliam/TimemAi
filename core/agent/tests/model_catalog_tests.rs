@@ -2,7 +2,7 @@ use agent_core::model_catalog::{models, parse, validate, ReasoningAdapter};
 
 #[test]
 fn catalog_defaults_and_protocol_constraints_are_admissible() {
-    assert_eq!(models().len(), 25);
+    assert_eq!(models().len(), 27);
     for m in models() {
         for p in &m.protocols {
             let effort = p.fixed_effort.as_deref().unwrap_or(&m.default_effort);
@@ -90,7 +90,7 @@ fn external_catalog_rejects_unknown_fields_handlers_and_duplicate_identity() {
     assert!(parse(&bad.to_string()).is_err());
     let dir = FixtureDir::new();
     std::fs::write(dir.path().join("future.json"), fixture.to_string()).unwrap();
-    assert_eq!(load_catalog(Some(dir.path())).unwrap().len(), 26);
+    assert_eq!(load_catalog(Some(dir.path())).unwrap().len(), 28);
     let mut duplicate = fixture;
     duplicate["models"][0]["id"] = serde_json::json!("fixture/different-id");
     std::fs::write(dir.path().join("duplicate.json"), duplicate.to_string()).unwrap();
@@ -106,7 +106,7 @@ fn external_catalog_json_only_extension_reaches_payload_in_fresh_process() {
         use agent_core::model_api::{build_model_request_with_reasoning, StructuredOutputHint};
         use agent_core::{ApiProtocol, ModelServiceConfig};
         agent_core::model_catalog::ensure_loaded().unwrap();
-        assert_eq!(models().len(), 27);
+        assert_eq!(models().len(), 29);
         for provider in ["openai", "zhipu"] {
             let model = models()
                 .iter()

@@ -159,8 +159,10 @@ python3 scripts/validate_openai_model_catalog.py --self-test
 ```
 
 依赖 Python 3 与 jsonschema（Draft 2020-12）。schema 自校验、关闭未知字段、语义引用与映射、
-原文哈希、精确选项/默认/限制及负例一并验证。该脚本针对本批 9 模型，不是通用 Rust runtime。
+原文哈希、精确选项/默认/限制及负例一并验证。该脚本针对内置目录的全部 OpenAI 模型，不是通用 Rust runtime。
 独立执行 JSON Schema 只保证结构，不保证文档证据或业务语义。
+模型页不列举推理档位时，校验器把档位集合钉在显式声明的推断清单上，并禁止该模型标为已审核；
+推断的依据与撤销条件见 [OpenAI 模型白名单](openai-model-catalog.md)。
 
 ## 10. 新模型配置部署
 

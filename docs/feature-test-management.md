@@ -1509,3 +1509,14 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 生命周期不变：点击时才渲染，渲染结果不缓存；票据最多 128 张、10 分钟后失效，Host 重启清空。聊天里的原链接长期有效，下次点击重新签发。
 - 测试看护：`file_preview_renders_markdown_safely`、`file_preview_markdown_line_opens_source_and_view_links_keep_context`、`file_preview_renders_csv_as_an_escaped_table`、`file_preview_misclassified_rich_files_fall_back_to_source`、`file_preview_burst_beyond_render_slots_queues_instead_of_rejecting`；Chrome `stream-preview-product.mjs` 覆盖 Markdown 实际渲染、安全断言和源码切换。
 - 渲染并发：文本/Markdown/CSV 解析是 CPU 密集，全局最多 4 个并发渲染槽；槽满时请求最多等待 5 秒排队而不是立即 `503`，只有槽位一直不释放才返回「预览繁忙」。原先 `try_acquire` 让第 5 个并发预览直接失败，用户同时打开多个文件预览会随机看到繁忙提示，也让 `timem` 并行测试随机失败（根因是进程级信号量被多个测试运行时共享）。
+
+## 2026-12-18 GPT-6.2 Sol / GPT-6.3 Astra 模板纳入内置目录
+
+- 触发背景：用户的 `gpt-6.2-sol`、`gpt-6.3-astra` 接入点只能绑到 `openai/gpt-6.1-sol` 模板，被误套"原生函数调用禁用 Chat Completions"约束，目录声明与真实模型身份不一致。
+- 证据：两页官方模型页（2026-12-18 快照，SHA-256 存档）。GPT-6.3 Astra 页面明列 `low/medium/high/xhigh/max`；GPT-6.2 Sol 页面只声明拒绝 `none`、不列举档位，另存官方推理指南快照（`guide_source`）确认两条协议接受该字段。
+- 目录落点：新增 `openai/gpt-6.2-sol`、`openai/gpt-6.3-astra`，目录 revision 2→3；两条协议 `function_calling=supported`、`required_tool_choice=true`、无约束；窗口 1,050,000、输入 922,000、输出 128,000；`input_modalities=[text, image]`。
+- **推断项**：GPT-6.2 Sol 的档位集合是无官方来源的产品决定，详见 `docs/openai-model-catalog.md`。初始值两者均取中间档 `high`（官方未注明）。
+- 未做的字段：GPT-6.3 Astra 的 audio 输入未声明（模态枚举不支持，属行为字段扩展）。
+- 既有缺陷修复：`scripts/validate_openai_model_catalog.py` 自引入 `required_tool_choice` 起即报错（v2→v1 投影未剥离该字段），此前无法运行。
+- 测试看护：`validate_openai_model_catalog.py --self-test` 断言 11 个模型的证据、默认值、约束与绑定，负例 17 个，其中 `reviewed_inference`（推断档位的模型不得标为已审核）、`widened_inference`（推断集合不得增删）、`unattested_none`/`unattested_none_62`（档位须有页面证据）、`invented_chat_ban`（约束须有页面证据）为本次新增；`model_catalog_tests.rs` 目录计数 25→27；`endpoint_acceptance_tests.rs` 与 `web_host_tests.rs::every_catalog_template_default_is_saveable_with_versioned_requirements` 自动遍历新 profile。
+- 后续：OpenAI 公布 6.2 Sol 档位清单后以原文替换推断；目录校验器目前不在 `scripts/ci.sh` 中，需要单独决定是否纳入权威门禁。
