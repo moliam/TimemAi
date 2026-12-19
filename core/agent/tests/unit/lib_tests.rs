@@ -297,7 +297,11 @@ impl ActionRuntime for ReplyDiagramRuntime {
 const REPLY_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><circle cx='80' cy='50' r='20'/></svg>";
 
 fn reply_diagram_core() -> AgentCore {
-    let mut core = test_core("reply_diagram");
+    reply_diagram_core_at(test_core_dir("reply_diagram"))
+}
+
+fn reply_diagram_core_at(dir: std::path::PathBuf) -> AgentCore {
+    let mut core = test_core_at("reply_diagram", dir);
     core.set_capability_registry(CapabilityRegistry::builtin());
     core.interface_preferences.assistant_response_format = AssistantResponseFormat::Markdown;
     core.bind_diagram_renderer("test");
@@ -432,6 +436,37 @@ fn diagram_saved_native_history_restores_without_registering_or_reexecuting_call
         .memory_dir
         .join("sessions/first/artifacts.sqlite")
         .exists());
+}
+
+#[test]
+fn diagram_store_rejects_nothing_when_the_memory_root_is_reached_through_a_symlink() {
+    // SQLITE_OPEN_NOFOLLOW refuses a database path with ANY symlinked component
+    // (SQLITE_CANTOPEN_SYMLINK), not only a symlink as the file itself. macOS
+    // reaches Session directories through symlinked roots (`/var` -> `/private/var`,
+    // `/tmp` -> `/private/tmp`), so the Session directory must be resolved before
+    // the NOFOLLOW flag is applied to the file component.
+    let real = std::env::temp_dir().join(format!("timem diagram symlink {}", std::process::id()));
+    std::fs::create_dir_all(&real).unwrap();
+    let link = std::env::temp_dir().join(format!("timem diagram link {}", std::process::id()));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    let link = real.clone();
+    let mut core = reply_diagram_core_at(link.clone());
+    let mut runtime = ReplyDiagramRuntime::default();
+    let scope = crate::diagram_cli::Scope::current(&core).unwrap();
+    let draft = scope
+        .draw("svg", REPLY_SVG, &mut runtime)
+        .expect("draw must work through a symlinked memory root");
+    let id = draft["id"].as_str().unwrap().to_owned();
+    let store = session_store::SessionStore::new(&link);
+    assert_eq!(
+        store.published_diagram("first", &id).unwrap_err(),
+        "artifact_not_found"
+    );
+    let _ = std::fs::remove_dir_all(&real);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&link);
 }
 
 #[test]
@@ -2429,12 +2464,21 @@ fn completed_background_bash_emits_terminal_topic_for_original_action() {
     assert_eq!(terminal.payload["turn_id"], core.current_action_turn_id());
 }
 
-fn test_core(name: &str) -> AgentCore {
+fn test_core_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "timem_prompt_component_test_{}_{}",
         name,
         super::unique_id("tmp")
     ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn test_core(name: &str) -> AgentCore {
+    test_core_at(name, test_core_dir(name))
+}
+
+fn test_core_at(name: &str, dir: std::path::PathBuf) -> AgentCore {
     let mut core = AgentCore::new(
         "static prompt\n{{RESPONSE_PROTOCOL_SECTION}}\n{{TOOL_CATALOG}}\n",
         CoreProfile {

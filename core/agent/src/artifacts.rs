@@ -87,6 +87,13 @@ impl SessionStore {
                 return Err("artifact_session_unavailable");
             }
         }
+        // SQLITE_OPEN_NOFOLLOW rejects a database path with ANY symlinked path
+        // component (SQLITE_CANTOPEN_SYMLINK, extended 1550), not only a symlink
+        // in the final component. macOS reaches Session directories through
+        // symlinked roots (`/var` -> `/private/var`, `/tmp` -> `/private/tmp`, or a
+        // user-chosen symlinked MEM root), so resolve the directory first and keep
+        // NOFOLLOW protecting the file component itself.
+        let dir = fs::canonicalize(&dir).map_err(|_| "artifact_store_unavailable")?;
         let path = dir.join("artifacts.sqlite");
         match fs::symlink_metadata(&path) {
             Ok(m) if m.is_file() => (),
