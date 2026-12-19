@@ -5,6 +5,9 @@ the full setup reference.
 
 ## Install
 
+To run Timem without installing Rust or a compiler, use a
+[prebuilt release archive](#prebuilt-release-archives).
+
 ### One-line install from the latest Release
 
 macOS/Linux:
@@ -122,7 +125,7 @@ Compatibility contract of both upgraders:
 
 Both online and checkout flows are source builds. They require:
 
-- Windows: stable Rust with the `x86_64-pc-windows-msvc` host and Microsoft
+- Windows: rustup or compatible Rust with the `x86_64-pc-windows-msvc` host and Microsoft
   Visual C++ Build Tools with the x64 C++ workload. `install.ps1` locates and
   initializes `VsDevCmd.bat`; it does not require an administrator shell.
 - macOS: Xcode Command Line Tools and `curl`.
@@ -130,17 +133,27 @@ Both online and checkout flows are source builds. They require:
   possible `install.sh` installs missing packages through the system package
   manager.
 
-On macOS/Linux, if Rust/cargo is missing, `install.sh` installs the Rust toolchain
-with rustup. Cargo 1.83+ is required. To disable automatic Rust install/update:
+Source builds require **Rust and Cargo 1.89.0 or newer**. Just run the installer;
+no toolchain prefix or directory override is needed. Before fetching dependencies,
+the installer checks both tools, reuses a compatible active toolchain or looks for
+an installed native stable or numbered release. If necessary, rustup installs the
+minimum toolchain with the minimal profile alongside existing versions. Selection
+is local to the build; it does not switch an existing rustup default.
+
+On macOS/Linux, `install.sh` can also bootstrap rustup. Windows users without
+rustup or a compatible MSVC toolchain can install rustup or use the prebuilt
+archive. Set `TIMEM_SHELL_SKIP_RUST_INSTALL=1` to allow only installed toolchains;
+if none qualifies, the installer stops before fetching crates. For example:
 
 ```bash
 TIMEM_SHELL_SKIP_RUST_INSTALL=1 ./install.sh
 ```
 
-Both platform installers run:
+Both installers use the same selected toolchain for these steps. Prefetching is
+limited to the native host so a download for an unrelated platform cannot block it:
 
 ```bash
-cargo fetch --locked
+cargo fetch --locked --target "$(rustc -vV | awk '/^host: / {print $2}')"
 cargo build --locked --release --bin timem
 ```
 

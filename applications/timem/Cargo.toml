@@ -2,6 +2,7 @@
 name = "timem"
 build = "build.rs"
 edition.workspace = true
+rust-version = "1.89.0"
 version.workspace = true
 license.workspace = true
 

@@ -27,15 +27,23 @@ performance changes, and upgrade guidance.
 
 ## Install or update
 
+**No Rust or build tools needed:** download the prebuilt `timem` archive for
+Windows x64, macOS (Apple Silicon or Intel), or Linux (x64 or arm64) from the
+[latest release](https://github.com/moliam/TimemAi/releases/latest). Verify it
+against the matching `.sha256` file, extract it, add the directory to PATH, and
+run `timem`. Exit Timem before replacing a running executable on Windows.
+
+### One-line install from source
+
 Use the same command for both the first installation and future updates.
 
-### macOS / Linux
+#### macOS / Linux
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/moliam/TimemAi/main/install.sh | bash
 ```
 
-### Windows PowerShell
+#### Windows PowerShell
 
 ```powershell
 irm https://raw.githubusercontent.com/moliam/TimemAi/main/install-online.ps1 | iex
@@ -51,16 +59,12 @@ Your MEM workspaces, Sessions, model settings, and user configuration are
 preserved when you update. On Windows, exit Timem before rerunning the command.
 
 The installer builds the latest formal GitHub Release in a temporary directory,
-installs the `timem` executable, and removes the temporary source. Rust and the
-platform C/C++ build tools are required; Node.js is not required.
+installs the `timem` executable, and removes the temporary source. It automatically
+selects a compatible Rust toolchain for this build without switching your existing
+default. macOS/Linux can bootstrap Rust; on Windows, install rustup and the MSVC
+build tools first. No Node.js or toolchain prefix is needed.
 
-Prebuilt `timem` archives for Windows x64, macOS (Apple Silicon and Intel), and
-Linux (x64 and arm64) are attached to every GitHub Release, each with a `.sha256` sidecar:
-extract, add the directory to PATH, and run `timem`. Exit Timem before
-replacing a running executable on Windows.
-
-Already installed? Upgrade in one command (same command for every future
-update):
+### Upgrade an existing installation with a prebuilt binary
 
 macOS / Linux:
 
@@ -78,6 +82,8 @@ The upgrader downloads the prebuilt archive for your platform, verifies its
 checksum, backs up and replaces the executable, and checks the new binary; it
 rolls back automatically if the check fails. MEM workspaces, Sessions,
 credentials, and user configuration are preserved.
+
+### Install from a checkout
 
 Developers who prefer a source checkout can clone the repository and run
 `./install.sh` on macOS/Linux or `install.ps1` on Windows. Checkout installs use

@@ -485,6 +485,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Source installers now check both Rust and Cargo before fetching dependencies.
+  They reuse a compatible toolchain or provision Rust 1.89.0 with rustup without
+  switching an existing default. Fetch only requests native dependencies.
+
 ### Added
 
 - Prebuilt release assets: publishing a Release now builds and uploads

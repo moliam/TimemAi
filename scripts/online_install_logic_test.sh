@@ -46,29 +46,41 @@ CURL
 chmod +x "$test_root/fake-curl"
 
 mkdir -p "$test_root/fake-bin"
+# Exercise an outdated default and an installed compatible toolchain through
+# both forms of the bootstrap, without touching the runner's real rustup.
+cat > "$test_root/fake-bin/rustup" <<'RUSTUP'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  'toolchain list') echo '1.100.1-x86_64-unknown-linux-gnu' ;;
+  'run 1.100.1 '*) shift 2; export FIXTURE_RUST=1.100.1; exec "$@" ;;
+  *) echo "unexpected rustup arguments: $*" >&2; exit 2 ;;
+esac
+RUSTUP
+cat > "$test_root/fake-bin/rustc" <<'RUSTC'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = -vV ]
+printf 'host: x86_64-unknown-linux-gnu\nrelease: %s\n' "${FIXTURE_RUST:-1.83.0}"
+RUSTC
 cat > "$test_root/fake-bin/cargo" <<'CARGO'
 #!/usr/bin/env bash
 set -euo pipefail
-case "${1:-}" in
-  --version)
-    echo 'cargo 1.90.0'
-    ;;
-  fetch)
-    ;;
-  build)
+case "$*" in
+  --version) echo "cargo ${FIXTURE_RUST:-1.83.0}" ;;
+  'fetch --locked --target x86_64-unknown-linux-gnu')
+    [ "${FIXTURE_RUST:-}" = 1.100.1 ]; touch fetched ;;
+  'build --locked --release --bin timem')
+    [ "${FIXTURE_RUST:-}" = 1.100.1 ] && [ -f fetched ] || exit 3
     mkdir -p target/release
-    printf '#!/usr/bin/env bash
-echo timem fixture
-' > target/release/timem
-    chmod +x target/release/timem
-    ;;
-  *)
-    echo "unexpected cargo arguments: $*" >&2
-    exit 2
-    ;;
+    printf '#!/usr/bin/env bash\necho timem fixture\n' > target/release/timem
+    chmod +x target/release/timem ;;
+  *) echo "unexpected cargo arguments: $*" >&2; exit 2 ;;
 esac
 CARGO
-chmod +x "$test_root/fake-bin/cargo"
+chmod +x "$test_root/fake-bin/"{cargo,rustc,rustup}
+export TIMEM_SHELL_SKIP_RUST_INSTALL=1
+unset FIXTURE_RUST
 
 [ "$(ONLINE_CURL_BIN="$test_root/fake-curl" resolve_online_version latest)" = "v9.8.7" ]
 [ "$(resolve_online_version v2.0.0)" = "v2.0.0" ]

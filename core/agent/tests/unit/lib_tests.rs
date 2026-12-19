@@ -301,7 +301,7 @@ fn reply_diagram_core() -> AgentCore {
 }
 
 fn reply_diagram_core_at(dir: std::path::PathBuf) -> AgentCore {
-    let mut core = test_core_at("reply_diagram", dir);
+    let mut core = test_core_at(dir);
     core.set_capability_registry(CapabilityRegistry::builtin());
     core.interface_preferences.assistant_response_format = AssistantResponseFormat::Markdown;
     core.bind_diagram_renderer("test");
@@ -452,7 +452,7 @@ fn diagram_store_rejects_nothing_when_the_memory_root_is_reached_through_a_symli
     std::os::unix::fs::symlink(&real, &link).unwrap();
     #[cfg(windows)]
     let link = real.clone();
-    let mut core = reply_diagram_core_at(link.clone());
+    let core = reply_diagram_core_at(link.clone());
     let mut runtime = ReplyDiagramRuntime::default();
     let scope = crate::diagram_cli::Scope::current(&core).unwrap();
     let draft = scope
@@ -568,6 +568,35 @@ fn diagram_drafts_readback_and_publications_are_session_scoped() {
         .all(|exchange| exchange.calls.is_empty() && exchange.results.is_empty()));
     assert_eq!(runtime.publications.len(), 2);
     assert_eq!(runtime.probes, 1);
+}
+
+#[test]
+fn diagram_limits_are_shared_and_failed_publication_returns_its_slot() {
+    let core = reply_diagram_core();
+    let mut runtime = ReplyDiagramRuntime::default();
+    let scope = crate::diagram_cli::Scope::current(&core).unwrap();
+    let other = scope.clone();
+    let draft = scope.draw("svg", REPLY_SVG, &mut runtime).unwrap();
+    let id = draft["id"].as_str().unwrap();
+    for _ in 1..diagram::MAX_DRAWS {
+        assert!(scope.draw("svg", "", &mut runtime).is_err());
+    }
+    assert!(other
+        .draw("svg", REPLY_SVG, &mut runtime)
+        .unwrap_err()
+        .starts_with("draw_limit:"));
+    assert!(other.publish("missing", &mut runtime).is_err());
+    for _ in 0..diagram::MAX_PUBLICATIONS {
+        scope.publish(id, &mut runtime).unwrap();
+    }
+    assert!(other
+        .publish(id, &mut runtime)
+        .unwrap_err()
+        .starts_with("publication_limit:"));
+    assert_eq!(
+        runtime.publications.len(),
+        usize::from(diagram::MAX_PUBLICATIONS)
+    );
 }
 
 #[test]
@@ -2475,10 +2504,10 @@ fn test_core_dir(name: &str) -> std::path::PathBuf {
 }
 
 fn test_core(name: &str) -> AgentCore {
-    test_core_at(name, test_core_dir(name))
+    test_core_at(test_core_dir(name))
 }
 
-fn test_core_at(name: &str, dir: std::path::PathBuf) -> AgentCore {
+fn test_core_at(dir: std::path::PathBuf) -> AgentCore {
     let mut core = AgentCore::new(
         "static prompt\n{{RESPONSE_PROTOCOL_SECTION}}\n{{TOOL_CATALOG}}\n",
         CoreProfile {

@@ -82,6 +82,19 @@ pub(crate) struct Budget {
     publications: AtomicU8,
 }
 
+// AtomicU8::try_update is not stable on the minimum Rust release. Reserve
+// only below the limit, retrying only if another command changed the count.
+fn reserve(counter: &AtomicU8, limit: u8) -> bool {
+    let mut used = counter.load(Ordering::Relaxed);
+    while used < limit {
+        match counter.compare_exchange(used, used + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => used = actual,
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Scope {
     memory_dir: PathBuf,
@@ -125,12 +138,9 @@ impl Scope {
         if runtime.should_cancel() {
             return Err("cancelled".into());
         }
-        self.budget
-            .draws
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < diagram::MAX_DRAWS).then_some(n + 1)
-            })
-            .map_err(|_| "draw_limit: publish an existing draft or use text")?;
+        if !reserve(&self.budget.draws, diagram::MAX_DRAWS) {
+            return Err("draw_limit: publish an existing draft or use text".into());
+        }
         let check = match format {
             "svg" => {
                 let size = diagram::validate(source).map_err(|e| format!("invalid_svg: {e}"))?;
@@ -187,12 +197,9 @@ impl Scope {
         if runtime.should_cancel() {
             return Err("cancelled".into());
         }
-        self.budget
-            .publications
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < diagram::MAX_PUBLICATIONS).then_some(n + 1)
-            })
-            .map_err(|_| "publication_limit: use text")?;
+        if !reserve(&self.budget.publications, diagram::MAX_PUBLICATIONS) {
+            return Err("publication_limit: use text".into());
+        }
         let format = SessionStore::new(&self.memory_dir)
             .publish_diagram(&self.session, id)
             .inspect_err(|_| {

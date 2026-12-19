@@ -30,6 +30,15 @@ assert_version_at_least "2.0.0" "1.99.9"
 assert_version_below "1.77.9" "1.78.0"
 assert_version_below "0.99.0" "1.0.0"
 
+assert_version_at_least "1.89.0" "$MIN_RUST_VERSION"
+assert_version_at_least "1.100.1" "$MIN_RUST_VERSION"
+assert_version_below "1.88.9" "$MIN_RUST_VERSION"
+assert_version_below "invalid" "$MIN_RUST_VERSION"
+
+# Keep the standalone bootstraps (also used with older tags) and the product in sync.
+grep -Fxq "rust-version = \"$MIN_RUST_VERSION\"" "$ROOT_DIR/applications/timem/Cargo.toml"
+grep -Fxq "\$MinRustVersion = [Version]'$MIN_RUST_VERSION'" "$ROOT_DIR/install.ps1"
+
 case "$(detect_os)" in
   macos|linux|windows|unsupported) ;;
   *)
@@ -139,17 +148,74 @@ for forbidden in "Env template:" "Update later from this git clone" "/timem-onli
   fi
 done
 
-if ! grep -q 'cargo fetch --locked' "$ROOT_DIR/install.sh"; then
-  echo "install script should fetch Rust crate dependencies from Cargo.lock before building" >&2
-  exit 1
-fi
+# Exercise the installer entry points, including the exact command, arguments
+# and toolchain used by both Cargo phases. No real rustup state or network.
+check_rust() (
+  local scenario="$1" expected="$2"
+  export CARGO_HOME="$atomic_test_dir/cargo" TIMEM_SHELL_SKIP_RUST_INSTALL=1
+  local trace="$atomic_test_dir/$scenario.log" selected=path current=1.83.0 compiler=1.83.0 installed=0
+  case "$scenario" in
+    current) current=1.89.0; compiler=1.89.0 ;;
+    mixed) current=1.90.0 ;;
+    provision|broken) TIMEM_SHELL_SKIP_RUST_INSTALL=0 ;;
+  esac
+  cargo() {
+    case "$1" in
+      --version) echo "cargo $current" ;;
+      *) echo "$selected cargo $*" >> "$trace" ;;
+    esac
+  }
+  rustc() {
+    [ "$1" = -vV ] || return 1
+    printf 'host: aarch64-apple-darwin\nrelease: %s\n' "$compiler"
+  }
+  rustup() {
+    case "$*" in
+      'toolchain list')
+        echo 'stable-aarch64-apple-darwin (active, default)'
+        echo '1.78.0-aarch64-apple-darwin'
+        if [[ "$scenario" == reuse || "$scenario" == mixed ]]; then
+          echo '1.100.1-aarch64-apple-darwin'
+        fi ;;
+      'run '*)
+        local selected="$2" current="$2" compiler="$2"
+        case "$selected" in
+          stable) current=1.83.0; compiler=1.83.0 ;;
+          "$MIN_RUST_VERSION") [ "$installed" = 1 ] || return 1 ;;
+        esac
+        shift 2; "$@" ;;
+      "toolchain install $MIN_RUST_VERSION --profile minimal --no-self-update")
+        echo install >> "$trace"
+        if [ "$scenario" != broken ]; then installed=1; fi ;;
+      *) echo "unexpected rustup $*" >> "$trace"; return 1 ;;
+    esac
+  }
+  : > "$trace"
+  if [ "$expected" = fail ]; then
+    if (ensure_rust) > "$trace.out" 2>&1; then
+      echo "unexpected success: $scenario" >&2; exit 1
+    fi
+    grep -Fq "Rust and Cargo >= $MIN_RUST_VERSION" "$trace.out"
+    if [ "$scenario" = disabled ]; then [ ! -s "$trace" ]; else [ "$(cat "$trace")" = install ]; fi
+    exit 0
+  fi
+  ensure_rust
+  fetch_rust_dependencies
+  build_release_binary
+  {
+    if [ "$scenario" = provision ]; then echo install; fi
+    echo "$expected cargo fetch --locked --target aarch64-apple-darwin"
+    echo "$expected cargo build --locked --release --bin timem"
+  } | diff -u - "$trace"
+)
+check_rust current path
+check_rust reuse 1.100.1
+check_rust mixed 1.100.1
+check_rust provision "$MIN_RUST_VERSION"
+check_rust disabled fail
+check_rust broken fail
 
-if ! grep -q 'cargo build --locked --release --bin timem' "$ROOT_DIR/install.sh"; then
-  echo "install script should build the unified release executable with locked dependencies" >&2
-  exit 1
-fi
-
-if grep -q 'cargo build --locked .*timem_shell' "$ROOT_DIR/install.sh"; then
+if grep -Eq 'build --locked .*timem_shell' "$ROOT_DIR/install.sh"; then
   echo "install script must not build a second Shell executable" >&2
   exit 1
 fi

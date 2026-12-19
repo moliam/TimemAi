@@ -86,6 +86,13 @@ Acceptance:
 
 - `./install.sh` installs one `timem` executable plus a `timem-web` compatibility alias without
   requiring undocumented manual steps.
+- Start with an older default Rust and a compatible numbered release. Run the
+  checkout and one-line installers without a prefix. Confirm both use the installed
+  release for fetch and build, `timem --help` succeeds, and the original default
+  is unchanged. Repeat on Windows with x64 MSVC and `install.ps1`.
+- With only an old toolchain, verify `TIMEM_SHELL_SKIP_RUST_INSTALL=1` fails
+  before Cargo fetch. Unset the flag and confirm rustup adds a minimal compatible
+  toolchain. Also exercise a fresh macOS/Linux user without rustup.
 - `cp env_template env && source env` works after adding a test API key/model.
 - `timem --help` matches README startup/config guidance.
 - `timem --shell` starts, `/help` is intercepted by the shell UI, and `/exit` exits.

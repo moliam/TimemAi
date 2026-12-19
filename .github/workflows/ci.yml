@@ -33,6 +33,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Latest stable alone cannot detect a locked dependency raising the MSRV.
+  install-msrv:
+    name: Source install with minimum Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and smoke-test the checkout with an empty rustup home
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RUSTUP_HOME="$RUNNER_TEMP/timem-msrv-rustup"
+          export TIMEM_SHELL_INSTALL_DIR="$RUNNER_TEMP/timem-msrv/bin"
+          ./install.sh
+          minimum=$(sed -nE 's/^rust-version = "([0-9.]+)"$/\1/p' applications/timem/Cargo.toml)
+          test -n "$minimum"
+          test "$(rustc --version | awk '{print $2}')" = "$minimum"
+          test "$(cargo --version | awk '{print $2}')" = "$minimum"
+          "$TIMEM_SHELL_INSTALL_DIR/timem" --help
+
   # macos-15-intel is intentionally excluded from the gate matrix: the shared
   # Intel runner repeatedly failed on unrelated timing-sensitive tests and
   # browser acceptances while the same commit stayed green on ubuntu and both

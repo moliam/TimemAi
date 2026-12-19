@@ -30722,7 +30722,7 @@ fn session_model_telemetry_live_updates_pair_by_worker_then_clear_on_reset() {
             } if session_id == "session_a" => Some(telemetry),
             _ => None,
         })
-        .last()
+        .next_back()
         .expect("live model response should publish its Host telemetry projection");
     assert_eq!(live_update.samples, 2);
     assert!((live_update.tokens_per_second.unwrap() - 500_000.0 / 6_000.0).abs() < 1e-9);

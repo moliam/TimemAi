@@ -17,7 +17,9 @@ COMMAND_NAME="timem"
 WEB_ALIAS_NAME="timem-web"
 OLD_BIN_NAME="timem-native-rs"
 OLD_WRAPPER_NAME="timem-shell"
-MIN_RUST_VERSION="1.83.0"
+MIN_RUST_VERSION="1.89.0"
+RUST_HOST=""
+CARGO_COMMAND=(cargo)
 
 cd "$ROOT_DIR"
 
@@ -206,36 +208,53 @@ ensure_build_dependencies() {
   esac
 }
 
+# Probe the exact pair we will use for both fetch and build. An optional
+# `rustup run <version>` prefix affects only the child process, not other projects.
+try_rust() {
+  local cargo_info rust_info host
+  cargo_info="$(RUSTUP_AUTO_INSTALL=0 "$@" cargo --version 2>/dev/null)" || return 1
+  rust_version_at_least "$(awk 'NR==1 && $1=="cargo" {print $2}' <<< "$cargo_info")" "$MIN_RUST_VERSION" || return 1
+  rust_info="$(RUSTUP_AUTO_INSTALL=0 "$@" rustc -vV 2>/dev/null)" || return 1
+  rust_version_at_least "$(awk '/^release: / {print $2}' <<< "$rust_info")" "$MIN_RUST_VERSION" || return 1
+  host="$(awk '/^host: / {print $2}' <<< "$rust_info")"
+  [[ "$host" =~ ^[a-zA-Z0-9_]+(-[a-zA-Z0-9_.]+)+$ ]] || return 1
+  RUST_HOST="$host"
+  CARGO_COMMAND=("$@" cargo)
+  echo "Using $cargo_info ($RUST_HOST)."
+}
+
 ensure_rust() {
-  if command -v cargo >/dev/null 2>&1 && rust_version_at_least "$(cargo --version | awk '{print $2}')" "$MIN_RUST_VERSION"; then
-    return
+  local toolchain ignored cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+  if try_rust; then return; fi
+
+  if ! command -v rustup >/dev/null 2>&1 && [ -x "$cargo_bin/rustup" ]; then
+    export PATH="$cargo_bin:$PATH"
+  fi
+  if command -v rustup >/dev/null 2>&1; then
+    # Use short official names so rustup selects the native host, not a
+    # foreign target or an arbitrary linked toolchain. Never update stable in place.
+    while read -r toolchain ignored; do
+      toolchain="${toolchain%%-*}"
+      [[ "$toolchain" == stable || "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+      if try_rust rustup run "$toolchain"; then return; fi
+    done < <(rustup toolchain list)
   fi
 
   if [ "${TIMEM_SHELL_SKIP_RUST_INSTALL:-0}" = "1" ]; then
-    echo "error: cargo >= $MIN_RUST_VERSION is required. Install or update Rust from https://rustup.rs/ first." >&2
+    echo "error: Rust and Cargo >= $MIN_RUST_VERSION are required; automatic installation is disabled." >&2
     exit 1
   fi
 
+  echo "Installing Rust $MIN_RUST_VERSION for this build..."
   if command -v rustup >/dev/null 2>&1; then
-    echo "Updating Rust toolchain with rustup; Cargo >= $MIN_RUST_VERSION is required..."
-    rustup update stable
-    rustup default stable
-  elif command -v curl >/dev/null 2>&1; then
-    echo "Rust/cargo not found or too old. Installing Rust toolchain with rustup..."
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    rustup toolchain install "$MIN_RUST_VERSION" --profile minimal --no-self-update
   else
-    echo "error: curl is required to install Rust automatically." >&2
-    echo "Install Rust manually from https://rustup.rs/ or rerun after installing curl." >&2
-    exit 1
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
+      -y --profile minimal --default-toolchain "$MIN_RUST_VERSION" --no-modify-path
+    export PATH="$cargo_bin:$PATH"
   fi
-
-  if [ -f "$HOME/.cargo/env" ]; then
-    # shellcheck disable=SC1090
-    . "$HOME/.cargo/env"
-  fi
-
-  if ! command -v cargo >/dev/null 2>&1 || ! rust_version_at_least "$(cargo --version | awk '{print $2}')" "$MIN_RUST_VERSION"; then
-    echo "error: cargo >= $MIN_RUST_VERSION is required after Rust setup." >&2
+  if ! try_rust rustup run "$MIN_RUST_VERSION"; then
+    echo "error: Rust and Cargo >= $MIN_RUST_VERSION are required after Rust setup." >&2
     exit 1
   fi
 }
@@ -244,6 +263,7 @@ rust_version_at_least() {
   local actual="${1%%-*}"
   local required="$2"
   local actual_major actual_minor actual_patch required_major required_minor required_patch
+  [[ "$actual" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   IFS=. read -r actual_major actual_minor actual_patch <<< "$actual"
   IFS=. read -r required_major required_minor required_patch <<< "$required"
   actual_major="${actual_major:-0}"
@@ -265,10 +285,9 @@ rust_version_at_least() {
 
 fetch_rust_dependencies() {
   echo "Fetching Rust crate dependencies from Cargo.lock..."
-  echo "Cargo will download crates such as termimad automatically; no manual crate install is needed."
-  if ! cargo fetch --locked; then
+  if ! "${CARGO_COMMAND[@]}" fetch --locked --target "$RUST_HOST"; then
     echo "error: failed to fetch Rust crate dependencies." >&2
-    echo "Check network access to crates.io, then rerun ./install.sh." >&2
+    echo "See the Cargo error above, then rerun ./install.sh." >&2
     exit 1
   fi
 }
@@ -279,7 +298,7 @@ build_release_binary() {
     echo "error: embedded Timem Web assets are missing from this source package." >&2
     exit 1
   fi
-  if ! cargo build --locked --release --bin timem; then
+  if ! "${CARGO_COMMAND[@]}" build --locked --release --bin timem; then
     echo "error: release build failed." >&2
     echo "If this is a fresh machine, rerun ./install.sh after confirming Rust and system build dependencies installed successfully." >&2
     exit 1
