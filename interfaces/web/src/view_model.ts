@@ -2560,6 +2560,20 @@ export function completedModelEventsByRound(
 
 /** Streaming Welford aggregation over completed model requests only. */
 export function sessionModelTelemetry(session: Session): SessionModelTelemetry {
+  const projection = session.model_telemetry;
+  if (projection) {
+    const result: SessionModelTelemetry = { samples: projection.samples };
+    if (projection.tokens_per_second !== undefined) {
+      result.tokensPerSecond = projection.tokens_per_second;
+    }
+    if (projection.ttft_mean_seconds !== undefined) {
+      result.ttftMeanSeconds = projection.ttft_mean_seconds;
+    }
+    if (projection.ttft_std_dev_seconds !== undefined) {
+      result.ttftStdDevSeconds = projection.ttft_std_dev_seconds;
+    }
+    return result;
+  }
   let completionTokens = 0;
   let modelLatencyMs = 0;
   let samples = 0;
@@ -2649,6 +2663,14 @@ function retainRecentModelPulseSample(
 }
 
 export function sessionModelPulse(session: Session): SessionModelPulse {
+  const projection = session.model_telemetry;
+  if (projection) {
+    return {
+      tokensPerSecond: projection.pulse.tokens_per_second,
+      ttftSeconds: projection.pulse.ttft_seconds,
+      cacheHitPercent: projection.pulse.cache_hit_percent,
+    };
+  }
   const resetAtMs = session.telemetry_reset_at_ms ?? undefined;
   const recent: ModelPulseSample[] = [];
   for (const turn of session.turns) {

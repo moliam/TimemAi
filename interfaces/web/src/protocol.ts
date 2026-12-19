@@ -148,6 +148,19 @@ export type MessageQueueProjection = {
   dispatching_command_id?: string | null;
 };
 
+/** Host-computed whole-history model telemetry for Session Insights. */
+export type SessionModelTelemetryProjection = {
+  tokens_per_second?: number;
+  ttft_mean_seconds?: number;
+  ttft_std_dev_seconds?: number;
+  samples: number;
+  pulse: {
+    tokens_per_second: number[];
+    ttft_seconds: number[];
+    cache_hit_percent: number[];
+  };
+};
+
 export type Session = {
   session_id: string;
   /** Host creation time; older Hosts may omit it. */
@@ -239,6 +252,8 @@ export type Session = {
   /** Wall-clock ms of the latest explicit context clear. */
   context_cleared_at_ms?: number | null;
   telemetry_reset_at_ms?: number | null;
+  /** Host-computed whole-history model telemetry; absent on older Hosts. */
+  model_telemetry?: SessionModelTelemetryProjection | null;
 };
 
 /** Flattened host timer projection (Core TimerSpec + host scheduling state). */
@@ -838,6 +853,11 @@ export type WireEvent =
       type: "session_usage_reset";
       session_id: string;
       reset_at_ms: number;
+    }
+  | {
+      type: "session_model_telemetry_updated";
+      session_id: string;
+      telemetry: SessionModelTelemetryProjection;
     }
   | { type: "session_restart_cwd_resolved"; session: Session }
   | { type: "session_deleted"; session_id: string }

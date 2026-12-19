@@ -78,6 +78,8 @@ describe("production wire delivery contract", () => {
     "session_deleted",
     "session_runtime_updated",
     "session_runtime_config_updated",
+    "session_usage_reset",
+    "session_model_telemetry_updated",
     "core_topic",
     "worker_activity",
     "turn_finished",

@@ -1884,7 +1884,8 @@ pub fn read_all_history_records(path: &Path) -> Result<Vec<ChatHistoryRecord>, S
     Ok(records)
 }
 
-fn parse_chat_history_record_line(line: &str) -> Option<ChatHistoryRecord> {
+/// Parses one JSONL history line, including legacy duplicate-key rows.
+pub fn parse_chat_history_record_line(line: &str) -> Option<ChatHistoryRecord> {
     match serde_json::from_str::<ChatHistoryRecord>(line) {
         Ok(record) => Some(record),
         // Historic writer bugs produced duplicated JSON keys (e.g. a trailing

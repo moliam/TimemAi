@@ -7,6 +7,7 @@ mod model_endpoint_import;
 mod model_endpoint_share;
 mod response_preview;
 mod self_upgrade;
+mod session_model_telemetry;
 mod session_resource_monitor;
 mod session_work_file_monitor;
 mod skills;
@@ -28,6 +29,9 @@ use model_endpoint_import::{
     MAX_MODEL_ENDPOINT_IMPORT_CANDIDATES,
 };
 use self_upgrade::{SharedUpgradeRuntime, UpgradePhase};
+use session_model_telemetry::{
+    restore_session_model_telemetry, SessionModelTelemetryState, WebModelTelemetry,
+};
 use websocket_delivery::{command_ack, finish_command_dedup};
 #[cfg(test)]
 use websocket_delivery::{
@@ -818,6 +822,10 @@ struct WebSession {
     #[serde(skip_serializing_if = "Option::is_none")]
     context_cleared_at_ms: Option<u128>,
     telemetry_reset_at_ms: Option<u128>,
+    /// Host-authoritative whole-history model telemetry projection. Derived
+    /// from the complete retained history rather than the slimmed snapshot
+    /// event window, so Session Insights never samples only the turn tail.
+    model_telemetry: SessionModelTelemetryState,
     /// Memo text saved in the restored prompt-context snapshot. A restart
     /// makes the memo inactive; this value only feeds the resume notice.
     #[serde(skip)]
@@ -1480,6 +1488,10 @@ enum WireEvent {
     SessionUsageReset {
         session_id: String,
         reset_at_ms: u128,
+    },
+    SessionModelTelemetryUpdated {
+        session_id: String,
+        telemetry: WebModelTelemetry,
     },
     SessionResourceUsage {
         session_id: String,
@@ -6440,14 +6452,16 @@ fn handle_command_with_id(
         }
         ClientCommand::SessionUsageReset { session_id } => {
             let reset_at_ms = now_ms();
-            {
+            let telemetry = {
                 let mut sessions = state
                     .sessions
                     .lock()
                     .map_err(|_| "session_store_poisoned".to_string())?;
                 let session = sessions.get_mut(&session_id).ok_or("session_not_found")?;
                 session.telemetry_reset_at_ms = Some(reset_at_ms);
-            }
+                session.model_telemetry.clear_observations();
+                session.model_telemetry.projection()
+            };
             let stored = {
                 let sessions = state
                     .sessions
@@ -6462,6 +6476,13 @@ fn handle_command_with_id(
                 reset_at_ms,
             };
             publish_semantic(state, event.clone());
+            publish_semantic(
+                state,
+                WireEvent::SessionModelTelemetryUpdated {
+                    session_id,
+                    telemetry,
+                },
+            );
         }
         ClientCommand::SessionResourceUsageQuery { session_id } => {
             ensure_session_exists(state, &session_id)?;
@@ -8327,6 +8348,7 @@ fn create_session_in_group(
                 timers: Vec::new(),
                 context_cleared_at_ms: None,
                 telemetry_reset_at_ms: None,
+                model_telemetry: SessionModelTelemetryState::default(),
                 previous_memo_for_notice: None,
                 message_queue: SessionMessageQueue::new(MAX_NEXT_TURN_INTENTS),
                 pending_completion_message_id: None,
@@ -9241,6 +9263,30 @@ fn restore_stored_session(
         SESSION_HISTORY_PAGE_LIMIT,
     )?;
     let history_records = history_page.records;
+    let telemetry_reset_at_ms = stored
+        .telemetry_reset_at_ms
+        .and_then(|value| u128::try_from(value).ok());
+    let model_telemetry = match restore_session_model_telemetry(
+        &current_session_store(state)?,
+        &stored.session_id,
+        telemetry_reset_at_ms,
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(error) => {
+            state.runtime_log.record(
+                "session_model_telemetry_restore_failed",
+                json!({
+                    "session_id": stored.session_id,
+                    "reason": error,
+                }),
+            );
+            eprintln!(
+                "[timem_web_warning] session_model_telemetry_restore_failed session_id={:?} reason={error}",
+                stored.session_id
+            );
+            SessionModelTelemetryState::default()
+        }
+    };
     let messages = restored_messages_from_history_records(&history_records);
     let mut turns = restored_turns_from_history_records(history_records);
     mark_restored_interrupted_turn(
@@ -9349,9 +9395,8 @@ fn restore_stored_session(
                 active_memo: None,
                 timers,
                 context_cleared_at_ms: None,
-                telemetry_reset_at_ms: stored
-                    .telemetry_reset_at_ms
-                    .and_then(|value| u128::try_from(value).ok()),
+                telemetry_reset_at_ms,
+                model_telemetry,
                 previous_memo_for_notice: None,
                 message_queue,
                 pending_completion_message_id: None,
@@ -19419,7 +19464,7 @@ fn emit_worker_activity(
     context_id: &str,
     worker_id: &str,
     mut event: Value,
-) {
+) -> Option<ActiveTurnEventRef> {
     event["session_id"] = json!(session_id);
     event["context_id"] = json!(context_id);
     event["worker_id"] = json!(worker_id);
@@ -19434,10 +19479,11 @@ fn emit_worker_activity(
             turn_id: turn_ref.as_ref().map(|value| value.turn_id.clone()),
             timeline_seq: turn_ref.as_ref().map(|value| value.timeline_seq),
             created_at_ms: turn_ref.as_ref().map(|value| value.created_at_ms),
-            turn_event_id: turn_ref.map(|value| value.event_id),
+            turn_event_id: turn_ref.as_ref().map(|value| value.event_id.clone()),
             event,
         },
     );
+    turn_ref
 }
 
 fn mark_core_command_accepted(state: &AppState, session_id: &str, command_id: &str) {
@@ -20379,7 +20425,7 @@ fn handle_scoped_worker_event(
                     eprintln!("[timem_web_debug_error] session_id={session_id:?} reason={error}");
                 }
             }
-            emit_worker_activity(
+            let turn_ref = emit_worker_activity(
                 state,
                 session_id,
                 context_id,
@@ -20391,6 +20437,20 @@ fn handle_scoped_worker_event(
                     "ttft_ms": ttft.map(|value| value.as_millis()),
                 }),
             );
+            if let Some(turn_ref) = turn_ref {
+                if let Ok(mut sessions) = state.sessions.lock() {
+                    if let Some(session) = sessions.get_mut(session_id) {
+                        session.model_telemetry.observe_model_request_completed(
+                            &turn_ref.turn_id,
+                            context_id,
+                            worker_id,
+                            round,
+                            latency,
+                            ttft,
+                        );
+                    }
+                }
+            }
         }
         CoreSessionWorkerEvent::ModelResponseParsed { tool_count } => {
             if let Some(debug) = state.debug.as_ref() {
@@ -20428,13 +20488,39 @@ fn handle_scoped_worker_event(
                     eprintln!("[timem_web_debug_error] session_id={session_id:?} reason={error}");
                 }
             }
-            emit_worker_activity(
+            let turn_ref = emit_worker_activity(
                 state,
                 session_id,
                 context_id,
                 worker_id,
                 json!({ "kind": "model_response", "round": round, "usage": usage, "runtime_phase": runtime_phase }),
             );
+            if let Some(turn_ref) = turn_ref {
+                let telemetry = state.sessions.lock().ok().and_then(|mut sessions| {
+                    let session = sessions.get_mut(session_id)?;
+                    if !session.model_telemetry.observe_model_response(
+                        &turn_ref.turn_id,
+                        context_id,
+                        worker_id,
+                        round,
+                        turn_ref.created_at_ms,
+                        session.telemetry_reset_at_ms,
+                        &usage,
+                    ) {
+                        return None;
+                    }
+                    Some(session.model_telemetry.projection())
+                });
+                if let Some(telemetry) = telemetry {
+                    publish_semantic(
+                        state,
+                        WireEvent::SessionModelTelemetryUpdated {
+                            session_id: session_id.to_string(),
+                            telemetry,
+                        },
+                    );
+                }
+            }
         }
         CoreSessionWorkerEvent::ModelRetry {
             attempt,

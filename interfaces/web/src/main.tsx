@@ -2744,7 +2744,21 @@ function TimemApp() {
         setSessions((current) =>
           current.map((session) =>
             session.session_id === event.session_id
-              ? { ...session, telemetry_reset_at_ms: event.reset_at_ms }
+              ? {
+                  ...session,
+                  telemetry_reset_at_ms: event.reset_at_ms,
+                  model_telemetry: undefined,
+                }
+              : session,
+          ),
+        );
+        return;
+      }
+      if (event.type === "session_model_telemetry_updated") {
+        setSessions((current) =>
+          current.map((session) =>
+            session.session_id === event.session_id
+              ? { ...session, model_telemetry: event.telemetry }
               : session,
           ),
         );

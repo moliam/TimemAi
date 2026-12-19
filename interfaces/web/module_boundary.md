@@ -100,8 +100,11 @@ It may contain:
 - Session Insights (`src/session_insights.tsx`): the header chip and draggable
   floating dashboard are presentation only. Item order, panel position, and pin
   are bounded browser-local preferences (localStorage) and never affect Session
-  or Turn semantics. Token speed and TTFT series derive from existing
-  `worker_activity` events; CPU/memory arrive as read-only, connection-local
+  or Turn semantics. Token speed, TTFT, and the bounded pulse series render the
+  Host's whole-history `model_telemetry` projection built from durable
+  `worker_activity` records, so slimmed snapshot events or the client turn
+  window cannot bias the aggregates; older Hosts fall back to the visible turn
+  events. CPU/memory arrive as read-only, connection-local
   `session_resource_usage` replies to a bounded 2-second query. Unavailable
   dimensions render as unavailable instead of zero, so non-Linux platforms and
   Hosts without cgroup accounting degrade without inventing facts.

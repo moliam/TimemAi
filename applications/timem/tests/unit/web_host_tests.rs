@@ -10657,6 +10657,7 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
         timers: Vec::new(),
         context_cleared_at_ms: None,
         telemetry_reset_at_ms: None,
+        model_telemetry: Default::default(),
         previous_memo_for_notice: None,
         message_queue: SessionMessageQueue::new(MAX_NEXT_TURN_INTENTS),
         pending_completion_message_id: None,
@@ -30469,4 +30470,284 @@ fn skill_defaults_freeze_at_creation_and_restore_and_apply_once_across_groups() 
     assert_eq!((count(&original), count(&legacy), count(&fresh)), (0, 0, 0));
     assert_eq!(count(&create()), 1);
     let _ = std::fs::remove_dir_all(root);
+}
+fn model_activity_history_record(
+    turn_id: &str,
+    created_at_ms: i64,
+    payload: Value,
+) -> ChatHistoryRecord {
+    let mut extra = BTreeMap::new();
+    extra.insert(
+        "source".to_string(),
+        Value::String("worker_activity".to_string()),
+    );
+    extra.insert("payload".to_string(), payload);
+    ChatHistoryRecord::Event {
+        role: ChatHistoryRole::System,
+        turn_id: turn_id.to_string(),
+        created_at_ms,
+        kind: ChatHistoryEventKind::RuntimeNotice,
+        content: "worker_activity".to_string(),
+        extra,
+    }
+}
+
+#[test]
+fn session_model_telemetry_restores_whole_history_beyond_snapshot_event_window() {
+    let _home_sandbox = home_sandbox_guard();
+    let mut state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("session_model_telemetry_restore"));
+    std::fs::create_dir_all(&root).unwrap();
+    let data_dir = root.join("data");
+    let space = "telemetry_restore_mem";
+    let mut template = (*state.template).clone();
+    template.current_dir = root.clone();
+    template.workspace_dirs = vec![root.clone()];
+    template.data_dir = data_dir.clone();
+    template.initial_space = space.to_string();
+    state.template = Arc::new(template);
+    set_test_mem(&state, data_dir, space);
+    state.sessions.lock().unwrap().clear();
+
+    let store = current_session_store(&state).unwrap();
+    let session_id = "session_telemetry_restore";
+    let history_path = store.history_path_for_session(session_id);
+    store
+        .append_history_record(
+            session_id,
+            &ChatHistoryRecord::Message {
+                role: ChatHistoryRole::User,
+                turn_id: "turn_long".to_string(),
+                created_at_ms: 1,
+                kind: Some("task".to_string()),
+                command_id: None,
+                delivery_state: None,
+                content: "long session task".to_string(),
+            },
+        )
+        .unwrap();
+
+    let mut expected_completion = 0.0;
+    let mut expected_latency = 0.0;
+    let mut ttft_values = Vec::new();
+    let mut last_tps = 0.0;
+    for round in 1..=60_u32 {
+        let created_at_ms = i64::from(round) * 100;
+        let latency_ms = 1_000 + round * 10;
+        let ttft_ms = 100 + round * 10;
+        let completion_tokens = 100 + round;
+        expected_completion += f64::from(completion_tokens);
+        expected_latency += f64::from(latency_ms);
+        ttft_values.push(f64::from(ttft_ms) / 1000.0);
+        last_tps = f64::from(completion_tokens) * 1000.0 / f64::from(latency_ms);
+        store
+            .append_history_record(
+                session_id,
+                &model_activity_history_record(
+                    "turn_long",
+                    created_at_ms,
+                    json!({
+                        "session_id": session_id,
+                        "context_id": "ctx_long",
+                        "worker_id": "worker_long",
+                        "kind": "model_request_completed",
+                        "round": round,
+                        "latency_ms": latency_ms,
+                        "ttft_ms": ttft_ms,
+                    }),
+                ),
+            )
+            .unwrap();
+        store
+            .append_history_record(
+                session_id,
+                &model_activity_history_record(
+                    "turn_long",
+                    created_at_ms + 1,
+                    json!({
+                        "session_id": session_id,
+                        "context_id": "ctx_long",
+                        "worker_id": "worker_long",
+                        "kind": "model_response",
+                        "round": round,
+                        "usage": {
+                            "completion_tokens": completion_tokens,
+                            "prompt_tokens": 1_000,
+                            "cached_tokens": 500,
+                        },
+                    }),
+                ),
+            )
+            .unwrap();
+    }
+    let stored = agent_core::session_store::new_stored_session(
+        session_id,
+        "Telemetry restore",
+        &root,
+        StoredSessionProfile::default(),
+        &history_path,
+    );
+    store.upsert_session(&stored).unwrap();
+
+    assert_eq!(restore_stored_sessions(&state).unwrap(), 1);
+    let sessions = state.sessions.lock().unwrap();
+    let restored = &sessions[session_id];
+    assert_eq!(restored.turns.len(), 1);
+    assert_eq!(
+        restored.turns[0].events.len(),
+        RESTORED_TURN_EVENT_LIMIT,
+        "snapshot transport still ships only the bounded event tail"
+    );
+    assert_eq!(restored.turns[0].history_event_count, 120);
+
+    let telemetry = restored.model_telemetry.projection();
+    assert_eq!(telemetry.samples, 60);
+    assert!(
+        (telemetry.tokens_per_second.unwrap() - expected_completion * 1000.0 / expected_latency)
+            .abs()
+            < 1e-6
+    );
+    let ttft_mean = ttft_values.iter().sum::<f64>() / ttft_values.len() as f64;
+    let ttft_variance = ttft_values
+        .iter()
+        .map(|value| (value - ttft_mean).powi(2))
+        .sum::<f64>()
+        / ttft_values.len() as f64;
+    assert!((telemetry.ttft_mean_seconds.unwrap() - ttft_mean).abs() < 1e-9);
+    assert!((telemetry.ttft_std_dev_seconds.unwrap() - ttft_variance.sqrt()).abs() < 1e-9);
+    assert_eq!(
+        telemetry.pulse.tokens_per_second.len(),
+        crate::server::session_model_telemetry::MODEL_PULSE_LIMIT
+    );
+    assert!((telemetry.pulse.tokens_per_second.last().unwrap() - last_tps).abs() < 1e-9);
+    assert_eq!(
+        telemetry.pulse.ttft_seconds.len(),
+        crate::server::session_model_telemetry::MODEL_PULSE_LIMIT
+    );
+    assert_eq!(
+        telemetry.pulse.cache_hit_percent.len(),
+        crate::server::session_model_telemetry::MODEL_PULSE_LIMIT
+    );
+    drop(sessions);
+
+    let snapshot = snapshot_for(&state, TEST_PORT);
+    let snapshot_json = serde_json::to_value(&snapshot).unwrap();
+    let snapshot_session = snapshot_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["session_id"] == session_id)
+        .unwrap();
+    assert_eq!(snapshot_session["model_telemetry"]["samples"], 60);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn session_model_telemetry_live_updates_pair_by_worker_then_clear_on_reset() {
+    let state = routing_test_state();
+    let session_id = "session_a";
+    start_web_turn(&state, session_id, "measure live telemetry").unwrap();
+    let mut events = state.events.subscribe();
+
+    handle_scoped_worker_event(
+        &state,
+        session_id,
+        "ctx_worker_1",
+        "worker_1",
+        CoreSessionWorkerEvent::ModelRequestCompleted {
+            round: 1,
+            latency: Duration::from_millis(2_000),
+            ttft: Some(Duration::from_millis(1_000)),
+        },
+    );
+    handle_scoped_worker_event(
+        &state,
+        session_id,
+        "ctx_worker_2",
+        "worker_2",
+        CoreSessionWorkerEvent::ModelRequestCompleted {
+            round: 1,
+            latency: Duration::from_millis(4_000),
+            ttft: Some(Duration::from_millis(3_000)),
+        },
+    );
+    let response = |completion_tokens: u32| CoreSessionWorkerEvent::ModelResponse {
+        round: 1,
+        usage: UsageStats {
+            completion_tokens,
+            prompt_tokens: 2_000,
+            cached_tokens: 1_000,
+            ..UsageStats::zero()
+        },
+        content: String::new(),
+        reasoning: String::new(),
+        reasoning_truncated: false,
+        tool_calls: Vec::new(),
+        truncated: false,
+        runtime_phase: None,
+    };
+    handle_scoped_worker_event(
+        &state,
+        session_id,
+        "ctx_worker_1",
+        "worker_1",
+        response(100),
+    );
+    handle_scoped_worker_event(
+        &state,
+        session_id,
+        "ctx_worker_2",
+        "worker_2",
+        response(400),
+    );
+
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let telemetry = sessions[session_id].model_telemetry.projection();
+        // Both workers used round 1 in the same turn; distinct worker scopes
+        // must not collide into one timing entry.
+        assert_eq!(telemetry.samples, 2);
+        assert!((telemetry.tokens_per_second.unwrap() - 500_000.0 / 6_000.0).abs() < 1e-9);
+        assert!((telemetry.ttft_mean_seconds.unwrap() - 2.0).abs() < 1e-9);
+        assert!((telemetry.ttft_std_dev_seconds.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(telemetry.pulse.tokens_per_second, vec![50.0, 100.0]);
+    }
+    let published = drain_wire_events(&mut events);
+    let live_update = published
+        .iter()
+        .filter_map(|event| match event {
+            WireEvent::SessionModelTelemetryUpdated {
+                session_id,
+                telemetry,
+            } if session_id == "session_a" => Some(telemetry),
+            _ => None,
+        })
+        .last()
+        .expect("live model response should publish its Host telemetry projection");
+    assert_eq!(live_update.samples, 2);
+    assert!((live_update.tokens_per_second.unwrap() - 500_000.0 / 6_000.0).abs() < 1e-9);
+
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionUsageReset {
+            session_id: session_id.to_string(),
+        },
+    )
+    .unwrap();
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[session_id];
+        assert!(session.telemetry_reset_at_ms.is_some());
+        let telemetry = session.model_telemetry.projection();
+        assert_eq!(telemetry.samples, 0);
+        assert!(telemetry.tokens_per_second.is_none());
+        assert!(telemetry.pulse.tokens_per_second.is_empty());
+    }
+    let published = drain_wire_events(&mut events);
+    assert!(published.iter().any(|event| matches!(
+        event,
+        WireEvent::SessionModelTelemetryUpdated { session_id, telemetry }
+            if session_id == "session_a" && telemetry.samples == 0
+    )));
 }

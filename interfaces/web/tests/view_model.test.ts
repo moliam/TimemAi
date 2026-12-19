@@ -5821,6 +5821,55 @@ describe("model response telemetry", () => {
     expect(sessionModelPulse(sessionValue).ttftSeconds).toEqual([0, 1]);
   });
 
+  it("prefers Host-projected whole-history telemetry over bounded turn events", () => {
+    const value = session("telemetry-host-projection");
+    value.turns = [modelTurn()];
+    value.model_telemetry = {
+      tokens_per_second: 123.5,
+      ttft_mean_seconds: 0.25,
+      ttft_std_dev_seconds: 0.05,
+      samples: 973,
+      pulse: {
+        tokens_per_second: [100, 120],
+        ttft_seconds: [0.3, 0.2],
+        cache_hit_percent: [40, 50],
+      },
+    };
+    expect(sessionModelTelemetry(value)).toEqual({
+      tokensPerSecond: 123.5,
+      ttftMeanSeconds: 0.25,
+      ttftStdDevSeconds: 0.05,
+      samples: 973,
+    });
+    expect(sessionModelPulse(value)).toEqual({
+      tokensPerSecond: [100, 120],
+      ttftSeconds: [0.3, 0.2],
+      cacheHitPercent: [40, 50],
+    });
+  });
+
+  it("maps absent projected metrics without inventing values and falls back when projection is null", () => {
+    const value = session("telemetry-host-projection-empty");
+    value.turns = [modelTurn()];
+    value.model_telemetry = {
+      samples: 0,
+      pulse: { tokens_per_second: [], ttft_seconds: [], cache_hit_percent: [] },
+    };
+    expect(sessionModelTelemetry(value)).toEqual({ samples: 0 });
+    expect(sessionModelPulse(value)).toEqual({
+      tokensPerSecond: [],
+      ttftSeconds: [],
+      cacheHitPercent: [],
+    });
+    value.model_telemetry = null;
+    expect(sessionModelTelemetry(value)).toEqual({
+      tokensPerSecond: 50,
+      ttftMeanSeconds: 0.5,
+      ttftStdDevSeconds: 0.5,
+      samples: 2,
+    });
+  });
+
   it("degrades safely when provider usage or timing is absent", () => {
     const value = modelTurn();
     value.events = value.events.filter(event => event.event_id !== "complete-1" && event.event_id !== "complete-2");
