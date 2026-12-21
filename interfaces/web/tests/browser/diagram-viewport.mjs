@@ -68,9 +68,15 @@ export async function verifyDiagramViewport({ browser, host, makeSession, makeSn
   assert(await evaluate(`!document.querySelector('.svg-diagram img') && cards().slice(0,-2).every(el => !drawn(el))`), "decoded an offscreen diagram");
   await evaluate(`cards().at(-1).querySelector('.mermaid-plus').click()`);
   const zoom = await evaluate(`cards().at(-1).querySelector('.mermaid-scale').textContent`);
+  // A rapid skim: the intermediate position and the jump to the end happen
+  // within one task, so the crossing is shorter than the 80 ms visibility
+  // debounce regardless of runner speed. Waiting two animation frames between
+  // the two positions let a slow frame loop (50–100 ms per frame) outrun the
+  // debounce and legitimately start renders for the blocks it had shown.
   await evaluate(`new Promise(resolve => {
     cards()[20].scrollIntoView({block:'center', behavior:'instant'});
-    requestAnimationFrame(() => requestAnimationFrame(() => { toEnd(); resolve(); }));
+    toEnd();
+    requestAnimationFrame(() => resolve());
   })`);
   await sleep(250);
   await count(1, "rapid scroll through unique sources");
