@@ -1,0 +1,56 @@
+# Prompt 协议、模型能力与会话 Skill
+<!-- Topic: prompt_skills | Created: 2026-12-21 | Updated: 2026-12-21 -->
+<!-- Size: ~56 lines | Archive at: 600 lines -->
+
+## §Quick Reference
+- 静态模板 `resources/system_prompt/system_prompt.md`；实际拼装查 `core/agent/src/prompt_render.rs`，不能只看模板。
+- 查工作指导 `work_instructions.rs`，Skill 扫描与内置版本 `core/agent/src/skills/`，会话操作 `core/session/src/skills.rs`。
+- `resident_skills` 只列已启用且有效的元数据；匹配后读 `SKILL.md`，发现不等于授权或自动执行。
+- Skill 默认值是新建时的快照，MCP 的默认启用列表可被未定制的新会话持续跟随。
+- 工具注册表 `resources/capabilities/tools/registry.rs`；响应协议 `resources/protocol/` 与 `core/agent/src/response_protocol/`。
+- 详见 `docs/session-skills.md`、`docs/skill-mcp-layers.md`、`docs/provider-model-descriptor.md` 第 11 节。
+
+Related files: [data_model.md §会话落盘] [testing.md §协议验收] [architecture.md §Turn 与输入]
+
+## §上下文装配
+- 从 `core/agent/src/prompt_spec.rs`、`prompt_components.rs`、`prompt_render.rs` 区分静态规格、动态组件与最终格式；缓存看 `prompt_cache.rs`。
+- System 后的常驻顺序：`resident_work`（选中的工作规则）→ `resident_skills`（有效索引）→ `resident_work_file`（会话工作笔记），空项省略。
+- 动态 `pd_*` 构成可压缩历史，常驻区按键替换或清空，恢复时按当前会话重建，不把它当历史重放。常驻内容仍占窗口、影响后缀缓存。
+- 请求级 `temp_runtime` 只对当次生效。更新待发组件沿用 `build_next_prompt()`，按时间线保留重复角色，不按角色合并。
+- 变更压缩策略同时看 `context_policy.rs`、`compaction_recovery.rs`。验证一次正常请求与一次压缩后请求，确认常驻项不重、不丢。
+- `AGENTS.md`、`CLAUDE.md` 属工作指导候选；本知识索引用路径按需读取，不假设各宿主都能递归展开导入语法。
+
+Related: [data_model.md §会话落盘] [architecture.md §Turn 与输入] [testing.md §协议验收]
+
+## §模型与工具
+- 区分供应商 API 线协议、模型响应协议、用户可见答案格式。改一项不等于其他两项也改变。
+- JSON/XML 说明分别在 `resources/protocol/json/response_protocol.md` 和 `resources/protocol/xml/response_protocol.md`；同步对应解析、校验、修复、样例与测试。
+- 工具在 `resources/capabilities/tools/` 配对 `.yaml` 与 `.rs`；命令工具的平台清单在 `platform/unix/run_bash.yaml` 和 `platform/windows/run_powershell.yaml`。
+- 只接受当前 schema 声明的参数，不按用户自然语言关键词调度；执行查 `executor.rs`，结果预算查 `tool_result_gate.rs`。
+- `resources/*_model_catalog.json` 及配套 `.sources.json` 存可核对的能力证据，形状查 `resources/provider_model_catalog.schema.json`。不同于私有接入点 [data_model.md §空间与配置]。
+- 新 profile 明示 `required_tool_choice`，注册表与可用目录对称；新推理映射要一起更新 `model_payload.rs`、`model_catalog.rs` 和接入点矩阵。
+
+Related: [testing.md §协议验收] [data_model.md §空间与配置] [hardware_ops.md §配置来源] [project_structure.md §按改动定位]
+
+## §Skill 与 MCP
+- Skill 索引每行一个 `[名称, 简介, 路径]` JSON 数组，简介前 160 字符，整段最多 12 KiB。正文按需 `readfile`，后续引用相对 Skill 定位。
+- 未保存 `default_skills.json` 才使用初始内置 `timem_diagram`。空列表是明确关闭；读取失败也不回退启用。创建会话即写 `skills.json`。
+- 普通模板修改不追改已建会话。显式 `apply_all` 按模板 revision 校验，Host 选目标，覆盖内置/用户级选择并保留项目与自定义项。
+- MCP 服务定义由 MEM 共享，定义是否可用、默认是否开启、是否连接是三个不同维度。新 Web 会话 `mcp_selection_customized=false` 时跟随默认。
+- 首次实际修改 MCP（包括关完）保存独立选择；旧记录缺少标记按独立处理。只查看不改变跟随状态，默认服务连接失败不阻塞发问。
+- 同组分享是一次合并、不持续同步；Skill 保留已有同名决定，MCP 只补可用缺项。操作结果直回和变更通知分开，见 [api_overview.md §有序事件]。
+
+Related: [data_model.md §空间与配置] [api_overview.md §有序事件] [testing.md §Web 验收]
+
+## §绘图
+- Markdown 的静态提示说明两条路径：简单图直接用闭合的 `mermaid` 围栏，或按 `resident_skills` 选择相关已启用 Skill。纯文本和未指定格式不加此提示。
+- 提示提及索引不等于已注入索引。不开 Skill 也能直接展示 Mermaid；不要在 System 写死启用状态、Skill 正文或 CLI 用法。
+- 内置原文 `resources/capabilities/skills/timem_diagram/SKILL.md`；启用时按 `timem://skills/timem_diagram/SKILL.md` 加载，详见 `core/agent/src/skills/builtin.rs`。
+- 直接围栏不生成产物 ID。需要验证或选择版本时，按 Skill 的 `diagram draw` → 检查草稿 → `diagram publish` 操作；重复发布会再次展示，回执不明先读状态。
+- `readfile` 读 `timem://artifacts/<id>` 返回本会话的 Mermaid/SVG 文本与状态，只有已发布项有 `reference`。读取旧图件不依赖当前是否启用 Skill。
+- 工作图示汇总是产品行为，定位 `applications/timem/src/server/work_diagrams.rs` 与 `interfaces/web/src/turn_diagrams.tsx`；不把汇总规则塞进提示或工具。
+
+Related: [data_model.md §图件存储] [testing.md §协议验收] [troubleshooting.md §图示滚动] [project_structure.md §启动路径]
+
+---
+*Updated: 2026-12-21 | Reason: Created by /init1*
