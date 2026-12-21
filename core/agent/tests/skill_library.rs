@@ -148,9 +148,22 @@ fn skill_share_is_idempotent_across_cwds_and_preserves_target_off() {
         (repeat.directories_added, repeat.choices_added, repeat.kept),
         (0, 0, 3)
     );
-    target
-        .remove_directory(extra.parent().unwrap().to_str().unwrap())
-        .unwrap();
+    // Remove by the path the catalog echoes back (what the UI sends), not a
+    // locally rebuilt one: add_directory stores the canonical form, which on
+    // Windows carries the `\\?\` prefix the fixture does not.
+    let customs: Vec<String> = target
+        .catalog(&b)
+        .unwrap()
+        .directories
+        .iter()
+        .filter(|d| d.scope == timem_ui_contract::skills::SkillScope::Custom)
+        .map(|d| d.path.clone())
+        .collect();
+    let custom = customs
+        .iter()
+        .find(|path| Path::new(path).ends_with("custom skill"))
+        .unwrap_or_else(|| panic!("no echoed custom directory: {customs:?}"));
+    target.remove_directory(custom).unwrap();
     assert!(extra.exists());
     assert_eq!(enabled(&target, &b), ["original", "from-a"]);
     assert_eq!(enabled(&source, &a), ["from-a", "common", "extra"]);
