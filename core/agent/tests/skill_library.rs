@@ -15,7 +15,9 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        // Keep the path as the Host received it: canonicalize() yields a verbatim
+        // `\\?\C:\...` form on Windows, which no real TIMEM_RESOURCES_DIR carries.
+        Self(path)
     }
     fn library(&self, id: &str) -> SkillLibrary {
         SessionStore::new(self.0.join("mem"))
