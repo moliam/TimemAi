@@ -12730,8 +12730,7 @@ fn mailbox_tick(state: &AppState) {
             // never wakes `id_abcd`. Mentioned readers are woken normally.
             let silent = mailbox.entries[index].silent == Some(true)
                 && !mail_mentions_all(&mail.msg)
-                && !mail_mentions(&mail.msg, &self_name)
-                && !mail_mentions(&mail.msg, &crate::mailbox::normalize_mailbox_id(&self_name));
+                && !mail_mentions_any_form(&mail.msg, &self_name);
             let delivered = if silent {
                 primary_worker_handle(state, &session_id)
                     .and_then(|worker| worker.queue_runtime_note(prompt))
@@ -13168,10 +13167,70 @@ fn mail_mentions(body: &str, recipient: &str) -> bool {
         .any(|token| token == recipient)
 }
 
+/// The same address written either way (`@id_x` or `@x`) names one reader.
+fn mail_mentions_any_form(body: &str, address: &str) -> bool {
+    mail_mentions(body, address)
+        || mail_mentions(body, &crate::mailbox::normalize_mailbox_id(address))
+}
+
 /// `@all` wakes every recipient.
 fn mail_mentions_all(body: &str) -> bool {
     body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|token| token == "all")
+}
+
+/// What the Host did with one mailbox send topic; the error (if any) is the
+/// reason the tool reports instead of a delivery claim.
+struct MailSendOutcome {
+    mail_id: String,
+    initially_read: bool,
+    error: Option<String>,
+}
+
+fn mailbox_send_refusal(
+    state: &AppState,
+    session_id: &str,
+    sender_mailbox: &MailboxState,
+    code: &str,
+    reason: &str,
+) -> MailSendOutcome {
+    let created_at_ms = now_ms();
+    let mail_id = crate::mailbox::generate_mail_id(
+        &format!("{code}:{session_id}"),
+        created_at_ms,
+        &sender_mailbox.mailbox_name,
+    );
+    let mut ledger = sender_mailbox.clone();
+    ledger.entries.push(MailboxEntry {
+        id: mail_id.clone(),
+        dir: "out".to_string(),
+        peer: String::new(),
+        created_at_ms,
+        state: "failed".to_string(),
+        notified: false,
+        receipt_sent: true,
+        resp_timeout_secs: agent_core::host::MAILBOX_DEFAULT_RESP_TIMEOUT_SECS,
+        recipients: Vec::new(),
+        silent: None,
+    });
+    prune_mailbox_entries(&mut ledger.entries);
+    if let Err(error) = save_mailbox_state(state, session_id, &ledger) {
+        eprintln!(
+            "[timem_web_warning] mailbox_sent_ledger_save_failed session_id={session_id:?} reason={error}"
+        );
+    }
+    publish_semantic(
+        state,
+        WireEvent::MailboxUpdated {
+            session_id: session_id.to_string(),
+            mailbox: mailbox_snapshot(state, &ledger),
+        },
+    );
+    MailSendOutcome {
+        mail_id,
+        initially_read: false,
+        error: Some(reason.to_string()),
+    }
 }
 
 fn valid_mail_id(value: &str) -> bool {
@@ -13196,7 +13255,7 @@ fn handle_mailbox_send_topic(
     state: &AppState,
     session_id: &str,
     payload: &serde_json::Value,
-) -> Option<(String, bool)> {
+) -> Option<MailSendOutcome> {
     // Accept canonical id_ addresses plus legacy mb- and bare ids: normalize
     // first so one id keeps addressing the same session and spool resources.
     let msg = payload["msg"].as_str().unwrap_or("").to_string();
@@ -13225,7 +13284,13 @@ fn handle_mailbox_send_topic(
                 .ok()
                 .and_then(|sessions| sessions.get(session_id)?.group_id.clone());
             let Some(team) = team else {
-                return Some((format!("mail_team_none_{}", now_ms()), false));
+                return Some(mailbox_send_refusal(
+                    state,
+                    session_id,
+                    &sender_mailbox,
+                    "team_none",
+                    "this Session is not in a team, so there is no one to send to",
+                ));
             };
             let mut peers: Vec<String> = state
                 .sessions
@@ -13244,7 +13309,13 @@ fn handle_mailbox_send_topic(
                 .unwrap_or_default();
             peers.sort();
             if peers.is_empty() {
-                return Some((format!("mail_team_empty_{}", now_ms()), false));
+                return Some(mailbox_send_refusal(
+                    state,
+                    session_id,
+                    &sender_mailbox,
+                    "team_empty",
+                    "the team has no other member with a mailbox, so there is no one to send to",
+                ));
             }
             peers
         }
@@ -13276,18 +13347,23 @@ fn handle_mailbox_send_topic(
     // entry, as before). The oversized-body refusal below must still reach
     // the ledger, so `to` is allowed to be empty only on that path.
     let to = recipients.first().cloned().unwrap_or_default();
-    if to.is_empty() && msg.len() <= MAILBOX_MAX_MSG_BYTES {
+    // A send without a usable address is a caller error (no ledger entry, as
+    // before) unless the body is over capacity: that refusal must still reach
+    // the ledger. Every line below uses `to`, never `recipients[0]`.
+    if recipients.is_empty() && msg.len() <= MAILBOX_MAX_MSG_BYTES {
         return None;
     }
     let spool_root = crate::mailbox::mailbox_spool_root();
     let mut msg = msg;
     let mut status = "sent";
-    if msg.len() > MAILBOX_MAX_MSG_BYTES {
+    let msg_over_capacity = msg.len() > MAILBOX_MAX_MSG_BYTES;
+    if msg_over_capacity {
         status = "failed";
         msg = format!("[refused oversized body: {} bytes]", msg.len());
     }
 
     let created_at_ms = now_ms();
+    let mut delivery_failure: Option<String> = None;
     // The mailbox tool generates the id and reports it in its action result.
     // Topic delivery is asynchronous, so the Host must adopt that id instead of
     // minting a second one; otherwise later receipts name an id the model has
@@ -13322,11 +13398,18 @@ fn handle_mailbox_send_topic(
     if !unique {
         if provided_mail_id.is_none() {
             eprintln!("[timem_web_warning] mailbox_send_failed to={to:?} reason=mail_id_collision");
-            return Some((mail_id, false));
+            return Some(mailbox_send_refusal(
+                state,
+                session_id,
+                &sender_mailbox,
+                "id_collision",
+                "the Host could not assign a unique mail id",
+            ));
         }
         // Keep the caller's id so the failure notice matches the action result;
         // never fabricate a body or spool envelope under a duplicate id.
         status = "failed";
+        delivery_failure = Some("the mail id was already taken".to_string());
     }
     // Watch the mail id before any delivery attempt: mailbox_tick must
     // suppress the terminal notice while this handler folds the receipt into
@@ -13358,6 +13441,7 @@ fn handle_mailbox_send_topic(
             Err(error) => {
                 eprintln!("[timem_web_warning] mailbox_send_failed to={to:?} reason={error}");
                 status = "failed";
+                delivery_failure = Some("the mail could not be stored".to_string());
                 false
             }
         }
@@ -13377,7 +13461,7 @@ fn handle_mailbox_send_topic(
             match local_recipient.as_deref() {
                 Some(recipient_session_id) => {
                     let mentioned = wakeup == "all"
-                        || mail_mentions(&mail.msg, recipient)
+                        || mail_mentions_any_form(&mail.msg, recipient)
                         || mail_mentions_all(&mail.msg);
                     match deliver_local_mailbox_mail_with_policy(
                         state,
@@ -13439,6 +13523,10 @@ fn handle_mailbox_send_topic(
         }
         if !failed_recipients.is_empty() && failed_recipients.len() == recipients.len() {
             status = "failed";
+            delivery_failure = Some(format!(
+                "no recipient could be reached ({})",
+                failed_recipients.join(", ")
+            ));
         }
         // Ledger state for a multi-recipient mail is the best outcome across
         // recipients: `read` once any local recipient consumed it synchronously.
@@ -13446,10 +13534,12 @@ fn handle_mailbox_send_topic(
             status = "read";
         }
     }
-    let sender_ledger_peer = if recipients.len() == 1 {
-        recipients[0].clone()
-    } else {
-        format!("{}+{}", recipients[0], recipients.len() - 1)
+    let sender_ledger_peer = match recipients.as_slice() {
+        [only] => only.clone(),
+        [first, rest @ ..] => format!("{first}+{}", rest.len()),
+        // Oversized refusal without any recipient: a terminal entry with no
+        // peer, still naming the id so the failure notice matches the result.
+        [] => String::new(),
     };
     sender_mailbox.entries.push(MailboxEntry {
         id: mail_id.clone(),
@@ -13540,7 +13630,23 @@ fn handle_mailbox_send_topic(
             watch.remove(&(session_id.to_string(), mail_id.clone()));
         }
     }
-    Some((mail_id, initially_read))
+    Some(MailSendOutcome {
+        mail_id,
+        initially_read,
+        // The oversized refusal is recorded as `failed` and a [mailbox]
+        // notice follows; the action result must not claim a delivery.
+        error: if status == "failed" {
+            Some(delivery_failure.unwrap_or_else(|| {
+                if msg_over_capacity {
+                    format!("the body exceeds the mailbox limit of {MAILBOX_MAX_MSG_BYTES} bytes")
+                } else {
+                    "the mail could not be stored or delivered".to_string()
+                }
+            }))
+        } else {
+            None
+        },
+    })
 }
 
 fn deliver_timer_fire(
@@ -20716,14 +20822,16 @@ fn handle_scoped_worker_event(
                 }
                 if event.topic.name == CORE_TOPIC_MAILBOX {
                     let sent = handle_mailbox_send_topic(state, session_id, &event.payload);
-                    if let (Some(request_id), Some((mail_id, initially_read))) =
-                        (event.request_id(), sent)
-                    {
+                    if let (Some(request_id), Some(outcome)) = (event.request_id(), sent) {
                         let reply = TopicReply::new(
                             session_id.to_string(),
                             event.topic.name.clone(),
                             HostDecision::Accept,
-                            json!({ "mail_id": mail_id, "initially_read": initially_read }),
+                            json!({
+                                "mail_id": outcome.mail_id,
+                                "initially_read": outcome.initially_read,
+                                "error": outcome.error,
+                            }),
                         )
                         .with_request_id(request_id);
                         let _ = relay_topic_reply_to_requesting_worker(

@@ -25688,12 +25688,13 @@ fn mailbox_send_receipt_wait_folds_fast_reads_and_falls_back() {
     // Case 1: a synchronous local receiver folds the read receipt into the
     // send action result; the tick must never re-deliver it as a notice.
     std::env::set_var("TIMEM_MAILBOX_RECEIPT_WAIT_MS", "2000");
-    let (mail_id, initially_read) = handle_mailbox_send_topic(
+    let outcome = handle_mailbox_send_topic(
         &state,
         &session_id,
         &json!({"to": self_name, "msg": "consume me"}),
     )
     .expect("send should succeed");
+    let (mail_id, initially_read) = (outcome.mail_id.clone(), outcome.initially_read);
     assert!(initially_read, "local delivery is synchronous: {mail_id}");
     {
         let mailbox = load_mailbox_state(&state, &session_id).unwrap();
@@ -25725,12 +25726,13 @@ fn mailbox_send_receipt_wait_folds_fast_reads_and_falls_back() {
     // The peer inbox must exist or the send fails outright. A non-compact
     // legacy address is kept verbatim, so the spool location is unchanged.
     std::fs::create_dir_all(e2e_inbox("mb-faraway")).unwrap();
-    let (mail_id2, initially_read2) = handle_mailbox_send_topic(
+    let outcome2 = handle_mailbox_send_topic(
         &state,
         &session_id,
         &json!({"to": "mb-faraway", "msg": "slow receiver"}),
     )
     .expect("send should succeed");
+    let (mail_id2, initially_read2) = (outcome2.mail_id.clone(), outcome2.initially_read);
     assert!(!initially_read2);
     {
         let mailbox = load_mailbox_state(&state, &session_id).unwrap();
@@ -25990,7 +25992,7 @@ fn mailbox_send_topic_returns_the_runtime_generated_mail_id() {
     let (_guard, state, session_id) = mailbox_e2e_setup("mailbox_e2e_send_runtime_id");
     let peer = "mb-e2e-peer-runtime-id";
     std::fs::create_dir_all(e2e_inbox(peer)).unwrap();
-    let (mail_id, _initially_read) = handle_mailbox_send_topic(
+    let outcome = handle_mailbox_send_topic(
         &state,
         &session_id,
         &json!({
@@ -26000,6 +26002,8 @@ fn mailbox_send_topic_returns_the_runtime_generated_mail_id() {
         }),
     )
     .expect("the Host must answer the send with the id it assigned");
+    let mail_id = outcome.mail_id.clone();
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
     assert_eq!(mail_id.len(), 11, "mail_ plus 6 base36 chars");
     assert!(mail_id.starts_with("mail_"), "{mail_id}");
     assert!(
@@ -27735,9 +27739,9 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
         &json!({"audience": "team", "wakeup": "mention", "msg": "standup notes: nothing blocked"}),
     )
     .expect("send must answer");
-    let mail_id = sent.0;
+    let mail_id = sent.mail_id.clone();
     assert!(
-        !sent.1,
+        !sent.initially_read,
         "idle silent recipients are not woken synchronously"
     );
     {
@@ -27820,7 +27824,7 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
         &json!({"audience": "team", "wakeup": "mention", "msg": format!("@{name_carol} please review the PR")}),
     )
     .unwrap();
-    let woken_id = handled.0;
+    let woken_id = handled.mail_id.clone();
     {
         let sessions = state.sessions.lock().unwrap();
         assert!(
@@ -27881,6 +27885,60 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
         );
     }
     drain_and_handle_all_worker_events(&state);
+    wait_until_session_idle(&state, &bob);
+    wait_until_session_idle(&state, &carol);
+
+    // The bare spelling of an address (`@carol001`, without `id_`) names the
+    // same reader as `@id_carol001`: the sender-side wake decision must agree
+    // with the receiver-side one, or the member stays parked silently.
+    let bare = name_carol.trim_start_matches("id_").to_string();
+    let handled = handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"audience": "team", "wakeup": "mention", "msg": format!("@{bare} bare spelling please review")}),
+    )
+    .unwrap();
+    assert!(
+        handled.initially_read,
+        "bare-form mention wakes its reader synchronously"
+    );
+    {
+        let sessions = state.sessions.lock().unwrap();
+        assert!(
+            current_turn_id(&sessions[&carol]).is_some(),
+            "bare-form mentioned member starts a Turn"
+        );
+        assert!(
+            current_turn_id(&sessions[&bob]).is_none(),
+            "unmentioned member stays idle on a bare-form mention"
+        );
+    }
+    drain_and_handle_all_worker_events(&state);
+}
+
+/// The oversized refusal is the only send that may reach the ledger without
+/// a recipient; it must never index the empty recipient list.
+#[test]
+fn mailbox_send_oversized_without_recipient_records_failure_without_panicking() {
+    let (_guard, state, session_id) = mailbox_e2e_setup("mailbox_e2e_oversize_no_to");
+    let outcome = handle_mailbox_send_topic(
+        &state,
+        &session_id,
+        &json!({"msg": "x".repeat(64 * 1024 + 1)}),
+    )
+    .expect("oversized refusal still answers the tool");
+    assert!(!outcome.initially_read);
+    let reason = outcome.error.expect("refusal carries a reason");
+    assert!(reason.contains("exceeds the mailbox limit"), "{reason}");
+    let mailbox = load_mailbox_state(&state, &session_id).unwrap();
+    assert_eq!(mailbox.entries.len(), 1);
+    assert_eq!(mailbox.entries[0].state, "failed");
+    assert_eq!(mailbox.entries[0].id, outcome.mail_id);
+    assert!(mailbox.entries[0].recipients.is_empty());
+    assert!(load_mem_mail(&state, &outcome.mail_id)
+        .unwrap()
+        .msg
+        .starts_with("[refused oversized body:"));
 }
 
 fn member_mailbox(state: &AppState, session_id: &str) -> String {
@@ -27933,8 +27991,11 @@ fn send_multi_and_reply_keep_one_thread_across_participants() {
         &json!({"audience": "multi", "wakeup": "all", "to": "id_bob00002", "recipients": ["id_bob00002", "id_carol002", "id_bob00002"], "msg": "plan"}),
     )
     .unwrap();
-    let first_id = sent.0;
-    assert!(sent.1, "wakeup all reaches a local recipient synchronously");
+    let first_id = sent.mail_id.clone();
+    assert!(
+        sent.initially_read,
+        "wakeup all reaches a local recipient synchronously"
+    );
     let body = load_mem_mail(&state, &first_id).unwrap();
     assert_eq!(
         body.recipients,
@@ -27950,7 +28011,7 @@ fn send_multi_and_reply_keep_one_thread_across_participants() {
         &json!({"audience": "reply", "wakeup": "mention", "recipients": [name_alice, name_carol], "msg": "plan approved"}),
     )
     .unwrap();
-    let reply_id = reply.0;
+    let reply_id = reply.mail_id.clone();
     let reply_body = load_mem_mail(&state, &reply_id).unwrap();
     assert_eq!(reply_body.from, name_bob);
     assert_eq!(
@@ -27983,14 +28044,38 @@ fn send_multi_and_reply_keep_one_thread_across_participants() {
 
     // An unknown team, an empty team, or no recipients fail closed without
     // touching any ledger besides a terminal marker.
-    let (lone_marker, read) = handle_mailbox_send_topic(
+    let lone = handle_mailbox_send_topic(
         &state,
         &alice,
         &json!({"audience": "team", "msg": "anyone?"}),
     )
     .unwrap();
-    assert!(!read);
-    assert!(lone_marker.starts_with("mail_team_"), "{lone_marker}");
+    // Alice is in no team: the Host refuses with a reason the tool reports,
+    // records one terminal `failed` entry under the same id (so the notice
+    // and the result agree), and touches no inbox.
+    assert!(!lone.initially_read);
+    let reason = lone
+        .error
+        .expect("no team must be reported, not a delivery");
+    assert!(reason.contains("not in a team"), "{reason}");
+    assert!(lone.mail_id.starts_with("mail_"), "{}", lone.mail_id);
+    {
+        let mailbox = load_mailbox_state(&state, &alice).unwrap();
+        let entry = mailbox
+            .entries
+            .iter()
+            .find(|entry| entry.id == lone.mail_id)
+            .expect("refusal is a terminal ledger entry");
+        assert_eq!(entry.state, "failed");
+        assert_eq!(entry.dir, "out");
+    }
+    for member in [&bob, &carol] {
+        let mailbox = load_mailbox_state(&state, member).unwrap();
+        assert!(
+            mailbox.entries.iter().all(|entry| entry.id != lone.mail_id),
+            "a refused team mail reaches no inbox"
+        );
+    }
     let before = load_mailbox_state(&state, &alice).unwrap().entries.len();
     assert!(
         handle_mailbox_send_topic(&state, &alice, &json!({"audience": "multi", "msg": "x"}))

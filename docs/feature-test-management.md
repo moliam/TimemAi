@@ -1557,3 +1557,14 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
   - `ScrollMetrics` 增加可选 `clientHeight`，分类器以可滚动范围（`scrollHeight - clientHeight`）的缩小量判定夹取；三处几何记录同步带上视口高度。
 - 测试看护：`thread_follow_latest.test.ts`（观察者结构、期限、工作期持续武装、三处 clientHeight）、`scroll.test.ts`（视口变高夹取与混合夹取）、真实 Chrome `working-session-switch-scroll-acceptance.mjs`（切换+迟到历史+turn 结束）与 `stay-follow-scroll-acceptance.mjs`（零交互：稀疏流式块、视口变矮/变高、预览变短、串行工具折叠、最终答案），均已加入 `test:browser`。
 - 验证：`pnpm --dir interfaces/web test`（1293）、`tsc --noEmit`、`pnpm build`、上述两个 Chrome 脚本各 3–4 次全绿，`omitted-turns`/`stop-ui`/`chat-library-turn-jump`/`team-mail` 验收无回归。
+
+## 2026-12-21 Session Team 复审：`send_team` 无团队时的假成功、无收件人越界、裸 id 提及不唤醒
+
+- 复审发现（`20e9f680`）：
+  1. `send_team` 在 Session 不在团队 / 团队无其他成员时，Host 返回伪 id `mail_team_none_<ms>` 且以 `HostDecision::Accept` 回复；工具据此输出「Mail sent to the team (mail id …)」——模型被告知发送成功，实际没有任何投递、账本或通知。超长正文拒收路径同样返回 `sent` 口径的结果（既有行为，一并修正）。
+  2. `handle_mailbox_send_topic` 在 `recipients` 为空且正文超长时继续执行，`sender_ledger_peer` 无条件索引 `recipients[0]` → panic（Host 线程崩溃）。该路径只有带 `to` 的测试，没有覆盖。
+  3. 发送端提及判定只匹配规范形式 `id_x`，接收端却同时匹配 `id_x` 与裸 `x`：模型按 roster 的另一种写法 `@x` 提及成员时，发送端判为未提及 → 静默投递、不唤醒，与接收端口径不一致。
+  4. `reply` 的参与者自排除按原字符串比较，`id_self` 与裸 `self` 两种写法不等价。
+- 修复：`MailSendReply` 增加 `error: Option<String>`（Core 协议：`core/agent/src/host.rs`、session runtime 解析）；Host 以 `MailSendOutcome { mail_id, initially_read, error }` 回答——无团队/空团队/id 冲突/超长/全量投递失败都带原因，并保证账本有一条 `failed` 终态记录（`mailbox_send_refusal`）；无收件人时 peer 用空串而不索引；发送端改用 `mail_mentions_any_form` 与接收端同口径；工具收到 `error` 时输出 `Mail not sent (mail id …): <reason>`，`reply` 自排除与去重按去前缀地址比较。
+- 测试看护：Host `send_multi_and_reply_keep_one_thread_across_participants`（无团队 → 结构化拒收 + `failed` 账本 + 不进任何收件箱；裸形式提及同步唤醒且未提及者保持空闲）、新增 `mailbox_send_oversized_without_recipient_records_failure_without_panicking`；工具 `mailbox_send_reports_a_host_refusal_instead_of_a_delivery`、`mailbox_reply_excludes_the_sender_under_either_address_spelling`。
+- 验证：`cargo test -p timem --lib mailbox`（49）、`cargo test -p agent_core --lib mailbox_`（16）、`cargo build --locked -p timem`、`scripts/clippy_check.sh`、架构/模块/测试契约守卫、`cargo fmt --check`、`git diff --check`。

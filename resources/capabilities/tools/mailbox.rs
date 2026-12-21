@@ -106,10 +106,13 @@ fn execute_send(
                 ));
             };
             let own = mailbox_own_name(core).unwrap_or_default();
+            // Addresses may be written `id_x` (Host canonical) or bare `x`
+            // (own mailbox file); compare without the prefix so a reply never
+            // sends back to the sender.
             let tos = dedupe_nonempty(
                 participants
                     .into_iter()
-                    .filter(|peer| *peer != own)
+                    .filter(|peer| bare_mailbox_id(peer) != bare_mailbox_id(&own))
                     .collect(),
             );
             if tos.is_empty() {
@@ -162,6 +165,14 @@ fn execute_send(
         }
     };
     let mail_id = reply.mail_id;
+    // The Host refuses some sends before anything is addressed (no team, body
+    // over capacity, id taken). The ledger entry is `failed` and a notice
+    // follows; the result must say so instead of claiming a delivery.
+    if let Some(error) = reply.error {
+        return failed(&format!(
+            "Mail not sent (mail id {mail_id}): {error}. Nothing was delivered; a [mailbox] failure notice will name this id."
+        ));
+    }
     let target = match audience {
         "team" => "the team".to_string(),
         "multi" | "reply" => format!("{} recipients", recipients.len()),
@@ -208,14 +219,25 @@ fn execute_send(
     )))
 }
 
-/// Non-empty, trimmed, order-preserving deduplication of mailbox ids.
+/// Non-empty, trimmed, order-preserving deduplication of mailbox ids; two
+/// spellings of one address (`id_x` / `x`) collapse to the first one seen.
 fn dedupe_nonempty(values: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     values
         .into_iter()
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty() && seen.insert(value.clone()))
+        .filter(|value| !value.is_empty() && seen.insert(bare_mailbox_id(value)))
         .collect()
+}
+
+/// The address without its `id_` prefix; mirrors the Host's
+/// `normalize_mailbox_id` so both sides recognise the same spelling.
+fn bare_mailbox_id(value: &str) -> String {
+    value
+        .trim()
+        .strip_prefix("id_")
+        .unwrap_or(value.trim())
+        .to_string()
 }
 
 /// Participants of one mail in this mailbox: `from` plus every `recipients`

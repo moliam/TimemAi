@@ -3232,6 +3232,12 @@ impl TurnUi for WorkerTurnUi {
                                     .get("initially_read")
                                     .and_then(|value| value.as_bool())
                                     .unwrap_or(false),
+                                error: reply
+                                    .payload
+                                    .get("error")
+                                    .and_then(|value| value.as_str())
+                                    .filter(|value| !value.is_empty())
+                                    .map(str::to_string),
                             });
                     }
                 }

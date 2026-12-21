@@ -28,6 +28,10 @@ pub const DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(
 pub struct MailSendReply {
     pub mail_id: String,
     pub initially_read: bool,
+    /// The Host refused the send (no team to address, body over capacity, id
+    /// collision). The mail id still names the terminal ledger entry, but the
+    /// model must hear the refusal instead of a delivery claim.
+    pub error: Option<String>,
 }
 pub const USER_SUPPLEMENT_MODEL_DISPATCH_TIMEOUT: Duration = Duration::from_secs(20);
 
