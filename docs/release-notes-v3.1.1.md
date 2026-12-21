@@ -61,6 +61,9 @@ stays compatible; upgrading from 3.1.0 is a drop-in replacement.
   guidance and Skill index are smaller.
 - Installer, packaging, and uninstall flows manage the built-in diagram guide
   consistently.
+- A long mail or timer body delivered while a Turn is running no longer
+  stretches its card past the page; it collapses to one line and expands in
+  place.
 
 ## Upgrade
 

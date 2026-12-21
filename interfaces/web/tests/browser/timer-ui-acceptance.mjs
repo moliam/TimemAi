@@ -63,7 +63,10 @@ const plainTaskTurn = () => ({
     { kind: "supplement", text: "[timer:示例] 这是用户原文", created_at_ms: now + 1 },
     // Mail that lands while a human-requested Turn is running belongs to the
     // work stream, like the supplement above; the bubble keeps only the task.
-    { kind: "mailbox", text: "id_peer 发来 mail:\n请顺便检查 README。", created_at_ms: now + 2 },
+    // The body is deliberately longer than the card: a nowrap system entry must
+    // never widen the work-stream column (it used to break into side-by-side
+    // columns because the supplement line was a wrapping column flex box).
+    { kind: "mailbox", text: "id_peer 发来 mail:\n请顺便检查 README。" + "无空格长正文用于验证系统注入条目不会撑破工作流卡片".repeat(12), created_at_ms: now + 2 },
     { kind: "mailbox_status", text: "[mailbox] 已读通知", created_at_ms: now + 2 },
     { kind: "resource_observation", text: "资源使用提醒", created_at_ms: now + 3 },
   ],
@@ -375,6 +378,30 @@ async function main() {
     assert(streamMail.length === 2, `expected the mail and its receipt in the stream: ${JSON.stringify(streamMail)}`);
     assert(streamMail.some(text => text.includes("id_peer") && text.includes("请顺便检查 README。")), `mail sender/body missing: ${JSON.stringify(streamMail)}`);
     assert(streamMail.includes("已读通知"), `mailbox receipt missing or duplicated: ${JSON.stringify(streamMail)}`);
+    const streamMailBounds = async (expanded) => {
+      const line = `${plain} .user-supplement-line:has(.mailbox-entry-head)`;
+      if (expanded) await browser.evaluate(`document.querySelector('${line} .system-entry-toggle')?.click()`);
+      await browser.evaluate(`new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame)))`);
+      const toggle = await browser.evaluate(`Boolean(document.querySelector('${line} .system-entry-toggle'))`);
+      return { toggle, geometry: await browser.evaluate(
+        `(() => { const line = document.querySelector('${line}'); const item = line.closest('.turn-work-item'); const body = line.querySelector('.system-entry-text-body');
+           const rect = item.getBoundingClientRect();
+           return { expanded: line.querySelector('.system-entry-text').classList.contains('expanded') === ${expanded},
+                    itemOverflow: item.scrollWidth - item.clientWidth, lineOverflow: line.scrollWidth - line.clientWidth,
+                    bodyWhiteSpace: getComputedStyle(body).whiteSpace, withinViewport: rect.right <= innerWidth + 1,
+                    bodyClipped: ${expanded} || body.scrollWidth > body.clientWidth }; })()`),
+      };
+    };
+    const collapsedMail = await streamMailBounds(false);
+    assert(collapsedMail.toggle, "long mail body must offer an expand toggle");
+    assert(collapsedMail.geometry.expanded && collapsedMail.geometry.itemOverflow <= 1 && collapsedMail.geometry.lineOverflow <= 1
+      && collapsedMail.geometry.withinViewport && collapsedMail.geometry.bodyClipped && collapsedMail.geometry.bodyWhiteSpace === "nowrap",
+      `collapsed long mail must stay inside its card: ${JSON.stringify(collapsedMail.geometry)}`);
+    const expandedMail = await streamMailBounds(true);
+    assert(expandedMail.geometry.expanded && expandedMail.geometry.itemOverflow <= 1 && expandedMail.geometry.lineOverflow <= 1
+      && expandedMail.geometry.withinViewport && expandedMail.geometry.bodyWhiteSpace === "pre-wrap",
+      `expanded long mail must wrap inside its card: ${JSON.stringify(expandedMail.geometry)}`);
+    await streamMailBounds(false);
     assert(await exists('[data-turn-id="turn-timer-fired"] .turn-user-entry.timer'), "timer-only turn must keep its bubble entry");
     const observation = await browser.evaluate(`document.querySelector('.turn-user-entry.resource_observation .system-entry-text-body')?.textContent`);
     assert(observation === "资源使用提醒", "resource notification body missing");

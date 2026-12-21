@@ -6275,7 +6275,9 @@ body.workspace-modal-open .app-shell { user-select: none; }
   max-width: 100%;
   box-sizing: border-box;
 }
-.turn-stream-tools .user-supplement-line { flex-wrap: wrap; row-gap: 5px; }
+/* No flex-wrap here: the column-direction line would break into side-by-side
+   columns once a nowrap system entry (mailbox/timer body) is wider than the card. */
+.turn-stream-tools .user-supplement-line { row-gap: 5px; }
 .turn-stream-tools .user-supplement-line .user-plain-text { color: inherit; }
 
 /* Count feedback stays local; it does not change the tool archive layout. */

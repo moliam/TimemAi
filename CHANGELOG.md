@@ -47,7 +47,11 @@
   consistently.
 - Windows test build: the diagram symlink test no longer declares an unused
   variable on non-Unix targets; the Session Insights browser acceptance
-  matches the `σ` in the TTFT summary.
+  matches the `σ` in the TTFT summary; the Skill fixture canonicalizes its
+  temp directory without the Windows `\\?\` prefix.
+- A long mailbox or timer body delivered mid-Turn no longer widens the
+  work-stream card past the page: the supplement line keeps a single column
+  and the body clamps to one line with the expand toggle.
 
 ### Tests
 
