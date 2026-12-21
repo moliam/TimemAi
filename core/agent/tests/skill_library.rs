@@ -6,6 +6,17 @@ use std::{
 };
 
 struct Fixture(PathBuf);
+
+fn canonical(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap();
+    #[cfg(not(windows))]
+    return resolved;
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy();
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    }
+}
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -15,9 +26,11 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        // Keep the path as the Host received it: canonicalize() yields a verbatim
-        // `\\?\C:\...` form on Windows, which no real TIMEM_RESOURCES_DIR carries.
-        Self(path)
+        // Production compares stored roots against canonical paths, so the fixture
+        // must resolve too (macOS temp dirs live behind the /var symlink). Strip the
+        // Windows verbatim prefix that canonicalize() adds: no real Host passes a
+        // `\\?\` path through TIMEM_RESOURCES_DIR or the skill settings file.
+        Self(canonical(&path))
     }
     fn library(&self, id: &str) -> SkillLibrary {
         SessionStore::new(self.0.join("mem"))
