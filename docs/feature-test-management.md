@@ -1542,3 +1542,18 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - Web：拖动会话到另一团队的会话或团队标题（含「未加入团队」桶）即发送 `session_group_move`，不做本地乐观移动；会话行新增团队按钮 + 菜单（`menuitemradio`，当前团队禁用、含「移出团队」），键盘可达；侧栏文案「分组」→「团队」。邮件面板在群邮件上显示「also sent to: …」线程信息。
 - 测试看护：Host `web_host_tests.rs` 新增 6 组（移动持久化与事件、resident 名单随加入/改名/离开变化、`send_team` 静默/提及唤醒/`@all`、`send_multi`+`reply` 线程、旧索引兼容），`session_teams_tests.rs` 3 组（名单渲染、大团队截断、旧文件兼容）；agent_core 工具测试 4 组；Web `session_groups_ui.test.ts` 改为断言跨团队拖拽发命令。
 - 验证：`cargo test -p timem --lib`（608）、`cargo test -p agent_core -p timem_session`、`pnpm --dir interfaces/web test`（1286）、`tsc --noEmit`、`web_ui_matrix_check.py`、dist 重建；Chrome 验收 `team-mail-acceptance.mjs` 覆盖拖拽移动、菜单移动、群邮件线程展示。
+
+## 2026-12-21 活跃会话滚动跟随：切回后停在差 22px 处，以及不切换也会跳到旧位置
+
+- 现象一：长任务期间切到别的 Session 再切回，turn 结束后视口停在最新内容上方约 22px（UI 仍显示「已是最新」）。
+- 现象二：不切换、一直停在正在工作的 Session 上，偶尔跳回旧位置。
+- 根因（Chrome CDP 脚本逐次记录 `scrollTop` 写入与 scroll 事件得到，非推断）：
+  1. working 期间贴底只在 `streamLayoutVersion`（`turn_updated`）提交时执行，但时间线几何还在**无版本提交**里变化：节流预览在 turn 更新约 200ms 后才渲染、底部空槽被新内容吃掉、工具组折叠在后续 effect 翻转、`turn_finished` 后归档折叠/统计行再提交。版本 effect 跑在这些变化之前，之后没有任何东西再钉。
+  2. 视图一旦落后几十像素，`reserveStreamScrollGap` 的贴底判定（距滚动范围底边 ≤1）为 false → 下一次折叠不预留空槽 → 浏览器夹取 scrollTop → 向上跳到旧内容。
+  3. 视口变高（输入区收起、侧栏折叠、窗口缩放）同样会被浏览器夹取；`classifyPinnedScrollChange` 只看 `scrollHeight` 变矮，把这类夹取判成「用户上滚」→ 跟随者永久脱钩，后续流式内容不再贴底（修复前 4 次运行 1 次复现）。
+- 修复（`interfaces/web/src/main.tsx`、`scroll.ts`）：
+  - 有界 rePin 观察者抽成 `armFollowSettleWatch(deadlineMs | null)`/`stopFollowSettleWatch`：Session working 期间持续武装（Mutation/Resize 只在真实变化时触发，逐帧合并一次 O(1) 几何检查，只向下、不与用户/前置保留争抢），turn 结束与激活恢复用 600ms 硬期限；用户脱钩即停。
+  - `reserveStreamScrollGap` 贴底判定改为与「内容底边」距离 ≤1；layout-shrink 补偿钳到内容底边，避免与 scroll 处理器的空槽钳制同帧互相拉扯。
+  - `ScrollMetrics` 增加可选 `clientHeight`，分类器以可滚动范围（`scrollHeight - clientHeight`）的缩小量判定夹取；三处几何记录同步带上视口高度。
+- 测试看护：`thread_follow_latest.test.ts`（观察者结构、期限、工作期持续武装、三处 clientHeight）、`scroll.test.ts`（视口变高夹取与混合夹取）、真实 Chrome `working-session-switch-scroll-acceptance.mjs`（切换+迟到历史+turn 结束）与 `stay-follow-scroll-acceptance.mjs`（零交互：稀疏流式块、视口变矮/变高、预览变短、串行工具折叠、最终答案），均已加入 `test:browser`。
+- 验证：`pnpm --dir interfaces/web test`（1293）、`tsc --noEmit`、`pnpm build`、上述两个 Chrome 脚本各 3–4 次全绿，`omitted-turns`/`stop-ui`/`chat-library-turn-jump`/`team-mail` 验收无回归。

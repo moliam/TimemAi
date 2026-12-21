@@ -91,6 +91,14 @@ It may contain:
   A restoring Hello is a preview: defer automatic process hydration until the
   stable baseline, never an explicit expansion. Only a transition into the
   folded state may reserve scroll space, not an already folded initial mount.
+  Follow-latest is UI-owned scroll anchoring: a follower is re-pinned by a
+  bounded Mutation/Resize watch (downward only, one check per frame) that
+  stays armed while the Session works and for a fixed settling window after
+  activation and turn end; an upward scrollTop move counts as the reader
+  only when it exceeds the scroll range that disappeared (content shrink or
+  taller viewport), and a fold reserves its gap whenever the view sits at
+  the content bottom, so no version-less commit can leave the view short or
+  let a fold clamp it to older content.
 - Portaled final-answer outline geometry coalesces resize invalidations by frame
   with a cancellable pending-only timer fallback. A collapsed sibling must not
   leave an old absolute outline position extending the scrollable area when

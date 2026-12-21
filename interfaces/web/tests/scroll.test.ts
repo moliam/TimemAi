@@ -189,6 +189,47 @@ describe("streaming follow-latest detachment", () => {
     ).toBe("user-scroll-up");
   });
 
+  it("treats a clamp caused by a taller viewport as layout shrink, not the reader", () => {
+    // The composer grows or the window shrinks: the scroll range shrinks by
+    // the clientHeight delta, the browser clamps a bottom-pinned scrollTop up
+    // by exactly that much. The reader did not scroll; the follower must stay.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1737, scrollHeight: 2233, clientHeight: 496 },
+        { scrollTop: 1514, scrollHeight: 2233, clientHeight: 719 },
+      ),
+    ).toBe("layout-shrink");
+    // Content shrink and viewport growth in the same frame add up.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1737, scrollHeight: 2233, clientHeight: 496 },
+        { scrollTop: 1464, scrollHeight: 2183, clientHeight: 719 },
+      ),
+    ).toBe("layout-shrink");
+    // Beyond the range that disappeared it is still the reader's own scroll.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1737, scrollHeight: 2233, clientHeight: 496 },
+        { scrollTop: 1400, scrollHeight: 2233, clientHeight: 719 },
+      ),
+    ).toBe("user-scroll-up");
+    // A viewport that gets SHORTER widens the range: an upward move is then
+    // never a clamp.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1514, scrollHeight: 2233, clientHeight: 719 },
+        { scrollTop: 1500, scrollHeight: 2233, clientHeight: 496 },
+      ),
+    ).toBe("user-scroll-up");
+    // Callers without a clientHeight keep the content-only classification.
+    expect(
+      classifyPinnedScrollChange(
+        { scrollTop: 1000, scrollHeight: 4000 },
+        { scrollTop: 968, scrollHeight: 4000 },
+      ),
+    ).toBe("user-scroll-up");
+  });
+
   it("keeps a slow scroll-up detached even inside the near-bottom band", () => {
     // 10px from the bottom is still "near bottom" by threshold, but the user
     // asked to read: do not re-attach and pull the viewport back.

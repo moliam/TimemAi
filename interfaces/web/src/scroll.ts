@@ -1,6 +1,9 @@
 export type ScrollMetrics = {
   scrollTop: number;
   scrollHeight: number;
+  /** Viewport height when known; a shorter scroll range (taller composer,
+   * resized window) clamps scrollTop exactly like a content shrink does. */
+  clientHeight?: number;
 };
 
 export type SessionScrollPosition = {
@@ -154,9 +157,10 @@ export function anchorScrollDelta(
 }
 
 /**
- * 贴底跟随时，一次提交后滚动位置上移的两种可能：浏览器因上方内容变矮把
- * scrollTop 夹小（应补偿），或用户自己往上滚（必须立刻脱钩、不能拉回）。
- * 用 scrollHeight 是否变矮区分：用户上滚不会让内容变矮。
+ * 贴底跟随时，一次提交后滚动位置上移的两种可能：浏览器把 scrollTop 夹小（应补偿），
+ * 或用户自己往上滚（必须立刻脱钩、不能拉回）。夹取来自可滚动范围变小：上方内容
+ * 变矮（scrollHeight 减小）或视口变高（clientHeight 增大：输入区收起、侧栏折叠、
+ * 窗口缩放）。用户上滚不会让可滚动范围变小，用这个区分。
  */
 export type PinnedScrollChange = "none" | "user-scroll-up" | "layout-shrink";
 
@@ -167,8 +171,10 @@ export function classifyPinnedScrollChange(
 ): PinnedScrollChange {
   const movedUp = previous.scrollTop - current.scrollTop;
   if (movedUp <= epsilon) return "none";
-  const shrank = previous.scrollHeight - current.scrollHeight;
-  // A layout shrink can clamp scrollTop by at most the height that
+  const scrollRange = (metrics: ScrollMetrics) =>
+    metrics.scrollHeight - (metrics.clientHeight ?? 0);
+  const shrank = scrollRange(previous) - scrollRange(current);
+  // A layout shrink can clamp scrollTop by at most the scroll range that
   // disappeared. Anything beyond that is the reader's own upward scroll, even
   // when both happen in the same frame.
   return movedUp > shrank + epsilon ? "user-scroll-up" : "layout-shrink";

@@ -11054,6 +11054,8 @@ function TimemThread({
   // 与 pinnedScrollTopRef 同帧的 scrollHeight：用来区分「浏览器把 scrollTop 夹小
   // （上方内容变矮）」和「用户自己往上滚（高度没变）」。
   const pinnedScrollHeightRef = useRef(0);
+  // 与 pinnedScrollTopRef 同帧的视口高度：视口变高同样会夹小 scrollTop。
+  const pinnedScrollClientHeightRef = useRef(0);
   // 最近一次 scroll 事件后的视口几何。onScroll 需要它来判断 scrollTop 变小是
   // 用户上滚还是布局收缩；滚动条拖动、辅助技术滚动不会经过 wheel/touch/key。
   const lastScrollMetricsRef = useRef<ScrollMetrics | null>(null);
@@ -11116,6 +11118,7 @@ function TimemThread({
       }
       pinnedScrollTopRef.current = viewport.scrollTop;
       pinnedScrollHeightRef.current = viewport.scrollHeight;
+      pinnedScrollClientHeightRef.current = viewport.clientHeight;
       return;
     }
     // 只吸收「工作过程中」的变矮：任务结束时归档会一次性收起大段过程内容，
@@ -11123,6 +11126,7 @@ function TimemThread({
     if (!followThreadLatest.current || !streamFollowing) {
       pinnedScrollTopRef.current = viewport.scrollTop;
       pinnedScrollHeightRef.current = viewport.scrollHeight;
+      pinnedScrollClientHeightRef.current = viewport.clientHeight;
       return;
     }
     const previous = pinnedScrollTopRef.current;
@@ -11130,8 +11134,8 @@ function TimemThread({
     const movedUp = previous - viewport.scrollTop;
     const shrank = previousHeight - viewport.scrollHeight;
     const change = classifyPinnedScrollChange(
-      { scrollTop: previous, scrollHeight: previousHeight },
-      { scrollTop: viewport.scrollTop, scrollHeight: viewport.scrollHeight },
+      { scrollTop: previous, scrollHeight: previousHeight, clientHeight: pinnedScrollClientHeightRef.current },
+      { scrollTop: viewport.scrollTop, scrollHeight: viewport.scrollHeight, clientHeight: viewport.clientHeight },
     );
     if (change === "user-scroll-up") {
       // 用户反馈：工作时空槽把画面往下拉。根因是这段补偿分不清「浏览器夹取」和
@@ -11144,10 +11148,13 @@ function TimemThread({
       // 用户反馈：空槽不能越滚越大——补偿同样走 applyStreamScrollGap 的上限夹取，
       // 不随提交次数累加成整屏空白；补偿高度不超过真实收拢高度。
       applyStreamScrollGap(streamScrollGap + Math.min(movedUp, shrank));
-      viewport.scrollTop = previous;
+      // 钳到内容底边：恢复到的旧位置可能落在 (本次补偿新增的) 空槽里，否则
+      // scroll 处理器会把它再拉回来，两处写入同帧互相拉扯。
+      viewport.scrollTop = Math.min(previous, streamContentScrollTop(viewport));
     }
     pinnedScrollTopRef.current = viewport.scrollTop;
     pinnedScrollHeightRef.current = viewport.scrollHeight;
+    pinnedScrollClientHeightRef.current = viewport.clientHeight;
   }, [activeSession?.session_id, activeSession?.state, streamLayoutVersion, threadAwayFromBottom]);
   // 滚轮/触控板/触摸/翻页键的“向上”意图在滚动发生前就脱钩：贴底跟随只在真正
   // 回到底部时恢复。否则流式内容每帧变高，用户慢滚的那几像素会被一次次拉回底部。
@@ -12140,13 +12147,20 @@ function TimemThread({
     };
   }, [activeSessionId]);
 
-  useLayoutEffect(() => {
-    window.dispatchEvent(new Event("session-timeline-activation-change"));
-  }, [activeSessionId]);
-
-  useLayoutEffect(() => {
-    const viewport = viewportRef.current;
-    renderedSessionIdRef.current = activeSessionId;
+  // Bounded bottom re-pin watch. While the user follows the tail, the
+  // timeline keeps settling for a few hundred ms after a structural commit
+  // (archive fold flips in later effects, the reserved bottom gap is
+  // cleared, the completed frame re-renders, fonts and images load, and the
+  // browser itself can pull scrollTop back when the content shrinks before
+  // the final frame lands). The bottom follower's version key does not
+  // change for most of that, so the viewport rests short of the latest
+  // content while the UI already reports "at latest". Watch the active pane
+  // for the settling window and re-pin after each DOM or size change
+  // (coalesced to one check per frame). Observers only fire on real changes
+  // (no polling), the watch observes one pane (no timeline traversal), and
+  // it always ends at the hard deadline, so large sessions pay a bounded
+  // constant cost.
+  const stopFollowSettleWatch = useCallback(() => {
     if (restoredFollowFrameRef.current !== null) {
       if (restoredFollowFrameRef.current !== -1)
         window.cancelAnimationFrame(restoredFollowFrameRef.current);
@@ -12156,6 +12170,83 @@ function TimemThread({
       restoredFollowFrameRef.current = null;
       restoredFollowWatchRef.current = null;
     }
+  }, []);
+  // `deadlineMs === null` keeps the watch armed until the turn ends or the
+  // user detaches: while a Session is working, the timeline keeps changing
+  // in commits that carry no version change (the throttled preview render
+  // lands up to 200ms after its turn update, the reserved gap is consumed,
+  // a run folds in a later effect), and the version-keyed follower alone
+  // leaves the view one chunk behind — which also makes the next fold
+  // reserve no gap, so the browser clamps the view up to older content.
+  const armFollowSettleWatch = useCallback((deadlineMs: number | null) => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    stopFollowSettleWatch();
+    const pane = viewport.querySelector<HTMLElement>(
+      '[data-session-timeline-active="true"]',
+    );
+    let scheduled = 0;
+    const rePin = () => {
+      scheduled = 0;
+      if (
+        !viewport.isConnected
+        || !followThreadLatest.current
+        || followHoldOffRef.current
+        || previousScrollMetrics.current
+      ) return;
+      const target = streamContentScrollTop(viewport);
+      if (target > viewport.scrollTop) viewport.scrollTop = target;
+    };
+    const scheduleRePin = () => {
+      if (scheduled) return;
+      scheduled = window.requestAnimationFrame(rePin);
+    };
+    const mutation = typeof MutationObserver === "undefined"
+      ? null
+      : new MutationObserver(scheduleRePin);
+    const resize = typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(scheduleRePin);
+    restoredFollowFrameRef.current = -1; // marks "watch armed"
+    restoredFollowWatchRef.current = {
+      mutation: mutation ?? { disconnect() {} },
+      resize: resize ?? { disconnect() {} },
+      deadline: deadlineMs === null ? 0 : window.setTimeout(stopFollowSettleWatch, deadlineMs),
+    };
+    if (pane) {
+      mutation?.observe(pane, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true,
+      });
+      resize?.observe(pane);
+    }
+    // First correction after the whole commit (layout + passive).
+    restoredFollowFrameRef.current = window.requestAnimationFrame(rePin);
+  }, []);
+  // While the Session works, the bounded watch stays armed for a follower
+  // (every real DOM/size change re-pins downward, one check per frame, never
+  // polling). A turn ending is a structural commit with the same settling as
+  // a session activation — the gap clears, the work stream archives, the final
+  // answer and the stats line render in later commits — so it gets the same
+  // bounded window; after that the watch ends and large sessions pay nothing.
+  const turnSettling = activeSession?.state === "working";
+  useLayoutEffect(() => {
+    if (!followThreadLatest.current) {
+      stopFollowSettleWatch();
+      return;
+    }
+    armFollowSettleWatch(turnSettling ? null : ACTIVATION_FOLLOW_SETTLE_MS);
+  }, [turnSettling, armFollowSettleWatch, stopFollowSettleWatch]);
+  useLayoutEffect(() => {
+    window.dispatchEvent(new Event("session-timeline-activation-change"));
+  }, [activeSessionId]);
+
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    renderedSessionIdRef.current = activeSessionId;
+    stopFollowSettleWatch();
     if (!viewport || !activeSessionId) return;
     const position = sessionScrollPositionsRef.current.get(activeSessionId);
     followThreadLatest.current = position?.followLatest ?? true;
@@ -12177,6 +12268,7 @@ function TimemThread({
     lastScrollMetricsRef.current = {
       scrollTop: viewport.scrollTop,
       scrollHeight: viewport.scrollHeight,
+      clientHeight: viewport.clientHeight,
     };
     // The restore lands on the first committed frame's height, but the
     // activation keeps settling for a few hundred ms: the archive fold flips
@@ -12190,58 +12282,8 @@ function TimemThread({
     // changes (no polling), the watch observes one pane (no timeline
     // traversal), and it always ends at the hard deadline, so large sessions
     // pay a bounded constant cost.
-    if (followThreadLatest.current) {
-      const pane = viewport.querySelector<HTMLElement>(
-        '[data-session-timeline-active="true"]',
-      );
-      let scheduled = 0;
-      const rePin = () => {
-        scheduled = 0;
-        if (
-          renderedSessionIdRef.current !== activeSessionId
-          || !followThreadLatest.current
-          || followHoldOffRef.current
-          || previousScrollMetrics.current
-        ) return;
-        const target = streamContentScrollTop(viewport);
-        if (target > viewport.scrollTop) viewport.scrollTop = target;
-      };
-      const scheduleRePin = () => {
-        if (scheduled) return;
-        scheduled = window.requestAnimationFrame(rePin);
-      };
-      const mutation = typeof MutationObserver === "undefined"
-        ? null
-        : new MutationObserver(scheduleRePin);
-      const resize = typeof ResizeObserver === "undefined"
-        ? null
-        : new ResizeObserver(scheduleRePin);
-      const stop = () => {
-        window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);
-        restoredFollowWatchRef.current?.mutation.disconnect();
-        restoredFollowWatchRef.current?.resize.disconnect();
-        if (scheduled) window.cancelAnimationFrame(scheduled);
-        restoredFollowFrameRef.current = null;
-        restoredFollowWatchRef.current = null;
-      };
-      restoredFollowFrameRef.current = -1; // marks "watch armed"
-      restoredFollowWatchRef.current = {
-        mutation: mutation ?? { disconnect() {} },
-        resize: resize ?? { disconnect() {} },
-        deadline: window.setTimeout(stop, ACTIVATION_FOLLOW_SETTLE_MS),
-      };
-      if (pane) {
-        mutation?.observe(pane, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          characterData: true,
-        });
-        resize?.observe(pane);
-      }
-      // First correction after the whole activation commit (layout + passive).
-      restoredFollowFrameRef.current = window.requestAnimationFrame(rePin);
-    }
+    if (followThreadLatest.current)
+      armFollowSettleWatch(turnSettling ? null : ACTIVATION_FOLLOW_SETTLE_MS);
   }, [activeSessionId]);
 
   // 跳转到检索库指定的 Turn（收藏/搜索结果）。请求只在目标 Turn 渲染后执行：
@@ -12800,6 +12842,7 @@ function TimemThread({
               lastScrollMetricsRef.current = {
                 scrollTop: event.currentTarget.scrollTop,
                 scrollHeight: event.currentTarget.scrollHeight,
+                clientHeight: event.currentTarget.clientHeight,
               };
               if (activeSessionId)
                 sessionScrollPositionsRef.current.set(activeSessionId, {
@@ -12817,6 +12860,7 @@ function TimemThread({
           const currentMetrics = {
             scrollTop: event.currentTarget.scrollTop,
             scrollHeight: event.currentTarget.scrollHeight,
+            clientHeight: event.currentTarget.clientHeight,
           };
           const previousMetrics = lastScrollMetricsRef.current;
           const userScrollUp = previousMetrics
@@ -14196,6 +14240,7 @@ const TurnInteraction = memo(function TurnInteraction({
     lastWorkScrollMetricsRef.current = {
       scrollTop: scroll.scrollTop,
       scrollHeight: scroll.scrollHeight,
+      clientHeight: scroll.clientHeight,
     };
   }, [workStreamVisible]);
 
@@ -14418,6 +14463,7 @@ const TurnInteraction = memo(function TurnInteraction({
                   const currentMetrics = {
                     scrollTop: event.currentTarget.scrollTop,
                     scrollHeight: event.currentTarget.scrollHeight,
+                    clientHeight: event.currentTarget.clientHeight,
                   };
                   const previousMetrics = lastWorkScrollMetricsRef.current;
                   const userScrollUp = previousMetrics
@@ -14735,8 +14781,10 @@ function reserveStreamScrollGap(height: number, viewport: HTMLElement) {
   // 预留按整块高度：收拢期间总高度不缩水，贴底状态才不会被浏览器夹。
   const reserved = Math.min(height, streamScrollGapLimit - streamScrollGap);
   if (!(reserved > 0.5)) return;
+  // 贴底判定看「内容底边」而不是滚动范围底边：跟随着本来就停在空槽上沿，
+  // 用 max-scrollTop 判定会在已有空槽时把贴底误判为未贴底，下一次收拢就不预留。
   const pinned =
-    viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 1;
+    Math.abs(viewport.scrollTop - streamContentScrollTop(viewport)) <= 1;
   applyStreamScrollGap(streamScrollGap + reserved);
   if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
   streamScrollGapContent = viewport.scrollHeight - streamScrollGap;
