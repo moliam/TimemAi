@@ -415,11 +415,18 @@ async function main() {
     await waitFor(async () => (await tip(browser))?.text === "Switch to grouped view", "localized next view");
     assert(await browser.evaluate(`document.activeElement.matches('${view}') && document.activeElement.ariaLabel.includes('timeline')`),
       "switch keeps keyboard focus and names the current view");
+    // The pointer click above starts the icon's rotateY flip (.22s). A running
+    // CSS transition is not cancelled when the media feature later flips, and on
+    // a loaded runner it is still mid-flight here. Let the motion that the
+    // previous setting permitted finish before asserting the reduced one.
+    await waitFor(async () => browser.evaluate(`document.querySelector('${view}').getAnimations({ subtree: true }).length === 0`),
+      "pointer toggle animation settles before emulating reduced motion");
     await browser.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     for (const type of ["keyDown", "keyUp"]) {
       await browser.call("Input.dispatchKeyEvent", { type, key: " ", code: "Space", windowsVirtualKeyCode: 32 });
     }
     await waitFor(async () => (await tip(browser))?.text.startsWith("Switch to timeline view"), "keyboard toggles the same control");
+    await browser.evaluate(`new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame)))`);
     assert(await browser.evaluate(`document.querySelector('${view}').getAnimations({ subtree: true }).length === 0`),
       "reduced motion changes view without animation");
     await browser.call("Emulation.setEmulatedMedia", { features: [] });
