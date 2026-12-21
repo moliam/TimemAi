@@ -285,17 +285,23 @@ const center = (browser, selector) => browser.evaluate(`(() => {
   return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
 })()`);
 
-async function glide(browser, from, to, steps = 4, stepMs = 25) {
+async function glide(browser, from, to, steps = 4, stepMs = 0) {
   // Step along the real path so pointerenter/leave fire exactly as a user
   // moving the mouse would produce them, including the gap crossing. The
   // whole crossing must stay inside the 200ms deferred-hide grace period:
-  // a real pointer clears the 8px gap in a few milliseconds.
+  // a real pointer clears the 8px gap in a few milliseconds, so the moves
+  // are pipelined without waiting for each CDP round trip. Awaiting each
+  // reply in turn added 50–100 ms per step on a loaded CI runner and the
+  // tooltip hid before the pointer arrived. Chrome still processes the
+  // moves in order; `stepMs` only adds a dwell for callers that want it.
+  const moves = [];
   for (let i = 1; i <= steps; i += 1) {
     const x = from.x + ((to.x - from.x) * i) / steps;
     const y = from.y + ((to.y - from.y) * i) / steps;
-    await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", buttons: 0 });
-    await sleep(stepMs);
+    moves.push(browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", buttons: 0 }));
+    if (stepMs > 0) await sleep(stepMs);
   }
+  await Promise.all(moves);
 }
 async function click(browser, point) {
   await browser.call("Input.dispatchMouseEvent", { type: "mousePressed", x: point.x, y: point.y, button: "left", buttons: 1, clickCount: 1 });
