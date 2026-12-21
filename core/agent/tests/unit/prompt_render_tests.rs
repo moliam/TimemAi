@@ -576,6 +576,7 @@ fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
             "fixed guidance grew to {} bytes",
             prompt.len()
         );
+        assert!(prompt.contains("charts and diagrams"));
         assert!(prompt.contains("`mermaid`"));
         assert!(prompt.contains("`resident_skills`"));
         assert!(!prompt.contains("timem_diagram"));
@@ -601,6 +602,7 @@ fn non_markdown_answers_never_advertise_mermaid_rendering() {
             ToolCallMode::Native,
             preferences,
         );
+        assert!(!prompt.contains("charts and diagrams"));
         assert!(!prompt.contains("`mermaid`"));
         assert!(!prompt.contains("`timem-artifact`"));
         assert!(!prompt.contains("{{MARKDOWN_DIAGRAM_GUIDANCE}}"));

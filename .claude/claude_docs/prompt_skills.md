@@ -43,7 +43,7 @@ Related: [testing.md §协议验收] [data_model.md §空间与配置] [hardware
 Related: [data_model.md §空间与配置] [api_overview.md §有序事件] [testing.md §Web 验收]
 
 ## §绘图
-- Markdown 的静态提示说明两条路径：简单图直接用闭合的 `mermaid` 围栏，或按 `resident_skills` 选择相关已启用 Skill。纯文本和未指定格式不加此提示。
+- Markdown 的静态提示建议按需用图表帮助理解：简单图直接用闭合的 `mermaid` 围栏，复杂表达可选用 `resident_skills` 中列出的相关 Skill（如有）。纯文本和未指定格式不加此提示。
 - 提示提及索引不等于已注入索引。不开 Skill 也能直接展示 Mermaid；不要在 System 写死启用状态、Skill 正文或 CLI 用法。
 - 内置原文 `resources/capabilities/skills/timem_diagram/SKILL.md`；启用时按 `timem://skills/timem_diagram/SKILL.md` 加载，详见 `core/agent/src/skills/builtin.rs`。
 - 直接围栏不生成产物 ID。需要验证或选择版本时，按 Skill 的 `diagram draw` → 检查草稿 → `diagram publish` 操作；重复发布会再次展示，回执不明先读状态。
@@ -53,4 +53,4 @@ Related: [data_model.md §空间与配置] [api_overview.md §有序事件] [tes
 Related: [data_model.md §图件存储] [testing.md §协议验收] [troubleshooting.md §图示滚动] [project_structure.md §启动路径]
 
 ---
-*Updated: 2026-12-21 | Reason: Created by /init1*
+*Updated: 2026-12-21 | Reason: 明确按需使用图表及复杂表达的 Skill 选择*

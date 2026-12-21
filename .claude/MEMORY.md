@@ -19,7 +19,7 @@
 | 架构与所有权 | [architecture.md](claude_docs/architecture.md) | Core 掌管 Turn；已发 `PromptCut` 才证明消费，未消费任务转 Session FIFO；子任务不结束主轮 |
 | API 与投递 | [api_overview.md](claude_docs/api_overview.md) | `/ws` 上 `hello` 定基线、语义事件有序、缺口重连；ACK 与请求直回不替代投影 |
 | 数据与恢复 | [data_model.md](claude_docs/data_model.md) | 会话元数据、历史、模型上下文分存；重启不自动重发，SQLite 图源按会话隔离 |
-| Prompt 与能力 | [prompt_skills.md](claude_docs/prompt_skills.md) | 常驻索引不含正文；会话创建时快照 Skill，未定制的 MCP 选择跟随默认；绘图、工具与模型目录 |
+| Prompt 与能力 | [prompt_skills.md](claude_docs/prompt_skills.md) | 常驻索引不含正文；会话创建时快照 Skill，未定制的 MCP 选择跟随默认；简单图用 Mermaid，复杂表达可选相关 Skill；工具与模型目录 |
 | 测试与验收 | [testing.md](claude_docs/testing.md) | Host 单测选 `--lib`，接入点跑 `endpoint_acceptance`，Vitest、真实 Chrome 和性能分开验证 |
 | 排错经验 | [troubleshooting.md](claude_docs/troubleshooting.md) | 按症状定位有版本依据的根因、修复边界与最小回归命令 |
 
@@ -31,8 +31,8 @@
 
 ## §CURRENT WORK CONTEXT
 <!-- Max 3 entries. Prepend new, delete oldest. -->
+- 2026-12-21：Markdown 绘图提示强调按需帮助理解，与动态 Skill 索引分开维护。调整时检查无 Skill、已启用、纯文本和未指定格式，见 [prompt_skills.md §绘图]。
 - 2026-12-21：安装器按本次构建选用兼容工具链，不切换已有默认值。手动构建仍须检查当前版本，见 [build_system.md §工具链]。
-- 2026-12-21：Markdown 绘图提示与动态 Skill 索引分开维护。调整时同时检查无 Skill、已启用、纯文本和未指定格式，见 [prompt_skills.md §绘图]。
 
 ## §WRITE RULES
 1. 只记可复用、已核实且不容易从代码直接推导的结论。先查重，再补充前提、原因、操作和验证方式；不抄整篇文档或会话日志。
