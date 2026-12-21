@@ -55,8 +55,10 @@ pub fn run(args: &[String]) -> Result<String, String> {
                 .map_err(|_| "invalid_diagram_input: expected UTF-8 stdin")?;
             // A UTF-8 BOM is shell transport, never diagram content: Windows
             // PowerShell prefixes native-process stdin with one whenever the
-            // user's `$OutputEncoding` is a BOM-emitting UTF8Encoding.
-            if source.starts_with('\u{feff}') {
+            // user's `$OutputEncoding` is a BOM-emitting UTF8Encoding, and a
+            // profile-level setting stacked on a command-level one yields
+            // more than one. Strip them all.
+            while source.starts_with('\u{feff}') {
                 source.replace_range(..3, "");
             }
             // A here-document or PowerShell here-string contributes a line terminator.
