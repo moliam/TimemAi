@@ -70,6 +70,8 @@ stays compatible; upgrading from 3.1.0 is a drop-in replacement.
 - The browser event queue drains a large event burst with a read cursor
   instead of `shift()`, so a 50k-event burst no longer costs quadratic main
   thread time during heavy streaming.
+- A diagram that leaves the viewport before its visibility debounce fires
+  no longer starts a Mermaid render for it.
 
 ## Upgrade
 
