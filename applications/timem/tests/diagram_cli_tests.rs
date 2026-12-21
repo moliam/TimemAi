@@ -177,12 +177,15 @@ fn diagram_cli_uses_current_session_for_parallel_approved_commands() {
     let mut runtime = Runtime::default();
     // current_exe is this test harness, so call the product explicitly. The
     // browser suite separately exercises the injected executable path.
+    // Both shells deliberately deliver the source behind a UTF-8 BOM: the CLI
+    // must treat a BOM as shell transport rather than diagram content, so a
+    // user's `$OutputEncoding` never leaks into the published source.
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><circle cx="80" cy="50" r="20"/></svg>"#;
     #[cfg(unix)]
     let (draw, publish, noise) = {
         let bin = BIN.replace('\'', "'\\''");
         (
-            format!("printf '%s' '{svg}' | '{bin}' diagram draw svg"),
+            format!("printf '\\xef\\xbb\\xbf%s' '{svg}' | '{bin}' diagram draw svg"),
             format!("'{bin}' diagram publish"),
             format!("echo 'timem diagram publish {ID}'"),
         )
@@ -191,7 +194,9 @@ fn diagram_cli_uses_current_session_for_parallel_approved_commands() {
     let (draw, publish, noise) = {
         let bin = BIN.replace('\'', "''");
         (
-            format!("'{svg}' | & '{bin}' diagram draw svg; exit $LASTEXITCODE"),
+            format!(
+                "$OutputEncoding = [Text.UTF8Encoding]::new($true); '{svg}' | & '{bin}' diagram draw svg; exit $LASTEXITCODE"
+            ),
             format!("& '{bin}' diagram publish"),
             format!("Write-Output 'timem diagram publish {ID}'"),
         )

@@ -64,6 +64,9 @@ stays compatible; upgrading from 3.1.0 is a drop-in replacement.
 - A long mail or timer body delivered while a Turn is running no longer
   stretches its card past the page; it collapses to one line and expands in
   place.
+- `timem diagram draw` ignores a leading UTF-8 BOM on stdin, so a Windows
+  PowerShell with a BOM-emitting `$OutputEncoding` no longer leaks the BOM
+  into the published diagram source.
 
 ## Upgrade
 

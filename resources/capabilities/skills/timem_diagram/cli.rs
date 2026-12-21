@@ -53,6 +53,12 @@ pub fn run(args: &[String]) -> Result<String, String> {
                 .take(SOURCE_LIMIT + 3)
                 .read_to_string(&mut source)
                 .map_err(|_| "invalid_diagram_input: expected UTF-8 stdin")?;
+            // A UTF-8 BOM is shell transport, never diagram content: Windows
+            // PowerShell prefixes native-process stdin with one whenever the
+            // user's `$OutputEncoding` is a BOM-emitting UTF8Encoding.
+            if source.starts_with('\u{feff}') {
+                source.replace_range(..3, "");
+            }
             // A here-document or PowerShell here-string contributes a line terminator.
             if source.ends_with('\n') {
                 source.pop();

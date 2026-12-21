@@ -52,6 +52,10 @@
 - A long mailbox or timer body delivered mid-Turn no longer widens the
   work-stream card past the page: the supplement line keeps a single column
   and the body clamps to one line with the expand toggle.
+- `timem diagram draw` strips a leading UTF-8 BOM from stdin, so a Windows
+  PowerShell whose `$OutputEncoding` emits one no longer leaks it into the
+  published Mermaid/SVG source; the CLI test pipes a BOM-prefixed source on
+  every platform.
 
 ### Tests
 
