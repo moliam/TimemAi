@@ -57,6 +57,10 @@
   setting stacks on a command-level one) no longer leaks them into the
   published Mermaid/SVG source; the CLI test pipes a double-BOM source on
   Unix and pins `$OutputEncoding` on Windows.
+- The Web frame event queue drains bursts through a read cursor instead of
+  `shift()`, so a 50k-event burst no longer moves ~n²/2 items on the main
+  thread (performance guard: 160 ms → 8 ms locally; 2.6 s on a slow CI
+  runner exceeded the 1.5 s budget).
 
 ### Tests
 
