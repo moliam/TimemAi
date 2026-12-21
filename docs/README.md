@@ -46,6 +46,7 @@ validation, protocols, and historical release material. The top-level
 Release notes and audits describe the state of a particular release; they are
 not the current architecture contract:
 
+- [Release notes v3.1.1](release-notes-v3.1.1.md)
 - [Release notes v3.1.0](release-notes-v3.1.0.md)
 - [Release notes v3.0.0](release-notes-v3.0.0.md)
 - [Release notes v2.0.0](release-notes-v2.0.0.md)

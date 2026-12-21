@@ -22,7 +22,7 @@ Both interfaces use the same Core runtime and persisted data. Installer-created
 - Simpler `run_bash` contract: `cmd`/`command`, `timeout_ms`, `background`, `tail_out`, and `edit`; waits use shell loops instead of the removed polling parameters.
 - Event-driven timers: `timer_on` fires on `session_idle` or `after_compression` events alongside one-shot and repeating timers.
 
-See the [3.1.0 release notes](docs/release-notes-v3.1.0.md) for functionality,
+See the [3.1.1 release notes](docs/release-notes-v3.1.1.md) for functionality,
 performance changes, and upgrade guidance.
 
 ## Install or update

@@ -1,5 +1,61 @@
 # Changelog
 
+## [3.1.1] - 2026-12-21
+
+### Added
+
+- Session-level Skills: discovery, review-before-enable, on-demand `readfile`
+  loading, same-group sharing, and a resident index that survives compaction
+  without injecting bodies into the system prompt.
+- Unified default Skill/MCP settings. New Sessions snapshot the Skill template
+  at creation; MCP selection follows the MEM default until customized.
+  `apply_all` is a confirmed, revision-checked one-shot.
+- Mermaid click-to-zoom, drag, and fit; per-turn diagram and file-change
+  summaries delivered without a snapshot refresh; `readfile` reads Session
+  artifacts by ID (`timem://artifacts/<id>`).
+- Session sidebar sorts by recent activity in 45-minute buckets, shows group
+  and Session ID on hover, and new Sessions pick a group and a recently used
+  directory.
+- Source installers select a compatible Rust toolchain automatically; source
+  builds require Rust and Cargo 1.89.0 or newer and prefetch only the native
+  target.
+- OpenAI catalog adds GPT-6.2 Sol and GPT-6.3 Astra templates.
+
+### Changed
+
+- Markdown guidance recommends diagrams when they aid understanding: simple
+  `mermaid` fences directly, or a relevant skill from `resident_skills` for
+  complex expression; nothing is assumed about a specific skill being enabled.
+- Session Insights telemetry is projected by the Host from the complete
+  retained history rather than the visible event window.
+- Builtin tool calls render as compact banners; tool rows expand in place with
+  one duration column; user supplements match the user message style.
+- Fixed system guidance and the Skill index are smaller; prompt resource
+  warnings join the ordinary RUNTIME history.
+
+### Fixed
+
+- Diagram store opens through a symlinked MEM root instead of failing with
+  `artifact_store_failure`.
+- Diagram loading and release no longer shift chat layout while scrolling.
+- New Sessions bind the model endpoint before the first Worker starts; file
+  preview waits for a free slot instead of returning 503.
+- Context compaction stops retrying invalid requests and shrinks history safely
+  when the window is exhausted; scratch offload is bounded and non-debug audit
+  omits request bodies.
+- Installer, packaging, and uninstall flows manage the built-in diagram guide
+  consistently.
+- Windows test build: the diagram symlink test no longer declares an unused
+  variable on non-Unix targets; the Session Insights browser acceptance
+  matches the `σ` in the TTFT summary.
+
+### Tests
+
+- Browser acceptance: Session Skills (`skills-product.mjs`), stream preview
+  diagram scenario, Session Insights Host telemetry, file-change summary.
+- Install logic: toolchain selection with an outdated default, an installed
+  compatible release, and an empty rustup home (`install-msrv` CI job).
+
 ## [3.1.0] - 2026-12-14
 
 ### Added
