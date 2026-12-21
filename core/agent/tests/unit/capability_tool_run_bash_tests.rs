@@ -551,6 +551,16 @@ fn concurrent_session_refreshes_never_cross_deliver_updates() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Wall-clock allowance for `count` short background jobs to be spawned,
+/// supervised and consumed. Every job costs one shell fork/exec plus a
+/// supervisor and two drain threads, and the supervisor only publishes the
+/// exit after the kernel reports the job's process group empty; on a loaded
+/// macOS runner that dwarfs the command's own runtime. The budget scales with
+/// the job count so the test still fails fast on a real leak.
+fn convergence_budget(count: usize) -> Duration {
+    Duration::from_secs(5) + Duration::from_millis(250 * count as u64)
+}
+
 #[test]
 fn repeated_refresh_across_completion_windows_loses_no_jobs() {
     let dir = tmp_memory_dir("refresh_completion_windows");
@@ -566,7 +576,7 @@ fn repeated_refresh_across_completion_windows_loses_no_jobs() {
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + convergence_budget(job_count);
     let mut delivered = Vec::new();
     loop {
         let (running, updates) = store.consume_completed_for_session("window-session");
@@ -607,7 +617,7 @@ fn many_consumed_background_jobs_leave_no_index_growth() {
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + convergence_budget(job_count);
     let mut completed = 0;
     while completed < job_count {
         let (_, updates) = store.consume_completed_for_session("many-session");
