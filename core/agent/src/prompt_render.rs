@@ -330,7 +330,7 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     };
     let diagram_guidance = match interface_preferences.assistant_response_format {
         AssistantResponseFormat::Markdown => {
-            "\n- Use a `mermaid` fence directly for simple diagrams."
+            "\n- Use a `mermaid` fence directly for simple diagrams, or use a relevant skill if one is listed in `resident_skills`."
         }
         _ => "",
     };

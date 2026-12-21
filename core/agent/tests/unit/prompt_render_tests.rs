@@ -577,6 +577,8 @@ fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
             prompt.len()
         );
         assert!(prompt.contains("`mermaid`"));
+        assert!(prompt.contains("`resident_skills`"));
+        assert!(!prompt.contains("timem_diagram"));
         assert!(!prompt.contains("TIMEM_CLI") && !prompt.contains("timem-artifact"));
         for marker in ["pd_*", "resident_*", "temp_*", "keep", "offload"] {
             assert!(prompt.contains(marker), "missing context rule for {marker}");

@@ -265,7 +265,9 @@ export async function verifySkills(browser, mem, waitFor, socket, requests, reci
     assert.equal(raw.match(/resident_work_file/g)?.length, 1);
     assert.equal(raw.match(/Session work file: /g)?.length, 1);
     assert.ok((raw.match(/temp_runtime/g)?.length ?? 0) <= 1);
-    assert.equal(raw.match(/resident_skills/g)?.length, 1);
+    // The Markdown guide names the slot; only the dynamic messages carry the index.
+    assert.match(JSON.stringify(currentSystem), /`resident_skills`/);
+    assert.equal(JSON.stringify(items).match(/resident_skills/g)?.length, 1);
     assert.ok(raw.includes("Find the fixture-search manual") && !raw.includes("ONLY-IN-THE-SOURCE"));
     assert.ok(raw.includes("Find the fixture-default manual") && !raw.includes("Find the fixture-common manual"));
     assert.doesNotMatch(JSON.stringify(currentSystem), /fixture-search|timem_diagram|timem-artifact/);
