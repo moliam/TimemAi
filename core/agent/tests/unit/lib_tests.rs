@@ -447,9 +447,12 @@ fn diagram_store_rejects_nothing_when_the_memory_root_is_reached_through_a_symli
     // the NOFOLLOW flag is applied to the file component.
     let real = std::env::temp_dir().join(format!("timem diagram symlink {}", std::process::id()));
     std::fs::create_dir_all(&real).unwrap();
-    let link = std::env::temp_dir().join(format!("timem diagram link {}", std::process::id()));
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let link = {
+        let link = std::env::temp_dir().join(format!("timem diagram link {}", std::process::id()));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        link
+    };
     #[cfg(windows)]
     let link = real.clone();
     let core = reply_diagram_core_at(link.clone());

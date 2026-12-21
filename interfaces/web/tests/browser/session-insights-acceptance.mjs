@@ -1511,7 +1511,7 @@ async function main() {
     assert(await browser.evaluate(`(() => {
       const row = [...document.querySelectorAll('.session-insight-row')].find(r => r.textContent.includes('TTFT'));
       return !!row && row.textContent.includes('avg 0.27s')
-        && row.textContent.includes('std dev ±0.09s')
+        && row.textContent.includes('std dev σ ±0.09s')
         && row.textContent.includes('current 0.42s')
         && row.title.includes('all historical requests');
     })()`), "TTFT average/stddev cover all history while current is the latest request");
@@ -1651,7 +1651,7 @@ async function main() {
       const ttft = rows.find(r => r.textContent.includes('TTFT'));
       const cache = rows.find(r => r.textContent.includes('Cache hit'));
       return !!speed && speed.textContent.includes('平均') && speed.textContent.includes('本次')
-        && !!ttft && ttft.textContent.includes('平均 0.27s') && ttft.textContent.includes('标准差 ±0.09s') && ttft.textContent.includes('当前 0.42s')
+        && !!ttft && ttft.textContent.includes('平均 0.27s') && ttft.textContent.includes('标准差σ ±0.09s') && ttft.textContent.includes('当前 0.42s')
         && !!cache && cache.textContent.includes('平均 59.5%') && cache.textContent.includes('本次 59.1%')
         && speed.title.includes('生成速度') && speed.title.includes('全部历史')
         && ttft.title.includes('首 token 延迟') && ttft.title.includes('全部历史请求')
