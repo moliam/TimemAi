@@ -19,15 +19,15 @@ describe("sortable Session group UI", () => {
     // Never cache a localized fallback in the creation target. A real group
     // may itself be named "Unsorted" and must keep that name in both locales.
     expect(source).not.toContain('groupName: bucket?.name');
-    expect(en.sessions.unsorted).toBe("Unsorted");
-    expect(zh.sessions.unsorted).toBe("未分组");
+    expect(en.sessions.unsorted).toBe("No team");
+    expect(zh.sessions.unsorted).toBe("未加入团队");
     expect(source).toContain("groupId={newSessionTarget.groupId}");
     expect(source).toContain("groups={sessionGroups}");
     expect(source).not.toContain("<small>{bucketSessions.length}</small>");
     expect(styles).toContain(".session-group-new {");
     expect(source).toContain("bucketSessions.length > 0");
     expect(source).toMatch(/bucketSessions\.length > 0\s*\? t\("sessions.emptyGroupFirst"\)/);
-    expect(en.sessions.emptyGroupFirst).toContain("Delete every session in this group before deleting the group");
+    expect(en.sessions.emptyGroupFirst).toContain("Move every session out of this team before deleting it");
     expect(source).toMatch(
       /\{bucket &&\s*sessionGroupEditor\?\.id !== bucket\.id && \(/,
     );
@@ -142,7 +142,7 @@ describe("sortable Session group UI", () => {
     expect(styles).toContain(".session-name { line-height: 1.15; }");
   });
 
-  it("sorts only on drag end, keeps Unsorted fixed, and never sends cross-group Session moves", () => {
+  it("sorts only on drag end, keeps Unsorted fixed, and sends cross-team moves as commands", () => {
     expect(source).toContain(
       "activationConstraint: { delay: 200, tolerance: 5 }",
     );
@@ -158,15 +158,29 @@ describe("sortable Session group UI", () => {
     expect(navigationHandler).not.toContain("DragOverEvent");
     expect(source).toContain('type: "session_groups_reorder"');
     expect(source).toContain('type: "session_reorder"');
-    expect(source).toContain(
-      "if (activeGroupId !== (overSession.group_id ?? null)) return;",
+    // Dropping onto a Session of another team, or onto a team heading, is a
+    // move: one command, and only the Host's event places the Session.
+    expect(navigationHandler).toContain(
+      "if (activeGroupId !== (overSession.group_id ?? null)) {",
+    );
+    expect(navigationHandler).toContain(
+      "moveSessionToTeam(\n        activeSessionId,\n        overSession.group_id ?? null,\n      );",
+    );
+    expect(navigationHandler).toContain(
+      'if (activeId.startsWith("session:") && overId.startsWith("group:")) {',
+    );
+    expect(navigationHandler).toContain(
+      "moveSessionToTeam(dragged.session_id, target);",
     );
     expect(source).toContain(
       'if (activeGroupId === "__ungrouped" || overGroupId === "__ungrouped")',
     );
     expect(source).toContain("setSessionGroups(reorderedGroups)");
     expect(source).toContain("setSessions((current) =>");
-    expect(source).not.toContain('type: "session_group_move"');
+    expect(source).toContain('type: "session_group_move"');
+    expect(source).toContain('className="session-team-button"');
+    expect(source).toContain('className="session-team-menu"');
+    expect(source).toContain('role="menuitemradio"');
     expect(styles).toContain(
       "/* Long-press sorting for Session navigation. */",
     );

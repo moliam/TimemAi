@@ -44,6 +44,15 @@ pub struct MailboxMail {
     /// idempotent ledger transitions instead of parsing display text.
     #[serde(default)]
     pub receipt_status: Option<String>,
+    /// All recipients of a team/multi/reply mail (canonical ids, sender
+    /// excluded). Empty for direct mail and for envelopes written before
+    /// team mail existed, so older hosts keep parsing the same files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<String>,
+    /// Team/multi/reply mail delivered without waking the reader (`mention`
+    /// policy). The receiving host presents it on the reader's next request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
 }
 
 fn default_queue_timeout() -> i64 {
@@ -341,6 +350,8 @@ mod tests {
             kind: "mail".to_string(),
             receipt_for: None,
             receipt_status: None,
+            recipients: Vec::new(),
+            silent: false,
         }
     }
 

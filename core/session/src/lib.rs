@@ -422,6 +422,17 @@ enum CoreSessionWorkerCommand {
     SessionWorkFileUpdated {
         path: Option<String>,
     },
+    /// Projects the Host-owned team roster into the `resident_team` delta.
+    /// Core re-renders it on every request, so roster changes need no
+    /// synthetic message and are not exported with the context.
+    SessionTeamUpdated {
+        team: Option<String>,
+    },
+    /// A Host-authored fact for the next model request that must not start a
+    /// Turn by itself (silent team mail). Core presents it once.
+    RuntimeNoteQueued {
+        note: String,
+    },
     Shutdown,
 }
 
@@ -1108,6 +1119,18 @@ impl CoreSessionWorkerHandle {
         }
         mailbox.resident_work_refresh = Some(context);
         Ok(true)
+    }
+
+    pub fn update_session_team(&self, team: Option<String>) -> Result<(), String> {
+        self.command_tx
+            .send(CoreSessionWorkerCommand::SessionTeamUpdated { team })
+            .map_err(|_| "core_session_worker_stopped".to_string())
+    }
+
+    pub fn queue_runtime_note(&self, note: String) -> Result<(), String> {
+        self.command_tx
+            .send(CoreSessionWorkerCommand::RuntimeNoteQueued { note })
+            .map_err(|_| "core_session_worker_stopped".to_string())
     }
 
     pub fn update_session_work_file(&self, path: Option<String>) -> Result<(), String> {
@@ -2389,6 +2412,12 @@ impl CoreSessionWorker {
                     }
                     CoreSessionWorkerCommand::SessionWorkFileUpdated { path } => {
                         core.update_session_work_file(path);
+                    }
+                    CoreSessionWorkerCommand::SessionTeamUpdated { team } => {
+                        core.update_session_team(team);
+                    }
+                    CoreSessionWorkerCommand::RuntimeNoteQueued { note } => {
+                        core.queue_runtime_note(note);
                     }
                     CoreSessionWorkerCommand::ExportContext { result_tx } => {
                         let _ = result_tx.send(Ok(core.export_dynamic_context()));

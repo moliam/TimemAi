@@ -8130,10 +8130,107 @@ fn session_reorder_rejects_cross_group_membership() {
     assert_eq!(state.sessions.lock().unwrap()["session_b"].ordinal, 1);
 }
 
+/// A Session moves into a team, between teams, and out again. Each move is
+/// persisted on the Session (the only stored fact), appends at the end of the
+/// destination bucket, and is announced with the `session_group_changed`
+/// event the Web protocol already carried. Unknown teams fail closed.
 #[test]
-fn session_group_move_is_rejected_for_all_sessions() {
+fn session_group_move_persists_membership_and_publishes_change() {
     let state = routing_test_state();
-    let error = handle_command(
+    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupCreate {
+            name: "Core".to_string(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected groups");
+    };
+    let core = groups[0].id.clone();
+    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupCreate {
+            name: "Web".to_string(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected groups");
+    };
+    let web = groups[1].id.clone();
+
+    let Some(WireEvent::SessionGroupChanged {
+        session_id,
+        group_id,
+    }) = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: "session_a".to_string(),
+            group_id: Some(core.clone()),
+        },
+    )
+    .unwrap()
+    else {
+        panic!("move must publish session_group_changed");
+    };
+    assert_eq!(session_id, "session_a");
+    assert_eq!(group_id.as_deref(), Some(core.as_str()));
+    {
+        let sessions = state.sessions.lock().unwrap();
+        assert_eq!(
+            sessions["session_a"].group_id.as_deref(),
+            Some(core.as_str())
+        );
+        assert_eq!(
+            sessions["session_a"].ordinal, 0,
+            "first member of an empty team"
+        );
+    }
+    assert_eq!(
+        current_session_store(&state)
+            .unwrap()
+            .load_session("session_a")
+            .unwrap()
+            .unwrap()
+            .group_id
+            .as_deref(),
+        Some(core.as_str()),
+        "membership is persisted with the Session"
+    );
+
+    // Joining a second member appends after the first; moving the first one
+    // out to another team leaves the second's ordinal untouched.
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: "session_b".to_string(),
+            group_id: Some(core.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(state.sessions.lock().unwrap()["session_b"].ordinal, 1);
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: "session_a".to_string(),
+            group_id: Some(web.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(state.sessions.lock().unwrap()["session_b"].ordinal, 1);
+    assert_eq!(
+        state.sessions.lock().unwrap()["session_a"]
+            .group_id
+            .as_deref(),
+        Some(web.as_str())
+    );
+
+    // `None` moves the Session out of every team.
+    let Some(WireEvent::SessionGroupChanged { group_id, .. }) = handle_command(
         &state,
         TEST_PORT,
         ClientCommand::SessionGroupMove {
@@ -8141,10 +8238,181 @@ fn session_group_move_is_rejected_for_all_sessions() {
             group_id: None,
         },
     )
-    .unwrap_err();
-
-    assert_eq!(error, "session_group_assignment_fixed");
+    .unwrap() else {
+        panic!("move out must publish session_group_changed");
+    };
+    assert_eq!(group_id, None);
     assert_eq!(state.sessions.lock().unwrap()["session_a"].group_id, None);
+
+    // An idempotent move is accepted and still announced, so a reconnecting
+    // client converges on the Host state.
+    let event = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: "session_a".to_string(),
+            group_id: None,
+        },
+    )
+    .unwrap();
+    assert!(matches!(event, Some(WireEvent::SessionGroupChanged { .. })));
+
+    // Fail closed on an unknown team or Session; nothing changes.
+    let error = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: "session_b".to_string(),
+            group_id: Some("missing-team".to_string()),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, "session_group_not_found");
+    assert_eq!(
+        state.sessions.lock().unwrap()["session_b"]
+            .group_id
+            .as_deref(),
+        Some(core.as_str())
+    );
+    let error = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: "missing_session".to_string(),
+            group_id: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, "session_not_found");
+}
+
+/// The resident team block is Host-derived and follows membership live:
+/// a member's next model request names its teammates (display name and
+/// mailbox id), the block re-renders after a peer joins/leaves or a peer is
+/// renamed, and leaving the team removes the slot from the next request.
+#[test]
+fn resident_team_block_follows_membership_renames_and_leaving() {
+    let state = routing_test_state();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let alice = register_direct_resume_capture_worker(&state, Arc::clone(&prompts));
+    // A real second Session with its own mailbox so the roster has an id.
+    let bob = register_real_worker(&state, "Bob");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.get_mut(&bob).unwrap().display_name = "Bob".to_string();
+        sessions.get_mut(&alice).unwrap().display_name = "Alice".to_string();
+    }
+    let bob_mailbox = "id_bob00001";
+    {
+        let path = mailbox_state_path(&state, &bob).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({"mailbox_name": bob_mailbox, "entries": []})).unwrap(),
+        )
+        .unwrap();
+    }
+    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupCreate {
+            name: "Timem dev".to_string(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected groups");
+    };
+    let team = groups[0].id.clone();
+    // Bob joins first; Alice (capture worker) joins second, which must push
+    // Bob's roster into Alice's Core without any Turn.
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: bob.clone(),
+            group_id: Some(team.clone()),
+        },
+    )
+    .unwrap();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: alice.clone(),
+            group_id: Some(team.clone()),
+        },
+    )
+    .unwrap();
+
+    // No team text before the first request after joining; the next request
+    // carries the roster with Bob's name and mailbox, never Alice herself.
+    submit_and_drive_direct_resume(&state, &alice, &prompts);
+    let prompt = prompts.lock().unwrap().last().unwrap().clone();
+    let roster_at = prompt
+        .find("id=\"resident_team\"")
+        .expect("resident_team slot");
+    let roster = &prompt[roster_at..];
+    assert!(
+        roster.contains("You are currently in team \"Timem dev\". Other members:"),
+        "{roster}"
+    );
+    assert!(roster.contains("- Bob (id_bob00001)"), "{roster}");
+    assert!(
+        !roster.contains("- Alice"),
+        "a roster never lists its reader: {roster}"
+    );
+    assert!(
+        roster.contains("send_team") && roster.contains("@all"),
+        "{roster}"
+    );
+
+    // Renaming Bob re-renders Alice's block on her next request.
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionRename {
+            session_id: bob.clone(),
+            display_name: "Bobby".to_string(),
+        },
+    )
+    .unwrap();
+    submit_and_drive_direct_resume(&state, &alice, &prompts);
+    let prompt = prompts.lock().unwrap().last().unwrap().clone();
+    assert!(prompt.contains("- Bobby (id_bob00001)"), "{prompt}");
+
+    // Bob leaving drops him from Alice's roster.
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: bob.clone(),
+            group_id: None,
+        },
+    )
+    .unwrap();
+    submit_and_drive_direct_resume(&state, &alice, &prompts);
+    let prompt = prompts.lock().unwrap().last().unwrap().clone();
+    assert!(!prompt.contains("Bobby"), "{prompt}");
+    assert!(prompt.contains("(no other members yet)"), "{prompt}");
+
+    // Alice leaving removes the slot entirely.
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: alice.clone(),
+            group_id: None,
+        },
+    )
+    .unwrap();
+    submit_and_drive_direct_resume(&state, &alice, &prompts);
+    let prompt = prompts.lock().unwrap().last().unwrap().clone();
+    // The tool manifest mentions the slot id in prose; only the slot
+    // boundary itself must be gone.
+    assert!(
+        !prompt.contains("id=\"resident_team\"") && !prompt.contains("Other members:"),
+        "leaving removes the slot: {prompt}"
+    );
 }
 
 #[test]
@@ -16001,6 +16269,49 @@ fn drive_worker_until_session_ready(
         }
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Pumps worker events until the Session has no active or pending Turn.
+fn wait_until_session_idle(state: &AppState, session_id: &str) {
+    let started = Instant::now();
+    loop {
+        // Keep pumping worker events: the terminal projection that clears the
+        // Host-side turn ids arrives after the worker already reports ready.
+        for (event_session_id, context_id, worker_id, event) in drain_worker_events(state) {
+            handle_scoped_worker_event(state, &event_session_id, &context_id, &worker_id, event);
+        }
+        let idle = {
+            let sessions = state.sessions.lock().unwrap();
+            let session = &sessions[session_id];
+            current_turn_id(session).is_none() && session.pending_turn_id.is_none()
+        };
+        if idle {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "session did not become idle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until the Session has no active or pending Turn, then submits one
+/// direct-resume Turn and drives it to completion so the captured prompt
+/// reflects the Host state at submission time.
+fn submit_and_drive_direct_resume(
+    state: &AppState,
+    session_id: &str,
+    prompts: &Arc<Mutex<Vec<String>>>,
+) {
+    wait_until_session_idle(state, session_id);
+    let before = prompts.lock().unwrap().len();
+    handle_command(state, TEST_PORT, direct_resume_command(session_id)).unwrap();
+    drive_worker_until_session_ready(state, session_id, prompts);
+    assert!(
+        prompts.lock().unwrap().len() > before,
+        "the direct-resume turn must reach the model"
+    );
 }
 
 fn direct_resume_command(session_id: &str) -> ClientCommand {
@@ -25028,6 +25339,8 @@ fn mailbox_test_entry(id: &str, dir: &str, peer: &str, state: &str) -> MailboxEn
         notified: state != "sent",
         receipt_sent: dir == "out" || state == "read",
         resp_timeout_secs: 300,
+        recipients: Vec::new(),
+        silent: None,
     }
 }
 
@@ -25040,6 +25353,8 @@ fn mailbox_test_body(state: &AppState, id: &str, from: &str, to: &str, msg: &str
             to: to.to_string(),
             msg: msg.to_string(),
             created_at_ms: 0,
+            recipients: Vec::new(),
+            silent: false,
         },
     )
     .unwrap();
@@ -25162,6 +25477,8 @@ fn mailbox_receipt_application_is_idempotent_and_reconciles_timeouts() {
         kind: "receipt".to_string(),
         receipt_for: Some(id.to_string()),
         receipt_status: Some(status.to_string()),
+        recipients: Vec::new(),
+        silent: false,
     };
     assert!(apply_mailbox_receipt(&mut mailbox, &receipt("t1", "read")));
     assert_eq!(mailbox.entries[0].state, "read");
@@ -25291,6 +25608,8 @@ fn e2e_mail(
         kind: "mail".to_string(),
         receipt_for: None,
         receipt_status: None,
+        recipients: Vec::new(),
+        silent: false,
     }
 }
 
@@ -25306,6 +25625,8 @@ fn e2e_receipt(id: &str, from: &str, to: &str, for_id: &str) -> crate::mailbox::
         kind: "receipt".to_string(),
         receipt_for: Some(for_id.to_string()),
         receipt_status: Some("read".to_string()),
+        recipients: Vec::new(),
+        silent: false,
     }
 }
 
@@ -26247,6 +26568,8 @@ fn legacy_mail_id_collision_redraws_without_overwriting_body() {
             to: "mb-other2".to_string(),
             msg: "unrelated existing body".to_string(),
             created_at_ms: 99,
+            recipients: Vec::new(),
+            silent: false,
         },
     )
     .unwrap();
@@ -26400,6 +26723,8 @@ fn mem_mail_maintenance_reclaims_only_expired_unreferenced_bodies() {
                 to: mailbox.mailbox_name.clone(),
                 msg: msg.to_string(),
                 created_at_ms: 1,
+                recipients: Vec::new(),
+                silent: false,
             },
         )
         .unwrap();
@@ -26441,6 +26766,8 @@ fn mem_mail_maintenance_fails_closed_on_corrupt_index() {
             to: "mb-b".to_string(),
             msg: "must survive uncertain references".to_string(),
             created_at_ms: 1,
+            recipients: Vec::new(),
+            silent: false,
         },
     )
     .unwrap();
@@ -26545,6 +26872,8 @@ fn mem_mail_maintenance_fails_closed_on_invalid_index_schema() {
             to: "mb-b".to_string(),
             msg: "must survive incomplete references".to_string(),
             created_at_ms: 1,
+            recipients: Vec::new(),
+            silent: false,
         },
     )
     .unwrap();
@@ -26586,6 +26915,8 @@ fn mem_mail_maintenance_fails_closed_on_nonregular_body_entry() {
             to: "mb-b".to_string(),
             msg: "must survive an incomplete body scan".to_string(),
             created_at_ms: 1,
+            recipients: Vec::new(),
+            silent: false,
         },
     )
     .unwrap();
@@ -26656,6 +26987,8 @@ fn mem_switch_reset_clears_mailbox_cache_usage_and_maintenance_schedule() {
             to: "mb-b".to_string(),
             msg: "body".to_string(),
             created_at_ms: 1,
+            recipients: Vec::new(),
+            silent: false,
         },
     )
     .unwrap();
@@ -26969,6 +27302,8 @@ fn storage_usage_query_reports_temporary_conversation_mailbox_and_favorite() {
             to: "mb-usage-b".to_string(),
             msg: "usage body".to_string(),
             created_at_ms: 1,
+            recipients: Vec::new(),
+            silent: false,
         },
     )
     .unwrap();
@@ -27318,6 +27653,396 @@ fn conversation_rolling_eviction_reclaims_process_first_and_spares_dormant_dialo
         }
     ));
     assert!(mem_maintenance::conversation_history_usage(&store).unwrap() <= stable);
+}
+
+/// Puts a Session with a capture model into a fresh team and gives it a
+/// mailbox id; returns (session_id, mailbox_name).
+fn team_member(
+    state: &AppState,
+    name: &'static str,
+    team: &str,
+    mailbox: &str,
+    prompts: &Arc<Mutex<Vec<String>>>,
+) -> String {
+    let session_id = register_direct_resume_capture_worker(state, Arc::clone(prompts));
+    let path = mailbox_state_path(state, &session_id).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({"mailbox_name": mailbox, "entries": []})).unwrap(),
+    )
+    .unwrap();
+    state.mailbox_state_cache.lock().unwrap().remove(&path);
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.get_mut(&session_id).unwrap().display_name = name.to_string();
+    }
+    handle_command(
+        state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: session_id.clone(),
+            group_id: Some(team.to_string()),
+        },
+    )
+    .unwrap();
+    session_id
+}
+
+fn new_team(state: &AppState, name: &str) -> String {
+    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+        state,
+        TEST_PORT,
+        ClientCommand::SessionGroupCreate {
+            name: name.to_string(),
+        },
+    )
+    .unwrap() else {
+        panic!("groups");
+    };
+    groups.last().unwrap().id.clone()
+}
+
+/// `send_team` expands the roster on the Host and delivers ONE mail (one id,
+/// one body) to every other member. Without a mention each idle recipient
+/// gets the text on its next request without being woken; a member the body
+/// `@mentions` is woken into a fresh Turn immediately. The sender's ledger
+/// names every recipient and the mail is `read` once any member consumed it.
+#[test]
+fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
+    let (_guard, state, alice) = mailbox_e2e_setup("team_alice");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let team = new_team(&state, "Timem dev");
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: alice.clone(),
+            group_id: Some(team.clone()),
+        },
+    )
+    .unwrap();
+    let name_alice = load_mailbox_state(&state, &alice).unwrap().mailbox_name;
+    let bob = team_member(&state, "Bob", &team, "id_bob00001", &prompts);
+    let carol = team_member(&state, "Carol", &team, "id_carol001", &prompts);
+    let name_bob = "id_bob00001".to_string();
+    let name_carol = "id_carol001".to_string();
+
+    // Silent team mail: no mention.
+    let sent = handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"audience": "team", "wakeup": "mention", "msg": "standup notes: nothing blocked"}),
+    )
+    .expect("send must answer");
+    let mail_id = sent.0;
+    assert!(
+        !sent.1,
+        "idle silent recipients are not woken synchronously"
+    );
+    {
+        let sessions = state.sessions.lock().unwrap();
+        for member in [&bob, &carol] {
+            let session = &sessions[member];
+            assert!(
+                current_turn_id(session).is_none()
+                    && session.pending_turn_id.is_none()
+                    && session.turns.is_empty(),
+                "silent mail must not start a Turn"
+            );
+        }
+    }
+    assert!(prompts.lock().unwrap().is_empty(), "no model request yet");
+    for member in [&bob, &carol] {
+        let mailbox = load_mailbox_state(&state, member).unwrap();
+        let entry = mailbox
+            .entries
+            .iter()
+            .find(|e| e.id == mail_id)
+            .expect("recipient index");
+        assert_eq!(entry.dir, "in");
+        assert_eq!(
+            entry.state, "read",
+            "recorded as presented; no read-receipt loop"
+        );
+        assert_eq!(entry.silent, None);
+        let thread = mail_thread_participants(
+            &name_alice,
+            &[name_bob.clone(), name_carol.clone()],
+            member_mailbox(&state, member).as_str(),
+        );
+        let expected: Vec<String> = [&name_alice, &name_bob, &name_carol]
+            .iter()
+            .map(|s| s.to_string())
+            .filter(|s| *s != member_mailbox(&state, member))
+            .collect();
+        assert_eq!(thread, expected);
+    }
+    // One body, shared id: the recipients' entries point at the same mail.
+    let body = load_mem_mail(&state, &mail_id).unwrap();
+    assert_eq!(body.recipients, vec![name_bob.clone(), name_carol.clone()]);
+    assert!(body.silent);
+    let sender = load_mailbox_state(&state, &alice).unwrap();
+    let out = sender.entries.iter().find(|e| e.id == mail_id).unwrap();
+    assert_eq!(
+        out.state, "sent",
+        "silent delivery is not consumption; no false read receipt"
+    );
+    assert_eq!(out.recipients, vec![name_bob.clone(), name_carol.clone()]);
+
+    // The silent note is presented exactly once, on Bob's next request.
+    submit_and_drive_direct_resume(&state, &bob, &prompts);
+    let prompt = prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        prompt.contains("standup notes") && prompt.contains(&name_alice),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(&format!("also sent to: {name_carol}")),
+        "{prompt}"
+    );
+    assert!(
+        prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.contains("standup notes"))
+            .count()
+            == 1
+    );
+
+    // Let Bob's verification Turn finish before the next send.
+    wait_until_session_idle(&state, &bob);
+    // A mentioned member is woken: a fresh Turn carries the mail.
+    let handled = handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"audience": "team", "wakeup": "mention", "msg": format!("@{name_carol} please review the PR")}),
+    )
+    .unwrap();
+    let woken_id = handled.0;
+    {
+        let sessions = state.sessions.lock().unwrap();
+        assert!(
+            current_turn_id(&sessions[&carol]).is_some(),
+            "mentioned member starts a Turn"
+        );
+        assert!(
+            current_turn_id(&sessions[&bob]).is_none(),
+            "unmentioned member stays idle"
+        );
+    }
+    drain_and_handle_all_worker_events(&state);
+    let carol_prompt = prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|p| p.contains("please review the PR"))
+        .cloned()
+        .expect("mentioned mail reached Carol");
+    assert!(
+        carol_prompt.contains(&format!("@{name_carol}")),
+        "{carol_prompt}"
+    );
+    let bob_mailbox = load_mailbox_state(&state, &bob).unwrap();
+    let bob_entry = bob_mailbox
+        .entries
+        .iter()
+        .find(|e| e.id == woken_id)
+        .unwrap();
+    assert_eq!(
+        bob_entry.state, "read",
+        "woken members consume synchronously"
+    );
+    // The sender is told the mentioned mail was read (Bob was woken).
+    let alice_out = load_mailbox_state(&state, &alice).unwrap();
+    assert_eq!(
+        alice_out
+            .entries
+            .iter()
+            .find(|e| e.id == woken_id)
+            .unwrap()
+            .state,
+        "read"
+    );
+
+    // `wakeup: "all"` wakes everyone; `@all` in the body does too.
+    handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"audience": "team", "wakeup": "all", "msg": "all hands"}),
+    );
+    {
+        let sessions = state.sessions.lock().unwrap();
+        assert!(
+            current_turn_id(&sessions[&bob]).is_some()
+                && current_turn_id(&sessions[&carol]).is_some()
+        );
+    }
+    drain_and_handle_all_worker_events(&state);
+}
+
+fn member_mailbox(state: &AppState, session_id: &str) -> String {
+    load_mailbox_state(state, session_id).unwrap().mailbox_name
+}
+
+/// Drains every worker event once (no readiness wait).
+fn drain_and_handle_all_worker_events(state: &AppState) {
+    let started = Instant::now();
+    loop {
+        let mut progressed = false;
+        for (event_session_id, context_id, worker_id, event) in drain_worker_events(state) {
+            progressed = true;
+            handle_scoped_worker_event(state, &event_session_id, &context_id, &worker_id, event);
+        }
+        if !progressed || started.elapsed() > Duration::from_secs(3) {
+            break;
+        }
+    }
+}
+
+/// `send_multi` addresses explicit ids and `reply` answers a thread: the
+/// reply reaches the original sender plus its other recipients minus the
+/// replier, all sharing one id, and the sender's ledger records the thread.
+#[test]
+fn send_multi_and_reply_keep_one_thread_across_participants() {
+    let (_guard, state, alice) = mailbox_e2e_setup("multi_alice");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let name_alice = load_mailbox_state(&state, &alice).unwrap().mailbox_name;
+    let bob = team_member(
+        &state,
+        "Bob",
+        &new_team(&state, "Other"),
+        "id_bob00002",
+        &prompts,
+    );
+    let carol = team_member(
+        &state,
+        "Carol",
+        &new_team(&state, "Third"),
+        "id_carol002",
+        &prompts,
+    );
+    let name_bob = "id_bob00002".to_string();
+    let name_carol = "id_carol002".to_string();
+
+    let sent = handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"audience": "multi", "wakeup": "all", "to": "id_bob00002", "recipients": ["id_bob00002", "id_carol002", "id_bob00002"], "msg": "plan"}),
+    )
+    .unwrap();
+    let first_id = sent.0;
+    assert!(sent.1, "wakeup all reaches a local recipient synchronously");
+    let body = load_mem_mail(&state, &first_id).unwrap();
+    assert_eq!(
+        body.recipients,
+        vec![name_bob.clone(), name_carol.clone()],
+        "deduplicated in order"
+    );
+    drain_and_handle_all_worker_events(&state);
+
+    // Bob replies to the thread: Alice and Carol see it, Bob does not.
+    let reply = handle_mailbox_send_topic(
+        &state,
+        &bob,
+        &json!({"audience": "reply", "wakeup": "mention", "recipients": [name_alice, name_carol], "msg": "plan approved"}),
+    )
+    .unwrap();
+    let reply_id = reply.0;
+    let reply_body = load_mem_mail(&state, &reply_id).unwrap();
+    assert_eq!(reply_body.from, name_bob);
+    assert_eq!(
+        reply_body.recipients,
+        vec![name_alice.clone(), name_carol.clone()]
+    );
+    let alice_in = load_mailbox_state(&state, &alice).unwrap();
+    let alice_entry = alice_in.entries.iter().find(|e| e.id == reply_id).unwrap();
+    assert_eq!(alice_entry.dir, "in");
+    assert_eq!(alice_entry.peer, name_bob);
+    assert_eq!(
+        alice_entry.recipients,
+        vec![name_bob.clone(), name_carol.clone()],
+        "the thread from Alice's view"
+    );
+    let carol_in = load_mailbox_state(&state, &carol).unwrap();
+    assert!(carol_in
+        .entries
+        .iter()
+        .any(|e| e.id == reply_id && e.dir == "in"));
+    let bob_box = load_mailbox_state(&state, &bob).unwrap();
+    assert!(bob_box
+        .entries
+        .iter()
+        .any(|e| e.id == reply_id && e.dir == "out"));
+    assert!(!bob_box
+        .entries
+        .iter()
+        .any(|e| e.id == reply_id && e.dir == "in"));
+
+    // An unknown team, an empty team, or no recipients fail closed without
+    // touching any ledger besides a terminal marker.
+    let (lone_marker, read) = handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"audience": "team", "msg": "anyone?"}),
+    )
+    .unwrap();
+    assert!(!read);
+    assert!(lone_marker.starts_with("mail_team_"), "{lone_marker}");
+    let before = load_mailbox_state(&state, &alice).unwrap().entries.len();
+    assert!(
+        handle_mailbox_send_topic(&state, &alice, &json!({"audience": "multi", "msg": "x"}))
+            .is_none()
+    );
+    assert_eq!(
+        load_mailbox_state(&state, &alice).unwrap().entries.len(),
+        before
+    );
+}
+
+/// MEM compatibility: a mailbox.json written before team mail (no
+/// `recipients`, no `silent`) loads unchanged, and a new index with those
+/// fields still deserializes when they are absent.
+#[test]
+fn mailbox_index_from_before_team_mail_loads_unchanged() {
+    let (_guard, state, session_id) = mailbox_e2e_setup("mailbox_compat");
+    let path = mailbox_state_path(&state, &session_id).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let legacy = json!({
+        "mailbox_name": "id_legacy01",
+        "entries": [
+            {"id": "m_old", "dir": "in", "peer": "mb-peer", "created_at_ms": 1000, "state": "read", "receipt_sent": true},
+            {"id": "s_old", "dir": "out", "peer": "mb-peer", "created_at_ms": 2000, "state": "sent", "resp_timeout_secs": 600}
+        ]
+    });
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    state.mailbox_state_cache.lock().unwrap().remove(&path);
+    let mailbox = load_mailbox_state(&state, &session_id).unwrap();
+    assert_eq!(mailbox.entries.len(), 2);
+    assert!(mailbox
+        .entries
+        .iter()
+        .all(|e| e.recipients.is_empty() && e.silent.is_none()));
+    // Re-saving the untouched index keeps the legacy shape byte-compatible
+    // in terms of keys (no `recipients`/`silent` appear).
+    save_mailbox_state(&state, &session_id, &mailbox).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let keys: Vec<&str> = saved["entries"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert!(
+        !keys.contains(&"recipients") && !keys.contains(&"silent"),
+        "{keys:?}"
+    );
+    // A pre-team mail body (no recipients/silent) still loads.
+    mailbox_test_body(&state, "m_old", "mb-peer", "id_legacy01", "hello");
+    let body = load_mem_mail(&state, "m_old").unwrap();
+    assert!(body.recipients.is_empty() && !body.silent);
 }
 
 #[test]

@@ -1023,6 +1023,67 @@ pub fn mailbox_send_topic_event(
     resp_timeout_secs: i64,
     request_id: &str,
 ) -> CoreTopicEvent {
+    mailbox_group_send_topic_event(
+        session_id,
+        std::slice::from_ref(&to.to_string()),
+        msg,
+        queue_timeout_secs,
+        resp_timeout_secs,
+        request_id,
+    )
+}
+
+/// Multi-recipient form of the same intent. `recipients` is non-empty and
+/// deduplicated; the first entry is mirrored into `to` so a Host that predates
+/// team mail still delivers to one address. `recipients` and `wakeup` are
+/// additive payload fields.
+pub fn mailbox_group_send_topic_event(
+    session_id: impl Into<String>,
+    recipients: &[String],
+    msg: &str,
+    queue_timeout_secs: i64,
+    resp_timeout_secs: i64,
+    request_id: &str,
+) -> CoreTopicEvent {
+    mailbox_audience_send_topic_event(
+        session_id,
+        recipients,
+        "direct",
+        "all",
+        msg,
+        queue_timeout_secs,
+        resp_timeout_secs,
+        request_id,
+    )
+}
+
+/// `audience` is `direct` | `team` | `multi` | `reply`; for `team` the Host
+/// expands `recipients` from the sender's membership (the list arrives
+/// empty). `wakeup` is `all` (wake every recipient) or `mention` (deliver
+/// silently unless the body mentions a recipient or `@all`).
+pub fn mailbox_audience_send_topic_event(
+    session_id: impl Into<String>,
+    recipients: &[String],
+    audience: &str,
+    wakeup: &str,
+    msg: &str,
+    queue_timeout_secs: i64,
+    resp_timeout_secs: i64,
+    request_id: &str,
+) -> CoreTopicEvent {
+    let mut payload = json!({
+        "op": "send",
+        "request_id": request_id,
+        "to": recipients.first().map(String::as_str).unwrap_or(""),
+        "msg": msg,
+        "queue_timeout_secs": queue_timeout_secs,
+        "resp_timeout_secs": resp_timeout_secs,
+        "audience": audience,
+        "wakeup": wakeup,
+    });
+    if recipients.len() > 1 {
+        payload["recipients"] = json!(recipients);
+    }
     CoreTopicEvent::new(
         session_id,
         CoreTopic::new(
@@ -1032,14 +1093,7 @@ pub fn mailbox_send_topic_event(
             }),
         ),
         CoreSessionState::Running,
-        json!({
-            "op": "send",
-            "request_id": request_id,
-            "to": to,
-            "msg": msg,
-            "queue_timeout_secs": queue_timeout_secs,
-            "resp_timeout_secs": resp_timeout_secs,
-        }),
+        payload,
     )
 }
 

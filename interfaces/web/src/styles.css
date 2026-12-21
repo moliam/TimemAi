@@ -2836,6 +2836,33 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
 .session-rename-button:hover:not(:disabled) { background: #303936; color: #e2ece8; }
 .session-rename-button:focus-visible { outline: 2px solid #60877b; outline-offset: 1px; }
 .session-rename-button:disabled { opacity: .45; }
+/* Move a Session between teams: a hover button beside rename, and a small
+   menu of teams (plus "leave"). The Host places the Session; no local move. */
+.session-team-control { position: absolute; z-index: 3; right: 29px; top: 50%; transform: translateY(-50%); }
+.session-row.has-workers .session-team-control { right: 55px; }
+.session-team-button { width: 24px; height: 24px; display: grid; place-items: center; border: 0; border-radius: 5px; padding: 0; background: transparent; color: #7d8985; opacity: 0; visibility: hidden; transition: opacity .15s ease, visibility 0s linear .15s, background-color .15s ease, color .15s ease; }
+.session-row:hover .session-team-button, .session-row:has(:focus-visible) .session-team-button, .session-team-button:focus-visible, .session-team-button[aria-expanded="true"] { opacity: 1; visibility: visible; transition-delay: 0s; }
+.session-team-button:hover:not(:disabled), .session-team-button[aria-expanded="true"] { background: #303936; color: #e2ece8; }
+.session-team-button:focus-visible { outline: 2px solid #60877b; outline-offset: 1px; }
+.session-team-button:disabled { opacity: .45; }
+.mailbox-item-thread { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8fa39c; font-size: 11px; }
+.session-team-menu { position: absolute; right: 0; top: calc(100% + 2px); z-index: 8; min-width: 160px; max-width: 260px; max-height: 260px; overflow-y: auto; padding: 4px; border: 1px solid #303936; border-radius: 7px; background: #161b1a; box-shadow: 0 8px 24px #0008; }
+.session-team-option { display: block; width: 100%; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; color: #d8e2de; font: inherit; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-team-option:hover:not(:disabled), .session-team-option:focus-visible { background: #26302d; outline: none; }
+.session-team-option.current { color: #8fa39c; font-style: italic; }
+.session-team-option:disabled { cursor: default; }
+.session-team-menu-separator { height: 1px; margin: 4px 2px; background: #2b3331; }
+.session-team-menu-empty { padding: 5px 8px; color: #8fa39c; font-size: 12px; }
+.session-group[data-group-drop="team"] > .session-group-list { background: #1c2623; box-shadow: inset 0 0 0 1px #50796d66; }
+:root[data-theme="light"] .session-team-button { color: #5d6b67; }
+:root[data-theme="light"] .session-team-button:hover:not(:disabled), :root[data-theme="light"] .session-team-button[aria-expanded="true"] { background: #e3ebe8; color: #1f2a27; }
+:root[data-theme="light"] .session-team-menu { background: #fbfdfc; border-color: #c9d5d0; box-shadow: 0 8px 24px #0003; }
+:root[data-theme="light"] .session-team-option { color: #1f2a27; }
+:root[data-theme="light"] .session-team-option:hover:not(:disabled), :root[data-theme="light"] .session-team-option:focus-visible { background: #e9f0ed; }
+:root[data-theme="light"] .session-team-option.current, :root[data-theme="light"] .session-team-menu-empty { color: #6b7a75; }
+:root[data-theme="light"] .session-team-menu-separator { background: #d9e2de; }
+:root[data-theme="light"] .session-group[data-group-drop="team"] > .session-group-list { background: #edf5f2; box-shadow: inset 0 0 0 1px #78a69866; }
+@media (prefers-reduced-motion: reduce) { .session-team-button { transition: none !important; } }
 .session-delete-select { position: absolute; z-index: 2; right: 5px; top: 50%; width: 18px; height: 18px; display: grid; place-items: center; border: 1px solid #56605e; border-radius: 5px; padding: 0; background: #202525; color: transparent; transform: translateY(-50%); }
 .session-delete-select svg { width: 11px; height: 11px; stroke-width: 2.25; }
 .session-delete-select:hover:not(:disabled) { border-color: #9a6a66; background: #302524; }

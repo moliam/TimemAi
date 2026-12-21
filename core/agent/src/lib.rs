@@ -2386,6 +2386,14 @@ pub struct AgentCore {
     /// request: restating it once after a compaction or a context clear is
     /// enough for the model to know where it can be reached.
     session_mailbox_name: Option<String>,
+    /// Host-projected team roster, rendered into the `resident_team` delta on
+    /// every request. `None` means the Session belongs to no team.
+    session_team: Option<String>,
+    /// Host-delivered facts the model must see on its very next request but
+    /// that must not wake an idle Session (silent team mail). Drained into
+    /// `runtime_note` components by the next prompt build, exactly once, so
+    /// they land whether a Turn is active or starts later. Bounded.
+    pending_runtime_notes: Vec<String>,
     /// Set by a context clear so the next submission restates the runtime
     /// known state (mailbox address, timers, memo, running shell jobs)
     /// exactly once: compaction summaries may drop those facts, and a
@@ -2540,6 +2548,8 @@ impl AgentCore {
             turn_finished_summary: None,
             active_memo: None,
             session_mailbox_name: None,
+            session_team: None,
+            pending_runtime_notes: Vec::new(),
             pending_runtime_state_reminder: false,
             restart_notice_restate: None,
             timers: Vec::new(),
@@ -4534,6 +4544,56 @@ impl AgentCore {
             self.residents.work_file = None;
         }
         self.session_work_file = path;
+    }
+
+    /// Projects the Host-owned team roster into the resident delta. The
+    /// delta is re-rendered on every request, so a roster change is visible
+    /// to the very next model request without a synthetic message; resident
+    /// slots are never exported, so a restored context rebuilds it from the
+    /// Host projection.
+    pub fn update_session_team(&mut self, team: Option<String>) -> bool {
+        let team = team
+            .map(|team| team.trim().to_string())
+            .filter(|team| !team.is_empty());
+        let changed = self.session_team != team;
+        self.session_team = team.clone();
+        self.residents.team = team;
+        changed
+    }
+
+    pub fn session_team(&self) -> Option<&str> {
+        self.session_team.as_deref()
+    }
+
+    /// Upper bound on queued silent notes; the oldest is dropped when full so
+    /// a flood cannot grow the queue without limit. Mail bodies live in the
+    /// Host mailbox ledger, so a dropped note stays recoverable via `mailbox list`.
+    pub const MAX_PENDING_RUNTIME_NOTES: usize = 32;
+
+    /// Queues a Host-authored note for the next model request. Unlike a
+    /// supplement it never starts a Turn; unlike a resident slot it is
+    /// presented once and then gone.
+    pub fn queue_runtime_note(&mut self, note: impl Into<String>) {
+        let note = note.into();
+        if note.trim().is_empty() {
+            return;
+        }
+        if self.pending_runtime_notes.len() >= Self::MAX_PENDING_RUNTIME_NOTES {
+            self.pending_runtime_notes.remove(0);
+        }
+        self.pending_runtime_notes.push(note);
+    }
+
+    fn submit_pending_runtime_notes(&mut self) {
+        let notes = std::mem::take(&mut self.pending_runtime_notes);
+        for note in notes {
+            self.submit_prompt_component(
+                PromptComponentRole::system(),
+                "runtime_note",
+                note,
+                "runtime",
+            );
+        }
     }
 
     pub fn update_session_mailbox_name(&mut self, name: Option<String>) {
@@ -6812,6 +6872,7 @@ impl AgentCore {
 
     pub fn build_next_prompt(&mut self) -> String {
         self.submit_process_aggregate_scopes_if_needed();
+        self.submit_pending_runtime_notes();
         self.submit_runtime_config_changed_notice_if_pending();
         self.guard_pending_action_output_budget();
         self.flush_pending_prompt_components();

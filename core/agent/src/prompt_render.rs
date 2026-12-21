@@ -441,6 +441,10 @@ pub(crate) struct ResidentDeltas {
     pub work_instructions: Option<String>,
     pub session_skills: Option<String>,
     pub work_file: Option<String>,
+    /// Host-projected team roster (name, peers with mailbox ids). Unlike the
+    /// mailbox address this is re-sent on every request: peers join and leave
+    /// while a Session lives, and the model must address the current roster.
+    pub team: Option<String>,
 }
 
 pub(crate) const RESIDENT_PREFIX: &str = "resident_";
@@ -456,6 +460,7 @@ impl ResidentDeltas {
                 self.session_skills.as_deref().filter(|_| can_read),
             ),
             ("resident_work_file", self.work_file.as_deref()),
+            ("resident_team", self.team.as_deref()),
         ] {
             let Some(text) = text else { continue };
             append_runtime_delta(out, boundaries, id, text);

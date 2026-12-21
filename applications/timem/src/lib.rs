@@ -8,6 +8,7 @@ mod scope_isolation;
 mod semantic_delivery;
 mod server;
 mod session_groups;
+mod session_teams;
 mod web_instance;
 mod worker_roles;
 

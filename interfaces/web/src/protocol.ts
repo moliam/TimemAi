@@ -296,6 +296,8 @@ export type MailboxMailInfo = {
   read: boolean;
   /** True once the read receipt reached the sender's spool. */
   receipt_sent?: boolean;
+  /** Other recipients of this thread (team/multi/reply mail); the reader is excluded. */
+  recipients?: string[];
 };
 
 /** One outgoing mail in the session's sent ledger. */
@@ -309,6 +311,8 @@ export type MailboxSentInfo = {
   resp_timeout_secs?: number;
   /** True once the terminal transition was surfaced to the sending AI. */
   notified?: boolean;
+  /** Every recipient of a team/multi/reply mail in send order; `to` is the first. */
+  recipients?: string[];
 };
 
 /** Host-authoritative mailbox snapshot for one session. */

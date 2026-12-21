@@ -43,6 +43,7 @@ use crate::session_groups::{
     load_session_groups, normalize_session_group_name, save_session_groups, SessionGroup,
     MAX_SESSION_GROUPS,
 };
+use crate::session_teams::render_resident_team;
 use crate::web_instance::{WebInstanceInfo, WebInstanceLease, WebInstanceRegistration};
 use crate::worker_roles::{
     load_role_library, load_roles, normalize_group_name, normalize_role_fields,
@@ -1508,6 +1509,12 @@ enum WireEvent {
     },
     SessionGroupsUpdated {
         groups: Vec<SessionGroup>,
+    },
+    /// A Session moved into, out of, or between teams. The Web protocol has
+    /// carried this event since groups were introduced; the Host now emits it.
+    SessionGroupChanged {
+        session_id: String,
+        group_id: Option<String>,
     },
     SessionOrderUpdated {
         group_id: Option<String>,
@@ -4985,6 +4992,30 @@ fn handle_command_with_id(
             if let Some(event) = work_instruction_notice_event(state, &session_id) {
                 publish_semantic(state, event);
             }
+            // A new member changes every teammate's roster; the new
+            // Session's own roster is pushed when its worker binds.
+            let teammates = {
+                let sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned")?;
+                let group = sessions
+                    .get(&session_id)
+                    .and_then(|session| session.group_id.clone());
+                group
+                    .map(|group| {
+                        sessions
+                            .values()
+                            .filter(|peer| {
+                                peer.session_id != session_id
+                                    && peer.group_id.as_deref() == Some(group.as_str())
+                            })
+                            .map(|peer| peer.session_id.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+            let _ = sync_team_rosters(state, &teammates);
             let event = WireEvent::SessionCreated {
                 session: Box::new(session),
             };
@@ -5052,6 +5083,28 @@ fn handle_command_with_id(
                 .ok_or_else(|| "session_not_found".to_string())?
                 .display_name = display_name.clone();
             persist_web_session(state, &session_id)?;
+            // A roster lists peers by display name, so a rename re-renders
+            // every teammate's block (the renamed Session's own block never
+            // lists itself and is unchanged).
+            let teammates = {
+                let sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned")?;
+                let group = sessions
+                    .get(&session_id)
+                    .and_then(|session| session.group_id.clone());
+                group
+                    .map(|group| {
+                        sessions
+                            .values()
+                            .filter(|peer| peer.group_id.as_deref() == Some(group.as_str()))
+                            .map(|peer| peer.session_id.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+            let _ = sync_team_rosters(state, &teammates);
             let event = WireEvent::SessionRenamed {
                 session_id,
                 display_name,
@@ -5087,6 +5140,9 @@ fn handle_command_with_id(
                 group.name = name;
                 Ok(())
             })?;
+            // The team name is the first line of every member's roster.
+            let members = group_members(state, &group_id);
+            let _ = sync_team_rosters(state, &members);
             let event = WireEvent::SessionGroupsUpdated { groups };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
@@ -5158,8 +5214,59 @@ fn handle_command_with_id(
             session_id,
             group_id,
         } => {
-            let _legacy_move_request = (session_id, group_id);
-            return Err("session_group_assignment_fixed".to_string());
+            // `None` moves the Session out of every team (back to Unsorted).
+            // The membership (`group_id`) is the only persisted fact; the
+            // roster text is derived from it and re-pushed to every affected
+            // worker below, so no second copy of the roster exists anywhere.
+            if let Some(group_id) = group_id.as_deref() {
+                if !current_mem_state(state)?
+                    .session_groups
+                    .iter()
+                    .any(|group| group.id == group_id)
+                {
+                    return Err("session_group_not_found".to_string());
+                }
+            }
+            let before = {
+                let mut sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned".to_string())?;
+                let Some(session) = sessions.get_mut(&session_id) else {
+                    return Err("session_not_found".to_string());
+                };
+                if session.group_id == group_id {
+                    drop(sessions);
+                    let event = WireEvent::SessionGroupChanged {
+                        session_id,
+                        group_id,
+                    };
+                    publish_semantic(state, event.clone());
+                    return Ok(Some(event));
+                }
+                let before = session.group_id.clone();
+                session.group_id = group_id.clone();
+                // Joining a bucket appends after its last member so the
+                // manual order already inside that bucket is untouched.
+                let next_ordinal = sessions
+                    .values()
+                    .filter(|peer| peer.session_id != session_id && peer.group_id == group_id)
+                    .map(|peer| peer.ordinal)
+                    .max()
+                    .map_or(0, |max| max.saturating_add(1));
+                sessions.get_mut(&session_id).expect("held").ordinal = next_ordinal;
+                before
+            };
+            // Outside the session lock: the helper takes it itself.
+            let targets = team_sync_targets(state, &session_id, before.as_deref());
+            persist_web_session(state, &session_id)?;
+            sync_team_rosters(state, &targets)?;
+            let event = WireEvent::SessionGroupChanged {
+                session_id,
+                group_id,
+            };
+            publish_semantic(state, event.clone());
+            return Ok(Some(event));
         }
         ClientCommand::SessionReorder {
             group_id,
@@ -5391,6 +5498,26 @@ fn handle_command_with_id(
         }
         ClientCommand::SessionDelete { session_id } => {
             let worker_ids = session_worker_ids(state, &session_id)?;
+            // Capture the departing member's team before it leaves the store
+            // so the remaining members' rosters can be re-rendered below.
+            let former_teammates = state
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|sessions| {
+                    let group = sessions.get(&session_id)?.group_id.clone()?;
+                    Some(
+                        sessions
+                            .values()
+                            .filter(|peer| {
+                                peer.session_id != session_id
+                                    && peer.group_id.as_deref() == Some(group.as_str())
+                            })
+                            .map(|peer| peer.session_id.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .unwrap_or_default();
             {
                 let mut manager = state
                     .manager
@@ -5413,6 +5540,7 @@ fn handle_command_with_id(
                     cache.remove(&path);
                 }
             }
+            let _ = sync_team_rosters(state, &former_teammates);
             let event = WireEvent::SessionDeleted { session_id };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
@@ -11009,6 +11137,10 @@ struct SentMail {
     resp_timeout_secs: i64,
     #[serde(default = "default_true")]
     notified: bool,
+    /// Every recipient of a team/multi/reply mail in send order. Empty for
+    /// direct mail; `to` is always the first recipient.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipients: Vec<String>,
 }
 
 fn default_resp_timeout() -> i64 {
@@ -11028,6 +11160,14 @@ struct MemMail {
     to: String,
     msg: String,
     created_at_ms: u128,
+    /// All recipients of a team/multi/reply mail (canonical ids, in send
+    /// order, sender excluded). Empty for direct and for pre-team bodies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipients: Vec<String>,
+    /// Delivered without waking (mention policy). Persisted with the body
+    /// so the receiving host can present it silently after a restart too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    silent: bool,
 }
 
 /// Body-free mailbox index. Incoming states are queued/read; outgoing states
@@ -11045,6 +11185,16 @@ struct MailboxEntry {
     receipt_sent: bool,
     #[serde(default = "default_resp_timeout")]
     resp_timeout_secs: i64,
+    /// Every participant of this mail's thread (sender and all recipients),
+    /// canonical ids, excluding the reader. Empty for direct mail written
+    /// before team mail; `reply` then falls back to the peer alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipients: Vec<String>,
+    /// Incoming group mail only: `"mention"` was delivered silently and is
+    /// still waiting for the reader's next request; `None` once presented or
+    /// for every mail that woke the reader directly. Absent on old indexes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    silent: Option<bool>,
 }
 
 /// Host-authoritative, body-free mailbox index persisted in mailbox.json.
@@ -11970,6 +12120,8 @@ fn entry_mem_mail(
             },
             msg: format!("[mail body unavailable: {}]", entry.id),
             created_at_ms: entry.created_at_ms,
+            recipients: entry.recipients.clone(),
+            silent: false,
         })
 }
 
@@ -12005,6 +12157,7 @@ fn mailbox_snapshot(state: &AppState, mailbox: &MailboxState) -> MailboxSnapshot
                 status: entry.state.clone(),
                 resp_timeout_secs: entry.resp_timeout_secs,
                 notified: entry.notified,
+                recipients: entry.recipients.clone(),
             });
         }
     }
@@ -12113,6 +12266,8 @@ fn migrate_legacy_mailbox_value(
                 to: mailbox_name.clone(),
                 msg: legacy.msg,
                 created_at_ms: legacy.created_at_ms,
+                recipients: Vec::new(),
+                silent: false,
             },
         )?;
         entries.push(MailboxEntry {
@@ -12124,6 +12279,8 @@ fn migrate_legacy_mailbox_value(
             notified: true,
             receipt_sent: legacy.receipt_sent,
             resp_timeout_secs: default_resp_timeout(),
+            recipients: Vec::new(),
+            silent: None,
         });
     }
     for mail in value
@@ -12142,6 +12299,8 @@ fn migrate_legacy_mailbox_value(
                 to: legacy.to.clone(),
                 msg: legacy.msg,
                 created_at_ms: legacy.created_at_ms,
+                recipients: Vec::new(),
+                silent: false,
             },
         )?;
         entries.push(MailboxEntry {
@@ -12153,6 +12312,8 @@ fn migrate_legacy_mailbox_value(
             notified: legacy.notified,
             receipt_sent: true,
             resp_timeout_secs: legacy.resp_timeout_secs,
+            recipients: Vec::new(),
+            silent: None,
         });
     }
     Ok(MailboxState {
@@ -12392,6 +12553,8 @@ fn mailbox_receipt(
         kind: "receipt".to_string(),
         receipt_for: Some(mail_id.to_string()),
         receipt_status: Some(status.to_string()),
+        recipients: Vec::new(),
+        silent: false,
     }
 }
 
@@ -12474,6 +12637,8 @@ fn mailbox_tick(state: &AppState) {
                         to: mail.to.clone(),
                         msg: mail.msg,
                         created_at_ms: mail.created_at_ms,
+                        recipients: mail.recipients.clone(),
+                        silent: mail.silent,
                     },
                 );
                 if let Err(error) = stored {
@@ -12495,6 +12660,8 @@ fn mailbox_tick(state: &AppState) {
                     notified: true,
                     receipt_sent: false,
                     resp_timeout_secs: default_resp_timeout(),
+                    recipients: mail.recipients.clone(),
+                    silent: mail.silent.then_some(true),
                 });
                 changed = true;
             }
@@ -12557,9 +12724,24 @@ fn mailbox_tick(state: &AppState) {
                     continue;
                 }
             };
-            let prompt = format!("[mailbox] {} 发来 mail:\n{}", mail.from, mail.msg);
-            if deliver_mailbox_prompt(state, &session_id, &prompt, "mailbox").is_ok() {
+            let prompt = incoming_mail_prompt(&self_name, &mail);
+            // A silent group mail stays silent only if this reader is not
+            // mentioned; `@id_x` must match the whole token so `id_abc`
+            // never wakes `id_abcd`. Mentioned readers are woken normally.
+            let silent = mailbox.entries[index].silent == Some(true)
+                && !mail_mentions_all(&mail.msg)
+                && !mail_mentions(&mail.msg, &self_name)
+                && !mail_mentions(&mail.msg, &crate::mailbox::normalize_mailbox_id(&self_name));
+            let delivered = if silent {
+                primary_worker_handle(state, &session_id)
+                    .and_then(|worker| worker.queue_runtime_note(prompt))
+                    .is_ok()
+            } else {
+                deliver_mailbox_prompt(state, &session_id, &prompt, "mailbox").is_ok()
+            };
+            if delivered {
                 mailbox.entries[index].state = "read".to_string();
+                mailbox.entries[index].silent = None;
                 changed = true;
             }
         }
@@ -12708,6 +12890,123 @@ fn sync_worker_mailbox_name(
     worker.update_mailbox_name(name)
 }
 
+/// One peer in a Session's team roster.
+pub(crate) struct SessionRosterEntry {
+    pub display_name: String,
+    pub mailbox: String,
+}
+
+/// The Host-owned team roster for `session_id`: the team name and every
+/// other member with its mailbox address. Members that never minted a
+/// mailbox are listed with a placeholder so the model does not guess ids.
+fn resident_team_for(state: &AppState, session_id: &str) -> Option<String> {
+    let (group_id, groups, peers) = {
+        let sessions = state.sessions.lock().ok()?;
+        let session = sessions.get(session_id)?;
+        let group_id = session.group_id.clone()?;
+        let groups = current_mem_state(state).ok()?.session_groups;
+        let group_name = groups
+            .iter()
+            .find(|group| group.id == group_id)?
+            .name
+            .clone();
+        let mut peers: Vec<SessionRosterEntry> = sessions
+            .values()
+            .filter(|peer| {
+                peer.session_id != session_id && peer.group_id.as_deref() == Some(group_id.as_str())
+            })
+            .map(|peer| SessionRosterEntry {
+                display_name: peer.display_name.clone(),
+                mailbox: read_local_mailbox_name(state, &peer.session_id)
+                    .unwrap_or_else(|| "(no mailbox yet)".to_string()),
+            })
+            .collect();
+        peers.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+        (group_name, groups, peers)
+    };
+    let _ = groups;
+    Some(render_resident_team(&group_id, &peers))
+}
+
+/// Pushes the current roster of each listed Session's team into its primary
+/// worker. Callers pass the moved Session plus every member of its old and
+/// new team; a Session in no team clears the slot. Failures are reported,
+/// never fatal: the roster is derived state and the next sync repairs it.
+fn sync_team_rosters(state: &AppState, session_ids: &[String]) -> Result<(), String> {
+    let mut first_error = None;
+    for session_id in session_ids {
+        let team = resident_team_for(state, session_id);
+        match primary_worker_handle(state, session_id)
+            .and_then(|worker| worker.update_session_team(team))
+        {
+            Ok(()) => {}
+            Err(error) => {
+                // A Session without a bound worker (just created, or being
+                // torn down) has no Core to update; its roster arrives when
+                // the worker binds. Only a real channel failure is reported.
+                if matches!(
+                    error.as_str(),
+                    "session_not_found" | "session_worker_not_found"
+                ) {
+                    continue;
+                }
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Members of one team by id, for roster re-rendering after a Host-side
+/// membership or team-name change.
+fn group_members(state: &AppState, group_id: &str) -> Vec<String> {
+    state
+        .sessions
+        .lock()
+        .map(|sessions| {
+            sessions
+                .values()
+                .filter(|peer| peer.group_id.as_deref() == Some(group_id))
+                .map(|peer| peer.session_id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every Session whose roster changes when `session_id` moves from `before`
+/// to its current team: the Session itself plus every member of both teams
+/// (`None` is Unsorted and has no roster). Must be called before the move
+/// is applied only if `before` is passed explicitly; the current team is
+/// read from the store.
+fn team_sync_targets(state: &AppState, session_id: &str, before: Option<&str>) -> Vec<String> {
+    let mut targets = vec![session_id.to_string()];
+    if let Ok(sessions) = state.sessions.lock() {
+        let after = sessions
+            .get(session_id)
+            .and_then(|session| session.group_id.clone());
+        let affected: Vec<&str> = [before, after.as_deref()].into_iter().flatten().collect();
+        if !affected.is_empty() {
+            for peer in sessions.values() {
+                let group = peer.group_id.as_deref();
+                if peer.session_id != session_id
+                    && group.is_some()
+                    && affected.contains(&group.unwrap_or(""))
+                {
+                    targets.push(peer.session_id.clone());
+                }
+            }
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
 /// Mirrors this session's persistent work file path into the worker so the
 /// Core can restate it after a compaction or a context clear.
 fn sync_worker_session_work_file(
@@ -12739,27 +13038,67 @@ fn find_local_session_by_mailbox(state: &AppState, mailbox_name: &str) -> Option
     })
 }
 
+/// The model-visible text of one incoming mail. Group mail names the whole
+/// thread so the reader knows who else saw it and whom `reply` reaches.
+fn incoming_mail_prompt(self_name: &str, mail: &MemMail) -> String {
+    let thread = if mail.recipients.is_empty() {
+        String::new()
+    } else {
+        let others: Vec<&str> = mail
+            .recipients
+            .iter()
+            .map(String::as_str)
+            .filter(|r| *r != self_name)
+            .collect();
+        if others.is_empty() {
+            String::new()
+        } else {
+            format!(" (also sent to: {})", others.join(", "))
+        }
+    };
+    format!("[mailbox] {} 发来 mail{}:\n{}", mail.from, thread, mail.msg)
+}
+
 /// In-process delivery for local recipients: no spool envelope or receipt is
 /// created. Injection counts as read, matching the cross-instance intake.
-fn deliver_local_mailbox_mail(
+/// `silent` is the mention policy: the mail is recorded as read and queued
+/// as a runtime note for the reader's next request, but it does not wake an
+/// idle Session. A non-silent mail keeps the historical behavior (supplement
+/// into an active Turn, otherwise a fresh Turn).
+fn deliver_local_mailbox_mail_with_policy(
     state: &AppState,
     recipient_session_id: &str,
     mail: &MemMail,
+    silent: bool,
 ) -> Result<(), String> {
-    let prompt = format!("[mailbox] {} 发来 mail:\n{}", mail.from, mail.msg);
-    deliver_mailbox_prompt(state, recipient_session_id, &prompt, "mailbox")?;
-    let mut mailbox = load_mailbox_state(state, recipient_session_id)
+    let mailbox = load_mailbox_state(state, recipient_session_id)
         .map_err(|error| format!("recipient_mailbox_state_load_failed:{error}"))?;
-    mailbox.entries.push(MailboxEntry {
-        id: mail.id.clone(),
-        dir: "in".to_string(),
-        peer: mail.from.clone(),
-        created_at_ms: mail.created_at_ms,
-        state: "read".to_string(),
-        notified: true,
-        receipt_sent: true,
-        resp_timeout_secs: default_resp_timeout(),
-    });
+    let self_name = mailbox.mailbox_name.clone();
+    let prompt = incoming_mail_prompt(&self_name, mail);
+    if silent {
+        let worker = primary_worker_handle(state, recipient_session_id)?;
+        worker
+            .queue_runtime_note(prompt)
+            .map_err(|error| format!("recipient_runtime_note_rejected:{error}"))?;
+    } else {
+        deliver_mailbox_prompt(state, recipient_session_id, &prompt, "mailbox")?;
+    }
+    let mailbox = {
+        let mut mailbox = mailbox;
+        mailbox.entries.push(MailboxEntry {
+            id: mail.id.clone(),
+            dir: "in".to_string(),
+            peer: mail.from.clone(),
+            created_at_ms: mail.created_at_ms,
+            state: "read".to_string(),
+            notified: true,
+            receipt_sent: true,
+            resp_timeout_secs: default_resp_timeout(),
+            recipients: mail_thread_participants(&mail.from, &mail.recipients, &self_name),
+            silent: None,
+        });
+        mailbox
+    };
     if let Err(error) = save_mailbox_state(state, recipient_session_id, &mailbox) {
         eprintln!(
             "[timem_web_warning] mailbox_local_intake_save_failed session_id={recipient_session_id:?} reason={error}"
@@ -12774,6 +13113,18 @@ fn deliver_local_mailbox_mail(
         },
     );
     Ok(())
+}
+
+/// Thread participants as seen by one reader: the sender plus every other
+/// recipient, never the reader itself.
+fn mail_thread_participants(from: &str, recipients: &[String], self_name: &str) -> Vec<String> {
+    let mut thread = vec![from.to_string()];
+    for recipient in recipients {
+        if recipient != self_name && !thread.contains(recipient) {
+            thread.push(recipient.clone());
+        }
+    }
+    thread
 }
 
 fn write_mail_envelope(
@@ -12795,8 +13146,32 @@ fn write_mail_envelope(
             kind: "mail".to_string(),
             receipt_for: None,
             receipt_status: None,
+            recipients: mail.recipients.clone(),
+            silent: mail.silent,
         },
     )
+}
+
+/// Per-recipient view of one group mail: same id and body, `to` is this
+/// recipient. The envelope still names every recipient so the receiving
+/// host records the whole thread for `reply`.
+fn mail_for(recipient: &str, mail: &MemMail) -> MemMail {
+    let mut view = mail.clone();
+    view.to = recipient.to_string();
+    view
+}
+
+/// `@id_x` mention of exactly `recipient` (a canonical id, so the match is
+/// on the full token; `@id_abc` never matches `id_abcd`).
+fn mail_mentions(body: &str, recipient: &str) -> bool {
+    body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|token| token == recipient)
+}
+
+/// `@all` wakes every recipient.
+fn mail_mentions_all(body: &str) -> bool {
+    body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|token| token == "all")
 }
 
 fn valid_mail_id(value: &str) -> bool {
@@ -12824,7 +13199,6 @@ fn handle_mailbox_send_topic(
 ) -> Option<(String, bool)> {
     // Accept canonical id_ addresses plus legacy mb- and bare ids: normalize
     // first so one id keeps addressing the same session and spool resources.
-    let to = crate::mailbox::canonical_mailbox_id(payload["to"].as_str().unwrap_or(""));
     let msg = payload["msg"].as_str().unwrap_or("").to_string();
     let queue_timeout_secs = payload["queue_timeout_secs"]
         .as_i64()
@@ -12833,12 +13207,78 @@ fn handle_mailbox_send_topic(
     let resp_timeout_secs = payload["resp_timeout_secs"]
         .as_i64()
         .unwrap_or(agent_core::host::MAILBOX_DEFAULT_RESP_TIMEOUT_SECS);
-    if to.is_empty() || msg.is_empty() {
+    if msg.is_empty() {
         return None;
     }
+    let audience = payload["audience"].as_str().unwrap_or("direct");
+    let wakeup = payload["wakeup"].as_str().unwrap_or("all");
     let Ok(mut sender_mailbox) = load_mailbox_state(state, session_id) else {
         return None;
     };
+    // Resolve the audience into canonical recipients. `team` is expanded here
+    // because membership is Host-owned; the model never enumerates it.
+    let recipients: Vec<String> = match audience {
+        "team" => {
+            let team = state
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|sessions| sessions.get(session_id)?.group_id.clone());
+            let Some(team) = team else {
+                return Some((format!("mail_team_none_{}", now_ms()), false));
+            };
+            let mut peers: Vec<String> = state
+                .sessions
+                .lock()
+                .map(|sessions| {
+                    sessions
+                        .values()
+                        .filter(|peer| {
+                            peer.session_id != session_id
+                                && peer.group_id.as_deref() == Some(team.as_str())
+                        })
+                        .filter_map(|peer| read_local_mailbox_name(state, &peer.session_id))
+                        .map(|name| crate::mailbox::canonical_mailbox_id(&name))
+                        .collect()
+                })
+                .unwrap_or_default();
+            peers.sort();
+            if peers.is_empty() {
+                return Some((format!("mail_team_empty_{}", now_ms()), false));
+            }
+            peers
+        }
+        _ => {
+            let mut tos: Vec<String> = payload["recipients"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(single) = payload["to"].as_str() {
+                tos.insert(0, single.to_string());
+            }
+            let mut canon: Vec<String> = Vec::new();
+            for to in tos {
+                let to = crate::mailbox::canonical_mailbox_id(&to);
+                if !to.is_empty() && !canon.contains(&to) {
+                    canon.push(to);
+                }
+            }
+            canon
+        }
+    };
+    // A direct send without a usable address is a caller error (no ledger
+    // entry, as before). The oversized-body refusal below must still reach
+    // the ledger, so `to` is allowed to be empty only on that path.
+    let to = recipients.first().cloned().unwrap_or_default();
+    if to.is_empty() && msg.len() <= MAILBOX_MAX_MSG_BYTES {
+        return None;
+    }
     let spool_root = crate::mailbox::mailbox_spool_root();
     let mut msg = msg;
     let mut status = "sent";
@@ -12846,11 +13286,7 @@ fn handle_mailbox_send_topic(
         status = "failed";
         msg = format!("[refused oversized body: {} bytes]", msg.len());
     }
-    let local_recipient = if status == "sent" {
-        find_local_session_by_mailbox(state, &to)
-    } else {
-        None
-    };
+
     let created_at_ms = now_ms();
     // The mailbox tool generates the id and reports it in its action result.
     // Topic delivery is asynchronous, so the Host must adopt that id instead of
@@ -12871,7 +13307,9 @@ fn handle_mailbox_send_topic(
                 .entries
                 .iter()
                 .any(|entry| entry.id == mail_id)
-            || crate::mailbox::spool_contains_mail(&spool_root, &to, &mail_id);
+            || recipients
+                .iter()
+                .any(|to| crate::mailbox::spool_contains_mail(&spool_root, to, &mail_id));
         if !taken {
             unique = true;
             break;
@@ -12902,12 +13340,17 @@ fn handle_mailbox_send_topic(
     } else {
         false
     };
+    // One body, one id, shared by every recipient: a thread stays one mail
+    // (visible in `reply`) instead of N private copies.
+    let silent = wakeup == "mention" && audience != "direct";
     let mail = MemMail {
         id: mail_id.clone(),
         from: sender_mailbox.mailbox_name.clone(),
         to: to.clone(),
         msg,
         created_at_ms,
+        recipients: recipients.clone(),
+        silent,
     };
     let body_stored = if unique {
         match store_mem_mail(state, &mail) {
@@ -12921,55 +13364,111 @@ fn handle_mailbox_send_topic(
     } else {
         false
     };
+    let mut failed_recipients: Vec<String> = Vec::new();
+    let mut read_recipients: Vec<String> = Vec::new();
     if !body_stored {
         // Keep a terminal metadata entry so the sending session receives a
         // failure notice; no body or spool envelope is fabricated at capacity.
-    } else if let Some(recipient_session_id) = local_recipient.as_deref() {
-        match deliver_local_mailbox_mail(state, recipient_session_id, &mail) {
-            Ok(()) => status = "read",
-            Err(reason) => {
-                eprintln!(
-                    "[timem_web_warning] mailbox_local_delivery_deferred to={to:?} mail_id={mail_id:?} reason={reason}"
-                );
-                state.lifecycle_diagnostics.checkpoint(
-                    "mailbox_local_delivery_deferred",
-                    serde_json::json!({
-                        "to": &to,
-                        "mail_id": &mail_id,
-                        "reason": &reason,
-                    }),
-                );
-                if let Err(error) =
-                    write_mail_envelope(&spool_root, &mail, queue_timeout_secs, resp_timeout_secs)
-                {
-                    eprintln!("[timem_web_warning] mailbox_send_failed to={to:?} reason={error}");
-                    status = "failed";
+    } else if status != "sent" {
+        // Refused before delivery (oversized body): nothing leaves the Host.
+    } else {
+        for recipient in &recipients {
+            let local_recipient = find_local_session_by_mailbox(state, recipient);
+            match local_recipient.as_deref() {
+                Some(recipient_session_id) => {
+                    let mentioned = wakeup == "all"
+                        || mail_mentions(&mail.msg, recipient)
+                        || mail_mentions_all(&mail.msg);
+                    match deliver_local_mailbox_mail_with_policy(
+                        state,
+                        recipient_session_id,
+                        &mail,
+                        silent && !mentioned,
+                    ) {
+                        // A synchronous local hand-off counts as read only
+                        // when the reader was actually woken; a silent
+                        // delivery is parked for the reader's next request,
+                        // so the sender must not be told it was consumed.
+                        Ok(()) => {
+                            if !silent || mentioned {
+                                read_recipients.push(recipient.clone());
+                            }
+                        }
+                        Err(reason) => {
+                            eprintln!(
+                                "[timem_web_warning] mailbox_local_delivery_deferred to={recipient:?} mail_id={mail_id:?} reason={reason}"
+                            );
+                            state.lifecycle_diagnostics.checkpoint(
+                                "mailbox_local_delivery_deferred",
+                                serde_json::json!({
+                                    "to": recipient,
+                                    "mail_id": &mail_id,
+                                    "reason": &reason,
+                                }),
+                            );
+                            // A deferred local hand-off (active turn ending,
+                            // worker not ready, restart cwd decision pending)
+                            // leaves the envelope spooled; the recipient's
+                            // scheduler retries it instead of losing the mail.
+                            if let Err(error) = write_mail_envelope(
+                                &spool_root,
+                                &mail_for(recipient, &mail),
+                                queue_timeout_secs,
+                                resp_timeout_secs,
+                            ) {
+                                eprintln!("[timem_web_warning] mailbox_send_failed to={recipient:?} reason={error}");
+                                failed_recipients.push(recipient.clone());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if !crate::mailbox::mailbox_exists(&spool_root, recipient) {
+                        failed_recipients.push(recipient.clone());
+                    } else if let Err(error) = write_mail_envelope(
+                        &spool_root,
+                        &mail_for(recipient, &mail),
+                        queue_timeout_secs,
+                        resp_timeout_secs,
+                    ) {
+                        eprintln!("[timem_web_warning] mailbox_send_failed to={recipient:?} reason={error}");
+                        failed_recipients.push(recipient.clone());
+                    }
                 }
             }
         }
-        // A deferred local hand-off (active turn ending, worker not ready,
-        // restart cwd decision pending) leaves the envelope spooled; the
-        // recipient's mailbox scheduler retries it instead of losing the mail.
-    } else if status == "sent" {
-        if !crate::mailbox::mailbox_exists(&spool_root, &to) {
-            status = "failed";
-        } else if let Err(error) =
-            write_mail_envelope(&spool_root, &mail, queue_timeout_secs, resp_timeout_secs)
-        {
-            eprintln!("[timem_web_warning] mailbox_send_failed to={to:?} reason={error}");
+        if !failed_recipients.is_empty() && failed_recipients.len() == recipients.len() {
             status = "failed";
         }
+        // Ledger state for a multi-recipient mail is the best outcome across
+        // recipients: `read` once any local recipient consumed it synchronously.
+        if status != "failed" && !read_recipients.is_empty() {
+            status = "read";
+        }
     }
+    let sender_ledger_peer = if recipients.len() == 1 {
+        recipients[0].clone()
+    } else {
+        format!("{}+{}", recipients[0], recipients.len() - 1)
+    };
     sender_mailbox.entries.push(MailboxEntry {
         id: mail_id.clone(),
         dir: "out".to_string(),
-        peer: to,
+        peer: sender_ledger_peer,
         created_at_ms,
         state: status.to_string(),
         notified: false,
         receipt_sent: true,
         resp_timeout_secs,
+        recipients: recipients.clone(),
+        silent: None,
     });
+    if !failed_recipients.is_empty() {
+        state.runtime_log.record(
+            "mailbox_group_send_partial_failure",
+            json!({ "session_id": session_id, "mail_id": mail_id, "failed": failed_recipients }),
+        );
+    }
     prune_mailbox_entries(&mut sender_mailbox.entries);
     if let Err(error) = save_mailbox_state(state, session_id, &sender_mailbox) {
         eprintln!(
@@ -14013,6 +14512,7 @@ fn try_append_turn_supplement_with_kind(
     let worker_handle = primary_worker_handle(state, session_id)?;
     sync_worker_mailbox_name(state, session_id, &worker_handle)?;
     sync_worker_session_work_file(state, session_id, &worker_handle)?;
+    let _ = sync_team_rosters(state, std::slice::from_ref(&session_id.to_string()));
     let selected_attachments = {
         let sessions = state
             .sessions
@@ -14808,6 +15308,7 @@ fn submit_turn_with_selected_attachments_and_kind(
     let worker = primary_worker_handle(state, session_id)?;
     sync_worker_mailbox_name(state, session_id, &worker)?;
     sync_worker_session_work_file(state, session_id, &worker)?;
+    let _ = sync_team_rosters(state, std::slice::from_ref(&session_id.to_string()));
     let additional_context =
         session_context_with_roles(state, session_id, &attachments, &worker_roles)?;
     let enqueue_result = if entry_kind == "resume_directly" {
@@ -14965,6 +15466,7 @@ fn resolve_work_instruction_decision(
     let worker = primary_worker_handle(state, session_id)?;
     sync_worker_mailbox_name(state, session_id, &worker)?;
     sync_worker_session_work_file(state, session_id, &worker)?;
+    let _ = sync_team_rosters(state, std::slice::from_ref(&session_id.to_string()));
     let additional_context = session_context_with_roles(
         state,
         session_id,

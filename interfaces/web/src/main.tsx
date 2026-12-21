@@ -722,6 +722,11 @@ function TimemApp() {
   const [collapsedSessionGroupIds, setCollapsedSessionGroupIds] = useState<
     Set<string>
   >(() => new Set());
+  // Which Session's "move to team" menu is open. Pure UI state: the move
+  // itself is a command and membership comes back from the Host.
+  const [teamMenuSessionId, setTeamMenuSessionId] = useState<string | null>(
+    null,
+  );
   const [sessionGroupEditor, setSessionGroupEditor] = useState<{
     id?: string;
     name: string;
@@ -2104,6 +2109,18 @@ function TimemApp() {
       return next;
     });
   }, [activeSessionId]);
+
+  const moveSessionToTeam = useCallback(
+    (sessionId: string, groupId: string | null) => {
+      setTeamMenuSessionId(null);
+      sendCommand({
+        type: "session_group_move",
+        session_id: sessionId,
+        group_id: groupId,
+      });
+    },
+    [sendCommand],
+  );
 
   const beginRename = useCallback((session: Session) => {
     setRenamingSessionId(session.session_id);
@@ -4595,6 +4612,18 @@ function TimemApp() {
     const overId = event.over ? String(event.over.id) : "";
     if (!overId || activeId === overId || runtimeLocked || sessionDeleteMode)
       return;
+    // Session dropped on a team heading moves it into that team. Unsorted
+    // is the "no team" bucket and also a valid drop target.
+    if (activeId.startsWith("session:") && overId.startsWith("group:")) {
+      const targetGroupId = overId.slice("group:".length);
+      if (targetGroupId !== "__ungrouped" || sessionGroups.length > 0) {
+        const dragged = sessions.find((s) => `session:${s.session_id}` === activeId);
+        const target = targetGroupId === "__ungrouped" ? null : targetGroupId;
+        if (dragged && (dragged.group_id ?? null) !== target)
+          moveSessionToTeam(dragged.session_id, target);
+      }
+      return;
+    }
     if (activeId.startsWith("group:") && overId.startsWith("group:")) {
       const activeGroupId = activeId.slice("group:".length);
       const overGroupId = overId.slice("group:".length);
@@ -4629,7 +4658,15 @@ function TimemApp() {
     );
     if (!activeSession || !overSession) return;
     const activeGroupId = activeSession.group_id ?? null;
-    if (activeGroupId !== (overSession.group_id ?? null)) return;
+    // Dropping onto a Session of another team moves the dragged Session
+    // there (appended at the end by the Host); the Host's event places it.
+    if (activeGroupId !== (overSession.group_id ?? null)) {
+      moveSessionToTeam(
+        activeSessionId,
+        overSession.group_id ?? null,
+      );
+      return;
+    }
     const bucket = sessionBuckets.find(
       ({ group }) => (group?.id ?? null) === activeGroupId,
     );
@@ -5333,6 +5370,7 @@ function TimemApp() {
                                         <Fragment key={session.session_id}>
                                           <SortableSessionRow
                                             id={`session:${session.session_id}`}
+                                            data-session-id={session.session_id}
                                             disabled={
                                               byTime ||
                                               runtimeLocked ||
@@ -5555,6 +5593,70 @@ function TimemApp() {
                                                 </span>
                                               </button>
                                             )}
+                                            {!sessionDeleteMode &&
+                                              renamingSessionId !==
+                                                session.session_id && (
+                                                <span className="session-team-control">
+                                                  <button
+                                                    type="button"
+                                                    className="session-team-button"
+                                                    title={t("sessions.moveToTeam", { name: session.display_name })}
+                                                    aria-label={t("sessions.moveToTeam", { name: session.display_name })}
+                                                    aria-haspopup="menu"
+                                                    aria-expanded={teamMenuSessionId === session.session_id}
+                                                    disabled={runtimeLocked || renamingSession}
+                                                    onClick={(event) => {
+                                                      event.stopPropagation();
+                                                      setTeamMenuSessionId((current) =>
+                                                        current === session.session_id ? null : session.session_id,
+                                                      );
+                                                    }}
+                                                  >
+                                                    <Users size={12} />
+                                                  </button>
+                                                  {teamMenuSessionId === session.session_id && (
+                                                    <div
+                                                      className="session-team-menu"
+                                                      role="menu"
+                                                      aria-label={t("sessions.moveToTeamMenu")}
+                                                      onBlur={(event) => {
+                                                        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+                                                          setTeamMenuSessionId(null);
+                                                      }}
+                                                    >
+                                                      {sessionGroups.length === 0 && (
+                                                        <div className="session-team-menu-empty">{t("sessions.noTeams")}</div>
+                                                      )}
+                                                      {sessionGroups.map((group) => (
+                                                        <button
+                                                          key={group.id}
+                                                          type="button"
+                                                          role="menuitemradio"
+                                                          aria-checked={session.group_id === group.id}
+                                                          className={`session-team-option${session.group_id === group.id ? " current" : ""}`}
+                                                          disabled={session.group_id === group.id}
+                                                          onClick={() => moveSessionToTeam(session.session_id, group.id)}
+                                                        >
+                                                          {session.group_id === group.id
+                                                            ? t("sessions.currentTeam", { name: group.name })
+                                                            : group.name}
+                                                        </button>
+                                                      ))}
+                                                      {sessionGroups.length > 0 && <div className="session-team-menu-separator" role="separator" />}
+                                                      <button
+                                                        type="button"
+                                                        role="menuitemradio"
+                                                        aria-checked={session.group_id == null}
+                                                        className={`session-team-option${session.group_id == null ? " current" : ""}`}
+                                                        disabled={session.group_id == null}
+                                                        onClick={() => moveSessionToTeam(session.session_id, null)}
+                                                      >
+                                                        {t("sessions.leaveTeam")}
+                                                      </button>
+                                                    </div>
+                                                  )}
+                                                </span>
+                                              )}
                                             {!sessionDeleteMode &&
                                               renamingSessionId !==
                                                 session.session_id && (
@@ -6982,9 +7084,16 @@ function SortableSessionGroup({
       easing: "cubic-bezier(.2, .8, .2, 1)",
     },
   });
+  // A separate droppable under the same id keeps the whole bucket a drop
+  // target even when sorting (the sortable) is disabled, e.g. Unsorted.
+  const droppable = useDroppable({ id });
   return (
     <section
-      ref={sortable.setNodeRef}
+      ref={(node) => {
+        sortable.setNodeRef(node);
+        droppable.setNodeRef(node);
+      }}
+      data-group-drop={droppable.isOver ? "team" : undefined}
       className={`${className} ${sortable.isDragging ? "dragging" : ""}`}
       style={{
         transform: CSS.Transform.toString(sortable.transform),
@@ -8895,6 +9004,14 @@ function MailboxPanel({
     >
       <summary>
         <b title={mail.from}>{mail.from}</b>
+        {(mail.recipients?.length ?? 0) > 0 && (
+          <span
+            className="mailbox-item-thread"
+            title={t("mailbox.alsoSentTo", { names: mail.recipients!.join(", ") })}
+          >
+            {t("mailbox.alsoSentTo", { names: mail.recipients!.join(", ") })}
+          </span>
+        )}
         <span className="mailbox-item-preview" title={mail.msg}>
           {mail.msg}
         </span>
@@ -8923,7 +9040,9 @@ function MailboxPanel({
       className={`mailbox-item-line sent ${entry.status === "read" ? "status-read" : entry.status === "failed" || entry.status === "timeout" || entry.status === "discarded" ? "status-failed" : ""}`}
     >
       <summary>
-        <b title={entry.to}>{entry.to}</b>
+        <b title={(entry.recipients?.length ?? 0) > 0 ? entry.recipients!.join(", ") : entry.to}>
+          {(entry.recipients?.length ?? 0) > 0 ? entry.recipients!.join(", ") : entry.to}
+        </b>
         <span className="mailbox-item-preview" title={entry.msg}>
           {entry.msg}
         </span>
