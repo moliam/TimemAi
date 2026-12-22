@@ -41,7 +41,6 @@ import {
   useSensors,
 } from "@dnd-kit/core";
 import {
-  arrayMove,
   SortableContext,
   sortableKeyboardCoordinates,
   useSortable,
@@ -67,7 +66,6 @@ import {
   CircleX,
   ClipboardCheck,
   ClockAlert,
-  Clock3,
   Clock8,
   Copy,
   CornerDownRight,
@@ -78,7 +76,6 @@ import {
   EyeOff,
   Folder,
   FolderOpen,
-  FolderPlus,
   Gauge,
   Infinity as InfinityIcon,
   GripVertical,
@@ -140,6 +137,7 @@ import {
   useState,
   useSyncExternalStore,
   useId,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { Appearance, applyAppearance, loadAppearance } from "./appearance";
@@ -403,7 +401,7 @@ import { TurnDiagramsSummaryBox } from "./turn_diagrams";
 import { FileLinkProvider } from "./file_links";
 import { BrowserPerformanceTrace } from "./performance_trace";
 import { createFrameTask, FrameTask } from "./frame_task";
-import { useSessionTimeline, type SessionView } from "./session_navigation";
+import { useSessionTimelineBlocks } from "./session_navigation";
 import { reconcileSessionTimelineCache } from "./session_timeline_cache";
 import { observeTimelineContent, requestTimelineNavigationWork } from "./timeline_navigation_work";
 import { selectedUserMessageText, useTimedClipboardCopy } from "./clipboard_copy";
@@ -647,9 +645,10 @@ const LEFT_SIDEBAR_MIN_WIDTH = 180;
 const LEFT_SIDEBAR_MAX_WIDTH = 380;
 const RIGHT_SIDEBAR_MIN_WIDTH = 180;
 const RIGHT_SIDEBAR_MAX_WIDTH = 480;
+// Team blocks in the recent view preview the newest members and fold the rest.
+const TIMELINE_TEAM_PREVIEW_MEMBERS = 3;
 
 type SidebarLayout = {
-  sessionView: SessionView;
   leftWidth: number;
   rightWidth: number;
   leftCollapsed: boolean;
@@ -662,7 +661,6 @@ function clampSidebarWidth(value: number, minimum: number, maximum: number) {
 
 function loadSidebarLayout(): SidebarLayout {
   const fallback: SidebarLayout = {
-    sessionView: "timeline",
     leftWidth: 200,
     rightWidth: 200,
     leftCollapsed: false,
@@ -675,11 +673,9 @@ function loadSidebarLayout(): SidebarLayout {
       window.localStorage.getItem(SIDEBAR_LAYOUT_STORAGE_KEY) ?? "null",
     ) as Partial<SidebarLayout> | null;
     if (!stored) return fallback;
+    // `sessionView` from older storage is read and ignored: the sidebar has a
+    // single recent view now.
     return {
-      sessionView:
-        stored.sessionView === "grouped" || stored.sessionView === "timeline"
-          ? stored.sessionView
-          : fallback.sessionView,
       leftWidth: clampSidebarWidth(
         Number(stored.leftWidth) || fallback.leftWidth,
         LEFT_SIDEBAR_MIN_WIDTH,
@@ -719,12 +715,18 @@ function TimemApp() {
     groups: [],
   });
   const [sessionGroups, setSessionGroups] = useState<SessionGroup[]>([]);
-  const [collapsedSessionGroupIds, setCollapsedSessionGroupIds] = useState<
-    Set<string>
-  >(() => new Set());
   // Which Session's "move to team" menu is open. Pure UI state: the move
   // itself is a command and membership comes back from the Host.
   const [teamMenuSessionId, setTeamMenuSessionId] = useState<string | null>(
+    null,
+  );
+  // Teams preview their newest members and fold the rest; the ids here are
+  // fully expanded. Pure UI state, never persisted.
+  const [expandedTeamIds, setExpandedTeamIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  // The team just created; the sidebar offers to create its first Agent.
+  const [firstAgentTeam, setFirstAgentTeam] = useState<SessionGroup | null>(
     null,
   );
   const [sessionGroupEditor, setSessionGroupEditor] = useState<{
@@ -877,6 +879,10 @@ function TimemApp() {
   const defaultSkillListener = useRef<SkillListener | null>(null);
   const [showMcp, setShowMcp] = useState(false);
   const [mcpPanelAnchorRight, setMcpPanelAnchorRight] = useState<number | null>(null);
+  // Name of a team the user just asked to create. When the Host confirms a
+  // team with that name, the UI offers to create its first Agent in it. Pure
+  // UI guidance: the dialog opens only after the Host's authoritative list.
+  const pendingFirstAgentTeamRef = useRef<string | null>(null);
   const [newSessionTarget, setNewSessionTarget] = useState<{
     groupId: string | null;
   } | null>(null);
@@ -1014,7 +1020,6 @@ function TimemApp() {
   const fileInput = useRef<HTMLInputElement | null>(null);
   const newSessionButtonRef = useRef<HTMLButtonElement | null>(null);
   const sessionListRef = useRef<HTMLElement | null>(null);
-  const sessionViewOffsets = useRef({ grouped: 0, timeline: 0 });
   const appearancePanelRef = useRef<HTMLElement | null>(null);
   const mcpButtonRef = useRef<HTMLButtonElement | null>(null);
   const mcpPanelRef = useRef<HTMLElement | null>(null);
@@ -2701,13 +2706,14 @@ function TimemApp() {
           event.session.tools.length,
         );
         if (userInitiated) {
-          const target = event.session.group_id ?? "__ungrouped";
-          setCollapsedSessionGroupIds((current) => {
-            if (!current.has(target)) return current;
-            const next = new Set(current);
-            next.delete(target);
-            return next;
-          });
+          // A Session created from a team heading lands in that team; show
+          // the whole team so the new row is never hidden behind "more".
+          if (event.session.group_id) {
+            const createdGroupId = event.session.group_id;
+            setExpandedTeamIds((current) =>
+              current.has(createdGroupId) ? current : new Set(current).add(createdGroupId),
+            );
+          }
           setActiveSessionId(event.session.session_id);
         }
         // Progressive background restore publishes sessions before the final
@@ -2873,6 +2879,26 @@ function TimemApp() {
         setSessionGroups(event.groups);
         setSessionGroupEditor(null);
         setSessionGroupDeleteConfirmId("");
+        const pendingTeamName = pendingFirstAgentTeamRef.current;
+        if (pendingTeamName) {
+          pendingFirstAgentTeamRef.current = null;
+          const created = event.groups.find(
+            (group) => group.name === pendingTeamName,
+          );
+          if (created) {
+            setFirstAgentTeam(created);
+            setExpandedTeamIds((current) =>
+              current.has(created.id) ? current : new Set(current).add(created.id),
+            );
+          }
+        }
+        // A pending first-Agent offer outlives its team only until the Host
+        // lists teams again without it (deleted elsewhere / another client).
+        setFirstAgentTeam((current) =>
+          current && !event.groups.some((group) => group.id === current.id)
+            ? null
+            : current,
+        );
         return;
       }
       if (event.type === "session_order_updated") {
@@ -4550,778 +4576,26 @@ function TimemApp() {
     ? t("mailbox.ariaLabel")
     : `${t("mailbox.ariaLabel")} · ${mailboxCountLabel}`;
   const mobileSessionsLabel = t(showMobileSessions ? "sessions.closeNavigation" : "sessions.openNavigation");
-  const byTime = sidebarLayout.sessionView === "timeline";
-  const recentSessions = useSessionTimeline(
-    byTime && snapshotReady ? server?.mem.space_dir ?? "" : null,
-    sessions,
-    sessionGroups,
-  );
-  useLayoutEffect(() => {
-    sessionViewOffsets.current = { grouped: 0, timeline: 0 };
-  }, [server?.mem.space_dir]);
-  useLayoutEffect(() => {
-    if (sessionListRef.current) {
-      sessionListRef.current.scrollTop = sessionViewOffsets.current[sidebarLayout.sessionView];
-    }
-  }, [sidebarLayout.sessionView, server?.mem.space_dir]);
-  const toggleSessionView = () => {
-    const sessionView = byTime ? "grouped" : "timeline";
-    sessionViewOffsets.current[sidebarLayout.sessionView] = sessionListRef.current?.scrollTop ?? 0;
-    setSessionGroupDeleteConfirmId("");
-    setSidebarLayout((current) => ({ ...current, sessionView }));
-  };
   const sessionGroupNames = useMemo(
     () => new Map(sessionGroups.map(({ id, name }) => [id, name])),
     [sessionGroups],
   );
-  const orderedSessions = (items: Session[]) =>
-    [...items].sort(
-      (left, right) =>
-        left.ordinal - right.ordinal ||
-        left.session_id.localeCompare(right.session_id),
-    );
-  const sessionBuckets = byTime ? [
-    { id: "__timeline", group: undefined, sessions: recentSessions },
-  ] : [
-    ...sessionGroups.map((group) => ({
-      id: group.id,
-      group,
-      sessions: orderedSessions(
-        sessions.filter((session) => session.group_id === group.id),
-      ),
-    })),
-    {
-      id: "__ungrouped",
-      group: undefined,
-      sessions: orderedSessions(
-        sessions.filter((session) => !session.group_id || !sessionGroupNames.has(session.group_id)),
-      ),
-    },
-  ];
-  const sessionNavigationSensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: { delay: 200, tolerance: 5 },
-    }),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    }),
+  // The recent view lists teams as one block (placed at the most active
+  // member) and every other Session on its own; the block header carries the
+  // team actions that the former grouped view owned. Rows share one renderer.
+  const timelineBlocks = useSessionTimelineBlocks(
+    snapshotReady ? server?.mem.space_dir ?? "" : null,
+    sessions,
+    sessionGroups,
   );
-  const handleSessionNavigationDragEnd = (event: DragEndEvent) => {
-    if (byTime) return;
-    const activeId = String(event.active.id);
-    const overId = event.over ? String(event.over.id) : "";
-    if (!overId || activeId === overId || runtimeLocked || sessionDeleteMode)
-      return;
-    // Session dropped on a team heading moves it into that team. Unsorted
-    // is the "no team" bucket and also a valid drop target.
-    if (activeId.startsWith("session:") && overId.startsWith("group:")) {
-      const targetGroupId = overId.slice("group:".length);
-      if (targetGroupId !== "__ungrouped" || sessionGroups.length > 0) {
-        const dragged = sessions.find((s) => `session:${s.session_id}` === activeId);
-        const target = targetGroupId === "__ungrouped" ? null : targetGroupId;
-        if (dragged && (dragged.group_id ?? null) !== target)
-          moveSessionToTeam(dragged.session_id, target);
-      }
-      return;
-    }
-    if (activeId.startsWith("group:") && overId.startsWith("group:")) {
-      const activeGroupId = activeId.slice("group:".length);
-      const overGroupId = overId.slice("group:".length);
-      if (activeGroupId === "__ungrouped" || overGroupId === "__ungrouped")
-        return;
-      const oldIndex = sessionGroups.findIndex(
-        (group) => group.id === activeGroupId,
-      );
-      const newIndex = sessionGroups.findIndex(
-        (group) => group.id === overGroupId,
-      );
-      if (oldIndex < 0 || newIndex < 0) return;
-      const reorderedGroups = arrayMove(sessionGroups, oldIndex, newIndex);
-      if (
-        sendCommand({
-          type: "session_groups_reorder",
-          groups: reorderedGroups,
-        })
-      )
-        setSessionGroups(reorderedGroups);
-      return;
-    }
-    if (!activeId.startsWith("session:") || !overId.startsWith("session:"))
-      return;
-    const activeSessionId = activeId.slice("session:".length);
-    const overSessionId = overId.slice("session:".length);
-    const activeSession = sessions.find(
-      (session) => session.session_id === activeSessionId,
-    );
-    const overSession = sessions.find(
-      (session) => session.session_id === overSessionId,
-    );
-    if (!activeSession || !overSession) return;
-    const activeGroupId = activeSession.group_id ?? null;
-    // Dropping onto a Session of another team moves the dragged Session
-    // there (appended at the end by the Host); the Host's event places it.
-    if (activeGroupId !== (overSession.group_id ?? null)) {
-      moveSessionToTeam(
-        activeSessionId,
-        overSession.group_id ?? null,
-      );
-      return;
-    }
-    const bucket = sessionBuckets.find(
-      ({ group }) => (group?.id ?? null) === activeGroupId,
-    );
-    if (!bucket) return;
-    const oldIndex = bucket.sessions.findIndex(
-      (session) => session.session_id === activeSessionId,
-    );
-    const newIndex = bucket.sessions.findIndex(
-      (session) => session.session_id === overSessionId,
-    );
-    if (oldIndex < 0 || newIndex < 0) return;
-    const reorderedSessionIds = arrayMove(
-      bucket.sessions,
-      oldIndex,
-      newIndex,
-    ).map((session) => session.session_id);
-    if (
-      sendCommand({
-        type: "session_reorder",
-        group_id: activeGroupId,
-        session_ids: reorderedSessionIds,
-      })
-    ) {
-      const ordinalById = new Map(
-        reorderedSessionIds.map((sessionId, ordinal) => [sessionId, ordinal]),
-      );
-      setSessions((current) =>
-        current.map((session) => {
-          const ordinal = ordinalById.get(session.session_id);
-          return ordinal === undefined ? session : { ...session, ordinal };
-        }),
-      );
-    }
-  };
-  useEffect(() => {
-    if (
-      selectedDeleteSessionId &&
-      !sessions.some(
-        (session) => session.session_id === selectedDeleteSessionId,
-      )
-    ) {
-      setSelectedDeleteSessionId("");
-    }
-    if (sessionDeleteMode && sessions.length === 0) setSessionDeleteMode(false);
-  }, [selectedDeleteSessionId, sessionDeleteMode, sessions]);
-  const dismissNewSessionDialog = useCallback(() => {
-    if (!creatingSessionRef.current) closeNewSessionDialog();
-  }, [closeNewSessionDialog]);
-  const createSession = useCallback(
-    (command: Extract<ClientCommand, { type: "session_create" }>) => {
-      if (runtimeLocked) return;
-      if (creatingSessionRef.current) return;
-      creatingSessionRef.current = true;
-      setCreatingSession(true);
-      if (sendCommand(command)) {
-        closeNewSessionDialog();
-        // Fault tolerance: a create command that never gets confirmed
-        // (host rejection lost, transport died) must not leave the
-        // dialog locked in `creating`; the close button is disabled
-        // while it is set.
-        window.clearTimeout(sessionCreateTimerRef.current);
-        sessionCreateTimerRef.current = window.setTimeout(() => {
-          if (!creatingSessionRef.current) return;
-          creatingSessionRef.current = false;
-          setCreatingSession(false);
-          const failure = sessionCreateUnconfirmed();
-          reportUiError(failure.title, failure.detail, "system");
-        }, SESSION_CREATE_CONFIRM_TIMEOUT_MS);
-      } else {
-        creatingSessionRef.current = false;
-        setCreatingSession(false);
-        reportUiError(
-          t("sessions.createFailedTitle"),
-          t("sessions.createReconnect"),
-          "system",
-        );
-      }
-    },
-    [runtimeLocked, sendCommand, closeNewSessionDialog, reportUiError],
-  );
-  const saveSessionGroup = (editor = sessionGroupEditor) => {
-    const name = editor?.name.trim();
-    if (!editor || !name || runtimeLocked) return;
-    const command: ClientCommand = editor.id
-      ? { type: "session_group_update", group_id: editor.id, name }
-      : { type: "session_group_create", name };
-    if (sendCommand(command)) setSessionGroupEditor(null);
-  };
-  const cancelSessionDeleteMode = () => {
-    setSessionDeleteMode(false);
-    setSelectedDeleteSessionId("");
-  };
-  const confirmSelectedSessionDelete = () => {
-    const session = sessions.find(
-      (candidate) => candidate.session_id === selectedDeleteSessionId,
-    );
-    if (!session) return;
-    setDeleteSessionCandidate(session);
-    cancelSessionDeleteMode();
-    closeMobileSidebar(false);
-  };
-  useEffect(() => {
-    if (!memTemporaryItemsLoading) return;
-    const timeoutId = window.setTimeout(() => {
-      memTemporaryItemsLoadedForRef.current = "";
-      setMemTemporaryItemsLoading(false);
-      setMemTemporaryItemsError(
-        "Temporary files took too long to load. Select Refresh to try again.",
-      );
-    }, 15_000);
-    return () => window.clearTimeout(timeoutId);
-  }, [memTemporaryItemsLoading]);
-  useEffect(() => {
-    const memPath = server?.mem.space_dir ?? "";
-    if (
-      !showAppearance ||
-      settingsSection !== "memory" ||
-      !runtimeReady ||
-      !memPath
-    )
-      return;
-    if (memTemporaryItemsLoadedForRef.current === memPath) return;
-    memTemporaryItemsLoadedForRef.current = memPath;
-    setMemStorageUsage(null);
-    sendCommand({ type: "mem_storage_usage_query" });
-    setMemTemporaryItemsLoading(true);
-    setMemTemporaryItemsError("");
-    if (!sendCommand({ type: "mem_temporary_items_list" })) {
-      memTemporaryItemsLoadedForRef.current = "";
-      setMemTemporaryItemsLoading(false);
-    }
-  }, [
-    runtimeReady,
-    sendCommand,
-    server?.mem.space_dir,
-    settingsSection,
-    showAppearance,
-  ]);
-  const leftSidebarCollapsed =
-    sidebarLayout.leftCollapsed && !showMobileSessions;
-  const rightSidebarCollapsed = sidebarLayout.rightCollapsed && !showRoles;
-  const workspaceModalOpen = showAppearance || chatLibraryMode !== null;
-  useEffect(() => {
-    document.body.classList.toggle("workspace-modal-open", workspaceModalOpen);
-    return () => document.body.classList.remove("workspace-modal-open");
-  }, [workspaceModalOpen]);
-  // Stable context identity: SessionTimelinePane consumes this context, so a
-  // fresh closure on every render would re-render every mounted timeline even
-  // when its props are unchanged (memo cannot block context propagation).
-  // The final Hello replaces the progressive timeline, including any pages
-  // hydrated into it. Keep explicit expansion immediate, but fetch the newest
-  // process automatically only against the stable baseline.
-  const restoring = server?.restoring === true;
-  const requestTurnHistory = useCallback(
-    (sessionId: string, turnId: string, priority = false) => {
-      if (restoring && !priority) return;
-      const queue = turnHydrationQueueRef.current;
-      enqueueTurnHistoryHydration(
-        queue,
-        {
-          alreadyRequested: (key) => turnHistoryPagesRef.current.has(key),
-          knownMissing: (key) => turnHydrationMissingRef.current.has(key),
-        },
-        sessionId,
-        turnId,
-        priority,
-      );
-      pumpTurnHistoryHydration(queue, startTurnHistoryChain);
-    },
-    [startTurnHistoryChain, restoring],
-  );
-  return (
-    <TurnHistoryRequestContext.Provider value={requestTurnHistory}>
-    <AssistantRuntimeProvider runtime={runtime}>
-      <div
-        inert={workspaceModalOpen}
-        aria-hidden={workspaceModalOpen || undefined}
-        className={`app-shell ${leftSidebarCollapsed ? "left-sidebar-collapsed" : ""} ${!showToolRepo && rightSidebarCollapsed ? "right-sidebar-collapsed" : ""}`}
-        style={
-          {
-            "--left-sidebar-width": `${sidebarLayout.leftWidth}px`,
-            "--right-sidebar-width": `${sidebarLayout.rightWidth}px`,
-          } as CSSProperties
-        }
-      >
-        {showMobileSessions && (
-          <button
-            type="button"
-            className="mobile-sidebar-backdrop"
-            aria-label={t("sessions.closeNavigation")}
-            onClick={() => closeMobileSidebar()}
-          />
-        )}
-        <aside
-          id="session-navigation"
-          ref={mobileSidebarRef}
-          className={`sidebar ${leftSidebarCollapsed ? "collapsed" : ""} ${showMobileSessions ? "mobile-open" : ""}`}
-          aria-label={t("sessions.navigation")}
-          tabIndex={-1}
-        >
-          {leftSidebarCollapsed && (
-            <>
-              <button
-                type="button"
-                className="collapsed-brand brand-logo-toggle brand-logo-restore"
-                title={t("sessions.showNavigation")}
-                aria-label={t("sessions.showNavigation")}
-                onClick={() =>
-                  setSidebarLayout((current) => ({
-                    ...current,
-                    leftCollapsed: false,
-                  }))
-                }
-              >
-                <img src="/timem_logo.png" alt="" className="brand-logo" />
-                <span
-                  className="brand-scale-corner top-left"
-                  aria-hidden="true"
-                />
-                <span
-                  className="brand-scale-corner bottom-right"
-                  aria-hidden="true"
-                />
-              </button>
-              <button
-                type="button"
-                className="collapsed-session-card"
-                title={activeSession?.display_name ?? t("sessions.noSession")}
-                aria-label={t("sessions.currentNavigation", {
-                  name: activeSession?.display_name ?? t("sessions.noSession"),
-                })}
-                onClick={() =>
-                  setSidebarLayout((current) => ({
-                    ...current,
-                    leftCollapsed: false,
-                  }))
-                }
-              >
-                <span>{activeSession?.display_name ?? t("sessions.noSession")}</span>
-              </button>
-            </>
-          )}
-          {!leftSidebarCollapsed && (
-            <button
-              type="button"
-              className="sidebar-resize-handle left"
-              title={t("sessions.resizeNavigation")}
-              aria-label={t("sessions.resizeNavigation")}
-              onPointerDown={(event) => startSidebarResize("left", event)}
-            />
-          )}
-          <div className="brand">
-            <button
-              type="button"
-              className="brand-logo-toggle"
-              title={t("sessions.hideNavigation")}
-              aria-label={t("sessions.hideNavigation")}
-              onClick={() =>
-                setSidebarLayout((current) => ({
-                  ...current,
-                  leftCollapsed: true,
-                }))
-              }
-            >
-              <img
-                src="/timem_logo.png"
-                alt=""
-                className="brand-logo"
-              />
-              <span
-                className="brand-scale-corner top-right"
-                aria-hidden="true"
-              />
-              <span
-                className="brand-scale-corner bottom-left"
-                aria-hidden="true"
-              />
-            </button>
-            <span>TIMEM</span>
-            <button
-              type="button"
-              className="mobile-sidebar-close"
-              title={t("sessions.closePanel")}
-              aria-label={t("sessions.closePanel")}
-              onClick={() => closeMobileSidebar()}
-            >
-              <X size={17} />
-            </button>
-          </div>
-          <div
-            className={`session-management-actions ${sessionDeleteMode ? "deleting" : ""}`}
-          >
-            <button
-              type="button"
-              className="session-view-switch"
-              data-view={sidebarLayout.sessionView}
-              title={t(byTime ? "sessions.groupedHint" : "sessions.timelineHint")}
-              aria-label={t(byTime ? "sessions.switchToGrouped" : "sessions.switchToTimeline")}
-              disabled={sessionDeleteMode || !!sessionGroupEditor}
-              onClick={toggleSessionView}
-            >
-              <span className="session-view-icon" aria-hidden="true">
-                <Folder size={14} />
-                <Clock3 size={14} />
-              </span>
-            </button>
-            <div className="session-create-actions">
-              <button
-                type="button"
-                className="new-session-group"
-                title={t(byTime ? "newSession.title" : "sessions.newGroup")}
-                aria-label={t(byTime ? "newSession.title" : "sessions.newGroup")}
-                disabled={runtimeLocked || sessionDeleteMode}
-                onClick={(event) => byTime
-                  ? openNewSessionDialog(event.currentTarget, null)
-                  : setSessionGroupEditor({ name: "" })}
-              >
-                {byTime ? <Plus size={16} /> : <FolderPlus size={15} />}
-              </button>
-            </div>
-            <div className="session-delete-actions">
-              {sessionDeleteMode && (
-                <button
-                  type="button"
-                  className="session-delete-cancel"
-                  title={t("sessions.cancelDelete")}
-                  aria-label={t("sessions.cancelDelete")}
-                  onClick={cancelSessionDeleteMode}
-                >
-                  <X size={14} strokeWidth={2.25} />
-                </button>
-              )}
-              <button
-                type="button"
-                className={`session-delete-manage ${sessionDeleteMode ? "confirm" : ""}`}
-                title={
-                  sessionDeleteMode
-                    ? selectedDeleteSessionId
-                      ? t("sessions.confirmDeleteSelected")
-                      : t("sessions.selectToDeletePrompt")
-                    : t("sessions.selectToDelete")
-                }
-                aria-label={
-                  sessionDeleteMode
-                    ? selectedDeleteSessionId
-                      ? t("sessions.confirmDeleteSelected")
-                      : t("sessions.selectToDeletePrompt")
-                    : t("sessions.selectToDelete")
-                }
-                disabled={
-                  runtimeLocked ||
-                  sessions.length === 0 ||
-                  (sessionDeleteMode && !selectedDeleteSessionId)
-                }
-                onClick={() => {
-                  if (!sessionDeleteMode) {
-                    setSessionGroupEditor(null);
-                    setRenamingSessionId("");
-                    setRenameDraft("");
-                    setSessionDeleteMode(true);
-                    setSelectedDeleteSessionId("");
-                  } else confirmSelectedSessionDelete();
-                }}
-              >
-                {sessionDeleteMode ? (
-                  <Check size={15} strokeWidth={2.25} />
-                ) : (
-                  <Trash2 size={14} />
-                )}
-              </button>
-            </div>
-          </div>
-          {sessionGroupEditor && !sessionGroupEditor.id && (
-            <form
-              className="session-group-editor"
-              onSubmit={(event) => {
-                event.preventDefault();
-                saveSessionGroup();
-              }}
-            >
-              <input
-                autoFocus
-                value={sessionGroupEditor.name}
-                placeholder={t("sessions.newGroupNamePlaceholder")}
-                aria-label={t("sessions.newGroupNameAria")}
-                onChange={(event) =>
-                  setSessionGroupEditor({ name: event.target.value })
-                }
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    setSessionGroupEditor(null);
-                  }
-                }}
-              />
-              <button type="submit" disabled={!sessionGroupEditor.name.trim()}>
-                <Check size={13} />
-              </button>
-              <button type="button" onClick={() => setSessionGroupEditor(null)}>
-                <X size={13} />
-              </button>
-            </form>
-          )}
-          <nav
-            ref={sessionListRef}
-            className="session-list"
-            data-view={sidebarLayout.sessionView}
-            aria-label={t("nav.sessions")}
-            aria-busy={!snapshotReady}
-          >
-            <DndContext
-              sensors={sessionNavigationSensors}
-              collisionDetection={closestCenter}
-              onDragEnd={handleSessionNavigationDragEnd}
-            >
-              <SortableContext
-                items={sessionBuckets.map(({ id }) => `group:${id}`)}
-                strategy={verticalListSortingStrategy}
-              >
-                {!snapshotReady ? (
-                  <div
-                    className="session-list-loading"
-                    role="status"
-                    aria-live="polite"
-                  >
-                    <LoaderCircle size={18} aria-hidden="true" />
-                    <span>{t("sessions.loading")}</span>
-                  </div>
-                ) : (
-                  sessionBuckets.map(
-                    ({
-                      id: bucketId,
-                      group: bucket,
-                      sessions: bucketSessions,
-                    }) => {
-                      const collapsed = !byTime && collapsedSessionGroupIds.has(bucketId);
-                      const groupName = bucket?.name ?? t("sessions.unsorted");
-                      const newSessionLabel = t("sessions.newInGroup", { name: groupName });
-                      const hasUnreadCompletion = bucketSessions.some(
-                        (session) =>
-                          unreadCompletedSessionIds.has(session.session_id),
-                      );
-                      const toggleGroupLabel = t(
-                        !collapsed
-                          ? "sessions.collapseGroup"
-                          : hasUnreadCompletion
-                            ? "sessions.expandUnreadGroup"
-                            : "sessions.expandGroup",
-                        { name: groupName },
-                      );
-                      return (
-                        <SortableSessionGroup
-                          id={`group:${bucketId}`}
-                          disabled={
-                            runtimeLocked ||
-                            sessionDeleteMode ||
-                            !bucket ||
-                            sessionGroupEditor?.id === bucket.id
-                          }
-                          className={`session-group ${collapsed ? "collapsed" : ""} ${hasUnreadCompletion ? "has-unread-completion" : ""}`}
-                          key={bucketId}
-                        >
-                          {({ attributes, listeners }) => (
-                            <>
-                              {!byTime && <div
-                                className="session-group-heading"
-                                {...attributes}
-                                {...listeners}
-                              >
-                                {bucket &&
-                                sessionGroupEditor?.id === bucket.id ? (
-                                  <form
-                                    className="session-group-name-editor"
-                                    onSubmit={(event) => {
-                                      event.preventDefault();
-                                      saveSessionGroup();
-                                    }}
-                                  >
-                                    <input
-                                      autoFocus
-                                      value={sessionGroupEditor.name}
-                                      aria-label={t("sessions.renameGroup", { name: bucket.name })}
-                                      onChange={(event) =>
-                                        setSessionGroupEditor({
-                                          id: bucket.id,
-                                          name: event.target.value,
-                                        })
-                                      }
-                                      disabled={runtimeLocked}
-                                      onBlur={(event) => {
-                                        if (
-                                          event.currentTarget.dataset
-                                            .cancelled === "true"
-                                        )
-                                          return;
-                                        if (sessionGroupEditor.name.trim())
-                                          saveSessionGroup();
-                                        else setSessionGroupEditor(null);
-                                      }}
-                                      onKeyDown={(event) => {
-                                        if (event.key === "Escape") {
-                                          event.preventDefault();
-                                          event.currentTarget.dataset.cancelled =
-                                            "true";
-                                          setSessionGroupEditor(null);
-                                        }
-                                      }}
-                                    />
-                                  </form>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="session-group-toggle"
-                                    title={toggleGroupLabel}
-                                    aria-label={toggleGroupLabel}
-                                    aria-expanded={!collapsed}
-                                    onClick={() =>
-                                      setCollapsedSessionGroupIds((current) => {
-                                        const next = new Set(current);
-                                        if (next.has(bucketId))
-                                          next.delete(bucketId);
-                                        else next.add(bucketId);
-                                        return next;
-                                      })
-                                    }
-                                  >
-                                    {collapsed ? (
-                                      <ChevronRight
-                                        className="session-group-chevron"
-                                        size={13}
-                                        aria-hidden="true"
-                                      />
-                                    ) : (
-                                      <ChevronDown
-                                        className="session-group-chevron"
-                                        size={13}
-                                        aria-hidden="true"
-                                      />
-                                    )}
-                                    {collapsed ? (
-                                      <Folder
-                                        className="session-group-folder"
-                                        size={14}
-                                        aria-hidden="true"
-                                      />
-                                    ) : (
-                                      <FolderOpen
-                                        className="session-group-folder"
-                                        size={14}
-                                        aria-hidden="true"
-                                      />
-                                    )}
-                                    <span className="session-group-name">
-                                      {groupName}
-                                    </span>
-                                    {collapsed && hasUnreadCompletion && (
-                                      <span
-                                        className="session-group-unread-dot"
-                                        aria-label={t("sessions.unreadBadge")}
-                                      />
-                                    )}
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  className="session-group-new"
-                                  title={newSessionLabel}
-                                  aria-label={newSessionLabel}
-                                  disabled={runtimeLocked || sessionDeleteMode}
-                                  onClick={(event) =>
-                                    openNewSessionDialog(event.currentTarget, bucket?.id ?? null)
-                                  }
-                                >
-                                  <Plus size={14} />
-                                </button>
-                                {bucket &&
-                                  sessionGroupEditor?.id !== bucket.id && (
-                                    <div className="session-group-actions">
-                                      <button
-                                        type="button"
-                                        title={t("sessions.renameGroup", { name: bucket.name })}
-                                        aria-label={t("sessions.renameGroup", { name: bucket.name })}
-                                        disabled={
-                                          runtimeLocked || sessionDeleteMode
-                                        }
-                                        onClick={() =>
-                                          setSessionGroupEditor({
-                                            id: bucket.id,
-                                            name: bucket.name,
-                                          })
-                                        }
-                                      >
-                                        <Pencil size={12} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className={
-                                          sessionGroupDeleteConfirmId ===
-                                          bucket.id
-                                            ? "confirming"
-                                            : ""
-                                        }
-                                        disabled={
-                                          runtimeLocked ||
-                                          sessionDeleteMode ||
-                                          bucketSessions.length > 0
-                                        }
-                                        title={
-                                          bucketSessions.length > 0
-                                            ? t("sessions.emptyGroupFirst")
-                                            : sessionGroupDeleteConfirmId ===
-                                                bucket.id
-                                              ? t("sessions.confirmDeleteGroup")
-                                              : t("sessions.deleteGroup", { name: bucket.name })
-                                        }
-                                        aria-label={t("sessions.deleteGroup", { name: bucket.name })}
-                                        onClick={() => {
-                                          if (
-                                            sessionGroupDeleteConfirmId ===
-                                            bucket.id
-                                          ) {
-                                            sendCommand({
-                                              type: "session_group_delete",
-                                              group_id: bucket.id,
-                                            });
-                                            setSessionGroupDeleteConfirmId("");
-                                          } else
-                                            setSessionGroupDeleteConfirmId(
-                                              bucket.id,
-                                            );
-                                        }}
-                                      >
-                                        <Trash2 size={12} />
-                                      </button>
-                                    </div>
-                                  )}
-                              </div>}
-                              {!collapsed && (
-                                <div className="session-group-list">
-                                  {byTime && bucketSessions.length > 0 && (
-                                    <h3 className="session-recent-heading">{t("sessions.recent")}</h3>
-                                  )}
-                                  <SortableContext
-                                    items={bucketSessions.map(
-                                      (session) =>
-                                        `session:${session.session_id}`,
-                                    )}
-                                    strategy={verticalListSortingStrategy}
-                                  >
-                                    {bucketSessions.map((session) => {
-                                      const groupName = byTime && session.group_id
+  const renderSessionRows = (rows: Session[]) =>
+    rows.map((session) => {
+                                      // Rows may sit in a team block or on their
+                                      // own; the hover title still names the team.
+                                      const groupName = session.group_id
                                         ? sessionGroupNames.get(session.group_id)
                                         : undefined;
-                                      const groupHint = !byTime ? undefined
-                                        : groupName === undefined ? t("sessions.unsorted")
+                                      const groupHint = groupName === undefined ? t("sessions.unsorted")
                                         : t("sessions.timelineGroup", { name: groupName });
                                       // Both sidebar views show the Session ID on hover/focus so a
                                       // Session can be identified without opening the inspector.
@@ -5372,7 +4646,6 @@ function TimemApp() {
                                             id={`session:${session.session_id}`}
                                             data-session-id={session.session_id}
                                             disabled={
-                                              byTime ||
                                               runtimeLocked ||
                                               sessionDeleteMode ||
                                               renamingSessionId ===
@@ -5556,7 +4829,12 @@ function TimemApp() {
                                                 <span className="session-identity">
                                                   <span
                                                     className="session-name"
-                                                    title={byTime ? undefined : [session.display_name, idHint].join("\n")}
+                                                    // No title here: the row button carries the
+                                                    // full hint (name, team, ID) and the global
+                                                    // tooltip fallback reads the nearest titled
+                                                    // ancestor, so a shorter title would hide
+                                                    // the team line.
+                                                    title={undefined}
                                                     onDoubleClick={() => {
                                                       if (
                                                         !runtimeLocked &&
@@ -5782,16 +5060,601 @@ function TimemApp() {
                                             )}
                                         </Fragment>
                                       );
-                                    })}
-                                  </SortableContext>
-                                </div>
-                              )}
-                            </>
-                          )}
-                        </SortableSessionGroup>
-                      );
-                    },
-                  )
+                                    });
+  const renderTimelineBlocks = () => timelineBlocks.map((block) => {
+    if (block.kind === "session") {
+      return <div className="session-block session-block-single" key={`single:${block.session.session_id}`}>{renderSessionRows([block.session])}</div>;
+    }
+    const { group, sessions: members } = block;
+    const expanded = expandedTeamIds.has(group.id);
+    const shown = expanded ? members : members.slice(0, TIMELINE_TEAM_PREVIEW_MEMBERS);
+    const hidden = members.length - shown.length;
+    const editing = sessionGroupEditor?.id === group.id;
+    const hasUnreadCompletion = members.some((session) => unreadCompletedSessionIds.has(session.session_id));
+    const teamTitle = t("sessions.timelineGroup", { name: group.name });
+    return (
+      <section
+        key={`team:${group.id}`}
+        className={`session-group session-team-block ${hasUnreadCompletion ? "has-unread-completion" : ""}`}
+        data-team-id={group.id}
+        aria-label={teamTitle}
+      >
+        <div className="session-group-heading">
+          {editing ? (
+            <form
+              className="session-group-name-editor"
+              onSubmit={(event) => { event.preventDefault(); saveSessionGroup(); }}
+            >
+              <input
+                autoFocus
+                value={sessionGroupEditor.name}
+                aria-label={t("sessions.renameGroup", { name: group.name })}
+                onChange={(event) => setSessionGroupEditor({ id: group.id, name: event.target.value })}
+                disabled={runtimeLocked}
+                onBlur={(event) => {
+                  if (event.currentTarget.dataset.cancelled === "true") return;
+                  if (sessionGroupEditor.name.trim()) saveSessionGroup();
+                  else setSessionGroupEditor(null);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.currentTarget.dataset.cancelled = "true";
+                    setSessionGroupEditor(null);
+                  }
+                }}
+              />
+            </form>
+          ) : (
+            <div className="session-group-toggle" title={teamTitle}>
+              <Folder size={13} className="session-group-folder" aria-hidden="true" />
+              <span className="session-group-name">{group.name}</span>
+              {/* Count only: no "members"/"人" wording. */}
+              <span className="session-group-count" title={t("sessions.teamMemberCount", { count: members.length })}>{members.length}</span>
+              {hasUnreadCompletion && <span className="session-group-unread-dot" aria-label={t("sessions.unreadBadge")} />}
+            </div>
+          )}
+          {!editing && (
+            <div className="session-group-actions">
+              <button
+                type="button"
+                className="session-group-new"
+                title={t("sessions.newInGroup", { name: group.name })}
+                aria-label={t("sessions.newInGroup", { name: group.name })}
+                disabled={runtimeLocked || sessionDeleteMode}
+                onClick={(event) => openNewSessionDialog(event.currentTarget, group.id)}
+              >
+                <Plus size={14} />
+              </button>
+              <button
+                type="button"
+                title={t("sessions.renameGroup", { name: group.name })}
+                aria-label={t("sessions.renameGroup", { name: group.name })}
+                disabled={runtimeLocked || sessionDeleteMode}
+                onClick={() => setSessionGroupEditor({ id: group.id, name: group.name })}
+              >
+                <Pencil size={12} />
+              </button>
+              <button
+                type="button"
+                className={sessionGroupDeleteConfirmId === group.id ? "confirming" : ""}
+                disabled={runtimeLocked || sessionDeleteMode || members.length > 0}
+                title={
+                  members.length > 0
+                    ? t("sessions.emptyGroupFirst")
+                    : sessionGroupDeleteConfirmId === group.id
+                      ? t("sessions.confirmDeleteGroup")
+                      : t("sessions.deleteGroup", { name: group.name })
+                }
+                aria-label={t("sessions.deleteGroup", { name: group.name })}
+                onClick={() => {
+                  if (sessionGroupDeleteConfirmId === group.id) {
+                    sendCommand({ type: "session_group_delete", group_id: group.id });
+                    setSessionGroupDeleteConfirmId("");
+                  } else setSessionGroupDeleteConfirmId(group.id);
+                }}
+              >
+                <Trash2 size={12} />
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="session-group-list">
+          {renderSessionRows(shown)}
+          {hidden > 0 && (
+            <button
+              type="button"
+              className="session-team-more"
+              aria-expanded={expanded}
+              onClick={() => setExpandedTeamIds((current) => {
+                const next = new Set(current);
+                if (next.has(group.id)) next.delete(group.id); else next.add(group.id);
+                return next;
+              })}
+            >
+              {expanded ? t("sessions.teamLess", { count: members.length }) : t("sessions.teamMore", { count: hidden })}
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  });
+
+  const sessionNavigationSensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: { delay: 200, tolerance: 5 },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    }),
+  );
+  const handleSessionNavigationDragEnd = (event: DragEndEvent) => {
+    const activeId = String(event.active.id);
+    const overId = event.over ? String(event.over.id) : "";
+    if (!overId || activeId === overId || runtimeLocked || sessionDeleteMode)
+      return;
+    // Only Session rows are sortable/droppable in the recent view; a Session
+    // dropped onto a row of another team moves there (below), and the hover
+    // team menu covers every other move.
+    if (!activeId.startsWith("session:") || !overId.startsWith("session:"))
+      return;
+    const activeSessionId = activeId.slice("session:".length);
+    const overSessionId = overId.slice("session:".length);
+    const activeSession = sessions.find(
+      (session) => session.session_id === activeSessionId,
+    );
+    const overSession = sessions.find(
+      (session) => session.session_id === overSessionId,
+    );
+    if (!activeSession || !overSession) return;
+    const activeGroupId = activeSession.group_id ?? null;
+    // Dropping onto a Session of another team moves the dragged Session
+    // there (appended at the end by the Host); the Host's event places it.
+    if (activeGroupId !== (overSession.group_id ?? null)) {
+      moveSessionToTeam(
+        activeSessionId,
+        overSession.group_id ?? null,
+      );
+      return;
+    }
+    // Inside one team the recent view orders members by their own activity,
+    // so a manual reorder would have no visible effect: the drag is a no-op
+    // instead of sending a command the user cannot see applied. The Host's
+    // `session_reorder` command stays for other clients.
+    };
+  useEffect(() => {
+    if (
+      selectedDeleteSessionId &&
+      !sessions.some(
+        (session) => session.session_id === selectedDeleteSessionId,
+      )
+    ) {
+      setSelectedDeleteSessionId("");
+    }
+    if (sessionDeleteMode && sessions.length === 0) setSessionDeleteMode(false);
+  }, [selectedDeleteSessionId, sessionDeleteMode, sessions]);
+  const dismissNewSessionDialog = useCallback(() => {
+    if (!creatingSessionRef.current) closeNewSessionDialog();
+  }, [closeNewSessionDialog]);
+  const createSession = useCallback(
+    (command: Extract<ClientCommand, { type: "session_create" }>) => {
+      if (runtimeLocked) return;
+      if (creatingSessionRef.current) return;
+      creatingSessionRef.current = true;
+      setCreatingSession(true);
+      if (sendCommand(command)) {
+        closeNewSessionDialog();
+        // Fault tolerance: a create command that never gets confirmed
+        // (host rejection lost, transport died) must not leave the
+        // dialog locked in `creating`; the close button is disabled
+        // while it is set.
+        window.clearTimeout(sessionCreateTimerRef.current);
+        sessionCreateTimerRef.current = window.setTimeout(() => {
+          if (!creatingSessionRef.current) return;
+          creatingSessionRef.current = false;
+          setCreatingSession(false);
+          const failure = sessionCreateUnconfirmed();
+          reportUiError(failure.title, failure.detail, "system");
+        }, SESSION_CREATE_CONFIRM_TIMEOUT_MS);
+      } else {
+        creatingSessionRef.current = false;
+        setCreatingSession(false);
+        reportUiError(
+          t("sessions.createFailedTitle"),
+          t("sessions.createReconnect"),
+          "system",
+        );
+      }
+    },
+    [runtimeLocked, sendCommand, closeNewSessionDialog, reportUiError],
+  );
+  const saveSessionGroup = (editor = sessionGroupEditor) => {
+    const name = editor?.name.trim();
+    if (!editor || !name || runtimeLocked) return;
+    const command: ClientCommand = editor.id
+      ? { type: "session_group_update", group_id: editor.id, name }
+      : { type: "session_group_create", name };
+    if (sendCommand(command)) {
+      // The Host answers with the full team list; a newly created team then
+      // gets an offer to create its first Agent.
+      if (!editor.id) pendingFirstAgentTeamRef.current = name;
+      setSessionGroupEditor(null);
+    }
+  };
+  const cancelSessionDeleteMode = () => {
+    setSessionDeleteMode(false);
+    setSelectedDeleteSessionId("");
+  };
+  const confirmSelectedSessionDelete = () => {
+    const session = sessions.find(
+      (candidate) => candidate.session_id === selectedDeleteSessionId,
+    );
+    if (!session) return;
+    setDeleteSessionCandidate(session);
+    cancelSessionDeleteMode();
+    closeMobileSidebar(false);
+  };
+  useEffect(() => {
+    if (!memTemporaryItemsLoading) return;
+    const timeoutId = window.setTimeout(() => {
+      memTemporaryItemsLoadedForRef.current = "";
+      setMemTemporaryItemsLoading(false);
+      setMemTemporaryItemsError(
+        "Temporary files took too long to load. Select Refresh to try again.",
+      );
+    }, 15_000);
+    return () => window.clearTimeout(timeoutId);
+  }, [memTemporaryItemsLoading]);
+  useEffect(() => {
+    const memPath = server?.mem.space_dir ?? "";
+    if (
+      !showAppearance ||
+      settingsSection !== "memory" ||
+      !runtimeReady ||
+      !memPath
+    )
+      return;
+    if (memTemporaryItemsLoadedForRef.current === memPath) return;
+    memTemporaryItemsLoadedForRef.current = memPath;
+    setMemStorageUsage(null);
+    sendCommand({ type: "mem_storage_usage_query" });
+    setMemTemporaryItemsLoading(true);
+    setMemTemporaryItemsError("");
+    if (!sendCommand({ type: "mem_temporary_items_list" })) {
+      memTemporaryItemsLoadedForRef.current = "";
+      setMemTemporaryItemsLoading(false);
+    }
+  }, [
+    runtimeReady,
+    sendCommand,
+    server?.mem.space_dir,
+    settingsSection,
+    showAppearance,
+  ]);
+  const leftSidebarCollapsed =
+    sidebarLayout.leftCollapsed && !showMobileSessions;
+  const rightSidebarCollapsed = sidebarLayout.rightCollapsed && !showRoles;
+  const workspaceModalOpen = showAppearance || chatLibraryMode !== null;
+  useEffect(() => {
+    document.body.classList.toggle("workspace-modal-open", workspaceModalOpen);
+    return () => document.body.classList.remove("workspace-modal-open");
+  }, [workspaceModalOpen]);
+  // Stable context identity: SessionTimelinePane consumes this context, so a
+  // fresh closure on every render would re-render every mounted timeline even
+  // when its props are unchanged (memo cannot block context propagation).
+  // The final Hello replaces the progressive timeline, including any pages
+  // hydrated into it. Keep explicit expansion immediate, but fetch the newest
+  // process automatically only against the stable baseline.
+  const restoring = server?.restoring === true;
+  const requestTurnHistory = useCallback(
+    (sessionId: string, turnId: string, priority = false) => {
+      if (restoring && !priority) return;
+      const queue = turnHydrationQueueRef.current;
+      enqueueTurnHistoryHydration(
+        queue,
+        {
+          alreadyRequested: (key) => turnHistoryPagesRef.current.has(key),
+          knownMissing: (key) => turnHydrationMissingRef.current.has(key),
+        },
+        sessionId,
+        turnId,
+        priority,
+      );
+      pumpTurnHistoryHydration(queue, startTurnHistoryChain);
+    },
+    [startTurnHistoryChain, restoring],
+  );
+  return (
+    <TurnHistoryRequestContext.Provider value={requestTurnHistory}>
+    <AssistantRuntimeProvider runtime={runtime}>
+      <div
+        inert={workspaceModalOpen}
+        aria-hidden={workspaceModalOpen || undefined}
+        className={`app-shell ${leftSidebarCollapsed ? "left-sidebar-collapsed" : ""} ${!showToolRepo && rightSidebarCollapsed ? "right-sidebar-collapsed" : ""}`}
+        style={
+          {
+            "--left-sidebar-width": `${sidebarLayout.leftWidth}px`,
+            "--right-sidebar-width": `${sidebarLayout.rightWidth}px`,
+          } as CSSProperties
+        }
+      >
+        {showMobileSessions && (
+          <button
+            type="button"
+            className="mobile-sidebar-backdrop"
+            aria-label={t("sessions.closeNavigation")}
+            onClick={() => closeMobileSidebar()}
+          />
+        )}
+        <aside
+          id="session-navigation"
+          ref={mobileSidebarRef}
+          className={`sidebar ${leftSidebarCollapsed ? "collapsed" : ""} ${showMobileSessions ? "mobile-open" : ""}`}
+          aria-label={t("sessions.navigation")}
+          tabIndex={-1}
+        >
+          {leftSidebarCollapsed && (
+            <>
+              <button
+                type="button"
+                className="collapsed-brand brand-logo-toggle brand-logo-restore"
+                title={t("sessions.showNavigation")}
+                aria-label={t("sessions.showNavigation")}
+                onClick={() =>
+                  setSidebarLayout((current) => ({
+                    ...current,
+                    leftCollapsed: false,
+                  }))
+                }
+              >
+                <img src="/timem_logo.png" alt="" className="brand-logo" />
+                <span
+                  className="brand-scale-corner top-left"
+                  aria-hidden="true"
+                />
+                <span
+                  className="brand-scale-corner bottom-right"
+                  aria-hidden="true"
+                />
+              </button>
+              <button
+                type="button"
+                className="collapsed-session-card"
+                title={activeSession?.display_name ?? t("sessions.noSession")}
+                aria-label={t("sessions.currentNavigation", {
+                  name: activeSession?.display_name ?? t("sessions.noSession"),
+                })}
+                onClick={() =>
+                  setSidebarLayout((current) => ({
+                    ...current,
+                    leftCollapsed: false,
+                  }))
+                }
+              >
+                <span>{activeSession?.display_name ?? t("sessions.noSession")}</span>
+              </button>
+            </>
+          )}
+          {!leftSidebarCollapsed && (
+            <button
+              type="button"
+              className="sidebar-resize-handle left"
+              title={t("sessions.resizeNavigation")}
+              aria-label={t("sessions.resizeNavigation")}
+              onPointerDown={(event) => startSidebarResize("left", event)}
+            />
+          )}
+          <div className="brand">
+            <button
+              type="button"
+              className="brand-logo-toggle"
+              title={t("sessions.hideNavigation")}
+              aria-label={t("sessions.hideNavigation")}
+              onClick={() =>
+                setSidebarLayout((current) => ({
+                  ...current,
+                  leftCollapsed: true,
+                }))
+              }
+            >
+              <img
+                src="/timem_logo.png"
+                alt=""
+                className="brand-logo"
+              />
+              <span
+                className="brand-scale-corner top-right"
+                aria-hidden="true"
+              />
+              <span
+                className="brand-scale-corner bottom-left"
+                aria-hidden="true"
+              />
+            </button>
+            <span>TIMEM</span>
+            <button
+              type="button"
+              className="mobile-sidebar-close"
+              title={t("sessions.closePanel")}
+              aria-label={t("sessions.closePanel")}
+              onClick={() => closeMobileSidebar()}
+            >
+              <X size={17} />
+            </button>
+          </div>
+          <div
+            className={`session-management-actions ${sessionDeleteMode ? "deleting" : ""}`}
+          >
+            <div className="session-create-actions">
+              <SplitButton
+                className="new-session-group"
+                label={t("sessions.newAgent")}
+                disabled={runtimeLocked || sessionDeleteMode}
+                onClick={(event) => openNewSessionDialog(event.currentTarget, null)}
+                items={[
+                  {
+                    label: t("sessions.newAgent"),
+                    onSelect: (event) => openNewSessionDialog(event.currentTarget, null),
+                  },
+                  {
+                    label: t("sessions.newGroup"),
+                    onSelect: () => setSessionGroupEditor({ name: "" }),
+                  },
+                ]}
+              >
+                <Plus size={16} />
+              </SplitButton>
+            </div>
+            <div className="session-delete-actions">
+              {sessionDeleteMode && (
+                <button
+                  type="button"
+                  className="session-delete-cancel"
+                  title={t("sessions.cancelDelete")}
+                  aria-label={t("sessions.cancelDelete")}
+                  onClick={cancelSessionDeleteMode}
+                >
+                  <X size={14} strokeWidth={2.25} />
+                </button>
+              )}
+              <button
+                type="button"
+                className={`session-delete-manage ${sessionDeleteMode ? "confirm" : ""}`}
+                title={
+                  sessionDeleteMode
+                    ? selectedDeleteSessionId
+                      ? t("sessions.confirmDeleteSelected")
+                      : t("sessions.selectToDeletePrompt")
+                    : t("sessions.selectToDelete")
+                }
+                aria-label={
+                  sessionDeleteMode
+                    ? selectedDeleteSessionId
+                      ? t("sessions.confirmDeleteSelected")
+                      : t("sessions.selectToDeletePrompt")
+                    : t("sessions.selectToDelete")
+                }
+                disabled={
+                  runtimeLocked ||
+                  sessions.length === 0 ||
+                  (sessionDeleteMode && !selectedDeleteSessionId)
+                }
+                onClick={() => {
+                  if (!sessionDeleteMode) {
+                    setSessionGroupEditor(null);
+                    setRenamingSessionId("");
+                    setRenameDraft("");
+                    setSessionDeleteMode(true);
+                    setSelectedDeleteSessionId("");
+                  } else confirmSelectedSessionDelete();
+                }}
+              >
+                {sessionDeleteMode ? (
+                  <Check size={15} strokeWidth={2.25} />
+                ) : (
+                  <Trash2 size={14} />
+                )}
+              </button>
+            </div>
+          </div>
+          {sessionGroupEditor && !sessionGroupEditor.id && (
+            <form
+              className="session-group-editor"
+              onSubmit={(event) => {
+                event.preventDefault();
+                saveSessionGroup();
+              }}
+            >
+              <input
+                autoFocus
+                value={sessionGroupEditor.name}
+                placeholder={t("sessions.newGroupNamePlaceholder")}
+                aria-label={t("sessions.newGroupNameAria")}
+                onChange={(event) =>
+                  setSessionGroupEditor({ name: event.target.value })
+                }
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setSessionGroupEditor(null);
+                  }
+                }}
+              />
+              <button type="submit" disabled={!sessionGroupEditor.name.trim()}>
+                <Check size={13} />
+              </button>
+              <button type="button" onClick={() => setSessionGroupEditor(null)}>
+                <X size={13} />
+              </button>
+            </form>
+          )}
+          {firstAgentTeam && !sessionDeleteMode && (
+            <div className="session-team-offer" role="status">
+              <span className="session-team-offer-text">
+                {t("sessions.createFirstAgent", { name: firstAgentTeam.name })}
+              </span>
+              <button
+                type="button"
+                className="session-team-offer-accept"
+                disabled={runtimeLocked}
+                onClick={(event) => {
+                  const team = firstAgentTeam;
+                  setFirstAgentTeam(null);
+                  openNewSessionDialog(event.currentTarget, team.id);
+                }}
+              >
+                {t("sessions.newAgent")}
+              </button>
+              <button
+                type="button"
+                className="session-team-offer-dismiss"
+                title={t("common.later")}
+                aria-label={t("common.later")}
+                onClick={() => setFirstAgentTeam(null)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+          <nav
+            ref={sessionListRef}
+            className="session-list"
+            aria-label={t("nav.sessions")}
+            aria-busy={!snapshotReady}
+          >
+            <DndContext
+              sensors={sessionNavigationSensors}
+              collisionDetection={closestCenter}
+              onDragEnd={handleSessionNavigationDragEnd}
+            >
+              {/* Every visible Session row shares one sortable context so a
+                  drag can target any row; team blocks are not sortable. */}
+              <SortableContext
+                items={timelineBlocks.flatMap((block) =>
+                  block.kind === "session"
+                    ? [`session:${block.session.session_id}`]
+                    : block.sessions
+                        .slice(
+                          0,
+                          expandedTeamIds.has(block.group.id)
+                            ? block.sessions.length
+                            : TIMELINE_TEAM_PREVIEW_MEMBERS,
+                        )
+                        .map((session) => `session:${session.session_id}`),
+                )}
+                strategy={verticalListSortingStrategy}
+              >
+                {!snapshotReady ? (
+                  <div
+                    className="session-list-loading"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <LoaderCircle size={18} aria-hidden="true" />
+                    <span>{t("sessions.loading")}</span>
+                  </div>
+                ) : (
+                  renderTimelineBlocks()
                 )}
               </SortableContext>
             </DndContext>
@@ -7062,50 +6925,87 @@ function sessionStateLabel(state: Session["state"]) {
   }
 }
 
-function SortableSessionGroup({
-  id,
-  disabled,
+// A split button: the main part runs the default action, the arrow opens a
+// menu with the alternatives. The menu closes on blur like the team menu.
+function SplitButton({
   className,
+  label,
+  disabled,
+  onClick,
+  items,
   children,
 }: {
-  id: string;
-  disabled: boolean;
   className: string;
-  children: (dragHandleProps: {
-    attributes: ReturnType<typeof useSortable>["attributes"];
-    listeners: ReturnType<typeof useSortable>["listeners"];
-  }) => ReactNode;
+  label: string;
+  disabled: boolean;
+  onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  items: {
+    label: string;
+    onSelect: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  }[];
+  children: ReactNode;
 }) {
-  const sortable = useSortable({
-    id,
-    disabled,
-    transition: {
-      duration: 180,
-      easing: "cubic-bezier(.2, .8, .2, 1)",
-    },
-  });
-  // A separate droppable under the same id keeps the whole bucket a drop
-  // target even when sorting (the sortable) is disabled, e.g. Unsorted.
-  const droppable = useDroppable({ id });
+  const [open, setOpen] = useState(false);
+  const menuLabel = t("common.moreActions");
   return (
-    <section
-      ref={(node) => {
-        sortable.setNodeRef(node);
-        droppable.setNodeRef(node);
+    <div
+      className={`split-button ${open ? "open" : ""}`}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+          setOpen(false);
       }}
-      data-group-drop={droppable.isOver ? "team" : undefined}
-      className={`${className} ${sortable.isDragging ? "dragging" : ""}`}
-      style={{
-        transform: CSS.Transform.toString(sortable.transform),
-        transition: sortable.transition,
-        zIndex: sortable.isDragging ? 5 : undefined,
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && open) {
+          event.preventDefault();
+          setOpen(false);
+        }
       }}
     >
-      {children({
-        attributes: sortable.attributes,
-        listeners: sortable.listeners,
-      })}
-    </section>
+      <button
+        type="button"
+        className={`split-button-main ${className}`}
+        title={label}
+        aria-label={label}
+        disabled={disabled}
+        onClick={onClick}
+      >
+        {children}
+      </button>
+      <button
+        type="button"
+        className="split-button-arrow"
+        title={menuLabel}
+        aria-label={menuLabel}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <ChevronDown size={11} aria-hidden="true" />
+      </button>
+      {open && (
+        <div
+          className="split-button-menu"
+          role="menu"
+          aria-label={menuLabel}
+        >
+          {items.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              role="menuitem"
+              className="split-button-item"
+              onClick={(event) => {
+                setOpen(false);
+                item.onSelect(event);
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 

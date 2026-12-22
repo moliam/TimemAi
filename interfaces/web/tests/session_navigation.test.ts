@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { appendTurnEvent } from "../src/view_model";
 import type { Session } from "../src/protocol";
 import {
-  activityWindow, ACTIVITY_WINDOW_MS as step, sessionActivity, timelinePositions,
+  activityWindow, ACTIVITY_WINDOW_MS as step, sessionActivity, timelineBlocks, timelinePositions,
 } from "../src/session_navigation";
 
 const noon = new Date(2026, 5, 4, 12).getTime();
@@ -112,5 +112,52 @@ describe("sidebar activity", () => {
     const task = { id: "task", role: "user" as const, text: "Restart", created_at_ms: noon + step };
     const active = { ...older, messages: [...older.messages, task] };
     expect(ids(timelinePositions(rows, [active, recent], []))).toEqual(["older", "recent"]);
+  });
+});
+
+describe("timelineBlocks", () => {
+  it("moves a team as one block placed at its most active member", () => {
+    const a = session("a", noon, 1, "g");
+    const b = session("b", noon - 3 * step, 2, "g");
+    const lone = session("lone", noon - step);
+    const other = session("other", noon - 2 * step, 3, "h");
+    const teams = [...groups, { id: "h", name: "H" }];
+    const rows = timelinePositions([], [b, lone, other, a], teams);
+    expect(ids(rows)).toEqual(["a", "lone", "other", "b"]);
+    const blocks = timelineBlocks(rows, teams);
+    expect(blocks.map(block => block.kind === "team" ? `team:${block.group.id}` : block.session.session_id))
+      .toEqual(["team:g", "lone", "team:h"]);
+    expect(blocks[0]).toMatchObject({ kind: "team", group: { id: "g", name: "Team" }, sessions: [{ session_id: "a" }, { session_id: "b" }] });
+    expect(blocks[2]).toMatchObject({ kind: "team", sessions: [{ session_id: "other" }] });
+  });
+
+  it("lists an empty team at the end so its header actions stay reachable", () => {
+    const teams = [{ id: "g-empty", name: "Empty" }, { id: "g-full", name: "Full" }];
+    const rows = timelinePositions([], [
+      session("s1", noon, 0, "g-full"),
+      session("s2", noon - step),
+    ], teams);
+    const blocks = timelineBlocks(rows, teams);
+    expect(blocks.map(block => block.kind === "team" ? `team:${block.group.id}` : block.session.session_id))
+      .toEqual(["team:g-full", "s2", "team:g-empty"]);
+    expect(blocks.at(-1)).toMatchObject({ kind: "team", group: { id: "g-empty" }, sessions: [] });
+  });
+
+  it("keeps sessions whose group no longer exists on their own", () => {
+    const orphan = session("orphan", noon, 0, "missing");
+    const blocks = timelineBlocks(timelinePositions([], [orphan], groups), groups);
+    expect(blocks[0]).toEqual({ kind: "session", session: orphan });
+    // The fixture team has no member here, so it trails as an empty block.
+    expect(blocks.slice(1)).toMatchObject([{ kind: "team", group: { id: "g" }, sessions: [] }]);
+  });
+
+  it("follows the stable flat order: an unrelated rename does not move blocks", () => {
+    const a = session("a", noon, 1, "g");
+    const b = session("b", noon - step);
+    const rows = timelinePositions([], [b, a], groups);
+    const before = timelineBlocks(rows, groups);
+    const after = timelineBlocks(timelinePositions(rows, [b, { ...a, display_name: "renamed" }], groups), groups);
+    expect(after.map(x => x.kind)).toEqual(before.map(x => x.kind));
+    expect(after[0]).toMatchObject({ kind: "team", sessions: [{ session_id: "a" }] });
   });
 });

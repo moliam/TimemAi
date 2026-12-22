@@ -12,59 +12,87 @@ const styles = readFileSync(
   "utf8",
 );
 
-describe("sortable Session group UI", () => {
-  it("offers creation from every group heading without a Session count", () => {
+describe("recent view with team blocks", () => {
+  it("is the single sidebar view: no grouped/timeline switch, teams preview 3 members", () => {
+    expect(source).toContain("useSessionTimelineBlocks(");
+    expect(source).toContain("const TIMELINE_TEAM_PREVIEW_MEMBERS = 3;");
+    expect(source).not.toMatch(/\bbyTime\b/);
+    expect(source).not.toContain("session-view-switch");
+    expect(source).not.toContain("toggleSessionView");
+    expect(styles).not.toContain(".session-view-switch");
+    // The block order comes from the pure helper; rows keep one renderer.
+    expect(source).toMatch(
+      /const renderSessionRows = \(rows: Session\[\]\) =>\s*rows\.map\(\(session\) => \{/,
+    );
+    expect(source).toContain('className="session-block session-block-single"');
+    expect(source).toMatch(
+      /const shown = expanded \? members : members\.slice\(0, TIMELINE_TEAM_PREVIEW_MEMBERS\);/,
+    );
+    expect(source).toContain('className="session-team-more"');
+    expect(source).toContain('t("sessions.teamMore", { count: hidden })');
+    // Team title shows a bare count, never a "members"/"人" wording.
+    expect(source).toMatch(
+      /<span className="session-group-count"[^>]*>\{members\.length\}<\/span>/,
+    );
+    expect(zh.sessions.teamMemberCount).not.toMatch(/人/);
+    expect(en.sessions.teamMemberCount).not.toMatch(/members?/i);
+    expect(styles).toContain(".session-team-block .session-group-toggle {");
+    expect(styles).toContain(".session-group-count {");
+    expect(styles).toContain(".session-team-more {");
+  });
+
+  it("offers creation from every team heading and from the split button", () => {
     expect(source).toContain('className="session-group-new"');
-    expect(source).toContain("openNewSessionDialog(event.currentTarget, bucket?.id ?? null)");
+    expect(source).toContain("openNewSessionDialog(event.currentTarget, group.id)");
     // Never cache a localized fallback in the creation target. A real group
     // may itself be named "Unsorted" and must keep that name in both locales.
-    expect(source).not.toContain('groupName: bucket?.name');
+    expect(source).not.toContain("groupName: bucket?.name");
     expect(en.sessions.unsorted).toBe("No team");
     expect(zh.sessions.unsorted).toBe("未加入团队");
     expect(source).toContain("groupId={newSessionTarget.groupId}");
     expect(source).toContain("groups={sessionGroups}");
-    expect(source).not.toContain("<small>{bucketSessions.length}</small>");
+    expect(source).not.toContain("<small>{members.length}</small>");
     expect(styles).toContain(".session-group-new {");
-    expect(source).toContain("bucketSessions.length > 0");
-    expect(source).toMatch(/bucketSessions\.length > 0\s*\? t\("sessions.emptyGroupFirst"\)/);
+    // Deleting a team is gated on the Host's membership: the button is
+    // disabled while any Session is still inside.
+    expect(source).toMatch(/disabled=\{runtimeLocked \|\| sessionDeleteMode \|\| members\.length > 0\}/);
+    expect(source).toMatch(/members\.length > 0\s*\? t\("sessions.emptyGroupFirst"\)/);
     expect(en.sessions.emptyGroupFirst).toContain("Move every session out of this team before deleting it");
-    expect(source).toMatch(
-      /\{bucket &&\s*sessionGroupEditor\?\.id !== bucket\.id && \(/,
-    );
-    expect(source).toMatch(
-      /\.\.\.sessionGroups\.map[\s\S]*__ungrouped[\s\S]*group: undefined/,
-    );
+    // Split button: main = new Agent, menu = new Agent / new team.
+    expect(source).toContain("function SplitButton(");
+    expect(source).toMatch(/label=\{t\("sessions\.newAgent"\)\}/);
+    expect(source).toContain('label: t("sessions.newGroup"),');
+    expect(source).toContain('onSelect: () => setSessionGroupEditor({ name: "" }),');
+    expect(styles).toContain(".split-button-menu {");
+    expect(styles).toContain(".split-button-arrow {");
   });
 
-  it("shows a collapsed Group dot only while at least one child Session has unread completed work", () => {
+  it("guides the first Agent into a team only after the Host confirms the team", () => {
+    expect(source).toContain("if (!editor.id) pendingFirstAgentTeamRef.current = name;");
     expect(source).toMatch(
-      /const hasUnreadCompletion = bucketSessions\.some\(\s*\(session\) =>/,
+      /event\.type === "session_groups_updated"[\s\S]*pendingFirstAgentTeamRef\.current = null;[\s\S]*setFirstAgentTeam\(created\);/,
     );
+    expect(source).toContain('className="session-team-offer"');
+    expect(source).toMatch(
+      /setFirstAgentTeam\(null\);\s*openNewSessionDialog\(event\.currentTarget, team\.id\);/,
+    );
+    expect(zh.sessions.createFirstAgent).toContain("{name}");
+    expect(en.sessions.createFirstAgent).toContain("{name}");
+  });
+
+  it("shows a team dot only while at least one member Session has unread completed work", () => {
+    expect(source).toMatch(/const hasUnreadCompletion = members\.some\(\(session\) =>/);
+    expect(source).toContain("unreadCompletedSessionIds.has(session.session_id)");
     expect(source).toContain(
-      "unreadCompletedSessionIds.has(session.session_id)",
+      'className={`session-group session-team-block ${hasUnreadCompletion ? "has-unread-completion" : ""}`}',
     );
-    expect(source).toContain(
-      'className={`session-group ${collapsed ? "collapsed" : ""} ${hasUnreadCompletion ? "has-unread-completion" : ""}`}',
-    );
-    expect(source).toContain('className="session-group-chevron"');
-    expect(source).toContain("{collapsed && hasUnreadCompletion && (");
     expect(source).toContain('className="session-group-unread-dot"');
-    expect(source).toContain("aria-expanded={!collapsed}");
-    expect(source).toMatch(/hasUnreadCompletion\s*\? "sessions.expandUnreadGroup"/);
-    expect(en.sessions.expandUnreadGroup).toContain("contains unread completed work");
-    expect(source).not.toContain("collapsed && bucketSessions.length > 0");
     expect(source).not.toContain("session-group-content-indicator");
-    expect(styles).toMatch(
-      /\.session-group-heading \{[^}]*margin: 1px 2px 0;[^}]*padding: 2px;/,
-    );
-    expect(styles).toContain(
-      ".session-group:first-child .session-group-heading { margin-top: 0; }",
-    );
+    expect(styles).toMatch(/\.session-group-heading \{[^}]*margin: 1px 2px 0;[^}]*padding: 2px;/);
+    expect(styles).toContain(".session-group:first-child .session-group-heading { margin-top: 0; }");
     expect(styles).toContain(".session-group-unread-dot {");
     expect(styles).not.toContain(".session-group-content-indicator");
-    expect(styles).toMatch(
-      /\.session-group-list \{[^}]*min-height: 8px;[^}]*padding: 0;/,
-    );
+    expect(styles).toMatch(/\.session-group-list \{[^}]*min-height: 8px;/);
   });
 
   it("keeps independent unread Session ids so viewing one does not clear another", () => {
@@ -142,7 +170,7 @@ describe("sortable Session group UI", () => {
     expect(styles).toContain(".session-name { line-height: 1.15; }");
   });
 
-  it("sorts only on drag end, keeps Unsorted fixed, and sends cross-team moves as commands", () => {
+  it("sorts only on drag end: cross-team drops are moves, teams and in-team order are never dragged", () => {
     expect(source).toContain(
       "activationConstraint: { delay: 200, tolerance: 5 }",
     );
@@ -156,27 +184,26 @@ describe("sortable Session group UI", () => {
     );
     expect(navigationHandler).toContain("(event: DragEndEvent)");
     expect(navigationHandler).not.toContain("DragOverEvent");
-    expect(source).toContain('type: "session_groups_reorder"');
-    expect(source).toContain('type: "session_reorder"');
-    // Dropping onto a Session of another team, or onto a team heading, is a
-    // move: one command, and only the Host's event places the Session.
+    // Teams are not a sortable item any more (no manual team order); the
+    // Host command stays for protocol compatibility but the navigation drag
+    // no longer emits it.
+    expect(navigationHandler).not.toContain('"session_groups_reorder"');
+    expect(source).not.toContain('overId.startsWith("group:")');
+    // Dropping onto a Session of another team is a move: one command, and
+    // only the Host's event places the Session. Inside one team the recent
+    // view orders members by activity, so a manual reorder would be invisible
+    // and the drag sends nothing (no `session_reorder` from the sidebar).
     expect(navigationHandler).toContain(
       "if (activeGroupId !== (overSession.group_id ?? null)) {",
     );
     expect(navigationHandler).toContain(
       "moveSessionToTeam(\n        activeSessionId,\n        overSession.group_id ?? null,\n      );",
     );
-    expect(navigationHandler).toContain(
-      'if (activeId.startsWith("session:") && overId.startsWith("group:")) {',
-    );
-    expect(navigationHandler).toContain(
-      "moveSessionToTeam(dragged.session_id, target);",
-    );
-    expect(source).toContain(
-      'if (activeGroupId === "__ungrouped" || overGroupId === "__ungrouped")',
-    );
-    expect(source).toContain("setSessionGroups(reorderedGroups)");
-    expect(source).toContain("setSessions((current) =>");
+    expect(navigationHandler).not.toContain('"session_reorder"');
+    expect(source).not.toContain('if (activeGroupId === "__ungrouped" || overGroupId === "__ungrouped")');
+    expect(source).not.toContain("setSessionGroups(reorderedGroups)");
+    // Host order events still apply (another client may reorder).
+    expect(source).toContain('if (event.type === "session_order_updated") {');
     expect(source).toContain('type: "session_group_move"');
     expect(source).toContain('className="session-team-button"');
     expect(source).toContain('className="session-team-menu"');

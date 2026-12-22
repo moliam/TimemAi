@@ -1578,3 +1578,17 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 顺带修复：`session-insights-acceptance.mjs` 仍断言旧的 `未分组`，自 Session Team 提交（`20e9f680`）起 i18n 已改为 `未加入团队`/`No team`，更新期望值。
 - 测试看护：`skill_library::public_plugin_trees_are_walked_to_a_bounded_depth_and_listed_once`（扁平安装 + 嵌套同名副本只列一次、`plugins/`/`external_plugins/` 三层、`packages/` 一层、超深忽略、`.system`、全部 `enabled=false`、沙箱隔离）；`skills-product.mjs`（1280/320px 名称不截断、层级字号、开关尺寸一致、深浅色）；`session-insights-acceptance.mjs`。
 - 验证：`cargo test -p agent_core --test skill_library`（13）、`cargo test --workspace`、`pnpm test`（1293）、`stream-preview-product.mjs` 全 PASS、dist 重建并重编 Host。
+
+## 2026-12-22 会话栏改为单一「最近」视图：团队作为整体块、分裂按钮、首个 Agent 引导
+
+- 背景：旧的会话栏有「分组 / 时序」两套视图与切换按钮；分组视图靠桶承载团队操作，时序视图只显示一行「团队: X」提示。两套视图让团队语义在时序下被弱化，也让拖拽/计数等规则分叉。
+- 单视图（`main.tsx`、`session_navigation.ts`）：
+  - `timelineBlocks()`（纯函数）：按稳定的 `timelinePositions` 顺序输出块；团队是**一个块**，位置 = 块内最活跃成员；块内成员按 Host ordinal 排序；孤儿会话（`group_id` 指向不存在的团队）独立成块；**空团队追加在列表末尾**，保证其标题上的「新建 Agent / 删除」可达（团队存在是 Host 列表事实，不是客户端虚构）。
+  - 团队标题只显示裸数字计数（`sessions.teamMemberCount` 只用于 title 的无障碍描述，zh/en 都不含「人 / members」）；默认展开，预览最近 3 个成员（`TIMELINE_TEAM_PREVIEW_MEMBERS`），其余折叠为「还有 N 个 / N more」，可展开/收起。
+  - 删除：`byTime`、视图切换按钮、`sessionView` 持久化字段（读取旧值但忽略，不迁移）、`sessionBuckets`、`SortableSessionGroup`、团队→团队拖拽分支与「拖到标题移出」分支（标题不再是 droppable）。保留：会话→另一团队成员行的跨队拖拽、行内团队菜单（含「移出团队」）。同队内行间拖拽不再发送 `session_reorder`：块内成员按各自活跃度排序，手动重排没有可见效果，发命令是「假操作」；`session_groups_reorder`/`session_reorder` Host 命令保留（协议兼容），浏览器仍应用 `session_order_updated`。
+  - 标题从 `position: sticky` 改为普通流：块很短（预览 3 行），sticky 标题会在列表滚动后盖住成员行，使 hover/点击落到标题上（Chrome 验收实际复现：指针落在 Bob 行却被判定在 team-web 标题上）。
+  - 行的 `.session-name` 不再设置 `title`：全局 tooltip fallback 读取最近的带 title 祖先（`.session` 按钮：名称 / 团队 / ID），子元素更短的 title 会覆盖并隐藏团队行（`session-insights-acceptance.mjs` 回归）。
+- 顶部 `+` 改为分裂按钮 `SplitButton`（`split-button`/`-main`/`-arrow`/`-menu`，blur 与 Escape 关闭）：主按钮 = 新建 Agent；箭头菜单 = 新建 Agent / 新建团队。`saveSessionGroup` 在发出 `session_group_create` 时记录团队名；收到 Host 的 `session_groups_updated` 且出现同名团队后，侧栏显示一次性引导「团队「X」已创建，在团队中新建第一个 Agent？」（接受 → `openNewSessionDialog(…, team.id)`，对话框预选该团队；稍后 → 关闭）。引导只在 Host 确认后出现，没有乐观状态。
+- i18n：新增 `sessions.newAgent`、`teamMemberCount`、`teamMore`、`teamLess`、`createFirstAgent`、`common.moreActions`；`newInGroup` 改为「在团队「X」中新建 Agent」；删除 `switchToGrouped/switchToTimeline/groupedHint/timelineHint/expandGroup/collapseGroup/expandUnreadGroup`。
+- 测试看护：`session_navigation.test.ts`（空团队末尾块；孤儿会话断言随之更新）；`session_groups_ui.test.ts` 重写为单视图断言（无 `byTime`/切换、预览 3、裸数字、分裂按钮、首个 Agent 引导只走 Host 列表、导航拖拽不再发 `session_groups_reorder`/不再有 `group:` 分支）；`team-mail-acceptance.mjs` 迁移：无切换按钮、团队块与裸计数、无团队行的 hover 提示、分裂按钮 → 新建团队表单 → Host 确认 → 引导 → 对话框预选新团队、跨队拖拽、同队内拖拽不发命令、空团队末尾且仍可新建、标题拖拽不发命令、「移出团队」走行菜单。
+- 验证：`tsc --noEmit`、`pnpm test`（1299）、`pnpm build`、`team-mail-acceptance.mjs`（dark/light 全 PASS）、`session-insights-acceptance.mjs` PASS、`stream-preview-product.mjs` PASS（内嵌 dist，已重编 Host）、`web_ui_matrix_check.py` ok、`git diff --check`。

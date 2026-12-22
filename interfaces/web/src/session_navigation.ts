@@ -84,6 +84,44 @@ export function timelinePositions(previous: Position[], sessions: Session[], gro
   return needsSort ? rows.sort((a, b) => b.windowStart - a.windowStart) : rows;
 }
 
+export type TimelineBlock =
+  | { kind: "team"; group: SessionGroup; sessions: Session[] }
+  | { kind: "session"; session: Session };
+
+// A team moves as one block in the recent view: it sits where its most
+// active member would have sat, and every other member follows it in their
+// own activity order. Sessions outside any known team stay on their own.
+// The input is the already-stable flat order, so unchanged teams keep their
+// relative position and the list does not jump on unrelated updates.
+export function timelineBlocks(rows: Position[], groups: SessionGroup[]): TimelineBlock[] {
+  const known = new Map(groups.map(group => [group.id, group]));
+  const pending = new Map<string, Session[]>();
+  for (const row of rows) {
+    const group = row.session.group_id ? known.get(row.session.group_id) : undefined;
+    if (group) pending.set(group.id, [...(pending.get(group.id) ?? []), row.session]);
+  }
+  const emitted = new Set<string>();
+  const blocks: TimelineBlock[] = [];
+  for (const row of rows) {
+    const group = row.session.group_id ? known.get(row.session.group_id) : undefined;
+    if (!group) {
+      blocks.push({ kind: "session", session: row.session });
+      continue;
+    }
+    if (emitted.has(group.id)) continue;
+    emitted.add(group.id);
+    blocks.push({ kind: "team", group, sessions: pending.get(group.id) ?? [] });
+  }
+  // An empty team has no member to be placed at, so it trails the list; the
+  // Host's team list is the fact, and the block is where "new Agent in team"
+  // and "delete team" live for it.
+  for (const group of groups) {
+    if (emitted.has(group.id)) continue;
+    blocks.push({ kind: "team", group, sessions: [] });
+  }
+  return blocks;
+}
+
 export function useSessionTimeline(space: string | null, sessions: Session[], groups: SessionGroup[]) {
   const previous = useRef<{ space: string; rows: Position[] } | null>(null);
   const rows = useMemo(() => {
@@ -95,4 +133,17 @@ export function useSessionTimeline(space: string | null, sessions: Session[], gr
     previous.current = space === null ? null : { space, rows };
   }, [rows, space]);
   return useMemo(() => rows.map(row => row.session), [rows]);
+}
+
+export function useSessionTimelineBlocks(space: string | null, sessions: Session[], groups: SessionGroup[]) {
+  const previous = useRef<{ space: string; rows: Position[] } | null>(null);
+  const rows = useMemo(() => {
+    if (space === null) return [];
+    const last = previous.current?.space === space ? previous.current.rows : [];
+    return timelinePositions(last, sessions, groups);
+  }, [space, sessions, groups]);
+  useLayoutEffect(() => {
+    previous.current = space === null ? null : { space, rows };
+  }, [rows, space]);
+  return useMemo(() => timelineBlocks(rows, groups), [rows, groups]);
 }
