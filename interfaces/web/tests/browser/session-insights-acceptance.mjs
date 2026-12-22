@@ -605,7 +605,7 @@ async function main() {
       const tip = document.querySelector('.global-title-tip');
       return tip ? { text: tip.textContent, visibility: getComputedStyle(tip).visibility } : null;
     })()`);
-    const unsorted = await browser.evaluate(`document.documentElement.lang === 'zh-CN' ? '未分组' : 'Unsorted'`);
+    const unsorted = await browser.evaluate(`document.documentElement.lang === 'zh-CN' ? '未加入团队' : 'No team'`);
     assert(
       hitTestAfter && hitTestAfter.visibility === 'visible' && hitTestAfter.text === `Insights acceptance\n${unsorted}\nID: session-insights`,
       `session tooltip ignores unstable hit testing during scroll: ${JSON.stringify(hitTestAfter)}`,

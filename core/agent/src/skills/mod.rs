@@ -44,7 +44,11 @@ struct Choice {
 #[derive(Clone, Debug)]
 pub struct SkillLocations {
     home: Option<PathBuf>,
+    /// Flat roots: a `SKILL.md` at the root or one directory below.
     user_roots: Vec<PathBuf>,
+    /// Public install trees whose layout is not ours (Claude Code plugins):
+    /// walked to a bounded depth, the first `SKILL.md` in a folder is the skill.
+    recursive_roots: Vec<PathBuf>,
     bundled: bool,
 }
 
@@ -67,7 +71,42 @@ impl SkillLocations {
             std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
             std::env::var_os("CODEX_HOME").map(PathBuf::from),
         )
+        .with_public_install_roots()
         .with_builtin_skills()
+    }
+
+    /// Adds one public-layout root that is walked to a bounded depth. Used by
+    /// `with_public_install_roots` and by tests; same user scope as the flat
+    /// roots, so discovered entries still need an explicit choice.
+    pub fn with_recursive_root(mut self, root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        if !self.recursive_roots.contains(&root) {
+            self.recursive_roots.push(root);
+        }
+        self
+    }
+
+    /// Well-known public install trees, read like any other user directory: the
+    /// Claude Code plugin cache and marketplace clones. They are a documented
+    /// public layout shared by every tool that follows the Agent Skills
+    /// standard, so they are scanned by default; discovery never enables.
+    /// An explicit sandbox home (`TIMEM_WORK_INSTRUCTION_HOME`) opts out.
+    pub fn with_public_install_roots(mut self) -> Self {
+        if let Some(home) = &self.home {
+            let plugins = home.join(".claude").join("plugins");
+            for sub in ["cache", "marketplaces"] {
+                let root = plugins.join(sub);
+                if !self.recursive_roots.contains(&root) {
+                    self.recursive_roots.push(root);
+                }
+            }
+            // Codex ships its system skills one level below its own root.
+            let system = home.join(".codex").join("skills").join(".system");
+            if !self.user_roots.contains(&system) {
+                self.user_roots.push(system);
+            }
+        }
+        self
     }
 
     pub fn new(home: Option<PathBuf>, claude: Option<PathBuf>, codex: Option<PathBuf>) -> Self {
@@ -91,12 +130,15 @@ impl SkillLocations {
         Self {
             home,
             user_roots,
+            recursive_roots: Vec::new(),
             bundled: false,
         }
     }
 
     fn manages(&self, choice: &Choice) -> bool {
-        builtin::is_reference(&choice.root, &choice.path) || self.user_roots.contains(&choice.root)
+        builtin::is_reference(&choice.root, &choice.path)
+            || self.user_roots.contains(&choice.root)
+            || self.recursive_roots.contains(&choice.root)
     }
 
     pub fn with_builtin_skills(mut self) -> Self {

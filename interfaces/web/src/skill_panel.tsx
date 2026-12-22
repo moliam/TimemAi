@@ -184,7 +184,7 @@ function DirectoryGroup({ root, enabledNames, request, busy, filter, defaults }:
       {root.limited && <p>{t("skills.limited")}</p>}
       {!items.length && <p>{t(root.unavailable ? "skills.unavailable" : "skills.noEntries")}</p>}
       {items.map(entry => <div className="skill-row" key={entry.id}>
-        <button className="skill-open" type="button" aria-label={t("skills.open", { name: entry.name })} title={entry.path}
+        <button className="skill-open" type="button" aria-label={t("skills.open", { name: entry.name })} title={`${entry.description}\n${entry.path}`}
           disabled={busy} onClick={() => request({ op: "content", id: entry.id })}>
           <strong dir="auto">{entry.name}</strong><span dir="auto">{entry.description}</span>
         </button>

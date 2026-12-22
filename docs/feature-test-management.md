@@ -1568,3 +1568,13 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 修复：`MailSendReply` 增加 `error: Option<String>`（Core 协议：`core/agent/src/host.rs`、session runtime 解析）；Host 以 `MailSendOutcome { mail_id, initially_read, error }` 回答——无团队/空团队/id 冲突/超长/全量投递失败都带原因，并保证账本有一条 `failed` 终态记录（`mailbox_send_refusal`）；无收件人时 peer 用空串而不索引；发送端改用 `mail_mentions_any_form` 与接收端同口径；工具收到 `error` 时输出 `Mail not sent (mail id …): <reason>`，`reply` 自排除与去重按去前缀地址比较。
 - 测试看护：Host `send_multi_and_reply_keep_one_thread_across_participants`（无团队 → 结构化拒收 + `failed` 账本 + 不进任何收件箱；裸形式提及同步唤醒且未提及者保持空闲）、新增 `mailbox_send_oversized_without_recipient_records_failure_without_panicking`；工具 `mailbox_send_reports_a_host_refusal_instead_of_a_delivery`、`mailbox_reply_excludes_the_sender_under_either_address_spelling`。
 - 验证：`cargo test -p timem --lib mailbox`（49）、`cargo test -p agent_core --lib mailbox_`（16）、`cargo build --locked -p timem`、`scripts/clippy_check.sh`、架构/模块/测试契约守卫、`cargo fmt --check`、`git diff --check`。
+
+## 2026-12-22 Skill 发现纳入公共安装树；Skill 面板改为紧凑单行
+
+- 背景：用户的 `skill-creator` 装在 Claude Code 的 plugin 目录（`~/.claude/plugins/marketplaces/...`）和 Codex 的 `~/.codex/skills/.system/`，Timem 只扫根目录 + 一层子目录，所以看不到。
+- 发现规则（`core/agent/src/skills/{mod,scan}.rs`）：新增 `recursive_roots`（用户级 scope），默认加入 `~/.claude/plugins/cache`、`~/.claude/plugins/marketplaces`；`~/.codex/skills/.system` 作为扁平用户根。遍历上限 5 层目录（覆盖 `marketplaces/<市场>/plugins/<插件>/skills/<Skill>/SKILL.md`），文件夹自带 `SKILL.md` 即为 Skill 且不再下探（避免 `feishu-all-operations/1.0.0/` 与其同名嵌套副本重复列出），每层 ≤512 子项，与其它根共享全局 512 文档 / 12 MiB 预算；`Root::read` 对递归根放宽深度校验但仍拒绝 `..`/非 Normal 组件与越界软链。不读取 `installed_plugins.json`，不区分 Claude Code 里的启用状态——发现不是授权，勾选权在用户。`TIMEM_WORK_INSTRUCTION_HOME` 沙箱主目录不加入这些根。
+- 本机实测（真实 HOME）：`~/.claude/plugins/cache` 1、`~/.claude/plugins/marketplaces` 179、`~/.codex/skills/.system` 7 个新增条目，`skill-creator` 可见；原有根条目数不变。
+- 面板密度（`skill_panel.css`，Session 面板与系统默认页共用）：条目由两行（名称 + 2 行描述）改为单行（名称不截断可换行、描述单行省略、开关 30×18），面板宽度 650→860px、高度 780→900px，组/标题内边距收紧；完整描述进 `title` 提示与点开预览。
+- 顺带修复：`session-insights-acceptance.mjs` 仍断言旧的 `未分组`，自 Session Team 提交（`20e9f680`）起 i18n 已改为 `未加入团队`/`No team`，更新期望值。
+- 测试看护：`skill_library::public_plugin_trees_are_walked_to_a_bounded_depth_and_listed_once`（扁平安装 + 嵌套同名副本只列一次、`plugins/`/`external_plugins/` 三层、`packages/` 一层、超深忽略、`.system`、全部 `enabled=false`、沙箱隔离）；`skills-product.mjs`（1280/320px 名称不截断、层级字号、开关尺寸一致、深浅色）；`session-insights-acceptance.mjs`。
+- 验证：`cargo test -p agent_core --test skill_library`（13）、`cargo test --workspace`、`pnpm test`（1293）、`stream-preview-product.mjs` 全 PASS、dist 重建并重编 Host。

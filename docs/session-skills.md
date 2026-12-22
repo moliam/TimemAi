@@ -4,10 +4,11 @@
 
 - 内置：`timem_diagram` 是 Timem 唯一初始默认启用的 Skill，可在系统设置或单个会话关闭。
 - 项目：会话当前工作目录下的 `.claude/skills`、`.agents/skills`。不是浏览器的目录，也不向父目录递归查找。
-- 用户：`~/.claude/skills`、`~/.agents/skills`、`~/.codex/skills`。不存在的默认目录不显示。
+- 用户：`~/.claude/skills`、`~/.agents/skills`、`~/.codex/skills`，以及 `~/.codex/skills/.system`（Codex 自带系统 Skill 所在层）。不存在的默认目录不显示。
+- 公共安装树（用户级，同样需要手动勾选）：`~/.claude/plugins/cache` 与 `~/.claude/plugins/marketplaces`。这是 Claude Code 的公开安装布局，也是 Agent Skills 生态事实上的公共目录；目录层次不固定（扁平 `<市场>/<插件>/<版本>/SKILL.md`、`plugins/<插件>/skills/<Skill>/`、`external_plugins/<名称>/skills/<Skill>/`、`packages/<Skill>/`），因此按有界深度（≤5 层）遍历：某个文件夹自带 `SKILL.md` 即视为一个 Skill 且不再向下；每层最多 512 个子项，与其它根共享 512 个文档 / 12 MiB 的全局预算；不读取 `installed_plugins.json`，也不区分插件是否在 Claude Code 里启用——发现不是授权，启用由用户逐个勾选。显式设置 `TIMEM_WORK_INSTRUCTION_HOME` 时不扫描这些目录。
 - 自定义：支持绝对路径、`~` 和相对当前工作目录的路径。添加时解析为固定目录，移除只清除关联配置，不删磁盘文件。可以添加包含多个 Skill 的目录，也可直接添加单个 Skill 文件夹。
 
-扫描只看根目录和一层子目录中的普通 UTF-8 `SKILL.md`（最多 128 KiB）。开头使用 `---` 分隔的 YAML，必须有顶层 `name` 和 `description`。不展开 YAML 别名，不跟随文件软链；用户安装可使用目录软链，项目和自定义文件夹不得越界。无效或不可读条目计入跳过数量，受限扫描会标记目录。每个根最多检查 512 个子项；全局发现预算为 512 个文档、12 MiB，已选择的版本单独校验。
+扫描只看根目录和一层子目录中的普通 UTF-8 `SKILL.md`（最多 128 KiB）；公共安装树按上述有界深度遍历。开头使用 `---` 分隔的 YAML，必须有顶层 `name` 和 `description`。不展开 YAML 别名，不跟随文件软链；用户安装可使用目录软链，项目和自定义文件夹不得越界。无效或不可读条目计入跳过数量，受限扫描会标记目录。每个根最多检查 512 个子项；全局发现预算为 512 个文档、12 MiB，已选择的版本单独校验。
 
 ```markdown
 ---

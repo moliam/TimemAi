@@ -699,3 +699,127 @@ fn apply_all_preserves_custom_and_same_name_local_choices() {
     assert_eq!(apply().unchanged, 1);
     assert_eq!(enabled(&library, &cwd), ["added", "extra"]);
 }
+
+/// Public plugin trees (Claude Code cache/marketplaces) do not follow our
+/// root-plus-one layout: `<marketplace>/<plugin>/<version>/SKILL.md`,
+/// `<plugin>/skills/<skill>/SKILL.md`, `packages/<skill>/SKILL.md`, and a
+/// flattened copy nested beside the real one. Discovery walks to a bounded
+/// depth, takes the shallowest `SKILL.md` per folder, lists each skill once,
+/// and never enables anything without an explicit choice.
+#[test]
+fn public_plugin_trees_are_walked_to_a_bounded_depth_and_listed_once() {
+    use agent_core::skills::SkillLocations;
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let plugins = home.join(".claude").join("plugins");
+    let skill = |dir: &Path, name: &str| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: found by the plugin walk\n---\nbody"),
+        )
+        .unwrap();
+    };
+    // Flattened install: the version dir is the skill; a nested duplicate of
+    // the same skill must not be listed a second time.
+    skill(&plugins.join("cache/acme/feishu/1.0.0"), "feishu");
+    skill(
+        &plugins.join("cache/acme/feishu/1.0.0/feishu-all-operations"),
+        "feishu-all-operations",
+    );
+    // Marketplace clone: plugin/skills/<skill>/.
+    skill(
+        &plugins.join("marketplaces/official/plugins/skill-creator/skills/skill-creator"),
+        "skill-creator",
+    );
+    // Marketplace packages/<skill>/ and external_plugins/<name>/skills/<skill>/.
+    skill(
+        &plugins.join("marketplaces/acme/packages/agent-swarm"),
+        "agent-swarm",
+    );
+    skill(
+        &plugins.join("marketplaces/official/external_plugins/telegram/skills/telegram"),
+        "telegram",
+    );
+    // Too deep and not a skill: ignored.
+    skill(
+        &plugins.join("marketplaces/official/plugins/deep/skills/a/b/c/d"),
+        "too-deep",
+    );
+    fs::create_dir_all(plugins.join("marketplaces/official/plugins/deep/references")).unwrap();
+    fs::write(
+        plugins.join("marketplaces/official/plugins/deep/references/notes.md"),
+        "not a skill",
+    )
+    .unwrap();
+    // Codex ships its system skills one level below its own root.
+    skill(
+        &home.join(".codex/skills/.system/skill-creator"),
+        "codex-skill-creator",
+    );
+
+    let locations = SkillLocations::from(Some(home.clone())).with_public_install_roots();
+    let lib = SessionStore::new(fixture.0.join("mem")).default_skills(locations.clone());
+    let catalog = lib.catalog().unwrap();
+    let mut found: Vec<(String, String)> = catalog
+        .directories
+        .iter()
+        .flat_map(|d| {
+            d.entries
+                .iter()
+                .map(move |e| (e.name.clone(), d.path.clone()))
+        })
+        .collect();
+    found.sort();
+    let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "agent-swarm",
+            "codex-skill-creator",
+            "feishu",
+            "skill-creator",
+            "telegram"
+        ],
+        "{found:?}"
+    );
+    for (name, root) in &found {
+        if name == "codex-skill-creator" {
+            assert_eq!(*root, home.join(".codex/skills/.system").to_string_lossy());
+            continue;
+        }
+        assert!(root.contains("/.claude/plugins/"), "{name}: {root}");
+        let path = catalog
+            .directories
+            .iter()
+            .flat_map(|d| d.entries.iter())
+            .find(|e| &e.name == name)
+            .unwrap();
+        assert!(!path.enabled, "discovery never enables: {name}");
+    }
+    // The grouped directory reports the walk's root, and the real body is
+    // readable under the same id.
+    let creator = catalog
+        .directories
+        .iter()
+        .flat_map(|d| d.entries.iter())
+        .find(|e| e.name == "skill-creator")
+        .unwrap();
+    let (_, document) = lib.content(&creator.id).unwrap();
+    assert!(document.ends_with("\nbody"), "{document}");
+
+    // An explicit sandbox home must not reach the account's plugin trees.
+    let sandbox = SkillLocations::from(Some(home.clone()));
+    let sandbox_catalog = SessionStore::new(fixture.0.join("mem"))
+        .default_skills(sandbox)
+        .catalog()
+        .unwrap();
+    assert!(
+        sandbox_catalog
+            .directories
+            .iter()
+            .flat_map(|d| d.entries.iter())
+            .all(|e| e.name != "skill-creator"),
+        "from(home) alone stays isolated"
+    );
+}

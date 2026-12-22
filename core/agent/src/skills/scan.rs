@@ -11,11 +11,19 @@ use timem_ui_contract::skills::{SkillCatalog, SkillDirectory, SkillEntry, SkillS
 const MAX_CHILDREN: usize = 512;
 const MAX_FILES: usize = 512;
 const MAX_SCAN_BYTES: usize = 12 * 1024 * 1024;
+/// Depth of the public plugin trees below their root, measured in
+/// directories: `cache/<marketplace>/<plugin>/<version>/` (flattened skill)
+/// and `marketplaces/<marketplace>/(plugins|external_plugins)/<plugin>/skills/<skill>/`
+/// both fit; the walk stops beyond it.
+const MAX_RECURSIVE_DEPTH: usize = 5;
 
 pub(super) struct Root {
     pub path: PathBuf,
     pub scope: SkillScope,
     project: Option<PathBuf>,
+    /// Walk subdirectories to a bounded depth; the shallowest `SKILL.md` in a
+    /// folder makes that folder a skill and stops the walk below it.
+    recursive: bool,
 }
 
 impl Root {
@@ -32,14 +40,22 @@ impl Root {
     }
 
     fn read(&self, path: &Path) -> Option<(SkillEntry, String)> {
-        let mut parts = path.strip_prefix(&self.path).ok()?.components();
-        if parts.next_back()? != Component::Normal("SKILL.md".as_ref()) || !valid_path(path) {
+        let parts: Vec<Component> = path.strip_prefix(&self.path).ok()?.components().collect();
+        if *parts.last()? != Component::Normal("SKILL.md".as_ref()) || !valid_path(path) {
             return None;
         }
-        if let Some(part) = parts.next() {
-            if !matches!(part, Component::Normal(_)) || parts.next().is_some() {
-                return None;
-            }
+        let depth = parts.len() - 1;
+        let max_depth = if self.recursive {
+            MAX_RECURSIVE_DEPTH
+        } else {
+            1
+        };
+        if depth > max_depth
+            || !parts
+                .iter()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return None;
         }
         // User installs commonly symlink whole directories. Do not follow a file link,
         // a link in an untrusted project outside its root, or a custom-root escape.
@@ -89,6 +105,7 @@ impl SkillLocations {
                     path,
                     scope,
                     project,
+                    recursive: false,
                 });
             }
         };
@@ -107,6 +124,22 @@ impl SkillLocations {
         for root in custom {
             add(root.clone(), SkillScope::Custom, None);
         }
+        // Public install trees are user-scope roots that walk deeper; they are
+        // added after `add` so the marker can be set on the pushed root.
+        let mut recursive = Vec::new();
+        for root in &self.recursive_roots {
+            if valid_path(root) && seen.insert(root.clone()) {
+                recursive.push(root.clone());
+            }
+        }
+        for root in recursive {
+            roots.push(Root {
+                path: root,
+                scope: SkillScope::User,
+                project: None,
+                recursive: true,
+            });
+        }
         if self.bundled {
             let slot = roots
                 .iter()
@@ -118,11 +151,61 @@ impl SkillLocations {
                     path: builtin::ROOT.into(),
                     scope: SkillScope::Builtin,
                     project: None,
+                    recursive: false,
                 },
             );
         }
         roots
     }
+}
+
+/// Bounded walk of one public install subtree. A folder with its own
+/// `SKILL.md` is a skill and is not descended into; symlinked directories are
+/// followed only through the root's existing canonical-prefix rule in `read`.
+/// Returns the number of directories visited; the per-root child cap applies.
+fn walk(
+    dir: PathBuf,
+    depth: usize,
+    out: &mut BTreeSet<PathBuf>,
+    directory: &mut SkillDirectory,
+) -> usize {
+    let mut visited = 0usize;
+    if depth > MAX_RECURSIVE_DEPTH || out.len() >= MAX_CHILDREN {
+        directory.limited |= out.len() >= MAX_CHILDREN;
+        return visited;
+    }
+    let Ok(children) = fs::read_dir(&dir) else {
+        return visited;
+    };
+    for (index, child) in children.enumerate() {
+        if index == MAX_CHILDREN {
+            directory.limited = true;
+            break;
+        }
+        let Ok(child) = child else {
+            directory.skipped += 1;
+            continue;
+        };
+        let Ok(kind) = child.file_type() else {
+            continue;
+        };
+        if !(kind.is_dir() || kind.is_symlink()) {
+            continue;
+        }
+        visited += 1;
+        let path = child.path();
+        let skill_file = path.join("SKILL.md");
+        if skill_file.is_file() {
+            out.insert(skill_file);
+            continue;
+        }
+        visited += walk(path, depth + 1, out, directory);
+        if out.len() >= MAX_CHILDREN {
+            directory.limited = true;
+            break;
+        }
+    }
+    visited
 }
 
 impl Settings {
@@ -195,6 +278,7 @@ impl Settings {
             let mut candidates = selected_paths.clone();
             if let Ok(children) = fs::read_dir(&root.path) {
                 candidates.insert(root.path.join("SKILL.md"));
+                let root_is_skill = root.path.join("SKILL.md").is_file();
                 for (index, child) in children.enumerate() {
                     if index == MAX_CHILDREN {
                         directory.limited = true;
@@ -208,7 +292,11 @@ impl Settings {
                         .file_type()
                         .is_ok_and(|t| t.is_dir() || t.is_symlink())
                     {
-                        candidates.insert(child.path().join("SKILL.md"));
+                        let path = child.path();
+                        candidates.insert(path.join("SKILL.md"));
+                        if root.recursive && !root_is_skill {
+                            walk(path, 1, &mut candidates, &mut directory);
+                        }
                     }
                 }
             } else {

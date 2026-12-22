@@ -5,7 +5,7 @@
   --sk-hover: #333940; --sk-error: #ffa993;
   color-scheme: dark;
   color: var(--sk-ink); background: var(--sk-bg); border: 1px solid var(--sk-line);
-  border-radius: 16px; width: min(650px, calc(100vw - 24px)); max-width: none;
+  border-radius: 16px; width: min(860px, calc(100vw - 24px)); max-width: none;
   padding: 0; margin: auto; box-shadow: 0 24px 90px #0005;
   font-size: 13px; line-height: 1.5; overflow: hidden;
 }
@@ -15,7 +15,7 @@
   --sk-hover: #e6eeef; --sk-error: #9a3523; color-scheme: light;
 }
 .skill-panel::backdrop { background: #050b145e; }
-.skill-layout { display: flex; flex-direction: column; max-height: min(780px, 89dvh); padding: 20px; gap: 12px; }
+.skill-layout { display: flex; flex-direction: column; max-height: min(900px, 92dvh); padding: 14px 16px; gap: 8px; }
 /* Use the responsive max-height from the first catalog frame, even before the scan returns. */
 .skill-layout:has(> .skill-tools) { height: 100dvh; }
 .skill-panel :is(header, footer, form, .skill-tools, .skill-report, .skill-inactive, .skill-folder, .skill-row, .skill-target) { display: flex; align-items: center; gap: 9px; min-width: 0; }
@@ -43,19 +43,27 @@
 .skill-inactive { justify-content: space-between; padding-bottom: 8px; }
 .skill-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; overflow-wrap: anywhere; }
 .skill-scroll > p { padding: 26px; text-align: center; }
-.skill-group { border: 1px solid var(--sk-line); border-radius: 10px; margin-bottom: 10px; overflow: hidden; }
+.skill-group { border: 1px solid var(--sk-line); border-radius: 8px; margin-bottom: 6px; overflow: hidden; }
 .skill-group:last-child { margin-bottom: 0; }
-.skill-group > p { padding: 8px 12px; }
-.skill-folder { background: var(--sk-card); padding-right: 7px; gap: 0; }
+.skill-group > p { padding: 5px 10px; }
+.skill-folder { background: var(--sk-card); padding-right: 5px; gap: 0; }
 .skill-folder button:first-child, .skill-panel .skill-open { background: none; flex: 1; text-align: left; padding: 10px; border: 0; }
+.skill-folder button:first-child { padding: 5px 8px; }
 .skill-folder button:first-child[aria-expanded=false] svg:first-child { transform: rotate(-90deg); }
 .skill-folder strong { flex: none; font-size: 11px; color: var(--sk-accent); }
 .skill-folder code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.skill-row { padding: 2px 14px 2px 5px; border-top: 1px solid var(--sk-line); }
-.skill-panel .skill-open { display: grid; grid-template-columns: minmax(0,1fr); gap: 2px; }
-.skill-open span { color: var(--sk-muted); font-weight: 400; font-size: 12px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.skill-panel .skill-switch { width: 34px; height: 20px; }
-.skill-switch .session-toggle-thumb { width: 14px; height: 14px; }
+/* Dense catalog rows: one line per skill (name, inline one-line description,
+   switch) so a public plugin tree of ~180 skills fits on one screen; the full
+   description stays in the tooltip and in the preview behind the name. */
+.skill-row { padding: 0 10px 0 4px; border-top: 1px solid var(--sk-line); min-height: 26px; }
+.skill-panel .skill-open { display: flex; align-items: baseline; gap: 8px; padding: 3px 6px; min-width: 0; }
+/* The name is never truncated (it is the thing being enabled); only the
+   description yields to one ellipsised line and wraps only on narrow screens. */
+.skill-open strong { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.skill-open span { color: var(--sk-muted); font-weight: 400; font-size: 12px; flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 480px) { .skill-open span { white-space: normal; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; } }
+.skill-panel .skill-switch { width: 30px; height: 18px; }
+.skill-switch .session-toggle-thumb { width: 12px; height: 12px; }
 .skill-path, .skill-report { overflow-wrap: anywhere; }
 .skill-panel .skill-source { margin: 0; background: var(--sk-card); border-radius: 10px; padding: 14px; white-space: pre-wrap; font: 12px/1.7 ui-monospace, monospace; }
 .skill-target { padding: 12px 8px; cursor: pointer; border-bottom: 1px solid var(--sk-line); }
