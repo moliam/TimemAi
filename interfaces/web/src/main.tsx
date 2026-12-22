@@ -5161,7 +5161,9 @@ function TimemApp() {
         </div>
         <div className="session-group-list">
           {renderSessionRows(shown)}
-          {hidden > 0 && (
+          {/* Folded members offer "more"; an expanded team keeps the button
+              so the user can fold it back. */}
+          {(hidden > 0 || expanded) && (
             <button
               type="button"
               className="session-team-more"

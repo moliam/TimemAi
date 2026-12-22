@@ -1602,3 +1602,12 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
   - 新增 `load_mailbox_state_syncing_team`：铸造发生时（调用前无本地邮箱名、调用后有名）对 `team_sync_targets` 全员 `sync_team_rosters`；`MailboxGet` 命令与 `handle_mailbox_send_topic` 入口改用它（首次发信也铸造）。
 - 测试看护：新增 `resident_team_block_follows_a_teammate_minting_its_mailbox`（提交路径）、`queued_dispatch_refreshes_the_roster_before_the_model_request`（队列路径）；既有 `resident_team_block_follows_membership_renames_and_leaving`、`session_teams_tests`、Core `mailbox_resident_team_delta_is_rendered_on_every_request_and_follows_the_host` 不变。
 - 验证：`cargo test -p timem --lib`（611）、`mailbox`（50）、`message_queue`（4）、`timer`（25）、`scripts/clippy_check.sh`、`cargo fmt --check`、架构/模块/测试契约守卫。
+
+## 2026-12-22 验收者视角端到端：真实二进制 + 真实 Host + Chrome 的 Team 验收
+
+- 新增 `interfaces/web/tests/browser/team-e2e-acceptance.mjs`：启动真实 `timem`（内嵌 dist，隔离 `--space`/`HOME`）+ 本地假模型（记录每个请求体，按 Session 的活动协议回答：native `task_finished` 工具调用或 XML `finish_confirm`），通过真实 WebSocket 协议创建团队/Agent/移动/删除，再用真实 Chrome 验收 UI。
+- 真实 Host 上的 roster 链路（端到端复现 `419e2ff8` 的修复）：Alice 首次请求看到 `Bob ((no mailbox yet))` → Bob 首次发信铸造邮箱名 → Alice **下一次请求**（无任何成员变动）roster 带真实 `id_…` → Bob 离队后移除 → Alice 离队后 slot 消失 → 非空团队删除被 Host 拒绝。
+- Chrome 边角：空 space 启动恰好一个默认 Session（`Untitled N`，刷新不再新增）；团队块/裸计数/空团队末尾；无团队行的 hover 提示；分裂按钮 Enter/Space 打开、Escape/blur 关闭；首个 Agent 引导「稍后」关闭且刷新不回来；引导接受 → 对话框预选新团队 → 真实创建落入该团队；标题重命名 Escape 取消 / Enter 提交（Host `session_groups_updated` 确认）；空团队删除两步确认（第一次只 arm）；非空团队删除 disabled 且 title 说明；删除模式下分裂按钮与标题操作全部 disabled，退出恢复；窄屏（600px）标题操作常显；light 主题分裂菜单/计数有可见底色且字色≠底色；4 成员预览 3 + 「1 more」，展开显示全部并可收起；刷新不重复创建默认 Session。
+- 顺带修复（验收发现）：展开团队后「还有 N 个」按钮消失（`hidden === 0` 不渲染）→ 无法收起；改为 `hidden > 0 || expanded` 渲染，展开态文案为 `teamLess`。
+- 验收中确认的两条设计事实（非 bug）：同一 45 分钟窗口内列表保持 previous 稳定顺序，新建 Session 不插队；空 space 启动 Host 会创建一个默认 Session。
+- 验证：`team-e2e-acceptance.mjs` 三段全 PASS；`team-mail`/`session-insights`/`stream-preview-product` 无回归；`pnpm test`（1299）；dist 重建并重编 Host。
