@@ -1592,3 +1592,13 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - i18n：新增 `sessions.newAgent`、`teamMemberCount`、`teamMore`、`teamLess`、`createFirstAgent`、`common.moreActions`；`newInGroup` 改为「在团队「X」中新建 Agent」；删除 `switchToGrouped/switchToTimeline/groupedHint/timelineHint/expandGroup/collapseGroup/expandUnreadGroup`。
 - 测试看护：`session_navigation.test.ts`（空团队末尾块；孤儿会话断言随之更新）；`session_groups_ui.test.ts` 重写为单视图断言（无 `byTime`/切换、预览 3、裸数字、分裂按钮、首个 Agent 引导只走 Host 列表、导航拖拽不再发 `session_groups_reorder`/不再有 `group:` 分支）；`team-mail-acceptance.mjs` 迁移：无切换按钮、团队块与裸计数、无团队行的 hover 提示、分裂按钮 → 新建团队表单 → Host 确认 → 引导 → 对话框预选新团队、跨队拖拽、同队内拖拽不发命令、空团队末尾且仍可新建、标题拖拽不发命令、「移出团队」走行菜单。
 - 验证：`tsc --noEmit`、`pnpm test`（1299）、`pnpm build`、`team-mail-acceptance.mjs`（dark/light 全 PASS）、`session-insights-acceptance.mjs` PASS、`stream-preview-product.mjs` PASS（内嵌 dist，已重编 Host）、`web_ui_matrix_check.py` ok、`git diff --check`。
+
+## 2026-12-22 Session Team resident 复审：roster 刷新只覆盖了「用户提交」入口
+
+- 问题（用户追问「resident delta 是否及时同步」后复审发现）：Host 只在 `submit_turn` / `try_append_turn_supplement` / `resolve_work_instruction_decision` 三条用户提交路径上刷新 worker 的 resident 槽（mailbox 名、work file、team roster）；**队列自动发送 / `SendNow`（`dispatch_next_turn_intent_if_ready`）、记录重投递（`redeliver_recorded_turn`）、邮箱/定时器唤醒后的补充交接（`submit_unconsumed_supplement_handoff`）都直接 `run_turn`，不刷新**。成员变动本身有 `SessionGroupMove/Rename/Create/Delete` 的主动推送兜底，但**队友首次铸造邮箱名**（`(no mailbox yet)` → 真实 id）只在 `load_mailbox_state` 铸造，没有任何推送或刷新——Alice 经队列/定时器醒来时拿到的 roster 仍是占位符，无法按 id 给 Bob 发信。
+- 复现：`queued_dispatch_refreshes_the_roster_before_the_model_request`（Alice 入队 → Bob `MailboxGet` 铸造 → `SendNow` → 断言 Alice 该次请求的 roster 带 Bob 的真实 id）。两处修复都回退时该测试失败（`stale roster on queued dispatch`），只回退推送时仍通过——证明两条机制各有独立必要性：**推送**覆盖正在进行中的 turn（tool 续轮的请求不再经过 Host，slot 内容只能靠推送更新），**请求前刷新**覆盖所有非 `submit_turn` 入口。
+- 修复（`applications/timem/src/server.rs`）：
+  - 新增 `refresh_worker_residents(state, session_id) -> worker`：统一「取 primary worker + 同步 mailbox 名 + work file + roster」；原三处调用改为调用它；`dispatch_next_turn_intent_if_ready`（取不到 worker 时按既有 `reject_queued_dispatch` + `HostError` 路径处理）、`redeliver_recorded_turn`、`submit_unconsumed_supplement_handoff` 新增调用。
+  - 新增 `load_mailbox_state_syncing_team`：铸造发生时（调用前无本地邮箱名、调用后有名）对 `team_sync_targets` 全员 `sync_team_rosters`；`MailboxGet` 命令与 `handle_mailbox_send_topic` 入口改用它（首次发信也铸造）。
+- 测试看护：新增 `resident_team_block_follows_a_teammate_minting_its_mailbox`（提交路径）、`queued_dispatch_refreshes_the_roster_before_the_model_request`（队列路径）；既有 `resident_team_block_follows_membership_renames_and_leaving`、`session_teams_tests`、Core `mailbox_resident_team_delta_is_rendered_on_every_request_and_follows_the_host` 不变。
+- 验证：`cargo test -p timem --lib`（611）、`mailbox`（50）、`message_queue`（4）、`timer`（25）、`scripts/clippy_check.sh`、`cargo fmt --check`、架构/模块/测试契约守卫。

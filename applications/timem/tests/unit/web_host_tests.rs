@@ -8416,6 +8416,161 @@ fn resident_team_block_follows_membership_renames_and_leaving() {
 }
 
 #[test]
+fn resident_team_block_follows_a_teammate_minting_its_mailbox() {
+    let state = routing_test_state();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let alice = register_direct_resume_capture_worker(&state, Arc::clone(&prompts));
+    let bob = register_real_worker(&state, "Bob");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.get_mut(&bob).unwrap().display_name = "Bob".to_string();
+        sessions.get_mut(&alice).unwrap().display_name = "Alice".to_string();
+    }
+    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupCreate {
+            name: "Timem dev".to_string(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected groups");
+    };
+    let team = groups[0].id.clone();
+    for member in [&bob, &alice] {
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupMove {
+                session_id: member.clone(),
+                group_id: Some(team.clone()),
+            },
+        )
+        .unwrap();
+    }
+    // Bob never used his mailbox: Alice's roster carries the placeholder.
+    submit_and_drive_direct_resume(&state, &alice, &prompts);
+    let prompt = prompts.lock().unwrap().last().unwrap().clone();
+    assert!(prompt.contains("- Bob ((no mailbox yet))"), "{prompt}");
+
+    // Bob opens his mailbox (any mailbox use mints the address). The Host
+    // must re-render every teammate's roster, not only Bob's own slot.
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::MailboxGet {
+            session_id: bob.clone(),
+        },
+    )
+    .unwrap();
+    let bob_mailbox = read_local_mailbox_name(&state, &bob).expect("Bob's mailbox was minted");
+    assert_ne!(bob_mailbox, "(no mailbox yet)");
+    submit_and_drive_direct_resume(&state, &alice, &prompts);
+    let prompt = prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        prompt.contains(&format!("- Bob ({bob_mailbox})")),
+        "Alice's roster must follow Bob's minted mailbox: {prompt}"
+    );
+    assert!(!prompt.contains("(no mailbox yet)"), "{prompt}");
+}
+
+#[test]
+fn queued_dispatch_refreshes_the_roster_before_the_model_request() {
+    let state = routing_test_state();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let alice = register_direct_resume_capture_worker(&state, Arc::clone(&prompts));
+    let bob = register_real_worker(&state, "Bob");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.get_mut(&bob).unwrap().display_name = "Bob".to_string();
+        sessions.get_mut(&alice).unwrap().display_name = "Alice".to_string();
+    }
+    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupCreate {
+            name: "Timem dev".to_string(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected groups");
+    };
+    let team = groups[0].id.clone();
+    for member in [&bob, &alice] {
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupMove {
+                session_id: member.clone(),
+                group_id: Some(team.clone()),
+            },
+        )
+        .unwrap();
+    }
+    // Queue a message while Alice is busy, then let the Turn end.
+    start_web_turn(&state, &alice, "first").unwrap();
+    // Bob mints his mailbox while the message is queued: no membership event
+    // re-renders Alice's roster, so the queued request must refresh itself.
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::MailboxGet {
+            session_id: bob.clone(),
+        },
+    )
+    .unwrap();
+    let bob_mailbox = read_local_mailbox_name(&state, &bob).expect("Bob's mailbox was minted");
+    assert_ne!(bob_mailbox, "(no mailbox yet)");
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("queue-roster"),
+        ClientCommand::TurnSubmit {
+            session_id: alice.clone(),
+            text: "queued".to_string(),
+            attachment_ids: None,
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap()
+    .expect("enqueue returns the Host projection");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&alice).unwrap();
+        session.active_turn_id = None;
+        session.pending_turn_id = None;
+        session.state = "ready".to_string();
+    }
+    let prompts_before = prompts.lock().unwrap().len();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::MessageQueueSendNow {
+            session_id: alice.clone(),
+            queued_command_id: "queue-roster".to_string(),
+        },
+    )
+    .unwrap();
+    wait_until_session_idle(&state, &alice);
+    let prompts = prompts.lock().unwrap();
+    assert!(
+        prompts.len() > prompts_before,
+        "the queued message ran: {prompts:?}"
+    );
+    let prompt = prompts.last().unwrap();
+    // The dispatch re-rendered the roster: Bob's real address replaced the
+    // placeholder, so Alice can address him without guessing.
+    assert!(
+        prompt.contains(&format!("- Bob ({bob_mailbox})")),
+        "stale roster on queued dispatch: {prompt}"
+    );
+    assert!(!prompt.contains("(no mailbox yet)"), "{prompt}");
+}
+
+#[test]
 fn deleting_unknown_session_group_is_rejected() {
     let state = routing_test_state();
 

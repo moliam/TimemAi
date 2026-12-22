@@ -5461,7 +5461,7 @@ fn handle_command_with_id(
             );
         }
         ClientCommand::MailboxGet { session_id } => {
-            let mailbox = load_mailbox_state(state, &session_id)?;
+            let mailbox = load_mailbox_state_syncing_team(state, &session_id)?;
             publish_semantic(
                 state,
                 WireEvent::MailboxUpdated {
@@ -12877,6 +12877,24 @@ fn read_local_mailbox_name(state: &AppState, session_id: &str) -> Option<String>
         .map(std::string::ToString::to_string)
 }
 
+/// Loads the mailbox like `load_mailbox_state` and, when this call minted
+/// the address, re-renders the roster of every teammate: the roster lists
+/// peers by mailbox id, so a placeholder must not outlive the mint. The
+/// minting Session's own worker gets its address through
+/// `sync_worker_mailbox_name` on its next request.
+fn load_mailbox_state_syncing_team(
+    state: &AppState,
+    session_id: &str,
+) -> Result<MailboxState, String> {
+    let before = read_local_mailbox_name(state, session_id);
+    let mailbox = load_mailbox_state(state, session_id)?;
+    if before.is_none() && mailbox.mailbox_name != "(no mailbox yet)" {
+        let teammates = team_sync_targets(state, session_id, None);
+        let _ = sync_team_rosters(state, &teammates);
+    }
+    Ok(mailbox)
+}
+
 /// Mirrors the Host-owned mailbox address into the worker so Core can restate
 /// it once after a compaction or a context clear. Read-only: a session that
 /// never used its mailbox is not minted here.
@@ -13020,6 +13038,21 @@ fn sync_worker_session_work_file(
 }
 
 /// Resolves a mailbox name to a session of this very instance, if any.
+/// Refreshes every Host-owned resident slot of this Session's primary worker
+/// right before a model request: mailbox address, work file, and the team
+/// roster (Host-rendered, re-read on every call). Called on every path that
+/// starts or resumes a Core turn so no request runs with a stale roster.
+fn refresh_worker_residents(
+    state: &AppState,
+    session_id: &str,
+) -> Result<CoreSessionWorkerHandle, String> {
+    let worker = primary_worker_handle(state, session_id)?;
+    sync_worker_mailbox_name(state, session_id, &worker)?;
+    sync_worker_session_work_file(state, session_id, &worker)?;
+    let _ = sync_team_rosters(state, std::slice::from_ref(&session_id.to_string()));
+    Ok(worker)
+}
+
 fn find_local_session_by_mailbox(state: &AppState, mailbox_name: &str) -> Option<String> {
     let session_ids: Vec<String> = {
         let sessions = state.sessions.lock().ok()?;
@@ -13252,6 +13285,17 @@ fn mailbox_receipt_wait_ms() -> u64 {
 }
 
 fn handle_mailbox_send_topic(
+    state: &AppState,
+    session_id: &str,
+    payload: &serde_json::Value,
+) -> Option<MailSendOutcome> {
+    // A first send mints the sender's address; teammates list it in their
+    // roster, so the mint re-renders theirs before the send proceeds.
+    let _ = load_mailbox_state_syncing_team(state, session_id);
+    handle_mailbox_send_topic_with_mailbox(state, session_id, payload)
+}
+
+fn handle_mailbox_send_topic_with_mailbox(
     state: &AppState,
     session_id: &str,
     payload: &serde_json::Value,
@@ -14318,15 +14362,29 @@ fn dispatch_next_turn_intent_if_ready(state: &AppState, session_id: &str) {
             return;
         }
     };
-    if let Err(error) = primary_worker_handle(state, session_id).and_then(|worker| {
-        turn_image_parts(&payload.attachments).and_then(|images| {
-            worker.run_turn_with_command_id_and_images(
-                payload.text,
-                context,
-                Some(intent.command_id.clone()),
-                images,
-            )
-        })
+    // A queued/automatic/timer dispatch is a model request like any other:
+    // the roster and the other resident slots must be current when it starts.
+    let worker = match refresh_worker_residents(state, session_id) {
+        Ok(worker) => worker,
+        Err(error) => {
+            reject_queued_dispatch(state, session_id, &intent.command_id, &payload.turn_id);
+            publish_core_semantic(
+                state,
+                session_id,
+                WireEvent::HostError {
+                    message: format!("message_queue_worker_unavailable:{error}"),
+                },
+            );
+            return;
+        }
+    };
+    if let Err(error) = turn_image_parts(&payload.attachments).and_then(|images| {
+        worker.run_turn_with_command_id_and_images(
+            payload.text,
+            context,
+            Some(intent.command_id.clone()),
+            images,
+        )
     }) {
         reject_queued_dispatch(state, session_id, &intent.command_id, &payload.turn_id);
         publish_core_semantic(
@@ -14520,7 +14578,7 @@ fn redeliver_recorded_turn(
     if turn.state == "interrupted" {
         return Ok(());
     }
-    let worker = primary_worker_handle(state, session_id)?;
+    let worker = refresh_worker_residents(state, session_id)?;
     if input_kind == Some("toolgen") {
         let instruction = (!text.trim().is_empty()).then(|| text.trim().to_string());
         worker.run_toolgen_with_command_id(
@@ -14615,10 +14673,7 @@ fn try_append_turn_supplement_with_kind(
             "command_id": command_id,
         }),
     );
-    let worker_handle = primary_worker_handle(state, session_id)?;
-    sync_worker_mailbox_name(state, session_id, &worker_handle)?;
-    sync_worker_session_work_file(state, session_id, &worker_handle)?;
-    let _ = sync_team_rosters(state, std::slice::from_ref(&session_id.to_string()));
+    let worker_handle = refresh_worker_residents(state, session_id)?;
     let selected_attachments = {
         let sessions = state
             .sessions
@@ -15411,10 +15466,7 @@ fn submit_turn_with_selected_attachments_and_kind(
         }),
     );
     let enqueue_started = std::time::Instant::now();
-    let worker = primary_worker_handle(state, session_id)?;
-    sync_worker_mailbox_name(state, session_id, &worker)?;
-    sync_worker_session_work_file(state, session_id, &worker)?;
-    let _ = sync_team_rosters(state, std::slice::from_ref(&session_id.to_string()));
+    let worker = refresh_worker_residents(state, session_id)?;
     let additional_context =
         session_context_with_roles(state, session_id, &attachments, &worker_roles)?;
     let enqueue_result = if entry_kind == "resume_directly" {
@@ -15569,10 +15621,7 @@ fn resolve_work_instruction_decision(
             publish_semantic(state, event);
         }
     }
-    let worker = primary_worker_handle(state, session_id)?;
-    sync_worker_mailbox_name(state, session_id, &worker)?;
-    sync_worker_session_work_file(state, session_id, &worker)?;
-    let _ = sync_team_rosters(state, std::slice::from_ref(&session_id.to_string()));
+    let worker = refresh_worker_residents(state, session_id)?;
     let additional_context = session_context_with_roles(
         state,
         session_id,
@@ -21626,7 +21675,9 @@ fn submit_unconsumed_supplement_handoff(
         .map(|supplement| supplement.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let enqueue = primary_worker_handle(state, session_id).and_then(|worker| {
+    // Mailbox/timer handoffs start a real model request (often the first one
+    // after a teammate changed), so the resident slots are refreshed first.
+    let enqueue = refresh_worker_residents(state, session_id).and_then(|worker| {
         if system_handoff {
             // Runtime-originated supplements replay through the system turn
             // channel so they still render under ## RUNTIME, never as a user
