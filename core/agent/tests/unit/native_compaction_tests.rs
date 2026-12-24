@@ -271,6 +271,107 @@ fn core_with_history(
 }
 
 #[test]
+fn native_compaction_folds_tool_only_deltas_but_keeps_residents_and_new_work() {
+    let (mut core, root, _) = core_with_history("native_tool_only", 10);
+    let config = responses_config();
+    let identity = native_compaction_identity(&config);
+    core.resolved_tool_call_mode = ToolCallMode::Native;
+    core.refresh_resident_work("Session work file: /demo/Timem.md. You SHOULD update.");
+    let wire = |core: &mut crate::AgentCore| {
+        let prompt = core.build_model_request_prompt(&core.render_prompt());
+        let request = core.model_interaction_request(prompt);
+        prepare_model_interaction_http_request(&config, &request)
+            .model_request
+            .body["input"]
+            .to_string()
+    };
+    core.update_session_mailbox_name(Some("id_test".into()));
+    core.set_active_memo("RESIDENT_MEMO".into());
+    core.last_worker_role_contexts = vec!["RESIDENT_ROLE".into()];
+    core.last_tool_repo_hint_context = Some("RESIDENT_REPO".into());
+    core.restart_notice_restate = Some("RESIDENT_RESTART".into());
+    let old = core.append_native_interaction_delta(vec![]);
+    core.native_exchanges
+        .push(exchange(&old, "call_old", "OLD_OUTPUT"));
+    assert!(wire(&mut core).contains("OLD_OUTPUT"));
+    let report = core.record_native_compaction(&identity, compaction_item(100), 20);
+    let new = core.append_native_interaction_delta(vec![]);
+    core.native_exchanges
+        .push(exchange(&new, "call_new", "NEW_OUTPUT"));
+    let input = wire(&mut core);
+    assert!(!input.contains("call_old") && !input.contains("OLD_OUTPUT"));
+    assert!(!input.contains(&format!("id=\\\"{old}\\\"")));
+    let prompt = core.render_prompt();
+    let dynamic = crate::prompt_cache::split_prompt(&prompt).1;
+    assert!(dynamic.contains("<RUNTIME>\n\nprompt context compressed"));
+    assert!(!dynamic.contains("context_compression_summary"));
+    assert!(!input.contains("prompt context compressed"));
+    for marker in [
+        "resident_runtime",
+        "RESIDENT_ROLE",
+        "RESIDENT_REPO",
+        "RESIDENT_RESTART",
+        "RESIDENT_MEMO",
+        "id_test",
+    ] {
+        assert_eq!(input.matches(marker).count(), 1, "{marker}");
+        assert!(!core
+            .deltas
+            .iter()
+            .flat_map(|d| &d.slices)
+            .any(|s| s.text.contains(marker)));
+    }
+    assert!(input.find("encrypted_content").unwrap() < input.find("resident_runtime").unwrap());
+    assert!(input.find("resident_runtime").unwrap() < input.find("call_new").unwrap());
+    assert_eq!(report.estimated_native_after_tokens, 0);
+    assert!(input.contains("NEW_OUTPUT") && input.contains("call_new"));
+    assert_eq!(input.matches("encrypted_content").count(), 1);
+    assert_eq!(input.matches("/demo/Timem.md").count(), 1);
+    core.response_protocol = ResponseProtocolKind::Json;
+    core.refresh_rendered_static_prompt();
+    let dynamic = crate::prompt_cache::split_prompt(&core.render_prompt()).1;
+    assert!(dynamic.contains("## RUNTIME\n\nprompt context compressed"));
+    assert!(!dynamic.contains("## ASSISTANT (context compression summary)"));
+    core.record_native_compaction(&identity, compaction_item(100), 20);
+    let input = wire(&mut core);
+    assert!(!input.contains("OLD_OUTPUT") && !input.contains("NEW_OUTPUT"));
+    assert_eq!(input.matches("resident_runtime").count(), 1);
+    assert_eq!(input.matches("RESIDENT_MEMO").count(), 1);
+    assert!(!input.contains("prompt context compressed"));
+    assert!(core.sync_native_compaction_view("other"));
+    let input = wire(&mut core);
+    assert!(input.contains("OLD_OUTPUT") && input.contains("NEW_OUTPUT"));
+    assert!(!input.contains("encrypted_content"));
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn long_native_coverage_remains_readable_across_snapshot_restore() {
+    let (mut core, root, _) = core_with_history("native_long_coverage", 10);
+    core.resolved_tool_call_mode = ToolCallMode::Native;
+    let mut last = String::new();
+    for _ in 0..1100 {
+        last = core.append_native_interaction_delta(vec![]);
+    }
+    core.native_exchanges
+        .push(exchange(&last, "last_call", "last_result"));
+    core.record_native_compaction("endpoint", compaction_item(100), 20);
+    core.import_dynamic_context(core.export_dynamic_context());
+    let replay = core
+        .native_compaction_replay()
+        .expect("complete record header");
+    assert!(replay.covered_delta_ids.contains(&last));
+    assert_eq!(
+        core.render_prompt()
+            .matches("prompt context compressed")
+            .count(),
+        1
+    );
+    assert!(!core.render_prompt().contains("resident_runtime"));
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
 fn stored_item_hides_covered_history_and_replays_only_for_its_identity() {
     let (mut core, root, delta_ids) = core_with_history("native_record", 20_000);
     // Larger than one prompt slice: the item must be reassembled for replay.

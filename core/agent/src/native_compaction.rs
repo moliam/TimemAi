@@ -20,9 +20,8 @@ use super::*;
 pub(crate) const NATIVE_COMPACTION_RECORD_PROMPT_TYPE: &str = "native_compaction_record";
 /// Slice holding the opaque item. Never rendered as model-visible text.
 pub(crate) const NATIVE_COMPACTION_ITEM_PROMPT_TYPE: &str = "native_compaction_item";
-/// Rendered in place of the opaque item whenever a request cannot carry it.
-pub(crate) const NATIVE_COMPACTION_MARKER: &str =
-    "[Earlier context was compacted by the provider into an opaque item.]";
+/// Human-readable checkpoint in Prompt Context, never the opaque wire payload.
+pub(crate) const NATIVE_COMPACTION_MARKER: &str = "prompt context compressed";
 
 fn is_record_prompt_type(prompt_type: &str) -> bool {
     matches!(
@@ -470,9 +469,9 @@ impl AgentCore {
                 .filter(|slice| !is_record_prompt_type(&slice.prompt_type))
                 .map(|slice| slice.slice_id.clone())
                 .collect();
-            if ids.is_empty() {
-                continue;
-            }
+            // Native requests emit every dynamic delta boundary, even with no
+            // text. An empty entry still covers the structured tool exchange
+            // owned by that boundary. Resident slots live outside self.deltas.
             let entry = covered.entry(delta.delta_id.clone()).or_default();
             for id in ids {
                 if !entry.contains(&id) {
@@ -480,7 +479,7 @@ impl AgentCore {
                 }
             }
         }
-        // The retired record's own delta (header, item, anchor notes) leaves
+        // The retired record's own delta (header and item) leaves
         // with it; nothing of it remains to restore.
         if let Some((previous_delta_id, _)) = &previous_record {
             covered.remove(previous_delta_id);
@@ -502,9 +501,8 @@ impl AgentCore {
         self.threshold_compaction_reasoning_required = false;
         self.manual_compact_trailer_pending = false;
         self.pending_compact_request_notice = None;
-        self.process_scope_prompted_session = None;
-        self.rendered_native_mcp_section = None;
-        let mut slices = vec![
+        self.refresh_checkpoint_residents();
+        let slices = vec![
             (
                 NATIVE_COMPACTION_RECORD_PROMPT_TYPE.to_string(),
                 serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_string()),
@@ -514,13 +512,7 @@ impl AgentCore {
                 item.to_string(),
             ),
         ];
-        slices.extend(self.compaction_anchor_notes());
-        slices.push((
-            "context_compressed".to_string(),
-            self.context_compressed_note(),
-        ));
         self.append_delta(slices);
-        self.pending_runtime_state_reminder = false;
         self.post_compaction_verification = verification;
         let estimated_after = self.dynamic_context_token_estimate();
         CoreContextCompressTopic {

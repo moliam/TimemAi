@@ -10,12 +10,15 @@ Before changing this module, read `docs/turn-state-projection-architecture.md` f
 
 It may contain:
 
+- The sidebar shows `globe-check`, a subtle row tint and an accessible hover hint only for Host-projected `accepts_external_input: true` (snapshot or `session_external_input_changed`). Keep lifecycle indicators separate; never probe each Agent, infer from panel drafts, or assume a saved Feishu profile is running.
+- The Agent menu "Accept external requests" entry (only when `server.supports_external_access`) opens `external_access_panel.tsx`: a settings dialog that reads `GET /api/external-access/:session_id` and saves the whole settings with `PUT` (previous values + `mem_epoch`). It renders only the Host projection (status pill saved-not-running vs listening, `feishu_error`), edits a local draft, never shows profile secrets or `user_name`, sends no prompt, and treats a 200 that still reports not-running as "saved, not running" rather than a reconnect. App ID resolution rules live in `external_access.ts` (unique ready match selects; ambiguous/unknown/unready stay unselected).
 - The header "Model & context" popover renders the per-endpoint "allow
   automatic adjustment" checkbox from `runtime_profile.endpoint_reasoning_auto_adjust`
   only (no local shadow; the map holds opt-outs, absent = checked by default) and
   sends `session_endpoint_reasoning_auto_adjust_update`;
-  the reasoning picker shows `endpoint_reasoning_efforts` as delivered by the
-  Host, so a level stored by a model `reason_effort` step appears live.
+  the endpoint list always shows saved defaults. Only the header overlays
+  the current `turn_projection` effort when active endpoint and selection
+  revision match. Both manual pickers save the Agent’s per-endpoint default.
 - The Skill catalog (`skill_panel.tsx` → `SkillList`, shared by the session
   dialog and the system-defaults page) has a two-option radio scope: "All
   skills" shows every row; "Enabled" shows only enabled rows but keeps each
@@ -93,7 +96,7 @@ It may contain:
   cross-group movement. The Host remains authoritative for persisted library
   state.
 - System settings presentation. The first-level System category may expose Host-owned, MEM-persisted configuration such as the exact per-tool model-visible result budget, plus stable browser presentation preferences such as showing answers while they are generated. Experimental switches remain grouped in a distinct Beta subsection. The browser sends intent and renders authoritative snapshot/events; it must not independently enforce Core prompt-size policy. The Skills / MCP category has two Host-owned tabs: default Skills and default MCP. The default MCP tab lists the MEM's server definitions with a "default enabled" switch per definition; the switch is the browser's intent only and `mcp_defaults_changed` / snapshots are authoritative.
-- `skill_panel.tsx` renders the current Session’s enabled Skill count, directory, preview and share projections. The closed toolbar control queries only the count. The Open system settings shortcut opens the same built-in and user selection page as Settings. Editing defaults targets new Sessions only. The one-shot apply review uses the entire Host catalog, not the search results; the browser sends only its revision after confirmation and renders the private Host report. An accepted ACK can change the wait label only. No success, counts or automatic retries may come from ACKs, invalidation or a timeout. The Session panel refreshes on Session invalidation, not template edits. The share picker's "share to all Sessions in the same group" button sends one `share_group` action and renders the Host's count-only report; the browser never enumerates group members or merges selections itself. Host replies are authoritative; only transient views and request correlation live in the browser.
+- `skill_panel.tsx` renders the current Session’s enabled Skill count, directory, preview and share projections. The closed toolbar control queries only the count. The Open system settings shortcut opens the same built-in and user selection page as Settings. Built-ins are read-only in the Agent panel; the System Settings switch applies to every Agent. Ordinary template edits target new Agents only. The one-shot apply review uses the entire Host catalog, not the search results; the browser sends only its revision after confirmation and renders the private Host report. An accepted ACK can change the wait label only. No success, counts or automatic retries may come from ACKs, invalidation or a timeout. The Session panel refreshes on Agent invalidation, including system built-in changes, not ordinary template edits. The share picker's "share to all Sessions in the same group" button sends one `share_group` action and renders the Host's count-only report; the browser never enumerates group members or merges selections itself. Host replies are authoritative; only transient views and request correlation live in the browser.
 - MCP server management presentation: transport-specific forms, connection and
   tool-count status, per-Session enable switches, reconnect/edit/delete
   controls, responsive layout, and redacted secret placeholders. The panel
@@ -255,6 +258,11 @@ model waiting keeps its existing star identity. System notices use their own hal
 contract. An in-progress context-compression notice is one concise status line
 (“Conversation compressing...” / “对话压缩中...”), without a duplicate category
 title and detail; completed notices retain their compression metrics.
+An external reply registration (`core.external.reply.recorded`) is also a
+system notice row: Lucide `Send` mark in the same 13px contract and a readable
+"registered" title naming channel and phase. It states registration by the
+Host, never delivery, never carries the request key or reply body, and never
+folds into the tool group (the raw `external_reply` action row is dropped).
 
 Browser acceptance startup evidence lives in `tests/browser/browser-startup.mjs`,
 not the application bundle. It preserves the 30-second startup gate and records

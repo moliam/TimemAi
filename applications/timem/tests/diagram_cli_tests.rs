@@ -257,7 +257,10 @@ fn diagram_cli_uses_current_session_for_parallel_approved_commands() {
         .flat_map(|d| d.entries)
         .find(|e| e.enabled)
         .unwrap();
-    library.toggle(&root, &entry.id, false).unwrap();
+    store
+        .default_skills(SkillLocations::from(None).with_builtin_skills())
+        .toggle(&entry.id, false)
+        .unwrap();
     core.bind_skill_library(library);
     core.apply_model_response_with_action_runtime(shell(&[&publish]), &mut runtime);
     assert_eq!(runtime.published.len(), 2);
@@ -308,5 +311,226 @@ fn diagram_cli_rejects_invalid_capability_and_expires_after_handoff() {
     }
     assert!(runtime.published.is_empty());
     drop(core);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
+    use agent_core::{endpoint::Command as Op, timem_aboutme_cli::Change, HostDecision};
+    use serde_json::Value;
+    #[derive(Default)]
+    struct Settings {
+        accept: bool,
+        confirmations: usize,
+        writes: usize,
+        cwd: std::path::PathBuf,
+        toggle_id: std::cell::RefCell<String>,
+    }
+    impl ActionRuntime for Settings {
+        fn should_cancel(&mut self) -> bool {
+            false
+        }
+        fn confirm_endpoint(&mut self, event: &CoreTopicEvent) -> HostDecision {
+            assert_eq!(event.session_id, "abc123");
+            let message = event.payload["request"]["message"].as_str().unwrap();
+            // One confirmation per write, naming exactly what changes and that
+            // it is scoped to this Agent only.
+            assert!(message.contains("仅修改当前 Agent"));
+            if message.contains("Skill") {
+                assert!(
+                    message.contains("ordinary")
+                        && message.contains("off → on")
+                        && message.contains("不改共享默认值")
+                );
+            } else {
+                assert!(message.contains("medium") && message.contains("high"));
+            }
+            self.confirmations += 1;
+            if self.accept {
+                HostDecision::Accept
+            } else {
+                HostDecision::Decline
+            }
+        }
+        fn endpoint_command(&mut self, cmd: Op) -> Result<Value, String> {
+            let before = json!({"endpoint_id":"test","model":"fixture","reasoning_effort":"medium","allowed_reasoning":["medium","high"]});
+            match cmd {
+                Op::Current => Ok(before),
+                Op::List { offset: 0 } => Ok(json!({"endpoints":[]})),
+                Op::ToggleSkill {
+                    id,
+                    enabled,
+                    expected,
+                } => {
+                    assert_eq!(
+                        (id.as_str(), enabled),
+                        (self.toggle_id.borrow().as_str(), true)
+                    );
+                    assert_eq!(expected["enabled"], false);
+                    assert_eq!(expected["cwd"], json!(self.cwd));
+                    self.writes += 1;
+                    Ok(json!({"result": {"kind": "changed"}, "effective": "next_turn"}))
+                }
+                Op::ApplyCurrent {
+                    expected,
+                    change: Change::Reasoning(Some(level)),
+                } => {
+                    assert_eq!(expected, before);
+                    assert_eq!(level, "high");
+                    self.writes += 1;
+                    Ok(json!({"reasoning_effort":level}))
+                }
+                _ => panic!("unexpected operation"),
+            }
+        }
+    }
+    for args in [
+        &["self", "get"][..],
+        &["self", "get", "--session", "other"],
+        &["self", "set", "bash_approval", "approve"],
+        &["self", "set", "builtin_skill", "off"],
+    ] {
+        let result = Command::new(BIN)
+            .env_remove("TIMEM_DIAGRAM_CHANNEL")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success() && result.stdout.is_empty());
+    }
+    let (root, mut core, _library) = session("timem-aboutme");
+    // One ordinary user Skill next to the builtins: it is listed and toggleable.
+    let user_home = root.join("home");
+    let ordinary = user_home.join(".claude").join("skills").join("ordinary");
+    fs::create_dir_all(&ordinary).unwrap();
+    fs::write(
+        ordinary.join("SKILL.md"),
+        "---\nname: ordinary\ndescription: an ordinary test Skill\n---\n# ordinary\n",
+    )
+    .unwrap();
+    let library = SessionStore::new(&root)
+        .skill_library(
+            "abc123",
+            SkillLocations::from(Some(user_home)).with_builtin_skills(),
+        )
+        .unwrap();
+    core.bind_skill_library(library.clone());
+    let mut runtime = Settings {
+        cwd: root.clone(),
+        ..Settings::default()
+    };
+    let call = |core: &mut AgentCore, runtime: &mut Settings, args: &str| {
+        #[cfg(unix)]
+        let cmd = format!("'{}' {args}", BIN.replace('\'', "'\\''"));
+        #[cfg(windows)]
+        let cmd = format!("& '{}' {args}; exit $LASTEXITCODE", BIN.replace('\'', "''"));
+        core.apply_model_response_with_action_runtime(shell(&[&cmd]), runtime);
+        core.model_interaction_request("")
+            .native_exchanges
+            .pop()
+            .unwrap()
+            .results
+            .remove(0)
+            .content
+    };
+    let set = "self set reasoning_effort high";
+    assert!(call(&mut core, &mut runtime, set).contains("timem_aboutme_unavailable"));
+    core.enable_endpoint_authoring();
+    let id = library
+        .catalog(&root)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|d| d.entries)
+        .find(|e| e.name == "timem_diagram")
+        .unwrap()
+        .id;
+    SessionStore::new(&root)
+        .default_skills(SkillLocations::from(None).with_builtin_skills())
+        .toggle(&id, false)
+        .unwrap();
+    core.bind_skill_library(library);
+    assert!(
+        call(&mut core, &mut runtime, &format!("diagram publish {ID}"))
+            .contains("diagram_unavailable")
+    );
+    let listed = |core: &mut AgentCore, runtime: &mut Settings| {
+        let out = call(core, runtime, "self skills");
+        let out = serde_json::from_str::<Value>(&out).unwrap();
+        // The shell tool result wraps the CLI stdout twice (tool_output → stdout string).
+        let out = &out["action_result"]["tool_output"]["stdout"];
+        let out = serde_json::from_str::<Value>(out.as_str().unwrap()).unwrap();
+        assert_eq!(out["note"], "builtin Skills are managed in system settings and are not listed; a saved toggle takes effect next Turn");
+        out["catalog"]["directories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|d| d["entries"].as_array().unwrap())
+            .map(|e| {
+                (
+                    e["id"].as_str().unwrap().to_string(),
+                    e["enabled"].as_bool().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let (ordinary, _) = listed(&mut core, &mut runtime).pop().unwrap();
+    assert_ne!(
+        ordinary, "ordinary",
+        "toggle takes the listed catalog id, not the name"
+    );
+    *runtime.toggle_id.borrow_mut() = ordinary.clone();
+    // A builtin id is not an ordinary Skill of this Agent: refused before any confirmation.
+    let skills = call(
+        &mut core,
+        &mut runtime,
+        "self skill toggle timem-aboutme on",
+    );
+    assert!(
+        skills.contains("skill_not_found") && runtime.confirmations == 0,
+        "{skills}"
+    );
+    // The target state is already in effect: stale, no confirmation.
+    let skills = call(
+        &mut core,
+        &mut runtime,
+        &format!("self skill toggle {ordinary} off"),
+    );
+    assert!(
+        skills.contains("skill_stale") && runtime.confirmations == 0,
+        "{skills}"
+    );
+    let skills = call(
+        &mut core,
+        &mut runtime,
+        &format!("self skill toggle {ordinary} on"),
+    );
+    assert!(
+        skills.contains("endpoint_not_approved") && runtime.confirmations == 1,
+        "{skills}"
+    );
+    assert!(call(&mut core, &mut runtime, "self get").contains("medium"));
+    assert!(call(&mut core, &mut runtime, "self endpoint list").contains("endpoints"));
+    assert!(call(&mut core, &mut runtime, "self set reasoning_effort low").contains("unsupported"));
+    assert!(call(&mut core, &mut runtime, set).contains("endpoint_not_approved"));
+    assert_eq!((runtime.confirmations, runtime.writes), (2, 0));
+    assert_eq!(
+        listed(&mut core, &mut runtime),
+        [(ordinary.clone(), false)],
+        "a declined write saves nothing"
+    );
+    runtime.accept = true;
+    let result = call(
+        &mut core,
+        &mut runtime,
+        &format!("self skill toggle {ordinary} on"),
+    );
+    assert!(
+        result.contains("next_turn") && result.contains("changed"),
+        "{result}"
+    );
+    assert_eq!((runtime.confirmations, runtime.writes), (3, 1));
+    let result = call(&mut core, &mut runtime, set);
+    assert!(result.contains("high"), "{result}");
+    assert_eq!((runtime.confirmations, runtime.writes), (4, 2));
     fs::remove_dir_all(root).unwrap();
 }

@@ -1,5 +1,5 @@
-use crate::diagram_cli;
 use crate::response_protocol::ParsedAction;
+use crate::skill_cli;
 use crate::{
     ActionExecution, ActionOutcome, ActionRuntime, ActionStatus, AgentCore, ApprovalRequest,
     BashApprovalMode, BashResultEvidence, LongRunningCommandStatus, PendingApproval,
@@ -21,8 +21,8 @@ pub(crate) fn is_local_shell_action(action: &str) -> bool {
     matches!(action, "run_bash" | "run_powershell")
 }
 
-fn configure_run_bash_environment(command: &mut Command, cli: Option<&diagram_cli::Server>) {
-    diagram_cli::configure(command, cli);
+fn configure_run_bash_environment(command: &mut Command, cli: Option<&skill_cli::Server>) {
+    skill_cli::configure(command, cli);
     command
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
@@ -207,7 +207,7 @@ struct ManagedShellJob {
     stdout: SharedShellOutput,
     stderr: SharedShellOutput,
     state: Mutex<ShellJobState>,
-    cli: Mutex<Option<diagram_cli::Server>>,
+    cli: Mutex<Option<skill_cli::Server>>,
     parallel: bool,
     changed: Condvar,
     supervisor: Mutex<Option<thread::JoinHandle<()>>>,
@@ -230,7 +230,7 @@ impl ManagedShellJob {
                     return;
                 }
                 if let Err(error) = server.poll(runtime) {
-                    eprintln!("[timem_diagram_channel] {:?}", error.kind());
+                    eprintln!("[timem_skill_channel] {:?}", error.kind());
                 }
             }
         }
@@ -375,7 +375,7 @@ pub struct ShellJobManager {
     long_running_prompt_after: Duration,
     force_process_group_fallback: bool,
     max_jobs: usize,
-    cli_scope: Option<diagram_cli::Scope>,
+    cli_scope: Option<skill_cli::Scope>,
     parallel: bool,
 }
 
@@ -384,7 +384,7 @@ impl ShellJobManager {
     // foreground CLI capability. Never put credentials into the command string.
     pub(crate) fn for_action(core: &AgentCore, parallel: bool) -> Self {
         Self {
-            cli_scope: diagram_cli::Scope::current(core),
+            cli_scope: skill_cli::Scope::current(core),
             parallel,
             ..core.shell_jobs.clone()
         }
@@ -539,7 +539,7 @@ impl ShellJobManager {
     fn configured_shell_command(
         clean: &str,
         cwd: &Path,
-        cli: Option<&diagram_cli::Server>,
+        cli: Option<&skill_cli::Server>,
     ) -> std::io::Result<Command> {
         let mut command =
             crate::os::command_for_local_shell(clean).map_err(std::io::Error::other)?;
@@ -578,10 +578,10 @@ impl ShellJobManager {
                 delivery == ShellJobDelivery::Direct && scope.matches(session_id, turn_id)
             })
             .and_then(|scope| {
-                diagram_cli::Server::open(scope.clone())
+                skill_cli::Server::open(scope.clone())
                     .map_err(|error| {
                         // Deny this optional capability, not an unrelated shell command.
-                        eprintln!("[timem_diagram_unavailable] {:?}", error.kind());
+                        eprintln!("[timem_skill_unavailable] {:?}", error.kind());
                     })
                     .ok()
             });

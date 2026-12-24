@@ -17,6 +17,7 @@ echo "== shell scripts syntax =="
 bash -n install.sh upgrade.sh uninstall.sh scripts/bootstrap_assistant_ui.sh scripts/clippy_check.sh scripts/install_logic_test.sh scripts/online_install_logic_test.sh scripts/sensitive_scan.sh scripts/test_contract_check.sh scripts/edge_regression.sh scripts/update_static_prompt_snapshot.sh scripts/kvc_replay_test.sh scripts/performance_guard.sh scripts/module_boundary_check.sh scripts/cross_host_resume_smoke.sh scripts/web_runtime_lifecycle_smoke.sh scripts/web_public_runtime_smoke.sh scripts/linux_web_platform_smoke.sh scripts/macos_web_platform_smoke.sh scripts/web_license_check.sh scripts/version_consistency_check.sh scripts/self_capability_check.sh scripts/turn_concurrency_stress.sh scripts/package_release_assets.sh scripts/upgrade_logic_test.sh scripts/self_upgrade_smoke.sh scripts/ci.sh
 python3 -m py_compile scripts/architecture_guard.py scripts/fake_openai_server.py scripts/web_ui_matrix_check.py scripts/runtime_io_guard.py
 python3 scripts/fake_openai_server.py --self-test
+python3 -B scripts/agent_api_gateway_test.py
 
 echo "== release version consistency =="
 scripts/version_consistency_check.sh
@@ -167,6 +168,9 @@ cargo build --locked --release --bin timem
 
 echo "== cross-host resume smoke =="
 scripts/cross_host_resume_smoke.sh
+
+echo "== cross-host mailbox smoke =="
+node scripts/mailbox_cross_host_smoke.mjs target/release/timem
 
 echo "== Web runtime lifecycle smoke =="
 scripts/web_runtime_lifecycle_smoke.sh

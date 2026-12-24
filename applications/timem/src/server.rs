@@ -1,13 +1,15 @@
 mod agent_api;
+mod choice;
 mod command_dedup;
 mod command_lane;
 mod desktop_launch;
 mod endpoint_authoring;
+mod external_access;
+mod feishu_process;
 mod file_preview;
 mod mem_maintenance;
 mod model_endpoint_import;
 mod model_endpoint_share;
-mod reasoning_adjust;
 mod response_preview;
 mod self_upgrade;
 mod session_model_telemetry;
@@ -243,6 +245,7 @@ struct AppState {
     /// 客户端上报的会话选中时间（ms）。仅视图排序元数据——供快照 LRU 排序与
     /// turns 预算使用，绝不承载领域状态；持久化为 mem 目录下的有界 JSON。
     session_view_focus: Arc<Mutex<BTreeMap<String, u64>>>,
+    choices: Arc<Mutex<timem_session::choice::Choices>>,
     command_dedup: Arc<Mutex<CommandDedupCache>>,
     semantic_delivery: Arc<SemanticEventDelivery>,
     web_instance: Arc<Mutex<WebInstanceLease>>,
@@ -251,6 +254,7 @@ struct AppState {
     command_global_barrier: Arc<RwLock<()>>,
     mem_epoch: Arc<RwLock<u64>>,
     agent_api: Arc<agent_api::AgentApi>,
+    external_access: Arc<external_access::Runtime>,
     debug: Option<Arc<DebugStore>>,
     runtime_log: RuntimeLog,
     lifecycle_diagnostics: LifecycleDiagnostics,
@@ -272,6 +276,8 @@ struct AppState {
     /// result. mailbox_tick suppresses their terminal notice while watched,
     /// so the receipt is not delivered twice.
     mailbox_send_receipt_watch: Arc<Mutex<BTreeSet<(String, String)>>>,
+    // Serializes mailbox index read/modify/write; never held during the fast-read wait.
+    mailbox_mutation: Arc<Mutex<()>>,
     /// Per-session send lanes: mailbox send handling waits synchronously for
     /// the fast-read receipt window off the bridge loop. Cross-session sends
     /// run in parallel (mailbox state files are per-session), while
@@ -813,6 +819,10 @@ struct WebSession {
     runtime_profile: WebSessionRuntimeProfile,
     #[serde(skip)]
     user_system_prompt: String,
+    #[serde(skip)]
+    external_access: agent_core::session_store::ExternalAccessSettings,
+    // Effective Host projection only. A saved Feishu profile is not a listener.
+    accepts_external_input: bool,
     contexts: Vec<WebContext>,
     workers: Vec<WebWorker>,
     active_context_id: String,
@@ -942,6 +952,7 @@ struct WebSessionRuntime {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct WebSessionRuntimeProfile {
+    reasoning_selection_revision: u64,
     model_endpoint_id: Option<String>,
     /// Host-observed route; pending binding snapshots apply before the next model API request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -969,6 +980,10 @@ struct WebSessionRuntimeProfile {
     bash_approval: String,
     work_instructions: String,
     include_reasoning_in_context: bool,
+    /// True when the Agent pins its own choice: the system switch is only the
+    /// default, so a restored Agent keeps an explicit choice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_reasoning_in_context_overridden: bool,
     api_key_configured: bool,
 }
 
@@ -1356,6 +1371,8 @@ struct PendingWorkInstructionTurn {
     command_id: Option<String>,
     worker_roles: Vec<WorkerRole>,
     direct_resume: bool,
+    external_key: Option<String>,
+    legacy_external: bool,
     /// Preserves the runtime origin across the Host decision delay.
     entry_kind: String,
 }
@@ -1467,12 +1484,16 @@ fn session_view_recency(view_focus: &BTreeMap<String, u64>, session: &WebSession
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireEvent {
+    ChoiceUpdated {
+        choice: timem_session::choice::ChoiceProjection,
+    },
     DefaultSkillResult {
         request_id: String,
         result: SkillResult,
     },
     DefaultSkillsChanged {
         sessions_changed: bool,
+        template_changed: bool,
     },
     SkillResult {
         session_id: String,
@@ -1504,6 +1525,10 @@ enum WireEvent {
     },
     SessionUpdated {
         session: Box<WebSession>,
+    },
+    SessionExternalInputChanged {
+        session_id: String,
+        accepts_external_input: bool,
     },
     SessionRenamed {
         session_id: String,
@@ -1848,6 +1873,7 @@ struct WebSessionResourceUsage {
 
 #[derive(Debug, Clone, Serialize)]
 struct WebSnapshot {
+    choices: Vec<timem_session::choice::ChoiceProjection>,
     server: ServerInfo,
     sessions: Vec<WebSession>,
     role_library: WorkerRoleLibrary,
@@ -1862,6 +1888,7 @@ struct ServerInfo {
     supports_session_system_prompt: bool,
     supports_default_skills: bool,
     supports_session_create_endpoint: bool,
+    supports_external_access: bool,
     port: u16,
     bind_host: String,
     public_access: bool,
@@ -2022,6 +2049,12 @@ struct ModelEndpointInput {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientCommand {
+    ChoiceConfirm {
+        session_id: String,
+        choice_id: String,
+        #[serde(flatten)]
+        selection: timem_session::choice::ChoiceSelection,
+    },
     DefaultSkills {
         action: DefaultSkillAction,
     },
@@ -2340,6 +2373,13 @@ enum ClientCommand {
         endpoint_id: String,
         max_input_tokens: Option<u32>,
     },
+    /// Per-Agent "include thinking chain in context" switch. The system switch
+    /// is only the default: `Some` pins an explicit choice that survives a
+    /// restore, `None` drops the pin so the Agent follows the system again.
+    SessionIncludeReasoningInContextUpdate {
+        session_id: String,
+        enabled: Option<bool>,
+    },
     SessionSystemPromptGet {
         session_id: String,
     },
@@ -2560,6 +2600,7 @@ impl ClientCommand {
             | Self::ChatMessageDelete { session_id, .. }
             | Self::TurnSubmit { session_id, .. }
             | Self::TurnSupplement { session_id, .. }
+            | Self::ChoiceConfirm { session_id, .. }
             | Self::TurnCancel { session_id, .. }
             | Self::MessageQueueUpdate { session_id, .. }
             | Self::MessageQueueRemove { session_id, .. }
@@ -2575,6 +2616,7 @@ impl ClientCommand {
             | Self::SessionEndpointReasoningEffortUpdate { session_id, .. }
             | Self::SessionEndpointReasoningAutoAdjustUpdate { session_id, .. }
             | Self::SessionEndpointMaxInputTokensUpdate { session_id, .. }
+            | Self::SessionIncludeReasoningInContextUpdate { session_id, .. }
             | Self::SessionSystemPromptGet { session_id }
             | Self::SessionSystemPromptUpdate { session_id, .. }
             | Self::SessionWorkInstructionRefresh { session_id }
@@ -2851,6 +2893,7 @@ pub async fn run(
         listen_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
         session_restore_in_progress: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         public_access: launch.public_access,
+        choices: Default::default(),
         manager,
         template: Arc::new(template),
         mem,
@@ -2869,6 +2912,7 @@ pub async fn run(
         command_global_barrier: Arc::new(RwLock::new(())),
         mem_epoch: Arc::new(RwLock::new(1)),
         agent_api,
+        external_access: Default::default(),
         debug,
         runtime_log,
         lifecycle_diagnostics: diagnostics.clone(),
@@ -2880,6 +2924,7 @@ pub async fn run(
         mem_mail_runtime: Arc::new(MemMailRuntime::default()),
         mailbox_state_cache: Arc::new(Mutex::new(HashMap::new())),
         mailbox_send_receipt_watch: Arc::new(Mutex::new(BTreeSet::new())),
+        mailbox_mutation: Default::default(),
         mailbox_send_lane_locks: Arc::new(Mutex::new(HashMap::new())),
         resource_samples: Arc::new(session_resource_monitor::ResourceSampleCache::new()),
         file_previews: Arc::new(file_preview::FilePreviewLinks::default()),
@@ -2900,6 +2945,7 @@ pub async fn run(
     session_resource_monitor::spawn_session_resource_monitor(state.clone());
     session_work_file_monitor::spawn_session_work_file_monitor(state.clone());
     spawn_mailbox_scheduler(state.clone());
+    choice::spawn_scheduler(state.clone());
     spawn_conversation_rolling_loop(state.clone());
 
     let listener = bind_web_listener(launch.port, launch.public_access, preferred_web_port)
@@ -3342,6 +3388,8 @@ fn write_prompt_context_snapshot(
 }
 
 fn shutdown_web_runtime(state: &AppState) -> Result<(), String> {
+    state.external_access.clear();
+    state.agent_api.clear_scoped();
     let mut first_error = None;
     match state.web_instance_registration.lock() {
         Ok(mut registration) => {
@@ -4107,6 +4155,10 @@ fn build_router(state: AppState, port: u16) -> Router {
             upgrade_check: post(upgrade_check),
             upgrade_apply: post(upgrade_apply),
             upgrade_restart: post(upgrade_restart),
+            external_access: get(external_access::get)
+                .put(external_access::put)
+                .post(external_access::export_connection),
+            external_access_probe: post(external_access::feishu_probe),
             agent_status: get(agent_api::status),
             agent_submit: post(agent_api::submit),
             agent_result: get(agent_api::result),
@@ -5047,11 +5099,22 @@ fn assistant_speaker_name() -> String {
     "ASSISTANT".to_string()
 }
 
+#[cfg(test)]
 fn handle_command_with_id(
     state: &AppState,
     port: u16,
     command_id: Option<&str>,
     command: ClientCommand,
+) -> Result<Option<WireEvent>, String> {
+    handle_command_with_external_access(state, port, command_id, command, None)
+}
+
+fn handle_command_with_external_access(
+    state: &AppState,
+    port: u16,
+    command_id: Option<&str>,
+    command: ClientCommand,
+    external: Option<&agent_api::Access>,
 ) -> Result<Option<WireEvent>, String> {
     match command {
         ClientCommand::DefaultSkills { action } => {
@@ -5520,6 +5583,10 @@ fn handle_command_with_id(
             toggle_session_timer(state, &session_id, &timer_id, enabled)?;
         }
         ClientCommand::MailboxClear { session_id } => {
+            let _mutation = state
+                .mailbox_mutation
+                .lock()
+                .map_err(|_| "mailbox_mutation_poisoned")?;
             let mut mailbox = load_mailbox_state(state, &session_id)?;
             let self_name = mailbox.mailbox_name.clone();
             let mut retained = Vec::new();
@@ -5621,6 +5688,9 @@ fn handle_command_with_id(
                 }
             }
             current_session_store(state)?.delete_session(&session_id)?;
+            state.external_access.remove(&session_id);
+            choice::remove_session(state, &session_id);
+            agent_api::close_turn(state, &session_id, None);
             session_tool_repo(state, &session_id)?.delete_session_data()?;
             state
                 .sessions
@@ -5920,6 +5990,13 @@ fn handle_command_with_id(
                     }
                     nonempty_text(text, "turn text")?
                 };
+                if let Some((permit, id)) = external.zip(command_id) {
+                    if let Some(turn) =
+                        agent_api::submit_scoped(state, &session_id, id, text.clone(), permit)?
+                    {
+                        return Ok(Some(WireEvent::TurnUpdated { session_id, turn }));
+                    }
+                }
                 let worker_roles =
                     resolve_worker_roles(state, &session_id, &role_ids, role_id.as_deref())?;
                 let (turn_in_progress, queue_nonempty) = {
@@ -5960,7 +6037,7 @@ fn handle_command_with_id(
                         message_queue,
                     }));
                 }
-                submit_turn_with_selected_attachments_and_kind(
+                submit_turn_with_kind_and_scope(
                     state,
                     &session_id,
                     text,
@@ -5972,6 +6049,8 @@ fn handle_command_with_id(
                     } else {
                         "task"
                     },
+                    None,
+                    external.is_some(),
                 )?
             };
             return Ok(Some(WireEvent::TurnUpdated { session_id, turn }));
@@ -6060,6 +6139,13 @@ fn handle_command_with_id(
                 session_id: session_id.clone(),
                 message_queue: message_queue_projection(state, &session_id)?,
             }));
+        }
+        ClientCommand::ChoiceConfirm {
+            session_id,
+            choice_id,
+            selection,
+        } => {
+            choice::confirm(state, &session_id, &choice_id, selection)?;
         }
         ClientCommand::TurnSupplement {
             session_id,
@@ -6193,6 +6279,9 @@ fn handle_command_with_id(
                         sessions.insert(session_id.clone(), previous_session);
                     }
                     return Err(error);
+                }
+                if let Some(turn_id) = cancelled_session.cancelling_turn_id.as_deref() {
+                    agent_api::close_turn(state, &session_id, Some(turn_id));
                 }
                 publish_semantic(
                     state,
@@ -6467,6 +6556,9 @@ fn handle_command_with_id(
             decision,
             payload,
         } => {
+            if topic_name == agent_core::CORE_TOPIC_EXTERNAL_REPLY {
+                return Err("private_topic".into());
+            }
             let always_allow = decision == "always_allow";
             let decision = match decision.as_str() {
                 "accept" | "always_allow" => HostDecision::Accept,
@@ -6617,7 +6709,11 @@ fn handle_command_with_id(
             );
             // Propagate config change to all active sessions
             let field = runtime_config_field_from_key(&key)?;
-            propagate_runtime_config_to_sessions(state, field, &report.value);
+            if field == agent_core::RuntimeConfigField::IncludeReasoningInContext {
+                propagate_reasoning_default(state, report.value == "on")?;
+            } else {
+                propagate_runtime_config_to_sessions(state, field, &report.value);
+            }
         }
         ClientCommand::SessionRuntimeUpdate {
             session_id,
@@ -6759,6 +6855,20 @@ fn handle_command_with_id(
                 &endpoint_id,
                 max_input_tokens,
             )?;
+            publish_semantic(
+                state,
+                WireEvent::SessionRuntimeUpdated {
+                    session_id,
+                    runtime_profile,
+                },
+            );
+        }
+        ClientCommand::SessionIncludeReasoningInContextUpdate {
+            session_id,
+            enabled,
+        } => {
+            let runtime_profile =
+                update_session_include_reasoning_in_context(state, &session_id, enabled)?;
             publish_semantic(
                 state,
                 WireEvent::SessionRuntimeUpdated {
@@ -7403,10 +7513,13 @@ fn handle_command_with_id(
                 .settings = settings.clone();
             // The persisted system setting outranks the launch default so new
             // and restored Sessions inherit it.
-            if let Ok(mut template_settings) = state.template.settings.lock() {
-                template_settings.include_reasoning_in_context = enabled;
-            }
-            update_all_worker_include_reasoning_in_context(state, enabled)?;
+            state
+                .template
+                .settings
+                .lock()
+                .map_err(|_| "template_settings_poisoned")?
+                .include_reasoning_in_context = enabled;
+            propagate_reasoning_default(state, enabled)?;
             let event = WireEvent::MemSettingsUpdated {
                 temporary_retention_days: settings.temporary_retention_days,
                 temporary_capacity_bytes: settings.temporary_capacity_bytes,
@@ -7819,6 +7932,9 @@ fn switch_mem_space(
             .sessions
             .lock()
             .map_err(|_| "session_store_poisoned".to_string())?;
+        state.external_access.clear();
+        choice::clear(state);
+        state.agent_api.clear_scoped();
         sessions.clear();
     }
     {
@@ -8605,6 +8721,8 @@ fn create_session_in_group(
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: session_id.clone(),
                 user_system_prompt: String::new(),
+                external_access: Default::default(),
+                accepts_external_input: state.agent_api.enabled(),
                 created_at_ms: now_ms_i64(),
                 omitted_turn_activity_at_ms: None,
                 turns_omitted: false,
@@ -8822,7 +8940,7 @@ fn migrate_spool_envelopes(
     spool_dir: &Path,
     peer_names: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    for (_path, mut mail) in crate::mailbox::scan_mails(spool_dir) {
+    for (path, mut mail) in crate::mailbox::scan_mails(spool_dir) {
         let old_from = mail.from.clone();
         let old_to = mail.to.clone();
         if let Some(to) = peer_names.get(&mail.to) {
@@ -8832,7 +8950,7 @@ fn migrate_spool_envelopes(
             mail.from = from.clone();
         }
         if mail.from != old_from || mail.to != old_to {
-            crate::mailbox::write_mail(&crate::mailbox::mailbox_spool_root(), &mail)?;
+            crate::mailbox::rewrite_migrated_envelope(&path, &mail)?;
         }
     }
     Ok(())
@@ -9653,6 +9771,11 @@ fn restore_stored_session(
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: stored.session_id.clone(),
                 user_system_prompt: stored.user_system_prompt.clone(),
+                external_access: stored.external_access.clone(),
+                accepts_external_input: external_access::general_enabled(
+                    &stored.external_access,
+                    state.agent_api.enabled(),
+                ),
                 created_at_ms: stored.created_at_ms,
                 omitted_turn_activity_at_ms: None,
                 turns_omitted: false,
@@ -10433,7 +10556,7 @@ fn web_message_from_history_record(record: ChatHistoryRecord) -> Option<WebChatM
 fn entry_kind_is_system_input(kind: &str) -> bool {
     matches!(
         kind,
-        "mailbox" | "mailbox_status" | "timer" | "queued_interrupted"
+        "mailbox" | "mailbox_status" | "timer" | "queued_interrupted" | "choice_timeout"
     ) || kind == session_resource_monitor::RESOURCE_OBSERVATION_ENTRY_KIND
 }
 
@@ -10447,7 +10570,9 @@ fn history_user_entry_kind(kind: Option<&str>) -> &str {
             | "timer"
             | "mailbox"
             | "mailbox_status"
-            | "resource_observation"),
+            | "resource_observation"
+            | "choice_timeout"
+            | agent_api::EXTERNAL_SUPPLEMENT_KIND),
         ) => kind,
         _ => "task",
     }
@@ -10522,7 +10647,9 @@ fn compute_next_fire_ms(spec: &TimerSpec, now_ms_value: u128) -> Result<u64, Str
         return Ok(u64::MAX);
     }
     if let Some(after_ms) = spec.after_ms {
-        return Ok(now_ms_value as u64 + after_ms);
+        return (now_ms_value as u64)
+            .checked_add(after_ms)
+            .ok_or_else(|| "after_ms_invalid".into());
     }
     if let Some(at) = spec.at.as_deref() {
         let parsed = chrono::DateTime::parse_from_rfc3339(at)
@@ -10933,6 +11060,42 @@ fn update_session_timer(
     trigger: Option<String>,
     queue_timeout_minutes: Option<u64>,
 ) -> Result<(), String> {
+    edit_session_timer(
+        state,
+        session_id,
+        timer_id,
+        None,
+        agent_core::timem_aboutme_cli::TimerEdit {
+            prompt: Some(prompt.into()),
+            name,
+            mode,
+            after_ms,
+            at,
+            interval_ms,
+            trigger,
+            queue_timeout_minutes,
+        },
+    )
+}
+
+fn edit_session_timer(
+    state: &AppState,
+    session_id: &str,
+    timer_id: &str,
+    expected: Option<&Value>,
+    edit: agent_core::timem_aboutme_cli::TimerEdit,
+) -> Result<(), String> {
+    let agent_core::timem_aboutme_cli::TimerEdit {
+        prompt,
+        name,
+        mode,
+        after_ms,
+        at,
+        interval_ms,
+        trigger,
+        queue_timeout_minutes,
+    } = edit;
+    let prompt = prompt.as_deref().unwrap_or_default();
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
         return Err("prompt_required".to_string());
@@ -10977,6 +11140,18 @@ fn update_session_timer(
             .iter_mut()
             .find(|timer| timer.spec.timer_id == timer_id)
             .ok_or_else(|| "timer_not_found".to_string())?;
+        // Compare and authorize against the same locked timer that is edited.
+        if let Some(expected) = expected {
+            if !timer.spec.allow_agent_edit {
+                return Err("timer_agent_edit_forbidden".into());
+            }
+            if &json!(&*timer) != expected {
+                return Err("timem_aboutme_state_changed".into());
+            }
+        }
+        let mut candidate = timer.clone();
+        let original = timer;
+        let timer = &mut candidate;
         let new_mode = mode.unwrap_or_else(|| timer.spec.mode.clone());
         if schedule_update {
             // Validate before mutating so a rejected edit leaves no partial
@@ -11024,6 +11199,7 @@ fn update_session_timer(
         if !changed {
             return Ok(());
         }
+        *original = candidate;
     }
     persist_timers(state, session_id)?;
     sync_worker_timers(state, session_id);
@@ -11106,6 +11282,7 @@ fn fire_trigger_timers(state: &AppState, session_id: &str, trigger: &str) {
 fn spawn_timer_scheduler(state: AppState) {
     tokio::spawn(async move {
         loop {
+            external_access::supervise_gateways(&state);
             fire_due_timers(&state);
             dispatch_timed_out_queue_intents(&state);
             sleep(TIMER_SCHEDULER_INTERVAL).await;
@@ -12153,7 +12330,21 @@ fn store_mem_mail_with_budget(
     let path = mem_mail_path_in_dir(&dir, &mail.id);
     if path.exists() {
         return match load_mem_mail(state, &mail.id) {
-            Ok(existing) if existing == *mail => Ok(()),
+            Ok(mut existing) => {
+                // A group spool envelope addresses one member, whereas the shared
+                // MEM body may have been stored by a different member first.
+                if existing.recipients.len() > 1
+                    && existing.recipients.contains(&existing.to)
+                    && existing.recipients.contains(&mail.to)
+                {
+                    existing.to.clone_from(&mail.to);
+                }
+                if existing == *mail {
+                    Ok(())
+                } else {
+                    Err("mem_mail_id_conflict".to_string())
+                }
+            }
             _ => Err("mem_mail_id_conflict".to_string()),
         };
     }
@@ -12650,6 +12841,16 @@ fn apply_mailbox_receipt_to_entry(
     sent: &mut MailboxEntry,
     receipt: &crate::mailbox::MailboxMail,
 ) -> bool {
+    let from = crate::mailbox::normalize_mailbox_id(&receipt.from);
+    let matches_peer = |peer: &str| crate::mailbox::normalize_mailbox_id(peer) == from;
+    let addressed = if sent.recipients.is_empty() {
+        matches_peer(&sent.peer)
+    } else {
+        sent.recipients.iter().any(|peer| matches_peer(peer))
+    };
+    if !addressed {
+        return false;
+    }
     let status = receipt.receipt_status.as_deref().unwrap_or("read");
     if !matches!(status, "read" | "timeout" | "discarded" | "failed") {
         return false;
@@ -12690,6 +12891,10 @@ fn mailbox_terminal_notice(sent: &MailboxEntry) -> Option<String> {
         return None;
     }
     let text = match sent.state.as_str() {
+        "read" if sent.recipients.len() > 1 => format!(
+            "[mailbox] 群发邮件 {} 至少有一名收件方已接收；这不是全员回执",
+            sent.id
+        ),
         "read" => format!("[mailbox] 邮件 {} 已被 {} 读取", sent.id, sent.peer),
         "timeout" => format!(
             "[mailbox] 邮件 {} 未被 {} 读取（已读超时）",
@@ -12707,7 +12912,12 @@ const MAILBOX_SCHEDULER_INTERVAL: std::time::Duration = std::time::Duration::fro
 fn spawn_mailbox_scheduler(state: AppState) {
     tokio::spawn(async move {
         loop {
-            mailbox_tick(&state);
+            let tick_state = state.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || mailbox_tick(&tick_state)).await
+            {
+                eprintln!("[timem_web_warning] mailbox_scheduler_stopped reason={error}");
+                break;
+            }
             sleep(MAILBOX_SCHEDULER_INTERVAL).await;
         }
     });
@@ -12720,7 +12930,7 @@ fn mailbox_receipt(
     status: &str,
 ) -> crate::mailbox::MailboxMail {
     crate::mailbox::MailboxMail {
-        id: unique_web_id("receipt"),
+        id: format!("receipt_{}_{}", std::process::id(), unique_web_id("mail")),
         from: from.to_string(),
         to: to.to_string(),
         msg: format!("mail {mail_id}: {status}"),
@@ -12769,6 +12979,10 @@ fn mailbox_tick(state: &AppState) {
             .collect()
     };
     for session_id in targets {
+        let Ok(_mutation) = state.mailbox_mutation.lock() else {
+            eprintln!("[timem_web_warning] mailbox_mutation_poisoned");
+            return;
+        };
         let mut mailbox = match load_mailbox_state(state, &session_id) {
             Ok(mailbox) => mailbox,
             Err(error) => {
@@ -12797,6 +13011,27 @@ fn mailbox_tick(state: &AppState) {
             .map(|(index, entry)| (entry.id.clone(), index))
             .collect();
         for (path, mail) in crate::mailbox::scan_mails(&spool_dir) {
+            if crate::mailbox::normalize_mailbox_id(&mail.to)
+                != crate::mailbox::normalize_mailbox_id(&mailbox.mailbox_name)
+            {
+                continue;
+            }
+            if mail.kind == "mail" && mail.msg.len() > MAILBOX_MAX_MSG_BYTES {
+                eprintln!("[timem_web_warning] mailbox_intake_body_over_capacity");
+                if crate::mailbox::mailbox_exists(&crate::mailbox::mailbox_spool_root(), &mail.from)
+                    && write_mailbox_receipt(
+                        &mail.id,
+                        &mailbox.mailbox_name,
+                        &mail.from,
+                        "discarded",
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                intake_paths.push(path);
+                continue;
+            }
             if mail.kind == "receipt" {
                 if let Some(index) = mail
                     .receipt_for
@@ -12831,13 +13066,17 @@ fn mailbox_tick(state: &AppState) {
                 mailbox.entries.push(MailboxEntry {
                     id: mail.id,
                     dir: "in".to_string(),
-                    peer: mail.from,
+                    peer: mail.from.clone(),
                     created_at_ms: mail.created_at_ms,
                     state: "queued".to_string(),
                     notified: true,
                     receipt_sent: false,
                     resp_timeout_secs: default_resp_timeout(),
-                    recipients: mail.recipients.clone(),
+                    recipients: mail_thread_participants(
+                        &mail.from,
+                        &mail.recipients,
+                        &mailbox.mailbox_name,
+                    ),
                     silent: mail.silent.then_some(true),
                 });
                 changed = true;
@@ -13373,8 +13612,16 @@ fn mail_for(recipient: &str, mail: &MemMail) -> MemMail {
 /// `@id_x` mention of exactly `recipient` (a canonical id, so the match is
 /// on the full token; `@id_abc` never matches `id_abcd`).
 fn mail_mentions(body: &str, recipient: &str) -> bool {
-    body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|token| token == recipient)
+    body.match_indices('@').any(|(index, _)| {
+        let is_token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+        let before = body[..index].chars().next_back();
+        if before.is_some_and(|c| is_token(c) || c == '@') {
+            return false;
+        }
+        body[index + 1..]
+            .strip_prefix(recipient)
+            .is_some_and(|rest| !recipient.is_empty() && !rest.chars().next().is_some_and(is_token))
+    })
 }
 
 /// The same address written either way (`@id_x` or `@x`) names one reader.
@@ -13385,8 +13632,7 @@ fn mail_mentions_any_form(body: &str, address: &str) -> bool {
 
 /// `@all` wakes every recipient.
 fn mail_mentions_all(body: &str) -> bool {
-    body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|token| token == "all")
+    mail_mentions(body, "all")
 }
 
 /// What the Host did with one mailbox send topic; the error (if any) is the
@@ -13394,6 +13640,9 @@ fn mail_mentions_all(body: &str) -> bool {
 struct MailSendOutcome {
     mail_id: String,
     initially_read: bool,
+    accepted_count: usize,
+    failed_recipients: Vec<String>,
+    unresolved_team_members: usize,
     error: Option<String>,
 }
 
@@ -13439,6 +13688,9 @@ fn mailbox_send_refusal(
     MailSendOutcome {
         mail_id,
         initially_read: false,
+        accepted_count: 0,
+        failed_recipients: Vec::new(),
+        unresolved_team_members: 0,
         error: Some(reason.to_string()),
     }
 }
@@ -13466,16 +13718,18 @@ fn handle_mailbox_send_topic(
     session_id: &str,
     payload: &serde_json::Value,
 ) -> Option<MailSendOutcome> {
+    let mutation = state.mailbox_mutation.lock().ok()?;
     // A first send mints the sender's address; teammates list it in their
     // roster, so the mint re-renders theirs before the send proceeds.
     let _ = load_mailbox_state_syncing_team(state, session_id);
-    handle_mailbox_send_topic_with_mailbox(state, session_id, payload)
+    handle_mailbox_send_topic_with_mailbox(state, session_id, payload, mutation)
 }
 
 fn handle_mailbox_send_topic_with_mailbox(
     state: &AppState,
     session_id: &str,
     payload: &serde_json::Value,
+    mutation: std::sync::MutexGuard<'_, ()>,
 ) -> Option<MailSendOutcome> {
     // Accept canonical id_ addresses plus legacy mb- and bare ids: normalize
     // first so one id keeps addressing the same session and spool resources.
@@ -13497,45 +13751,62 @@ fn handle_mailbox_send_topic_with_mailbox(
     };
     // Resolve the audience into canonical recipients. `team` is expanded here
     // because membership is Host-owned; the model never enumerates it.
+    let mut unresolved_team_members = 0;
     let recipients: Vec<String> = match audience {
         "team" => {
-            let team = state
-                .sessions
-                .lock()
-                .ok()
-                .and_then(|sessions| sessions.get(session_id)?.group_id.clone());
-            let Some(team) = team else {
+            let members = state.sessions.lock().ok().and_then(|sessions| {
+                let team = sessions.get(session_id)?.group_id.as_deref()?;
+                Some(
+                    sessions
+                        .values()
+                        .filter(|peer| {
+                            peer.session_id != session_id && peer.group_id.as_deref() == Some(team)
+                        })
+                        .map(|peer| peer.session_id.clone())
+                        .collect::<Vec<_>>(),
+                )
+            });
+            let Some(members) = members else {
                 return Some(mailbox_send_refusal(
                     state,
                     session_id,
                     &sender_mailbox,
                     "team_none",
-                    "this Session is not in a team, so there is no one to send to",
+                    "this Agent is not in a team, so there is no one to send to",
                 ));
             };
-            let mut peers: Vec<String> = state
-                .sessions
-                .lock()
-                .map(|sessions| {
-                    sessions
-                        .values()
-                        .filter(|peer| {
-                            peer.session_id != session_id
-                                && peer.group_id.as_deref() == Some(team.as_str())
-                        })
-                        .filter_map(|peer| read_local_mailbox_name(state, &peer.session_id))
-                        .map(|name| crate::mailbox::canonical_mailbox_id(&name))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut peers = Vec::new();
+            let mut minted = false;
+            for member in members {
+                let previous = read_local_mailbox_name(state, &member);
+                match previous.as_ref().cloned().or_else(|| {
+                    load_mailbox_state(state, &member)
+                        .ok()
+                        .map(|mailbox| mailbox.mailbox_name)
+                }) {
+                    Some(name) => {
+                        minted |= previous.is_none();
+                        peers.push(crate::mailbox::canonical_mailbox_id(&name));
+                    }
+                    None => unresolved_team_members += 1,
+                }
+            }
+            if minted {
+                let _ = sync_team_rosters(state, &team_sync_targets(state, session_id, None));
+            }
             peers.sort();
+            peers.dedup();
             if peers.is_empty() {
                 return Some(mailbox_send_refusal(
                     state,
                     session_id,
                     &sender_mailbox,
                     "team_empty",
-                    "the team has no other member with a mailbox, so there is no one to send to",
+                    if unresolved_team_members == 0 {
+                        "the team has no other member"
+                    } else {
+                        "no team member mailbox could be opened"
+                    },
                 ));
             }
             peers
@@ -13678,6 +13949,14 @@ fn handle_mailbox_send_topic_with_mailbox(
         // Refused before delivery (oversized body): nothing leaves the Host.
     } else {
         for recipient in &recipients {
+            // A self-send would deliver through a second snapshot of this
+            // mailbox, then overwrite that incoming entry with the outgoing one.
+            if crate::mailbox::normalize_mailbox_id(recipient)
+                == crate::mailbox::normalize_mailbox_id(&sender_mailbox.mailbox_name)
+            {
+                failed_recipients.push(recipient.clone());
+                continue;
+            }
             let local_recipient = find_local_session_by_mailbox(state, recipient);
             match local_recipient.as_deref() {
                 Some(recipient_session_id) => {
@@ -13793,6 +14072,7 @@ fn handle_mailbox_send_topic_with_mailbox(
             mailbox: mailbox_snapshot(state, &sender_mailbox),
         },
     );
+    drop(mutation);
     // Give a fast receiver a moment to consume the mail: fold the read
     // receipt into the action result instead of a separate [mailbox] notice.
     let mut initially_read = false;
@@ -13817,43 +14097,36 @@ fn handle_mailbox_send_topic_with_mailbox(
                 _ => {}
             }
         }
-        // Ordering matters at this boundary: the entry must be marked as
-        // notified (and saved) BEFORE the watch is released. Releasing first
-        // would let mailbox_tick deliver the notice in the gap and duplicate
-        // the receipt that already rides the action result. The scheduler
-        // runs on its own task: a stale snapshot it loaded before our mark
-        // and saved after (carrying unrelated entry changes) can roll
-        // `notified` back, so release only after a verified mark — re-marking
-        // once if the flag was lost. The residual exposure shrinks to the
-        // microseconds between the verified save and the watch removal.
+        // Serialize the read/modify/write with scheduler intake, then remove
+        // the watch under the same guard so a receipt has only one owner.
+        let mutation = state.mailbox_mutation.lock().ok()?;
         if initially_read {
-            for _ in 0..2 {
-                let marked = load_mailbox_state(state, session_id)
-                    .ok()
-                    .and_then(|mut mailbox| {
-                        let entry = mailbox
-                            .entries
-                            .iter_mut()
-                            .find(|entry| entry.dir == "out" && entry.id == mail_id)?;
-                        if entry.notified {
-                            return Some(());
-                        }
-                        entry.notified = true;
-                        save_mailbox_state(state, session_id, &mailbox).ok()?;
-                        Some(())
-                    });
-                if marked == Some(()) {
-                    break;
-                }
-            }
+            initially_read = load_mailbox_state(state, session_id)
+                .ok()
+                .and_then(|mut mailbox| {
+                    let entry = mailbox.entries.iter_mut().find(|entry| {
+                        entry.dir == "out" && entry.id == mail_id && entry.state == "read"
+                    })?;
+                    entry.notified = true;
+                    save_mailbox_state(state, session_id, &mailbox).ok()
+                })
+                .is_some();
         }
         if let Ok(mut watch) = state.mailbox_send_receipt_watch.lock() {
             watch.remove(&(session_id.to_string(), mail_id.clone()));
         }
+        drop(mutation);
     }
     Some(MailSendOutcome {
         mail_id,
         initially_read,
+        accepted_count: if status == "failed" {
+            0
+        } else {
+            recipients.len() - failed_recipients.len()
+        },
+        failed_recipients,
+        unresolved_team_members,
         // The oversized refusal is recorded as `failed` and a [mailbox]
         // notice follows; the action result must not claim a delivery.
         error: if status == "failed" {
@@ -14671,6 +14944,7 @@ fn stored_session_from_web_session_with_store(
 ) -> StoredSession {
     StoredSession {
         user_system_prompt: session.user_system_prompt.clone(),
+        external_access: session.external_access.clone(),
         model_endpoint_id: session.runtime.model_endpoint_id.clone(),
         model_endpoint_ids: session.runtime.model_endpoint_ids.clone(),
         reasoning_effort_override: session.runtime.reasoning_effort_override.clone(),
@@ -14885,6 +15159,29 @@ fn try_append_turn_supplement_with_kind(
     worker_roles: Vec<WorkerRole>,
     entry_kind: &str,
 ) -> Result<Option<WebTurn>, String> {
+    try_append_scoped_turn_supplement(
+        state,
+        session_id,
+        text,
+        attachment_ids,
+        command_id,
+        worker_roles,
+        entry_kind,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_append_scoped_turn_supplement(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    attachment_ids: Option<&[String]>,
+    command_id: Option<&str>,
+    worker_roles: Vec<WorkerRole>,
+    entry_kind: &str,
+    expected_turn_id: Option<&str>,
+) -> Result<Option<WebTurn>, String> {
     if !session_has_active_turn(state, session_id)? {
         state.runtime_log.record(
             "supplement_no_active_turn",
@@ -14944,14 +15241,18 @@ fn try_append_turn_supplement_with_kind(
     let mut appended_turn = None;
     let system_input = entry_kind_is_system_input(entry_kind);
     let before_enqueue = || {
-        appended_turn = Some(append_turn_supplement_with_selected_attachments(
+        appended_turn = Some(append_turn_user_entry_with_attachments_scoped(
             state,
             session_id,
-            text.clone(),
-            attachment_ids,
-            command_id,
-            worker_roles.clone(),
-            entry_kind,
+            TurnUserEntryInput {
+                kind: entry_kind,
+                text: text.clone(),
+                attachments: Vec::new(),
+                attachment_ids,
+                command_id,
+                worker_roles: worker_roles.clone(),
+            },
+            expected_turn_id,
         )?);
         Ok(())
     };
@@ -15379,7 +15680,7 @@ fn attach_worker_to_session_context(
     parent_worker_id: Option<String>,
     primary: bool,
 ) -> Result<String, String> {
-    let (runtime, current_dir, mcp_server_ids, user_system_prompt) = {
+    let (runtime, current_dir, mcp_server_ids, user_system_prompt, guidance) = {
         let sessions = state
             .sessions
             .lock()
@@ -15409,6 +15710,7 @@ fn attach_worker_to_session_context(
             PathBuf::from(&context.current_dir),
             session.mcp_server_ids.clone(),
             session.user_system_prompt.clone(),
+            external_access::guidance(&session.external_access, state.agent_api.enabled()),
         )
     };
 
@@ -15418,6 +15720,7 @@ fn attach_worker_to_session_context(
             .template
             .new_core_at(&mem, &current_dir, &runtime.settings, runtime.env.clone())?;
     core.set_user_system_prompt(user_system_prompt.clone())?;
+    core.set_external_reply_guidance(guidance);
     core.enable_endpoint_authoring();
     core.bind_diagram_renderer(DIAGRAM_PROGRAM);
     core.bind_skill_library(
@@ -15569,6 +15872,51 @@ fn submit_turn_with_selected_attachments_and_kind(
     worker_roles: Vec<WorkerRole>,
     entry_kind: &str,
 ) -> Result<WebTurn, String> {
+    submit_turn_with_kind_and_scope(
+        state,
+        session_id,
+        text,
+        attachment_ids,
+        command_id,
+        worker_roles,
+        entry_kind,
+        None,
+        false,
+    )
+}
+
+fn submit_turn_with_external_key(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    command_id: &str,
+    key: &str,
+) -> Result<WebTurn, String> {
+    submit_turn_with_kind_and_scope(
+        state,
+        session_id,
+        text,
+        Some(&[]),
+        Some(command_id),
+        Vec::new(),
+        agent_api::EXTERNAL_SUPPLEMENT_KIND,
+        Some(key),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_turn_with_kind_and_scope(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    attachment_ids: Option<&[String]>,
+    command_id: Option<&str>,
+    worker_roles: Vec<WorkerRole>,
+    entry_kind: &str,
+    external_key: Option<&str>,
+    legacy_external: bool,
+) -> Result<WebTurn, String> {
     validate_session_model_service_config(state, session_id)?;
     // Only an explicit user Turn revives a fully stopped Session. Timer,
     // mailbox and other Host-generated system turns keep the pre-existing
@@ -15607,6 +15955,9 @@ fn submit_turn_with_selected_attachments_and_kind(
             worker_roles.clone(),
             entry_kind,
         )?;
+        if let Some(key) = external_key {
+            agent_api::bind_turn(state, session_id, &turn.turn_id, key)?;
+        }
         publish_semantic(
             state,
             WireEvent::TurnUpdated {
@@ -15635,6 +15986,8 @@ fn submit_turn_with_selected_attachments_and_kind(
                 attachments,
                 command_id: command_id.map(str::to_string),
                 worker_roles,
+                external_key: external_key.map(str::to_owned),
+                legacy_external,
                 direct_resume: entry_kind == "resume_directly",
                 entry_kind: entry_kind.to_string(),
             });
@@ -15689,6 +16042,9 @@ fn submit_turn_with_selected_attachments_and_kind(
         worker_roles.clone(),
         entry_kind,
     )?;
+    if let Some(key) = external_key {
+        agent_api::bind_turn(state, session_id, &turn.turn_id, key)?;
+    }
     // Publish the authoritative turn before allowing Core to emit activity for
     // it. Otherwise a fast worker event can overtake the direct command reply.
     publish_semantic(
@@ -15711,7 +16067,18 @@ fn submit_turn_with_selected_attachments_and_kind(
     let worker = refresh_worker_residents(state, session_id)?;
     let additional_context =
         session_context_with_roles(state, session_id, &attachments, &worker_roles)?;
-    let enqueue_result = if entry_kind == "resume_directly" {
+    let enqueue_result = if let Some(key) = external_key {
+        worker.run_external_request_turn(vec![(
+            agent_core::UserSupplement::external(key, text),
+            command_id.map(str::to_owned),
+        )])
+    } else if legacy_external {
+        worker.run_system_turn_with_command_id(
+            format!("{}\n{text}", agent_core::EXTERNAL_LEGACY_REQUEST_FRAME),
+            additional_context,
+            command_id.map(str::to_owned),
+        )
+    } else if entry_kind == "resume_directly" {
         worker.resume_turn_directly_with_command_id(
             additional_context,
             command_id.map(str::to_string),
@@ -15803,6 +16170,7 @@ fn cancel_pending_work_instruction_turn(
         session.active_turn_id = None;
         session.cancelling_turn_id = None;
         session.state = aggregate_web_session_state(&session.workers, "ready");
+        agent_api::close_turn(state, session_id, Some(&turn_id));
         turn_id
     };
     let mut extra = BTreeMap::new();
@@ -15870,7 +16238,35 @@ fn resolve_work_instruction_decision(
         &pending.attachments,
         &pending.worker_roles,
     )?;
-    if pending.direct_resume {
+    if let Some(key) = pending.external_key {
+        if !agent_api::can_start(state, session_id, &key) {
+            let turn_id = state.sessions.lock().ok().and_then(|sessions| {
+                sessions
+                    .get(session_id)
+                    .and_then(current_turn_id)
+                    .map(str::to_owned)
+            });
+            if let Some(turn_id) = turn_id {
+                agent_api::close_turn(state, session_id, Some(&turn_id));
+                rollback_web_turn(state, session_id, &turn_id, pending.attachments);
+            }
+            return Err("external_access_disabled".into());
+        }
+        worker.run_external_request_turn(vec![(
+            agent_core::UserSupplement::external(key, pending.text),
+            pending.command_id,
+        )])?;
+    } else if pending.legacy_external {
+        worker.run_system_turn_with_command_id(
+            format!(
+                "{}\n{}",
+                agent_core::EXTERNAL_LEGACY_REQUEST_FRAME,
+                pending.text
+            ),
+            additional_context,
+            pending.command_id,
+        )?;
+    } else if pending.direct_resume {
         worker.resume_turn_directly_with_command_id(additional_context, pending.command_id)?;
     } else if entry_kind_is_system_input(&pending.entry_kind) {
         worker.run_system_turn_with_command_id(
@@ -15922,6 +16318,22 @@ fn update_all_worker_context_compress_threshold_percent(
     Ok(())
 }
 
+fn propagate_reasoning_default(state: &AppState, enabled: bool) -> Result<(), String> {
+    update_all_worker_include_reasoning_in_context(state, enabled)?;
+    // Unpinned Agents follow the system default immediately; a pinned
+    // Agent keeps its own choice and its projection stays as is.
+    for (session_id, runtime_profile) in follow_system_include_reasoning(state, enabled)? {
+        publish_semantic(
+            state,
+            WireEvent::SessionRuntimeUpdated {
+                session_id,
+                runtime_profile,
+            },
+        );
+    }
+    Ok(())
+}
+
 fn update_all_worker_include_reasoning_in_context(
     state: &AppState,
     enabled: bool,
@@ -15931,6 +16343,14 @@ fn update_all_worker_include_reasoning_in_context(
         .lock()
         .map_err(|_| "session_store_poisoned".to_string())?
         .values()
+        // The system switch is only the default: an Agent that pinned its own
+        // choice keeps it.
+        .filter(|session| {
+            !session
+                .runtime
+                .env_overrides
+                .contains_key("TIMEM_INCLUDE_REASONING_IN_CONTEXT")
+        })
         .flat_map(|session| {
             session
                 .workers
@@ -17377,6 +17797,10 @@ fn commit_model_endpoint_candidate(
             "session_not_found".to_string(),
         ));
     };
+    candidate.accepts_external_input = session.accepts_external_input;
+    candidate
+        .external_access
+        .clone_from(&session.external_access);
     candidate
         .user_system_prompt
         .clone_from(&session.user_system_prompt);
@@ -17812,6 +18236,22 @@ fn update_session_endpoint_reasoning_effort(
                 return Err("session_reasoning_effort_unsupported".to_string());
             }
         }
+        let runtime = &mut candidate.runtime;
+        if runtime
+            .active_model_endpoint_id
+            .as_ref()
+            .or(runtime.model_endpoint_id.as_ref())
+            == Some(&endpoint_id_owned)
+        {
+            let revision = &mut runtime
+                .settings
+                .config
+                .interaction
+                .reasoning_selection_revision;
+            *revision = revision
+                .checked_add(1)
+                .ok_or("reasoning_selection_revision_exhausted")?;
+        }
         if clear_override {
             candidate
                 .runtime
@@ -17881,6 +18321,112 @@ fn update_session_endpoint_max_input_tokens(
         }
         Ok(())
     })
+}
+
+/// Applies the per-Agent "include thinking chain in context" choice to its
+/// runtime state. `Some` pins an explicit override (which restore keeps);
+/// `None` drops the pin so the Agent inherits `inherited`, the system switch.
+fn apply_session_include_reasoning(
+    runtime: &mut WebSessionRuntime,
+    choice: Option<bool>,
+    inherited: bool,
+) -> bool {
+    let enabled = choice.unwrap_or(inherited);
+    let value = if enabled { "on" } else { "off" }.to_string();
+    runtime.settings.include_reasoning_in_context = enabled;
+    match choice {
+        Some(_) => {
+            runtime.env_overrides.insert(
+                "TIMEM_INCLUDE_REASONING_IN_CONTEXT".to_string(),
+                value.clone(),
+            );
+        }
+        None => {
+            runtime
+                .env_overrides
+                .remove("TIMEM_INCLUDE_REASONING_IN_CONTEXT");
+        }
+    }
+    runtime
+        .env
+        .insert("TIMEM_INCLUDE_REASONING_IN_CONTEXT".to_string(), value);
+    enabled
+}
+
+fn update_session_include_reasoning_in_context(
+    state: &AppState,
+    session_id: &str,
+    enabled: Option<bool>,
+) -> Result<WebSessionRuntimeProfile, String> {
+    let inherited = state
+        .template
+        .settings
+        .lock()
+        .map_err(|_| "template_settings_poisoned".to_string())?
+        .include_reasoning_in_context;
+    let value = if enabled.unwrap_or(inherited) {
+        "on"
+    } else {
+        "off"
+    }
+    .to_string();
+    let worker_ids = session_worker_ids(state, session_id)?;
+    {
+        let manager = state
+            .manager
+            .lock()
+            .map_err(|_| "worker_manager_poisoned".to_string())?;
+        for worker_id in &worker_ids {
+            manager
+                .handle(worker_id)
+                .ok_or_else(|| "session_worker_not_found".to_string())?
+                .update_runtime_config(
+                    agent_core::RuntimeConfigField::IncludeReasoningInContext,
+                    value.clone(),
+                )?;
+        }
+    }
+    let runtime_profile = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned".to_string())?;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        apply_session_include_reasoning(&mut session.runtime, enabled, inherited);
+        session.runtime_profile = WebSessionRuntimeProfile::from_runtime(&session.runtime);
+        session.runtime_profile.clone()
+    };
+    persist_web_session(state, session_id)?;
+    Ok(runtime_profile)
+}
+
+/// Refreshes every Agent that did not pin its own thinking-in-context choice
+/// so its projection matches the live Core after the system switch changed.
+fn follow_system_include_reasoning(
+    state: &AppState,
+    enabled: bool,
+) -> Result<Vec<(String, WebSessionRuntimeProfile)>, String> {
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?;
+    let mut updated = Vec::new();
+    for (session_id, session) in sessions.iter_mut() {
+        if session
+            .runtime
+            .env_overrides
+            .contains_key("TIMEM_INCLUDE_REASONING_IN_CONTEXT")
+            || session.runtime_profile.include_reasoning_in_context == enabled
+        {
+            continue;
+        }
+        apply_session_include_reasoning(&mut session.runtime, None, enabled);
+        session.runtime_profile = WebSessionRuntimeProfile::from_runtime(&session.runtime);
+        updated.push((session_id.clone(), session.runtime_profile.clone()));
+    }
+    Ok(updated)
 }
 
 /// Removes any endpoint binding and restores the template default
@@ -18677,6 +19223,14 @@ fn update_session_runtime_setting(
             .runtime
             .env
             .extend(session_cached_env_values(&session.runtime.settings));
+        if field == agent_core::RuntimeConfigField::IncludeReasoningInContext {
+            // An explicit per-Agent choice outranks the system default and
+            // survives a restore like any other explicit override.
+            session
+                .runtime
+                .env_overrides
+                .insert(key.to_string(), report.value.clone());
+        }
         session.runtime_profile = WebSessionRuntimeProfile::from_runtime(&session.runtime);
         session.max_llm_input_tokens = session.runtime.settings.config.max_llm_input_tokens;
         if field == agent_core::RuntimeConfigField::WorkInstructions {
@@ -19360,6 +19914,15 @@ fn append_turn_user_entry_with_attachments(
     session_id: &str,
     input: TurnUserEntryInput<'_>,
 ) -> Result<WebTurn, String> {
+    append_turn_user_entry_with_attachments_scoped(state, session_id, input, None)
+}
+
+fn append_turn_user_entry_with_attachments_scoped(
+    state: &AppState,
+    session_id: &str,
+    input: TurnUserEntryInput<'_>,
+    expected_turn_id: Option<&str>,
+) -> Result<WebTurn, String> {
     let TurnUserEntryInput {
         kind,
         text,
@@ -19379,6 +19942,9 @@ fn append_turn_user_entry_with_attachments(
     let active_turn_id = current_turn_id(session)
         .map(str::to_string)
         .ok_or_else(|| "active_turn_not_found".to_string())?;
+    if expected_turn_id.is_some_and(|id| id != active_turn_id) {
+        return Err("choice_turn_changed".to_string());
+    }
     if !session
         .turns
         .iter()
@@ -19409,7 +19975,19 @@ fn append_turn_user_entry_with_attachments(
     });
     if turn.user_entries.len() > MAX_TURN_USER_ENTRIES {
         let excess = turn.user_entries.len() - MAX_TURN_USER_ENTRIES;
-        turn.user_entries.drain(..excess);
+        let protected = turn.user_entries.iter().position(|entry| {
+            entry.kind == agent_api::EXTERNAL_SUPPLEMENT_KIND
+                || entry
+                    .command_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(agent_api::COMMAND_PREFIX))
+        });
+        if let Some(protected) = protected.filter(|index| *index < excess) {
+            turn.user_entries.drain(protected + 1..excess + 1);
+            turn.user_entries.drain(..protected);
+        } else {
+            turn.user_entries.drain(..excess);
+        }
     }
     let turn_snapshot = turn.clone();
     let created_at_ms = turn_snapshot
@@ -21036,16 +21614,6 @@ fn handle_scoped_worker_event(
                 state, session_id, worker_id, command, reply, expires, cancelled,
             );
         }
-        CoreSessionWorkerEvent::ReasoningLevelApply {
-            level,
-            reply,
-            expires,
-            cancelled,
-        } => {
-            reasoning_adjust::dispatch_apply(
-                state, session_id, worker_id, level, reply, expires, cancelled,
-            );
-        }
         CoreSessionWorkerEvent::CommandAccepted { command_id } => {
             mark_core_command_accepted(state, session_id, &command_id);
         }
@@ -21174,6 +21742,10 @@ fn handle_scoped_worker_event(
         }
         CoreSessionWorkerEvent::Topics(events) => {
             for event in events {
+                if event.topic.name == agent_core::host::CORE_TOPIC_CHOICE {
+                    choice::post_topic(state, session_id, context_id, worker_id, event);
+                    continue;
+                }
                 // The session's primary context compression just completed:
                 // this is the after_compression trigger boundary. Subworker
                 // contexts compress independently and must not fire it.
@@ -21326,6 +21898,17 @@ fn handle_scoped_worker_event(
                     continue;
                 }
                 response_preview::flush_pending(state, session_id);
+                if event.topic.name == agent_core::CORE_TOPIC_EXTERNAL_REPLY {
+                    agent_api::record_topic(state, session_id, context_id, worker_id, event);
+                    continue;
+                }
+                // The Host's sanitized registration notice is the public
+                // projection for this tool; raw action events may carry reply text.
+                if event.topic.name == CORE_TOPIC_ACTION
+                    && event.payload["action"].as_str() == Some("external_reply")
+                {
+                    continue;
+                }
                 if event.topic.name == "core.model.preview" {
                     if !toolgen_scoped {
                         response_preview::publish(state, session_id, worker_id, &event);
@@ -21482,6 +22065,9 @@ fn handle_scoped_worker_event(
                             json!({
                                 "mail_id": outcome.mail_id,
                                 "initially_read": outcome.initially_read,
+                                "accepted_count": outcome.accepted_count,
+                                "failed_recipients": outcome.failed_recipients,
+                                "unresolved_team_members": outcome.unresolved_team_members,
                                 "error": outcome.error,
                             }),
                         )
@@ -21924,7 +22510,10 @@ fn handle_scoped_worker_event(
                 sessions
                     .get_mut(session_id)
                     .map(|session| {
-                        let turn_id = session.active_turn_id.take();
+                        let turn_id = session
+                            .active_turn_id
+                            .take()
+                            .or_else(|| session.pending_turn_id.take());
                         session.pending_turn_id = None;
                         session.cancelling_turn_id = None;
                         if let Some(active_turn_id) = turn_id.as_deref() {
@@ -22027,6 +22616,12 @@ fn handle_scoped_worker_event(
                 );
             }
             let _ = persist_web_session(state, session_id);
+            let finished_external_turn = turn_id.clone();
+            if !should_resubmit_unconsumed_supplements {
+                if let Some(turn_id) = turn_id.as_deref() {
+                    choice::cancel_turn(state, session_id, turn_id);
+                }
+            }
             terminal_outcome["message_id"] = json!(message_id);
             publish_core_semantic(
                 state,
@@ -22045,6 +22640,9 @@ fn handle_scoped_worker_event(
             // higher-priority follow-up.
             let priority_handoff_ready = !should_resubmit_unconsumed_supplements
                 || resubmit_unconsumed_supplements(state, session_id, context_id, worker_id);
+            if let Some(finished_turn) = finished_external_turn.as_deref() {
+                agent_api::close_turn(state, session_id, Some(finished_turn));
+            }
             if priority_handoff_ready {
                 dispatch_next_turn_intent_if_ready(state, session_id);
             }
@@ -22076,7 +22674,7 @@ fn resubmit_unconsumed_supplements(
     context_id: &str,
     worker_id: &str,
 ) -> bool {
-    let supplements = state
+    let mut supplements = state
         .sessions
         .lock()
         .ok()
@@ -22086,6 +22684,11 @@ fn resubmit_unconsumed_supplements(
                 .map(|session| std::mem::take(&mut session.pending_unconsumed_supplements))
         })
         .unwrap_or_default();
+    supplements.retain(|item| {
+        item.external_request_id
+            .as_deref()
+            .is_none_or(|key| agent_api::can_handoff(state, session_id, key))
+    });
     if supplements.is_empty() {
         return true;
     }
@@ -22109,7 +22712,10 @@ fn resubmit_unconsumed_supplements(
         Err(error) => {
             if let Ok(mut sessions) = state.sessions.lock() {
                 if let Some(session) = sessions.get_mut(session_id) {
-                    let mut retained = supplements;
+                    let mut retained = supplements
+                        .into_iter()
+                        .filter(|item| item.external_request_id.is_none())
+                        .collect::<Vec<_>>();
                     retained.append(&mut session.pending_unconsumed_supplements);
                     session.pending_unconsumed_supplements = retained;
                 }
@@ -22193,7 +22799,9 @@ fn submit_unconsumed_supplement_handoff(
                 })
             });
             user_entries.push(WebTurnUserEntry {
-                kind: if system_handoff {
+                kind: if supplement.external_request_id.is_some() {
+                    agent_api::EXTERNAL_SUPPLEMENT_KIND.to_string()
+                } else if system_handoff {
                     "mailbox".to_string()
                 } else if index == 0 {
                     "task".to_string()
@@ -22306,13 +22914,40 @@ fn submit_unconsumed_supplement_handoff(
         combine_additional_contexts([host_context.as_deref(), returned_context.as_deref()]);
     let input = supplements
         .iter()
+        .filter(|item| item.external_request_id.is_none())
         .map(|supplement| supplement.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
     // Mailbox/timer handoffs start a real model request (often the first one
     // after a teammate changed), so the resident slots are refreshed first.
     let enqueue = refresh_worker_residents(state, session_id).and_then(|worker| {
-        if system_handoff {
+        let external = supplements
+            .iter()
+            .filter_map(|item| {
+                item.external_request_id
+                    .as_ref()
+                    .map(|key| (agent_core::UserSupplement::external(key, &item.text), None))
+            })
+            .collect::<Vec<_>>();
+        for item in supplements
+            .iter()
+            .filter_map(|item| item.external_request_id.as_deref())
+        {
+            agent_api::bind_turn(state, session_id, &turn.turn_id, item)?;
+        }
+        if !external.is_empty() {
+            if input.is_empty() {
+                worker.run_external_request_turn(external)
+            } else {
+                worker.run_turn_batch_with_supplements_and_images(
+                    input,
+                    additional_context,
+                    None,
+                    external,
+                    turn_image_parts(&attachments)?,
+                )
+            }
+        } else if system_handoff {
             // Runtime-originated supplements replay through the system turn
             // channel so they still render under ## RUNTIME, never as a user
             // question. Mailbox/timer handoffs carry no images.
@@ -22329,6 +22964,7 @@ fn submit_unconsumed_supplement_handoff(
         }
     });
     if let Err(error) = enqueue {
+        agent_api::close_turn(state, session_id, Some(&turn.turn_id));
         if let Ok(mut sessions) = state.sessions.lock() {
             sessions.insert(session_id.to_string(), previous_session);
         }
@@ -22650,6 +23286,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
         .map(|mem| (mem.role_library, mem.session_groups))
         .unwrap_or_default();
     WebSnapshot {
+        choices: choice::snapshot(state),
         server: ServerInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: 1,
@@ -22657,6 +23294,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             supports_session_system_prompt: true,
             supports_default_skills: true,
             supports_session_create_endpoint: true,
+            supports_external_access: true,
             port,
             bind_host: web_bind_host(state.public_access).to_string(),
             public_access: state.public_access,
@@ -22902,6 +23540,7 @@ impl WorkerTemplate {
             settings.config.core_profile(),
             &memory_dir,
             InterfacePreferences::markdown()
+                .with_choice_support(true)
                 .with_claude_codex_tool_discovery(mem.settings.claude_codex_tool_discovery),
         );
         core.change_prompt_cwd(current_dir.display().to_string())?;
@@ -23315,8 +23954,15 @@ fn round_budget_value(max_rounds: u32) -> String {
 }
 
 const RETIRED_SESSION_ENV_KEYS: &[&str] = &["TIMEM_GATEWAY_PROVIDER"];
-const DERIVED_INTERACTION_ENV_KEYS: &[&str] =
-    &["TIMEM_TOOL_CALL_MODE", "TIMEM_PARALLEL_TOOL_CALLS"];
+// Cached effective values, not per-Session choices: the template supplies the
+// current host default on restore. `TIMEM_INCLUDE_REASONING_IN_CONTEXT` mirrors
+// the system switch, which promises that restored Sessions inherit its current
+// state rather than the value cached when the Session last saved.
+const DERIVED_INTERACTION_ENV_KEYS: &[&str] = &[
+    "TIMEM_TOOL_CALL_MODE",
+    "TIMEM_PARALLEL_TOOL_CALLS",
+    "TIMEM_INCLUDE_REASONING_IN_CONTEXT",
+];
 // Newer hosts may persist these as effective runtime cache fields. They are not
 // user-editable Session environment overrides, and older hosts cannot apply
 // their transport semantics. Ignore them only when they came from the cached
@@ -23388,11 +24034,15 @@ impl WebSessionRuntimeProfile {
         profile.endpoint_reasoning_efforts = runtime.endpoint_reasoning_efforts.clone();
         profile.endpoint_reasoning_auto_adjust = runtime.endpoint_reasoning_auto_adjust.clone();
         profile.endpoint_max_input_tokens = runtime.endpoint_max_input_tokens.clone();
+        profile.include_reasoning_in_context_overridden = runtime
+            .env_overrides
+            .contains_key("TIMEM_INCLUDE_REASONING_IN_CONTEXT");
         profile
     }
 
     fn from_settings(settings: &RuntimeSettings) -> Self {
         Self {
+            reasoning_selection_revision: settings.config.interaction.reasoning_selection_revision,
             model_endpoint_id: None,
             active_model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
@@ -23416,6 +24066,7 @@ impl WebSessionRuntimeProfile {
             )
             .to_string(),
             include_reasoning_in_context: settings.include_reasoning_in_context,
+            include_reasoning_in_context_overridden: false,
             api_key_configured: !settings.config.api_key.is_empty(),
         }
     }
@@ -23940,7 +24591,7 @@ pub(crate) fn print_version() {
 }
 
 fn print_help() {
-    println!("Timem Web\n\nUsage: timem [options]\n       timem diagram --help       built-in diagram Skill CLI\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --agent-api                  expose /api/agent/v1 for external Agents (same access rules as the WebUI)\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
+    println!("Timem Web\n\nUsage: timem [options]\n       timem diagram --help       built-in diagram Skill CLI\n       timem feishu --help        bundled Feishu gateway\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --agent-api                  expose /api/agent/v1 for external Agents (same access rules as the WebUI)\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
 }
 
 fn public_access_url(configured_host: Option<&str>, port: u16, token: &str) -> Option<String> {

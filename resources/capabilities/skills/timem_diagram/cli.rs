@@ -16,9 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "channel.rs"]
-mod channel;
-pub(crate) use channel::{configure, Server};
+use crate::skill_cli::Client;
 
 const HELP: &str = "timem diagram — check and publish a diagram in the current Timem Session
 
@@ -29,13 +27,13 @@ const HELP: &str = "timem diagram — check and publish a diagram in the current
 Run in a foreground shell with the built-in timem_diagram Skill enabled.
 Use the TIMEM_CLI executable provided by Timem. No workspace, session or credentials to specify.
 JSON results on stdout, errors on stderr. Never publish a failed draft.";
-const UNAVAILABLE: &str =
+pub(crate) const UNAVAILABLE: &str =
     "diagram_unavailable: run in a foreground Timem shell with timem_diagram enabled";
-const SOURCE_LIMIT: u64 = 36000;
+pub(crate) const SOURCE_LIMIT: u64 = 36000;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
-enum Request {
+pub(crate) enum Request {
     Draw { format: String, source: String },
     Publish { id: String },
 }
@@ -46,7 +44,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
     match args.as_slice() {
         [] | ["--help" | "-h" | "help"] | ["draw" | "publish", "--help" | "-h"] => Ok(HELP.into()),
         ["draw", format @ ("mermaid" | "svg")] => {
-            let channel = channel::Client::from_env()?;
+            let channel = Client::diagram()?;
             let mut source = String::new();
             io::stdin()
                 .lock()
@@ -77,7 +75,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
             })
         }
         ["publish", id] if diagram::valid_id(id) => {
-            channel::Client::from_env()?.send(Request::Publish { id: (*id).into() })
+            Client::diagram()?.send(Request::Publish { id: (*id).into() })
         }
         ["publish", _] => Err("invalid_artifact_id".into()),
         _ => Err("invalid_diagram_arguments: see timem diagram --help".into()),
@@ -130,7 +128,11 @@ impl Scope {
         self.session == session && self.turn == turn
     }
 
-    fn execute(&self, request: Request, runtime: &mut dyn ActionRuntime) -> Result<Value, String> {
+    pub(crate) fn execute(
+        &self,
+        request: Request,
+        runtime: &mut dyn ActionRuntime,
+    ) -> Result<Value, String> {
         match request {
             Request::Draw { format, source } => self.draw(&format, &source, runtime),
             Request::Publish { id } => self.publish(&id, runtime),

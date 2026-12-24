@@ -17,6 +17,9 @@ impl ActionRuntime for NoopRuntime {
         Some(crate::host::MailSendReply {
             mail_id: "mail_noop01".to_string(),
             initially_read: false,
+            accepted_count: None,
+            failed_recipients: Vec::new(),
+            unresolved_team_members: 0,
             error: None,
         })
     }
@@ -26,6 +29,7 @@ struct RecordingRuntime {
     topics: Vec<crate::host::CoreTopicEvent>,
     initially_read: bool,
     error: Option<String>,
+    partial: bool,
 }
 
 impl ActionRuntime for RecordingRuntime {
@@ -45,6 +49,13 @@ impl ActionRuntime for RecordingRuntime {
         Some(crate::host::MailSendReply {
             mail_id: "mail_abc123".to_string(),
             initially_read: self.initially_read,
+            accepted_count: self.partial.then_some(1),
+            failed_recipients: if self.partial {
+                vec!["id_unreachable".to_string()]
+            } else {
+                Vec::new()
+            },
+            unresolved_team_members: 0,
             error: self.error.clone(),
         })
     }
@@ -272,6 +283,7 @@ fn mailbox_unknown_action_fails_closed() {
 fn mailbox_send_reports_the_runtime_assigned_id() {
     let mut core = mailbox_test_core("send_id");
     let mut runtime = RecordingRuntime {
+        partial: false,
         topics: Vec::new(),
         initially_read: false,
         error: None,
@@ -310,6 +322,7 @@ fn mailbox_send_reports_the_runtime_assigned_id() {
 fn mailbox_send_folds_a_fast_read_receipt_into_the_result() {
     let mut core = mailbox_test_core("send_consumed");
     let mut runtime = RecordingRuntime {
+        partial: false,
         topics: Vec::new(),
         initially_read: true,
         error: None,
@@ -386,6 +399,7 @@ fn run_recording(
 fn mailbox_send_team_defers_recipient_expansion_to_the_host() {
     let mut core = mailbox_test_core("send_team");
     let mut runtime = RecordingRuntime {
+        partial: false,
         topics: Vec::new(),
         initially_read: false,
         error: None,
@@ -413,6 +427,7 @@ fn mailbox_send_team_defers_recipient_expansion_to_the_host() {
 fn mailbox_send_multi_dedupes_and_mirrors_the_first_recipient_into_to() {
     let mut core = mailbox_test_core("send_multi");
     let mut runtime = RecordingRuntime {
+        partial: false,
         topics: Vec::new(),
         initially_read: false,
         error: None,
@@ -430,7 +445,7 @@ fn mailbox_send_multi_dedupes_and_mirrors_the_first_recipient_into_to() {
     );
     assert_eq!(payload["wakeup"], "all");
     assert!(
-        text.contains("2 recipients") && text.contains("Every recipient is woken now"),
+        text.contains("2 recipients") && text.contains("Wake-up requested for every recipient"),
         "{text}"
     );
 
@@ -447,6 +462,7 @@ fn mailbox_reply_targets_every_other_participant_of_the_mail() {
     // `m_new` came from mb-bbb and was also delivered to mb-ddd and me.
     write_mem_mail_participants(&core, "m_new", "mb-bbb", ["mb-bbb", "mb-ddd", "mb-self"]);
     let mut runtime = RecordingRuntime {
+        partial: false,
         topics: Vec::new(),
         initially_read: false,
         error: None,
@@ -508,6 +524,7 @@ fn mailbox_send_reports_a_host_refusal_instead_of_a_delivery() {
     let mut core = mailbox_test_core("refusal");
     write_mailbox_json(&core, seeded_state(&core));
     let mut runtime = RecordingRuntime {
+        partial: false,
         topics: Vec::new(),
         initially_read: false,
         error: Some("this Session is not in a team, so there is no one to send to".to_string()),
@@ -542,6 +559,7 @@ fn mailbox_reply_excludes_the_sender_under_either_address_spelling() {
         ["id_bbb0001", "self01", "id_self01"],
     );
     let mut runtime = RecordingRuntime {
+        partial: false,
         topics: Vec::new(),
         initially_read: false,
         error: None,
@@ -557,4 +575,51 @@ fn mailbox_reply_excludes_the_sender_under_either_address_spelling() {
         !text.contains("2 recipients") && text.contains("1 recipients"),
         "the sender is excluded under either spelling: {text}"
     );
+}
+
+#[test]
+fn mailbox_reply_to_own_group_mail_uses_addresses_not_the_display_summary() {
+    let mut core = mailbox_test_core("reply_sent_group");
+    let mut state = seeded_state(&core);
+    state["entries"][2]["peer"] = json!("mb-ccc+2");
+    write_mailbox_json(&core, state);
+    write_mem_mail_participants(&core, "s_mid", "mb-self", ["mb-ccc", "mb-ddd", "mb-eee"]);
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: None,
+    };
+    run_recording(
+        &mut core,
+        json!({"action": "reply", "mail_id": "s_mid", "msg": "update"}),
+        &mut runtime,
+    );
+    assert_eq!(
+        sent_payload(&runtime)["recipients"],
+        json!(["mb-ccc", "mb-ddd", "mb-eee"])
+    );
+}
+
+#[test]
+fn mailbox_partial_result_is_not_hidden_by_a_fast_receipt() {
+    let mut core = mailbox_test_core("partial_receipt");
+    let mut runtime = RecordingRuntime {
+        topics: Vec::new(),
+        initially_read: true,
+        error: None,
+        partial: true,
+    };
+    let text = run_recording(
+        &mut core,
+        json!({"action": "send_multi", "to": ["id_reached", "id_unreachable"], "msg": "hello"}),
+        &mut runtime,
+    );
+    assert!(
+        text.contains("Mail partially sent")
+            && text.contains("1 recipient(s) accepted")
+            && text.contains("id_unreachable"),
+        "{text}"
+    );
+    assert!(!text.contains("already consumed"), "{text}");
 }

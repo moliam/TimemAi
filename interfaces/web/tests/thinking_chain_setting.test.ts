@@ -50,6 +50,6 @@ describe("thinking chain setting", () => {
     expect(source).toContain('className="thinking-chain-context-option"');
     expect(source).toContain('className="thinking-chain-context-desc"');
     expect(source).toContain('type: "system_include_reasoning_in_context_update"');
-    expect(source).toContain('server?.mem?.include_reasoning_in_context ?? true');
+    expect(source).toContain('server?.mem?.include_reasoning_in_context ?? false');
   });
 });

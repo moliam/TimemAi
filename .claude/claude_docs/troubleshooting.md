@@ -1,6 +1,6 @@
 # 排错记录：症状、证据与回归边界
-<!-- Topic: troubleshooting | Created: 2026-12-21 | Updated: 2026-12-24 -->
-<!-- Size: ~137 lines | Archive at: 600 lines -->
+<!-- Topic: troubleshooting | Created: 2026-12-21 | Updated: 2026-12-25 -->
+<!-- Size: ~193 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 先记录失败目标、实际命中数、二进制来源及复现条件；只保留脱敏证据。历史案例按提交定位，不预设当前仍有同一缺陷。
@@ -108,6 +108,23 @@ Related: [testing.md §Rust 定位] [build_system.md §工具链]
 - **Linux 程序能跑但 CI 预检失败**：产品可报告降级，`scripts/ci.sh` 明确要求可写的委派子树。核对当前进程的实际 cgroup，不按固定机器目录推断。
 - **历史 PID 仍存在**：重启后不据旧 PID 恢复作业。Job 成员关系、进程退出码所有权、系统回收是三件事；聚合域不能证明单一作业的身份。
 
+## §飞书检测通过但保存报 feishu_cli_incompatible
+- 探测只验证本机配置；保存首次启动前才查询 `lark-cli event status --json --current`。实测 1.0.101 对未启动的应用返回 `status: not_running`、`running: false`，省略 `active_consumers`，不是 CLI 版本不兼容。
+- Host 要先核对 App ID；只有明确未启动才允许缺计数。已有消费者仍报冲突，其他缺失或无效计数仍拒绝。回归用真实 Host + 返回这一结构的假 CLI，不修改真实租户配置。
+
+## §飞书面板「未就绪」：lark-cli 只在真实用户态调用时刷新 token
+- **症状**：外部接入面板列出本机飞书配置但不可选、只写「未就绪」；`lark-cli profile list` 显示 `tokenStatus: needs_refresh`，`auth status --json` 显示 user `needs_refresh` 且 refreshExpiresAt 未到。
+- **根因**：lark-cli 只在真实用户态 API 调用时刷新过期的 access token；`profile list` / `auth status` / `whoami` 只报告状态、不触发刷新。Host `profiles()` 以 `tokenStatus == "valid"` 作唯一就绪条件 → 闲置两小时后永久「未就绪」，面板成死胡同。
+- **修法**：`profiles()` 对 `needs_refresh` 各做一次 `api GET /open-apis/authen/v1/user_info --as user --json`（`--profile X` 全局开关在前，真实 CLI 验证 `ok:true` 并翻转状态），每次列表最多 `REFRESH_BUDGET`=4 次；投影 `token_status`，Web 分「刷新未成功」/「未登录或失效」两种文案并指向 `lark-cli auth login`。`resolve()`/保存/探测共用同一路径。
+- **顺带门禁修复**：`drive_worker_until_session_ready` 用「prompt 非空 + state ready」退出，提交新轮后 `TurnStarted` 到达前就成立 → 间歇误判「没到模型」；等待谓词必须以「进入时计数」为基线看增长，不能用全局非空。另：本环境 `> file 2>&1` 会丢 cargo 输出（只剩 ld.so 行），要捕获就用管道 `| tee`；后台 `&` 被扫描器拦，用 `background=true`。
+- **验证坑**：token 有效时复现不了 `needs_refresh`，用假 CLI 单测覆盖（`applications/timem/tests/unit/feishu_process_tests.rs`，去掉刷新块突变全红）。假 CLI 脚本 `#!` 必须首行——`Command::spawn` 的 execvp 对 ENOEXEC 不回退 sh（bash 会），否则只看到 `feishu_cli_unavailable`。env 钩子 `TIMEM_FEISHU_CLI_PATH` 用 `tokio::sync::Mutex` 跨 await 串行（std `MutexGuard` 会触发 clippy `await_holding_lock`）。
+
+## §飞书回复里 Markdown 粗体/标题不渲染（网关固定 `--text`）
+- **症状**：`external_reply` 写的 `**粗体**`、`# 标题`、`- 列表` 在飞书 App 里原样显示星号/井号。
+- **根因**：飞书 `text` 类型消息是纯文本，不解析任何 Markdown；粗体只存在于 `post`（富文本）或卡片 `lark_md`。网关 `docs/agent-api/feishu_gateway.py` 的 `reply()` 固定 `lark-cli im +messages-reply --text -`（`msg_type=text`），所有回复（含进度/错误提示）都经它发出。
+- **修法选项**：`--text` 换 `--markdown`（lark-cli 自动转 `post`，粗体/标题/列表/链接可渲染；但非完整 CommonMark：`#`→`####`、多空行压缩、不支持本地图片路径，代码里的下划线/星号可能被当语法）；日志/代码等缩进敏感内容仍应走 `--text`，可按 `send_reply` 调用点区分。零改动方案：飞书回复只用纯文本强调（「」、emoji）。
+- **验证**：`lark-cli im +messages-reply --help` 列出 `--markdown`/`--text`/`--content` 三档。实测 `--markdown`：`--dry-run` 显示全文被包成 `post` 的单个 `{"tag":"md"}` 元素，`#`→`####`，粗体/删除线/表格/代码围栏/分隔线原样保留；真实发送（`--as bot --profile <app_id>`）读回 `msg_type=post`。App 内实际渲染效果需用户目视确认。网关 `reply()` 仍为 `--text`，未改。
+
 ## §Web 审批卡在默认布局下不可见（半实现状态 + 门控嵌套）
 - **症状**：stream 布局（默认开）下 Agent 请求审批，页面只多出一个折叠的「working」标签，`.inline-decision` 不在 DOM 里；手动点开标签才出现，再折叠又消失。自 `d8980b09`（2026-09）起存在，无测试覆盖。
 - **根因**：frame 门控 `showWorkFrame && (... || decisions.length > 0)` 本意是让决策可见，但 `InlineDecision` 唯一渲染点在 `{workStreamVisible && (<div className="turn-work-panel">…)}` 内；stream 模式 `showWorkStream` 初始 `!streamUiMode && isWorking` = false 且决策到达不自动展开 → 卡片随面板一起被隐藏。同一提交里两段逻辑各自合理、合起来失效——审查门控时要沿「外层放行 → 内层是否再拦一次」逐层走到底。
@@ -133,5 +150,44 @@ Related: [testing.md §Rust 定位] [build_system.md §工具链]
 
 Related: [hardware_ops.md §作业治理] [hardware_ops.md §升级与诊断] [data_model.md §空间与配置] `docs/model-endpoint-architecture.md §原生上下文压缩`
 
+## §Agent 群邮：部分失败、共享正文和唤醒
+
+- 验证群邮不能只看一张已读回执：Host 接受、收件方接手、全员确认是不同事实。混合可达/不可达收件人和发送结果未确认都必须单测，避免误导模型整组重发。
+- 共享正文的 `to` 可随接收封套变化，存储幂等应校验其他正文和名单一致；出件索引的 `peer` 可能是展示摘要，不是合法回信地址。测试覆盖团队首次发信（邮箱未建立）、补投、陌生回执和显式提及边界。
+
+Related: [群发验收登记](../../docs/feature-test-management.md)
+
+## §Web `choice` 编入二进制但没进入 tools
+
+- 先核对目标 Host 实际普通请求的模式和 schema；二进制包含工具只证明编译进去了。Web 创建 Worker 时的能力覆盖和空 MCP 初始化均可能重建注册表。Core 安装新注册表时必须重用 Interface 的 `choice_support`，首次内联渲染也须先注册工具。回归：`choice_schema_follows_interface_across_registry_replacements`。
+
+Related: [能力契约](../../docs/capability-system.md)
+
+## §跨实例邮件：投递发布和回执并发
+
+- 两个独立 MEM 的 Host 通过同一 HOME 的 spool 交换邮件。发布使用独立临时文件和不覆盖的原子操作；同 ID 同信幂等，内容不同则明确冲突。
+- 同一 Host 的发件、扫描回执和清空操作不能各自读旧索引再整表覆盖。等待快回执时释放索引锁，持锁完成通知标记与 watch 移除。真实双 Host 回归入口是 `scripts/mailbox_cross_host_smoke.mjs`。
+
+## §思维链开关已关，上下文仍有 `ASSISTANT (thinking)`：会话缓存 env 压过全局开关
+
+- 现象：系统设置「思维链加入上下文」为关（`mem_settings.json` 里 `include_reasoning_in_context: false`），Session 上下文仍回放 `## ASSISTANT (thinking)`。
+- 链路：thinking 只有一个来源——Provider `reasoning`（`session_runtime.rs` `set_model_reasoning`）经 Core `take_reasoning_slice` 写成 `model_reasoning` 切片，受 Core 标志 `context_include_reasoning` 门控。该标志不随 Session 持久化：Host 建/恢复 Core 时先取全局模板 `RuntimeSettings`，再用会话 `env`/`env_overrides` 逐键覆盖（`session_settings_with_transport_cache`）。
+- 根因：任何会话级运行参数修改都会把全部有效设置快照进 `session.json` 的 `env`（`session_cached_env_values`），其中含 `TIMEM_INCLUDE_REASONING_IN_CONTEXT`；恢复时该缓存值压过全局开关。主实例 32 个 Session 里 11 个缓存为 `on`。全局开关只推送活 Worker 并改模板，不清会话缓存。
+- 修法：把 `TIMEM_INCLUDE_REASONING_IN_CONTEXT` 加入 `DERIVED_INTERACTION_ENV_KEYS`（与 `TIMEM_TOOL_CALL_MODE`/`TIMEM_PARALLEL_TOOL_CALLS` 同类）：恢复时丢弃缓存副本、继承当前全局开关，只有显式 `env_overrides` 才保留。回归 `restored_session_inherits_system_reasoning_context_switch`（去掉该键即红）。
+- 语义：运行选项「CONTEXT REASONING」与「模型与上下文 → 加入思考链」都写显式 `env_overrides`；「默认」删除该键。系统切换必须一起更新未覆盖的 Worker 和投影；只跳过设置写入会造成勾选状态与实际行为不符。
+- 坑：`self_tool params` 只报白名单参数，不含该开关，直接看 `session.json` 的 `env`/`env_overrides`。开关只管新写入的切片，不回溯清理早已在上下文里的 thinking（压缩后消失）。
+
+## §原生压缩项很小，但旧工具结果又出现在下一请求
+
+- 原生交换由 delta 边界持有，文字切片可以为空。`record_native_compaction` 的 covered 需要保留空列表条目；不能按切片数量判断是否有工具历史。覆盖表 JSON 要整体读取，不能只解析被截断的首片。
+- `prompt_cache` 防止正文伪造 resident 边界，会把压缩后的 resident 和摘要放在同一块。Responses 替换原生记录时必须保留常驻后缀；验收看实际 input 的旧 call_id、输出、压缩项和常驻内容，不只看本地估算。
+
+## §测试改进程 cwd 后整个测试进程 `current_dir()` 失效（单跑不复现，串行全跑才现）
+
+- 症状：某测试单独 `--exact` 通过；`server::tests:: --test-threads=1` 时字母序靠后的无关测试（如 `web_startup_can_bootstrap_model_service_config_from_latest_session_cache`）在 `std::env::current_dir()?` 处 panic。
+- 根因：测试里 `std::env::set_current_dir(&tmp)` 之后才构造恢复 guard `RestoreCwd(current_dir())`，保存的是临时目录内的路径；结尾 `remove_dir_all(root)` 删掉了它，guard drop 的 `set_current_dir` 必然失败且被 `let _ =` 吞掉 → 进程 cwd 丢失，所有后续 `current_dir()` 返回 Err。受害者不是肇事者，按失败栈找会定位错文件。
+- 修法：guard **先存后切**——`let _restore = RestoreCwd(current_dir())` 放在 `set_current_dir` 之前；恢复失败不要静默（`eprintln!`/`debug_assert!`），早暴露。Linux 允许删除 cwd 所在目录后再 `set_current_dir` 到外部路径，所以先删后 drop 没问题，前提是保存的是外部原始路径。
+- 定位提示：集成门禁出现"唯一失败且是 cwd/env 相关的 unwrap panic"时，先 `rg -n "set_current_dir" tests/` 核对每个 guard 的捕获顺序，而不是先怀疑阈值。
+
 ---
-*Updated: 2026-12-24 | Reason: 团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*
+*Updated: 2026-12-25 | Reason: 新增测试改进程 cwd 后 guard 先存后切的隔离缺陷（单跑不复现、串行全跑才现）；新增飞书回复 Markdown 不渲染（网关固定 `--text`，`text` 类型不解析 Markdown，需 `--markdown`→`post`）；增补飞书冷启动状态缺计数的根因与回归；新增思维链开关被会话缓存 env 压过的根因与修法；增补群邮部分失败与补投回归；团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*

@@ -2899,6 +2899,14 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
   const payload = event.payload;
   const label = (value: unknown) => (typeof value === "string" ? value : "");
   switch (event.topic.name) {
+    case "core.external.reply.recorded": {
+      const { channel, phase } = payload;
+      if ((channel !== "feishu" && channel !== "http") || (phase !== "progress" && phase !== "final")) return null;
+      return {
+        id: clientId(), sessionId: event.session_id, kind: "external_reply_notice",
+        externalReply: { channel, phase }, title: "", tone: "notice", createdAt: Date.now(),
+      };
+    }
     case "core.diagram.published":
       return isArtifactId(payload.id) ? {
         id: clientId(), sessionId: event.session_id, kind: "published_diagram", artifactId: payload.id,
@@ -2928,7 +2936,7 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
       return null;
     case "core.action": {
       const action = label(payload.action) || "action";
-      if (action === "task_finished" || action === "turn_finished") return null;
+      if (action === "task_finished" || action === "turn_finished" || action === "external_reply") return null;
       const status = label(payload.status) || label(payload.event) || "running";
       const statusText = humanizeToolStatus(status);
       const input =

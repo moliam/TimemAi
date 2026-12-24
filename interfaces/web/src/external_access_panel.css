@@ -1,0 +1,78 @@
+/* External access settings dialog: Host-owned projection, draft edited locally. */
+.external-access {
+  --ea-gap: 9px;
+  box-sizing: border-box; width: min(520px, calc(100vw - 28px)); max-height: calc(100dvh - 28px);
+  padding: 0; border: 1px solid var(--management-border); border-radius: 15px;
+  background: var(--management-panel); color: var(--management-text);
+  box-shadow: 0 24px 68px #0006; overflow: auto; font-size: 13px; line-height: 1.5;
+}
+.external-access::backdrop { background: #10191588; }
+.external-access :focus-visible { outline: 2px solid var(--management-accent); outline-offset: 2px; }
+.external-access-heading { display: grid; grid-template-columns: minmax(0, 1fr) 34px 34px; align-items: center; gap: 8px; padding: 15px 18px 12px; border-bottom: 1px solid var(--management-border); }
+.external-access-heading h2 { margin: 0; font-size: 16px; font-weight: 680; }
+.external-access-heading .icon-button { width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 1px solid transparent; border-radius: 8px; background: none; color: var(--management-muted); cursor: pointer; }
+.external-access-heading .icon-button:hover:not(:disabled) { background: var(--management-card-hover); color: var(--management-text); border-color: var(--management-border); }
+.external-access-heading .icon-button:disabled { opacity: .55; cursor: default; }
+.external-access-tabs { display: flex; gap: 2px; margin: 12px 18px 0; padding: 3px; border: 1px solid var(--management-border); border-radius: 9px; background: var(--management-panel-soft); }
+.external-access-tabs [role="tab"] { flex: 1; min-height: 30px; border: 1px solid transparent; border-radius: 7px; background: none; color: var(--management-muted); font: inherit; font-weight: 600; cursor: pointer; }
+.external-access-tabs [role="tab"][aria-selected="true"] { background: var(--management-card); color: var(--management-text); border-color: var(--management-border); }
+.external-access-tabs [role="tab"]:disabled { cursor: default; opacity: .6; }
+.external-access-panel { padding: 12px 18px 4px; }
+.external-access-fieldset { margin: 0; padding: 0; border: 0; min-width: 0; display: grid; gap: var(--ea-gap); }
+.external-access-fieldset:disabled { opacity: .75; }
+.external-access-fieldset > legend { padding: 0; margin-bottom: 2px; font-size: 12px; font-weight: 650; color: var(--management-muted); }
+.external-access-hint, .external-access-warning, .external-access-status, .external-access-loading, .external-access-error, .external-access-notice { margin: 0; font-size: 12px; color: var(--management-muted); }
+.external-access-error { padding: 9px 12px; border-radius: 8px; margin: 10px 18px 0; color: var(--danger-text, #d57d76); background: var(--management-panel-soft); }
+.external-access-notice { padding: 9px 12px; border-radius: 8px; margin: 10px 18px 0; color: var(--management-accent); background: var(--management-accent-surface); }
+.external-access-warning { color: var(--danger-text, #d57d76); }
+.external-access-status { display: inline-flex; align-items: center; gap: 7px; justify-self: start; padding: 5px 10px; border-radius: 999px; background: var(--management-panel-soft); color: var(--management-text); font-weight: 600; }
+.external-access-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--management-muted); }
+.external-access-dot.listening { background: #2fb37a; }
+.external-access-dot.saved { background: #d7a13b; }
+.external-access-option { display: flex; align-items: flex-start; gap: 10px; padding: 9px 11px; border: 1px solid var(--management-border); border-radius: 9px; background: var(--management-panel-soft); cursor: pointer; }
+.external-access-option:has(input:checked) { border-color: var(--management-accent-border); background: var(--management-accent-surface); }
+.external-access-option:has(input:focus-visible) { outline: 2px solid var(--management-accent); outline-offset: -2px; }
+.external-access-option:has(input:disabled) { cursor: default; opacity: .65; }
+.external-access-option input { margin: 3px 0 0; width: 14px; height: 14px; flex: none; accent-color: var(--management-accent); }
+.external-access-option > span { display: grid; gap: 2px; min-width: 0; }
+.external-access-option small { color: var(--management-muted); font-size: 11.5px; }
+.external-access-profile-name { font-weight: 600; overflow-wrap: anywhere; }
+.external-access-ready { color: #2fb37a; }
+.external-access-not-ready { color: #d7a13b; }
+.external-access-loading { padding: 24px 18px; text-align: center; }
+.external-access-actions { position: sticky; bottom: 0; display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 12px; padding: 12px 18px; border-top: 1px solid var(--management-border); background: var(--management-panel); }
+.external-access-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 34px; padding: 5px 14px; border: 1px solid var(--management-border); border-radius: 7px; background: var(--management-card); color: var(--management-text); font: inherit; font-weight: 600; cursor: pointer; }
+.external-access-actions button.primary { border-color: var(--management-accent-border); background: var(--management-accent-surface); }
+.external-access-actions button:hover:not(:disabled) { border-color: var(--management-accent); background: var(--management-card-hover); }
+.external-access-actions button.primary:hover:not(:disabled) { background: var(--management-accent-surface-hover); }
+.external-access-actions button:disabled { opacity: .55; cursor: default; }
+.external-access .spin { animation: ea-spin 1s linear infinite; }
+@keyframes ea-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .external-access .spin { animation: none; } }
+/* Inline discard confirmation: a second modal over a modal is not allowed; keep it in-flow. */
+.external-access-confirm { position: absolute; inset: auto 0 0 0; display: grid; gap: 10px; padding: 14px 18px; border-top: 1px solid var(--management-border); background: var(--management-panel); box-shadow: 0 -10px 30px #0004; }
+.external-access-confirm p { margin: 0; display: grid; gap: 3px; font-size: 12px; color: var(--management-muted); }
+.external-access-confirm strong { font-size: 13px; color: var(--management-text); }
+.external-access-confirm > div { display: flex; justify-content: flex-end; gap: 8px; }
+.external-access-confirm button { min-height: 32px; padding: 4px 12px; border: 1px solid var(--management-border); border-radius: 7px; background: var(--management-card); color: var(--management-text); font: inherit; font-weight: 600; cursor: pointer; }
+.external-access-confirm button.primary { border-color: var(--management-accent-border); background: var(--management-accent-surface); }
+.external-access-confirm button:hover { border-color: var(--management-accent); background: var(--management-card-hover); }
+@media (max-width: 480px) {
+  .external-access-heading, .external-access-panel, .external-access-actions { padding-inline: 14px; }
+  .external-access-tabs, .external-access-error, .external-access-notice { margin-inline: 14px; }
+}
+/* Feishu three paths: discovered bots, App ID probe, ask the Agent. */
+.external-access-appid-row { display: flex; gap: 8px; align-items: stretch; }
+.external-access-appid-row input { flex: 1; min-width: 0; }
+.external-access-appid .external-access-hint { margin-bottom: 2px; }
+.external-access-probe, .external-access-ask-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex: none; min-height: 32px; padding: 5px 12px; border: 1px solid var(--management-accent-border); border-radius: 7px; background: var(--management-accent-surface); color: var(--management-text); font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.external-access-probe:hover:not(:disabled), .external-access-ask-button:hover:not(:disabled) { background: var(--management-accent-surface-hover); border-color: var(--management-accent); }
+.external-access-probe:disabled, .external-access-ask-button:disabled { opacity: .55; cursor: default; }
+.external-access-ask { display: grid; gap: 6px; padding: 10px 11px; border: 1px dashed var(--management-border); border-radius: 9px; justify-items: start; }
+.external-access-ask .external-access-hint { margin: 0; }
+@media (max-width: 480px) { .external-access-appid-row { flex-direction: column; } .external-access-probe { width: 100%; } }
+
+.external-access-connection { display: grid; gap: 8px; min-width: 0; padding: 12px; border: 1px solid var(--management-border); border-radius: 9px; font-size: 12px; overflow-wrap: anywhere; }
+.external-access-connection h3, .external-access-connection p, .external-access-connection pre { margin: 0; }
+.external-access-connection pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.external-access-connection > button { justify-self: start; }

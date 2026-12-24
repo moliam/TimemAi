@@ -126,12 +126,14 @@ def violations(root: Path) -> list[str]:
     endpoint_files = (
         "resources/capabilities/tools/endpoint.yaml",
         "resources/capabilities/tools/endpoint.rs",
-        "resources/capabilities/skills/self-modify/SKILL.md",
+        "resources/capabilities/skills/timem-aboutme/SKILL.md",
+        "resources/capabilities/skills/timem-aboutme/cli.rs",
+        "core/agent/src/skill_cli.rs",
     )
     if any((root / path).is_file() for path in endpoint_files):
         for path in endpoint_files:
             if not (root / path).is_file():
-                errors.append(f"self-modify capability contract is incomplete: {path}")
+                errors.append(f"timem-aboutme capability contract is incomplete: {path}")
 
     architecture_contract = text(root, "docs/semantic-project-layout.md")
     for marker in ARCHITECTURE_CONTRACT_MARKERS:

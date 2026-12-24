@@ -24,6 +24,8 @@ pub struct StoredSession {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user_system_prompt: String,
+    #[serde(default, skip_serializing_if = "ExternalAccessSettings::is_default")]
+    pub external_access: ExternalAccessSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_endpoint_id: Option<String>,
     /// Ordered failover chain of model endpoint ids. The first entry is the
@@ -76,6 +78,20 @@ pub struct StoredSession {
     /// preserving the pre-selection loading behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_instruction_selected_files: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ExternalAccessSettings {
+    pub general_enabled: Option<bool>,
+    pub feishu_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_app_id: Option<String>,
+}
+
+impl ExternalAccessSettings {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1942,6 +1958,7 @@ pub fn new_stored_session(
     let now = now_ms();
     StoredSession {
         user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,

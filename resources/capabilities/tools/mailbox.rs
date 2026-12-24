@@ -158,9 +158,8 @@ fn execute_send(
         Some(reply) => reply,
         None => {
             return failed(
-                "The mail was not sent: the mailbox runtime is unavailable right now \
-             (detail: mailbox_runtime_unavailable). Retry; if it keeps happening, tell \
-             the user.",
+                "The Host did not confirm this send (detail: mailbox_runtime_unavailable). \
+             Delivery is unknown; check your sent mail before retrying.",
             )
         }
     };
@@ -192,6 +191,19 @@ fn execute_send(
     } else {
         format!("Mail sent to {target} (mail id {mail_id})")
     };
+    if group && (!reply.failed_recipients.is_empty() || reply.unresolved_team_members > 0) {
+        return ActionExecution::Completed(ActionOutcome::completed(format!(
+            "Mail partially sent (mail id {mail_id}): {} recipient(s) accepted for delivery; failed addresses: {}; team members whose mailbox could not be opened: {}. Do not resend to recipients already accepted.",
+            reply.accepted_count.unwrap_or_default(),
+            if reply.failed_recipients.is_empty() { "none".to_string() } else { reply.failed_recipients.join(", ") },
+            reply.unresolved_team_members,
+        )));
+    }
+    if group && reply.initially_read {
+        return ActionExecution::Completed(ActionOutcome::completed(format!(
+            "{head}: at least one recipient accepted the hand-off; this does not confirm delivery to every recipient. Reply with action `reply` and this mail id to answer the thread."
+        )));
+    }
     if reply.initially_read {
         return ActionExecution::Completed(ActionOutcome::completed(format!(
             "{head} and already consumed by receiver."
@@ -203,9 +215,9 @@ fn execute_send(
         format!("you will be notified if it is not read within {resp_timeout}s")
     };
     let wake_note = if group && wakeup == "mention" {
-        " Silent delivery: members mentioned in the body (@id or @all) are woken now; the others see it on their next request."
+        " Silent delivery: wake-up requested for members mentioned in the body (@id or @all); other members are not woken."
     } else if group {
-        " Every recipient is woken now."
+        " Wake-up requested for every recipient; queued recipients may be reached later."
     } else {
         ""
     };
@@ -246,7 +258,11 @@ fn bare_mailbox_id(value: &str) -> String {
 fn mail_participants(core: &AgentCore, mail_id: &str) -> Option<Vec<String>> {
     let rows = load_mail_rows(core, Some(mail_id), Some(1));
     let row = rows.into_iter().next()?;
-    let mut participants = vec![row.peer];
+    let mut participants = if row.direction == "in" {
+        vec![row.peer.clone()]
+    } else {
+        Vec::new()
+    };
     let body = std::fs::read(
         core.memory_file()
             .parent()?
@@ -263,6 +279,9 @@ fn mail_participants(core: &AgentCore, mail_id: &str) -> Option<Vec<String>> {
             .filter_map(serde_json::Value::as_str)
             .map(str::to_string),
     );
+    if participants.is_empty() {
+        participants.push(row.peer);
+    }
     Some(dedupe_nonempty(participants))
 }
 

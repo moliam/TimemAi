@@ -191,6 +191,10 @@ payload:
 
 Host UIs may render this as a Thought / Action panel, timeline item, log row, or
 ignore it. They should not reparse model text to recover this information.
+`action == "external_reply"` rows carry the reply body and request key; the
+Host does not broadcast them to the WebUI and the Web view model drops them,
+because the sanitized `core.external.reply.recorded` notice below represents
+the same fact without the private content.
 
 ### `core.user.*.request`
 
@@ -224,6 +228,54 @@ payload:
 `safe_default` is core-owned policy. Hosts own the interaction style and may use
 menus, buttons, touch UI, timeouts, or default callbacks. If a host does not
 implement a decision UI, it should apply the safe default.
+
+### `core.choice`
+
+A non-blocking question from a primary worker in an active Turn. This topic has
+worker scope, state `Running`, and payload `{choice_id, question, options,
+timeout_secs, placement}`. It has no `expects_reply` and must not use
+`topic_reply`. Web receives authoritative `choice_updated` events (with a
+`choice` projection) and restores cards from the snapshot `choices` array.
+The `choice_confirm` command names the Agent and card and supplies exactly one
+of `option_index` (zero-based) and `custom_text`. The accepted answer enters
+normal user input admission; a timeout enters system input admission.
+
+The `choice` projection (in `choice_updated` events and the snapshot `choices`
+array) carries `{id, session_id, turn_id, question, options, placement,
+deadline_ms, state, answer?}`. `state` is one of `pending | answered |
+timed_out | cancelled`. `answer` is present once the user has confirmed and is
+exactly one of `{option_index, custom_text}` (the other is null) — it records
+what the user picked, not the model-visible text. Clients render the chosen
+option on an `answered` card from `answer`, never by reconstructing it from
+event order or streamed text.
+
+- `answered` + `answer`: the answer was accepted and delivered into the Turn.
+- `cancelled` + `answer`: the user confirmed, but the answer could not be
+  delivered (for example the Turn ended or admission was unavailable before the
+  confirm arrived). UIs must show it as answered-but-not-delivered, not as a
+  plain cancellation.
+- `cancelled` / `timed_out` without `answer`: no user confirmation was applied.
+
+### `core.external.reply.recorded`
+
+Host-emitted notice (not a Core topic): the WebUI-facing fact that an
+`external_reply` for this Turn was successfully registered by the Host. The
+private `core.external.reply` topic (payload `{request_id, reply, final}`) is
+never broadcast. The payload is exactly:
+
+```text
+payload:
+  channel: "feishu" | "http"   # which external surface the reply goes to
+  phase: "progress" | "final"   # whether the reply closed the request
+```
+
+It carries neither the request key nor the reply body, is appended to the Turn
+timeline (so snapshot replay restores it), and is emitted only when the Host
+reply status is `recorded`. Registration is not delivery: the notice must not
+claim the external side has received the reply. Failed, closed, unknown or
+invalid replies emit no notice. UIs render it as a system notice row in the
+same visual language as other system notices (mark + readable title), outside
+the tool fold.
 
 ## Binding rule
 

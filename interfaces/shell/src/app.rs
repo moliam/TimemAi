@@ -688,6 +688,7 @@ fn new_shell_session(
     let session_id = "shell_default".to_string();
     StoredSession {
         user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,

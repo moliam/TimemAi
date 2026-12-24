@@ -31,26 +31,14 @@ pub(crate) fn execute_action(
             return Err("cancelled".into());
         }
         let (direction, _reason) = parse(action)?;
-        let before = core.reasoning_adjust();
-        let (outcome, level) = core
+        let outcome = core
             .adjust_reasoning(direction)
             .map_err(|reason| reason.to_owned())?;
-        if let Some(level) = level {
-            // The stored session selection is the authority the picker shows
-            // and the next request uses. If the Host cannot store it, the
-            // step is rolled back and reported as failed rather than leaving
-            // a pending offset the Host never learned about.
-            if let Err(error) = runtime.apply_reasoning_level(&level) {
-                core.restore_reasoning_adjust(before);
-                return Err(error);
-            }
-            core.reasoning_level_stored(&level);
-        }
         Ok(json!({ "status": outcome.status_text() }))
     };
     ActionExecution::Completed(match run() {
         Ok(report) => ActionOutcome::completed(format!(
-            "Action result: reason_effort\n{report}\nThe change applies to your next request in this turn."
+            "Action result: reason_effort\n{report}\nChanges apply only to subsequent requests in this turn, not to the default."
         )),
         Err(_) if runtime.should_cancel() => ActionOutcome::cancelled(
             "Action result: reason_effort\nstatus: cancelled".to_owned(),

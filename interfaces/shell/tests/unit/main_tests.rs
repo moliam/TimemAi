@@ -168,6 +168,7 @@ fn projection_token(turn_id: &str, epoch: u64) -> TurnToken {
 
 fn active_projection(token: TurnToken, stop_requested: bool) -> TurnProjection {
     TurnProjection::Active(ActiveTurnProjection {
+        reasoning: None,
         token,
         stop_requested,
         input_admission: TurnInputAdmission::Open,
@@ -2347,6 +2348,7 @@ fn shell_session_resume_uses_shared_store_and_notice_format() {
     };
     let stored = StoredSession {
         user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
@@ -2438,6 +2440,7 @@ fn shell_start_recovers_valid_session_from_partially_corrupt_index() {
     };
     let stored = StoredSession {
         user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
@@ -2518,6 +2521,7 @@ fn shell_resume_uses_stored_session_cwd_for_core_prompt_context() {
     store
         .upsert_session(&StoredSession {
             user_system_prompt: String::new(),
+            external_access: Default::default(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
             reasoning_effort_override: None,
@@ -2597,6 +2601,7 @@ fn shell_resume_prefers_non_empty_launch_env_then_cli_over_stored_session_env() 
     ]);
     let session = StoredSession {
         user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
@@ -2675,6 +2680,7 @@ fn shell_resume_ignores_empty_launch_env_values_instead_of_clearing_cache() {
     let workspace = std::env::current_dir().unwrap();
     let session = StoredSession {
         user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
@@ -2855,6 +2861,7 @@ fn shell_can_resume_web_style_session_history() {
     store
         .upsert_session(&StoredSession {
             user_system_prompt: String::new(),
+            external_access: Default::default(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
             reasoning_effort_override: None,

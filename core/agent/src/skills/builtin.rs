@@ -5,26 +5,42 @@ use timem_ui_contract::skills::SkillEntry;
 
 pub(super) const ROOT: &str = "timem://skills";
 pub(super) const DIAGRAM: &str = "timem://skills/timem_diagram/SKILL.md";
-pub(super) const SELF_MODIFY: &str = "timem://skills/self-modify/SKILL.md";
-/// The guide shipped as `make-ep` before it was renamed. Saved selections keep
-/// working; only the current URI is listed and toggled.
-pub(super) const SELF_MODIFY_LEGACY: &str = "timem://skills/make-ep/SKILL.md";
-pub(super) const URIS: &[&str] = &[DIAGRAM, SELF_MODIFY];
-pub(super) const REFERENCES: &[&str] = &[DIAGRAM, SELF_MODIFY, SELF_MODIFY_LEGACY];
+pub(super) const TIMEM_ABOUTME: &str = "timem://skills/timem-aboutme/SKILL.md";
+/// The guide shipped as `self-modify` (and earlier `make-ep`) before it was
+/// renamed. Saved selections keep working; only the current URI is listed and
+/// toggled.
+pub(super) const SELF_MODIFY_LEGACY: &str = "timem://skills/self-modify/SKILL.md";
+pub(super) const MAKE_EP_LEGACY: &str = "timem://skills/make-ep/SKILL.md";
+/// Former front-matter names: a saved selection is keyed by the name of its time.
+pub(super) const LEGACY_NAMES: &[&str] = &["self-modify", "make-ep"];
+pub(super) const URIS: &[&str] = &[DIAGRAM, TIMEM_ABOUTME];
+pub(super) const REFERENCES: &[&str] =
+    &[DIAGRAM, TIMEM_ABOUTME, SELF_MODIFY_LEGACY, MAKE_EP_LEGACY];
 pub(super) const TEXT: &str =
     include_str!("../../../../resources/capabilities/skills/timem_diagram/SKILL.md");
 
 pub(crate) fn builtin_document(path: &str, diagram: bool, endpoint: bool) -> Option<&'static str> {
     match path {
         DIAGRAM if diagram => Some(TEXT),
-        SELF_MODIFY | SELF_MODIFY_LEGACY if endpoint => Some(include_str!(
-            "../../../../resources/capabilities/skills/self-modify/SKILL.md"
+        TIMEM_ABOUTME | SELF_MODIFY_LEGACY | MAKE_EP_LEGACY if endpoint => Some(include_str!(
+            "../../../../resources/capabilities/skills/timem-aboutme/SKILL.md"
         )),
         _ => None,
     }
 }
 
 // A setting always pins the reviewed URI, never the path shown by an installer.
+/// True for a former URI of the timem-aboutme guide.
+/// The id a pre-rename release computed for this guide: it keyed the entry by
+/// the `self-modify` URI (and mapped `make-ep` onto it) before the rename.
+pub(super) fn former_aboutme_id() -> String {
+    document::identity(ROOT, SELF_MODIFY_LEGACY, SELF_MODIFY_LEGACY, "builtin-v1")
+}
+
+pub(super) fn is_legacy_aboutme(path: &str) -> bool {
+    path == SELF_MODIFY_LEGACY || path == MAKE_EP_LEGACY
+}
+
 pub(super) fn choice(uri: &str, id: String, enabled: bool) -> super::Choice {
     super::Choice {
         root: ROOT.into(),
@@ -57,8 +73,12 @@ pub(super) fn installed_path() -> Option<std::path::PathBuf> {
 
 pub(super) fn entry(uri: &str) -> SkillEntry {
     static ENTRIES: std::sync::OnceLock<Vec<SkillEntry>> = std::sync::OnceLock::new();
-    // A pre-rename selection pins the former URI; it names the same entry.
-    let uri = if uri == SELF_MODIFY_LEGACY { SELF_MODIFY } else { uri };
+    // A pre-rename selection pins a former URI; it names the same entry.
+    let uri = if is_legacy_aboutme(uri) {
+        TIMEM_ABOUTME
+    } else {
+        uri
+    };
     ENTRIES
         .get_or_init(|| {
             URIS.iter()

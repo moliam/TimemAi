@@ -1,0 +1,349 @@
+//! Compiled Skill entry. No filesystem, Host URL, credentials or target selector.
+use crate::{
+    endpoint::{self, Command, Draft},
+    skill_cli::Client,
+    ActionRuntime, AgentCore,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::{self, Read};
+
+pub(crate) const UNAVAILABLE: &str =
+    "timem_aboutme_unavailable: use an approved foreground command with timem-aboutme enabled";
+const INVALID: &str = "invalid_self_arguments: see timem self --help";
+const HELP: &str = "timem self — current Agent only, via the live foreground Skill channel
+  self get | skills | mcp | timers
+  self skill toggle <id> <on|off>          (ordinary Skills only; takes effect next Turn)
+  self timer get <id> | edit <id> (JSON patch from stdin)
+  self set reasoning_effort <level|default>
+  self set reasoning_auto_adjust <true|false>
+  self set max_input_tokens <positive integer|default>
+  self set max_rounds <1..10000|unlimited>
+  self endpoint list [offset] | get <id>
+  self endpoint validate|save [id revision]   (read shared endpoint JSON patch from stdin)
+Writes require one-time confirmation. Never replay a write after a lost reply.";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Request {
+    Current,
+    Skills,
+    ToggleSkill {
+        id: String,
+        enabled: bool,
+    },
+    Mcp,
+    Timers,
+    Timer {
+        id: String,
+    },
+    EditTimer {
+        id: String,
+        edit: TimerEdit,
+    },
+    Set {
+        key: String,
+        value: String,
+    },
+    List {
+        offset: usize,
+    },
+    Get {
+        id: String,
+    },
+    Draft {
+        target: Option<(String, String)>,
+        patch: Value,
+        save: bool,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimerEdit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_timeout_minutes: Option<u64>,
+}
+
+impl Request {
+    pub(crate) fn writes(&self) -> bool {
+        matches!(
+            self,
+            Self::Set { .. } | Self::EditTimer { .. } | Self::Draft { save: true, .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Change {
+    Reasoning(Option<String>),
+    Auto(bool),
+    Input(Option<u32>),
+    Rounds(String),
+}
+fn change(key: &str, value: &str) -> Result<Change, String> {
+    Ok(match (key, value) {
+        ("reasoning_effort", "default") => Change::Reasoning(None),
+        ("reasoning_effort", v)
+            if !v.is_empty()
+                && v.len() <= 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
+        {
+            Change::Reasoning(Some(v.into()))
+        }
+        ("reasoning_auto_adjust", v) => Change::Auto(v.parse().map_err(|_| INVALID)?),
+        ("max_input_tokens", "default") => Change::Input(None),
+        ("max_input_tokens", v) => Change::Input(Some(
+            v.parse::<u32>().ok().filter(|n| *n > 0).ok_or(INVALID)?,
+        )),
+        ("max_rounds", v)
+            if v == "unlimited" || v.parse::<u32>().is_ok_and(|n| (1..=10000).contains(&n)) =>
+        {
+            Change::Rounds(v.into())
+        }
+        _ => return Err(INVALID.into()),
+    })
+}
+
+fn read_patch<T: serde::de::DeserializeOwned>() -> Result<T, String> {
+    let mut raw = String::new();
+    io::stdin()
+        .lock()
+        .take(16385)
+        .read_to_string(&mut raw)
+        .map_err(|_| INVALID)?;
+    if raw.len() > 16384 {
+        return Err("self_patch_too_large".into());
+    }
+    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|_| "invalid_self_patch".into())
+}
+
+#[cfg(test)]
+pub(crate) fn parse(args: &[String]) -> Option<Request> {
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    parse_args(&args)
+}
+
+pub fn run(args: &[String]) -> Result<String, String> {
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if matches!(args.as_slice(), [] | ["help" | "-h" | "--help"]) {
+        return Ok(HELP.into());
+    }
+    let request = parse_args(&args).ok_or(INVALID)?;
+    Client::settings(request)
+}
+
+fn parse_args(args: &[&str]) -> Option<Request> {
+    Some(match args {
+        ["get"] => Request::Current,
+        ["skills"] => Request::Skills,
+        ["skill", "toggle", id, state @ ("on" | "off")] => Request::ToggleSkill {
+            id: (*id).into(),
+            enabled: *state == "on",
+        },
+        ["mcp"] => Request::Mcp,
+        ["timers"] => Request::Timers,
+        ["timer", "get", id] => Request::Timer { id: (*id).into() },
+        ["timer", "edit", id] => Request::EditTimer {
+            id: (*id).into(),
+            edit: read_patch().ok()?,
+        },
+        ["set", key, value] => {
+            change(key, value).ok()?;
+            Request::Set {
+                key: (*key).into(),
+                value: (*value).into(),
+            }
+        }
+        ["endpoint", "list"] => Request::List { offset: 0 },
+        ["endpoint", "list", offset] => Request::List {
+            offset: offset.parse().ok()?,
+        },
+        ["endpoint", "get", id] => Request::Get { id: (*id).into() },
+        ["endpoint", op @ ("validate" | "save"), rest @ ..] => {
+            let target = match rest {
+                [] => None,
+                [id, rev] => Some(((*id).into(), (*rev).into())),
+                _ => return None,
+            };
+            let patch = read_patch().ok()?;
+            Request::Draft {
+                target,
+                patch,
+                save: *op == "save",
+            }
+        }
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Scope {
+    session: String,
+    turn: String,
+    /// Bound library plus cwd, cloned at admission. Cloning is cheap and
+    /// scans nothing; the catalog is computed only when a `self skills` or
+    /// `self skill toggle` request actually runs.
+    skills_library: Option<(crate::skills::SkillLibrary, std::path::PathBuf)>,
+}
+impl Scope {
+    pub(crate) fn current(core: &AgentCore) -> Option<Self> {
+        if !core.endpoint_selected {
+            return None;
+        }
+        Some(Self {
+            session: core.current_session_id.clone()?,
+            turn: core.current_action_turn_id.clone()?,
+            skills_library: core.self_skill_library(),
+        })
+    }
+    /// The self view: Builtin directories removed, computed on demand.
+    fn skills_catalog(&self) -> Result<timem_ui_contract::skills::SkillCatalog, String> {
+        let (library, cwd) = self
+            .skills_library
+            .as_ref()
+            .ok_or("skill_library_unavailable")?;
+        library.self_catalog(cwd)
+    }
+    pub(crate) fn matches(&self, session: &str, turn: &str) -> bool {
+        self.session == session && self.turn == turn
+    }
+    pub(crate) fn execute(
+        &self,
+        request: Request,
+        runtime: &mut dyn ActionRuntime,
+    ) -> Result<Value, String> {
+        if runtime.should_cancel() {
+            return Err("cancelled".into());
+        }
+        let valid = |s: &str| !s.trim().is_empty() && s.len() <= 128;
+        match request {
+            Request::Current => runtime.endpoint_command(Command::Current),
+            Request::Skills => {
+                // Only the saved selection (a toggle saved this Turn applies
+                // from the next Turn). What this Turn loaded is not reported:
+                // by name it could not be told apart from a same-named builtin.
+                let catalog = self.skills_catalog()?;
+                Ok(json!({
+                    "catalog": catalog,
+                    "note": "builtin Skills are managed in system settings and are not listed; a saved toggle takes effect next Turn"
+                }))
+            }
+            Request::ToggleSkill { id, enabled } if valid(&id) => {
+                // Resolve against the self view: an id that is not an ordinary
+                // Skill of this Agent (including a builtin id) is refused
+                // here, never forwarded to the Host library.
+                let catalog = self.skills_catalog()?;
+                let entry = catalog
+                    .directories
+                    .iter()
+                    .flat_map(|directory| directory.entries.iter())
+                    .find(|entry| entry.id == id)
+                    .ok_or("skill_not_found")?;
+                if entry.enabled == enabled {
+                    return Err("skill_stale".into());
+                }
+                let message = format!(
+                    "仅修改当前 Agent 的 Skill 选择（不改共享默认值；内置 Skill 不在此列）\n{} ({}): {} → {}",
+                    entry.name, id,
+                    if enabled { "off" } else { "on" },
+                    if enabled { "on" } else { "off" }
+                );
+                endpoint::confirm(&self.session, &json!({"confirmation":message}), runtime)?;
+                runtime.endpoint_command(Command::ToggleSkill {
+                    id,
+                    enabled,
+                    // The cwd the preview was computed in travels with the
+                    // write so the Host can refuse a preview made elsewhere.
+                    expected: json!({
+                        "path": entry.path,
+                        "enabled": entry.enabled,
+                        "cwd": self.skills_library.as_ref().map(|(_, cwd)| cwd),
+                    }),
+                })
+            }
+            Request::Mcp => runtime.endpoint_command(Command::Mcp),
+            Request::Timers => runtime.endpoint_command(Command::Timers),
+            Request::Timer { id } if valid(&id) => runtime.endpoint_command(Command::Timer { id }),
+            Request::EditTimer { id, edit } if valid(&id) => {
+                let patch = json!(edit);
+                if patch == json!({}) || patch.to_string().len() > 16384 {
+                    return Err("invalid_timer_patch".into());
+                }
+                let expected = runtime.endpoint_command(Command::Timer { id })?;
+                if expected["allow_agent_edit"] != true {
+                    return Err("timer_agent_edit_forbidden".into());
+                }
+                let message = format!(
+                    "仅修改当前 Agent 的定时器 {} ({})\n变更：{}\n提供时间字段时替换整个日程。",
+                    expected["name"], expected["timer_id"], patch
+                );
+                endpoint::confirm(&self.session, &json!({"confirmation":message}), runtime)?;
+                runtime.endpoint_command(Command::EditTimer { expected, edit })
+            }
+            Request::Set { key, value } => {
+                let change = change(&key, &value)?;
+                let expected = runtime.endpoint_command(Command::Current)?;
+                if !matches!(change, Change::Rounds(_))
+                    && expected["endpoint_id"].as_str().is_none()
+                {
+                    return Err("session_model_endpoint_not_bound".into());
+                }
+                if let Change::Reasoning(Some(level)) = &change {
+                    if !expected["allowed_reasoning"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == level))
+                    {
+                        return Err("session_reasoning_effort_unsupported".into());
+                    }
+                }
+                let message = format!(
+                    "仅修改当前 Agent（不改共享默认值）\n当前接入点：{} · {}\n{}: {} → {}",
+                    expected["endpoint_id"], expected["model"], key, expected[&key], value
+                );
+                endpoint::confirm(&self.session, &json!({"confirmation":message}), runtime)?;
+                runtime.endpoint_command(Command::ApplyCurrent { expected, change })
+            }
+            Request::List { offset } => runtime.endpoint_command(Command::List { offset }),
+            Request::Get { id } if valid(&id) => runtime.endpoint_command(Command::Get { id }),
+            Request::Draft {
+                target,
+                patch,
+                save,
+            } if target
+                .as_ref()
+                .is_none_or(|(id, rev)| valid(id) && valid(rev))
+                && patch.as_object().is_some_and(|m| !m.is_empty())
+                && patch.to_string().len() <= 16384 =>
+            {
+                let draft = Draft { target, patch };
+                if save {
+                    endpoint::save(&self.session, draft, runtime)
+                } else {
+                    runtime.endpoint_command(Command::Validate(draft))
+                }
+            }
+            _ => Err(INVALID.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../core/agent/tests/unit/timem_aboutme_cli_tests.rs"]
+mod tests;

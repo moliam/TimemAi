@@ -118,6 +118,7 @@ mod tests {
 
     fn active(turn_id: &str, epoch: u64, stop_requested: bool) -> TurnProjection {
         TurnProjection::Active(ActiveTurnProjection {
+            reasoning: None,
             token: token(turn_id, epoch),
             stop_requested,
             input_admission: TurnInputAdmission::Open,

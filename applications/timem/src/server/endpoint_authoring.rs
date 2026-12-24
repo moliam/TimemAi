@@ -1,4 +1,4 @@
-//! Private, MEM-scoped adapter for the endpoint section of the selected self-modify skill. The browser
+//! Private, MEM-scoped adapter for the endpoint section of the selected timem-aboutme skill. The browser
 //! and this adapter commit through the same store and publish the same events.
 use super::*;
 use agent_core::endpoint::{Command, Draft};
@@ -226,6 +226,13 @@ pub(super) fn execute(state: &AppState, command: Command) -> Result<Value, Strin
             .ok_or("model_endpoint_not_found")
     };
     let draft = match command {
+        Command::Mcp
+        | Command::Timers
+        | Command::Timer { .. }
+        | Command::EditTimer { .. }
+        | Command::Current
+        | Command::ApplyCurrent { .. }
+        | Command::ToggleSkill { .. } => return Err("active_agent_required".into()),
         Command::List { offset } => {
             let page = endpoints.get(offset..).ok_or("invalid_offset")?;
             return Ok(
@@ -307,7 +314,7 @@ pub(super) fn dispatch(
             {
                 return Err("endpoint_session_unavailable".into());
             }
-            execute(&state, command)
+            execute_scoped(&state, &session, command)
         })();
         if reply.try_send(result).is_err() {
             eprintln!("[timem_web_warning] endpoint_requester_unavailable");
@@ -318,4 +325,226 @@ pub(super) fn dispatch(
     } else {
         run();
     }
+}
+
+// Never serialize the whole profile: it also contains network configuration.
+fn current(state: &AppState, session: &str) -> Result<Value, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?;
+    let runtime = &sessions.get(session).ok_or("session_not_found")?.runtime;
+    let id = runtime
+        .active_model_endpoint_id
+        .as_ref()
+        .or(runtime.model_endpoint_id.as_ref());
+    let config = &runtime.settings.config;
+    let revision = id
+        .map(|id| {
+            let mem = state.mem.lock().map_err(|_| "mem_state_poisoned")?;
+            revision(
+                mem.model_endpoints
+                    .iter()
+                    .find(|ep| ep.id == *id)
+                    .ok_or("model_endpoint_not_found")?,
+            )
+        })
+        .transpose()?;
+    Ok(json!({
+        "endpoint_id":id,"revision":revision,"model":config.model,
+        "reasoning_effort":config.openai_compatible.reasoning_effort,
+        "allowed_reasoning":supported_reasoning_levels(config),
+        "reasoning_override":id.and_then(|i|runtime.endpoint_reasoning_efforts.get(i)),
+        "reasoning_auto_adjust":id.map(|i|endpoint_reasoning_auto_adjust_enabled(&runtime.endpoint_reasoning_auto_adjust,i)),
+        "max_input_tokens":config.max_llm_input_tokens,
+        "input_override":id.and_then(|i|runtime.endpoint_max_input_tokens.get(i)),
+        "max_rounds":round_budget_value(runtime.settings.max_rounds),
+    }))
+}
+
+// Called under the same command barrier as endpoint edits. Never hold the
+// barrier while the user is deciding; reject a changed route or stale preview.
+pub(super) fn execute_scoped(
+    state: &AppState,
+    session: &str,
+    command: Command,
+) -> Result<Value, String> {
+    use agent_core::timem_aboutme_cli::Change;
+    let (expected, change) = match command {
+        Command::Current => return current(state, session),
+        Command::Mcp => {
+            let sessions = state
+                .sessions
+                .lock()
+                .map_err(|_| "session_store_poisoned")?;
+            let s = sessions.get(session).ok_or("session_not_found")?;
+            let mem = state.mem.lock().map_err(|_| "mem_state_poisoned")?;
+            let mut selected = Vec::new();
+            for id in &s.mcp_server_ids {
+                let config = mem.mcp_configs.iter().find(|c| &c.id == id);
+                let report = mem
+                    .mcp_reports
+                    .get(id)
+                    .filter(|r| config.is_some_and(|c| c.enabled && r.config.same_connection(c)));
+                selected.push(json!({"id":id,"name":config.map(|c|&c.name),"enabled":config.is_some_and(|c|c.enabled),
+                    "state":report.map(|r|&r.state),"connected_tools":report.filter(|r|r.state=="connected").map(|r|r.tools.len()).unwrap_or(0)}));
+            }
+            return Ok(
+                json!({"selected":selected,"pending_sync":s.applied_mcp_config_revision!=s.mcp_config_revision}),
+            );
+        }
+        Command::Timers | Command::Timer { .. } => {
+            let sessions = state
+                .sessions
+                .lock()
+                .map_err(|_| "session_store_poisoned")?;
+            let timers = &sessions.get(session).ok_or("session_not_found")?.timers;
+            if let Command::Timer { id } = command {
+                let timer = timers
+                    .iter()
+                    .find(|t| t.spec.timer_id == id)
+                    .ok_or("timer_not_found")?;
+                return Ok(json!(timer));
+            }
+            let rows = timers
+                .iter()
+                .map(|t| {
+                    let mut row = json!(t);
+                    row.as_object_mut().expect("timer object").remove("prompt");
+                    row
+                })
+                .collect::<Vec<_>>();
+            return Ok(json!({"timers":rows}));
+        }
+        Command::EditTimer { expected, mut edit } => {
+            let id = expected["timer_id"].as_str().ok_or("timer_not_found")?;
+            if edit.prompt.is_none() {
+                edit.prompt = expected["prompt"].as_str().map(str::to_owned);
+            }
+            if edit
+                .name
+                .as_ref()
+                .is_some_and(|v| v.trim().is_empty() || v.len() > 256)
+                || edit.interval_ms.is_some_and(|v| v > i64::MAX as u64)
+            {
+                return Err("invalid_timer_patch".into());
+            }
+            edit_session_timer(state, session, id, Some(&expected), edit)?;
+            return Ok(json!({"updated":true,"timer_id":id}));
+        }
+        Command::ApplyCurrent { expected, change } => (expected, change),
+        Command::ToggleSkill {
+            id,
+            enabled,
+            expected,
+        } => return toggle_skill(state, session, id, enabled, expected),
+        other => return execute(state, other),
+    };
+    if current(state, session)? != expected {
+        return Err("timem_aboutme_state_changed".into());
+    }
+    let session_id = session.to_string();
+    let event = if let Change::Rounds(rounds) = change {
+        let key = "TIMEM_MAX_ROUNDS".to_string();
+        let (value, runtime_profile) =
+            update_session_runtime_setting(state, session, &key, &rounds)?;
+        WireEvent::SessionRuntimeConfigUpdated {
+            session_id,
+            key,
+            value,
+            runtime_profile,
+        }
+    } else {
+        let id = expected["endpoint_id"]
+            .as_str()
+            .ok_or("session_model_endpoint_not_bound")?;
+        let runtime_profile = match change {
+            Change::Reasoning(level) => update_session_endpoint_reasoning_effort(
+                state,
+                session,
+                id,
+                level.as_deref().unwrap_or_default(),
+            ),
+            Change::Auto(enabled) => {
+                update_session_endpoint_reasoning_auto_adjust(state, session, id, enabled)
+            }
+            Change::Input(tokens) => {
+                update_session_endpoint_max_input_tokens(state, session, id, tokens)
+            }
+            Change::Rounds(_) => unreachable!(),
+        }?;
+        WireEvent::SessionRuntimeUpdated {
+            session_id,
+            runtime_profile,
+        }
+    };
+    publish_semantic(state, event);
+    current(state, session).map_err(|_| "timem_aboutme_saved_check_before_retry".into())
+}
+
+/// Self-path Skill toggle: the user approved a preview of one ordinary
+/// Skill; the Host re-reads the library and refuses when that entry moved
+/// (another client toggled it meanwhile), then runs the same authoritative
+/// `SkillAction::Toggle` the UI uses, so builtin ids fail closed with
+/// `skill_builtin_managed`. The change applies from the next Turn; the
+/// running prompt is not rebuilt here.
+fn toggle_skill(
+    state: &AppState,
+    session: &str,
+    id: String,
+    enabled: bool,
+    expected: Value,
+) -> Result<Value, String> {
+    let store = current_session_store(state)?;
+    let locations = SkillLocations::from_env();
+    let cwd_for = |id: &str| {
+        state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned".to_string())?
+            .get(id)
+            .map(|s| PathBuf::from(&s.current_dir))
+            .ok_or_else(|| "skill_target_invalid".to_string())
+    };
+    let cwd = cwd_for(session)?;
+    // The preview is only valid for the cwd it was computed in: the Host owns
+    // the session's cwd, so a preview from any other directory is stale.
+    let preview_cwd = expected["cwd"].as_str().ok_or("skill_stale")?;
+    if Path::new(preview_cwd) != cwd.as_path() {
+        return Err("skill_stale".into());
+    }
+    let library = store.skill_library(session, locations.clone())?;
+    let live = library.self_catalog(&cwd)?;
+    let entry = live
+        .directories
+        .iter()
+        .flat_map(|directory| directory.entries.iter())
+        .find(|entry| entry.id == id)
+        .ok_or("skill_stale")?;
+    // `cwd` was checked against the session above; the entry itself must
+    // still be the same file in the same state the user approved.
+    let mut approved = expected.clone();
+    if let Some(object) = approved.as_object_mut() {
+        object.remove("cwd");
+    }
+    let live_state = serde_json::json!({"path": entry.path, "enabled": entry.enabled});
+    if live_state != approved {
+        return Err("skill_stale".into());
+    }
+    let result = skills::execute(
+        &store,
+        locations,
+        session,
+        SkillAction::Toggle { id, enabled },
+        cwd_for,
+        |_| Err("skill_target_invalid".to_string()),
+        || Err("skill_target_invalid".to_string()),
+    )?;
+    publish_semantic(
+        state,
+        WireEvent::SkillsChanged {
+            session_id: session.to_string(),
+        },
+    );
+    Ok(json!({"result": result, "effective": "next_turn"}))
 }

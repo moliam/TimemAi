@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 775">
+<rect x="0" y="0" width="1100" height="775" rx="0" fill="#F6F8FC" stroke="none"/>
+<rect x="38" y="30" width="5" height="46" rx="2" fill="#2563B9" stroke="none"/>
+<text x="58" y="56" font-size="28" fill="#24354B" font-weight="700" text-anchor="start">TimemAi · 部署架构</text>
+<text x="59" y="78" font-size="14" fill="#52637A" font-weight="400" text-anchor="start">外部接入按 Agent 授权，内部协作通过邮件</text>
+<rect x="214" y="102" width="672" height="88" rx="12" fill="#FFFFFF" stroke="#C9D4E3"/>
+<text x="550" y="127" font-size="16" fill="#24354B" font-weight="700" text-anchor="middle">外部请求方</text>
+<rect x="240" y="140" width="298" height="34" rx="7" fill="#EEF2F8" stroke="none"/>
+<text x="389" y="163" font-size="16" fill="#24354B" font-weight="400" text-anchor="middle">飞书用户 / 机器人</text>
+<rect x="562" y="140" width="298" height="34" rx="7" fill="#EEF2F8" stroke="none"/>
+<text x="711" y="163" font-size="16" fill="#24354B" font-weight="400" text-anchor="middle">脚本 / API 客户端</text>
+<rect x="38" y="218" width="1024" height="523" rx="18" fill="#FFFFFF" stroke="#C9D4E3"/>
+<text x="60" y="246" font-size="16" fill="#24354B" font-weight="700" text-anchor="start">Timem Host · 本机</text>
+<rect x="214" y="252" width="672" height="94" rx="0" fill="#EFF5FF" stroke="none"/>
+<path d="M214 252 H221 M214 346 H221 M226 252 H233 M226 346 H233 M238 252 H245 M238 346 H245 M250 252 H257 M250 346 H257 M262 252 H269 M262 346 H269 M274 252 H281 M274 346 H281 M286 252 H293 M286 346 H293 M298 252 H305 M298 346 H305 M310 252 H317 M310 346 H317 M322 252 H329 M322 346 H329 M334 252 H341 M334 346 H341 M346 252 H353 M346 346 H353 M358 252 H365 M358 346 H365 M370 252 H377 M370 346 H377 M382 252 H389 M382 346 H389 M394 252 H401 M394 346 H401 M406 252 H413 M406 346 H413 M418 252 H425 M418 346 H425 M430 252 H437 M430 346 H437 M442 252 H449 M442 346 H449 M454 252 H461 M454 346 H461 M466 252 H473 M466 346 H473 M478 252 H485 M478 346 H485 M490 252 H497 M490 346 H497 M502 252 H509 M502 346 H509 M514 252 H521 M514 346 H521 M526 252 H533 M526 346 H533 M538 252 H545 M538 346 H545 M550 252 H557 M550 346 H557 M562 252 H569 M562 346 H569 M574 252 H581 M574 346 H581 M586 252 H593 M586 346 H593 M598 252 H605 M598 346 H605 M610 252 H617 M610 346 H617 M622 252 H629 M622 346 H629 M634 252 H641 M634 346 H641 M646 252 H653 M646 346 H653 M658 252 H665 M658 346 H665 M670 252 H677 M670 346 H677 M682 252 H689 M682 346 H689 M694 252 H701 M694 346 H701 M706 252 H713 M706 346 H713 M718 252 H725 M718 346 H725 M730 252 H737 M730 346 H737 M742 252 H749 M742 346 H749 M754 252 H761 M754 346 H761 M766 252 H773 M766 346 H773 M778 252 H785 M778 346 H785 M790 252 H797 M790 346 H797 M802 252 H809 M802 346 H809 M814 252 H821 M814 346 H821 M826 252 H833 M826 346 H833 M838 252 H845 M838 346 H845 M850 252 H857 M850 346 H857 M862 252 H869 M862 346 H869 M874 252 H881 M874 346 H881 M214 252 V259 M886 252 V259 M214 264 V271 M886 264 V271 M214 276 V283 M886 276 V283 M214 288 V295 M886 288 V295 M214 300 V307 M886 300 V307 M214 312 V319 M886 312 V319 M214 324 V331 M886 324 V331 M214 336 V343 M886 336 V343" fill="none" stroke="#2563B9" stroke-width="2"/>
+<text x="550" y="279" font-size="18" fill="#2563B9" font-weight="700" text-anchor="middle">外部接入授权边界</text>
+<rect x="240" y="292" width="298" height="36" rx="7" fill="#FFFFFF" stroke="#D1E1F6"/>
+<text x="389" y="316" font-size="16" fill="#254975" font-weight="400" text-anchor="middle">飞书适配 · 独立授权</text>
+<rect x="562" y="292" width="298" height="36" rx="7" fill="#FFFFFF" stroke="#D1E1F6"/>
+<text x="711" y="316" font-size="16" fill="#254975" font-weight="400" text-anchor="middle">通用 Agent API · 独立授权</text>
+<path d="M550 195 V247 M545 202 L550 195 L555 202 M545 240 L550 247 L555 240" fill="none" stroke="#2563B9" stroke-width="2"/>
+<text x="568" y="226" font-size="14" fill="#2563B9" font-weight="400" text-anchor="start">外部请求与对应回复</text>
+<path d="M550 351 V399 M545 358 L550 351 L555 358 M545 392 L550 399 L555 392" fill="none" stroke="#2563B9" stroke-width="2"/>
+<text x="568" y="380" font-size="14" fill="#2563B9" font-weight="400" text-anchor="start">按授权路由到指定 Agent</text>
+<rect x="61" y="404" width="978" height="283" rx="16" fill="#F0F9F6" stroke="#BCD7D1"/>
+<text x="82" y="436" font-size="19" fill="#19574F" font-weight="700" text-anchor="start">Agent 运行区</text>
+<rect x="82" y="456" width="362" height="207" rx="13" fill="#FFFFFF" stroke="#BCD7D1"/>
+<rect x="656" y="456" width="362" height="207" rx="13" fill="#FFFFFF" stroke="#BCD7D1"/>
+<text x="102" y="487" font-size="18" fill="#19574F" font-weight="700" text-anchor="start">独立 Agent</text>
+<rect x="102" y="503" width="322" height="33" rx="7" fill="#E3F2EE" stroke="none"/>
+<text x="116" y="525" font-size="16" fill="#19574F" font-weight="700" text-anchor="start">Agent Core</text>
+<text x="116" y="562" font-size="15" fill="#385B57" font-weight="400" text-anchor="start">Skills / MCP · Agent 的手脚</text>
+<text x="116" y="594" font-size="15" fill="#385B57" font-weight="400" text-anchor="start">本地记忆 · 模型接入点配置</text>
+<text x="116" y="626" font-size="15" fill="#385B57" font-weight="400" text-anchor="start">邮箱 · 定时器</text>
+<text x="676" y="487" font-size="18" fill="#19574F" font-weight="700" text-anchor="start">Agent 团队</text>
+<text x="676" y="510" font-size="14" fill="#385B57" font-weight="400" text-anchor="start">各成员保有自己的状态</text>
+<rect x="676" y="559" width="101" height="35" rx="7" fill="#E3F2EE" stroke="none"/>
+<text x="726" y="582" font-size="15" fill="#19574F" font-weight="400" text-anchor="middle">Agent A</text>
+<rect x="895" y="529" width="101" height="35" rx="7" fill="#E3F2EE" stroke="none"/>
+<text x="945" y="552" font-size="15" fill="#19574F" font-weight="400" text-anchor="middle">Agent B</text>
+<rect x="895" y="601" width="101" height="35" rx="7" fill="#E3F2EE" stroke="none"/>
+<text x="945" y="624" font-size="15" fill="#19574F" font-weight="400" text-anchor="middle">Agent C</text>
+<path d="M782 568 H814 V546 H889 M788 564 L782 568 L788 572 M883 542 L889 546 L883 550 M782 585 H814 V618 H889 M788 581 L782 585 L788 589 M883 614 L889 618 L883 622" fill="none" stroke="#137568" stroke-width="2"/>
+<text x="857" y="535" font-size="13" fill="#137568" font-weight="400" text-anchor="middle">邮件</text>
+<text x="857" y="607" font-size="13" fill="#137568" font-weight="400" text-anchor="middle">邮件</text>
+<path d="M450 561 H650 M458 556 L450 561 L458 566 M642 556 L650 561 L642 566" fill="none" stroke="#137568" stroke-width="2"/>
+<text x="550" y="545" font-size="14" fill="#137568" font-weight="400" text-anchor="middle">与团队成员互发邮件</text>
+<text x="61" y="719" font-size="14" fill="#52637A" font-weight="400" text-anchor="start">外部请求只到指定 Agent，不广播给团队；本地对话和请求结束后的输出不回送。</text>
+</svg>

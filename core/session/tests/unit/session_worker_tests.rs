@@ -103,6 +103,7 @@ fn manual_compact_marker_drains_into_flag_not_prompt_text() {
         additional_context: None,
         command_id: None,
         system_input: false,
+        external_request_id: None,
         queued_at: Instant::now(),
         manual_context_compress: false,
     });
@@ -112,6 +113,7 @@ fn manual_compact_marker_drains_into_flag_not_prompt_text() {
         additional_context: None,
         command_id: None,
         system_input: false,
+        external_request_id: None,
         queued_at: Instant::now(),
         manual_context_compress: true,
     });
@@ -135,6 +137,7 @@ fn manual_compact_marker_uses_short_dispatch_timeout() {
         additional_context: None,
         command_id: None,
         system_input: false,
+        external_request_id: None,
         queued_at: Instant::now() - Duration::from_secs(11),
         manual_context_compress: true,
     });
@@ -1375,6 +1378,437 @@ fn system_supplement_is_rendered_under_the_runtime_role() {
     drop(captured);
     worker.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn external_request_rides_the_supplement_shuttle_and_keeps_its_origin() {
+    // Worker-level: an external request accepted while the model is working
+    // reaches the next model request as a runtime observation that names its
+    // requester, never as a user question.
+    let dir = tmp_dir("external_request_shuttle");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let entered_first_call = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "external_request_shuttle", 1),
+        SystemSupplementCaptureModel {
+            prompts: Arc::clone(&prompts),
+            entered_first_call: Arc::clone(&entered_first_call),
+        },
+    );
+    let handle = worker.handle();
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+    handle
+        .run_turn("USER_TURN_BASE_SENTINEL", None)
+        .expect("worker should accept the user turn");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered_first_call.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "first model call never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let accepted = handle
+        .try_add_external_request_with_command_id_after(
+            "req_ext_1",
+            "EXTERNAL_SHUTTLE_SENTINEL",
+            Some("agent_req_ext_1".to_string()),
+            || Ok(()),
+        )
+        .expect("external request enqueue should not fail");
+    assert!(accepted, "an open mailbox accepts an external request");
+    // The same command id is deduplicated like any other Host command.
+    let duplicate = handle
+        .try_add_external_request_with_command_id_after(
+            "req_ext_1",
+            "EXTERNAL_SHUTTLE_SENTINEL",
+            Some("agent_req_ext_1".to_string()),
+            || Ok(()),
+        )
+        .expect("duplicate enqueue should not fail");
+    assert!(duplicate, "a duplicate is acknowledged, not queued twice");
+
+    loop {
+        if let CoreSessionWorkerEvent::TurnFinished { .. } = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("supplemented turn should finish")
+        {
+            break;
+        }
+    }
+    let captured = prompts.lock().unwrap();
+    assert!(
+        captured.len() >= 2,
+        "the request must reach a model request"
+    );
+    let second = &captured[1];
+    assert_eq!(
+        rendered_role_before(second, "EXTERNAL_SHUTTLE_SENTINEL"),
+        "runtime",
+        "an external request must never render as a user question"
+    );
+    assert!(
+        second.contains("EXTERNAL_REQUEST_WHILE_WORKING request_id=req_ext_1"),
+        "the requester's id must be stated as a plain field"
+    );
+    assert_eq!(
+        second.matches("EXTERNAL_SHUTTLE_SENTINEL").count(),
+        1,
+        "a deduplicated request is rendered once"
+    );
+    drop(captured);
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+
+    // UI-level: a handoff before consumption keeps the origin, and a closed
+    // mailbox refuses a new request instead of dropping it silently.
+    let (mut ui, mailbox, _flag) = manual_compact_ui("external_request_handoff");
+    mailbox.lock().unwrap().queue.push(QueuedSupplement {
+        images: Vec::new(),
+        text: "EXTERNAL_SHUTTLE_SENTINEL".to_string(),
+        additional_context: None,
+        command_id: Some("agent_req_ext_1".to_string()),
+        system_input: false,
+        external_request_id: Some("req_ext_1".to_string()),
+        queued_at: Instant::now(),
+        manual_context_compress: false,
+    });
+    // It shares the user-supplement dispatch deadline: an entry older than the
+    // threshold forces the next model dispatch.
+    // This fixture configures a 120s deadline; the production default is the
+    // agent_core constant. Either way the external request rides the same
+    // deadline as user supplements.
+    mailbox.lock().unwrap().queue[0].queued_at = Instant::now() - Duration::from_secs(121);
+    assert!(
+        ui.take_user_supplement_model_dispatch_timeout().is_some(),
+        "a stale external request must force the next dispatch"
+    );
+    let unconsumed = ui.close_supplements_for_host_handoff();
+    assert_eq!(unconsumed.len(), 1);
+    assert_eq!(
+        unconsumed[0].external_request_id.as_deref(),
+        Some("req_ext_1")
+    );
+    assert_eq!(unconsumed[0].command_id.as_deref(), Some("agent_req_ext_1"));
+    assert!(
+        !unconsumed[0].system_input,
+        "origin is carried by external_request_id, not by the system flag"
+    );
+    // After the handoff the shared `accepting` gate is closed; every entry
+    // point on the mailbox (including the external one) reports `Ok(false)`
+    // through that gate instead of dropping the request silently, so the Host
+    // can submit a fresh turn.
+    assert!(!mailbox.lock().unwrap().accepting);
+    assert!(ui.drain_user_supplements_with_context().is_empty());
+}
+
+#[test]
+fn scoped_external_request_turn_sees_keys_from_the_first_model_request() {
+    // Idle admission: the Host starts a runtime turn whose initial supplements
+    // carry the external requests. The first model request already sees the
+    // frames, so no second supplement is needed, and the turn's input is a
+    // runtime observation rather than a user question.
+    let dir = tmp_dir("external_request_scoped_turn");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "external_request_scoped_turn", 1),
+        ImmediateFinalPromptCaptureModel {
+            prompts: Arc::clone(&prompts),
+        },
+    );
+    let handle = worker.handle();
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+    handle
+        .run_external_request_turn(vec![
+            (
+                agent_core::UserSupplement::external("req_idle_1", "IDLE_BODY_ONE"),
+                Some("agent_req_idle_1".to_string()),
+            ),
+            (
+                agent_core::UserSupplement::external("req_idle_2", "IDLE_BODY_TWO"),
+                None,
+            ),
+        ])
+        .expect("scoped external turn should start");
+    loop {
+        if let CoreSessionWorkerEvent::TurnFinished { .. } = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scoped turn should finish")
+        {
+            break;
+        }
+    }
+    let captured = prompts.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        1,
+        "a single model request answers the whole turn"
+    );
+    let prompt = &captured[0];
+    assert!(prompt.contains(agent_core::EXTERNAL_REQUEST_TURN_INPUT));
+    assert_eq!(
+        rendered_role_before(prompt, agent_core::EXTERNAL_REQUEST_TURN_INPUT),
+        "runtime",
+        "the scoped turn input is a runtime observation, never a user question"
+    );
+    assert!(prompt.contains("EXTERNAL_REQUEST_WHILE_WORKING request_id=req_idle_1"));
+    assert!(prompt.contains("IDLE_BODY_ONE"));
+    assert!(prompt.contains("EXTERNAL_REQUEST_WHILE_WORKING request_id=req_idle_2"));
+    assert!(prompt.contains("IDLE_BODY_TWO"));
+    drop(captured);
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn external_reply_guidance_update_applies_at_the_next_request_boundary() {
+    let dir = tmp_dir("external_reply_guidance_boundary");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let entered_first_call = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "external_reply_guidance_boundary", 1),
+        SystemSupplementCaptureModel {
+            prompts: Arc::clone(&prompts),
+            entered_first_call: Arc::clone(&entered_first_call),
+        },
+    );
+    let handle = worker.handle();
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+    // Before any decision the guidance is absent from the first request.
+    handle
+        .run_turn("USER_TURN_BASE_SENTINEL", None)
+        .expect("worker should accept the user turn");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered_first_call.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "first model call never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Two coalesced updates: only the last one reaches the next request.
+    handle
+        .update_external_reply_guidance(agent_core::ExternalReplyGuidance {
+            external: false,
+            feishu: true,
+        })
+        .expect("guidance update should not fail");
+    handle
+        .update_external_reply_guidance(agent_core::ExternalReplyGuidance {
+            external: true,
+            feishu: true,
+        })
+        .expect("guidance update should not fail");
+    // The update never starts a turn by itself; a user supplement creates the
+    // next request boundary where it is applied.
+    handle
+        .try_add_user_supplement_with_command_id_after("USER_SUPPLEMENT_SENTINEL", None, || Ok(()))
+        .expect("supplement enqueue should not fail");
+    loop {
+        if let CoreSessionWorkerEvent::TurnFinished { .. } = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("turn should finish")
+        {
+            break;
+        }
+    }
+    let captured = prompts.lock().unwrap();
+    assert!(
+        captured.len() >= 2,
+        "the supplement must reach a model request"
+    );
+    assert!(
+        !captured[0].contains(agent_core::EXTERNAL_REPLY_GUIDANCE_HEADING),
+        "guidance is absent until the Host decides"
+    );
+    let second = &captured[1];
+    assert_eq!(
+        second
+            .matches(agent_core::EXTERNAL_REPLY_GUIDANCE_HEADING)
+            .count(),
+        1
+    );
+    assert!(second.contains(agent_core::EXTERNAL_REPLY_GUIDANCE));
+    assert!(second.contains(agent_core::EXTERNAL_REPLY_FEISHU_GUIDANCE));
+    // Runtime-only: nothing about the guidance reaches the public stream.
+    drop(captured);
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn external_reply_ui_fixture() -> (
+    WorkerTurnUi,
+    std::sync::mpsc::Receiver<CoreSessionWorkerEvent>,
+    std::sync::mpsc::Sender<TopicReply>,
+) {
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let ui = WorkerTurnUi {
+        event_tx,
+        session_id: "session_external_reply".to_string(),
+        context_id: "context_0".to_string(),
+        worker_id: "worker_0".to_string(),
+        supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
+            resident_work_refresh: None,
+            accepting: true,
+            queue: Vec::new(),
+        })),
+        command_ids: Arc::new(Mutex::new(CoreCommandIdTracker::default())),
+        cancel_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        manual_compact_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        reply_rx,
+        runtime: CoreSessionWorkerRuntime::new(),
+        current_turn_active: None,
+        phase: Some("turn".to_string()),
+        accept_supplements: true,
+        user_supplement_model_dispatch_timeout: agent_core::USER_SUPPLEMENT_MODEL_DISPATCH_TIMEOUT,
+        supplement_dispatch_timeout: None,
+        continue_supplements_after_final_answer: true,
+        pending_bash_always_allow: false,
+        pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
+        interaction_profile: None,
+        pending_debug_reasoning: None,
+    };
+    (ui, event_rx, reply_tx)
+}
+
+#[test]
+fn external_reply_topic_reaches_the_host_scoped_and_the_matching_receipt_returns() {
+    let (mut ui, event_rx, reply_tx) = external_reply_ui_fixture();
+    let waiter_event = agent_core::external_reply_topic_event(
+        "session_external_reply",
+        "req_ext_9",
+        "the answer",
+        true,
+    );
+    let waiter = std::thread::spawn(move || {
+        use agent_core::TurnUi as _;
+        ui.request_external_reply(&waiter_event)
+    });
+    let CoreSessionWorkerEvent::Topics(events) = event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("external reply topic")
+    else {
+        panic!("expected topic event");
+    };
+    let event = events.into_iter().next().unwrap();
+    assert_eq!(event.topic.name, agent_core::CORE_TOPIC_EXTERNAL_REPLY);
+    assert_eq!(event.session_id, "session_external_reply");
+    assert_eq!(event.context_id.as_deref(), Some("context_0"));
+    assert_eq!(event.worker_id.as_deref(), Some("worker_0"));
+    assert_eq!(event.payload["request_id"], "req_ext_9");
+    assert_eq!(event.payload["reply"], "the answer");
+    assert_eq!(event.payload["final"], true);
+    // A reply for another request is ignored; only the matching key resolves.
+    reply_tx
+        .send(TopicReply::new(
+            "session_external_reply",
+            agent_core::CORE_TOPIC_EXTERNAL_REPLY,
+            HostDecision::Decline,
+            serde_json::json!({ "request_id": "req_other", "accepted": true, "status": "recorded" }),
+        ))
+        .unwrap();
+    reply_tx
+        .send(TopicReply::new(
+            "session_external_reply",
+            agent_core::CORE_TOPIC_EXTERNAL_REPLY,
+            HostDecision::Decline,
+            serde_json::json!({ "request_id": "req_ext_9", "accepted": true, "status": "recorded" }),
+        ))
+        .unwrap();
+    let receipt = waiter.join().unwrap().expect("receipt");
+    // The decision is not read: binding is expressed only by the payload.
+    assert!(receipt.accepted);
+    assert!(!receipt.closed, "closed is the Host's explicit word");
+    assert_eq!(receipt.status, "recorded");
+}
+
+#[test]
+fn choice_topic_reaches_the_host_scoped_without_waiting_for_a_pick() {
+    let (mut ui, event_rx, _reply_tx) = external_reply_ui_fixture();
+    let event = agent_core::choice_topic_event(
+        "unscoped",
+        "request_choice_7",
+        "Which database?",
+        &["PostgreSQL".to_string(), "SQLite".to_string()],
+        120,
+        "final",
+    );
+    // Non-blocking: the call returns as soon as the topic is queued, with no
+    // Host reply involved.
+    assert!(ui.post_choice(&event));
+    let CoreSessionWorkerEvent::Topics(events) = event_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("choice topic")
+    else {
+        panic!("expected topic event");
+    };
+    let event = events.into_iter().next().unwrap();
+    assert_eq!(event.topic.name, agent_core::CORE_TOPIC_CHOICE);
+    assert_eq!(event.session_id, "session_external_reply");
+    assert_eq!(event.context_id.as_deref(), Some("context_0"));
+    assert_eq!(event.worker_id.as_deref(), Some("worker_0"));
+    assert_eq!(event.payload["runtime_phase"], "turn");
+    assert_eq!(event.payload["choice_id"], "request_choice_7");
+    assert_eq!(event.payload["question"], "Which database?");
+    assert_eq!(
+        event.payload["options"],
+        serde_json::json!(["PostgreSQL", "SQLite"])
+    );
+    assert_eq!(event.payload["timeout_secs"], 120);
+    assert_eq!(event.payload["placement"], "final");
+    assert!(!event.expects_reply(), "the pick never answers this topic");
+}
+
+#[test]
+fn choice_post_reports_no_host_once_the_worker_channel_is_closed() {
+    let (mut ui, event_rx, _reply_tx) = external_reply_ui_fixture();
+    drop(event_rx);
+    let event = agent_core::choice_topic_event(
+        "s",
+        "c",
+        "Q?",
+        &["a".to_string(), "b".to_string()],
+        -1,
+        "working",
+    );
+    assert!(
+        !ui.post_choice(&event),
+        "a closed channel is not a posted question"
+    );
 }
 
 #[test]
@@ -6342,6 +6776,7 @@ fn manual_compact_at_finish_is_handed_off_without_waiting_for_user_input() {
                 additional_context: None,
                 command_id: None,
                 system_input: false,
+                external_request_id: None,
                 queued_at: Instant::now(),
                 manual_context_compress: true,
             });

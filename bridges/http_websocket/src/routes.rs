@@ -33,6 +33,9 @@ pub struct BrowserRouteHandlers<S> {
     pub upgrade_restart: MethodRouter<S>,
     /// Optional external Agent surface. The product host decides whether it
     /// is enabled; the Bridge only owns paths, methods and body bounds.
+    pub external_access: MethodRouter<S>,
+    /// Probe one Feishu bot App ID through the local lark-cli; changes nothing.
+    pub external_access_probe: MethodRouter<S>,
     pub agent_status: MethodRouter<S>,
     pub agent_submit: MethodRouter<S>,
     pub agent_result: MethodRouter<S>,
@@ -75,6 +78,16 @@ where
             handlers
                 .performance_trace
                 .layer(DefaultBodyLimit::max(max_performance_trace_bytes)),
+        )
+        .route(
+            "/api/external-access/:session_id",
+            handlers.external_access.layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/external-access/:session_id/feishu/probe",
+            handlers
+                .external_access_probe
+                .layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/agent/v1/sessions/:session_id/status",
@@ -135,6 +148,9 @@ mod tests {
             upgrade_check: post(|| async { "upgrade_check" }),
             upgrade_apply: post(|| async { "upgrade_apply" }),
             upgrade_restart: post(|| async { "upgrade_restart" }),
+            external_access: get(|| async { "external_access" })
+                .put(|| async { "external_access" }),
+            external_access_probe: post(|_: Bytes| async { "external_access_probe" }),
             agent_status: get(|| async { "agent_status" }),
             agent_submit: post(|_: Bytes| async { "agent_submit" }),
             agent_result: get(|| async { "agent_result" }),

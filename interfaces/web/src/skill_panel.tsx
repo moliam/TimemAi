@@ -20,7 +20,7 @@ const errors = new Map<string, StringKey>([
   ["skill_directory_invalid", "skills.badDirectory"], ["skill_directory_duplicate", "skills.duplicate"],
   ["skill_limit", "skills.limit"], ["skill_prompt_limit", "skills.promptLimit"],
   ["skill_sessions_restoring", "skills.restoring"], ["skill_target_limit", "skills.targetLimit"],
-  ["skill_stale", "skills.stale"], ["skill_target_invalid", "skills.targetInvalid"],
+  ["skill_builtin_managed", "skills.builtinManaged"], ["skill_stale", "skills.stale"], ["skill_target_invalid", "skills.targetInvalid"],
   ["skill_settings_read", "skills.settingsError"], ["skill_settings_write", "skills.settingsError"],
 ]);
 
@@ -162,6 +162,7 @@ function DirectoryGroup({ root, enabledNames, request, busy, filter, defaults, o
   const visible = onlyEnabled ? root.entries.filter(e => e.enabled) : root.entries;
   const items = visible.filter(e => !filter || `${e.name} ${e.description}`.toLowerCase().includes(filter));
   if ((filter || onlyEnabled) && !items.length) return null;
+  const systemManaged = !defaults && root.scope === "builtin";
   const toggle = (entry: SkillEntry) => {
     if (!entry.enabled && enabledNames.has(entry.name) && !window.confirm(t("skills.switchConfirm", { name: entry.name }))) return;
     request({ op: "toggle", id: entry.id, enabled: !entry.enabled });
@@ -191,8 +192,8 @@ function DirectoryGroup({ root, enabledNames, request, busy, filter, defaults, o
           disabled={busy} onClick={() => request({ op: "content", id: entry.id })}>
           <strong dir="auto">{entry.name}</strong><span dir="auto">{entry.description}</span>
         </button>
-        <button className="skill-switch session-toggle" type="button" role="switch" aria-checked={entry.enabled}
-          aria-label={t(defaults ? "skills.toggleDefault" : "skills.toggle", { name: entry.name })} disabled={busy} onClick={() => toggle(entry)}><span className="session-toggle-thumb" aria-hidden="true" /></button>
+        {systemManaged ? <span className="skill-managed" title={t("skills.builtinManaged")} aria-label={`${entry.name}: ${t(entry.enabled ? "skills.systemOn" : "skills.systemOff")}`}>{t(entry.enabled ? "skills.systemOn" : "skills.systemOff")}</span> : <button className="skill-switch session-toggle" type="button" role="switch" aria-checked={entry.enabled}
+          aria-label={t(defaults ? "skills.toggleDefault" : "skills.toggle", { name: entry.name })} disabled={busy} onClick={() => toggle(entry)}><span className="session-toggle-thumb" aria-hidden="true" /></button>}
       </div>)}
     </>}
   </section>;
@@ -368,6 +369,7 @@ function DefaultSkillHeading({ state, revision }: { state: ReturnType<typeof use
     return () => document.removeEventListener("keydown", escape, true);
   }, [review, closeReview]);
   const names = catalog?.enabledNames;
+  const userNames = catalog?.directories.filter(group => group.scope === "user").flatMap(group => group.entries.filter(entry => entry.enabled).map(entry => entry.name));
   const blocked = !!catalog?.inactive.length;
   return <>
     <header className="defaults-heading">
@@ -389,9 +391,9 @@ function DefaultSkillHeading({ state, revision }: { state: ReturnType<typeof use
       ? <p className="skill-error" role="alert">{t("skills.applyPartial", state.applied)}</p>
       : <p className="skill-report" role="status"><Check size={16} />{t("skills.applied", state.applied)}</p>)}
     {blocked && revision && <p className="skill-error" id="skill-apply-blocked" role="alert">{t("skills.applyBlocked")}</p>}
-    {review && !blocked && revision && names && <section id="skill-apply-review" aria-labelledby="skill-review-title" className="skill-review">
-      <strong id="skill-review-title">{t(names.size ? "skills.applyConfirm" : "skills.applyEmpty")}</strong>
-      {names.size > 0 && <ul tabIndex={0}>{Array.from(names, name => <li key={name} dir="auto">{name}</li>)}</ul>}
+    {review && !blocked && revision && userNames && <section id="skill-apply-review" aria-labelledby="skill-review-title" className="skill-review">
+      <strong id="skill-review-title">{t(userNames.length ? "skills.applyConfirm" : "skills.applyEmpty")}</strong>
+      {userNames.length > 0 && <ul tabIndex={0}>{userNames.map(name => <li key={name} dir="auto">{name}</li>)}</ul>}
       <p>{t("skills.applyScope")}</p>
       <footer>
         <button ref={cancel} type="button" onClick={closeReview}>{t("common.cancel")}</button>

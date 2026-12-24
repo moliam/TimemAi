@@ -3,6 +3,9 @@ import { ArtifactScope, PublishedArtifact } from "./published_artifact";
 import { confirmedDrawings, ConfirmedDiagrams, probeDiagram, renderProbe, SVG_REVIEW, SVG_RESULT, type DiagramReply } from "./svg_diagram";
 import { useThrottledValue } from "./use_throttled_value";
 import { DefaultSkillSettings, SkillButton, type SkillCommand, type SkillListener, type SkillTransport } from "./skill_panel";
+import { GlobeCheck } from "./globe_check_icon";
+import { ExternalAccessPanel } from "./external_access_panel";
+import { ChoiceCard, type ChoiceReply } from "./choice_card";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon } from "./tool_invocation";
 import { ToolBanner, ToolBannerDetails } from "./tool_banner";
@@ -190,6 +193,7 @@ import {
   WorkerRoleGroup,
   WorkerRoleLibrary,
   SessionGroup,
+  type Choice,
 } from "./protocol";
 import {
   applyWorkerRoleMutation,
@@ -721,6 +725,7 @@ function TimemApp() {
   const [sessionGroups, setSessionGroups] = useState<SessionGroup[]>([]);
   // One open row disclosure; membership still comes only from the Host.
   const [sessionMenu, setSessionMenu] = useState<{ id: string; page: "actions" | "teams" } | null>(null);
+  const [externalAccess, setExternalAccess] = useState<{ id: string; name: string } | null>(null);
   // Teams preview their newest members and fold the rest; the ids here are
   // fully expanded. Pure UI state, never persisted.
   const [expandedTeamIds, setExpandedTeamIds] = useState<Set<string>>(
@@ -759,6 +764,18 @@ function TimemApp() {
     Record<string, string[]>
   >({});
   const [decisions, setDecisions] = useState<Decision[]>([]);
+  const [choices, setChoices] = useState<Choice[]>([]);
+  const [pendingChoiceIds, setPendingChoiceIds] = useState<Set<string>>(new Set());
+  const pendingChoiceIdsRef = useRef<Set<string>>(new Set());
+  const choicesByTurn = useMemo(() => {
+    const map = new Map<string, Choice[]>();
+    for (const choice of choices) {
+      const key = sessionTurnKey(choice.session_id, choice.turn_id);
+      const list = map.get(key);
+      if (list) list.push(choice); else map.set(key, [choice]);
+    }
+    return map;
+  }, [choices]);
   const [connected, setConnected] = useState(false);
   const [snapshotReady, setSnapshotReady] = useState(false);
   const [runtimeEverConnected, setRuntimeEverConnected] = useState(false);
@@ -2028,6 +2045,9 @@ function TimemApp() {
     cancellingSessionTimeouts.current.clear();
     pendingAttachmentRemoveIdsRef.current.clear();
     pendingDecisionKeysRef.current.clear();
+    // A reconnect re-syncs every choice from the hello snapshot; stale local marks must go.
+    pendingChoiceIdsRef.current.clear();
+    setPendingChoiceIds(new Set());
     pendingRenameSessionIdsRef.current.clear();
     pendingDeleteSessionIdsRef.current.clear();
     pendingDeleteMessageKeysRef.current.clear();
@@ -2360,7 +2380,7 @@ function TimemApp() {
       }
       if (event.type === "default_skill_result" || event.type === "default_skills_changed") {
         // Older hosts omitted the scope because some sessions followed every edit.
-        if (event.type === "default_skill_result" || event.sessions_changed !== true) defaultSkillListener.current?.(event);
+        if (event.type === "default_skill_result" || (event.template_changed ?? event.sessions_changed !== true)) defaultSkillListener.current?.(event);
         if (event.type === "default_skills_changed" && event.sessions_changed !== false) skillListener.current?.(event);
         return;
       }
@@ -2404,6 +2424,9 @@ function TimemApp() {
         sentCommandsRef.current.delete(event.command_id);
         // Release only the matching command's click guard. ACKs never supply
         // a selection, share count or server configuration.
+        if (completed?.type === "choice_confirm" && event.status === "rejected") {
+          removePendingKey(pendingChoiceIdsRef, setPendingChoiceIds, completed.choice_id);
+        }
         if (completed?.type === "mcp_server_default_toggle") {
           removePendingKey(pendingMcpKeysRef, setPendingMcpKeys, `mcp-default:${completed.server_id}`);
         } else if (completed?.type === "mcp_session_share_group") {
@@ -2705,6 +2728,7 @@ function TimemApp() {
         // Browser commands are never restored or replayed across connections.
         clearAllPendingCommands();
         setDecisions(decisionsFromSessions(event.snapshot.sessions));
+        setChoices(boundChoices(event.snapshot.choices ?? []));
         applySnapshot(event.snapshot);
         setFavorites([]);
         setChatSearchResults([]);
@@ -2772,6 +2796,14 @@ function TimemApp() {
       }
       if (event.type === "session_restart_cwd_resolved") {
         setSessions((current) => upsertSession(current, event.session));
+        return;
+      }
+      if (event.type === "session_external_input_changed") {
+        setSessions((current) => current.map((session) =>
+          session.session_id === event.session_id
+            ? { ...session, accepts_external_input: event.accepts_external_input }
+            : session,
+        ));
         return;
       }
       if (event.type === "session_renamed") {
@@ -2885,6 +2917,7 @@ function TimemApp() {
         return;
       }
       if (event.type === "session_deleted") {
+        setChoices((current) => current.filter((choice) => choice.session_id !== event.session_id));
         removePendingKey(
           pendingDeleteSessionIdsRef,
           setPendingDeleteSessionIds,
@@ -3208,6 +3241,15 @@ function TimemApp() {
               : session,
           ),
         );
+        return;
+      }
+      if (event.type === "choice_updated") {
+        // The Host owns the lifecycle; a terminal projection also releases the pending mark.
+        setChoices((current) => boundChoices([...current.filter((item) => item.id !== event.choice.id), event.choice]));
+        if (event.choice.state !== "pending") {
+          pendingChoiceIdsRef.current.delete(event.choice.id);
+          setPendingChoiceIds((current) => { const next = new Set(current); next.delete(event.choice.id); return next; });
+        }
         return;
       }
       if (event.type === "turn_updated") {
@@ -4449,7 +4491,15 @@ function TimemApp() {
     activeSession?.runtime_profile?.active_model_endpoint_id ??
     activeSession?.runtime_profile?.model_endpoint_id ??
     null;
+  // Only a live request on this route and manual selection may override
+  // the header. The endpoint list always shows the saved preference.
+  const projection = activeSession?.turn_projection?.projection;
+  const liveReasoning = projection?.state === "active" ? projection.reasoning : undefined;
   const headerReasoningValue =
+    (liveReasoning && liveReasoning.endpoint_id === headerActiveEndpointId &&
+    liveReasoning.selection_revision === activeSession?.runtime_profile?.reasoning_selection_revision
+      ? liveReasoning.effort
+      : undefined) ??
     (headerActiveEndpointId
       ? activeSession?.runtime_profile?.endpoint_reasoning_efforts?.[
           headerActiveEndpointId
@@ -4461,8 +4511,7 @@ function TimemApp() {
     endpointCatalogModel(headerModelEndpoint, server?.model_catalog ?? [])
       ?.default_effort ?? "";
   // Per-endpoint switch; absent means on (default). Read from the Host's
-  // runtime profile only (never a local shadow), so a model-stored level and
-  // a user toggle land in the same place.
+  // runtime profile only (never a local shadow).
   const headerReasoningAutoAdjust =
     activeSession?.runtime_profile?.endpoint_reasoning_auto_adjust?.[
       headerActiveEndpointId ?? ""
@@ -4548,6 +4597,19 @@ function TimemApp() {
       !!activeSessionKey &&
       hasPendingToolgenForSession(pendingToolgenRequests, activeSessionKey),
     [activeSessionKey, pendingToolgenRequests],
+  );
+  const replyToChoice = useCallback(
+    (choice: Choice, reply: ChoiceReply) => {
+      if (runtimeLocked || pendingChoiceIdsRef.current.has(choice.id)) return;
+      pendingChoiceIdsRef.current.add(choice.id);
+      setPendingChoiceIds((current) => new Set(current).add(choice.id));
+      const sent = sendCommand({ type: "choice_confirm", session_id: choice.session_id, choice_id: choice.id, ...reply });
+      if (!sent) {
+        pendingChoiceIdsRef.current.delete(choice.id);
+        setPendingChoiceIds((current) => { const next = new Set(current); next.delete(choice.id); return next; });
+      }
+    },
+    [runtimeLocked, sendCommand],
   );
   const replyToDecision = useCallback(
     (
@@ -4670,6 +4732,8 @@ function TimemApp() {
                                         );
                                       const visuallyWorking =
                                         sessionVisuallyWorking(session);
+                                      const externalHint = session.accepts_external_input === true
+                                        ? t("externalAccess.inputHint") : undefined;
                                       const statusIcon = visuallyWorking ? (
                                         <span
                                           className="session-working-icon"
@@ -4723,7 +4787,7 @@ function TimemApp() {
                                                 session.session_id ||
                                               renamingSession
                                             }
-                                            className={`session-row ${session.session_id === activeSession?.session_id ? "active" : ""} ${visuallyWorking ? "working" : ""} ${unreadCompletedSessionIds.has(session.session_id) ? "has-unread-completion" : ""} ${renamingSession ? "renaming-session" : ""} ${renamingSessionId === session.session_id || runtimeLocked ? "controls-suppressed" : ""} ${sessionDeleteMode ? "delete-selecting" : ""} ${selectedDeleteSessionId === session.session_id ? "delete-selected" : ""} ${sessionMenu?.id === session.session_id ? "menu-open" : ""}`}
+                                            className={`session-row ${externalHint ? "accepts-external-input" : ""} ${session.session_id === activeSession?.session_id ? "active" : ""} ${visuallyWorking ? "working" : ""} ${unreadCompletedSessionIds.has(session.session_id) ? "has-unread-completion" : ""} ${renamingSession ? "renaming-session" : ""} ${renamingSessionId === session.session_id || runtimeLocked ? "controls-suppressed" : ""} ${sessionDeleteMode ? "delete-selecting" : ""} ${selectedDeleteSessionId === session.session_id ? "delete-selected" : ""} ${sessionMenu?.id === session.session_id ? "menu-open" : ""}`}
                                             aria-busy={
                                               renamingSession ||
                                               deletingSession ||
@@ -4782,6 +4846,7 @@ function TimemApp() {
                                                     ? t("sessions.locked")
                                                     : [
                                                         session.display_name,
+                                                        externalHint,
                                                         groupHint,
                                                         idHint,
                                                         groupName !== undefined && sessionEndpointName
@@ -4789,7 +4854,7 @@ function TimemApp() {
                                                           : null,
                                                       ].filter(Boolean).join("\n")
                                                 }
-                                                aria-description={groupHint}
+                                                aria-description={externalHint ? `${groupHint}. ${externalHint}` : groupHint}
                                                 aria-label={
                                                   runtimeLocked
                                                     ? t("sessions.lockedFor", { name: session.display_name })
@@ -4831,11 +4896,16 @@ function TimemApp() {
                                                   closeMobileSidebar();
                                                 }}
                                               >
-                                                {groupName === undefined ? statusIcon : (
+                                                {externalHint ? (
+                                                  <span className="session-member-icon session-external-icon" title={externalHint}>
+                                                    <GlobeCheck size={16} aria-hidden="true" />
+                                                  </span>
+                                                ) : groupName === undefined ? statusIcon : (
                                                   <span className="session-member-icon">
                                                     {statusIcon ?? <Bot size={14} aria-hidden="true" />}
                                                   </span>
                                                 )}
+                                                {externalHint && statusIcon}
                                                 <span className="session-identity">
                                                   <span
                                                     className="session-name"
@@ -4929,6 +4999,15 @@ function TimemApp() {
                                                           <Pencil size={12} aria-hidden="true" />
                                                           {t("sessions.renameAction")}
                                                         </button>
+                                                        {server?.supports_external_access && (
+                                                          <button type="button" className="session-team-option session-external-access-action" onClick={() => {
+                                                            setSessionMenu(null);
+                                                            setExternalAccess({ id: session.session_id, name: session.display_name });
+                                                          }}>
+                                                            <MessageSquareText size={12} aria-hidden="true" />
+                                                            {t("externalAccess.menu")}
+                                                          </button>
+                                                        )}
                                                       </div>
                                                     ) : (
                                                       <div className="session-team-menu" role="group" aria-label={t("sessions.moveToTeamMenu")}>
@@ -5831,6 +5910,28 @@ function TimemApp() {
                         );
                       }
                     }}
+                    includeReasoning={
+                      activeSession?.runtime_profile?.include_reasoning_in_context ?? false
+                    }
+                    includeReasoningOverridden={
+                      activeSession?.runtime_profile?.include_reasoning_in_context_overridden ??
+                      false
+                    }
+                    onIncludeReasoningChange={(enabled) => {
+                      if (!activeSession) return;
+                      const accepted = sendCommand({
+                        type: "session_include_reasoning_in_context_update",
+                        session_id: activeSession.session_id,
+                        enabled,
+                      });
+                      if (!accepted) {
+                        reportUiError(
+                          t("headerModel.includeReasoningError"),
+                          t("errors.checkConnection"),
+                          activeSession.session_id,
+                        );
+                      }
+                    }}
                     onCompact={
                       activeSession
                         ? () => {
@@ -6092,6 +6193,26 @@ function TimemApp() {
               </button>
             </div>
           </header>
+          {externalAccess && (
+            <ExternalAccessPanel
+              sessionId={externalAccess.id}
+              sessionName={externalAccess.name}
+              onClose={() => setExternalAccess(null)}
+              onAskAgent={(id, bots) => {
+                // Natural-language setup: the Agent asks step by step (timem-aboutme Skill)
+                // and can offer the bots this machine already has. Saving still happens
+                // in this panel, which the user reopens when ready.
+                const list = bots.length === 0
+                  ? t("externalAccess.feishuAskAgentNoBots")
+                  : t("externalAccess.feishuAskAgentBots", { list: bots.map(bot => t(bot.ready ? "externalAccess.feishuAskAgentBotEntry" : "externalAccess.feishuAskAgentBotEntryNotReady", { name: bot.name, id: bot.app_id })).join(t("externalAccess.feishuAskAgentBotSeparator")) });
+                if (sendTextForSession(id, `${t("externalAccess.feishuAskAgentPrompt")}\n\n${list}`)) {
+                  setExternalAccess(null);
+                  setActiveSessionId(id);
+                  closeMobileSidebar(false);
+                }
+              }}
+            />
+          )}
           {showAppearance && (
             <SettingsCenter
               defaultSkillsSupported={server?.supports_default_skills === true}
@@ -6128,7 +6249,7 @@ function TimemApp() {
               contextCompressThresholdPending={pendingContextCompressThreshold}
               onContextCompressThresholdChange={saveContextCompressThreshold}
               includeReasoningInContext={
-                server?.mem?.include_reasoning_in_context ?? true
+                server?.mem?.include_reasoning_in_context ?? false
               }
               includeReasoningInContextPending={pendingIncludeReasoningInContext}
               onIncludeReasoningInContextChange={saveIncludeReasoningInContext}
@@ -6322,6 +6443,8 @@ function TimemApp() {
             }
             pendingAttachmentRemoveIds={pendingAttachmentRemoveIds}
             pendingDecisionKeys={pendingDecisionKeys}
+            pendingChoiceIds={pendingChoiceIds}
+            choicesByTurn={choicesByTurn}
             uploadingAttachment={
               !!activeSession &&
               pendingUploadSessionIds.has(activeSession.session_id)
@@ -6403,6 +6526,7 @@ function TimemApp() {
               }
             }}
             onDecisionReply={replyToDecision}
+            onChoiceReply={replyToChoice}
           />
           </FileLinkProvider>
         </main>
@@ -10345,6 +10469,20 @@ function ToolRepoPanel({
   );
 }
 
+const EMPTY_CHOICES: Choice[] = [];
+// The Host caps its snapshot, but aged-out cards have no removal event.
+// Bound the live view too, preferentially evicting the oldest terminal cards.
+const MAX_CLIENT_CHOICES = 128;
+function boundChoices(choices: Choice[]): Choice[] {
+  if (choices.length <= MAX_CLIENT_CHOICES) return choices;
+  const drop = choices.length - MAX_CLIENT_CHOICES;
+  const dropped = new Set<string>();
+  for (const choice of choices) {
+    if (dropped.size >= drop) break;
+    if (choice.state !== "pending") dropped.add(choice.id);
+  }
+  return choices.filter((choice) => !dropped.has(choice.id)).slice(-MAX_CLIENT_CHOICES);
+}
 const EMPTY_DECISIONS: Decision[] = [];
 const TurnHistoryRequestContext = createContext<(sessionId: string, turnId: string, priority?: boolean) => void>(() => {});
 const SessionTimelineActiveContext = createContext(false);
@@ -10499,6 +10637,8 @@ const VisibleTurnList = memo(function VisibleTurnList({
   turnProjection,
   restartMarkers,
   decisionsByTurn,
+  choicesByTurn,
+  pendingChoiceIds,
   sessionInteractionLocked,
   isCancelling,
   pendingDecisionKeys,
@@ -10508,6 +10648,7 @@ const VisibleTurnList = memo(function VisibleTurnList({
   pendingFavoriteSourceKeys,
   onToggleFavorite,
   onDecisionReply,
+  onChoiceReply,
   onRequestToolGen,
   onRequestMessageDelete,
 }: {
@@ -10517,6 +10658,8 @@ const VisibleTurnList = memo(function VisibleTurnList({
   isCancelling: boolean;
   restartMarkers: ChatMessage[];
   decisionsByTurn: ReadonlyMap<string, Decision[]>;
+  choicesByTurn: ReadonlyMap<string, Choice[]>;
+  pendingChoiceIds: ReadonlySet<string>;
   sessionInteractionLocked: boolean;
   pendingDecisionKeys: Set<string>;
   pendingToolGenTurnIds: Set<string>;
@@ -10533,6 +10676,7 @@ const VisibleTurnList = memo(function VisibleTurnList({
     reply: "accept" | "decline" | "always_allow",
     review?: DiagramReply,
   ) => void;
+  onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 }) {
@@ -10575,6 +10719,8 @@ const VisibleTurnList = memo(function VisibleTurnList({
         }
         sessionInteractionLocked={sessionInteractionLocked}
         pendingDecisionKeys={pendingDecisionKeys}
+        choicesByTurn={choicesByTurn}
+        pendingChoiceIds={pendingChoiceIds}
         toolGenPending={pendingToolGenTurnIds.has(turn.turn_id)}
         toolGenBlocked={
           toolGenSessionBusy && !pendingToolGenTurnIds.has(turn.turn_id)
@@ -10587,6 +10733,7 @@ const VisibleTurnList = memo(function VisibleTurnList({
         )}
         onToggleFavorite={onToggleFavorite}
         onDecisionReply={onDecisionReply}
+        onChoiceReply={onChoiceReply}
         onRequestToolGen={onRequestToolGen}
         onRequestMessageDelete={onRequestMessageDelete}
       />
@@ -10599,6 +10746,8 @@ type SessionTimelinePaneProps = {
   active: boolean;
   isCancelling: boolean;
   decisionsByTurn: ReadonlyMap<string, Decision[]>;
+  choicesByTurn: ReadonlyMap<string, Choice[]>;
+  pendingChoiceIds: ReadonlySet<string>;
   sessionInteractionLocked: boolean;
   pendingDecisionKeys: Set<string>;
   pendingToolGenTurnIds: Set<string>;
@@ -10615,6 +10764,7 @@ type SessionTimelinePaneProps = {
     reply: "accept" | "decline" | "always_allow",
     review?: DiagramReply,
   ) => void;
+  onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 };
@@ -10624,6 +10774,8 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
   active,
   isCancelling,
   decisionsByTurn,
+  choicesByTurn,
+  pendingChoiceIds,
   sessionInteractionLocked,
   pendingDecisionKeys,
   pendingToolGenTurnIds,
@@ -10632,6 +10784,7 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
   pendingFavoriteSourceKeys,
   onToggleFavorite,
   onDecisionReply,
+  onChoiceReply,
   onRequestToolGen,
   onRequestMessageDelete,
 }: SessionTimelinePaneProps) {
@@ -10683,6 +10836,20 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
       aria-hidden={!active || undefined}
     >
       <SessionTimelineActiveContext.Provider value={active}>
+        {active && (() => {
+          const mountedIds = new Set(visibleTurns.map((turn) => turn.turn_id));
+          return Array.from(choicesByTurn.values()).flat().filter((choice) =>
+            choice.session_id === sessionId && choice.state === "pending" && !mountedIds.has(choice.turn_id),
+          ).map((choice) => (
+            <ChoiceCard
+              key={choice.id}
+              choice={choice}
+              pending={pendingChoiceIds.has(choice.id)}
+              locked={sessionInteractionLocked}
+              onReply={(reply) => onChoiceReply(choice, reply)}
+            />
+          ));
+        })()}
         <VisibleTurnList
           sessionId={renderedSession.session_id}
           turns={visibleTurns}
@@ -10690,6 +10857,8 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
           restartMarkers={restartMarkers}
           isCancelling={active && isCancelling}
           decisionsByTurn={decisionsByTurn}
+          choicesByTurn={choicesByTurn}
+          pendingChoiceIds={pendingChoiceIds}
           sessionInteractionLocked={sessionInteractionLocked}
           pendingDecisionKeys={pendingDecisionKeys}
           pendingToolGenTurnIds={pendingToolGenTurnIds}
@@ -10698,6 +10867,7 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
           pendingFavoriteSourceKeys={pendingFavoriteSourceKeys}
           onToggleFavorite={onToggleFavorite}
           onDecisionReply={onDecisionReply}
+          onChoiceReply={onChoiceReply}
           onRequestToolGen={onRequestToolGen}
           onRequestMessageDelete={onRequestMessageDelete}
         />
@@ -10859,6 +11029,9 @@ function TimemThread({
   onUpload,
   onRemoveAttachment,
   onDecisionReply,
+  onChoiceReply,
+  choicesByTurn,
+  pendingChoiceIds,
   onRequestToolGen,
   favoriteBySource,
   pendingFavoriteSourceKeys,
@@ -10882,6 +11055,8 @@ function TimemThread({
   restartCwdResolutionEnabled: boolean;
   onResolveRestartCwd: (decision: "use_runtime" | "keep_session") => void;
   decisions: Decision[];
+  choicesByTurn: ReadonlyMap<string, Choice[]>;
+  pendingChoiceIds: ReadonlySet<string>;
   fileInput: React.RefObject<HTMLInputElement | null>;
   isCancelling: boolean;
   stopClickLocked: boolean;
@@ -10925,6 +11100,7 @@ function TimemThread({
     reply: "accept" | "decline" | "always_allow",
     review?: DiagramReply,
   ) => void;
+  onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 }) {
@@ -12892,14 +13068,17 @@ function TimemThread({
               session.session_id === activeSessionId && isCancelling
             }
             decisionsByTurn={decisionsByTurn}
+            choicesByTurn={choicesByTurn}
             sessionInteractionLocked={sessionInteractionLocked}
             pendingDecisionKeys={pendingDecisionKeys}
+            pendingChoiceIds={pendingChoiceIds}
             pendingToolGenTurnIds={pendingToolGenTurnIds}
             toolGenSessionBusy={toolGenSessionBusy}
             favoriteBySource={favoriteBySource}
             pendingFavoriteSourceKeys={pendingFavoriteSourceKeys}
             onToggleFavorite={onToggleFavorite}
             onDecisionReply={onDecisionReply}
+            onChoiceReply={onChoiceReply}
             onRequestToolGen={onRequestToolGen}
             onRequestMessageDelete={onRequestMessageDelete}
           />
@@ -13835,6 +14014,8 @@ type TurnInteractionProps = {
   turnProjection: VersionedTurnProjection | null | undefined;
   isCancelling: boolean;
   decisions: Decision[];
+  choicesByTurn: ReadonlyMap<string, Choice[]>;
+  pendingChoiceIds: ReadonlySet<string>;
   sessionInteractionLocked: boolean;
   pendingDecisionKeys: Set<string>;
   toolGenPending: boolean;
@@ -13851,6 +14032,7 @@ type TurnInteractionProps = {
     reply: "accept" | "decline" | "always_allow",
     review?: DiagramReply,
   ) => void;
+  onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 };
@@ -13907,6 +14089,8 @@ const TurnInteraction = memo(function TurnInteraction({
   defaultArchived,
   isCancelling,
   decisions,
+  choicesByTurn,
+  pendingChoiceIds,
   sessionInteractionLocked,
   pendingDecisionKeys,
   toolGenPending,
@@ -13915,6 +14099,7 @@ const TurnInteraction = memo(function TurnInteraction({
   favoritePending,
   onToggleFavorite,
   onDecisionReply,
+  onChoiceReply,
   onRequestToolGen,
   onRequestMessageDelete,
 }: TurnInteractionProps) {
@@ -14120,8 +14305,11 @@ const TurnInteraction = memo(function TurnInteraction({
     (count, run) => count + run.summary.activities.length,
     0,
   );
+  // Agent questions of this turn stay visible until the turn archives (answered
+  // ones read-only), exactly like runtime requests; they count as visible process.
+  const turnChoices = choicesByTurn.get(sessionTurnKey(sessionId, turn.turn_id)) ?? EMPTY_CHOICES;
   const hasVisibleProcess =
-    scrollItems.some((item) => item.activity !== null) || decisions.length > 0;
+    scrollItems.some((item) => item.activity !== null) || decisions.length > 0 || turnChoices.length > 0;
   const runningStreamTools = useMemo(() => streamRetention
     ? scrollItems.filter(item => item.activity && streamRetention.isRetained(item.activity) && (item.activity as Activity).tool_name !== "sub_answer").map(item => ({ ...item.activity!, createdAt: item.createdAt }))
     : [], [streamRetention, scrollItems]);
@@ -14278,6 +14466,19 @@ const TurnInteraction = memo(function TurnInteraction({
 
   const scope = useMemo(() => ({ sessionId, token: queryToken() }), [sessionId]);
   // 审批请求必须始终可见：stream 模式下工作面板默认收起，卡片不能跟着面板一起被折叠。
+  // Agent questions land in the turn that asked them: "working" beside the
+  // runtime request cards, "final" after the answer so the reply is the last word.
+  const choiceCards = (placement: "working" | "final") => turnChoices
+    .filter((choice) => (choice.placement ?? "working") === placement)
+    .map((choice) => (
+      <ChoiceCard
+        key={choice.id}
+        choice={choice}
+        pending={pendingChoiceIds.has(choice.id)}
+        locked={sessionInteractionLocked}
+        onReply={(reply) => onChoiceReply(choice, reply)}
+      />
+    ));
   const decisionCards = decisions
     .filter((item) => item.event.topic.name !== SVG_REVIEW)
     .map((decision, index) => (
@@ -14291,6 +14492,9 @@ const TurnInteraction = memo(function TurnInteraction({
         onReply={(reply) => onDecisionReply(decision, reply)}
       />
     ));
+  // Anything that needs the user's answer keeps the work frame open, whether it is a
+  // runtime request or an Agent question; collapsed frames render them outside.
+  const pendingCards = [...decisionCards, ...choiceCards("working")];
   return (
     <ArtifactScope value={scope}>
     <article
@@ -14335,9 +14539,9 @@ const TurnInteraction = memo(function TurnInteraction({
           </div>
         </section>
       )}
-      {showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0) && (
+      {showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0 || turnChoices.length > 0) && (
         <section
-          className={`turn-assistant-frame ${isWorking ? "working" : interrupted ? "interrupted" : turn.state} ${workStreamVisible ? "" : "collapsed-work"}${!workStreamVisible && decisionCards.length > 0 ? " decision-open" : ""}`}
+          className={`turn-assistant-frame ${isWorking ? "working" : interrupted ? "interrupted" : turn.state} ${workStreamVisible ? "" : "collapsed-work"}${!workStreamVisible && pendingCards.length > 0 ? " decision-open" : ""}`}
         >
           {canToggleWorkStream && (
             <div className="turn-assistant-heading">
@@ -14484,6 +14688,7 @@ const TurnInteraction = memo(function TurnInteraction({
                     </button>
                   )}
                   {decisionCards}
+                  {choiceCards("working")}
                 </div>
               </div>
               {hasLiveUsage && <LiveTurnUsage turn={turn} />}
@@ -14502,9 +14707,9 @@ const TurnInteraction = memo(function TurnInteraction({
               )}
             </div>
           )}
-          {!workStreamVisible && decisionCards.length > 0 && (
+          {!workStreamVisible && pendingCards.length > 0 && (
             <div className="turn-work-panel turn-decision-panel">
-              <div className="turn-work-scroll has-content">{decisionCards}</div>
+              <div className="turn-work-scroll has-content">{pendingCards}</div>
             </div>
           )}
         </section>
@@ -14590,6 +14795,7 @@ const TurnInteraction = memo(function TurnInteraction({
             />
           </section>
         )}
+      {choiceCards("final")}
     </article>
     </ArtifactScope>
   );
@@ -14613,16 +14819,27 @@ function areTurnInteractionPropsEqual(
     previous.onDecisionReply !== next.onDecisionReply ||
     previous.onRequestToolGen !== next.onRequestToolGen ||
     previous.onRequestMessageDelete !== next.onRequestMessageDelete ||
+    previous.onChoiceReply !== next.onChoiceReply ||
     previous.decisions.length !== next.decisions.length
   )
     return false;
-  return previous.decisions.every((decision, index) => {
+  const decisionsEqual = previous.decisions.every((decision, index) => {
     const nextDecision = next.decisions[index];
     return (
       decision === nextDecision &&
       previous.pendingDecisionKeys.has(decisionKey(decision)) ===
         next.pendingDecisionKeys.has(decisionKey(nextDecision))
     );
+  });
+  if (!decisionsEqual) return false;
+  // Only this turn's questions matter; other turns' choice updates must not rerender it.
+  const key = sessionTurnKey(previous.sessionId, previous.turn.turn_id);
+  const before = previous.choicesByTurn.get(key) ?? EMPTY_CHOICES;
+  const after = next.choicesByTurn.get(key) ?? EMPTY_CHOICES;
+  return before.length === after.length && before.every((choice, index) => {
+    const nextChoice = after[index];
+    return choice === nextChoice &&
+      previous.pendingChoiceIds.has(choice.id) === next.pendingChoiceIds.has(nextChoice.id);
   });
 }
 
@@ -14932,8 +15149,9 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
       // 已消费的空组截断回溯：更早文本已配给前面动作组，再向前会重复消费、
       // 同段文本渲染两遍（[remark1][remark2][动作][间隔][动作] 场景）。
       if (candidate.consumed) break;
-      // A publication separates prose on either side; never pull a remark across it.
-      if (groupHead(candidate)?.activity?.kind === "published_diagram") break;
+      // Visible milestones separate prose on either side; never pull a remark across them.
+      const kind = groupHead(candidate)?.activity?.kind;
+      if (kind === "published_diagram" || kind === "external_reply_notice") break;
       if (remarkSource === -1 && isRemarkGroup(candidate)) remarkSource = back;
       if (thoughtSource === -1 && isThoughtGroup(candidate)) thoughtSource = back;
       if (remarkSource !== -1) break;
@@ -16427,6 +16645,9 @@ function HeaderModelControl({
   reasoningAutoAdjust,
   onReasoningAutoAdjustChange,
   onContextLimitChange,
+  includeReasoning,
+  includeReasoningOverridden,
+  onIncludeReasoningChange,
   onNativeCompactionChange,
   onCompact,
   onClear,
@@ -16443,8 +16664,7 @@ function HeaderModelControl({
   defaultEffort: string;
   reasoningLocked: boolean;
   /** The user's "allow automatic adjustment" switch for the active endpoint.
-   * On: the runtime offers the reason_effort tool and stores model-requested
-   * levels as the session selection, so this picker follows them live. */
+   * Model steps last only for this Turn. Manual picks set the default. */
   reasoningAutoAdjust: boolean;
   onReasoningAutoAdjustChange: (enabled: boolean) => void;
   contextUsed: number;
@@ -16454,6 +16674,11 @@ function HeaderModelControl({
   buttonRef: MutableRefObject<HTMLButtonElement | null>;
   onReasoningChange: (effort: string) => void;
   onContextLimitChange: (tokens: number | null) => void;
+  /** Host projection of this Agent's thinking-chain switch and whether it is
+   * pinned here instead of following the system default. */
+  includeReasoning: boolean;
+  includeReasoningOverridden: boolean;
+  onIncludeReasoningChange: (enabled: boolean | null) => void;
   /** Null when no session is bound; the row itself only renders once the
    * endpoint demonstrated the capability. */
   onNativeCompactionChange: ((enabled: boolean) => void) | null;
@@ -16716,76 +16941,115 @@ function HeaderModelControl({
               <span>{t("headerModel.reasoningAutoAdjust")}</span>
             </label>
           </div>
-          <div className="header-model-popover-row">
-            <span className="header-model-popover-label">{t("headerModel.contextLength")}</span>
-            <span className="header-model-popover-length">
-              <input
-                type="number"
-                inputMode="numeric"
-                min={1}
-                max={MAX_LLM_INPUT_TOKENS_CEILING}
-                step={1}
-                value={lengthDraft}
-                disabled={!endpoint}
-                aria-label={t("headerModel.contextLength")}
-                onChange={(event) => setLengthDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    applyContextLength();
-                  }
-                }}
-              />
-              <span>tokens</span>
-            </span>
-            <span className="header-model-popover-length-actions">
-              <button
-                type="button"
-                className="header-model-popover-action"
-                disabled={!endpoint || !draftDirty}
-                onClick={applyContextLength}
-              >
-                {t("headerModel.apply")}
-              </button>
-              <button
-                type="button"
-                className="header-model-popover-action"
-                disabled={!endpoint || !contextOverride}
-                title={contextOverride ? undefined : t("headerModel.resetHint")}
-                onClick={() => onContextLimitChange(null)}
-              >
-                {t("headerModel.reset")}
-              </button>
-            </span>
-          </div>
-          <div className="header-model-popover-row header-model-popover-context-row">
-            <span className="header-model-popover-label">{t("headerModel.contextManagement")}</span>
-            <span className="header-model-popover-context" title={contextTitle}>
-              <ContextDonut ratio={ratio} size={22} />
-              <span>{contextLimit ? `${formatTokens(contextUsed) ?? "0"}/${formatTokens(contextLimit) ?? "0"}` : t("insights.unavailable")}</span>
-            </span>
-            <span className="header-model-popover-context-actions" aria-busy={compressing}>
-              {onCompact && (
-                <button
-                  type="button"
-                  className="header-model-popover-action"
-                  disabled={compressing}
-                  onClick={requestCompact}
+          <div className="header-model-popover-row header-model-popover-context-block">
+            <span className="header-model-popover-label">{t("headerModel.context")}</span>
+            <div className="header-model-popover-context-body">
+              <div className="header-model-popover-context-line">
+                <span className="header-model-popover-length">
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    max={MAX_LLM_INPUT_TOKENS_CEILING}
+                    step={1}
+                    value={lengthDraft}
+                    disabled={!endpoint}
+                    aria-label={t("headerModel.contextLength")}
+                    onChange={(event) => setLengthDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        applyContextLength();
+                      }
+                    }}
+                  />
+                  <span>tokens</span>
+                </span>
+                <span className="header-model-popover-length-actions">
+                  <button
+                    type="button"
+                    className="header-model-popover-action"
+                    disabled={!endpoint || !draftDirty}
+                    onClick={applyContextLength}
+                  >
+                    {t("headerModel.apply")}
+                  </button>
+                  <button
+                    type="button"
+                    className="header-model-popover-action"
+                    disabled={!endpoint || !contextOverride}
+                    title={contextOverride ? undefined : t("headerModel.resetHint")}
+                    onClick={() => onContextLimitChange(null)}
+                  >
+                    {t("headerModel.reset")}
+                  </button>
+                </span>
+              </div>
+              <div className="header-model-popover-context-line">
+                <span className="header-model-popover-context" title={contextTitle}>
+                  <ContextDonut ratio={ratio} size={22} />
+                  <span>{contextLimit ? `${formatTokens(contextUsed) ?? "0"}/${formatTokens(contextLimit) ?? "0"}` : t("insights.unavailable")}</span>
+                </span>
+                <span className="header-model-popover-context-actions" aria-busy={compressing}>
+                  {onCompact && (
+                    <button
+                      type="button"
+                      className="header-model-popover-action"
+                      disabled={compressing}
+                      onClick={requestCompact}
+                    >
+                      {compressing ? t("context.compressingAction") : t("context.compressAction")}
+                    </button>
+                  )}
+                  {onClear && (
+                    <button
+                      type="button"
+                      className="header-model-popover-action"
+                      disabled={compressing}
+                      onClick={onClear}
+                    >
+                      {t("context.clearAction")}
+                    </button>
+                  )}
+                </span>
+              </div>
+              <div className="header-model-popover-context-line">
+                <label
+                  className="header-model-popover-toggle"
+                  title={t("headerModel.includeReasoningHint")}
                 >
-                  {compressing ? t("context.compressingAction") : t("context.compressAction")}
-                </button>
-              )}
-              {onClear && (
-                <button
-                  type="button"
-                  className="header-model-popover-action"
-                  disabled={compressing}
-                  onClick={onClear}
-                >
-                  {t("context.clearAction")}
-                </button>
-              )}
-            </span>
+                  <input
+                    type="checkbox"
+                    checked={includeReasoning}
+                    disabled={!session}
+                    aria-label={t("headerModel.includeReasoning")}
+                    onChange={(event) => onIncludeReasoningChange(event.target.checked)}
+                  />
+                  <span>{t("headerModel.includeReasoning")}</span>
+                </label>
+                <span className="header-model-popover-reasoning-actions">
+                  <span className="header-model-popover-muted">
+                    {includeReasoningOverridden
+                      ? t("headerModel.includeReasoningPinned")
+                      : t("headerModel.includeReasoningFollowsSystem")}
+                  </span>
+                  <button
+                    type="button"
+                    className="header-model-popover-action"
+                    disabled={!session || !includeReasoningOverridden}
+                    aria-label={t("headerModel.includeReasoningReset")}
+                    title={
+                      includeReasoningOverridden
+                        ? undefined
+                        : t("headerModel.includeReasoningResetHint")
+                    }
+                    onClick={() => onIncludeReasoningChange(null)}
+                  >
+                    {t("headerModel.reset")}
+                  </button>
+                </span>
+              </div>
+            </div>
           </div>
           {nativeCompactionSupported(endpoint) && (
             <div className="header-model-popover-row">
@@ -16907,6 +17171,16 @@ function ActivityView({ activity, enterPulse = false }: { activity: Activity; en
   if (activity.kind === "context_compress")
     return <ContextCompressNotice activity={activity} />;
   if (activity.kind === "toolgen") return <ToolGenNotice activity={activity} />;
+  if (activity.kind === "external_reply_notice" && activity.externalReply) {
+    const { channel, phase } = activity.externalReply;
+    const label = channel === "feishu"
+      ? phase === "final" ? "messageNav.externalFeishuFinal" : "messageNav.externalFeishuProgress"
+      : phase === "final" ? "messageNav.externalHttpFinal" : "messageNav.externalHttpProgress";
+    return <div className="turn-work-item notice system-notice external-reply-notice" role="status">
+      <span className="activity-mark" aria-hidden="true"><Send size={13} /></span>
+      <div className="system-notice-line"><strong className="system-notice-title">{t(label)}</strong></div>
+    </div>;
+  }
   if (activity.kind === "memo_notice") return <MemoNotice activity={activity} />;
   if (activity.kind === "work_file_notice")
     return <WorkFileNotice activity={activity} />;
@@ -22794,7 +23068,8 @@ function renderUserEntryMessage(entry: WebTurnUserEntry) {
       </>
     );
   }
-  if (systemKind === "resource_observation") {
+  if (systemKind === "resource_observation" || systemKind === "choice_timeout") {
+    // Host-authored notice (e.g. the user did not answer in time): plain text, no user styling.
     return entry.text && <CollapsibleSystemEntryText text={entry.text} />;
   }
   return (
@@ -23595,6 +23870,7 @@ function InlineDecision({
   total: number;
   onReply: (decision: "accept" | "decline" | "always_allow") => void;
 }) {
+  const endpointWrite = decision.event.topic.name === ENDPOINT_DECISION_REQUEST;
   const disabled = locked || pending;
   const status = locked ? "Agent interaction is temporarily locked." : "";
   const canAlwaysAllow =
@@ -23610,15 +23886,15 @@ function InlineDecision({
     : "Allow and stop asking for this Agent";
   return (
     <section
-      className="inline-decision"
-      aria-label="Decision required"
+      className={endpointWrite ? "choice-card endpoint-write-decision" : "inline-decision"}
+      aria-label={endpointWrite ? decision.title : "Decision required"}
       aria-busy={pending}
     >
-      <div className="inline-decision-heading">
+      <div className={endpointWrite ? "choice-card-heading" : "inline-decision-heading"}>
         <span className="eyebrow">
           {pending && (
             <LoaderCircle
-              className="inline-decision-pending"
+              className={endpointWrite ? "choice-card-pending" : "inline-decision-pending"}
               size={12}
               aria-hidden="true"
             />
@@ -23630,14 +23906,14 @@ function InlineDecision({
       <pre>{decision.detail}</pre>
       {status && (
         <span
-          className="inline-decision-status"
+          className={endpointWrite ? "choice-card-status" : "inline-decision-status"}
           role="status"
           aria-live="polite"
         >
           {status}
         </span>
       )}
-      <div className="decision-actions">
+      <div className={endpointWrite ? "choice-actions" : "decision-actions"}>
         <button
           type="button"
           className="secondary"

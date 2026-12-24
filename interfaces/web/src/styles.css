@@ -4648,6 +4648,22 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .session-member-icon .session-interrupted-icon,
 .session-member-icon .session-interrupted-icon svg { display: block; width: 14px; height: 14px; }
 .session-row.active .session-member-icon { color: var(--management-accent-hover); }
+/* Layer a light wash over the existing hover and selection surfaces. */
+.session-row.accepts-external-input { --external-ink: #81bef7; --external-wash: #62acff18; }
+:root[data-theme="light"] .session-row.accepts-external-input { --external-ink: #2166a5; --external-wash: #3183da14; }
+.session-row.accepts-external-input:not(.dragging, .delete-selecting, .renaming-session)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--external-wash);
+  pointer-events: none;
+}
+.session-row.accepts-external-input .session-external-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--external-ink);
+}
 .session-team-block .session-row.active .session-name { font-weight: 600; }
 .session-team-block .session-row.delete-selecting .session { padding-right: 28px; }
 .session-team-block .session-rename-input { height: 24px; margin: 0 3px; width: calc(100% - 6px); }
@@ -5781,7 +5797,12 @@ body.workspace-modal-open .app-shell { user-select: none; }
 .header-model-popover-length-actions { display: inline-flex; gap: 4px; }
 .header-model-popover-context { min-width: 0; display: inline-flex; align-items: center; gap: 7px; }
 .header-model-popover-context > span:last-child { color: #c3d6d1; font-family: var(--insights-mono-font); font-size: 9.5px; letter-spacing: -.01em; white-space: nowrap; }
-.header-model-popover-context-actions { display: inline-flex; gap: 4px; }
+.header-model-popover-context-actions, .header-model-popover-reasoning-actions { display: inline-flex; align-items: center; gap: 4px; }
+.header-model-popover-context-block { grid-template-columns: 92px minmax(0, 1fr); align-items: start; }
+.header-model-popover-context-block > .header-model-popover-label { margin-top: 5px; }
+.header-model-popover-context-block .header-model-popover-toggle span { white-space: normal; }
+.header-model-popover-context-body { min-width: 0; display: grid; gap: 7px; }
+.header-model-popover-context-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .header-model-popover-files-row { grid-template-columns: 92px minmax(0, 1fr); align-items: start; }
 .header-model-popover-files { min-width: 0; display: grid; gap: 3px; max-height: 132px; overflow-y: auto; }
 .header-model-popover-file { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px; min-height: 18px; padding: 1px 2px; border-radius: 4px; cursor: pointer; }

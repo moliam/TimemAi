@@ -16,12 +16,12 @@
 | 仓库入口 | [project_structure.md](claude_docs/project_structure.md) | 8 个 Rust 包、一个 `timem`；`dispatch_mode` 分流 Web、Shell、attach、diagram；团队折叠与拖拽仅处理可见成员 |
 | 构建与产物 | [build_system.md](claude_docs/build_system.md) | rustc 与 Cargo 均 ≥ 1.89.0；pnpm 生成受控 `dist`，Cargo 嵌入界面和绘图 worker |
 | 运行与部署 | [hardware_ops.md](claude_docs/hardware_ops.md) | 单 MEM 独占、隔离启动、Shell 配置优先级、平台安装、作业树配额与升级 |
-| 架构与所有权 | [architecture.md](claude_docs/architecture.md) | Core 掌管 Turn；已发 `PromptCut` 才证明消费，未消费任务转 Session FIFO；子任务不结束主轮；产品显示 Agent，内部保留 Session |
-| API 与投递 | [api_overview.md](claude_docs/api_overview.md) | `/ws` 上 `hello` 定基线、语义事件有序、缺口重连；ACK 不替代投影；外部 Agent API 复用 WebUI 授权和 Host 准入 |
+| 架构与所有权 | [architecture.md](claude_docs/architecture.md) | Core 掌管 Turn；模型调档仅当轮，手选保存为 Agent×接入点默认；已发 `PromptCut` 才证明消费，未消费任务转 Session FIFO；子任务不结束主轮；Web `choice` 由 Host 仲裁并投递；产品显示 Agent，内部保留 Session |
+| API 与投递 | [api_overview.md](claude_docs/api_overview.md) | `/ws` 上 `hello` 定基线、语义事件有序、缺口重连；ACK 不替代投影；侧栏 globe-check 只认 Host 有效接收状态；普通外部 API 复用 WebUI 授权；飞书托管独立绑定，重启手动重连，机器人和消息来源随问题传递；未运行的 Lark 事件总线可省略消费者计数 |
 | 数据与恢复 | [data_model.md](claude_docs/data_model.md) | 会话元数据、历史、模型上下文分存；重启不自动重发，SQLite 图源按会话隔离 |
-| Prompt 与能力 | [prompt_skills.md](claude_docs/prompt_skills.md) | 常驻索引不含正文；会话创建时快照 Skill，未定制的 MCP 选择跟随默认；简单图用 Mermaid，复杂表达可选相关 Skill；self-modify 是自我修改的按需 Skill 入口（原 make-ep，旧 URI 别名），以接入点 JSON 配置网关，不增 provider；会话 System 后缀在模板替换后追加 |
+| Prompt 与能力 | [prompt_skills.md](claude_docs/prompt_skills.md) | 运行参数走内置 `timem self`，非新增 schema；常驻索引不含正文；内置 Skill 只由 MEM 系统设置管理，普通 Skill 默认值在创建时快照，管理与分享从新 Turn 生效，未定制的 MCP 选择跟随默认；简单图用 Mermaid，复杂表达可选相关 Skill；timem-aboutme 是自我修改的按需 Skill 入口（原 make-ep，旧 URI 别名），以接入点 JSON 配置网关，不增 provider；会话 System 后缀在模板替换后追加 |
 | 测试与验收 | [testing.md](claude_docs/testing.md) | Host 单测选 `--lib`，接入点跑 `endpoint_acceptance`，Vitest、真实 Chrome 和性能分开验证 |
-| 排错经验 | [troubleshooting.md](claude_docs/troubleshooting.md) | 团队树测 SVG 笔画、实际交互高度与背景间隙；浮层检测用真实鼠标；Windows `cfg` 遮蔽触发 `-D warnings`；Windows `canonicalize()` 产生 verbatim 路径导致 Path 比较失败；PowerShell 管道 `$OutputEncoding` 叠加产生多个 BOM 泄入 `timem diagram draw` stdin（需循环剥）；macOS 高负载下后台 job 收敛 deadline 需按 job 数给预算；Web 帧事件队列 `shift()` 排空是 O(n²)（已改读游标）；macos-latest 无容量时被平台 cancelled 用 `gh run rerun --failed`；浏览器验收模拟“快速”操作不要逐 await CDP 往返或固定帧数（慢 runner 会超过产品宽限期/防抖）；column 容器加 `flex-wrap` 导致系统注入长正文横向多列溢出；Web 1px 边半像素四类根因（无单位 line-height 小数传导/collapse 平分/行内 em 内衬/文字按钮固有宽）与双前缀 `:root[data-theme="light"] :root[...]` 死选择器；Web 审批卡被 `workStreamVisible` 门控藏起来（外层放行内层再拦、半实现 state、脚本化 host 验收、`event_seq` 必须接 cursor）；OpenAI 原生 compaction 能力只能探测（200≠支持，trigger 走 `/responses`，`/responses/compact` 在 CLI 代理上游 404）、新 prompt slice kind 必须登记 `prompt_type_hint` 否则落盘丢类型、二次压缩继承 covered、按 E0063 定位批量补结构体字段；发布前核对远端 CI 历史 |
+| 排错经验 | [troubleshooting.md](claude_docs/troubleshooting.md) | Web `choice` 须跨能力注册表重建保留；群邮部分失败和补投必须独立验证；团队树测 SVG 笔画、实际交互高度与背景间隙；浮层检测用真实鼠标；Windows `cfg` 遮蔽触发 `-D warnings`；Windows `canonicalize()` 产生 verbatim 路径导致 Path 比较失败；PowerShell 管道 `$OutputEncoding` 叠加产生多个 BOM 泄入 `timem diagram draw` stdin（需循环剥）；macOS 高负载下后台 job 收敛 deadline 需按 job 数给预算；Web 帧事件队列 `shift()` 排空是 O(n²)（已改读游标）；macos-latest 无容量时被平台 cancelled 用 `gh run rerun --failed`；浏览器验收模拟“快速”操作不要逐 await CDP 往返或固定帧数（慢 runner 会超过产品宽限期/防抖）；column 容器加 `flex-wrap` 导致系统注入长正文横向多列溢出；Web 1px 边半像素四类根因（无单位 line-height 小数传导/collapse 平分/行内 em 内衬/文字按钮固有宽）与双前缀 `:root[data-theme="light"] :root[...]` 死选择器；Web 审批卡被 `workStreamVisible` 门控藏起来（外层放行内层再拦、半实现 state、脚本化 host 验收、`event_seq` 必须接 cursor）；OpenAI 原生 compaction 能力只能探测（200≠支持，trigger 走 `/responses`，`/responses/compact` 在 CLI 代理上游 404）、新 prompt slice kind 必须登记 `prompt_type_hint` 否则落盘丢类型、二次压缩继承 covered、按 E0063 定位批量补结构体字段；发布前核对远端 CI 历史；lark-cli 只在真实用户态调用时刷新 token（`profile list`/`auth status` 只报告），假 CLI 脚本 `#!` 必须首行（execvp 对 ENOEXEC 不回退 sh）；思维链开关会被 `session.json` 缓存 env 的 `TIMEM_INCLUDE_REASONING_IN_CONTEXT` 压过（恢复时按 DERIVED 丢弃，显式 override 才保留）；飞书网关回复固定 `--text`→`text` 消息不解析 Markdown（粗体原样显示），要渲染需 `--markdown`→`post`；测试 `set_current_dir` 的恢复 guard 必须先存后切，否则删临时目录后进程 cwd 丢失、串行全跑时污染后续测试（单跑不复现） |
 
 ## §SEARCH STRATEGY
 1. 已知主题：从上表选文件，`rg -n '^## §' .claude/claude_docs/architecture.md` 列标题；按匹配行读本节（通常 30–50 行以内）。
@@ -31,9 +31,10 @@
 
 ## §CURRENT WORK CONTEXT
 <!-- Max 3 entries. Prepend new, delete oldest. -->
-- 2026-12-24：外部 Agent API、可分发 Skill 与飞书长连接示例已通过模拟网关联调；租户实际收发待验。见 [api_overview.md §外部 Agent 与聊天网关]。
-- 2026-12-24：最近列表的团队关系用一条 SVG 路径呈现。调整间距、图标或折叠操作时联跑 `team-e2e`、`team-mail` 和 `global-title-tip-scroll`，见 [troubleshooting.md §会话栏团队控件：菜单 16px 默认字号、折叠按钮两行换行]。
-- 2026-12-23：OpenAI 原生 compaction（Core 执行策略 + Host 探测/持久化 + Web 端点开关）已实现、门禁绿、未提交待验收；要点见 [troubleshooting.md §OpenAI 原生 compaction]，契约见 `docs/model-endpoint-architecture.md §原生上下文压缩`。
+- 2026-12-24：模型临时调档与手选默认分离，英文系统指令跟随工具可用性，见 [architecture.md §Turn 与输入]；尚未部署。
+- 2026-12-25：self skill 路径（`self skills` / `self skill toggle`，内置不列出不可开关，确认后保存、下一 Turn 生效，Host TOCTOU 校验）完成未提交；交叉 review 抓到 `ChoiceProjection` 缺 `answer`（已由队友修复）；我的 Host 回归 guard 先存后切的 cwd 隔离缺陷已修复。见 [troubleshooting.md §测试改进程 cwd…]。
+- 2026-12-24：「上下文」块新增 Agent 独立思考链覆盖（默认跟随，待确认部署）；self-modify→timem-aboutme 全量改名（旧 URI 别名、载入时重键、SKILL「快速定位」、提示语）+ 思维链开关被会话缓存 env 压过的修复（`DERIVED_INTERACTION_ENV_KEYS`）；门禁绿、主实例已重装重启，未提交。见 [troubleshooting.md §思维链开关已关…]。
+- 2026-12-24：飞书面板「未就绪」= lark-cli `needs_refresh` 死胡同；Host `profiles()` 主动刷新一次（≤4 次/列表）+ 投影 `token_status` + Web 两种原因文案 + `TIMEM_FEISHU_CLI_PATH`；假 CLI 单测、文档已齐、未提交。见 [troubleshooting.md §飞书面板「未就绪」]。
 
 ## §WRITE RULES
 1. 只记可复用、已核实且不容易从代码直接推导的结论。先查重，再补充前提、原因、操作和验证方式；不抄整篇文档或会话日志。

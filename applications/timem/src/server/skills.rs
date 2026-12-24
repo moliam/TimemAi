@@ -1,6 +1,7 @@
 //! Authenticated request/reply adapter. Keep documents and question snippets off broadcasts.
 use super::*;
-use timem_session::skills::{execute, execute_defaults, SkillTarget};
+pub(super) use timem_session::skills::execute;
+use timem_session::skills::{execute_defaults, SkillTarget};
 
 const PAGE_SIZE: usize = 50;
 
@@ -102,7 +103,7 @@ pub(super) fn handle_defaults(
     {
         return Err("skill_sessions_restoring".into());
     }
-    let result = execute_defaults(
+    let (result, builtins_changed) = execute_defaults(
         &current_session_store(state)?,
         SkillLocations::from_env(),
         action,
@@ -122,10 +123,17 @@ pub(super) fn handle_defaults(
                 .collect())
         },
     )?;
-    let sessions_changed =
-        matches!(&result, SkillResult::AppliedAll { report } if report.updated > 0);
-    if matches!(result, SkillResult::Changed) || sessions_changed {
-        publish_semantic(state, WireEvent::DefaultSkillsChanged { sessions_changed });
+    let sessions_changed = builtins_changed
+        || matches!(&result, SkillResult::AppliedAll { report } if report.updated > 0);
+    let template_changed = matches!(result, SkillResult::Changed);
+    if template_changed || sessions_changed {
+        publish_semantic(
+            state,
+            WireEvent::DefaultSkillsChanged {
+                sessions_changed,
+                template_changed,
+            },
+        );
     }
     Ok(Some(WireEvent::DefaultSkillResult { request_id, result }))
 }

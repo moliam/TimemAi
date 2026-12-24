@@ -1,4 +1,6 @@
 mod debug_session;
+mod feishu_cli;
+pub use feishu_cli::run as run_feishu;
 mod lifecycle_diagnostics;
 mod mailbox;
 mod os;
@@ -20,11 +22,15 @@ pub enum LaunchMode {
     Shell(Vec<String>),
     Attach(Vec<String>),
     Diagram(Vec<String>),
+    TimemAboutme(Vec<String>),
+    Feishu(Vec<String>),
 }
 
 pub fn dispatch_mode(args: Vec<String>) -> Result<LaunchMode, String> {
     match args.first().map(String::as_str) {
         Some("attach") => return Ok(LaunchMode::Attach(args.into_iter().skip(1).collect())),
+        Some("feishu") => return Ok(LaunchMode::Feishu(args.into_iter().skip(1).collect())),
+        Some("self") => return Ok(LaunchMode::TimemAboutme(args.into_iter().skip(1).collect())),
         Some("diagram") => return Ok(LaunchMode::Diagram(args.into_iter().skip(1).collect())),
         _ => (),
     }

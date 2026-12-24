@@ -170,6 +170,141 @@ fn skill_share_is_idempotent_across_cwds_and_preserves_target_off() {
 }
 
 #[test]
+fn skill_changes_follow_turn_boundaries_and_require_review_of_changed_files() {
+    use agent_core::{
+        AgentCore, CoreProfile, CoreStep, LlmResponse, ResponseProtocolKind, UsageStats,
+    };
+
+    let f = Fixture::new();
+    let source_cwd = f.0.join("source");
+    let target_cwd = f.0.join("target");
+    let shared = f.write("source/.agents/skills/shared", "shared-skill");
+    let edited = f.write("target/.agents/skills/edited", "edited-skill");
+    let deleted = f.write("target/.agents/skills/deleted", "deleted-skill");
+    f.write("target/custom", "removed-root-skill");
+    let source = f.library("source");
+    let target = f.library("target");
+    target.add_directory(&target_cwd, "custom").unwrap();
+    let locate = |library: &SkillLibrary, cwd: &Path, name: &str| {
+        library
+            .catalog(cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|dir| dir.entries)
+            .find(|entry| entry.name == name)
+            .unwrap()
+    };
+    let choose = |library: &SkillLibrary, cwd: &Path, name: &str| {
+        let entry = locate(library, cwd, name);
+        library.toggle(cwd, &entry.id, true).unwrap();
+        entry.id
+    };
+    choose(&source, &source_cwd, "shared-skill");
+    let old_id = choose(&target, &target_cwd, "edited-skill");
+    let deleted_id = choose(&target, &target_cwd, "deleted-skill");
+    choose(&target, &target_cwd, "removed-root-skill");
+    let mut core = AgentCore::new(
+        "STATIC",
+        CoreProfile {
+            model: "test".into(),
+        },
+        f.0.join("mem"),
+    );
+    core.change_prompt_cwd(target_cwd.display().to_string())
+        .unwrap();
+    core.bind_skill_library(target.clone());
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    let prompt = |step| match step {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected a model request, got {other:?}"),
+    };
+    let response = |content: &str| LlmResponse {
+        tool_calls: Vec::new(),
+        content: content.into(),
+        model_name: "test".into(),
+        usage: UsageStats::zero(),
+        truncated: false,
+    };
+    let check_first = |text: &str| {
+        for name in ["edited-skill", "deleted-skill", "removed-root-skill"] {
+            assert!(text.contains(name), "missing {name}");
+        }
+        assert!(!text.contains("shared-skill"));
+        assert!(!text.contains("added-root-skill"));
+        assert!(!text.contains("Unloaded body"));
+    };
+    check_first(&prompt(core.begin_turn("first task", None)));
+    assert_eq!(
+        source
+            .merge_into(&source_cwd, &target, &target_cwd)
+            .unwrap()
+            .choices_added,
+        1
+    );
+    let custom = target
+        .catalog(&target_cwd)
+        .unwrap()
+        .directories
+        .into_iter()
+        .find(|dir| {
+            dir.scope == timem_ui_contract::skills::SkillScope::Custom
+                && Path::new(&dir.path).ends_with("custom")
+        })
+        .unwrap();
+    target.remove_directory(&custom.path).unwrap();
+    f.write("target/new-custom", "added-root-skill");
+    target.add_directory(&target_cwd, "new-custom").unwrap();
+    assert!(!locate(&target, &target_cwd, "added-root-skill").enabled);
+    choose(&target, &target_cwd, "added-root-skill");
+    fs::remove_file(deleted).unwrap();
+    fs::write(
+        &edited,
+        "---\nname: edited-skill\ndescription: Reviewed second version\n---\nNew private body",
+    )
+    .unwrap();
+    for id in [old_id.as_str(), deleted_id.as_str()] {
+        assert_eq!(target.content(&target_cwd, id).unwrap_err(), "skill_stale");
+    }
+    check_first(&prompt(core.apply_model_response(response(
+        r#"{"working_still_action":{"readfile":{"path":"missing.txt"}}}"#,
+    ))));
+    assert!(matches!(
+        core.apply_model_response(response(
+            r#"{"status":"ALL_FINISHED","final_answer":"done"}"#
+        )),
+        CoreStep::Final(_)
+    ));
+
+    let next = prompt(core.begin_turn("second task", None));
+    assert!(next.contains("shared-skill"));
+    assert!(next.contains("added-root-skill"));
+    for name in ["edited-skill", "deleted-skill", "removed-root-skill"] {
+        assert!(!next.contains(name), "stale entry {name}");
+    }
+    assert!(!next.contains("Unloaded body"));
+    assert!(shared.is_file());
+    assert!(matches!(
+        core.apply_model_response(response(
+            r#"{"status":"ALL_FINISHED","final_answer":"done"}"#
+        )),
+        CoreStep::Final(_)
+    ));
+
+    // While idle, selecting the reviewed version and disabling the shared
+    // choice both apply at the very next turn, without restarting the Agent.
+    let reviewed = locate(&target, &target_cwd, "edited-skill");
+    assert_ne!(reviewed.id, old_id);
+    target.toggle(&target_cwd, &reviewed.id, true).unwrap();
+    let imported = locate(&target, &target_cwd, "shared-skill");
+    target.toggle(&target_cwd, &imported.id, false).unwrap();
+    let next = prompt(core.begin_turn("third task", None));
+    assert!(next.contains("Reviewed second version"));
+    assert!(!next.contains("New private body"));
+    assert!(!next.contains("shared-skill"));
+}
+
+#[test]
 fn skill_scanner_reports_invalid_documents_and_rejects_excess_index_atomically() {
     let f = Fixture::new();
     let lib = f.library("budget");
@@ -511,7 +646,7 @@ fn skill_locations_resolve_host_home_and_tool_overrides() {
                 f.0.join("sandbox")
             },
         )
-        .env(MODE, "first,second,self-modify,shared,timem_diagram");
+        .env(MODE, "first,second,shared,timem-aboutme,timem_diagram");
     assert!(child.status().unwrap().success());
     #[cfg(windows)]
     {
@@ -525,7 +660,7 @@ fn skill_locations_resolve_host_home_and_tool_overrides() {
     fs::write(&installed, "untrusted change").unwrap();
     child
         .env("TIMEM_WORK_INSTRUCTION_HOME", f.0.join("sandbox"))
-        .env(MODE, "isolated,self-modify,timem_diagram");
+        .env(MODE, "isolated,timem-aboutme,timem_diagram");
     assert!(child.status().unwrap().success());
 }
 
@@ -551,13 +686,13 @@ fn timem_diagram_requires_the_selected_product_document_and_supports_local_off()
         .directories
         .iter()
         .flat_map(|d| &d.entries)
-        .find(|e| e.id != entry.id)
+        .find(|e| !e.path.starts_with("timem://"))
         .unwrap();
     assert!(!local.enabled);
     let lib = store.skill_library("drawing", locations.clone()).unwrap();
     lib.initialize().unwrap();
     assert!(!lib.catalog(&cwd).unwrap().follows_defaults);
-    assert_eq!(enabled(&lib, &cwd), ["timem_diagram", "self-modify"]);
+    assert_eq!(enabled(&lib, &cwd), ["timem_diagram", "timem-aboutme"]);
     let mut core = AgentCore::new_with_interface_preferences(
         "{{MARKDOWN_DIAGRAM_GUIDANCE}}",
         CoreProfile {
@@ -594,7 +729,7 @@ fn timem_diagram_requires_the_selected_product_document_and_supports_local_off()
     for name in ["draw", "publish"] {
         assert!(!core.capability_contains_tool(name));
     }
-    lib.toggle(&cwd, &entry.id, false).unwrap();
+    defaults.toggle(&entry.id, false).unwrap();
     core.bind_skill_library(store.skill_library("drawing", locations).unwrap());
     assert!(!core.capability_contains_tool("draw"));
     assert!(!core.render_prompt().contains(uri));
@@ -607,66 +742,65 @@ fn timem_diagram_requires_the_selected_product_document_and_supports_local_off()
 }
 
 #[test]
-fn diagram_system_default_only_seeds_a_missing_allowlist() {
+fn bundled_skills_follow_system_settings_and_ignore_legacy_agent_choices() {
     use agent_core::skills::SkillLocations;
     let f = Fixture::new();
     let store = SessionStore::new(f.0.join("mem"));
     let locations = SkillLocations::from(None).with_builtin_skills();
     let defaults = store.default_skills(locations.clone());
-    let initial = store.skill_library("initial", locations.clone()).unwrap();
-    let independent = store
-        .skill_library("independent", locations.clone())
-        .unwrap();
-    let catalog = defaults.catalog().unwrap();
-    let id = &catalog.directories[0].entries[0].id;
-    let ep = catalog.directories[0]
-        .entries
-        .iter()
-        .find(|e| e.name == "self-modify")
-        .unwrap();
-    initial.initialize().unwrap();
-    let other = SessionStore::new(f.0.join("another_mem"));
-    let revision = defaults.catalog().unwrap().default_revision.unwrap();
-    assert_eq!(
-        other
-            .apply_default_skills(
-                locations.clone(),
-                &revision,
-                &[("initial".into(), f.0.clone())]
-            )
-            .unwrap_err(),
-        "skill_stale"
-    );
-    assert_eq!(enabled(&initial, &f.0), ["timem_diagram", "self-modify"]);
+    let original = store.skill_library("original", locations.clone()).unwrap();
+    let fresh = store.skill_library("fresh", locations.clone()).unwrap();
+    original.initialize().unwrap();
+    let rows = defaults.catalog().unwrap().directories.remove(0).entries;
+    assert_eq!(original.enabled_count(&f.0).unwrap(), 2);
+    assert_eq!(fresh.enabled_count(&f.0).unwrap(), 2);
+    let old_agent_file = store
+        .metadata_path_for_session("original")
+        .with_file_name("skills.json");
+    let mut legacy = serde_json::json!({"custom": [], "choices": {}});
+    for row in &rows {
+        legacy["choices"][&row.name] = serde_json::json!({"root":"timem://skills", "path":row.path,"id":row.id,"enabled":false});
+        for enabled in [true, false] {
+            assert_eq!(
+                original.toggle(&f.0, &row.id, enabled).unwrap_err(),
+                "skill_builtin_managed"
+            );
+        }
+    }
+    let legacy_text = legacy.to_string();
+    fs::write(&old_agent_file, &legacy_text).unwrap();
+    assert!(original.catalog(&f.0).unwrap().disabled.is_empty());
+    assert_eq!(original.enabled_count(&f.0).unwrap(), 2);
     let file = store.root().join("default_skills.json");
-    assert!(
-        !file.exists(),
-        "creating a session must not materialize MEM defaults"
-    );
-    // Explicit choices are independent, not another copy of the product defaults.
-    independent.toggle(&f.0, id, true).unwrap();
-    defaults.toggle(id, false).unwrap();
-    defaults.toggle(&ep.id, false).unwrap();
-    assert_eq!(enabled(&initial, &f.0), ["timem_diagram", "self-modify"]);
-    assert_eq!(enabled(&independent, &f.0), ["timem_diagram"]);
-    let reopened = SessionStore::new(store.root());
-    let fresh = reopened.skill_library("fresh", locations.clone()).unwrap();
+    assert!(!file.exists());
+    // A pre-upgrade empty system allowlist is an explicit system-level opt-out.
+    fs::write(&file, r#"{"custom":[],"choices":{}}"#).unwrap();
+    assert_eq!(original.enabled_count(&f.0).unwrap(), 0);
+    assert_eq!(fresh.enabled_count(&f.0).unwrap(), 0);
+    assert!(defaults.toggle(&rows[0].id, true).unwrap());
+    assert!(!defaults.toggle(&rows[0].id, true).unwrap());
+    assert_eq!(original.enabled_count(&f.0).unwrap(), 1);
     fresh.initialize().unwrap();
-    assert!(enabled(&fresh, &f.0).is_empty());
-    assert!(!fresh.catalog(&f.0).unwrap().follows_defaults);
-    reopened
-        .default_skills(locations.clone())
-        .toggle(id, true)
+    assert_eq!(fresh.enabled_count(&f.0).unwrap(), 1);
+    assert_eq!(fs::read_to_string(&old_agent_file).unwrap(), legacy_text);
+    let rev = defaults.catalog().unwrap().default_revision.unwrap();
+    let report = store
+        .apply_default_skills(locations.clone(), &rev, &[("original".into(), f.0.clone())])
         .unwrap();
-    assert_eq!(enabled(&initial, &f.0), ["timem_diagram", "self-modify"]);
-    fresh.initialize().unwrap();
-    assert!(enabled(&fresh, &f.0).is_empty());
+    assert_eq!(report.unchanged, 1);
+    assert_eq!(
+        original
+            .merge_into(&f.0, &fresh, &f.0)
+            .unwrap()
+            .choices_added,
+        0
+    );
+    assert_eq!(fresh.enabled_count(&f.0).unwrap(), 1);
     fs::write(file, b"invalid").unwrap();
-    let new = reopened.skill_library("new", locations).unwrap();
-    assert_eq!(new.initialize().unwrap_err(), "skill_settings_read");
-    assert!(enabled(&new, &f.0).is_empty());
-    assert!(enabled(&fresh, &f.0).is_empty());
-    assert_eq!(enabled(&independent, &f.0), ["timem_diagram"]);
+    assert_eq!(
+        original.enabled_count(&f.0).unwrap_err(),
+        "skill_settings_read"
+    );
 }
 
 #[test]
@@ -833,7 +967,7 @@ fn public_plugin_trees_are_walked_to_a_bounded_depth_and_listed_once() {
 }
 
 #[test]
-fn self_modify_is_only_exposed_when_the_host_and_session_both_enable_it() {
+fn timem_aboutme_requires_host_support_and_system_enablement() {
     use agent_core::{skills::SkillLocations, AgentCore, CoreProfile};
     let f = Fixture::new();
     let store = SessionStore::new(f.0.join("mem"));
@@ -844,7 +978,7 @@ fn self_modify_is_only_exposed_when_the_host_and_session_both_enable_it() {
         )
         .unwrap();
     library.initialize().unwrap();
-    let uri = "timem://skills/self-modify/SKILL.md";
+    let uri = "timem://skills/timem-aboutme/SKILL.md";
     let entry = library
         .catalog(&f.0)
         .unwrap()
@@ -867,7 +1001,10 @@ fn self_modify_is_only_exposed_when_the_host_and_session_both_enable_it() {
     assert!(core.capability_contains_tool("endpoint"));
     assert!(core.render_prompt().contains(uri));
     assert!(!core.render_prompt().contains("## 输入对象"));
-    library.toggle(&f.0, &entry.id, false).unwrap();
+    store
+        .default_skills(SkillLocations::from(None).with_builtin_skills())
+        .toggle(&entry.id, false)
+        .unwrap();
     core.bind_skill_library(library);
     assert!(!core.capability_contains_tool("endpoint"));
     assert!(!core.render_prompt().contains(uri));
@@ -882,7 +1019,7 @@ fn a_saved_selection_of_the_former_make_ep_uri_keeps_the_renamed_guide() {
     let library = store.skill_library("renamed", locations()).unwrap();
     library.initialize().unwrap();
     let legacy = "timem://skills/make-ep/SKILL.md";
-    let current = "timem://skills/self-modify/SKILL.md";
+    let current = "timem://skills/timem-aboutme/SKILL.md";
     let entry = library
         .catalog(&f.0)
         .unwrap()
@@ -891,32 +1028,307 @@ fn a_saved_selection_of_the_former_make_ep_uri_keeps_the_renamed_guide() {
         .flat_map(|dir| dir.entries)
         .find(|entry| entry.path == current)
         .unwrap();
-    assert_eq!(entry.name, "self-modify");
-    library.toggle(&f.0, &entry.id, true).unwrap();
-    // Rewrite only the saved URI: this is what a MEM written before the rename holds.
-    let file = store.metadata_path_for_session("renamed").with_file_name("skills.json");
+    assert_eq!(entry.name, "timem-aboutme");
+    let file = store.root().join("default_skills.json");
+    let choices = library.catalog(&f.0).unwrap().directories.remove(0).entries.into_iter().map(|row| {
+        (row.name, serde_json::json!({"root":"timem://skills","path":row.path,"id":row.id,"enabled":true}))
+    }).collect::<serde_json::Map<_,_>>();
+    fs::write(
+        &file,
+        serde_json::json!({"custom":[],"choices":choices}).to_string(),
+    )
+    .unwrap();
+    // The make-ep release keyed the guide by `self-modify` already, so a row
+    // saved under the make-ep URI carries the same former id as a self-modify row.
+    let former_id = agent_core::skills::former_timem_aboutme_id();
     let saved = fs::read_to_string(&file).unwrap();
-    let rewritten = saved.replace(current, legacy);
-    assert_ne!(saved, rewritten, "the enabled choice must pin the URI");
-    fs::write(&file, rewritten).unwrap();
+    let renamed = saved
+        .replace("\"timem-aboutme\":", "\"make-ep\":")
+        .replace(current, legacy)
+        .replace(entry.id.as_str(), &former_id);
+    assert_ne!(
+        saved, renamed,
+        "the saved choice must pin the former name, URI and id"
+    );
+    fs::write(&file, &renamed).unwrap();
     let reopened = store.skill_library("renamed", locations()).unwrap();
     let catalog = reopened.catalog(&f.0).unwrap();
-    assert!(catalog.inactive.is_empty(), "a pre-rename selection must not become inactive: {:?}", catalog.inactive);
-    let listed: Vec<_> = catalog
+    assert!(
+        catalog.inactive.is_empty(),
+        "a make-ep alias is not inactive: {:?}",
+        catalog.inactive
+    );
+    let guide = catalog
         .directories
         .iter()
-        .flat_map(|dir| dir.entries.iter().map(|e| (e.name.as_str(), e.path.as_str(), e.enabled)))
-        .collect();
-    assert_eq!(
-        listed,
-        // initialize() applied the product defaults; the renamed entry is on.
-        [("timem_diagram", "timem://skills/timem_diagram/SKILL.md", true), ("self-modify", current, true)]
+        .flat_map(|dir| dir.entries.iter())
+        .find(|e| e.path == current)
+        .unwrap();
+    assert_eq!(guide.name, "timem-aboutme");
+    assert!(guide.enabled, "the make-ep alias keeps the guide on");
+    let mut core = AgentCore::new(
+        "",
+        CoreProfile {
+            model: "test".into(),
+        },
+        &f.0,
     );
-    let mut core = AgentCore::new("", CoreProfile { model: "test".into() }, &f.0);
     core.bind_skill_library(reopened);
     core.enable_endpoint_authoring();
-    assert!(core.capability_contains_tool("endpoint"), "the saved selection still offers the endpoint tool");
+    assert!(
+        core.capability_contains_tool("endpoint"),
+        "the saved selection still offers the endpoint tool"
+    );
     // The resident index points at the current URI; both URIs resolve to the
     // same bundled document, so a model reading the old path still gets it.
-    assert!(core.render_prompt().contains(current), "the resident index names the current URI");
+    assert!(
+        core.render_prompt().contains(current),
+        "the resident index names the current URI"
+    );
+}
+
+#[test]
+fn a_saved_selection_under_the_former_self_modify_name_keeps_the_renamed_guide() {
+    use agent_core::{skills::SkillLocations, AgentCore, CoreProfile};
+    let f = Fixture::new();
+    let store = SessionStore::new(f.0.join("mem"));
+    let locations = || SkillLocations::from(None).with_builtin_skills();
+    let library = store.skill_library("former_name", locations()).unwrap();
+    library.initialize().unwrap();
+    let legacy = "timem://skills/self-modify/SKILL.md";
+    let current = "timem://skills/timem-aboutme/SKILL.md";
+    let entry = library
+        .catalog(&f.0)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|dir| dir.entries)
+        .find(|entry| entry.path == current)
+        .unwrap();
+    let file = store.root().join("default_skills.json");
+    let choices = library.catalog(&f.0).unwrap().directories.remove(0).entries.into_iter().map(|row| {
+        (row.name, serde_json::json!({"root":"timem://skills","path":row.path,"id":row.id,"enabled":true}))
+    }).collect::<serde_json::Map<_,_>>();
+    fs::write(
+        &file,
+        serde_json::json!({"custom":[],"choices":choices}).to_string(),
+    )
+    .unwrap();
+    // A release before the rename keyed this guide by the `self-modify` URI,
+    // so every row it legitimately enabled carries the former id.
+    let former_id = agent_core::skills::former_timem_aboutme_id();
+    assert_ne!(
+        former_id, entry.id,
+        "the former id must differ from the current one"
+    );
+    let saved = fs::read_to_string(&file).unwrap();
+    let pre_rename = saved
+        .replace("\"timem-aboutme\":", "\"self-modify\":")
+        .replace(current, legacy)
+        .replace(entry.id.as_str(), &former_id);
+    assert_ne!(
+        saved, pre_rename,
+        "the saved choice must pin the former name, URI and id"
+    );
+
+    // A real older user kept the guide on: the former name and id re-key and
+    // re-pin to the current entry, and the guide stays on.
+    fs::write(&file, &pre_rename).unwrap();
+    let reopened = store.skill_library("former_name", locations()).unwrap();
+    let catalog = reopened.catalog(&f.0).unwrap();
+    assert!(
+        catalog.inactive.is_empty(),
+        "a pre-rename selection is not inactive: {:?}",
+        catalog.inactive
+    );
+    let guide = catalog
+        .directories
+        .iter()
+        .flat_map(|dir| dir.entries.iter())
+        .find(|e| e.path == current)
+        .unwrap();
+    assert_eq!(guide.name, "timem-aboutme");
+    assert!(
+        guide.enabled,
+        "the former-name selection must keep the guide on"
+    );
+
+    // An id no release ever reviewed was never an enabled guide. Renaming must
+    // not promote it: the row stays under its former name and is not rewritten,
+    // so the guide follows the system default instead of the row turning it on.
+    let unreviewed = pre_rename.replace(&former_id, &"0".repeat(former_id.len()));
+    fs::write(&file, &unreviewed).unwrap();
+    let reopened = store.skill_library("former_name", locations()).unwrap();
+    let catalog = reopened.catalog(&f.0).unwrap();
+    let guide = catalog
+        .directories
+        .iter()
+        .flat_map(|dir| dir.entries.iter())
+        .find(|e| e.path == current)
+        .unwrap();
+    assert!(
+        !guide.enabled,
+        "a stale id must not be upgraded into an enabled builtin: {:?}",
+        guide
+    );
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        unreviewed,
+        "reading never rewrites the saved setting"
+    );
+
+    // Restore the reviewed pre-rename selection for the Core check below.
+    fs::write(&file, &pre_rename).unwrap();
+    let reopened = store.skill_library("former_name", locations()).unwrap();
+    let catalog = reopened.catalog(&f.0).unwrap();
+    assert!(
+        catalog.inactive.is_empty(),
+        "a pre-rename selection is not inactive: {:?}",
+        catalog.inactive
+    );
+    let guide = catalog
+        .directories
+        .iter()
+        .flat_map(|dir| dir.entries.iter())
+        .find(|e| e.path == current)
+        .unwrap();
+    assert!(guide.enabled);
+    let mut core = AgentCore::new(
+        "",
+        CoreProfile {
+            model: "test".into(),
+        },
+        &f.0,
+    );
+    core.bind_skill_library(reopened);
+    core.enable_endpoint_authoring();
+    assert!(
+        core.capability_contains_tool("endpoint"),
+        "the former-name selection still offers the endpoint tool"
+    );
+}
+
+#[test]
+fn an_external_skill_merely_named_like_the_former_guide_keeps_its_own_selection() {
+    let f = Fixture::new();
+    // A user skill whose front matter happens to carry the guide's former name.
+    f.write("home/.agents/skills/old-name", "self-modify");
+    let cwd = f.0.join("project");
+    let library = f.library("same_name");
+    let catalog = library.catalog(&cwd).unwrap();
+    let external = catalog
+        .directories
+        .iter()
+        .flat_map(|dir| dir.entries.iter())
+        .find(|e| e.name == "self-modify" && e.path.ends_with("old-name/SKILL.md"))
+        .expect("the user skill is listed")
+        .clone();
+    library.toggle(&cwd, &external.id, true).unwrap();
+    drop(library);
+    let reopened = f.library("same_name");
+    let catalog = reopened.catalog(&cwd).unwrap();
+    assert!(catalog.inactive.is_empty(), "{:?}", catalog.inactive);
+    let still = catalog
+        .directories
+        .iter()
+        .flat_map(|dir| dir.entries.iter())
+        .find(|e| e.id == external.id)
+        .expect("the user skill stays listed");
+    assert!(
+        still.enabled,
+        "an external same-name skill must keep its own selection"
+    );
+}
+
+/// The Agent's own view (`timem self skills`) never lists a builtin: the
+/// Builtin directory is removed while ordinary entries keep their effective
+/// state, and toggling still refuses builtin ids through the library.
+#[test]
+fn self_catalog_hides_builtin_directories_but_keeps_ordinary_state() {
+    use agent_core::skills::SkillLocations;
+    use timem_ui_contract::skills::SkillScope;
+    let f = Fixture::new();
+    let cwd = f.0.join("project");
+    f.write("project/.agents/skills/ordinary", "ordinary");
+    let store = SessionStore::new(f.0.join("mem"));
+    let locations = SkillLocations::from(Some(f.0.join("home"))).with_builtin_skills();
+    let lib = store.skill_library("self", locations).unwrap();
+    lib.initialize().unwrap();
+
+    let full = lib.catalog(&cwd).unwrap();
+    let builtin: Vec<(String, String)> = full
+        .directories
+        .iter()
+        .filter(|d| d.scope == SkillScope::Builtin)
+        .flat_map(|d| d.entries.iter().map(|e| (e.id.clone(), e.name.clone())))
+        .collect();
+    assert!(!builtin.is_empty(), "fixture must expose builtin skills");
+    let builtin_dirs = full
+        .directories
+        .iter()
+        .filter(|d| d.scope == SkillScope::Builtin)
+        .count();
+    let ordinary_id = full
+        .directories
+        .iter()
+        .flat_map(|d| d.entries.iter())
+        .find(|e| e.name == "ordinary")
+        .map(|e| e.id.clone())
+        .expect("ordinary skill discovered from the project cwd");
+
+    let self_view = lib.self_catalog(&cwd).unwrap();
+    assert!(
+        self_view
+            .directories
+            .iter()
+            .all(|d| d.scope != SkillScope::Builtin),
+        "no builtin directory in the self view"
+    );
+    assert_eq!(
+        self_view.directories.len() + builtin_dirs,
+        full.directories.len()
+    );
+    let listed: Vec<String> = self_view
+        .directories
+        .iter()
+        .flat_map(|d| d.entries.iter().map(|e| e.name.clone()))
+        .collect();
+    assert!(builtin.iter().all(|(_, name)| !listed.contains(name)));
+    assert!(listed.contains(&"ordinary".to_string()));
+    assert!(self_view.default_revision.is_none());
+    // Builtins never leak through the inactive/disabled lists either.
+    assert!(self_view.inactive.is_empty() && self_view.disabled.is_empty());
+
+    // Ordinary toggle through the library is reflected by the next self view.
+    assert!(!self_view
+        .directories
+        .iter()
+        .flat_map(|d| d.entries.iter())
+        .any(|e| e.id == ordinary_id && e.enabled));
+    lib.toggle(&cwd, &ordinary_id, true).unwrap();
+    let after = lib.self_catalog(&cwd).unwrap();
+    assert!(after
+        .directories
+        .iter()
+        .flat_map(|d| d.entries.iter())
+        .any(|e| e.id == ordinary_id && e.enabled));
+    // A builtin id never becomes toggleable from the self path.
+    for (id, _) in &builtin {
+        assert_eq!(
+            lib.toggle(&cwd, id, false).unwrap_err(),
+            "skill_builtin_managed"
+        );
+    }
+    // Among ordinary Skills only `ordinary` is on; builtins keep their own
+    // system-managed state and stay outside this view.
+    let ordinary_on: Vec<String> = lib
+        .self_catalog(&cwd)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|d| d.entries)
+        .filter(|e| e.enabled)
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(ordinary_on, ["ordinary"]);
 }

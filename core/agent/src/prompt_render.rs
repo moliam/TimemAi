@@ -31,6 +31,7 @@ pub(crate) const MANUAL_CONTEXT_COMPRESS_TRAILER: &str = concat!(
     context_compress_caution!(),
     "Your tool calls must start with context_compress:"
 );
+const REASON_EFFORT_GUIDANCE: &str = "Adjust reasoning effort based on task progress and how often your attempts succeed or fail. Balance quality and efficiency, and avoid frequent adjustments.";
 const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nBatch independent calls when useful. Text alongside calls is visible progress; text alone cannot finish the turn.";
 const NATIVE_RESPONSE_MODE_INSTRUCTION: &str =
     "Use the API tool-call channel for runtime capabilities; ordinary response text is user-visible progress or answers.";
@@ -197,6 +198,9 @@ fn visible_role(prompt_type: &str) -> VisiblePromptRole {
         "llm_response" | "llm_response_raw_xml" | "llm_free_talk" => VisiblePromptRole::You,
         "model_reasoning" => VisiblePromptRole::Thinking,
         "context_compression_summary" => VisiblePromptRole::ContextCompressionSummary,
+        crate::native_compaction::NATIVE_COMPACTION_RECORD_PROMPT_TYPE => {
+            VisiblePromptRole::Runtime
+        }
         "result_of_llm_action" | "response_repair" | "context_compressed" => {
             VisiblePromptRole::Runtime
         }
@@ -307,6 +311,7 @@ pub(crate) fn render_static_prompt_for_mode(
         tool_call_mode,
         InterfacePreferences::default(),
         "",
+        crate::ExternalReplyGuidance::default(),
     )
 }
 
@@ -318,6 +323,7 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     tool_call_mode: ToolCallMode,
     interface_preferences: InterfacePreferences,
     user_system_prompt: &str,
+    external_reply_guidance: crate::ExternalReplyGuidance,
 ) -> String {
     // 1. Fill {{RESPONSE_PROTOCOL_SECTION}} from protocol suite
     let protocol_section = if tool_call_mode == ToolCallMode::Native {
@@ -393,6 +399,11 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     } else {
         capabilities.enrich_static_prompt_for_protocol(&with_protocol, protocol_suite.lang_format())
     };
+    let with_caps = if capabilities.contains_tool("reason_effort") {
+        format!("{with_caps}\n\n{REASON_EFFORT_GUIDANCE}")
+    } else {
+        with_caps
+    };
     // A containment note is appended only when the platform actually runs
     // inside a managed facility (cgroup scope / job object); platforms
     // without one keep the catalog untouched.
@@ -417,11 +428,26 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
         static_prompt
     };
 
+    // Runtime guidance is a Core constant and stays a separate section so it is
+    // never merged with, edited through, or confused for user text.
+    let static_prompt = if external_reply_guidance.any() {
+        let mut guidance = crate::EXTERNAL_REPLY_GUIDANCE.to_string();
+        if external_reply_guidance.feishu {
+            guidance.push(' ');
+            guidance.push_str(crate::EXTERNAL_REPLY_FEISHU_GUIDANCE);
+        }
+        format!(
+            "{static_prompt}\n\n{}\n\n{guidance}",
+            crate::EXTERNAL_REPLY_GUIDANCE_HEADING
+        )
+    } else {
+        static_prompt
+    };
     // This is literal user text, not another input to template substitution.
     let static_prompt = if user_system_prompt.is_empty() {
         static_prompt
     } else {
-        format!("{static_prompt}\n\n## User-defined system prompt for this session\n\n{user_system_prompt}")
+        format!("{static_prompt}\n\n## User-defined system prompt\n\n{user_system_prompt}")
     };
     protocol_suite
         .prompt_boundaries()
@@ -453,6 +479,35 @@ pub(crate) struct ResidentDeltas {
     /// mailbox address this is re-sent on every request: peers join and leave
     /// while a Session lives, and the model must address the current roster.
     pub team: Option<String>,
+    pub checkpoint: CheckpointResidents,
+}
+
+/// Runtime-owned restatements, independent of the checkpoint's wire format.
+#[derive(Debug, Default)]
+pub(crate) struct CheckpointResidents {
+    pub roles: Vec<String>,
+    pub tool_repo: Option<String>,
+    pub scopes: Option<String>,
+    pub restart: Option<String>,
+    pub runtime: String,
+}
+
+impl CheckpointResidents {
+    fn append(&self, out: &mut String, boundaries: &PromptBoundarySpec) {
+        if !self.roles.is_empty() {
+            append_runtime_delta(out, boundaries, "resident_roles", &self.roles.join("\n\n"));
+        }
+        for (id, text) in [
+            ("resident_tool_repo", self.tool_repo.as_deref()),
+            ("resident_scopes", self.scopes.as_deref()),
+            ("resident_restart", self.restart.as_deref()),
+            ("resident_runtime", Some(self.runtime.as_str())),
+        ] {
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                append_runtime_delta(out, boundaries, id, text);
+            }
+        }
+    }
 }
 
 pub(crate) const RESIDENT_PREFIX: &str = "resident_";
@@ -534,7 +589,30 @@ pub(crate) fn render_prompt_with_residents(
 ) -> String {
     let mut out = rendered_static_prompt.to_string();
     residents.append(&mut out, protocol_suite.prompt_boundaries(), can_read);
-    append_rendered_deltas_for_mode(&mut out, deltas, protocol_suite, tool_call_mode);
+    // Keep the stable prefix unchanged and the runtime snapshot immediately
+    // after its checkpoint, not after newer work that supersedes the snapshot.
+    let split = if residents.checkpoint.runtime.is_empty() {
+        0
+    } else {
+        deltas
+            .iter()
+            .rposition(|delta| {
+                delta.slices.iter().any(|slice| {
+                    matches!(
+                        slice.prompt_type.as_str(),
+                        "context_compression_summary"
+                            | crate::native_compaction::NATIVE_COMPACTION_RECORD_PROMPT_TYPE
+                    ) && !delta.hidden_slice_ids.contains(&slice.slice_id)
+                })
+            })
+            .map_or(0, |i| i + 1)
+    };
+    let (history, continuation) = deltas.split_at(split);
+    append_rendered_deltas_for_mode(&mut out, history, protocol_suite, tool_call_mode);
+    residents
+        .checkpoint
+        .append(&mut out, protocol_suite.prompt_boundaries());
+    append_rendered_deltas_for_mode(&mut out, continuation, protocol_suite, tool_call_mode);
     if tool_call_mode != ToolCallMode::Native {
         out.push_str("\n\n");
         out.push_str(&formatted_response_trailer());

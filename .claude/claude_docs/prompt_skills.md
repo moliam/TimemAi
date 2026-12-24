@@ -1,6 +1,6 @@
 # Prompt 协议、模型能力与会话 Skill
 <!-- Topic: prompt_skills | Created: 2026-12-21 | Updated: 2026-12-24 -->
-<!-- Size: ~57 lines | Archive at: 600 lines -->
+<!-- Size: ~60 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 静态模板 `resources/system_prompt/system_prompt.md`；实际拼装查 `core/agent/src/prompt_render.rs`，不能只看模板。
@@ -34,10 +34,12 @@ Related: [data_model.md §会话落盘] [architecture.md §Turn 与输入] [test
 Related: [testing.md §协议验收] [data_model.md §空间与配置] [hardware_ops.md §配置来源] [project_structure.md §按改动定位]
 
 ## §Skill 与 MCP
-- 内置 `self-modify`（原 `make-ep`，旧 URI 是同一文档的只读别名，只有当前 URI 进目录）是 Agent 改自身配置的按需入口：正文不常驻，选中且 Web Host 提供私有通道时才多出 `endpoint` 工具；Skill 开关与系统提示词仍只能用户在面板改，Skill 明确要求不绕过。新增自我修改能力时在 SKILL.md 的范围表加行并配独立窄工具与确认，不做成大工具。它只在支持私有工具通道的 Web Host 且会话选择时注入；使用现有接入点保存/广播，不热改目录。自定义 Chat 的 `requirements.wire` 优先于为单一网关新增 provider。验收要跑未入目录的模型，验证关闭档删字段和续轮身份隔离；见 `docs/model-endpoint-architecture.md`。
-- Skill 索引每行一个 `[名称, 简介, 路径]` JSON 数组，简介前 160 字符，整段最多 12 KiB。正文按需 `readfile`，后续引用相对 Skill 定位。
-- 未保存 `default_skills.json` 才使用初始内置 `timem_diagram`、`self-modify`。空列表是明确关闭；读取失败也不回退启用。创建会话即写 `skills.json`。
-- 普通模板修改不追改已建会话。显式 `apply_all` 按模板 revision 校验，Host 选目标，覆盖内置/用户级选择并保留项目与自定义项。
+- Agent 菜单「接受外部请求」只打开 Host 配置面板，不提交聊天任务；外部接入属于用户配置，不由 `timem-aboutme` 代开。手动 `timem feishu` 仍内置，见 `docs/agent-api.md`。
+- 内置 `timem-aboutme`（原 `self-modify`，更早 `make-ep`；旧 URI 是同一文档的只读别名，旧名下已保存的选择在加载时迁移，只有当前 URI 进目录；重键只接受**改名前发行版实际签发的 id**——`former_aboutme_id()` = `identity(ROOT, self-modify URI, 同, "builtin-v1")`，HEAD 对 `make-ep` 行也映射到同一 id，其他 id 的旧行在旧版本本就不启用、原样留在旧键下不升级，文件不被重写；见 `skill_library::a_saved_selection_of_the_former_make_ep_uri…` / `…under_the_former_self_modify_name…`）是 Agent 改自身配置的按需入口：正文不常驻，选中且 Web Host 提供私有通道时才多出 `endpoint` 工具；Skill 开关与系统提示词仍只能用户在面板改，Skill 明确要求不绕过。发行版新增运行参数优先用 `timem-aboutme/cli.rs` → `skill_cli.rs` → Host 现有 UI 更新路径，不新增 schema。按当前活动接入点设置而非改共享默认值，独立确认后检查下一请求（`stream-preview-product.mjs` 场景 `timem-aboutme`）。它只在支持私有工具通道的 Web Host 且系统启用时注入；使用现有接入点保存/广播，不热改目录。自定义 Chat 的 `requirements.wire` 优先于为单一网关新增 provider。验收要跑未入目录的模型，验证关闭档删字段和续轮身份隔离；见 `docs/model-endpoint-architecture.md`。
+- Skill 索引每行一个 `[名称, 简介, 路径]` JSON 数组，简介前 160 字符，普通索引最多 12 KiB，另外附固定内置条目。正文按需 `readfile`，后续引用相对 Skill 定位。
+- Skill 管理和分享只保存配置，新 Turn 才刷新已启用索引；同 Turn 续跑不因此刷新，显式换 CWD 另行校验。旧预览 ID 拒绝改动或删除的外部文件，但普通 `readfile` 不锁定已预览版本。见 `skill_library::skill_changes_follow_turn_boundaries_and_require_review_of_changed_files`。
+- 内置 Skill 默认对所有 Agent 启用，只跟随 MEM 的系统设置；旧 Agent 单独开关忽略，旧系统关闭状态保留。创建 Agent 只冻结普通 Skill 模板。
+- 普通模板修改不追改已建会话。显式 `apply_all` 按模板 revision 校验，Host 选目标，只覆盖普通用户级选择并保留项目与自定义项。
 - MCP 服务定义由 MEM 共享，定义是否可用、默认是否开启、是否连接是三个不同维度。新 Web 会话 `mcp_selection_customized=false` 时跟随默认。
 - 首次实际修改 MCP（包括关完）保存独立选择；旧记录缺少标记按独立处理。只查看不改变跟随状态，默认服务连接失败不阻塞发问。
 - 同组分享是一次合并、不持续同步；Skill 保留已有同名决定，MCP 只补可用缺项。操作结果直回和变更通知分开，见 [api_overview.md §有序事件]。
@@ -55,4 +57,4 @@ Related: [data_model.md §空间与配置] [api_overview.md §有序事件] [tes
 Related: [data_model.md §图件存储] [testing.md §协议验收] [troubleshooting.md §图示滚动] [project_structure.md §启动路径]
 
 ---
-*Updated: 2026-12-24 | Reason: 记录会话 System 后缀及私有回包验收*
+*Updated: 2026-12-25 | Reason: 补充 timem-aboutme 重键的已审核 id 规则（交叉 review 发现）*

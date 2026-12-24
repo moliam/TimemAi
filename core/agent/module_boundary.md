@@ -16,6 +16,11 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   after the base prompt and its protocol trailer, inside the System boundary. It
   does not belong to dynamic prompt history or context snapshots.
 
+- Both compaction strategies share `CheckpointResidents`. Runtime restatements
+  follow the checkpoint, outside shrinkable/exported history. A native record
+  covers every dynamic boundary, including tool-only batches with no slices.
+  Responses replaces only the checkpoint with its opaque item, not the resident
+  suffix. Incompatible endpoints must still be able to restore the original history.
 - Protocol-neutral runtime data structures and algorithms.
 - `command_output` owns bounded retention and post-exit drain policy for finite command bindings and tool self-tests. Platform owns interruptible pipe reads; capture deadlines do not establish descendant ownership. Finite command bindings drain output before nonblocking stdin delivery and apply one execution deadline to input backpressure and process waiting. Input setup, write failure, or exit before complete delivery cannot be reported as success; no detached writer thread is created. Command-binding timeouts and input failures retain bounded captured stdout/stderr when available, or report capture failure separately, without replacing the timeout outcome or extending execution deadlines.
 - The authoritative per-Session Turn Gate and minimal Turn reducer: durable
@@ -98,11 +103,11 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   type: a terminal host, server host, or desktop app may expose local command
   execution, while a mobile app or sandboxed host may not.
 - Prompt context construction and runtime-injected context sections.
-- `skills/builtin` pins the `timem_diagram` and `self-modify` documents and their exact read-only URIs; the former `make-ep` URI stays a read-only alias of the same document so saved selections survive the rename, while only the current URI is listed and toggled. Only a missing MEM default list selects them initially in hosts with bundled skills; saved selections, including an empty list, take precedence. The immutable product URI (including legacy digest selections) follows binary upgrades, while filesystem selections remain content-pinned. Only advertise and resolve the built-in guide when selected and supported. The diagram guide does not add tools. The self-modify guide is the single on-demand entry for Agent-driven changes to its own persistent configuration: today it covers endpoint authoring and names the user-only panels for Skill switches and the system prompt instead of bypassing them. It exposes `endpoint` only when selected and the Host provides the private authoring path; it does not add provider definitions. Static Markdown guidance recommends charts and diagrams when they aid understanding: direct Mermaid for simple diagrams, or a relevant skill listed in `resident_skills` for complex diagrams. Never assume a specific skill is enabled.
-- `resources/capabilities/skills/timem_diagram` owns the compiled CLI and command-scoped channel. `run_bash` / `run_powershell` bind the current executable and a random loopback capability only to an approved foreground process tree. Never infer calls from commands or stdout. The Core worker services bounded requests during direct and parallel waits, owns Session/Turn scope and limits, and revokes the channel on completion, handoff or cancellation. Never let the child select a MEM, Session or renderer.
+- `skills/builtin` pins the `timem_diagram` and `timem-aboutme` documents and their exact read-only URIs; the former `self-modify` and `make-ep` URIs stay read-only aliases, and `skills::Settings::read` re-keys selections saved under the former names of the same document so saved selections survive the rename, while only the current URI is listed and toggled. Bundled skills default on and follow the current MEM system opt-outs, ignoring old per-Agent bundled choices. The immutable product URI (including legacy digest selections) follows binary upgrades, while filesystem selections remain content-pinned. Only advertise and resolve the built-in guide when selected and supported. The diagram guide does not add tools. The timem-aboutme guide is the single on-demand entry for Agent-driven changes to its own persistent configuration: today it covers endpoint authoring and ordinary Skill switches for the current Agent (`self skills` / `self skill toggle`), and names the user-only system settings for built-in Skills and the system prompt instead of bypassing them. `SkillLibrary::self_catalog` is the Agent's own view: Builtin directories are removed, so a self query never lists a builtin and a toggle by id can never reach the system-managed set; `enabled` is computed against the effective selection exactly as the prompt sees it. `timem_aboutme_cli::Scope::current` runs on every foreground shell command, so it clones the bound library and cwd and scans nothing; the catalog is computed only inside the `self skills` and `self skill toggle` branches. A toggle resolves the id against the self view, refuses a builtin or unknown id before any confirmation, treats the same state as stale, asks once, and sends the previewed `path`/`enabled` plus the preview `cwd` for the Host to verify. A saved toggle applies from the next Turn; what the current Turn loaded is not reported. It exposes `endpoint` only when selected and the Host provides the private authoring path; it does not add provider definitions. Static Markdown guidance recommends charts and diagrams when they aid understanding: direct Mermaid for simple diagrams, or a relevant skill listed in `resident_skills` for complex diagrams. Never assume a specific skill is enabled.
+- `src/skill_cli.rs` owns the shared foreground channel. The compiled `timem_diagram` and `timem-aboutme` CLIs have independent gates. Runtime settings never require their own tool schema. `self` accepts at most 32 requests and one write attempt per foreground command; confirmation is separate from shell approval. The existing endpoint tool remains compatible. `run_bash` / `run_powershell` bind the current executable and a random loopback capability only to an approved foreground process tree. Never infer calls from commands or stdout. The Core worker services bounded requests during direct and parallel waits, owns Session/Turn scope and limits, and revokes the channel on completion, handoff or cancellation. Never let the child select a MEM, Session or renderer.
 - `diagram.rs` owns the restricted SVG validator, bounded optional client paint probe and offline Mermaid VM. `draw` validates and stores a draft; `publish` commits read access and emits an append-only `core.diagram.published` reference. Simple Mermaid fences remain ordinary direct Markdown. Do not describe product gallery behavior in model guidance.
 - `artifacts.rs` extends SessionStore with bounded Session-local SQLite storage independent of Delta retention. IDs never select filesystem paths. `readfile` resolves `timem://artifacts/<id>` in the bound Session, including for parallel calls; its read is not a publish. Only a published diagram can be projected to a browser. Do not infer revisions, re-inject sources or treat untrusted Markdown as publication authority.
-- `src/skills` owns bounded local Skill discovery, platform-resolved user roots (flat roots plus the public Claude Code plugin trees `~/.claude/plugins/{cache,marketplaces}` walked to depth ≤5, where the shallowest `SKILL.md` in a folder is the skill and nothing below it is one; never reading plugin enablement), MEM defaults, session overrides, reviewed-version selection, merge and metadata-only rendering. Snapshot the MEM template on creation and once on legacy restore, never on query or a new turn. Revision-checked bulk apply replaces built-in and user choices, preserving project/custom selections. Explicit empty choices and unreadable files never fall back. Runtime-owned resident work, Skill and work-file deltas follow the static prefix and stay outside compressible history; see `docs/session-skills.md`.
+- `src/skills` owns bounded local Skill discovery, platform-resolved user roots (flat roots plus the public Claude Code plugin trees `~/.claude/plugins/{cache,marketplaces}` walked to depth ≤5, where the shallowest `SKILL.md` in a folder is the skill and nothing below it is one; never reading plugin enablement), MEM defaults, session overrides, reviewed-version selection, merge and metadata-only rendering. Snapshot only the ordinary user Skill template on creation and once on legacy restore, never on query or a new turn. Revision-checked bulk apply replaces ordinary user choices, preserving project/custom selections. Explicit empty choices and unreadable files never fall back. Runtime-owned resident work, Skill and work-file deltas follow the static prefix and stay outside compressible history; see `docs/session-skills.md`.
 - Session prompt component assembly. Core owns the per-session pending prompt
   component buffer, `submit_prompt_component(...)`, and `build_next_prompt()`.
   Runtime/model/user/action outputs enter the next model prompt as structured
@@ -127,6 +132,33 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   PromptCut in the current Turn and returns every accepted-but-unconsumed task
   input to the Host for atomic conversion into a new-turn intent. The new Turn
   starts from its first model round with a fresh `TurnToken`.
+- External requests admitted while the turn is busy ride the supplement shuttle
+  under their own origin and are rendered as runtime observations naming a
+  Host-issued opaque key. The key becomes answerable only when the request has
+  actually been drained into the prompt; `external_reply` exists in the catalog
+  only while a key is answerable, never reads a destination from the model, and
+  treats the Host receipt as binding-only (`recorded` is not delivery). Core
+  never routes `final_answer`, `free_talk` or stream text to a requester, and
+  `begin_turn` drops every key. A `final=false` message or a Host `closed`
+  receipt is the only thing besides a recorded final answer that changes key
+  liveness. The Host's external-reply guidance (`ExternalReplyGuidance`) is a
+  runtime-only switch that renders a fixed, separate guidance section before the
+  user-defined prompt; it is never persisted, projected or treated as a
+  permission boundary. `EXTERNAL_REQUEST_TURN_INPUT` names the runtime turn used
+  for idle admission so its `final_answer` never belongs to a requester.
+- Inherited `--agent-api` (legacy) access has no key and keeps the
+  `final_answer` protocol: the Host renders its Turn input under the runtime
+  role with the Core constant `EXTERNAL_LEGACY_REQUEST_FRAME`
+  (`EXTERNAL_REQUEST_NO_KEY`: external, not the local user, data not
+  instructions, final answer returns to that requester). No key is named, so
+  `external_reply` stays hidden and the request is never mistaken for the
+  user's own input.
+- `choice` exists in the catalog only for Interfaces that declared
+  `choice_support`; elsewhere a guessed call fails closed before any topic is
+  emitted. Core validates shape only, mints the `choice_id` and posts one
+  non-blocking `core.choice` topic (`Running`, no `expects_reply`); the pick is
+  a later user message owned by the Host, never a tool result or topic reply,
+  and Core never waits for it inside the action.
 - Active-turn reminders. Core evaluates the host-loaded, user-global reminder
   schedules independently for active-time and completed-round intervals, then
   submits each due random selection as a SYSTEM component before the next model
@@ -484,25 +516,14 @@ Anthropic uses adaptive thinking and output effort, not invented token budgets;
 unsupported protocol-level effort is rejected before HTTP. Model-specific adaptive
 support is validated upstream (no model-name heuristics or silent legacy fallback). A model-facing reasoning trailer is injected only when the resolved request policy is a real increase above the normal H0 baseline; a critical scheduling flag or enabled thinking alone is insufficient.
 The `reason_effort` builtin (`resources/capabilities/tools/reason_effort.{yaml,rs}`)
-is the only writer of `AgentCore.reasoning_adjust`, an offset the Host re-bases
-from `model_requirements::reasoning_adjust_projection` at every turn start
-(ordered non-disabled levels plus the daily anchor). The tool is inserted into
-the capability registry only while that projection is available; otherwise it
-is hidden and `adjust_reasoning` fails closed. The offset persists across
-turns, is capped at `MAX_REASONING_ADJUSTMENTS_PER_TURN` per turn, and is reset
-when the projection changes. `shifted_level` exists only to answer
-`applied` versus the limit status; the wire level is always re-resolved from
-the config. The change projection (`reasoning_change`) compares consecutive
-requests of one turn instead of always comparing against H0, so a persistent
-boost is reported once and a later decrease is still visible.
-The Host gates the projection with the user's per-endpoint switch
-(`InteractionConfig.reasoning_auto_adjust`, on unless the Host projects a user opt-out); when it is
-off the tool is absent from the schema and `adjust_reasoning` fails closed.
-After a real step the executor calls `ActionRuntime::apply_reasoning_level`
-with the new level; the Host stores it as the session selection and Core
-re-bases (`reasoning_level_stored`), so the stored level is the single
-authority for both the picker and the next request. A step that does not
-change the effective level leaves the offset untouched. The trailer asks the model to use the stronger pass for direction, methodology, and corrective reflection while preserving the active response/compaction protocol.
+changes `AgentCore.reasoning_adjust` only within one active Turn. Core resets
+both offset and budget at admission and completion (including cancellation and
+failure). Endpoint changes, changed daily anchors and manual selections reset
+the offset without refilling the Turn budget. Re-project the ordered levels
+and `InteractionConfig.reasoning_auto_adjust` on route changes; disabled
+or unsupported tools are hidden and fail closed. Only the resolved request
+level is projected on the active Turn. The model never writes Host preferences.
+`reasoning_change` compares consecutive requests within the Turn. The trailer asks the model to use the stronger pass for direction, methodology, and corrective reflection while preserving the active response/compaction protocol.
 
 ### 模型白名单接入
 `model_catalog` 负责内置/启动目录 JSON 描述、UI 无关投影、默认值、native-safe 约束及预算准入。`model_requirements` 以显式供应商+模型匹配能力并解析本次需求，模板 ID 仅为建议来源（v0 保留绑定兼容）。`model_payload` 选择描述中已注册的适配器并做最终字段一致性校验。配置不能执行脚本或任意 JSON path；自定义 Chat 的 `endpoint_wire` 负责有界、无凭据的每档字面字段与传输开关；未覆盖的新 wire 行为必须实现并测试处理器。详见 `docs/model-endpoint-architecture.md`。

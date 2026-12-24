@@ -17,7 +17,7 @@ MCP 的服务定义（命令、URL、密钥）一直是 MEM 级、所有会话�
 
 ## 默认值的生效范围
 
-**Skill**：新建时保存默认选择快照，修改默认值只影响之后新建的会话。缺少 `skills.json` 的旧会话在恢复时一次性保存当时的默认选择，后续不跟随。只有点击「立即应用到所有会话」并确认才会覆盖当前 MEM 各会话的内置和用户级选择，保留项目和自定义选择；下次任务生效。详见 [系统默认 Skill](session-skills.md#系统默认-skill)。
+**Skill**：内置项默认启用，已有和新建 Agent 均跟随当前 MEM 的系统开关。普通用户 Skill 在创建或首次旧 Agent 恢复时保存模板快照；仅显式批量应用更新现有 Agent 的普通用户选择。详见 [系统默认 Skill](session-skills.md#系统默认-skill)。
 
 **MCP** 仍按以下规则跟随：
 
@@ -43,7 +43,7 @@ MCP 的服务定义（命令、URL、密钥）一直是 MEM 级、所有会话�
 
 一级菜单 **Skills / MCP**，两个子页：
 
-- **默认 Skill**：未保存系统列表时，仅启用产品内置 `timem_diagram`。已有列表（含空列表）和独立会话均不追加默认项。
+- **默认 Skill**：只有此处可开关内置 Skill；这里也管理普通用户 Skill 模板。
 - **默认 MCP**：列出当前 MEM 的全部 MCP 定义，每项一个“默认启用”开关，并显示连接状态和
   工具数。服务的增删改仍在会话的 MCP 面板完成，因为定义是共用的，不区分会话。
 
@@ -66,6 +66,6 @@ MCP 的服务定义（命令、URL、密钥）一直是 MEM 级、所有会话�
 - Host：`mcp_default_is_followed_by_new_sessions_and_only_by_them`、
   `mcp_group_share_adds_missing_servers_to_group_peers_only`、
   `mcp_group_share_without_a_group_or_servers_changes_nothing`、
-  `skill_defaults_freeze_at_creation_and_restore_and_apply_once_across_groups`、
+  `builtin_skill_switches_invalidate_system_and_agent_views_without_bulk_apply`、
   `skill_share_group_merges_into_every_group_peer_once_and_leaves_others_alone`。
-- Core：`diagram_system_default_only_seeds_a_missing_allowlist`（内置 Skill 初始值和关闭持久化）、`legacy_session_without_mcp_selection_field_keeps_its_own_selection`（旧文件兼容）。
+- Core：`bundled_skills_follow_system_settings_and_ignore_legacy_agent_choices`（内置 Skill 初始值和关闭持久化）、`legacy_session_without_mcp_selection_field_keeps_its_own_selection`（旧文件兼容）。

@@ -225,17 +225,17 @@ impl Settings {
                 let mut entries = Vec::new();
                 for uri in builtin::URIS {
                     let mut entry = builtin::entry(uri);
-                    entry.enabled = self.choices.get(&entry.name).is_some_and(|c| {
-                        c.enabled
-                            && builtin::is_reference(&c.root, &c.path)
-                            && matches!(
-                                c.path.to_str(),
-                                Some(path) if path == *uri
-                                    || (*uri == builtin::SELF_MODIFY && path == builtin::SELF_MODIFY_LEGACY)
-                            )
-                            && c.id == entry.id
-                    });
-                    if entry.enabled {
+                    entry.enabled = if let Some(off) = &self.builtin_off {
+                        !off.iter().any(|item| item == *uri)
+                    } else {
+                        self.choices.get(&entry.name).is_some_and(|c| {
+                            c.enabled
+                                && builtin::is_reference(&c.root, &c.path)
+                                && c.path.to_str() == Some(*uri)
+                                && c.id == entry.id
+                        })
+                    };
+                    if entry.enabled && self.builtin_off.is_none() {
                         active.insert(entry.name.clone());
                     }
                     if *uri == builtin::DIAGRAM {

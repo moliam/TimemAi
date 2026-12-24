@@ -19,9 +19,9 @@ Core 是唯一语义权威。链路：接入点配置 → 能力与配置校验 
 
 允许推理集合与日常强度分离。集合顺序来自模型声明；用户只选择子集，不通过排列改变强弱。未知集合不推测排序。H0 每次实际采用；H1 在压缩与周期复核时，从非 none 且不低于 H0 的集合取第二高，只有一项取该项；不降级。默认随日常推理开启，显式关闭保留。只有实际升级时投影 old/new，不展示思维内容。
 
-模型侧可通过内置工具 `reason_effort`（`op: boost|decrease`，可选 `reason`）在已声明的有序集合内一步步调整：每次请求的有效档位 = 日常档位 + 偏移（在非 none/disabled 的集合内 clamp）。偏移由 Core 持有并跨 Turn 持久；每 Turn 最多 4 次调整；端点的有序子集或日常锚点变化时偏移归零。H1 与偏移叠加时取两者较高者，阈值压缩永不因 decrease 降级。可用档位就是用户为该接入点开启的 `allowed_reasoning` 子集（目录模型再与模型 efforts 取交），不假定存在名为 low 的最低档：decrease 在子集内往低走一步，到子集最低档即回 `cannot decrease, already at low limit`；boost 同理到子集最高档回 `cannot boost, already at high limit`。工具只返回 `applied` 或上述两种触界文案，不向模型暴露档位名或集合大小。
+模型侧可通过内置工具 `reason_effort`（`op: boost|decrease`，可选 `reason`）在已声明的有序集合内一步步调整：每次请求的有效档位 = 日常档位 + 偏移（在非 none/disabled 的集合内 clamp）。偏移只属于当前 Turn，不写入 Agent 或接入点配置；每 Turn 最多调用 4 次。切换端点、修改日常档位或关闭自动调整时清除偏移，不补充次数。H1 与偏移叠加时取两者较高者，阈值压缩永不因 decrease 降级。可用档位就是用户为该接入点开启的 `allowed_reasoning` 子集（目录模型再与模型 efforts 取交），不假定存在名为 low 的最低档：decrease 在子集内往低走一步，到子集最低档即回 `cannot decrease, already at low limit`；boost 同理到子集最高档回 `cannot boost, already at high limit`。工具只返回 `applied` 或上述两种触界文案，不向模型暴露档位名或集合大小。
 
-暴露条件还要求用户在"模型与上下文 → 推理"旁勾选 **允许自动调整**（会话级、按接入点持久化，默认开；存储只记录显式关闭的接入点）：未勾选时工具不进入 tool schema，模型即便猜到名字发出调整也返回 `reasoning_adjust_unavailable`；勾选时 Core 才在每 turn 开始投影可用性。一步真正生效时，Core 把新档位交给 Host，Host 按与用户手选完全相同的路径（校验、持久化、重投影、`SessionRuntimeUpdated` 广播）写成本接入点的会话选择，于是 UI 的档位下拉实时跟随，下一次请求直接用该档位，Core 偏移归零、以该档位为新基准。Host 存储失败则工具报错而不是悄悄保留偏移。档位变化（升或降）通过与 H1 相同的 `reasoning_upgrade` 事件投影，按同一 Turn 内上一次请求的实际档位比较，仅在变化时发出；模型侧 trailer 仍只在高于 H0 时注入。
+暴露条件还要求用户在"模型与上下文 → 推理"旁勾选 **允许自动调整**（会话级、按接入点持久化，默认开；存储只记录显式关闭的接入点）：未勾选时工具不进入 tool schema，模型即便猜到名字发出调整也返回 `reasoning_adjust_unavailable`；勾选时 Core 才在每 turn 开始投影可用性。一级面板和接入点列表的手选均持久化为该 Agent 在该接入点的默认档位，不修改共享接入点。一级面板额外显示 `ActiveTurnProjection.reasoning` 中与当前端点、手选版本匹配的实际请求档位；手选即使选回原默认也递增版本，旧请求不得遮盖新选择。下一请求重新解析，已发请求不变。正常结束、取消、失败均回到最新手选，无需写回旧值。档位变化（升或降）通过与 H1 相同的 `reasoning_upgrade` 事件投影，按同一 Turn 内上一次请求的实际档位比较，仅在变化时发出；模型侧 trailer 仍只在高于 H0 时注入。
 
 协议下拉框按当前供应商/模型的 Core 能力投影筛选，不能把通用协议列表当作所有模型的能力。仅无能力声明的自定义服务保留通用列表；已有不兼容的显式协议保留为禁用项并标注不支持，阻止保存，不静默替换。OpenAI 供应商不提供 Anthropic Messages；网关协议转换不能推定为官方模型能力。
 
@@ -53,7 +53,7 @@ Core 以 Host 稳定 endpoint ID、API 协议、去除凭据/查询/片段并规
 
 未绑定目录模板和厂商的自定义 Chat Completions 接入点可使用 `requirements.version=1` 与 `requirements.wire`。`reasoning_by_effort` 用逻辑档位映射到完整字面 JSON 行（必须与 `allowed_reasoning` 完全一致）；空行不发送任何映射字段，`none` 为关闭档。每轮只选择一行，保留 Core 的日常/关键轮档位策略，且在出网边界再次检查该行。支持 `thinking`、`reasoning_effort`、`chat_template_kwargs` 等和有界自定义字段，不能覆盖消息、模型、工具等受管字段或与静态 `request_fields` 重名。`auth` 选择 bearer、api_key 或 x_api_key，实际密钥由接入点单独存储；`omit_stream_options`、`required_tool_choice` 和 `replay_reasoning_content` 分别控制对应的 Chat 行为。续轮回放只在同一端点、地址、模型和映射身份生效。
 
-Web 高级设置可编辑映射 JSON；[内置 self-modify](session-skills.md#内置-self-modify) 的接入点指引也能根据部署文档生成并修改。Host 校验并复用接入点保存、`model_endpoints_updated` 广播与绑定刷新，毋须重启或热改全局目录。self-modify 保存不触发原生压缩的保存时探测，不声称远端已验证。
+Web 高级设置可编辑映射 JSON；[内置 timem-aboutme](session-skills.md#内置-timem-aboutme) 的接入点指引也能根据部署文档生成并修改。Host 校验并复用接入点保存、`model_endpoints_updated` 广播与绑定刷新，毋须重启或热改全局目录。timem-aboutme 保存不触发原生压缩的保存时探测，不声称远端已验证。
 
 ## 可用性与顺序回切
 

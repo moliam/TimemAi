@@ -160,6 +160,9 @@ pub struct InteractionConfig {
     /// user opted out it is off: the `reason_effort` tool is hidden from the
     /// model and a model-issued step is rejected even if it guesses the name.
     pub reasoning_auto_adjust: bool,
+    /// A new manual pick supersedes any temporary step, even when the
+    /// selection is identical to the previous default.
+    pub reasoning_selection_revision: u64,
 }
 
 impl Default for InteractionConfig {
@@ -177,6 +180,7 @@ impl Default for InteractionConfig {
             persisted_capability_probe: None,
             native_compaction: crate::native_compaction::NativeCompactionConfig::default(),
             reasoning_auto_adjust: false,
+            reasoning_selection_revision: 0,
         }
     }
 }
@@ -266,7 +270,7 @@ pub struct ModelInteractionRequest {
     /// manual compaction remains at H0. v0 retains legacy behavior.
     pub critical_reasoning: bool,
     /// Model-requested offset relative to the daily level for this request
-    /// (see `reasoning::resolve_daily`). Persists across turns; only the
+    /// (see `reasoning::resolve_daily`). Scoped to one Turn; only the
     /// `reason_effort` tool changes it. Legacy (version 0) endpoints ignore it.
     pub reasoning_adjust: i32,
     /// Visible provider-native compaction records for replay. The protocol

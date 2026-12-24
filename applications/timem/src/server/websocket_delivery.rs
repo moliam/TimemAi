@@ -278,6 +278,16 @@ pub(super) fn execute_browser_command(
     port: u16,
     browser_command: BrowserCommand,
 ) -> BrowserCommandCompletion {
+    execute_browser_command_checked(state, port, browser_command, None, || true)
+}
+
+pub(super) fn execute_browser_command_checked(
+    state: &AppState,
+    port: u16,
+    browser_command: BrowserCommand,
+    external: Option<&agent_api::Access>,
+    authorized: impl FnOnce() -> bool,
+) -> BrowserCommandCompletion {
     let BrowserCommand {
         command_id,
         command,
@@ -362,8 +372,16 @@ pub(super) fn execute_browser_command(
             "command_mem_epoch_stale".to_string(),
         );
     }
+    if !authorized() {
+        return rejected_browser_command(
+            state,
+            command_id.as_deref(),
+            "external_access_disabled".into(),
+        );
+    }
     let handler_started_ms = now_ms();
-    let handled = handle_command_with_id(state, port, command_id.as_deref(), command);
+    let handled =
+        handle_command_with_external_access(state, port, command_id.as_deref(), command, external);
     if trace_kind != "other" {
         state.runtime_log.record(
             "server_execute_handled",
@@ -514,8 +532,8 @@ pub(super) fn issue_command_lane(
     if command.mutation_lane().is_none() {
         return Ok(None);
     }
-    let (key, lane) = command_lane(state, command)
-        .ok_or_else(|| "command_lane_store_poisoned".to_string())?;
+    let (key, lane) =
+        command_lane(state, command).ok_or_else(|| "command_lane_store_poisoned".to_string())?;
     let ticket = lane.issue()?;
     Ok(Some(AcceptedCommandLane {
         key,

@@ -1,6 +1,6 @@
 # 权威状态、Turn 与跨层职责
 <!-- Topic: architecture | Created: 2026-12-21 | Updated: 2026-12-24 -->
-<!-- Size: ~63 lines | Archive at: 600 lines -->
+<!-- Size: ~66 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 语义链路 `Interface ↔ Bridge ↔ Core`；Application 选模式、注入依赖、把领域状态对接到客户端。
@@ -34,6 +34,7 @@ Related: [project_structure.md §按改动定位] [api_overview.md §命令与�
 3. Core 受理补充只表示进入待处理区。每次模型请求前封存 `PromptCut`，已发出的请求覆盖到的输入才算本轮消费。
 4. 终态提交时，已受理但未消费的任务连同附件交回 Host，按原命令所有权原子接入下一轮队列。不让 UI 重发，不拼在最终答案之后。
 5. `SessionMessageQueue` 有容量硬限，按 `enqueue_seq` 排序、`command_id` 去重，只派发队首。每次派发新 token、从首个模型回合开始。
+6. 模型 `reason_effort` 只改本 Turn 偏移；一级面板与接入点列表的手选都持久化为 Agent×接入点默认。手选回原值也递增版本，否则仍在途的旧请求会遮盖手选。自动调档的英文系统指令跟随 `reason_effort` 实际可用性，MCP/overlay 重建注册表时必须保留该投影。详见 `docs/model-endpoint-architecture.md`。
 
 `TicketCommandLane` 只串行化 Host 投递，并非上述领域队列；进程重启边界见 [data_model.md §恢复与保留]。
 测试时至少覆盖“受理后、发出请求前恰好终态”和“已发出后终态”两侧。
@@ -50,6 +51,8 @@ Related: [api_overview.md §命令与限额] [data_model.md §恢复与保留] [
 
 Related: [api_overview.md §有序事件] [testing.md §Rust 定位]
 
+`choice` 是非阻塞提问而非审批：Web 声明支持后才向模型发布工具。Core Session 仲裁期限与一次性答复，Host 通过现有 Turn 准入投递；工作中答复优先补原轮，最终答复卡只提交新轮。客户端以快照和事件渲染，不把点击或 ACK 当成回答成功。详见 `docs/capability-system.md`。
+
 ## §客户端状态
 - 客户端快速发命令，等 Host 的类型化结果。禁止根据可见输出、Worker 数量、到达顺序、ACK 推测生命周期。
 - 草稿、折叠、拖拽预览可留在 UI；不得持久化并跨重连重放 outbox，或维护可调度任务的影子队列。
@@ -60,4 +63,4 @@ Related: [api_overview.md §有序事件] [testing.md §Rust 定位]
 Related: [api_overview.md §有序事件] [testing.md §Web 验收]
 
 ---
-*Updated: 2026-12-24 | Reason: 记录产品 Agent 命名边界*
+*Updated: 2026-12-24 | Reason: 记录产品 Agent 命名、临时调档与手选默认边界及英文指令条件*

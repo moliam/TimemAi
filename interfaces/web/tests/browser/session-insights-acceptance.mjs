@@ -75,7 +75,7 @@ const makeSession = () => ({
     response_protocol: "openai_chat", base_url: "http://127.0.0.1:1/v1",
     timeout_secs: 600, max_llm_input_tokens: 16000, max_llm_output_tokens: 4096,
     stream: true, max_rounds: "64", bash_approval: "ask",
-    work_instructions: "", api_key_configured: true,
+    work_instructions: "", api_key_configured: true, include_reasoning_in_context: false,
   },
   tools: [], mcp_server_ids: ["active"],
   contexts: [{ context_id: "context-1", current_dir: "/work", worker_ids: ["worker-1"] }],
@@ -204,6 +204,7 @@ function withEndpointReasoningEffort(session, endpointId, effort) {
     runtime_profile: {
       ...profile,
       endpoint_reasoning_efforts: overrides,
+      reasoning_selection_revision: (profile.reasoning_selection_revision ?? 0) + 1,
       reasoning_effort: activeReasoningEndpoint(profile) === endpointId ? effort : profile.reasoning_effort,
     },
   };
@@ -917,7 +918,7 @@ async function main() {
         reasoningSelectWidth: Math.round(document.querySelector('#header-model-popover .header-model-popover-select').getBoundingClientRect().width),
       };
     })()`);
-    assert(headerPopoverLayout.labels.length === 5 && headerPopoverLayout.labels.every((label) => label.h <= 16 && label.ws === 'nowrap'), `popover labels stay on one line: ${JSON.stringify(headerPopoverLayout)}`);
+    assert(headerPopoverLayout.labels.length === 4 && headerPopoverLayout.labels.every((label) => label.h <= 16 && label.ws === 'nowrap'), `popover labels stay on one line: ${JSON.stringify(headerPopoverLayout)}`);
     assert(headerPopoverLayout.labels.map((label) => label.text).includes('Resident instruction files'), `popover carries the resident instruction files row: ${JSON.stringify(headerPopoverLayout)}`);
     // Resident rows carry the file size and the 4-bytes-per-token estimate,
     // for both the always-resident work file and the discovered candidates.
@@ -935,7 +936,21 @@ async function main() {
     assert(headerPopoverLayout.controlHeight === 30 && headerPopoverLayout.controlBorder === '1px' && headerPopoverLayout.controlBackground.includes('linear-gradient'), `header control surface: ${JSON.stringify(headerPopoverLayout)}`);
     assert(headerPopoverLayout.pillSize === '8.5px', `reasoning pill size: ${JSON.stringify(headerPopoverLayout)}`);
     assert(headerPopoverLayout.reasoningSelectWidth <= 120, `reasoning select hugs its content: ${JSON.stringify(headerPopoverLayout)}`);
-    assert(await browser.evaluate(`document.querySelector('#header-model-popover').textContent.includes('Context management')`), "popover carries the context management row");
+    const block = '#header-model-popover .header-model-popover-context-block';
+    const thinking = `${block} input[type="checkbox"]`;
+    const resetThinking = `${block} .header-model-popover-reasoning-actions button`;
+    assert(await browser.evaluate(`document.querySelector('${block} .header-model-popover-label').textContent === 'Context' && !!document.querySelector('${block} input[type="number"]') && !!document.querySelector('${block} .context-donut')`), 'context groups length and usage');
+    assert(await browser.evaluate(`!document.querySelector('${thinking}').checked && document.querySelector('${resetThinking}').disabled`), 'inherited off cannot be reset');
+    await browser.evaluate(`document.querySelector('${thinking}').click()`);
+    const sentChoice = enabled => host.commands.some(c => c.type === 'session_include_reasoning_in_context_update' && c.session_id === 'session-insights' && c.enabled === enabled);
+    await waitFor(() => sentChoice(true), 'explicit Agent choice');
+    assert(await browser.evaluate(`!document.querySelector('${thinking}').checked`), 'waits for Host projection');
+    host.setSession({ ...makeSession(), runtime_profile: { ...makeSession().runtime_profile, include_reasoning_in_context: true, include_reasoning_in_context_overridden: true } });
+    await waitFor(() => browser.evaluate(`document.querySelector('${thinking}').checked && !document.querySelector('${resetThinking}').disabled`), 'override projected');
+    await browser.evaluate(`document.querySelector('${resetThinking}').click()`);
+    await waitFor(() => sentChoice(null), 'return to system default');
+    host.setSession(makeSession());
+    await waitFor(() => browser.evaluate(`!document.querySelector('${thinking}').checked && document.querySelector('${resetThinking}').disabled`), 'default projected');
     assert(await browser.evaluate(`document.querySelector('#header-model-popover .header-model-popover-length input').value === '16000'`), "popover shows the current context length");
     assert(await browser.evaluate(`document.querySelector('#header-model-popover .header-model-popover-context').textContent.includes('1.0K/16K')`), "context row shows used and limit tokens");
     assert(await browser.evaluate(`!!document.querySelector('#header-model-popover .header-model-popover-context .context-donut')`), "context row renders the donut");
@@ -980,6 +995,28 @@ async function main() {
     })()`);
     await waitFor(() => host.commands.some((command) => command.type === 'session_endpoint_reasoning_effort_update' && command.endpoint_id === 'ep-header' && command.reasoning_effort === 'medium'), "reasoning update targets the active endpoint");
     await waitFor(() => browser.evaluate(`document.querySelector('.header-model-control-reasoning').textContent === 'medium'`), "collapsed reasoning follows the host projection");
+    // A reconnect gets the active request and the saved preference separately.
+    const temporary = withEndpointReasoningEffort(makeSession(), "ep-header", "medium");
+    const token = { session_id: temporary.session_id, turn_id: "core-turn", epoch: 1 };
+    const active = { state: "active", token, input_admission: "open", stop_requested: false,
+      activity: { kind: "waiting_model", round: 2 },
+      reasoning: { endpoint_id: "ep-header", effort: "high", selection_revision: 1 } };
+    const expectEffort = (value, why) => waitFor(() => browser.evaluate(`document.querySelector('.header-model-popover-select').value === '${value}' && document.querySelector('.header-model-control-reasoning').textContent === '${value}'`), why);
+    host.setSession({ ...temporary, turn_projection: { revision: 2, projection: active } });
+    await expectEffort("high", "active model step overrides the saved default in the header");
+    const finished = { revision: 3, projection: { state: "finished", token, outcome: { kind: "completed" } } };
+    host.setSession({ ...temporary, turn_projection: finished });
+    await expectEffort("medium", "finished projection restores the saved default");
+    host.setSession({ ...temporary, turn_projection: { revision: 4, projection: active } });
+    await expectEffort("high", "boost is visible before the manual pick");
+    await browser.evaluate(`(() => {
+      const select = document.querySelector('.header-model-popover-select');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'low');
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await expectEffort("low", "manual selection beats the previous request still in flight");
+    host.setSession({ ...withEndpointReasoningEffort(temporary, "ep-header", "low"), turn_projection: finished });
+    await expectEffort("low", "manual selection survives the end of the turn");
     // Regression: an existing per-endpoint selection must not shadow the header.
     host.setSession({ ...makeSession(), runtime_profile: { ...makeSession().runtime_profile, reasoning_effort: 'low', endpoint_reasoning_efforts: { 'ep-header': 'low' } } });
     await waitFor(() => browser.evaluate(`document.querySelector('.header-model-popover-select').value === 'low'`), "header shows the endpoint override");

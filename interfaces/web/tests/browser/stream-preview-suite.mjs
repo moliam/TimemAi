@@ -13,6 +13,7 @@ function run(file, env = {}) {
 }
 run("tool-presentation-e2e.mjs");
 run("stream-preview-acceptance.mjs");
+run("stream-preview-product.mjs", { STREAM_PREVIEW_PROTOCOL: "native", STREAM_PREVIEW_SCENARIO: "timem-aboutme" });
 run("stream-preview-product.mjs", { STREAM_PREVIEW_PROTOCOL: "native", STREAM_PREVIEW_SCENARIO: "diagram" });
 for (const protocol of ["xml", "json", "native"]) {
   run("stream-preview-product.mjs", {

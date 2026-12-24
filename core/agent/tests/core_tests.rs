@@ -3490,8 +3490,14 @@ fn prompt_delta_ids_are_simple_global_sequence_and_not_reused_after_compression(
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
-    assert_eq!(field_values(&prompt, "delta_id"), vec!["pd_2", "pd_3"]);
+    assert_eq!(
+        field_values(&prompt, "delta_id"),
+        vec!["pd_2", "pd_3", "resident_runtime"]
+    );
     assert!(!prompt.contains("delta_id: pd_1"));
+    assert!(prompt.find("drop first delta").unwrap() < prompt.find("resident_runtime").unwrap());
+    let snapshot = serde_json::to_string(&core.export_dynamic_context()).unwrap();
+    assert!(!snapshot.contains("context compressed successfully."));
 }
 
 #[test]
@@ -9259,9 +9265,7 @@ fn user_system_prompt_is_literal_session_scoped_and_clearable() {
         let prompt = core.build_next_prompt();
         let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompt);
         assert!(system.contains("Original system text"));
-        assert!(system.ends_with(&format!(
-            "## User-defined system prompt for this session\n\n{text}"
-        )));
+        assert!(system.ends_with(&format!("## User-defined system prompt\n\n{text}")));
         assert!(!dynamic.contains(text));
     }
     assert!(!peer.render_prompt().contains(text));

@@ -16,8 +16,15 @@ export function isVisibleUserEntry(entry: WebTurnUserEntry): boolean {
  * A text parser can format a known timer but cannot identify one. */
 export function systemEntryKind(
   entry: WebTurnUserEntry,
-): "timer" | "resource_observation" | "mailbox" | null {
-  if (entry.kind === "timer" || entry.kind === "resource_observation") {
+): "timer" | "resource_observation" | "choice_timeout" | "external_request" | "mailbox" | null {
+  if (
+    entry.kind === "timer" ||
+    entry.kind === "resource_observation" ||
+    // The Host records an unanswered Agent question (and an external request it
+    // admitted) as a system-triggered entry; the text is the Host's, not the user's.
+    entry.kind === "choice_timeout" ||
+    entry.kind === "external_request"
+  ) {
     return entry.kind;
   }
   // Legacy mail history has only the [mailbox] marker.

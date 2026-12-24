@@ -60,11 +60,13 @@ Related: [architecture.md §客户端状态] [testing.md §Web 验收] [troubles
 Related: [hardware_ops.md §启动与访问] [data_model.md §空间与配置]
 
 ## §外部 Agent 与聊天网关
-- `--agent-api` 启用 `/api/agent/v1`；授权复用 WebUI，Session ID 只是路径选择器，不是权限边界。网关与 Host 同机时无需 `--public`。
-- HTTP 复用 Host 命令准入。忙时拒绝、不排队；按 `request_id` 关联保留的 Turn，HTTP 断开不应释放仍在运行的准入任务额度。已受理的 Turn 不依赖 HTTP 连接存活。
-- 飞书网关只负责长连接、私聊发送者 allow-list 和回复，不接管 Session 调度。验证先用 `/status`，再用专用 Session 验证真实问答；mock 不能证明租户配置正确。
+- 日常配置首选 Agent 菜单「接受外部请求」；`--agent-api` 保留给兼容、脚本及无 UI 部署，只决定普通 `/api/agent/v1` 的继承默认，Agent 可单独覆盖。普通调用复用 WebUI 授权，Session ID 只是路径选择器；面板不改变监听范围。
+- HTTP 复用 Host 命令准入。仅继承 CLI 开关时仍忙时拒绝；WebUI 显式开启后，忙时请求使用既有补充输入超时和交接路径，回复只走 Host 作用域键与 `after_reply_seq`，不回退到整轮输出。Host 收录回复不等于飞书已送达；HTTP 断开不改变已受理工作的归属。
+- 侧栏 `globe-check` 取自 Host `accepts_external_input` 和 `session_external_input_changed`：通用 API 实际允许或托管飞书在监听；保存配置不代表监听，网关退出须撤掉标记。验收见 `scripts/agent_api_smoke.mjs`。
+- 托管飞书从本机 `lark-cli` profile 或唯一 App ID 绑定，不开启普通 API。仅允许 CLI 已验证用户的私聊，响应只关联该绑定提交的请求。绑定设置持久化，但 Host 重启后需在面板手动重连；监听中不代表实收，先用 `/status` 再发问验证租户。
+- `lark-cli api GET /open-apis/bot/v3/info --as bot` 实测返回 `data.app_name` 和 `data.open_id`；`whoami --as bot` 只提供 profile/App ID 等，不提供机器人名称和 open ID。飞书转发把已验证机器人、发送者、会话及消息位置作为 JSON 前缀，回复定位仍使用原始事件。
 
 Related: [External Agent API](../../docs/agent-api.md) [architecture.md §Turn 与输入]
 
 ---
-*Updated: 2026-12-24 | Reason: Record external Agent admission and Feishu verification boundaries*
+*Updated: 2026-12-24 | Reason: 记录飞书机器人身份、来源透传和外部输入标记的投影边界*

@@ -35,6 +35,14 @@ const TURN_FINISHED_MANIFEST: &str =
 /// the active endpoint declares an ordered reasoning subset.
 const REASON_EFFORT_MANIFEST: &str =
     include_str!("../../../resources/capabilities/tools/reason_effort.yaml");
+/// Compiled but not registered by `builtin()`: Core exposes it only while the
+/// model has seen at least one external request it may still answer.
+const EXTERNAL_REPLY_MANIFEST: &str =
+    include_str!("../../../resources/capabilities/tools/external_reply.yaml");
+/// Compiled but not registered by `builtin()`: only an Interface that declared
+/// `choice_support` gets the tool, so the model never asks into a surface that
+/// cannot show or answer the question.
+const CHOICE_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/choice.yaml");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityBinding {
@@ -531,6 +539,32 @@ impl CapabilityRegistry {
             self.tools.insert(manifest.id.clone(), manifest);
         } else {
             self.tools.remove("reason_effort");
+        }
+    }
+
+    /// The `external_reply` tool exists only while the model holds at least
+    /// one answerable external request key; otherwise it is hidden so ordinary
+    /// chat never pays for it.
+    pub(crate) fn set_external_reply_tool(&mut self, enabled: bool) {
+        if enabled {
+            let manifest = parse_tool_manifest(EXTERNAL_REPLY_MANIFEST)
+                .expect("built-in external_reply manifest");
+            validate_manifest(&manifest).expect("valid external_reply tool");
+            self.tools.insert(manifest.id.clone(), manifest);
+        } else {
+            self.tools.remove("external_reply");
+        }
+    }
+
+    /// The `choice` tool exists only for Interfaces that declared
+    /// `choice_support`; otherwise it is hidden and execution fails closed.
+    pub(crate) fn set_choice_tool(&mut self, enabled: bool) {
+        if enabled {
+            let manifest = parse_tool_manifest(CHOICE_MANIFEST).expect("built-in choice manifest");
+            validate_manifest(&manifest).expect("valid choice tool");
+            self.tools.insert(manifest.id.clone(), manifest);
+        } else {
+            self.tools.remove("choice");
         }
     }
 

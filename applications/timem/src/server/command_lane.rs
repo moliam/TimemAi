@@ -58,6 +58,21 @@ impl TicketCommandLane {
         Ok(TicketCommandLaneGuard { lane: self })
     }
 
+    pub(super) fn try_issue_idle(&self) -> Result<Option<u64>, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "command_lane_poisoned".to_string())?;
+        if state.active || state.serving_ticket != state.next_ticket {
+            return Ok(None);
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = ticket
+            .checked_add(1)
+            .ok_or_else(|| "command_lane_ticket_exhausted".to_string())?;
+        Ok(Some(ticket))
+    }
+
     pub(super) fn skip(&self, ticket: u64) -> Result<(), String> {
         let mut state = self
             .state

@@ -7,7 +7,7 @@
 import { createStartupDiagnostics } from "./browser-startup.mjs";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
@@ -32,6 +32,11 @@ const hostBinary = process.env.TIMEM_STREAM_TEST_BINARY || resolve(root, "../../
 
 async function main() {
   const mem = await mkdtemp(join(tmpdir(), "timem-team-e2e-"));
+  const mockBin = join(mem, "bin");
+  const replies = join(mem, "feishu-replies.ndjson");
+  await mkdir(mockBin);
+  await copyFile(resolve(root, "../../scripts/agent_api_smoke_lark_mock.py"), join(mockBin, "lark-cli"));
+  await chmod(join(mockBin, "lark-cli"), 0o700);
   // Fake model: records every request body; answers with a short final.
   const requests = [];
   const confirm = "Now let me think seriously twice before I announce stop. Review user's task list. Is my delivery consistent with user's demand? Yes.";
@@ -59,7 +64,7 @@ async function main() {
   await new Promise((r) => model.listen(0, "127.0.0.1", r));
   const host = spawn(hostBinary, ["--no-open", "--space", mem, "--port", String(PORT)], {
     cwd: mem,
-    env: { PATH: process.env.PATH, HOME: mem, USERPROFILE: mem, TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native", TIMEM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, TIMEM_MODEL: "team-e2e", TIMEM_WORK_INSTRUCTIONS: "off", TIMEM_MAILBOX_RECEIPT_WAIT_MS: "0" },
+    env: { PATH: `${mockBin}:${process.env.PATH}`, LARK_MOCK_REPLIES: replies, HOME: mem, USERPROFILE: mem, TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native", TIMEM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, TIMEM_MODEL: "team-e2e", TIMEM_WORK_INSTRUCTIONS: "off", TIMEM_MAILBOX_RECEIPT_WAIT_MS: "0" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let logs = ""; host.stdout.on("data", (x) => (logs += x)); host.stderr.on("data", (x) => (logs += x));
@@ -413,6 +418,53 @@ async function main() {
     // nests another block (a member row belongs to exactly one block).
     assert(await browser.evaluate(`(() => { const blocks = Array.from(document.querySelectorAll('.session-team-block')); return blocks.every((b) => { const heading = b.querySelector(':scope > .session-group-heading'); const rows = Array.from(b.querrySelectorAll?.(':scope > .session-group-list > [data-session-id]') ?? []); return !!heading && !b.querySelector('.session-team-block') && rows.every((row) => !row.closest('.session-team-block:not([data-team-id="' + b.dataset.teamId + '"])')); }); })()`), "block structure: heading, own rows, no nesting");
     assert(await browser.evaluate(`Array.from(document.querySelectorAll('.session-list [data-session-id]')).every((row) => row.closest('.session-team-block') === row.closest('.session-team-block') && (row.closest('.session-team-block') ? row.closest('.session-team-block').querySelectorAll('[data-session-id]').length >= 1 : true))`), "every row is in at most one block");
+    // Real Chrome + embedded WebUI + real Host. Only model and lark-cli are mocked.
+    const zoe = await browser.evaluate(`(${rowFor("Zoe")}).dataset.sessionId`);
+    await browser.evaluate(`(${rowFor("Alice")}).querySelector('.session').click()`);
+    await waitFor(() => exists(`[data-session-id="${alice}"].active`), "Alice selected before external access setup");
+    const from = client.inbox.length;
+    const modelBefore = requests.length;
+    const openPanel = async () => {
+      await browser.evaluate(`(${rowFor("Zoe")}).querySelector('.session-more-button').click()`);
+      await waitFor(() => exists(`[data-session-id="${zoe}"] .session-external-access-action`), "External access menu action");
+      await browser.evaluate(`(${rowFor("Zoe")}).querySelector('.session-external-access-action').click()`);
+      await waitFor(() => exists("dialog.external-access [role=tab]"), "External access panel loaded");
+    };
+    const choose = (name, value) => browser.evaluate(`document.querySelector('dialog.external-access input[name="${name}"][value="${value}"]').click()`);
+    const checked = (name, value) => browser.evaluate(`document.querySelector('dialog.external-access input[name="${name}"][value="${value}"]')?.checked === true`);
+    const tab = (n) => browser.evaluate(`document.querySelector('dialog.external-access [role=tab]:nth-child(${n})').click()`);
+    const save = () => browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
+    const status = (id) => fetch(`http://127.0.0.1:${PORT}/api/agent/v1/sessions/${id}/status`).then(r => r.status);
+    await openPanel();
+    assert(await exists(`[data-session-id="${alice}"].active`), "opening Zoe’s settings does not switch the active chat");
+    assert(await checked("external-access-general", "inherit"), "initial General inherits default");
+    await choose("external-access-general", "on");
+    await save();
+    await waitFor(async () => await status(zoe) === 200, "General enabled on Zoe without startup flag");
+    assert(await status(alice) === 404 && requests.length === modelBefore && !client.inbox.slice(from).some(e => e.type === "turn_started"), "General save isolates target without a setup Turn");
+    await browser.call("Page.reload", { ignoreCache: true });
+    await waitFor(() => browser.evaluate(`!!${rowFor("Zoe")}`), "Zoe after settings refresh");
+    await openPanel();
+    assert(await checked("external-access-general", "on"), "General saved setting reads back after page refresh");
+    await choose("external-access-general", "off");
+    await tab(2);
+    assert(await checked("external-access-feishu", ""), "Feishu initially off");
+    await browser.evaluate(`(() => { const el = document.querySelector('dialog.external-access .external-access-appid input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'cli_smoke'); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await waitFor(() => checked("external-access-feishu", "smoke-profile"), "CLI application ID selects local profile");
+    await save();
+    await waitFor(() => exists("dialog.external-access .external-access-dot.listening"), "Host reports Feishu listening");
+    assert(await status(zoe) === 404, "Feishu works with General disabled");
+    await waitFor(async () => (await readFile(replies, "utf8")).split("\n").filter(Boolean).map(JSON.parse).some(r => r.message_id === "om_managed_owner" && r.text === "ok"), "Feishu mock receives reply from its own request");
+    await browser.call("Page.reload", { ignoreCache: true });
+    await waitFor(() => browser.evaluate(`!!${rowFor("Zoe")}`), "Zoe after Feishu settings refresh");
+    await openPanel();
+    assert(await checked("external-access-general", "off"), "General off read back");
+    await tab(2);
+    assert(await checked("external-access-feishu", "smoke-profile") && await exists("dialog.external-access .external-access-dot.listening"), "saved Feishu profile and running state read back after refresh");
+    await choose("external-access-feishu", "");
+    await save();
+    await waitFor(async () => !(await exists("dialog.external-access .external-access-dot.listening")) && await checked("external-access-feishu", ""), "Feishu disabled through panel");
+    console.log("PASS external access in Chrome vs real Host: menu target, no setup Turn, both tabs save and refresh, owner Feishu mock reply, disable");
     console.log("PASS edge cases: one default Session (never on reload), guide Later, rename Escape/Enter, two-step delete, non-empty delete disabled, delete mode, Space/blur, narrow screen, light contrast, 4-member fold both ways, teamless row on its own");
     console.log("unused-marker( guide Later + reload, rename Escape/Enter, two-step delete, non-empty delete disabled, delete mode, Space/blur, narrow screen, light contrast, 4-member fold, block follows activity");
     console.log("PASS Chrome vs real Host: team block/count/empty tail, split button keyboard, first-Agent guide → dialog preselect → created in team");

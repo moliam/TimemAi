@@ -844,6 +844,121 @@ fn session_turn_uses_model_service_config_response_protocol_over_core_state() {
     assert_eq!(outcome.repair_issue, None);
 }
 
+#[test]
+fn reason_effort_native_rounds_match_active_projection_and_restore_each_turn() {
+    #[derive(Default)]
+    struct Trace {
+        current: Option<String>,
+        revision: u64,
+        requests: Vec<String>,
+    }
+    impl TurnUi for Trace {
+        fn on_turn_projection(&mut self, projection: &TurnProjection) {
+            self.current = match projection {
+                TurnProjection::Active(active) => active.reasoning.as_ref().map(|live| {
+                    assert_eq!(live.endpoint_id, "ep");
+                    assert_eq!(live.selection_revision, self.revision);
+                    live.effort.clone()
+                }),
+                TurnProjection::Finished(_) => None,
+            };
+        }
+        fn apply_pending_model_service_route(
+            &mut self,
+            _: &mut AgentCore,
+            config: &mut ModelServiceConfig,
+            _: &mut Vec<ModelServiceConfig>,
+        ) -> bool {
+            // While request 5 is in flight the user selects medium again.
+            // The delayed boost must not hide this pick even though H0 is unchanged.
+            if self.requests.len() == 5 && self.revision == 7 {
+                self.revision += 1;
+                config.interaction.reasoning_selection_revision = self.revision;
+                return true;
+            }
+            false
+        }
+        fn on_model_api_request(&mut self, _: u32, _: &ModelInteractionRequest, payload: &Value) {
+            let effort = payload["reasoning"]["effort"].as_str().unwrap();
+            assert_eq!(self.current.as_deref(), Some(effort));
+            let instructions = payload["instructions"].as_str().unwrap();
+            assert_eq!(
+                instructions.matches("avoid frequent adjustments").count(),
+                1
+            );
+            self.requests.push(effort.into());
+        }
+    }
+    let dir = tmp_dir("turn_effort");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let mut cfg = test_config();
+    cfg.api_protocol = crate::ApiProtocol::OpenAiResponses;
+    cfg.interaction.tool_call_mode = crate::ToolCallMode::Native;
+    cfg.interaction.model_endpoint_id = Some("ep".into());
+    cfg.interaction.reasoning_auto_adjust = true;
+    cfg.interaction.reasoning_selection_revision = 7;
+    cfg.openai_compatible.requirements.version = 1;
+    cfg.openai_compatible.requirements.allowed_reasoning =
+        Some(vec!["low".into(), "medium".into(), "high".into()]);
+    cfg.openai_compatible.reasoning_effort = Some("medium".into());
+    let mut trace = Trace {
+        revision: 7,
+        ..Default::default()
+    };
+    for op in ["boost", "decrease", "boost"] {
+        let mut model = ReplayModel::new(
+            [
+                ("reason_effort", serde_json::json!({"op":op})),
+                ("task_finished", serde_json::json!({"summary":"done"})),
+            ]
+            .into_iter()
+            .map(|(name, arguments)| {
+                Ok(LlmResponse {
+                    content: String::new(),
+                    model_name: cfg.model.clone(),
+                    usage: usage(100, 10),
+                    truncated: false,
+                    tool_calls: vec![crate::NativeToolCall {
+                        assistant_continuation: None,
+                        id: format!("{op}_{name}"),
+                        name: name.into(),
+                        raw_arguments: arguments.to_string(),
+                        arguments,
+                    }],
+                })
+            }),
+        );
+        let outcome = run_session_turn_with_model_client(
+            &mut core,
+            &mut cfg,
+            TurnInput {
+                input: op,
+                session: "test_session",
+                audit_file: &dir.join("audit.json"),
+                runtime: "test",
+                run_bash_target: "test_machine",
+                additional_context: None,
+                images: &[],
+            },
+            &mut trace,
+            None,
+            &mut model,
+        );
+        assert_eq!(outcome.text, "done");
+        assert_eq!(core.reasoning_adjust(), 0);
+        assert_eq!(trace.current, None);
+        assert_eq!(
+            cfg.openai_compatible.reasoning_effort.as_deref(),
+            Some("medium")
+        );
+    }
+    assert_eq!(
+        trace.requests,
+        ["medium", "high", "medium", "low", "medium", "medium"]
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
 struct NativeFinishModel;
 impl ModelClient for NativeFinishModel {
     fn call_model(

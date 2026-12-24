@@ -351,12 +351,11 @@ fn diagram_skill_upgrade_and_toggle_preserve_native_tools_and_gate_document_read
         )
         .unwrap();
     library.initialize().unwrap();
-    let path = core.memory_dir.join("sessions/first/skills.json");
-    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    // The legacy hash of the Markdown no longer matches after a binary update.
-    settings["choices"]["timem_diagram"]["id"] = json!("a".repeat(64));
-    let legacy = settings.to_string();
+    let path = core.memory_dir.join("default_skills.json");
+    let uri = "timem://skills/timem_diagram/SKILL.md";
+    let legacy = json!({"custom":[],"choices":{"timem_diagram":{"root":"timem://skills","path":uri,"id":"a".repeat(64),"enabled":true}}}).to_string();
     std::fs::write(&path, &legacy).unwrap();
+    let defaults = store.default_skills(skills::SkillLocations::from(None).with_builtin_skills());
     core.bind_skill_library(library.clone());
     let uri = "timem://skills/timem_diagram/SKILL.md";
     let request = core.model_interaction_request(core.render_prompt());
@@ -387,13 +386,13 @@ fn diagram_skill_upgrade_and_toggle_preserve_native_tools_and_gate_document_read
         .find(|e| e.name == "timem_diagram")
         .unwrap();
     assert!(entry.enabled);
-    library.toggle(&cwd, &entry.id, false).unwrap();
+    defaults.toggle(&entry.id, false).unwrap();
     core.bind_skill_library(library.clone());
     let disabled = core.model_interaction_request(core.render_prompt());
     assert_eq!(disabled.tools, request.tools);
     assert!(crate::diagram_cli::Scope::current(&core).is_none());
     assert!(!diagram_read(&mut core, &mut runtime, uri).contains("TIMEM_CLI"));
-    library.toggle(&cwd, &entry.id, true).unwrap();
+    defaults.toggle(&entry.id, true).unwrap();
     core.bind_skill_library(library);
     assert_eq!(
         core.model_interaction_request(core.render_prompt()).tools,
@@ -3146,7 +3145,9 @@ fn action_output_at_or_below_safety_limit_is_preserved() {
 
 #[test]
 fn action_output_budget_accepts_exact_95_percent_and_rejects_the_next_token() {
-    const MAX_INPUT_TOKENS: u32 = 10_000;
+    // The test pins the 95% boundary arithmetic, not the absolute size of the
+    // baseline catalog; the window must simply leave room above it.
+    const MAX_INPUT_TOKENS: u32 = 20_000;
     const SAFETY_LIMIT_TOKENS: u32 = MAX_INPUT_TOKENS * ACTION_OUTPUT_CONTEXT_SAFETY_PERCENT / 100;
 
     let mut at_limit = test_core("action_output_exact_95");
@@ -4558,6 +4559,199 @@ fn user_supplement_carries_exactly_one_runtime_final_answer_reminder() {
     );
 }
 
+/// Legacy inherited `--agent-api` access: no key, final_answer protocol kept.
+/// The Host wraps the body in the Core frame and runs the Turn as runtime
+/// input, so the model sees who is speaking without ever seeing a key or
+/// the `external_reply` tool.
+#[test]
+fn external_legacy_request_renders_under_runtime_role_without_a_key() {
+    let mut core = test_core("external_legacy_render");
+    let body = "EXTERNAL_LEGACY_SENTINEL \"quoted\" <b>not markup</b>";
+    let input = format!("{EXTERNAL_LEGACY_REQUEST_FRAME}\n{body}");
+    let prompt = match core.begin_runtime_turn(&input, None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    let frame_at = prompt
+        .find(EXTERNAL_LEGACY_REQUEST_FRAME)
+        .expect("legacy frame");
+    let runtime_section = &prompt[frame_at..];
+    assert!(runtime_section.contains("it is not the local user"));
+    assert!(runtime_section
+        .contains("The final answer of this Turn is the reply this requester receives"));
+    // The legacy API also returns partial output, so the frame never promises
+    // that nothing else can be observed; it only forbids leaking local work.
+    assert!(!EXTERNAL_LEGACY_REQUEST_FRAME.contains("nothing else you say"));
+    assert!(EXTERNAL_LEGACY_REQUEST_FRAME.contains("keep the local user's work"));
+    assert!(runtime_section.contains("EXTERNAL_LEGACY_SENTINEL"));
+    assert!(runtime_section.contains("&lt;b&gt;not markup&lt;/b&gt;"));
+    // Runtime role, not a user question; no key, so no structured reply tool.
+    assert!(!prompt.contains("<user kind=\"supplement\">EXTERNAL_LEGACY_SENTINEL"));
+    assert!(!prompt.contains("EXTERNAL_REQUEST_WHILE_WORKING request_id="));
+    assert!(!core.capabilities.contains_tool("external_reply"));
+    assert!(core.pending_external_reply_keys().is_empty());
+    // The frame names no key and never appears twice for one request.
+    assert_eq!(
+        runtime_section
+            .matches(EXTERNAL_LEGACY_REQUEST_FRAME)
+            .count(),
+        1
+    );
+    assert!(!EXTERNAL_LEGACY_REQUEST_FRAME.contains("request_id="));
+}
+
+#[test]
+fn external_request_renders_as_framed_runtime_input_not_user_text() {
+    let audit_dir = std::env::temp_dir().join("external_request_render_audit");
+    std::fs::create_dir_all(&audit_dir).expect("audit dir");
+    let audit = audit_dir.join("audit.jsonl");
+    let _ = std::fs::remove_file(&audit);
+    let mut core = test_core("external_request_render");
+    let _ = core.begin_turn("base question", None);
+    let prompt = match core.append_user_supplements_with_context_and_audit(
+        vec![UserSupplement::external(
+            "req_frame_1",
+            "EXTERNAL_BODY_SENTINEL \"quoted\" <b>not markup</b>",
+        )],
+        &audit,
+        "session-reminder",
+        "turn-reminder",
+    ) {
+        Some(CoreStep::NeedModel { prompt, .. }) => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(prompt.contains("EXTERNAL_REQUEST_WHILE_WORKING request_id=req_frame_1"));
+    assert!(prompt.contains("EXTERNAL_BODY_SENTINEL"));
+    // The requester's id is a plain field and markup in the body cannot open a
+    // second frame: the body is rendered verbatim/escaped after the frame line.
+    // The catalog quotes the frame line as a pattern (`request_id=...`); the
+    // real observation is the occurrence that names this request's key.
+    let frame_at = prompt
+        .find("EXTERNAL_REQUEST_WHILE_WORKING request_id=req_frame_1")
+        .expect("observation frame for this request");
+    let runtime_section = &prompt[frame_at..];
+    assert_eq!(
+        runtime_section
+            .matches("EXTERNAL_REQUEST_WHILE_WORKING request_id=req_frame_1")
+            .count(),
+        1,
+        "one observation frame for this request"
+    );
+    // The frame tells the model who is who: the local user's own input stays
+    // separate from an outside requester, and only `external_reply` ever goes
+    // back to that requester; an answered request is closed for good.
+    assert!(runtime_section.contains("it is not the local user"));
+    assert!(runtime_section
+        .contains("Once a request has been answered, nothing further goes back to that requester"));
+    assert!(runtime_section.contains("&lt;b&gt;not markup&lt;/b&gt;"));
+    assert!(runtime_section.contains("`external_reply` tool"));
+    assert!(!runtime_section.contains("external_replies"));
+    // Seeing the request is what makes it answerable.
+    assert!(core.capabilities.contains_tool("external_reply"));
+    // Same rendered origin as mailbox/timer input: never a user question.
+    assert!(
+        !prompt.contains("(supplement)"),
+        "an external request must not render as a user supplement"
+    );
+}
+
+#[test]
+fn external_reply_guidance_is_a_separate_optional_section_beside_the_user_prompt() {
+    let mut core = test_core("external_reply_guidance");
+    let base = core.render_prompt();
+    assert!(!base.contains(EXTERNAL_REPLY_GUIDANCE_HEADING));
+    assert!(!base.contains(EXTERNAL_REPLY_FEISHU_GUIDANCE));
+    core.set_user_system_prompt("USER_PROMPT_SENTINEL".to_string())
+        .unwrap();
+    // Enabling adds exactly one section, before the user's own prompt, and
+    // never edits or wraps the user text.
+    assert!(core.set_external_reply_guidance(ExternalReplyGuidance {
+        external: true,
+        feishu: false
+    }));
+    let prompt = core.render_prompt();
+    assert_eq!(prompt.matches(EXTERNAL_REPLY_GUIDANCE_HEADING).count(), 1);
+    assert!(prompt.contains(EXTERNAL_REPLY_GUIDANCE));
+    assert!(!prompt.contains(EXTERNAL_REPLY_FEISHU_GUIDANCE));
+    let guidance_at = prompt.find(EXTERNAL_REPLY_GUIDANCE_HEADING).unwrap();
+    let user_at = prompt.find("USER_PROMPT_SENTINEL").unwrap();
+    assert!(
+        guidance_at < user_at,
+        "guidance precedes the user-defined prompt"
+    );
+    assert!(prompt.contains("## User-defined system prompt\n\nUSER_PROMPT_SENTINEL"));
+    // Intent guidance only: no fixed receipt, approval, ordering or format rule.
+    for rule in [
+        "must reply",
+        "always reply",
+        "approval",
+        "first ... then",
+        "reply within",
+    ] {
+        assert!(
+            !EXTERNAL_REPLY_GUIDANCE.to_lowercase().contains(rule),
+            "{rule}"
+        );
+    }
+    // The guidance names both admission paths (busy with a key, idle Turn)
+    // and tells the model the local user keeps the user role; only the
+    // keyless legacy frame is answered through the final answer.
+    assert!(EXTERNAL_REPLY_GUIDANCE.contains("EXTERNAL_REQUEST_WHILE_WORKING"));
+    assert!(EXTERNAL_REPLY_GUIDANCE.contains("or idle"));
+    assert!(EXTERNAL_REPLY_GUIDANCE.contains("not the local user"));
+    assert!(EXTERNAL_REPLY_GUIDANCE.contains("EXTERNAL_REQUEST_NO_KEY"));
+    // Same setting again: no change reported.
+    assert!(!core.set_external_reply_guidance(ExternalReplyGuidance {
+        external: true,
+        feishu: false
+    }));
+    // Feishu adds its one rendering hint; nothing else changes.
+    assert!(core.set_external_reply_guidance(ExternalReplyGuidance {
+        external: true,
+        feishu: true
+    }));
+    let prompt = core.render_prompt();
+    assert!(prompt.contains(EXTERNAL_REPLY_FEISHU_GUIDANCE));
+    assert_eq!(prompt.matches(EXTERNAL_REPLY_GUIDANCE_HEADING).count(), 1);
+    assert!(prompt.contains("USER_PROMPT_SENTINEL"));
+    // Feishu alone still enables the section; disabling both removes it and
+    // leaves the user prompt untouched.
+    assert!(core.set_external_reply_guidance(ExternalReplyGuidance {
+        external: false,
+        feishu: true
+    }));
+    assert!(core
+        .render_prompt()
+        .contains(EXTERNAL_REPLY_GUIDANCE_HEADING));
+    assert!(core.set_external_reply_guidance(ExternalReplyGuidance::default()));
+    let prompt = core.render_prompt();
+    assert!(!prompt.contains(EXTERNAL_REPLY_GUIDANCE_HEADING));
+    assert!(prompt.contains("USER_PROMPT_SENTINEL"));
+    assert_eq!(
+        core.external_reply_guidance(),
+        ExternalReplyGuidance::default()
+    );
+}
+
+#[test]
+fn external_reply_guidance_is_not_part_of_any_persisted_or_projected_prompt_state() {
+    let mut core = test_core("external_reply_guidance_persist");
+    core.set_external_reply_guidance(ExternalReplyGuidance {
+        external: true,
+        feishu: true,
+    });
+    // The user-owned prompt stays exactly what the user set.
+    // A sub-worker fork inherits the runtime decision without persisting it.
+    let fork = core.fork_ephemeral_context("/tmp");
+    assert_eq!(
+        fork.external_reply_guidance(),
+        ExternalReplyGuidance {
+            external: true,
+            feishu: true
+        }
+    );
+}
+
 #[test]
 fn runtime_originated_inputs_do_not_get_the_supplement_reminder() {
     let audit_dir = std::env::temp_dir().join("supplement_reminder_audit_guard");
@@ -4572,6 +4766,7 @@ fn runtime_originated_inputs_do_not_get_the_supplement_reminder() {
             additional_context: None,
             system_input: true,
             images: Vec::new(),
+            external_request_id: None,
         }],
         &audit,
         "session-reminder",
@@ -4591,6 +4786,7 @@ fn runtime_originated_inputs_do_not_get_the_supplement_reminder() {
             additional_context: Some("host supporting context".to_string()),
             system_input: false,
             images: Vec::new(),
+            external_request_id: None,
         }],
         &audit,
         "session-reminder",
@@ -5403,6 +5599,41 @@ fn action_finish_topic_reports_tool_output_bytes_excluding_metadata() {
         reported < line_end - anchor,
         "badge bytes must be smaller than the full envelope line"
     );
+}
+
+#[test]
+fn system_builtin_changes_refresh_only_at_the_next_turn() {
+    let mut core = test_core("system_builtin_boundary");
+    let root = core.memory_dir.clone();
+    let store = session_store::SessionStore::new(&root);
+    let locations = skills::SkillLocations::from(None).with_builtin_skills();
+    let defaults = store.default_skills(locations.clone());
+    let aboutme = defaults
+        .catalog()
+        .unwrap()
+        .directories
+        .remove(0)
+        .entries
+        .into_iter()
+        .find(|entry| entry.name == "timem-aboutme")
+        .unwrap();
+    core.enable_endpoint_authoring();
+    core.bind_skill_library(store.skill_library("owner", locations).unwrap());
+    let CoreStep::NeedModel { prompt, .. } = core.begin_turn("first", None) else {
+        panic!("expected first request");
+    };
+    assert!(prompt.contains(&aboutme.path));
+    defaults.toggle(&aboutme.id, false).unwrap();
+    let Some(CoreStep::NeedModel { prompt, .. }) = core.append_user_supplement("more") else {
+        panic!("expected continuation");
+    };
+    assert!(prompt.contains(&aboutme.path));
+    let CoreStep::NeedModel { prompt, .. } = core.begin_turn("next", None) else {
+        panic!("expected next request");
+    };
+    assert!(!prompt.contains(&aboutme.path));
+    assert!(!core.capability_contains_tool("endpoint"));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -47,6 +47,11 @@ description: |
   - `read`: print one mail in full. Requires `mail_id` (the `[id]` shown by
     `list`/`search`); reports `no mail with id ...` for unknown ids.
 
+  Sending to your own mailbox is not supported.
+  For a group send the tool reports partial acceptance explicitly. Do not
+  resend to recipients already accepted. A group receipt is aggregate: it
+  can report at least one hand-off, not confirmation from every recipient.
+
   Delivery is acknowledged in both directions:
   - When the mail is read, your runtime receives a read receipt and surfaces
     it once as a `[mailbox]` message.

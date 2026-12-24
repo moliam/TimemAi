@@ -548,6 +548,38 @@ fn prompt_renderer_replaces_current_protocol_language() {
 }
 
 #[test]
+fn reason_effort_guidance_tracks_tool_availability_in_every_mode() {
+    let guidance = REASON_EFFORT_GUIDANCE;
+    assert!(guidance.is_ascii());
+    let mut capabilities = CapabilityRegistry::builtin();
+    for (suite, mode) in [
+        (
+            &JsonSuiteV1 as &dyn ResponseProtocolSuite,
+            ToolCallMode::Native,
+        ),
+        (&JsonSuiteV1, ToolCallMode::Inline),
+        (&XmlSuiteV1, ToolCallMode::Inline),
+    ] {
+        for enabled in [false, true, false] {
+            capabilities.set_reason_effort_tool(enabled);
+            let prompt = render_static_prompt_for_mode_with_preferences(
+                include_str!("../../../../resources/system_prompt/system_prompt.md"),
+                &capabilities,
+                suite,
+                "ASSISTANT",
+                mode,
+                InterfacePreferences::default(),
+                "custom instructions",
+                crate::ExternalReplyGuidance::default(),
+            );
+            let (system, user) = prompt.split_once("## User-defined system prompt").unwrap();
+            assert_eq!(system.matches(guidance).count(), usize::from(enabled));
+            assert!(!user.contains(guidance));
+        }
+    }
+}
+
+#[test]
 fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
     // Guard the always-paid prose and example, not the variable tool catalog,
     // provider schema or session data. Byte budget, not a tokenizer estimate.
@@ -571,6 +603,7 @@ fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
             mode,
             InterfacePreferences::markdown().with_claude_codex_tool_discovery(true),
             "",
+            crate::ExternalReplyGuidance::default(),
         );
         assert!(
             prompt.len() <= 4096,
@@ -603,6 +636,7 @@ fn non_markdown_answers_never_advertise_mermaid_rendering() {
             ToolCallMode::Native,
             preferences,
             "",
+            crate::ExternalReplyGuidance::default(),
         );
         assert!(!prompt.contains("charts and diagrams"));
         assert!(!prompt.contains("`mermaid`"));

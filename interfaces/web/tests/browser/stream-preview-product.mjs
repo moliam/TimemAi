@@ -621,6 +621,7 @@ async function main() {
   const origin = `http://127.0.0.1:${process.env.TIMEM_STREAM_TEST_PORT ?? "18987"}`;
   const readerFixture = protocol === "native" && process.env.STREAM_UI_MODE !== "false" && scenario === "normal";
   let svgId, chartId, draftId;
+  const selfFixture = scenario === "timem-aboutme" && protocol === "native";
   const diagramFixture = scenario === "diagram" && protocol === "native";
   const svgDraft = (color) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 240"><rect width="480" height="240" fill="#ffffff"/><circle cx="100" cy="100" r="50" fill="${color}"/><text x="200" y="110" font-size="20" fill="#123456">Sensor position</text>${" ".repeat(120)}</svg>`;
   const chart = "flowchart LR\nA[确认] --> B[完成]";
@@ -652,8 +653,8 @@ async function main() {
   const responses = process.env.STREAM_API_PROTOCOL === "openai-responses";
   const streamMode = process.env.STREAM_UI_MODE !== "false";
   assert(["xml", "json", "native"].includes(protocol), "unsupported preview protocol");
-  assert(["normal", "invalid", "network", "stop", "supplement", "interaction", "tools", "diagram"].includes(scenario), "unsupported preview scenario");
-  assert(protocol === "xml" || scenario === "normal" || diagramFixture, "non-XML scenarios currently support normal only");
+  assert(["normal", "invalid", "network", "stop", "supplement", "interaction", "tools", "diagram", "timem-aboutme"].includes(scenario), "unsupported preview scenario");
+  assert(protocol === "xml" || scenario === "normal" || diagramFixture || selfFixture, "non-XML scenarios currently support normal only");
   let release;
   let releaseFinal;
   let releaseAnswer;
@@ -693,7 +694,7 @@ async function main() {
       assert(system.includes("`mermaid`") && !system.includes("TIMEM_CLI") && !system.includes("timem-artifact"), "CLI guide leaked into System");
       assert(tools.some(t => t.function.name === "run_bash") && !tools.some(t => ["draw", "publish"].includes(t.function.name)), "diagram must use the existing shell schema");
     }
-    if (diagramFixture && requests > 1) {
+    if ((diagramFixture || selfFixture) && requests > 1) {
       const { messages, tools } = JSON.parse(body);
       const last = messages.filter(m => m.role === "tool").at(-1)?.content ?? "";
       const action = (name, args) => {
@@ -702,6 +703,20 @@ async function main() {
       };
       assert(JSON.stringify(tools) === JSON.stringify(JSON.parse(modelInputs[0]).tools), "tools changed during CLI calls");
       const shell = cmd => action("run_bash", {cmd, timeout_ms:15000});
+      if (selfFixture) {
+        const effort = JSON.parse(body).reasoning_effort;
+        if (requests === 2) return action("readfile", {path:"timem://skills/timem-aboutme/SKILL.md"});
+        if (requests === 3) {
+          assert(last.includes("self set reasoning_effort high"), "no bundled settings command in guide");
+          return shell('"$TIMEM_CLI" self get');
+        }
+        if (requests === 4 || requests === 5) {
+          assert(effort === "medium" && last.includes(requests === 4 ? "medium" : "endpoint_not_approved"), "decline or initial state mismatch");
+          return action("run_bash", {cmd:'"$TIMEM_CLI" self set reasoning_effort high',timeout_ms:160000});
+        }
+        assert(requests === 6 && effort === "high" && last.includes("high"), "confirmed level missing on next wire request");
+        return action("task_finished", {summary});
+      }
       const draw = (format, source) => shell(`"$TIMEM_CLI" diagram draw ${format} <<'DIAGRAM'\n${source}\nDIAGRAM`);
       const publish = id => shell(`cd / && "$TIMEM_CLI" diagram publish ${id}`);
       if (requests === 2) {
@@ -801,8 +816,8 @@ async function main() {
   });
   await new Promise(resolve => model.listen(0,"127.0.0.1",resolve));
   const hostBinary = process.env.TIMEM_STREAM_TEST_BINARY || resolve(root,"../../target/debug/timem");
-  const startHost = () => spawn(hostBinary, ["--no-open","--space",mem,"--port",new URL(origin).port,...(diagramFixture ? ["--bash-approval","approve"] : [])], {
-    ...(diagramFixture ? {cwd:mem} : {}),
+  const startHost = () => spawn(hostBinary, ["--no-open","--space",mem,"--port",new URL(origin).port,...(diagramFixture || selfFixture ? ["--bash-approval","approve"] : [])], {
+    ...(diagramFixture || selfFixture ? {cwd:mem} : {}),
     env:{PATH:process.env.PATH,HOME:mem,USERPROFILE:mem,...(readerFixture ? {TIMEM_WORK_INSTRUCTION_HOME:join(mem,"home")} : {}),TIMEM_API_KEY:"dummy",TIMEM_API_PROTOCOL:responses ? "openai-responses" : "openai-compatible",TIMEM_RESPONSE_PROTOCOL:protocol === "native" ? "xml" : protocol,TIMEM_TOOL_CALL_MODE:protocol === "native" ? "native" : "inline",TIMEM_BASE_URL:`http://127.0.0.1:${model.address().port}/v1`,TIMEM_MODEL:"preview-test",TIMEM_WORK_INSTRUCTIONS:"off"}, stdio:["ignore","pipe","pipe"]
   });
   let logs = "";
@@ -835,7 +850,7 @@ async function main() {
     await new Promise((resolve,reject)=>{socket.addEventListener("open",resolve,{once:true});socket.addEventListener("error",reject,{once:true});});
     socket.send(JSON.stringify({type:"session_create",command_id:"fixture-session",display_name:"HTTP streaming acceptance",workspace_dir:mem}));
     await waitFor(()=>sessionId,"session creation failed");
-    socket.send(JSON.stringify({type:"model_endpoint_upsert",command_id:"fixture-endpoint",endpoint:{id:"e2e-stream",name:"E2E stream",model:"preview-test",api_protocol:responses?"openai-responses":"openai-compatible",response_protocol:protocol==="native"?"xml":protocol,base_url:`http://127.0.0.1:${model.address().port}/v1`,api_key:"dummy",max_llm_input_tokens:100000,max_llm_output_tokens:10000,stream:true}}));
+    socket.send(JSON.stringify({type:"model_endpoint_upsert",command_id:"fixture-endpoint",endpoint:{id:"e2e-stream",name:"E2E stream",model:"preview-test",api_protocol:responses?"openai-responses":"openai-compatible",response_protocol:protocol==="native"?"xml":protocol,base_url:`http://127.0.0.1:${model.address().port}/v1`,api_key:"dummy",max_llm_input_tokens:100000,max_llm_output_tokens:10000,stream:true,...(selfFixture ? {reasoning_effort:"medium",requirements:{version:1,allowed_reasoning:["medium","high"],adaptive_reasoning:false}} : {})}}));
     await waitFor(()=>received.some(e=>e.type==="command_ack" && e.command_id==="fixture-endpoint" && e.status==="committed"),"endpoint creation failed");
     socket.send(JSON.stringify({type:"model_endpoint_apply",command_id:"fixture-apply",session_id:sessionId,endpoint_id:"e2e-stream"}));
     await waitFor(()=>received.some(e=>e.type==="command_ack" && e.command_id==="fixture-apply" && e.status==="committed"),"endpoint apply failed");
@@ -857,8 +872,8 @@ async function main() {
     if (readerFixture) await setupSkills(browser, mem, waitFor);
     if (diagramFixture) {
       await browser.evaluate(`document.querySelector('.skills-button').click()`);
-      const toggle = `Array.from(document.querySelectorAll('.skill-panel .skill-row')).find(row => row.textContent.includes('timem_diagram'))?.querySelector('.skill-switch:not(:disabled)')`;
-      await waitFor(() => browser.evaluate(`(${toggle})?.getAttribute('aria-checked') === 'true'`), "new session did not inherit the diagram default");
+      const toggle = `Array.from(document.querySelectorAll('.skill-panel .skill-row')).find(row => row.textContent.includes('timem_diagram'))?.querySelector('.skill-managed')`;
+      await waitFor(() => browser.evaluate(`/On in settings|系统已开启/.test((${toggle})?.textContent ?? '')`), "new session did not inherit the diagram default");
       await browser.evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
     }
     await browser.evaluate(`(() => { const e=document.querySelector('textarea[aria-label="Message Timem"]'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,'HTTP streaming acceptance'); e.dispatchEvent(new Event('input',{bubbles:true})); })()`);
@@ -948,6 +963,14 @@ async function main() {
     }
     await browser.evaluate(`window.__previewNode = document.querySelector(".response-preview"); true`);
     release();
+    if (selfFixture) {
+      for (const button of ["secondary", "primary"]) {
+        await waitFor(() => browser.evaluate(`document.querySelector('.endpoint-write-decision pre')?.textContent.includes('reasoning_effort') && !!document.querySelector('.endpoint-write-decision .${button}:not(:disabled)')`), "runtime confirmation missing");
+        await browser.evaluate(`document.querySelector('.endpoint-write-decision .${button}').click()`);
+        if (button === "secondary") await waitFor(() => requests >= 5, "decline not observed");
+      }
+      await waitFor(() => requests === 6, "no model continuation after settings change");
+    }
     if (diagramFixture) {
       // Nobody is asked to confirm: the probe paints offscreen and the turn
       // continues. Only the rejected blank drawing surfaces, on its tool row,

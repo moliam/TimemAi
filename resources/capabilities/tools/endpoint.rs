@@ -11,10 +11,40 @@ pub const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 
 #[derive(Debug, Clone)]
 pub enum Command {
-    List { offset: usize },
-    Get { id: String },
+    List {
+        offset: usize,
+    },
+    Get {
+        id: String,
+    },
     Validate(Draft),
     Save(Draft),
+    Current,
+    Mcp,
+    Timers,
+    Timer {
+        id: String,
+    },
+    EditTimer {
+        expected: Value,
+        edit: crate::timem_aboutme_cli::TimerEdit,
+    },
+    ApplyCurrent {
+        expected: Value,
+        change: crate::timem_aboutme_cli::Change,
+    },
+    /// Toggle one ordinary (non-builtin) Skill of the calling Agent. The
+    /// Host owns the library and repeats the builtin refusal
+    /// (`skill_builtin_managed`) fail closed; the change applies from the
+    /// next Turn.
+    ToggleSkill {
+        id: String,
+        enabled: bool,
+        /// The state the user approved: path, previous flag and the cwd of the
+        /// entry as previewed. The Host re-reads the library in that same cwd
+        /// and refuses (`skill_stale`) when any of it moved in between.
+        expected: Value,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -86,36 +116,7 @@ pub(crate) fn execute_action(
         let Command::Validate(draft) = command else {
             return Err("invalid_endpoint_operation".into());
         };
-        let preview = runtime.endpoint_command(Command::Validate(draft.clone()))?;
-        let message = preview
-            .get("confirmation")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or("endpoint_preview_missing")?;
-        let event = CoreTopicEvent::new(
-            core.current_session_id(),
-            CoreTopic::new(
-                CONFIRM,
-                json!({"expects_reply":true,"kind":"endpoint_write"}),
-            ),
-            CoreSessionState::WaitingUserWithTimeout {
-                timeout: CONFIRM_TIMEOUT,
-            },
-            json!({"kind":"endpoint_write","safe_default":"decline","request_id":crate::host::next_topic_request_id("endpoint"),"request":{"message":message}}),
-        );
-        let accepted = !runtime.should_cancel()
-            && runtime.confirm_endpoint(&event) == HostDecision::Accept
-            && !runtime.should_cancel();
-        runtime.on_core_topic_events(&[CoreTopicEvent::new(
-            core.current_session_id(),
-            CoreTopic::new(RESOLVED, json!({})),
-            CoreSessionState::Running,
-            json!({"request_id":event.request_id(),"accepted":accepted}),
-        )]);
-        if !accepted {
-            return Err("endpoint_not_approved".into());
-        }
-        runtime.endpoint_command(Command::Save(draft))
+        save(&core.current_session_id(), draft, runtime)
     };
     let result = run(runtime);
     ActionExecution::Completed(match result {
@@ -125,4 +126,50 @@ pub(crate) fn execute_action(
         }
         Err(reason) => ActionOutcome::failed(format!("Action result: endpoint\nerror: {reason}")),
     })
+}
+
+pub(crate) fn save(
+    session: &str,
+    draft: Draft,
+    runtime: &mut dyn ActionRuntime,
+) -> Result<Value, String> {
+    let preview = runtime.endpoint_command(Command::Validate(draft.clone()))?;
+    confirm(session, &preview, runtime)?;
+    runtime.endpoint_command(Command::Save(draft))
+}
+
+pub(crate) fn confirm(
+    session: &str,
+    preview: &Value,
+    runtime: &mut dyn ActionRuntime,
+) -> Result<(), String> {
+    let message = preview
+        .get("confirmation")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("endpoint_preview_missing")?;
+    let event = CoreTopicEvent::new(
+        session,
+        CoreTopic::new(
+            CONFIRM,
+            json!({"expects_reply":true,"kind":"endpoint_write"}),
+        ),
+        CoreSessionState::WaitingUserWithTimeout {
+            timeout: CONFIRM_TIMEOUT,
+        },
+        json!({"kind":"endpoint_write","safe_default":"decline","request_id":crate::host::next_topic_request_id("endpoint"),"request":{"message":message}}),
+    );
+    let accepted = !runtime.should_cancel()
+        && runtime.confirm_endpoint(&event) == HostDecision::Accept
+        && !runtime.should_cancel();
+    runtime.on_core_topic_events(&[CoreTopicEvent::new(
+        session,
+        CoreTopic::new(RESOLVED, json!({})),
+        CoreSessionState::Running,
+        json!({"request_id":event.request_id(),"accepted":accepted}),
+    )]);
+    if !accepted {
+        return Err("endpoint_not_approved".into());
+    }
+    Ok(())
 }

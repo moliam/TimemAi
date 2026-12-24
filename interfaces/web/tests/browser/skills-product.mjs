@@ -184,14 +184,14 @@ export async function setupSkills(browser, mem, waitFor) {
   assert.equal(await evaluate(`document.querySelectorAll('.default-skills-list .skill-row').length`), 4, "two user documents and two built-ins");
   await waitFor(() => evaluate(badge(2)), "fresh session inherits both reviewed product skills");
   await checkDefaultTypography(browser, waitFor);
-  await setDefault(browser, waitFor, 'self-modify', false);
+  await setDefault(browser, waitFor, 'timem-aboutme', false);
   const diagramGroup = `Array.from(document.querySelectorAll('.default-skills-list .skill-group')).find(group => group.textContent.includes('timem_diagram'))`;
   const diagramCount = `(${diagramGroup})?.querySelector('h4 span')?.textContent`;
   assert.ok(await evaluate(`(${diagramGroup})?.querySelector('[role=switch]')?.getAttribute('aria-checked') === 'true'`), 'built-in diagram starts on');
   const countBefore = await evaluate(diagramCount);
   await setDefault(browser, waitFor, 'timem_diagram', false);
   assert.notEqual(await evaluate(diagramCount), countBefore, 'directory count reflects enablement, not just the number of files');
-  assert.ok(await evaluate(badge(2)), "editing the template must not change a pre-existing session");
+  await waitFor(() => evaluate(badge(0)), "system toggles refresh the existing Agent count without applying defaults");
   await reviewDefaults(browser, waitFor, []);
   assert.match(await evaluate(`document.querySelector('.skill-review strong').textContent`), /关闭|Turn off/);
   await browser.call('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
@@ -202,7 +202,7 @@ export async function setupSkills(browser, mem, waitFor) {
   await evaluate(`document.querySelector('.default-skills-list header button').click()`);
   await setDefault(browser, waitFor, 'fixture-default', true);
   await setDefault(browser, waitFor, 'fixture-common', true);
-  assert.ok(await evaluate(badge(2)), "no automatic update when the default count changes");
+  assert.ok(await evaluate(badge(0)), "a user template edit does not change the existing Agent");
   // Review is independent of the local search. Both names must still be shown.
   await evaluate(`(() => {
     const input = document.querySelector('.default-skills-list input[type=search]');
@@ -217,7 +217,7 @@ export async function setupSkills(browser, mem, waitFor) {
   await setDefault(browser, waitFor, 'fixture-common', false);
   await closeSettings(browser, waitFor);
   await evaluate(`document.querySelector('.skills-button').click()`);
-  await waitFor(() => evaluate(`['timem_diagram','self-modify'].every(name => Array.from(document.querySelectorAll('dialog.skill-panel .skill-switch[aria-checked=true]')).some(e => e.closest('.skill-row')?.textContent.includes(name)))`), "original session still has its creation snapshot after toggles and cancellation");
+  await waitFor(() => evaluate(`['timem_diagram','timem-aboutme'].every(name => Array.from(document.querySelectorAll('dialog.skill-panel .skill-row')).some(row => row.textContent.includes(name) && row.querySelector('.skill-managed') && !row.querySelector('[role=switch]'))) && !document.querySelector('dialog.skill-panel .skill-switch[aria-checked=true]')`), "built-ins show system status without an Agent toggle");
   await evaluate(`document.querySelector('.skill-defaults-link button').click()`);
   await waitFor(() => evaluate(`!!document.querySelector('.skill-apply:not(:disabled)')`), "defaults reloaded before stale check");
   const changedFile = join(mem, 'home/.codex/skills/fixture-default/SKILL.md');
@@ -231,15 +231,15 @@ export async function setupSkills(browser, mem, waitFor) {
   await closeSettings(browser, waitFor);
   await waitFor(() => evaluate(badge(1)), "only the explicitly applied default is enabled");
   await evaluate(`document.querySelector('.skills-button').click()`);
-  await waitFor(() => evaluate(`document.querySelector('.skill-open')?.innerText.includes('fixture-search')`), "discover skill");
-  assert.ok(await evaluate(`(/独立配置|own settings/.test(document.querySelector('.skill-defaults-link p')?.textContent)) && document.querySelectorAll('.skill-switch[aria-checked=true]').length === 1 && document.querySelector('.skill-switch[aria-checked=true]').closest('.skill-row').textContent.includes('fixture-default')`));
-  await evaluate(`document.querySelector('.skill-open').click()`);
+  await waitFor(() => evaluate(`document.querySelector('.skill-row:has(.skill-switch) .skill-open')?.innerText.includes('fixture-search')`), "discover skill");
+  assert.ok(await evaluate(`(/独立配置|independently/.test(document.querySelector('.skill-defaults-link p')?.textContent)) && document.querySelectorAll('.skill-switch[aria-checked=true]').length === 1 && document.querySelector('.skill-switch[aria-checked=true]').closest('.skill-row').textContent.includes('fixture-default')`));
+  await evaluate(`document.querySelector('.skill-row:has(.skill-switch) .skill-open').click()`);
   await waitFor(() => evaluate(`document.querySelector('.skill-source')?.innerText.includes('ONLY-IN-THE-SOURCE')`), "preview original file");
   assert.equal(await evaluate(`!!document.querySelector('.skill-source script') || !!window.unsafeSkill`), false);
   await evaluate(`document.querySelector('.skill-panel header button').click()`);
   await waitFor(() => evaluate(`!!document.querySelector('.skill-switch:not(:disabled)')`), "back to catalog");
   await evaluate(`document.querySelector('.skill-switch').click()`);
-  await waitFor(() => evaluate(`document.querySelectorAll('.skill-switch[aria-checked=true]:not(:disabled)').length === 2 && (/独立配置|own settings/.test(document.querySelector('.skill-defaults-link p')?.textContent))`), "first local edit keeps the other defaults");
+  await waitFor(() => evaluate(`document.querySelectorAll('.skill-switch[aria-checked=true]:not(:disabled)').length === 2 && (/独立配置|independently/.test(document.querySelector('.skill-defaults-link p')?.textContent))`), "first local edit keeps the other defaults");
   await evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
   await waitFor(() => evaluate(`!document.querySelector('.skill-panel')`), "close skill view");
   await waitFor(() => evaluate(badge(2)), "enabled count after closing the panel");

@@ -236,16 +236,20 @@ enum NativeCompactionOutcome {
 }
 
 fn apply_user_system_prompt_update(core: &mut AgentCore, ui: &mut dyn TurnUi) -> bool {
-    let Some(text) = ui.take_user_system_prompt_update() else {
-        return false;
-    };
-    match core.set_user_system_prompt(text) {
-        Ok(changed) => changed,
-        Err(error) => {
-            eprintln!("[session_config_warning] {error}");
-            false
+    let mut changed = false;
+    if let Some(text) = ui.take_user_system_prompt_update() {
+        match core.set_user_system_prompt(text) {
+            Ok(true) => changed = true,
+            Ok(false) => {}
+            Err(error) => eprintln!("[session_config_warning] {error}"),
         }
     }
+    // Host-authored runtime guidance for external replies rides the same
+    // request boundary; it never persists and never reaches a projection.
+    if let Some(guidance) = ui.take_external_reply_guidance_update() {
+        changed |= core.set_external_reply_guidance(guidance);
+    }
+    changed
 }
 
 /// Runs the provider-native compaction strategy for a pending forced
@@ -276,7 +280,8 @@ fn run_native_compaction(
         .and_then(|http_request| {
             publish_turn_projection(
                 ui,
-                turn_projection.set_activity(TurnActivity::WaitingModel { round }),
+                turn_projection
+                    .waiting_model(round, request_reasoning(config, interaction_request)),
             );
             // The transport polls this predicate on every tick. It must only
             // observe the flag: consuming it here would clear a user cancel
@@ -558,6 +563,38 @@ fn should_reprobe_negative_capability(
         && (round - 1) % CAPABILITY_NEGATIVE_REPROBE_ROUND_INTERVAL == 0
 }
 
+fn request_reasoning(
+    config: &ModelServiceConfig,
+    request: &ModelInteractionRequest,
+) -> Option<timem_ui_contract::projections::TurnReasoning> {
+    let endpoint_id = config.interaction.model_endpoint_id.as_ref()?;
+    let resolved = crate::model_requirements::resolve_reasoning(
+        config,
+        request.critical_reasoning,
+        request.reasoning_adjust,
+    );
+    let effort = resolved.intensity_label();
+    (!effort.is_empty()).then(|| timem_ui_contract::projections::TurnReasoning {
+        endpoint_id: endpoint_id.clone(),
+        effort: effort.to_owned(),
+        selection_revision: config.interaction.reasoning_selection_revision,
+    })
+}
+
+// Re-evaluate the user's switch and daily selection on route updates as
+// well as Turn admission. Even two endpoints with identical level lists
+// must not share a temporary step. Switching never refills the Turn budget.
+fn project_turn_reasoning(core: &mut AgentCore, config: &ModelServiceConfig, reset_offset: bool) {
+    if reset_offset {
+        core.reasoning_adjust = 0;
+    }
+    let (available, levels) = crate::model_requirements::reasoning_adjust_projection(config);
+    core.configure_reasoning_adjust(
+        available && config.interaction.reasoning_auto_adjust,
+        levels,
+    );
+}
+
 // This internal orchestration boundary deliberately keeps the turn-owned services
 // explicit; grouping them would obscure borrowing and lifecycle ownership.
 #[allow(clippy::too_many_arguments)]
@@ -610,15 +647,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
     .profile;
     core.set_interaction_profile(&profile);
     ui.on_interaction_profile(&profile);
-    // The reason_effort tool is projected per turn from the active endpoint:
-    // only an ordered, non-disabled subset with a daily level lets the model
-    // step within it. Levels are what `resolve_reasoning` will use.
-    let (adjust_available, adjust_levels) =
-        crate::model_requirements::reasoning_adjust_projection(config);
-    core.configure_reasoning_adjust(
-        adjust_available && config.interaction.reasoning_auto_adjust,
-        adjust_levels,
-    );
+    project_turn_reasoning(core, config, false);
     let start = Instant::now();
     let mut user_wait_this_turn = Duration::ZERO;
     let additional_context = request
@@ -674,6 +703,8 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     };
                     continue;
                 }
+                let prior_endpoint = config.interaction.model_endpoint_id.clone();
+                let prior_selection = config.interaction.reasoning_selection_revision;
                 let route_changed = ui.apply_pending_model_service_route(core, config, failover);
                 if route_changed {
                     consecutive_endpoint_failures = 0;
@@ -685,6 +716,14 @@ fn run_session_turn_with_model_client_and_reminder_override(
                 // route before any profile change materializes native exchanges.
                 let compaction_view_changed =
                     core.sync_native_compaction_view(&crate::native_compaction_identity(config));
+                if runtime_changed {
+                    project_turn_reasoning(
+                        core,
+                        config,
+                        prior_endpoint != config.interaction.model_endpoint_id
+                            || prior_selection != config.interaction.reasoning_selection_revision,
+                    );
+                }
                 if runtime_changed || compaction_view_changed {
                     core.set_response_protocol(config.response_protocol);
                     profile = negotiate_interaction_for_turn(
@@ -873,21 +912,11 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     crate::prepare_model_interaction_http_request(config, &interaction_request)
                         .model_request
                         .body;
-                publish_turn_projection(
-                    ui,
-                    turn_projection.set_activity(TurnActivity::WaitingModel { round: rounds }),
-                );
-                if reasoning_upgrade.is_some() {
-                    previous_reasoning = Some(
-                        crate::model_requirements::resolve_reasoning(
-                            config,
-                            interaction_request.critical_reasoning,
-                            interaction_request.reasoning_adjust,
-                        )
-                        .intensity_label()
-                        .to_owned(),
-                    );
+                let reasoning = request_reasoning(config, &interaction_request);
+                if let Some(change) = &reasoning_upgrade {
+                    previous_reasoning = Some(change.to.clone());
                 }
+                publish_turn_projection(ui, turn_projection.waiting_model(rounds, reasoning));
                 ui.on_reasoning_upgrade(reasoning_upgrade);
                 ui.on_model_api_request(rounds, &interaction_request, &api_payload);
                 last_round_for_preview = rounds;
@@ -1056,8 +1085,18 @@ fn run_session_turn_with_model_client_and_reminder_override(
                             // the stale snapshot before the failover advances
                             // through it.
                             let failed_endpoint = config.interaction.model_endpoint_id.clone();
+                            let prior_selection = config.interaction.reasoning_selection_revision;
                             let route_changed =
                                 ui.apply_pending_model_service_route(core, config, failover);
+                            if route_changed {
+                                project_turn_reasoning(
+                                    core,
+                                    config,
+                                    failed_endpoint != config.interaction.model_endpoint_id
+                                        || prior_selection
+                                            != config.interaction.reasoning_selection_revision,
+                                );
+                            }
                             if route_changed
                                 && config.interaction.model_endpoint_id.as_deref()
                                     != failed_endpoint.as_deref()
@@ -1105,6 +1144,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                                     ),
                                 ]);
                                 *config = failover.remove(0);
+                                project_turn_reasoning(core, config, true);
                                 consecutive_endpoint_failures = 0;
                                 ui.on_core_topic_events(&[
                                     crate::host::model_endpoint_failover_topic_event(
@@ -1371,6 +1411,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
     }
     core.record_turn_final_audit(request.audit_file, request.session, &turn_id, &outcome);
     core.finish_action_audit_turn();
+    core.reset_turn_reasoning();
     publish_turn_projection(ui, turn_projection.close_input());
     let projection_outcome = projection_outcome_from_turn_outcome(&outcome);
     publish_turn_projection(ui, turn_projection.finish(projection_outcome));
@@ -1500,10 +1541,6 @@ impl ActionRuntime for TurnActionRuntime<'_> {
         self.ui.endpoint_command(command)
     }
 
-    fn apply_reasoning_level(&mut self, level: &str) -> Result<(), String> {
-        self.ui.apply_reasoning_level(level)
-    }
-
     fn confirm_endpoint(&mut self, event: &CoreTopicEvent) -> crate::HostDecision {
         let Some(projection) = self.projection.as_deref_mut() else {
             return crate::HostDecision::Decline;
@@ -1520,6 +1557,17 @@ impl ActionRuntime for TurnActionRuntime<'_> {
 
     fn request_mail_send(&mut self, event: &CoreTopicEvent) -> Option<crate::MailSendReply> {
         self.ui.request_mail_send(event)
+    }
+
+    fn request_external_reply(
+        &mut self,
+        event: &CoreTopicEvent,
+    ) -> Option<crate::ExternalReplyReceipt> {
+        self.ui.request_external_reply(event)
+    }
+
+    fn post_choice(&mut self, event: &CoreTopicEvent) -> bool {
+        self.ui.post_choice(event)
     }
 
     fn on_model_response_parsed(
@@ -1971,3 +2019,89 @@ fn epoch_millis() -> u128 {
 #[cfg(test)]
 #[path = "../tests/unit/session_runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod external_reply_bridge_tests {
+    //! The per-turn ActionRuntime bridge must forward the external reply hook
+    //! to the TurnUi; a missing forwarding shows up only end to end as
+    //! `host_unavailable` from the tool.
+    use super::*;
+    use crate::host::{external_reply_topic_event, CoreTopicEvent, ExternalReplyReceipt, TurnUi};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct RecordingUi {
+        topics: RefCell<Vec<CoreTopicEvent>>,
+    }
+
+    impl TurnUi for RecordingUi {
+        fn request_external_reply(
+            &mut self,
+            event: &CoreTopicEvent,
+        ) -> Option<ExternalReplyReceipt> {
+            self.topics.borrow_mut().push(event.clone());
+            Some(ExternalReplyReceipt {
+                accepted: true,
+                closed: false,
+                status: "recorded".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn turn_action_runtime_forwards_external_reply_to_the_ui() {
+        let mut ui = RecordingUi::default();
+        let mut bridge = TurnActionRuntime::new(&mut ui);
+        let event = external_reply_topic_event("session_bridge", "req_bridge", "x", false);
+        let receipt = bridge
+            .request_external_reply(&event)
+            .expect("forwarded receipt");
+        assert!(receipt.accepted && !receipt.closed && receipt.status == "recorded");
+        let topics = ui.topics.borrow();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].payload["request_id"], "req_bridge");
+        assert_eq!(topics[0].payload["final"], false);
+    }
+
+    #[test]
+    fn turn_action_runtime_reports_no_host_when_the_ui_has_none() {
+        struct NoHost;
+        impl TurnUi for NoHost {}
+        let mut ui = NoHost;
+        let mut bridge = TurnActionRuntime::new(&mut ui);
+        let event = external_reply_topic_event("session_bridge", "req_bridge", "x", true);
+        assert!(bridge.request_external_reply(&event).is_none());
+    }
+
+    #[test]
+    fn turn_action_runtime_forwards_choice_without_waiting_for_a_pick() {
+        #[derive(Default)]
+        struct ChoiceUi {
+            topics: RefCell<Vec<CoreTopicEvent>>,
+        }
+        impl TurnUi for ChoiceUi {
+            fn post_choice(&mut self, event: &CoreTopicEvent) -> bool {
+                self.topics.borrow_mut().push(event.clone());
+                true
+            }
+        }
+        let event = crate::host::choice_topic_event(
+            "s",
+            "c1",
+            "Q?",
+            &["a".into(), "b".into()],
+            -1,
+            "working",
+        );
+        let mut ui = ChoiceUi::default();
+        assert!(TurnActionRuntime::new(&mut ui).post_choice(&event));
+        let topics = ui.topics.borrow();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].payload["choice_id"], "c1");
+
+        struct NoHost;
+        impl TurnUi for NoHost {}
+        let mut ui = NoHost;
+        assert!(!TurnActionRuntime::new(&mut ui).post_choice(&event));
+    }
+}

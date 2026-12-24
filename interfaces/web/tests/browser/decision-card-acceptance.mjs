@@ -14,6 +14,7 @@ import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+const distDir = process.env.TIMEM_WEB_DIST ? resolve(process.env.TIMEM_WEB_DIST) : resolve(root, "dist");
 const chromeCandidates = [
   process.env.CHROME_BIN,
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -116,8 +117,8 @@ async function startHost() {
   const server = createServer(async (request, response) => {
     try {
       const pathname = new URL(request.url, "http://localhost").pathname;
-      const file = resolve(root, "dist", pathname === "/" ? "index.html" : pathname.slice(1));
-      assert(file.startsWith(resolve(root, "dist")), "unsafe asset path");
+      const file = resolve(distDir, pathname === "/" ? "index.html" : pathname.slice(1));
+      assert(file.startsWith(distDir + "/"), "unsafe asset path");
       const body = await readFile(file);
       response.writeHead(200, { "content-type": mime[extname(file)] ?? "application/octet-stream" });
       response.end(body);
@@ -279,10 +280,33 @@ async function main() {
     await browser.call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     await browser.evaluate(`document.documentElement.dataset.theme="dark"`);
 
+    // Endpoint writes use the compact card but still reply through approval.
+    const endpointTopic = (name, payload, id) => host.send({ type: "core_topic", session_id: SESSION, turn_id: TURN, turn_event_id: id, event: { session_id: SESSION, worker_id: "worker-1", context_id: "context-1", topic: { name }, state: { name: "waiting_user" }, payload } });
+    const topic = "core.user.endpoint.request";
+    const id = "endpoint-1";
+    endpointTopic(topic, { request_id: id, kind: "endpoint_write", request: { message: "reasoning: high → xhigh" } }, "tev-endpoint");
+    const endpoint = `document.querySelector('.endpoint-write-decision')`;
+    await waitFor(() => browser.evaluate(`!!${endpoint}`), "endpoint write card rendered");
+    for (const width of [1280, 390]) {
+      await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+      for (const theme of ["dark", "light"]) {
+        await browser.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
+        const card = await browser.evaluate(`(() => { const card = ${endpoint}; const rect = card.getBoundingClientRect(); return { width: rect.width, right: rect.right, buttons: card.querySelectorAll('button').length, text: card.textContent, overflow: card.scrollWidth > card.clientWidth }; })()`);
+        assert(card.width > 0 && card.width <= 360 && card.right <= width + 1 && !card.overflow && card.buttons === 2 && card.text.includes("high → xhigh"), `compact endpoint decision ${width}/${theme}: ${JSON.stringify(card)}`);
+      }
+    }
+    assert((await browser.evaluate(cardState)).count === 1, "ordinary approval keeps its existing card");
+    await browser.evaluate(`${endpoint}.querySelector('.primary').click()`);
+    const approval = await waitFor(() => replies(host).find((reply) => reply.request_id === id), "endpoint approval reply");
+    assert(approval.topic_name === topic && approval.decision === "accept" && Object.keys(approval.payload).length === 0, `endpoint approval semantics: ${JSON.stringify(approval)}`);
+    await waitFor(() => browser.evaluate(`${endpoint}.getAttribute('aria-busy') === 'true' && [...${endpoint}.querySelectorAll('button')].every(button => button.disabled)`), "endpoint approval locks until resolved");
+    endpointTopic("core.user.endpoint.resolved", { request_id: id }, "tev-endpoint-resolved");
+    await waitFor(() => browser.evaluate(`!${endpoint}`), "Host clears endpoint approval");
+
     // 5. The Host finishing the turn clears the card.
     host.send({ type: "turn_finished", session_id: SESSION, turn_id: TURN, outcome: { completion: {}, text: "" } });
     await waitFor(async () => (await browser.evaluate(cardState)).count === 0, "card removed on turn_finished");
-    assert(replies(host).length === 1, "turn_finished sends no reply");
+    assert(replies(host).length === 2, "turn_finished sends no reply");
     console.log("PASS decision-card acceptance: visible while work panel collapsed, Allow locks card + one reply, no duplicate on expand/collapse, dark/light 1280/390 geometry, cleared by turn_finished");
   } finally {
     await browser.close();

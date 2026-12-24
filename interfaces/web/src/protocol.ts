@@ -106,6 +106,7 @@ export type TurnProjection =
       stop_requested: boolean;
       input_admission: "open" | "closed";
       activity: TurnActivity;
+      reasoning?: { endpoint_id: string; effort: string; selection_revision: number };
     }
   | {
       state: "finished";
@@ -163,6 +164,7 @@ export type SessionModelTelemetryProjection = {
 
 export type Session = {
   session_id: string;
+  accepts_external_input?: boolean;
   /** Host creation time; older Hosts may omit it. */
   created_at_ms?: number;
   /** Latest turn activity when the hello budget omits turns. Not view focus. */
@@ -189,6 +191,7 @@ export type Session = {
     /** Host-observed route for the current request; pending snapshots apply before the next model API request. */
     active_model_endpoint_id?: string | null;
     model_endpoint_ids?: string[];
+    reasoning_selection_revision?: number;
     /** Per-endpoint session reasoning selections keyed by endpoint id. */
     endpoint_reasoning_efforts?: Record<string, string>;
     /** Per-endpoint "allow automatic adjustment" opt-outs; absent means on. */
@@ -208,6 +211,9 @@ export type Session = {
     bash_approval: string;
     work_instructions: string;
     include_reasoning_in_context: boolean;
+    /** True when the Agent pins its own choice; absent/false means it follows
+     * the system switch. */
+    include_reasoning_in_context_overridden?: boolean;
     api_key_configured: boolean;
   };
   /** Host projection of the resident instruction file picker. */
@@ -563,11 +569,13 @@ export type Activity = {
     | "toolgen"
     | "free_talk"
     | "published_diagram"
+    | "external_reply_notice"
     | "user_supplement"
     | "memo_notice"
     | "work_file_notice"
     | "reasoning_notice"
     | "model_service_issue";
+  externalReply?: { channel: "feishu" | "http"; phase: "progress" | "final" };
   toolgen_phase?: string;
   compact_phase?: "requested" | "completed" | "provider_fallback";
   /** Why the provider-native strategy was skipped (phase provider_fallback). */
@@ -742,6 +750,7 @@ export type Snapshot = {
     supports_session_system_prompt?: boolean;
     supports_default_skills?: boolean;
     supports_session_create_endpoint?: boolean;
+    supports_external_access?: boolean;
     port: number;
     bind_host: string;
     public_access: boolean;
@@ -783,6 +792,24 @@ export type Snapshot = {
   sessions: Session[];
   role_library: WorkerRoleLibrary;
   session_groups: SessionGroup[];
+  // Open and archived Agent questions awaiting the user's pick (optional: older Hosts omit it).
+  choices?: Choice[];
+};
+
+export type ChoiceState = "pending" | "answered" | "timed_out" | "cancelled";
+export type Choice = {
+  id: string;
+  session_id: string;
+  turn_id: string;
+  question: string;
+  options: string[];
+  deadline_ms: number | null;
+  state: ChoiceState;
+  // Where the card renders: inside the work area (before the final answer) or
+  // after it. Older Hosts omit it; the default is "working".
+  placement?: "working" | "final";
+  // Host projection of the answer once terminal; absent while pending.
+  answer?: { option_index?: number; custom_text?: string };
 };
 
 export type SkillAction =
@@ -824,7 +851,7 @@ export type SkillResult =
 export type WireEvent =
   | { type: "session_system_prompt_result"; session_id: string; request_id: string; text: string }
   | { type: "default_skill_result"; request_id: string; result: SkillResult }
-  | { type: "default_skills_changed"; sessions_changed?: boolean }
+  | { type: "default_skills_changed"; sessions_changed?: boolean; template_changed?: boolean }
   | { type: "skill_result"; session_id: string; request_id: string; result: SkillResult }
   | { type: "skills_changed"; session_id: string }
   | {
@@ -842,6 +869,7 @@ export type WireEvent =
     }
   | { type: "session_created"; session: Session }
   | { type: "session_updated"; session: Session }
+  | { type: "session_external_input_changed"; session_id: string; accepts_external_input: boolean }
   | { type: "session_renamed"; session_id: string; display_name: string }
   | {
       type: "session_memo_updated";
@@ -981,6 +1009,7 @@ export type WireEvent =
       turn: WebTurn;
     }
   | { type: "turn_updated"; session_id: string; turn: WebTurn }
+  | { type: "choice_updated"; choice: Choice }
   | {
       type: "message_queue_updated";
       session_id: string;
@@ -1171,6 +1200,13 @@ export type ClientCommand =
       ungrouped_role_ids: string[];
     }
   | {
+      type: "choice_confirm";
+      session_id: string;
+      choice_id: string;
+      option_index?: number;
+      custom_text?: string;
+    }
+  | {
       type: "turn_submit";
       session_id: string;
       text: string;
@@ -1256,6 +1292,13 @@ export type ClientCommand =
       session_id: string;
       key: string;
       value: string;
+    }
+  | {
+      /** Per-Agent thinking-chain switch: `true`/`false` pins an explicit
+       * choice that survives a restore, `null` follows the system switch. */
+      type: "session_include_reasoning_in_context_update";
+      session_id: string;
+      enabled: boolean | null;
     }
   | { type: "session_work_instruction_refresh"; session_id: string }
   | {

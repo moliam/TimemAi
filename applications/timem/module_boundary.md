@@ -25,9 +25,15 @@ The product Web host is split by internal responsibility under `src/server/`:
   local graphical-session auto-open check. It does not own Web or Agent lifecycle decisions.
 - `websocket_delivery.rs` owns authenticated browser command delivery after generic WebSocket
   framing.
+- `feishu_cli.rs` starts the bundled Feishu gateway with local Python; it is a separate CLI mode, not a Host or an owner of Turn state.
 - `agent_api.rs` owns the opt-in HTTP adapter for external conversations: Web
   Host access policy, bounded submissions and waits, and narrow Session/Turn
-  views. It reuses Host admission and Core execution, with no separate ledger.
+  views. It reuses Host admission and Core execution. The private, bounded in-memory reply projection binds opaque keys to authorized source, MEM, Agent, primary Worker and Turn; it is not a durable ledger.
+- `external_access.rs` owns the authenticated, per-Agent settings projection and bounded managed Feishu bindings; `feishu_process.rs` verifies the selected bot identity and owns the local child process. The gateway supplies the verified bot and event location as request context, never as reply-routing authority. Neither owns Turn semantics or changes Host exposure. The sidebar gets only `accepts_external_input` (effective General API or running managed listener). Changes publish `session_external_input_changed`; the existing Host tick checks at most 16 gateway children for exits without polling profiles.
+- `src/mailbox.rs` owns the shared local spool format and atomic no-overwrite
+  publication. Separate Web Hosts share it only under a common HOME and use
+  separate MEMs. The owning Host serializes mailbox index updates and does not
+  hold that guard while waiting for a read receipt.
 - `mem_maintenance.rs` owns bounded memory-space maintenance.
 - `server.rs` remains the parent composition module while further behavior-preserving extraction is
   performed incrementally. New code should enter the narrowest existing submodule rather than
@@ -137,6 +143,7 @@ The product Web host is split by internal responsibility under `src/server/`:
   continues to store immutable Role snapshots so past prompts remain readable.
 - MEM-owned System settings such as the validated per-tool model-visible result budget. The Host persists the exact allowed value, projects it in snapshots/events, applies it to new Core workers, and queues updates for existing workers without moving the actual result-envelope gate out of Core.
 - Host-only settings and UI command validation.
+- `timem self` dispatches before Host startup. Current Agent reads project only safe fields; writes recheck the confirmed snapshot under the private command barrier and use the same per-endpoint or round-budget update and broadcast as the UI. Neither MEM nor Agent is chosen by a child. Shared endpoint edits retain revision checks and explicit confirmation.
 - `main.rs` dispatches `timem diagram` to the compiled Skill CLI before starting any Host or acquiring a MEM lock. The product ships one executable; no PATH lookup, script installation or additional service. Standalone help works without a Session; operations require a live foreground capability.
 - Build embeds the local diagram worker as a trusted renderer program for AgentCore. Host correlates automatic `core.diagram.review` render-probe replies (only `confirmed`/`render_failed`, never a user decision or always-allow) to active worker requests; the Session waits at most `RENDER_PROBE_TIMEOUT` so a shell or disconnected browser cannot park the worker. The draft probe and result are transient. `GET /api/artifact` authenticates the request, checks the Session and reads only a published artifact via Core off the async executor. Return JSON, never active HTML or SVG.
 - `server/skills.rs` adapts authenticated Skill commands to Session operations, resolves current Host Sessions and returns previews/target excerpts only to the requester. Built-in and user defaults are addressed without a Session. Initialize independent Skill selections before Session publication, including legacy restore. Default mutations use the global barrier after restore. Only `apply_all` resolves the bounded set of current MEM Sessions, never a page or a client list. Only Session or MEM-wide scope invalidation is broadcast. `share_group` resolves the source Session's group members on the Host (same group id, ungrouped → none), merges into every member under the global barrier, and broadcasts `skills_changed` only to members that may have changed; the report carries counts only.
@@ -308,11 +315,10 @@ endpoint edit cannot be overwritten by an older probe result. The per-endpoint
 "allow automatic adjustment" switch (`StoredSession.endpoint_reasoning_auto_adjust`,
 which only records explicit opt-outs: absent = on) is projected onto the live config as
 `InteractionConfig.reasoning_auto_adjust` next to the session reasoning override,
-and is sent as `session_endpoint_reasoning_auto_adjust_update`. A model-applied
-`reason_effort` step arrives as the private `ReasoningLevelApply` worker event;
-`server/reasoning_adjust.rs` re-checks the switch and stores the level through
-the same `update_session_endpoint_reasoning_effort` path as a user pick, so
-persistence, re-projection and the `SessionRuntimeUpdated` broadcast are shared.
+and is sent as `session_endpoint_reasoning_auto_adjust_update`. Only explicit selections use `update_session_endpoint_reasoning_effort`.
+Each active-endpoint selection advances the runtime-only selection revision,
+even if the default is unchanged. Core projects temporary `reason_effort`
+changes on the active Turn, not into stored preferences or a second Host cache.
 The Host may project exact catalog
 knowledge or an unknown value into Core, but it must not classify provider failures or invent a
 capability result.
@@ -343,7 +349,7 @@ Web host 持久化接入点 catalog_id，公开 Core 的 model_catalog 投影，
 
 ### Endpoint authoring adapter
 
-`server/endpoint_authoring.rs` handles the private Worker event for the selected built-in self-modify skill. It resolves the live MEM under the command mutation barrier, accepts only the active primary Worker, and runs the same endpoint normalization, store, report and binding refresh as the settings command. Read operations redact secrets; revision checks run again after single-use confirmation. AI saves never run deployment commands or invoke the save-time availability probe.
+`server/endpoint_authoring.rs` handles the private Worker event for the selected built-in timem-aboutme skill. It resolves the live MEM under the command mutation barrier, accepts only the active primary Worker, and runs the same endpoint normalization, store, report and binding refresh as the settings command. Read operations redact secrets; revision checks run again after single-use confirmation. AI saves never run deployment commands or invoke the save-time availability probe. `Command::ToggleSkill` is the ordinary-Skill write of the same channel: the preview `cwd` must equal the Host-owned session cwd and the previewed `path`/`enabled` must still match the live self catalog, otherwise `skill_stale`; the write then goes through the same `skills::execute` authority as the Skill panel (builtins stay `skill_builtin_managed`), publishes `SkillsChanged`, and reports `effective: next_turn`.
 
 ### Endpoint Base64 sharing adapter
 

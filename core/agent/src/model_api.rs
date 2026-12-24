@@ -1105,6 +1105,21 @@ fn append_openai_responses_exchanges(
         if let Some(replay) = replay {
             if delta_id.as_deref() == Some(replay.record_delta_id.as_str()) {
                 ordered.push(replay.item.clone());
+                // Cache planning deliberately keeps resident markers quoted in
+                // history inside their parent block. Only this Core-owned record
+                // has a trusted suffix: replace the marker, not its residents.
+                if let Some(start) = block
+                    .text
+                    .match_indices('\n')
+                    .map(|(i, _)| i + 1)
+                    .find(|&i| {
+                        let line = block.text[i..].lines().next().unwrap_or_default();
+                        prompt_delta_id(line)
+                            .is_some_and(|id| id.starts_with(crate::prompt_render::RESIDENT_PREFIX))
+                    })
+                {
+                    ordered.push(json!({"role":"user","content":[{"type":"input_text","text":&block.text[start..]}]}));
+                }
                 continue;
             }
             if delta_id

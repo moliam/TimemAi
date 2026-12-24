@@ -25,6 +25,7 @@ pub(crate) struct TurnProjectionState {
 impl TurnProjectionState {
     pub(crate) fn start(token: TurnToken) -> (Self, TurnProjection) {
         let active = ActiveTurnProjection {
+            reasoning: None,
             token,
             stop_requested: false,
             input_admission: TurnInputAdmission::Open,
@@ -36,6 +37,21 @@ impl TurnProjectionState {
             },
             TurnProjection::Active(active),
         )
+    }
+
+    pub(crate) fn waiting_model(
+        &mut self,
+        round: u32,
+        reasoning: Option<timem_ui_contract::projections::TurnReasoning>,
+    ) -> Option<TurnProjection> {
+        let active = self.active.as_mut()?;
+        let activity = TurnActivity::WaitingModel { round };
+        if active.activity == activity && active.reasoning == reasoning {
+            return None;
+        }
+        active.activity = activity;
+        active.reasoning = reasoning;
+        Some(TurnProjection::Active(active.clone()))
     }
 
     pub(crate) fn set_activity(&mut self, activity: TurnActivity) -> Option<TurnProjection> {

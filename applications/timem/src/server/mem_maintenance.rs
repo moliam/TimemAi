@@ -200,7 +200,7 @@ pub(super) const fn default_restore_prompt_context_on_startup() -> bool {
 }
 
 pub(super) const fn default_include_reasoning_in_context() -> bool {
-    true
+    false
 }
 
 pub(super) fn validate_context_compress_threshold_percent(percent: u8) -> Result<(), String> {

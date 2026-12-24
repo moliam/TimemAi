@@ -12,7 +12,7 @@
 因为加载目录只能放模型 `.json`。
 `activation=runtime_supported` 表示 Core 已实现本文限定的加载、约束及映射，不代表远端 API 实测。
 profile 的 `binding_status` 独立记录官方 API 文档审核状态，不能因本地回归通过而改成已审核。
-接入点分层与来源优先级见 [模型接入点架构](model-endpoint-architecture.md)。用户部署的单个网关优先走内置 Skill `self-modify` 和 [`requirements.wire`](model-endpoint-architecture.md#不增加厂商的接入点映射)，不必新增目录或 provider。
+接入点分层与来源优先级见 [模型接入点架构](model-endpoint-architecture.md)。用户部署的单个网关优先走内置 Skill `timem-aboutme` 和 [`requirements.wire`](model-endpoint-architecture.md#不增加厂商的接入点映射)，不必新增目录或 provider。
 
 根 schema_version=2 是格式版本；目录和条目的 revision 是数据版本。v1 到 v2 是不兼容的
 维护期迁移，旧应用不能直接消费；没有修改用户已有 endpoint store。

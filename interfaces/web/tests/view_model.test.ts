@@ -377,7 +377,7 @@ describe("web topic view model", () => {
     expect(decisions[0].event.payload.request_id).toBe("req-1");
   });
 
-  it("uses the worker resolution to retire a self-modify confirmation across reconnect", () => {
+  it("uses the worker resolution to retire a timem-aboutme confirmation across reconnect", () => {
     const waiting = { ...topic("core.user.endpoint.request", { request_id: "ep-1" }, "waiting_user_with_timeout"), worker_id: "primary" };
     const resolved = { ...topic("core.user.endpoint.resolved", { request_id: "ep-1", accepted: false }), worker_id: "primary" };
     const active = session("session_1");
@@ -436,6 +436,30 @@ describe("web topic view model", () => {
       source: "ui_activity",
       created_at_ms: 2,
     });
+  });
+
+  it("external reply registration renders as a notice without the reply body and hides raw action rows", () => {
+    for (const [channel, phase] of [["feishu", "progress"], ["feishu", "final"], ["http", "progress"], ["http", "final"]]) {
+      const notice = activityFromTopic(topic("core.external.reply.recorded", { channel, phase }));
+      expect(notice).toMatchObject({
+        kind: "external_reply_notice",
+        tone: "notice",
+        title: "",
+        externalReply: { channel, phase },
+      });
+      expect(JSON.stringify(notice)).not.toMatch(/request_id|text|body/);
+    }
+    expect(activityFromTopic(topic("core.external.reply.recorded", { channel: "email", phase: "final" }))).toBeNull();
+    expect(activityFromTopic(topic("core.external.reply.recorded", { channel: "feishu", phase: "draft" }))).toBeNull();
+    expect(
+      activityFromTopic(
+        topic("core.action", {
+          action: "external_reply",
+          status: "completed",
+          input: { request_id: "req_secret", reply: "secret body", final: true },
+        }),
+      ),
+    ).toBeNull();
   });
 
   it("defaults completed work to collapsed only when its process contains free talk alone", () => {

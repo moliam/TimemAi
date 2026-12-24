@@ -430,12 +430,19 @@ fn enum_body_field_gateway_template_loads_from_an_external_catalog() {
     if std::env::var_os(CHILD).is_some() {
         use agent_core::model_api::{build_model_request_with_reasoning, StructuredOutputHint};
         agent_core::model_catalog::ensure_loaded().unwrap();
-        assert_eq!(models().len(), 28, "27 bundled + the shipped gateway template");
+        assert_eq!(
+            models().len(),
+            28,
+            "27 bundled + the shipped gateway template"
+        );
         let m = models()
             .iter()
             .find(|m| m.id == "kivy-deepseek-v4-1-flash-1214")
             .unwrap();
-        assert_eq!(m.provider, "openai", "generic provider; no vendor-specific code");
+        assert_eq!(
+            m.provider, "openai",
+            "generic provider; no vendor-specific code"
+        );
         assert_eq!(m.model, "kivy-deepseek-v4_1-flash-1214");
         assert_eq!(m.efforts, vec!["none", "low", "high", "max"]);
         assert_eq!(m.default_effort, "high");
@@ -482,12 +489,8 @@ fn enum_body_field_gateway_template_loads_from_an_external_catalog() {
         config.openai_compatible.catalog_id = Some(m.id.clone());
         for effort in ["none", "low", "high", "max"] {
             config.openai_compatible.reasoning_effort = Some(effort.into());
-            let body = build_model_request_with_reasoning(
-                &config,
-                &[],
-                StructuredOutputHint::None,
-                false,
-            );
+            let body =
+                build_model_request_with_reasoning(&config, &[], StructuredOutputHint::None, false);
             assert_eq!(
                 body.get("reasoning_effort").and_then(|v| v.as_str()),
                 Some(effort),

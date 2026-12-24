@@ -420,6 +420,10 @@ export TIMEM_BASH_APPROVAL=approve
 export TIMEM_WORK_INSTRUCTIONS=silent
 ```
 
+`TIMEM_FEISHU_CLI_PATH` names the `lark-cli` executable the Host probes for the
+Feishu panel (default: `lark-cli` on `PATH`). Set it when the Host is started
+from a desktop launcher whose `PATH` lacks the package manager's bin directory.
+
 `TIMEM_WORK_INSTRUCTIONS` controls Claude/Codex-compatible instruction loading:
 
 - `silent`: auto-load and notify
@@ -434,7 +438,7 @@ walk stops at the instruction home or the filesystem root and is bounded to 16
 levels); global scope covers `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`.
 `TIMEM_WORK_INSTRUCTION_HOME` relocates the global instruction home for
 sandboxes and containers. In the Web header popover
-(model button → 上下文管理), every discovered file gets a checkbox that decides
+(model button → 模型与上下文 popover), every discovered file gets a checkbox that decides
 whether it stays resident in context; the `Timem.md` session work file is
 always resident. Selections are per-session, validated against the current
 candidate set (unknown paths fail closed), persisted with the session, and each
@@ -465,6 +469,16 @@ without approval) still clears the block for the rest of the turn.
 
 - `ask`: prompt before risky/local command execution
 - `approve`: approve by policy for the current host; this is the default when unset
+
+`TIMEM_INCLUDE_REASONING_IN_CONTEXT` mirrors the system switch "思维链加入上下文"
+(`on`/`off`): `on` replays the provider reasoning of each model response into the
+next prompt as `model_reasoning` slices. New and restored Sessions inherit the
+current system switch (off for new installations). Turning it off does not delete existing slices. The header "模型与上下文" popover's 「上下文」 block has a
+per-Agent "加入思考链" checkbox: ticking or clearing it pins an explicit choice for
+that Agent (shown as 已单独设置, with a 默认 button that drops the pin again); the
+pinned choice survives a restore, and a system switch change only moves Agents that
+follow the default. Setting this key in the per-Session runtime options editor is
+recorded as the same explicit override.
 
 ## Reminder tips
 

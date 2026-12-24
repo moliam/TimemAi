@@ -165,6 +165,14 @@ Configuration precedence and provider examples are documented in
 
 ## Architecture
 
+### Deployment architecture
+
+![TimemAi deployment architecture: clients, Host, and Agent access](docs/assets/timem-deployment.svg)
+
+### Software stack
+
+![TimemAi software stack: interfaces, Bridges, Core, and model endpoints](docs/assets/timem-software-stack.svg)
+
 Timem follows one dependency direction:
 
 ```text

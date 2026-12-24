@@ -11,27 +11,32 @@ pub fn execute_defaults(
     locations: SkillLocations,
     action: DefaultSkillAction,
     all_sessions: impl FnOnce() -> Result<Vec<(String, PathBuf)>, String>,
-) -> Result<SkillResult, String> {
+) -> Result<(SkillResult, bool), String> {
     let library = store.default_skills(locations.clone());
     match action {
         DefaultSkillAction::Scan => {
-            return Ok(SkillResult::Catalog {
-                catalog: library.catalog()?,
-            })
+            return Ok((
+                SkillResult::Catalog {
+                    catalog: library.catalog()?,
+                },
+                false,
+            ));
         }
         DefaultSkillAction::Content { id } => {
             let (path, text) = library.content(&id)?;
-            return Ok(SkillResult::Content { path, text });
+            return Ok((SkillResult::Content { path, text }, false));
         }
         DefaultSkillAction::ApplyAll { revision } => {
             let sessions = all_sessions()?;
             let report = store.apply_default_skills(locations, &revision, &sessions)?;
-            return Ok(SkillResult::AppliedAll { report });
+            return Ok((SkillResult::AppliedAll { report }, false));
         }
-        DefaultSkillAction::Toggle { id, enabled } => library.toggle(&id, enabled)?,
+        DefaultSkillAction::Toggle { id, enabled } => {
+            return Ok((SkillResult::Changed, library.toggle(&id, enabled)?));
+        }
         DefaultSkillAction::Forget { name } => library.forget(&name)?,
     }
-    Ok(SkillResult::Changed)
+    Ok((SkillResult::Changed, false))
 }
 
 pub fn execute(
