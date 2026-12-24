@@ -7,6 +7,37 @@ use std::{
 
 struct Fixture(PathBuf);
 
+/// Wire paths are plain `String`s, so a literal `/` never matches on Windows.
+/// Compare path *components* instead of hard-coding a separator.
+fn ends_with_components(path: &str, tail: &[&str]) -> bool {
+    let components: Vec<&std::ffi::OsStr> = Path::new(path)
+        .components()
+        .map(|component| component.as_os_str())
+        .collect();
+    if components.len() < tail.len() {
+        return false;
+    }
+    components[components.len() - tail.len()..]
+        .iter()
+        .zip(tail)
+        .all(|(component, expected)| component == expected)
+}
+
+/// True when `path` contains the consecutive components `parts` (for example
+/// `.claude` immediately followed by `plugins`).
+fn contains_components(path: &str, parts: &[&str]) -> bool {
+    let components: Vec<&std::ffi::OsStr> = Path::new(path)
+        .components()
+        .map(|component| component.as_os_str())
+        .collect();
+    components.windows(parts.len()).any(|window| {
+        window
+            .iter()
+            .zip(parts)
+            .all(|(component, expected)| component == expected)
+    })
+}
+
 fn canonical(path: &Path) -> PathBuf {
     let resolved = path.canonicalize().unwrap();
     #[cfg(not(windows))]
@@ -930,7 +961,10 @@ fn public_plugin_trees_are_walked_to_a_bounded_depth_and_listed_once() {
             assert_eq!(*root, home.join(".codex/skills/.system").to_string_lossy());
             continue;
         }
-        assert!(root.contains("/.claude/plugins/"), "{name}: {root}");
+        assert!(
+            contains_components(root, &[".claude", "plugins"]),
+            "{name}: {root}"
+        );
         let path = catalog
             .directories
             .iter()
@@ -1220,7 +1254,9 @@ fn an_external_skill_merely_named_like_the_former_guide_keeps_its_own_selection(
         .directories
         .iter()
         .flat_map(|dir| dir.entries.iter())
-        .find(|e| e.name == "self-modify" && e.path.ends_with("old-name/SKILL.md"))
+        .find(|e| {
+            e.name == "self-modify" && ends_with_components(&e.path, &["old-name", "SKILL.md"])
+        })
         .expect("the user skill is listed")
         .clone();
     library.toggle(&cwd, &external.id, true).unwrap();
