@@ -1,0 +1,10 @@
+{
+ "retrieved_at": "2026-12-24T04:49:05+00:00",
+ "sources": {
+  "kivy-gateway-kivy-deepseek-v4_1-flash-1214-doc": {
+   "url": "http://llm-gateway-proxy.inner.chj.cloud/llm-gateway/v1/chat/completions",
+   "sha256": "9b3b13b0ad1000f81f9817756e21174706adda348d2871062b40b3d6cff861b1",
+   "excerpt": "Model ID kivy-deepseek-v4_1-flash-1214 接口协议 OpenAI Chat Completions Authorization Bearer reasoning_effort Kivy DeepSeek V4.1 Flash 1214 none low high max tool_choice auto none required parallel_tool_calls reasoning_content 原样传回 thoughtSignature 原样传回 | 实测 2026-12-24：1,300,000 token 输入返回 400 Range of input length should be [1, 1048576]（context_window_tokens=1048576）；max_tokens=384001 返回 503 无可用资源，384000 返回 200（max_output_tokens=384000）；reasoning_effort=none 直连 200 | 接入点默认上下文长度按产品要求设为 28000（max_input_tokens），硬边界仍为实测 1048576 | base_url 含 /v1：.../llm-gateway/chat/completions 返回 404 Route Not Found，.../llm-gateway/v1/chat/completions 返回 200 | 纯配置：provider openai，handler enum_body_field（与内置 GPT Chat 模板相同），Rust 零改动"
+  }
+ }
+}
