@@ -113,6 +113,10 @@ impl SessionModelTelemetryState {
             }
         }
         WebModelTelemetry {
+            // `then_some` would divide by `model_latency_ms` even when it is
+            // zero; keep the lazy form so the rate is only computed for a
+            // real sample.
+            #[allow(clippy::unnecessary_lazy_evaluations)]
             tokens_per_second: (self.model_latency_ms > 0.0)
                 .then(|| self.completion_tokens * 1000.0 / self.model_latency_ms),
             ttft_mean_seconds: (self.ttft_samples > 0).then_some(self.ttft_mean_seconds),

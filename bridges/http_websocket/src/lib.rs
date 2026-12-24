@@ -100,6 +100,144 @@ fn projection_token(projection: &TurnProjection) -> &TurnToken {
     }
 }
 
+/// Input accepted for delivery to a future Core Turn. This is communication state,
+/// not a Turn lifecycle state, and therefore carries no Turn token or epoch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NextTurnIntent<T> {
+    pub command_id: String,
+    pub enqueue_seq: u64,
+    pub payload: T,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VersionedNextTurnIntents<T> {
+    pub revision: u64,
+    pub items: Vec<NextTurnIntent<T>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextTurnEnqueueResult {
+    Enqueued { enqueue_seq: u64, revision: u64 },
+    Duplicate { enqueue_seq: u64, revision: u64 },
+    Full { capacity: usize, revision: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextTurnRemoveResult<T> {
+    Removed {
+        intent: NextTurnIntent<T>,
+        revision: u64,
+    },
+    Missing {
+        revision: u64,
+    },
+}
+
+/// Bounded FIFO HTTP/WebSocket delivery storage for future-turn commands.
+/// It never dispatches by itself and cannot change Core lifecycle state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NextTurnIntentQueue<T> {
+    capacity: usize,
+    revision: u64,
+    next_enqueue_seq: u64,
+    items: Vec<NextTurnIntent<T>>,
+}
+
+impl<T> NextTurnIntentQueue<T> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            revision: 0,
+            next_enqueue_seq: 1,
+            items: Vec::new(),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn front(&self) -> Option<&NextTurnIntent<T>> {
+        self.items.first()
+    }
+
+    pub fn snapshot(&self) -> VersionedNextTurnIntents<T>
+    where
+        T: Clone,
+    {
+        VersionedNextTurnIntents {
+            revision: self.revision,
+            items: self.items.clone(),
+        }
+    }
+
+    pub fn enqueue(&mut self, command_id: String, payload: T) -> NextTurnEnqueueResult {
+        if let Some(existing) = self
+            .items
+            .iter()
+            .find(|intent| intent.command_id == command_id)
+        {
+            return NextTurnEnqueueResult::Duplicate {
+                enqueue_seq: existing.enqueue_seq,
+                revision: self.revision,
+            };
+        }
+        if self.items.len() >= self.capacity {
+            return NextTurnEnqueueResult::Full {
+                capacity: self.capacity,
+                revision: self.revision,
+            };
+        }
+        let enqueue_seq = self.next_enqueue_seq;
+        self.next_enqueue_seq = self.next_enqueue_seq.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        self.items.push(NextTurnIntent {
+            command_id,
+            enqueue_seq,
+            payload,
+        });
+        NextTurnEnqueueResult::Enqueued {
+            enqueue_seq,
+            revision: self.revision,
+        }
+    }
+
+    pub fn pop_front(&mut self) -> Option<(NextTurnIntent<T>, u64)> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let intent = self.items.remove(0);
+        self.revision = self.revision.saturating_add(1);
+        Some((intent, self.revision))
+    }
+
+    pub fn remove(&mut self, command_id: &str) -> NextTurnRemoveResult<T> {
+        let Some(index) = self
+            .items
+            .iter()
+            .position(|intent| intent.command_id == command_id)
+        else {
+            return NextTurnRemoveResult::Missing {
+                revision: self.revision,
+            };
+        };
+        let intent = self.items.remove(index);
+        self.revision = self.revision.saturating_add(1);
+        NextTurnRemoveResult::Removed {
+            intent,
+            revision: self.revision,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,143 +392,5 @@ mod tests {
             queue.remove("command-a"),
             NextTurnRemoveResult::Missing { revision: 2 }
         ));
-    }
-}
-
-/// Input accepted for delivery to a future Core Turn. This is communication state,
-/// not a Turn lifecycle state, and therefore carries no Turn token or epoch.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NextTurnIntent<T> {
-    pub command_id: String,
-    pub enqueue_seq: u64,
-    pub payload: T,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct VersionedNextTurnIntents<T> {
-    pub revision: u64,
-    pub items: Vec<NextTurnIntent<T>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NextTurnEnqueueResult {
-    Enqueued { enqueue_seq: u64, revision: u64 },
-    Duplicate { enqueue_seq: u64, revision: u64 },
-    Full { capacity: usize, revision: u64 },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NextTurnRemoveResult<T> {
-    Removed {
-        intent: NextTurnIntent<T>,
-        revision: u64,
-    },
-    Missing {
-        revision: u64,
-    },
-}
-
-/// Bounded FIFO HTTP/WebSocket delivery storage for future-turn commands.
-/// It never dispatches by itself and cannot change Core lifecycle state.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NextTurnIntentQueue<T> {
-    capacity: usize,
-    revision: u64,
-    next_enqueue_seq: u64,
-    items: Vec<NextTurnIntent<T>>,
-}
-
-impl<T> NextTurnIntentQueue<T> {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            revision: 0,
-            next_enqueue_seq: 1,
-            items: Vec::new(),
-        }
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-    pub fn front(&self) -> Option<&NextTurnIntent<T>> {
-        self.items.first()
-    }
-
-    pub fn snapshot(&self) -> VersionedNextTurnIntents<T>
-    where
-        T: Clone,
-    {
-        VersionedNextTurnIntents {
-            revision: self.revision,
-            items: self.items.clone(),
-        }
-    }
-
-    pub fn enqueue(&mut self, command_id: String, payload: T) -> NextTurnEnqueueResult {
-        if let Some(existing) = self
-            .items
-            .iter()
-            .find(|intent| intent.command_id == command_id)
-        {
-            return NextTurnEnqueueResult::Duplicate {
-                enqueue_seq: existing.enqueue_seq,
-                revision: self.revision,
-            };
-        }
-        if self.items.len() >= self.capacity {
-            return NextTurnEnqueueResult::Full {
-                capacity: self.capacity,
-                revision: self.revision,
-            };
-        }
-        let enqueue_seq = self.next_enqueue_seq;
-        self.next_enqueue_seq = self.next_enqueue_seq.saturating_add(1);
-        self.revision = self.revision.saturating_add(1);
-        self.items.push(NextTurnIntent {
-            command_id,
-            enqueue_seq,
-            payload,
-        });
-        NextTurnEnqueueResult::Enqueued {
-            enqueue_seq,
-            revision: self.revision,
-        }
-    }
-
-    pub fn pop_front(&mut self) -> Option<(NextTurnIntent<T>, u64)> {
-        if self.items.is_empty() {
-            return None;
-        }
-        let intent = self.items.remove(0);
-        self.revision = self.revision.saturating_add(1);
-        Some((intent, self.revision))
-    }
-
-    pub fn remove(&mut self, command_id: &str) -> NextTurnRemoveResult<T> {
-        let Some(index) = self
-            .items
-            .iter()
-            .position(|intent| intent.command_id == command_id)
-        else {
-            return NextTurnRemoveResult::Missing {
-                revision: self.revision,
-            };
-        };
-        let intent = self.items.remove(index);
-        self.revision = self.revision.saturating_add(1);
-        NextTurnRemoveResult::Removed {
-            intent,
-            revision: self.revision,
-        }
     }
 }
