@@ -1,6 +1,6 @@
 # Prompt 协议、模型能力与会话 Skill
-<!-- Topic: prompt_skills | Created: 2026-12-21 | Updated: 2026-12-21 -->
-<!-- Size: ~56 lines | Archive at: 600 lines -->
+<!-- Topic: prompt_skills | Created: 2026-12-21 | Updated: 2026-12-24 -->
+<!-- Size: ~57 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 静态模板 `resources/system_prompt/system_prompt.md`；实际拼装查 `core/agent/src/prompt_render.rs`，不能只看模板。
@@ -16,6 +16,7 @@ Related files: [data_model.md §会话落盘] [testing.md §协议验收] [archi
 - 从 `core/agent/src/prompt_spec.rs`、`prompt_components.rs`、`prompt_render.rs` 区分静态规格、动态组件与最终格式；缓存看 `prompt_cache.rs`。
 - System 后的常驻顺序：`resident_work`（选中的工作规则）→ `resident_skills`（有效索引）→ `resident_work_file`（会话工作笔记），空项省略。
 - 动态 `pd_*` 构成可压缩历史，常驻区按键替换或清空，恢复时按当前会话重建，不把它当历史重放。常驻内容仍占窗口、影响后缀缓存。
+- 会话自定义 System 文本在模板替换及原生响应附录之后、System 结束符之前按字面追加，不进入动态历史。Web 的新私有回包须在 `wire_delivery.ts` 登记，否则有序连接会过滤它；用真实 Host + Chrome 验证回包和发往模型的 System 消息。
 - 请求级 `temp_runtime` 只对当次生效。更新待发组件沿用 `build_next_prompt()`，按时间线保留重复角色，不按角色合并。
 - 变更压缩策略同时看 `context_policy.rs`、`compaction_recovery.rs`。验证一次正常请求与一次压缩后请求，确认常驻项不重、不丢。
 - `AGENTS.md`、`CLAUDE.md` 属工作指导候选；本知识索引用路径按需读取，不假设各宿主都能递归展开导入语法。
@@ -33,8 +34,9 @@ Related: [data_model.md §会话落盘] [architecture.md §Turn 与输入] [test
 Related: [testing.md §协议验收] [data_model.md §空间与配置] [hardware_ops.md §配置来源] [project_structure.md §按改动定位]
 
 ## §Skill 与 MCP
+- 内置 `self-modify`（原 `make-ep`，旧 URI 是同一文档的只读别名，只有当前 URI 进目录）是 Agent 改自身配置的按需入口：正文不常驻，选中且 Web Host 提供私有通道时才多出 `endpoint` 工具；Skill 开关与系统提示词仍只能用户在面板改，Skill 明确要求不绕过。新增自我修改能力时在 SKILL.md 的范围表加行并配独立窄工具与确认，不做成大工具。它只在支持私有工具通道的 Web Host 且会话选择时注入；使用现有接入点保存/广播，不热改目录。自定义 Chat 的 `requirements.wire` 优先于为单一网关新增 provider。验收要跑未入目录的模型，验证关闭档删字段和续轮身份隔离；见 `docs/model-endpoint-architecture.md`。
 - Skill 索引每行一个 `[名称, 简介, 路径]` JSON 数组，简介前 160 字符，整段最多 12 KiB。正文按需 `readfile`，后续引用相对 Skill 定位。
-- 未保存 `default_skills.json` 才使用初始内置 `timem_diagram`。空列表是明确关闭；读取失败也不回退启用。创建会话即写 `skills.json`。
+- 未保存 `default_skills.json` 才使用初始内置 `timem_diagram`、`self-modify`。空列表是明确关闭；读取失败也不回退启用。创建会话即写 `skills.json`。
 - 普通模板修改不追改已建会话。显式 `apply_all` 按模板 revision 校验，Host 选目标，覆盖内置/用户级选择并保留项目与自定义项。
 - MCP 服务定义由 MEM 共享，定义是否可用、默认是否开启、是否连接是三个不同维度。新 Web 会话 `mcp_selection_customized=false` 时跟随默认。
 - 首次实际修改 MCP（包括关完）保存独立选择；旧记录缺少标记按独立处理。只查看不改变跟随状态，默认服务连接失败不阻塞发问。
@@ -53,4 +55,4 @@ Related: [data_model.md §空间与配置] [api_overview.md §有序事件] [tes
 Related: [data_model.md §图件存储] [testing.md §协议验收] [troubleshooting.md §图示滚动] [project_structure.md §启动路径]
 
 ---
-*Updated: 2026-12-21 | Reason: 明确按需使用图表及复杂表达的 Skill 选择*
+*Updated: 2026-12-24 | Reason: 记录会话 System 后缀及私有回包验收*

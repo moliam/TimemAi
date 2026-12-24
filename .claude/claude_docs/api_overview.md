@@ -1,6 +1,6 @@
 # Host HTTP、WebSocket 与客户端协议
-<!-- Topic: api_overview | Created: 2026-12-21 | Updated: 2026-12-21 -->
-<!-- Size: ~63 lines | Archive at: 600 lines -->
+<!-- Topic: api_overview | Created: 2026-12-21 | Updated: 2026-12-24 -->
+<!-- Size: ~71 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 路径查 `bridges/http_websocket/src/routes.rs` 的 `build_browser_router`，HTTP 方法查 `applications/timem/src/server.rs` 的 `build_router`。
@@ -59,5 +59,12 @@ Related: [architecture.md §客户端状态] [testing.md §Web 验收] [troubles
 
 Related: [hardware_ops.md §启动与访问] [data_model.md §空间与配置]
 
+## §外部 Agent 与聊天网关
+- `--agent-api` 启用 `/api/agent/v1`；授权复用 WebUI，Session ID 只是路径选择器，不是权限边界。网关与 Host 同机时无需 `--public`。
+- HTTP 复用 Host 命令准入。忙时拒绝、不排队；按 `request_id` 关联保留的 Turn，HTTP 断开不应释放仍在运行的准入任务额度。已受理的 Turn 不依赖 HTTP 连接存活。
+- 飞书网关只负责长连接、私聊发送者 allow-list 和回复，不接管 Session 调度。验证先用 `/status`，再用专用 Session 验证真实问答；mock 不能证明租户配置正确。
+
+Related: [External Agent API](../../docs/agent-api.md) [architecture.md §Turn 与输入]
+
 ---
-*Updated: 2026-12-21 | Reason: Created by /init1*
+*Updated: 2026-12-24 | Reason: Record external Agent admission and Feishu verification boundaries*

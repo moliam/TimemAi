@@ -1,5 +1,5 @@
 # TimemAi 仓库与代码入口
-<!-- Topic: project_structure | Created: 2026-12-21 | Updated: 2026-12-21 -->
+<!-- Topic: project_structure | Created: 2026-12-21 | Updated: 2026-12-24 -->
 <!-- Size: ~60 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
@@ -44,6 +44,7 @@ Related: [hardware_ops.md §启动与访问] [api_overview.md §HTTP 路由] [pr
 - 工具：先找 `resources/capabilities/tools/registry.rs` 与同名清单/实现；不要把参数处理塞进模型循环。
 - Host 子功能：在 `applications/timem/src/server/` 查 `skills.rs`、`file_preview/`、`work_diagrams.rs`、`mem_maintenance.rs`、`self_upgrade.rs`。
 - 浏览器：`protocol.ts` 定义线类型，`view_model.ts` 组织展示，`markdown_render.tsx` 渲染正文，`i18n/` 管文案。
+- 团队侧栏：`session_navigation.ts` 根据 Host 投影组织顺序；`main.tsx` 分别保存整组折叠与成员预览，仅影响界面。成员渲染与拖拽共用可见成员选择逻辑；折叠不改变选中 Agent 或团队关系。验收入口是 `team-e2e-acceptance.mjs`。
 - OS 差异：`core/platform/src/api.rs` 对照 `linux.rs`、`macos.rs`、`windows/`；进程作业看 `process_job.rs`。
 
 Related: [architecture.md §Turn 与输入] [prompt_skills.md §模型与工具] [data_model.md §会话落盘]
@@ -57,4 +58,4 @@ Related: [architecture.md §Turn 与输入] [prompt_skills.md §模型与工具]
 Related: [testing.md §Rust 定位] [testing.md §Web 验收]
 
 ---
-*Updated: 2026-12-21 | Reason: Created by /init1*
+*Updated: 2026-12-24 | Reason: 增补团队侧栏折叠与拖拽的展示边界*

@@ -1,6 +1,6 @@
 # 排错记录：症状、证据与回归边界
-<!-- Topic: troubleshooting | Created: 2026-12-21 | Updated: 2026-12-21 -->
-<!-- Size: ~58 lines | Archive at: 600 lines -->
+<!-- Topic: troubleshooting | Created: 2026-12-21 | Updated: 2026-12-24 -->
+<!-- Size: ~137 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 先记录失败目标、实际命中数、二进制来源及复现条件；只保留脱敏证据。历史案例按提交定位，不预设当前仍有同一缺陷。
@@ -9,6 +9,7 @@
 - 滚动跳动同时看 `scrollHeight` 与 `LayoutDuration`，不只看 FPS 或绘图耗时。
 - TTFT 曲线窗口与统计样本不同；先验数值，再看 i18n 与断言是否错位。
 - 实例占用、进程归属或能力不明时停止危险操作，不删活动锁、不同步重用旧 PID。
+- 侧栏弹出层/菜单若渲染在带字号的按钮之外，`font: inherit` 会落到 16px 浏览器默认值：弹出层必须自带 `font-size/line-height`；只看几何与颜色的验收拦不住字号回归，用脚本化 host 读 `getComputedStyle().fontSize` 核对。
 
 Related files: [testing.md §专项门禁] [build_system.md §构建顺序] [hardware_ops.md §作业治理]
 
@@ -44,15 +45,93 @@ Related: [testing.md §专项门禁] [prompt_skills.md §绘图]
 - **在 `07415c22` 的对照**：16 样本夹具均值 0.27s、当前 0.42s、总体标准差 ±0.09s。仅取最后 15 个会误算均值为 0.28s。
 - 当数值正确而验收仍失败，比较 `interfaces/web/tests/browser/session-insights-acceptance.mjs` 与 `interfaces/web/src/i18n/strings.{en,zh}.ts` 的 `ttftSummary`。该版本文案新增 `σ`，旧断言仍匹配不带 `σ` 的连续文本。
 - 独立复核：`pnpm --dir interfaces/web exec node tests/browser/session-insights-acceptance.mjs`。同时保留样本范围、数值和双语事实约束，不靠删断言通过。
+- **发布教训（2026-12-21）**：此断裂曾让 `8a7f8863` 之后的每一次 push 在 ubuntu/macos 生产门禁失败，但本地未跑 `test:browser` 看不到。发布前先 `gh run list --branch 3.0 --limit 5` 看历史结论，再 `gh run view <id> --log-failed | grep -E 'FAIL|error'`。
 
 Related: [api_overview.md §有序事件] [testing.md §Web 验收]
+
+## §跨平台测试编译
+- **症状**：GitHub `windows-latest` 的 `Rust check and tests` 报 `error: unused variable`，而 Linux 本地全绿。
+- **根因**：`#[cfg(unix)]` 之后用 `#[cfg(windows)] let x = ...` 重新绑定同名变量时，首个 `let x` 在 Windows 目标上没有任何使用者；CI 以 `-D warnings` 编译测试，`rustc` 直接报错而非警告。
+- **修复边界**：把仅 Unix 使用的绑定整体放进 `#[cfg(unix)]` 块表达式里（`let link = { ...; link };`），不改测试语义。
+- **预防**：写平台分支测试时，让每个平台的 `let` 都在同一 `cfg` 下声明；本地 `cargo check --tests --target x86_64-pc-windows-msvc` 只能粗筛纯 Rust crate——工作区含 `ring`/`libsqlite3-sys`/`rquickjs-sys` 等 C 构建脚本，会因缺 MSVC `lib.exe` 失败，Windows 最终仍以远端 CI 为准。
+- 案例：`9b831a7b`，`core/agent/tests/unit/lib_tests.rs` 的 `diagram_store_rejects_nothing_*`。
+- **症状 2**：Windows 上 `assert_eq!(Path::new(&path), installed)` 失败，left 为 `\\?\C:\...\resources\skills\...\SKILL.md`，right 为 `C:\.../resources/skills/.../SKILL.md`。
+- **根因 2**：测试夹具对临时目录 `canonicalize()`，Windows 返回带 `\\?\` 前缀的 verbatim 路径；经 `TIMEM_RESOURCES_DIR` 传给子进程后库侧 `to_str()` 原样输出，而测试用 `current_dir()` 拼出的普通路径比较，`Path::eq` 对 verbatim 前缀不相等。
+- **修复边界 2**：夹具 `Fixture::new()` 仍 `canonicalize()`（macOS 临时目录在 `/var`→`/private/var` 符号链接后，`add_directory`/`remove_directory` 以 canonical 路径存取自定义根，不 canonical 会 `skill_directory_invalid`），但用 std 剥掉 `\\?\` verbatim 前缀；不引入 `dunce`、不改生产路径渲染。
+- **预防 2**：跨平台测试夹具路径 = canonical 去 verbatim；生产对 Custom 根的 `path == canonicalize(path)` 严格比较是防符号链接替换的安全设计，不得为测试放宽。
+- **症状 3 / 根因 3**：同一文件 `remove_directory(extra.parent())` 在 Windows 仍 `skill_directory_invalid`：`add_directory` 存入 `config.custom` 的是 `canonicalize()` 原值（Windows 含 `\\?\`），测试用自拼路径匹配不上。**修法**：用 catalog 回显的 `directory.path` 作为删除入参（UI 真实行为），不自拼；按目录名在多个 Custom 根里定位而非取第一个。案例 3：`823095b5`，同文件。
+- **症状 4**：`windows-latest` 上 `diagram_cli_uses_current_session_for_parallel_approved_commands` 断言 `published_diagram.source == svg` 失败，left 开头多一个 `\u{feff}`（UTF-8 BOM）；Linux 本地全绿，上一次 run 同用例通过。
+- **根因 4**：测试用 `'{svg}' | & 'timem' diagram draw svg` 经 PowerShell 管道喂 stdin；Windows PowerShell 按 `$OutputEncoding` 给原生子进程编码，runner 上为带 BOM 的 UTF8Encoding → BOM 进入产品 stdin 被当成内容存下。同一泄漏也会打到真实用户（Timem shell 走 `powershell.exe -Command`）。
+- **修复边界 4**：产品侧 `cli.rs` 读入后 **循环** 剥离所有前导 BOM（第一版只剥一个，Windows 仍剩一个：命令级 `$OutputEncoding = UTF8Encoding($true)` 叠加 runner profile 自身的 BOM 编码 → stdin 两个 BOM）；测试侧 Unix 用 `printf '\xef\xbb\xbf\xef\xbb\xbf%s'` 注入两个 BOM 复现叠加场景（改回只剥一个即精确复现 CI 失败），Windows 把 `$OutputEncoding` 钉为 `UTF8Encoding($false)` 消除 runner 差异。
+- **预防 4**：凡“经 shell 管道传文本给原生进程”的跨平台测试，不要把管道编码当受控输入；PowerShell `$OutputEncoding` 会随 profile/命令级设置叠加产生多个 BOM，产品侧对“传输层字符”要按类剥离而不是按计数。案例 4：`75ee16a2`（单剥，不足）→ `26387525`（循环剥，验证通过）。
+- **症状 5**：`macos-15` 上 `shell_exec::tests::many_consumed_background_jobs_leave_no_index_growth` 报 `short background jobs did not drain`（32 个 `printf` 后台 job 5 秒内未收敛）；本地 0.6 秒、单核 `taskset -c 0` 也 0.6 秒。
+- **根因 5**：每个后台 job = 一次 shell fork/exec + supervisor + 两个 drain 线程，且 supervisor 要等内核报告进程组为空才发布退出；高负载 macOS runner 上 32 个串行 spawn 超过固定 5 秒。不是产品缺陷（不变量“消费后索引不增长”未被触发），是测试时序假设过紧。
+- **修复边界 5**：两个多 job 收敛测试的 deadline 改为 `5s + 250ms × job_count`（`convergence_budget`），不变量与快速失败语义不变。
+- **预防 5**：多进程/多线程收敛类测试的 deadline 按 job 数量给预算，不要用固定秒数；本地用 `taskset -c 0` 可粗略模拟负载但无法替代远端 runner 的 fork 延迟。案例 5：`f0c6fd95`。
+- **症状 6**：`ubuntu-latest` 性能守卫 `web_frame_queue_50000_events exceeded 1500ms: expected 2604ms`，同文件其它基准均 2–14ms（排除整体负载慢）；本地修复前 160ms、修复后 8ms。
+- **根因 6**：`interfaces/web/src/frame_event_queue.ts` 的 `flush()` 用 `queue.shift()` 逐项出队，50k 元素按 24/批排空要搬移 ~n²/2 个元素（O(n²)），快机器上离预算仅 10 倍余量，慢 runner 必爆。生产里重流式事件突发时同样占用主线程。
+- **修复边界 6**：改读游标 `head` + 已消费前缀超过存活尾部时一次 `splice` 摊还压缩；顺序、maxBatch、budgetMs、flush 调度、重入 enqueue 语义均不变。dist 需重建，JS 差异只有该函数（其余是 minifier 标识符重编号，CSS 不变）。
+- **预防 6**：性能守卫“单个基准爆、其余正常”先怀疑算法复杂度而非负载；对比本地修复前后数值可定量确认。队列类热路径不要在循环里 `shift()`。案例 6：`7780b5fc`。
+- **症状 7**：`macos-latest` job `conclusion=cancelled`、`runner_name` 空、`steps` 空、queued 15 分钟后取消——GitHub macOS runner 池无容量，平台取消，与代码无关。
+- **处理 7**：其它 job 全绿时用 `gh run rerun <id> --failed` 只重跑该 job，不要重推。
+- **症状 8**：`macos-15` 浏览器验收 `memo-tooltip-copy-acceptance` 报 `portal tooltip survives the gap crossing and the grace period`；计数 `bLeave:1, tEnter:0`，最后命中 composer。
+- **根因 8**：`glide` 对每个 CDP `Input.dispatchMouseEvent` 逐个 `await` 再 `sleep(25)`；慢 runner 每次往返 50–100ms，4 步穿越超过产品 200ms deferred-hide 宽限期，tooltip 在指针到达前已隐藏。产品宽限期是真实设计（真实鼠标几毫秒穿越 8px），不应放宽。
+- **修复边界 8**：移动连发、末尾 `Promise.all`（Chrome 保序处理，pointerenter/leave 序列不变，更接近真实鼠标）；需要停顿的 glide-out 保留 `stepMs`。本地计数从 `tEnter:0` → `tEnter:1`。案例 8：`464136ea`。
+- **症状 9**：`macos-15`/`macos-latest` 的 `diagram-viewport` 报 `rapid scroll through unique sources: expected 1 worker requests, got 3`（多出 `History19/20/21`，即 `scrollIntoView(cards()[20])` 后真实可见的卡片）。
+- **根因 9**：测试在两次 `scrollIntoView` 之间等 **2 个 rAF**；慢 runner 一帧 50–100ms，穿越时间 > 产品 80ms 可见性防抖 → IO 已报告可见、防抖合法启动渲染，然后才跳到底部。
+- **修复边界 9**：产品侧 `e3b9df3f` 防抖到期时一次 rect 复查仍在视口才激活（净改善，但定时器触发时第二次滚动尚未应用，单独不够）；测试侧 `49428825` 两次滚动放进同一任务 + 单帧等待，穿越 ≈0ms 与 runner 速度无关。案例 9：`e3b9df3f` + `49428825`。
+- **预防 8/9**：浏览器验收里凡“产品有时限（宽限期/防抖）”的用例，不要用逐 await 的 CDP 往返或固定帧数去模拟“快速”操作——它们在慢 runner 上会把“快速”变成“慢速”。连发或同任务内完成才是速度无关的。
+- 案例 2：`66006d28`，`core/agent/tests/skill_library.rs::skill_locations_resolve_host_home_and_tool_overrides`。
+
+## §Web 布局溢出
+- **症状**：工作流里（`.turn-stream-tools`）系统注入条目（mailbox/timer 的 `[x] 发来 mail:` 卡片）正文一长就横向撑出页面，省略号不出现；手输 supplement 正常。
+- **根因**：`.user-supplement-line` 是 `flex-direction: column`，却叠加了 `flex-wrap: wrap`。子项 `.system-entry-text-body` 默认 `white-space: nowrap`，固有宽度=全文；column 容器一旦 wrap 就把子项排成**并排多列**，卡片 `scrollWidth` 变成视口的数倍。`text-overflow: ellipsis` 依赖被撑满的错误宽度，永不触发。
+- **修复边界**：只删该 `flex-wrap`（文本换行靠 `white-space`，与 flex-wrap 无关），不动 grid/minmax 与 system-entry 样式。案例：`a8f1b764`。
+- **症状 2**：`global-title-tip-scroll-acceptance` 在 ubuntu CI 报 `reduced motion changes view without animation`，本地从不复现。
+- **根因 2**：点击切换视图启动了 `.session-view-icon svg` 的 rotateY transition（.22s），紧随其后的 `Emulation.setEmulatedMedia(prefers-reduced-motion: reduce)` **不会取消已在运行的 transition**；2 核 runner 上断言 `getAnimations({subtree}).length === 0` 时它仍在飞行。
+- **修复边界 2**：模拟 reduce 之前先 `waitFor` 子树动画归零（不依赖固定 sleep），再断言键盘切换本身不产生动画。案例：`00473474`。
+- **复现手法**：CDP `Animation.enable` + `Animation.setPlaybackRate({playbackRate: 0.05})` 把动画放慢 20 倍即可在本地稳定复现 CI 慢机时序。
+- **预防**：column 方向的 flex 容器不要加 `flex-wrap`；浏览器验收用几何断言（`scrollWidth - clientWidth <= 1`、`getBoundingClientRect().right <= innerWidth`、`getComputedStyle().whiteSpace`）而非只断言元素存在。复现手法：把 `tests/browser/timer-ui-acceptance.mjs` 的 harness 复制为探针脚本，`root` 指向 `interfaces/web`，`browser-startup.mjs` 用绝对路径 import。
+
+## §Web 半像素与对比度审计
+- **症状**：headless Chrome DOM 审计（暗/浅 × 1440/390 × 11 视图）报 326 处 1px 边半像素、280 处 WCAG<4.5；用户要求 1px 线必须整数像素。
+- **根因**（四类，均已实测验证）：① 无单位 `line-height: 1.x` × 字号产生小数行高（16.5/15.6/15.225）向下传导，让后续所有带边控件落 .19/.25/.5；② `border-collapse: collapse` 让相邻表格行平分 1px（36.5/37）；③ 行内 code `vertical-align: .02em`/em 内衬撑大行盒；④ 右锚 flex 组里带文字按钮的固有宽度小数（"Stop" 63.64）把左侧 attach 拖到 .36。
+- **修复边界**：正文链改 px 行高变量 `--content-lh*`；表格 `border-collapse: separate; border-spacing: 0`；有文字的按钮用 `min-width` 取整（图标圆钮不动，移动端显式 `min-width:0`）；弱化文本按实际字号加深到 ≥4.5:1。案例见工作文件（2026-12-23 UI 精致化轮）。
+- **死选择器陷阱**：`:root[data-theme="light"] :root[data-theme="light"] .x` 双前缀永不匹配（:root 无祖先），浅色覆盖静默失效——grep `light"\] :root\[data-theme="light"\]` 可查。
+- **固有、不要追**：文字固有宽度（内容宽按钮/芯片 91.17/92.63/46.02）、表格 974/4 列宽、modal 奇数高居中于偶数视口的 .5、文字居中奇偶差 .5；CSS 无法对小数取整，Blink 对边框自带像素吸附，这些不作为回归门槛。
+- **测量手法**：只列"父级整数、自身小数"的元素即根因点；滚动容器 scrollHeight 带小数会让"滚到底"整屏半像素，必须按内容空间逐元素查；headless Chrome 默认 `(hover:none)`，测 hover 几何必须加 `--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4`（`Emulation.setEmulatedMedia` hover 无效）。
+
+Related: [testing.md §Rust 定位] [build_system.md §工具链]
 
 ## §实例与作业
 - **MEM 被占用**：先分辨是要 `attach` 还是新开独立实例。前者连接已有 Web，后者换绝对 `--space`；禁止删除活动锁或把项目根当 MEM。
 - **Linux 程序能跑但 CI 预检失败**：产品可报告降级，`scripts/ci.sh` 明确要求可写的委派子树。核对当前进程的实际 cgroup，不按固定机器目录推断。
 - **历史 PID 仍存在**：重启后不据旧 PID 恢复作业。Job 成员关系、进程退出码所有权、系统回收是三件事；聚合域不能证明单一作业的身份。
 
-Related: [hardware_ops.md §作业治理] [hardware_ops.md §升级与诊断] [data_model.md §空间与配置]
+## §Web 审批卡在默认布局下不可见（半实现状态 + 门控嵌套）
+- **症状**：stream 布局（默认开）下 Agent 请求审批，页面只多出一个折叠的「working」标签，`.inline-decision` 不在 DOM 里；手动点开标签才出现，再折叠又消失。自 `d8980b09`（2026-09）起存在，无测试覆盖。
+- **根因**：frame 门控 `showWorkFrame && (... || decisions.length > 0)` 本意是让决策可见，但 `InlineDecision` 唯一渲染点在 `{workStreamVisible && (<div className="turn-work-panel">…)}` 内；stream 模式 `showWorkStream` 初始 `!streamUiMode && isWorking` = false 且决策到达不自动展开 → 卡片随面板一起被隐藏。同一提交里两段逻辑各自合理、合起来失效——审查门控时要沿「外层放行 → 内层是否再拦一次」逐层走到底。
+- **半实现状态**：`pendingDecisionKeys` state 只会被整体清空、从不 add，`pending` prop 永远 false（"写了 state 却没人读对"的典型）。修法：ref 去重 + state add 同步，失败路径释放，effect 清旧 key。
+- **修复边界**：`TurnInteraction` 只构造一次 `decisionCards`，展开态留 `.turn-work-content` 末尾（不动既有布局），折叠态渲染到 frame 内独立 `.turn-decision-panel`，互斥不重复；折叠 frame 加 `decision-open` 取消 `collapsed-work` 的 `-10px` 下边距防压叠；`turn_finished` 同时丢弃该 turn 的 decisions 与快照路径 `decisionsFromSessions`（只留 working）对齐。不采用"决策到达自动展开"——会在 stream 模式下同时出现工作面板流与 `TurnAnswerDelivery` 流。
+- **探针注意**：客户端要求 `event_seq` 紧接 hello `event_cursor`，跳号（如 100）会被静默丢弃并触发重连——注入必须从 cursor+1 连续编号；验收测试 `tests/browser/decision-card-acceptance.mjs` 用进程内脚本化 host（仓库已有 19 个同模式测试），突变验证（去掉折叠分支）在「卡片可见」处超时证明测试有效。
+- **顺带发现（待产品决策）**：`RuntimeSettingsPanel` 从未渲染 → per-session API key 链在 Web 侧死代码但 Host 仍实现 `SessionApiKeyReveal`；英文硬编码不在 i18n 守卫范围（守卫只拦 CJK），中文用户看到英文。
+
+## §OpenAI 原生 compaction：能力探测、200≠支持、落盘类型丢失、二次压缩继承
+- **能力只能探测**：`/responses/compact` 在官方网关 200，在 CLI 代理（上游 ChatGPT Codex 后端）与部分兼容网关 404（代理已路由、升级无收益）；`{"type":"compaction_trigger"}` 作为 `/responses` 末项在官方网关与 CLI 代理均返回带 `encrypted_content` 的 `compaction` 项；某 GLM 网关 200 但正常作答（约 1k 输出 token）→ **200 不是支持证据**，必须校验 `output[]` 含非空 `encrypted_content` 的 `compaction` 项；403 订阅限制属不确定。结论见 `docs/model-endpoint-architecture.md §原生上下文压缩`。
+- **探测请求封顶** `max_output_tokens: 512`：忽略 trigger 的网关把窗口当普通请求作答，不封顶就白烧 token；`status=incomplete` 视为不支持。
+- **落盘类型丢失（真实缺陷）**：`PromptComponent::prompt_type()` = `role.prompt_type_hint(kind)`，未登记的 kind 在 System 角色落成 `result_of_llm_action`、User 落 `user_question`、Assistant 落 `llm_response`。新增 prompt slice 类型必须在 `prompt_components.rs::prompt_type_hint` 登记，否则按类型查找返回 None、原文被当普通文本渲染进提示词。编译不会报错，只有跑行为测试才暴露。
+- **二次压缩必须继承覆盖**：记录只记"当时可见切片"会让前一条记录隐藏的切片在记录退役后永久隐藏且不可恢复；新记录继承旧 `covered`（仅记录本身隐藏过的切片可恢复，其它机制隐藏的不恢复），并移除退役记录的 delta。
+- **Rust 结构体字面量批量补字段**：花括号匹配脚本不可靠（format 字符串 `{}`、闭包 `|x| Struct {`、raw string 会把配对算错并插错位置）。可靠做法：循环 `cargo test --no-run`，解析每个 E0063 的 `--> file:line:col`，在该行 `{` 之后把新字段插成**第一个字段**，自底向上处理保持行号有效；直到无 E0063。
+- **回退设计**：`Unsupported` 按身份 `协议|规范化网关|模型` 持久记忆（Host 落盘、保存接入点重探、成功清除），`Transient` 仅本次回退；回退在**同一轮**走模型驱动 `context_compress`，经 `core.context.compress` topic `phase=provider_fallback` + `reason` 投影，界面不解析文本。
+
+## §会话栏团队控件：菜单 16px 默认字号、折叠按钮两行换行
+- **症状**（用户截图，浅色）：团队菜单选项字远大于会话名、提示行与选项字号不一致；展开团队块的「收起，只显示最近 N 个」折成两行、"个"孤立。
+- **根因**：`.session-team-menu` 是 `.session` 按钮的兄弟节点，`font: inherit` 继承链上无人设置字号 → 16px 默认值；折叠文案过长且按钮允许换行，`{count}` 传的是成员总数而折叠后只显示预览数 3。
+- **修法**：菜单自带 `font-size: 12px; line-height: 16px`；文案改短对称（zh「只留最近 N 个」/ en "Latest N only"）、完整句进 `title`、count 用预览数、按钮 `nowrap + ellipsis` 兜底。复现探针：`uiaudit/teammenu.mjs`（读菜单子元素 fontSize/lineHeight/height）、`uiaudit/teamfold.mjs`（折叠按钮行数/溢出）。
+- **团队树的断点与错位**：把短横画在带 `overflow: hidden` 的折叠按钮上会裁掉伸出部分，末行补偿也依赖行高。改为独立线槽里的单个 SVG 路径，等高网格映射 `viewBox`，图标列宽固定。Chrome 回归用 `createSVGPoint()` 和逆 `getScreenCTM()` 把实测图标中心转为路径坐标再调用 `isPointInStroke()`；部分 Chrome 不接受 `DOMPoint`。侧栏密度调整应在同一验收测量实际成员按钮与折叠按钮的点击高度（不得低于 24 CSS px），而不是只读 CSS 变量；行背景相贴时，在等高轨道内给成员和折叠控件对称的块轴外边距；直接在轨道之间加 `row-gap` 会破坏 SVG 对等距中心的映射。验收用真实鼠标复现相邻的悬停和选中态，同时检查点击高度、行间留白和 SVG 对齐。预览从 3 人变成 4 人时要同时等总数 4 和可见数 3。
+- **团队菜单可见却点穿**：禁用命中测试的外层会把 `pointer-events: none` 传到浮层。打开时菜单显式恢复 `auto`，定位限制在滚动列表内；隐藏态只检查按钮实际区域。`team-mail-acceptance.mjs` 用 CDP 鼠标点击，不能靠 DOM `.click()` 证明没有遮挡。
+
+Related: [hardware_ops.md §作业治理] [hardware_ops.md §升级与诊断] [data_model.md §空间与配置] `docs/model-endpoint-architecture.md §原生上下文压缩`
 
 ---
-*Updated: 2026-12-21 | Reason: Created by /init1*
+*Updated: 2026-12-24 | Reason: 团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*

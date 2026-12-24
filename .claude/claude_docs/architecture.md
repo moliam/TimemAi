@@ -1,6 +1,6 @@
 # 权威状态、Turn 与跨层职责
-<!-- Topic: architecture | Created: 2026-12-21 | Updated: 2026-12-21 -->
-<!-- Size: ~62 lines | Archive at: 600 lines -->
+<!-- Topic: architecture | Created: 2026-12-21 | Updated: 2026-12-24 -->
+<!-- Size: ~63 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 语义链路 `Interface ↔ Bridge ↔ Core`；Application 选模式、注入依赖、把领域状态对接到客户端。
@@ -21,6 +21,7 @@ Related files: [project_structure.md §目录与包] [api_overview.md §有序�
 | 子进程身份、平台能力 | `core/platform`，不反向依赖领域或 UI |
 | 如何调用、传输和排序 | 同进程用类型化 `in_process`，浏览器用 `http_websocket`；Host 负责产品接线 |
 | 如何布局、渲染、交互 | `interfaces/web` 与 `interfaces/shell` 各自实现，不相互依赖 |
+| 产品实体怎么称呼 | Interface 文案中一个 Session 就是一个 Agent；内部类型和字段不改，见 `AGENTS.md` |
 
 依赖向内。不要因 Host 能看到更多数据就在那里再建一套 Turn 状态机。
 共享协议保留最终答案、进度、意图、证据、诊断和状态的区别；不要压成一段 `text` 再解析。
@@ -59,4 +60,4 @@ Related: [api_overview.md §有序事件] [testing.md §Rust 定位]
 Related: [api_overview.md §有序事件] [testing.md §Web 验收]
 
 ---
-*Updated: 2026-12-21 | Reason: Created by /init1*
+*Updated: 2026-12-24 | Reason: 记录产品 Agent 命名边界*

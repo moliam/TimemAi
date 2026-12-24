@@ -122,6 +122,17 @@ def violations(root: Path) -> list[str]:
         if (root / f"resources/capabilities/tools/{name}.yaml").is_file():
             errors.append(f"diagram command belongs to the Skill, not a native tool: {name}")
 
+    # Keep the built-in guide, tool interface and tool implementation paired.
+    endpoint_files = (
+        "resources/capabilities/tools/endpoint.yaml",
+        "resources/capabilities/tools/endpoint.rs",
+        "resources/capabilities/skills/self-modify/SKILL.md",
+    )
+    if any((root / path).is_file() for path in endpoint_files):
+        for path in endpoint_files:
+            if not (root / path).is_file():
+                errors.append(f"self-modify capability contract is incomplete: {path}")
+
     architecture_contract = text(root, "docs/semantic-project-layout.md")
     for marker in ARCHITECTURE_CONTRACT_MARKERS:
         if marker not in architecture_contract:

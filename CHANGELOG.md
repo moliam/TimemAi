@@ -4,6 +4,9 @@
 
 ### Added
 
+- Web: edit a custom system prompt from the session toolbar. It applies only to
+  that session and can be cleared by saving an empty value.
+
 - Session-level Skills: discovery, review-before-enable, on-demand `readfile`
   loading, same-group sharing, and a resident index that survives compaction
   without injecting bodies into the system prompt.
@@ -559,14 +562,38 @@
 
 ## [Unreleased]
 
+- Built-in `self-modify` (formerly `make-ep`; saved selections keep working) is the on-demand entry for Agent-driven changes to its own configuration and lets Web Sessions create or edit live model endpoints from deployment docs, with one-time confirmation and declarative custom Chat reasoning and continuation settings.
+
 ### Fixed
 
+- A user stop issued while provider-native context compaction was in flight no
+  longer gets swallowed: the transport's cancel poll only observes the flag,
+  the compaction attempt ends the turn as `CancelledByUser` instead of falling
+  back to the model-driven path, and no further model request is made.
+- Ctrl+C shutdown no longer fails with `prompt_context_export_failed:<session>:
+  prompt_context_export_timeout` when a session is still mid-model-call. The
+  bounded export wait is reported as an expected skip instead of failing the
+  shutdown (the single-use snapshot rule is unchanged: a context that cannot be
+  exported is not resurrected), and post-serve errors are reported as
+  `Timem Web shut down with errors.` rather than `could not start`.
+- The Session sidebar's "move to team" dropdown no longer has its clicks
+  swallowed by the next Session row: the sortable row wrapper is always
+  transformed (one stacking context per row), so the row with an open menu is
+  now lifted above its sibling rows.
 - Source installers now check both Rust and Cargo before fetching dependencies.
   They reuse a compatible toolchain or provision Rust 1.89.0 with rustup without
   switching an existing default. Fetch only requests native dependencies.
 
 ### Added
 
+- Shipped example template for the Kivy llm-gateway (chj.cloud) model
+  `kivy-deepseek-v4_1-flash-1214` under `docs/examples/catalog/`, loaded via
+  `TIMEM_MODEL_CATALOG_DIR` with no Rust change: its Chat Completions wire is
+  the plain top-level `reasoning_effort` enum, so it rides the generic `openai`
+  provider with the existing `enum_body_field` handler (the same binding the
+  bundled GPT Chat templates use). `required` tool_choice stays unsupported,
+  limits are live-probed (1,048,576 context; 384,000 max output), and the
+  endpoint defaults to a 28K context length via `max_input_tokens`.
 - Prebuilt release assets: publishing a Release now builds and uploads
   `timem-vX.Y.Z-<target>` archives (Windows x64 zip; macOS Apple Silicon/Intel
   and Linux x64 tar.gz) with `.sha256` sidecars through the new
