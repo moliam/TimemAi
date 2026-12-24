@@ -1161,8 +1161,12 @@ impl ModelClient for QuietStreamPreviewModel {
         let chunk = |text: &str| serde_json::json!({"choices": [{"delta": {"content": text}}]});
         on_content(&chunk("<ASSISTANT><final_answer>alpha"));
         on_content(&chunk(" beta"));
+        // Idle well past the 100ms coalescing window: the flush rides on the
+        // transport's cancel poll (nominally every 10ms), and a loaded runner
+        // (macOS) stretches both the sleep and the poll. A 60ms margin let
+        // the stream complete before the due poll tick; 300ms cannot.
         let idle = Instant::now();
-        while idle.elapsed() < Duration::from_millis(160) {
+        while idle.elapsed() < Duration::from_millis(400) {
             if should_cancel() {
                 return Err("cancelled_by_user".to_string());
             }
