@@ -425,17 +425,18 @@ async function main() {
       // A preview chunk lands <200ms before the fold commit, so the fold runs
       // while the rendered text is still one chunk behind (the real cadence:
       // tool finish + next call + reply arrive between preview renders).
-      await send({ type: "turn_updated", session_id: "session-1", turn: liveTurnWith(events, `tail before fold ${n} ${"t".repeat(300)}`) }, `tail before fold ${n}`);
+      // A long tail right before the fold leaves the follower resting deep
+      // inside the reserved gap (the macOS glyph metrics do this naturally);
+      // the fold must still land the view on the newest content.
+      await send({ type: "turn_updated", session_id: "session-1", turn: liveTurnWith(events, `tail before fold ${n} ${"t".repeat(900)}`) }, `tail before fold ${n}`);
       await sleep(60);
       const beforeFold = await viewportGeometry();
-      if (process.env.DEBUG_SCROLL) console.log(`BEFORE FOLD ${n} ${JSON.stringify(beforeFold)}`);
       events = [...events, talk(`Progress note ${n} ${"n".repeat(200)}`, n)];
       await send({ type: "turn_updated", session_id: "session-1", turn: liveTurnWith(events, "") }, `Progress note ${n}`);
       // The previous run folds in this commit. The reserved gap must absorb
       // the whole collapse even though the view was a few dozen pixels short.
       await sleep(60);
       const clamped = await viewportGeometry();
-      if (process.env.DEBUG_SCROLL) console.log(`CLAMPED ${n} ${JSON.stringify(clamped)}`);
       assert(!(clamped.top < beforeFold.top - 2), `fold ${n} must not pull the view up to older content (before=${JSON.stringify(beforeFold)}, after=${JSON.stringify(clamped)})`);
       await sleep(450);
       await expectFollowing(`after fold ${n}`);

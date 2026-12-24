@@ -14948,8 +14948,9 @@ function reserveStreamScrollGap(height: number, viewport: HTMLElement) {
   if (!(reserved > 0.5)) return;
   // 贴底判定看「内容底边」而不是滚动范围底边：跟随着本来就停在空槽上沿，
   // 用 max-scrollTop 判定会在已有空槽时把贴底误判为未贴底，下一次收拢就不预留。
-  const pinned =
-    Math.abs(viewport.scrollTop - streamContentScrollTop(viewport)) <= 1;
+  // 已到达或越过内容底边（落在空槽内，scrollTop 只会因取整略大）都算贴底；
+  // 只有明显停在内容底边之上才是用户在阅读上方。
+  const pinned = viewport.scrollTop >= streamContentScrollTop(viewport) - 1;
   applyStreamScrollGap(streamScrollGap + reserved);
   if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
   streamScrollGapContent = viewport.scrollHeight - streamScrollGap;
@@ -14970,7 +14971,12 @@ function StreamProcess({ closing, onArchived, hostId, children }: {
       return;
     }
     const viewport = node.closest<HTMLElement>(".chat-scroll");
-    let followBottom = !!viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 100;
+    // 判定贴底看「内容底边」而不是滚动范围底边：跟随者本来就停在预留空槽的
+    // 上沿，空槽越大离滚动范围底边越远，用后者会把贴底误判为远离底部，收拢
+    // 期间新内容变高时就不跟随，视图停在收拢前的旧位置。
+    let followBottom =
+      !!viewport &&
+      streamContentScrollTop(viewport) - viewport.scrollTop < 100;
     let frame = 0;
     const stopFollowing = () => { followBottom = false; cancelAnimationFrame(frame); };
     viewport?.addEventListener("wheel", stopFollowing, { passive: true });
