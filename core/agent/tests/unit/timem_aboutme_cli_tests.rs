@@ -276,9 +276,13 @@ fn toggle_asks_once_and_sends_the_previewed_state_only_after_approval() {
     assert_eq!(commands[0]["ToggleSkill"]["enabled"], true);
     // The previewed cwd travels with the write: the Host refuses a preview
     // that was computed in any other directory.
+    // The CLI reports the directory it resolved (canonicalized), while the
+    // fixture cwd is the un-canonicalized path; on Windows those differ by the
+    // verbatim prefix and 8.3 short names, so compare against the same
+    // canonical form instead of the raw fixture path.
     assert_eq!(
         commands[0]["ToggleSkill"]["expected"],
-        json!({"path": entry.path, "enabled": false, "cwd": cwd})
+        json!({"path": entry.path, "enabled": false, "cwd": cwd.canonicalize().unwrap()})
     );
 }
 
