@@ -367,7 +367,11 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
                         (self.toggle_id.borrow().as_str(), true)
                     );
                     assert_eq!(expected["enabled"], false);
-                    assert_eq!(expected["cwd"], json!(self.cwd));
+                    // The CLI reports the directory it resolved, so compare
+                    // against the same canonical form: on macOS `/var` is a
+                    // symlink to `/private/var`, and Windows adds a verbatim
+                    // prefix, so the raw fixture path never matches.
+                    assert_eq!(expected["cwd"], json!(self.cwd.canonicalize().unwrap()));
                     self.writes += 1;
                     Ok(json!({"result": {"kind": "changed"}, "effective": "next_turn"}))
                 }
