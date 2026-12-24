@@ -511,6 +511,11 @@ fn toggle_skill(
     // the session's cwd, so a preview from any other directory is stale.
     let preview_cwd = expected["cwd"].as_str().ok_or("skill_stale")?;
     if Path::new(preview_cwd) != cwd.as_path() {
+        if std::env::var_os("TIMEM_DIAG_SKILL_STALE").is_some() {
+            eprintln!(
+                "DIAG skill_stale cwd approved={preview_cwd:?} live={cwd:?} session={session:?}"
+            );
+        }
         return Err("skill_stale".into());
     }
     let library = store.skill_library(session, locations.clone())?;
@@ -520,7 +525,25 @@ fn toggle_skill(
         .iter()
         .flat_map(|directory| directory.entries.iter())
         .find(|entry| entry.id == id)
-        .ok_or("skill_stale")?;
+        .ok_or_else(|| {
+            if std::env::var_os("TIMEM_DIAG_SKILL_STALE").is_some() {
+                let ids: Vec<&str> = live
+                    .directories
+                    .iter()
+                    .flat_map(|directory| directory.entries.iter())
+                    .map(|entry| entry.id.as_str())
+                    .collect();
+                eprintln!(
+                    "DIAG skill_stale id approved={id:?} live_ids={ids:?} live_paths={:?}",
+                    live.directories
+                        .iter()
+                        .flat_map(|directory| directory.entries.iter())
+                        .map(|entry| &entry.path)
+                        .collect::<Vec<_>>()
+                );
+            }
+            "skill_stale".to_string()
+        })?;
     // `cwd` was checked against the session above; the entry itself must
     // still be the same file in the same state the user approved.
     // Compare the file as a path (separator- and verbatim-prefix-agnostic on
