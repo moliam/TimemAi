@@ -417,14 +417,20 @@ fn one_refresh_orders_multiple_exits_by_completion_publication() {
         "ordered-turn",
     );
     let _ = store.spawn_background(
-        "sleep 0.2; printf second-finished",
+        // Far apart: completion publication is sequenced after each job's
+        // output drains join, and a loaded runner (macOS) can delay that by
+        // hundreds of milliseconds. The ordering under test is by completion,
+        // so the completions themselves must not be within scheduling jitter
+        // of each other.
+        "sleep 1.2; printf second-finished",
         &dir,
         "ordered-session",
         "ordered-turn",
     );
 
-    // Delay observation until both terminal states can be collected together.
-    thread::sleep(Duration::from_millis(500));
+    // Delay observation until both terminal states can be collected together
+    // (consuming is destructive, so this must not poll).
+    thread::sleep(Duration::from_millis(2000));
     let (running, updates) = store.consume_completed_for_session("ordered-session");
 
     assert!(running.is_empty());
