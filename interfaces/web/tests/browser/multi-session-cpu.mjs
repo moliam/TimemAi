@@ -365,7 +365,7 @@ try {
     20000,
   );
   await waitFor(() => evaluate(`Boolean(document.querySelector(".chat-scroll"))`), "chat did not render");
-  assert.equal(await evaluate(`document.querySelector('.session-list').dataset.view`), "timeline", "fresh browser defaults to timeline");
+  assert.equal(await evaluate(`document.querySelectorAll('.session-view-switch').length`), 0, "the sidebar has a single recent view");
   await evaluate(`window.__benchLongTasks = 0; new PerformanceObserver((list) => { window.__benchLongTasks += list.getEntries().length; }).observe({ entryTypes: ["longtask"] }); true`);
 
   let eventSequence = 40;
@@ -461,9 +461,8 @@ try {
   // other sessions stream here; a real cwd update must still reach the list.
   if (sessionCount > 1) {
     await call("Page.bringToFront");
-    await evaluate(`document.querySelector(".session-view-switch").click()`);
-    await waitFor(() => evaluate(`!!document.querySelector(".session-group-new")`), "grouped actions did not appear");
-    await evaluate(`document.querySelector(".session-group-new").click()`);
+    await waitFor(() => evaluate(`!!document.querySelector(".new-session-group")`), "create control did not appear");
+    await evaluate(`document.querySelector(".new-session-group").click()`);
     await waitFor(
       () => evaluate(`document.activeElement === document.querySelector(".session-modal input")`),
       () => evaluate(`"new session focus: " + (document.activeElement?.outerHTML ?? "none").slice(0, 180)`),
@@ -606,21 +605,24 @@ try {
           name: name.labels[0].innerText.trim(), title: form.querySelector('h2').innerText,
           group: form.querySelector('p').innerText,
           history: form.querySelector('legend')?.innerText,
-          open: document.querySelector('.session-group-new').getAttribute('aria-label'),
+          eyebrow: form.querySelector('.eyebrow').innerText,
+          open: document.querySelector('.new-session-group').getAttribute('aria-label'),
           draft: [name.value, dir.value, endpoint.value, endpoint.selectedOptions[0].text],
           labels: [name.placeholder, dir.labels[0].innerText, dir.placeholder,
             form.querySelector('.icon-button').getAttribute('aria-label'),
             endpoint.labels[0].firstChild.textContent, endpoint.options[0].text,
-            ...Array.from(form.querySelectorAll('.eyebrow, .decision-actions button'), el => el.innerText),
+            ...Array.from(form.querySelectorAll('.decision-actions button'), el => el.innerText),
           ],
         };
       })()`);
       const zh = locale === "zh";
       assert.equal(ui.name, zh ? "名称" : "Name");
       assert.equal(ui.history, zh ? "最近使用" : "Recently used");
-      assert.equal(ui.title, zh ? "新建会话" : "Start a session");
+      assert.equal(ui.title, zh ? "新建 Agent" : "New Agent");
+      assert.equal(ui.eyebrow, zh ? "Agent" : "NEW AGENT");
       assert.deepEqual(ui.draft, ["draft", otherDir, "endpoint-1", "Benchmark endpoint"]);
-      for (const label of [ui.group, ui.open]) assert.ok(label.includes(zh ? "未分组" : "Unsorted"), label);
+      assert.ok(ui.group.includes(zh ? "未加入团队" : "No team"), ui.group);
+      assert.equal(ui.open, zh ? "新建 Agent" : "New Agent");
       for (const label of ui.labels) {
         assert.ok(label?.trim() && /\p{Script=Han}/u.test(label) === zh, `${locale}: ${label}`);
       }
@@ -658,7 +660,7 @@ try {
       for (const peer of peers) peer.send(frame);
     };
     const check = (expr, message) => waitFor(() => evaluate(expr), message, 4000);
-    const click = selector => evaluate(`document.querySelector('${selector}').click()`);
+    const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
     const names = `Array.from(document.querySelectorAll('.session-row .session-name'), n => n.textContent).join(',')`;
     const group = ".session-group-choice select";
     const selectGroup = id => evaluate(`(() => {
@@ -684,71 +686,61 @@ try {
     createCommand = null;
     const projected = { ...snapshot, sessions: [peerRow, older, recent], session_groups: [team, archive] };
     for (const peer of peers) peer.send({ type: "hello", snapshot: projected, event_cursor: eventSequence, event_replay_floor: 0 });
-    await check(`${names} === 'Older,Recent,Peer'`, "original manual order not shown");
-    await click(".session-group-toggle");
-    await check(`${names} === 'Peer'`, "group did not collapse");
+    // One recent view: a team is a single block sitting where its most active
+    // member would sit, every other member follows it, and standalone Sessions
+    // keep their own activity order. The restart notice (at `start`, newest)
+    // must not promote Older.
+    await check(`${names} === 'Recent,Older,Peer'`, "team block at its most active member, then standalone Sessions by activity");
+    assert.deepEqual(await evaluate(`[document.querySelectorAll('.session-team-block').length, document.querySelectorAll('.session-block-single').length, document.querySelectorAll('.session-view-switch').length, Array.from(document.querySelectorAll('.session-list .session-recent-heading'), n => n.textContent)]`),
+      [2, 1, 0, ["最近"]], "two team blocks (one empty), one standalone block, no view switch, one Recent heading");
+    const teamToggle = ".session-team-block[data-team-id='team'] .session-group-toggle";
+    await click(teamToggle);
+    await check(`${names} === 'Peer'`, "team header hides only its members");
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(teamToggle)}).getAttribute('aria-expanded')`), "false");
+    await click(teamToggle);
+    await check(`${names} === 'Recent,Older,Peer'`, "reopening preserves team order");
     await click(".session-group-new");
-    await check(`document.querySelector('${group}').value === 'team'`, "group action did not preselect its own ID");
+    await check(`document.querySelector('${group}').value === 'team'`, "team action did not preselect its own ID");
     assert.deepEqual(await evaluate(`Array.from(document.querySelector('${group}').options, o => o.text)`),
-      ["未分组", "Unsorted", "Archive"], "only built-in group names are translated");
+      ["未加入团队", "Unsorted", "Archive"], "only the built-in no-team option is translated");
     await selectGroup("");
-    await check(`document.querySelector('${group}').value === ''`, "cannot override group with Unsorted");
+    await check(`document.querySelector('${group}').value === ''`, "no-team option did not stick");
     await click(".session-modal .secondary");
-    const switchButton = `document.querySelector('button.session-view-switch')`;
     assert.equal(await evaluate(`document.querySelectorAll('.session-management-actions button').length`), 3,
-      "a single view switch, create, delete");
-    assert.match(await evaluate(`${switchButton}.ariaLabel`), /切换到时序视图.*当前.*分组视图/);
-    // Native tab order must follow the visible layout in both views, even
-    // when delete mode adds a cancel button to the right-hand cluster.
+      "create (main + arrow) and delete");
+    // The toolbar is its own row under the brand; the create split button leads
+    // the right-aligned cluster and delete closes it. Native tab order follows
+    // the visible layout, also while delete mode adds a cancel button.
     const fits = `(() => {
       const bar = document.querySelector('.session-management-actions');
+      const brand = document.querySelector('.brand');
       const bounds = bar.getBoundingClientRect();
       const controls = [...bar.querySelectorAll('button')];
       const buttons = controls.map(button => button.getBoundingClientRect());
-      const [view, create] = buttons;
       const remove = buttons.at(-1);
       const min = matchMedia('(pointer: coarse), (max-width: 720px)').matches ? 32 : 24;
-      return bar.scrollWidth <= bar.clientWidth && controls[0] === ${switchButton} &&
-        controls[1].matches('.new-session-group') && controls.at(-1).matches('.session-delete-manage') &&
-        view.left - bounds.left < view.width / 2 && bounds.right - remove.right < remove.width / 2 &&
-        create.left - view.right > buttons[2].left - create.right &&
-        buttons.every((r,i) => r.width >= min && r.height >= min && (!i || r.left >= buttons[i-1].right));
+      return bar.scrollWidth <= bar.clientWidth && controls[0].matches('.split-button-main.new-session-group') &&
+        controls[1].matches('.split-button-arrow') && controls.at(-1).matches('.session-delete-manage') &&
+        bounds.right - remove.right < remove.width / 2 && bounds.top >= brand.getBoundingClientRect().bottom - 1 &&
+        // The split arrow is a 16px segment of the 42px create button, not a
+        // standalone target; every other control meets the minimum size.
+        buttons.every((r,i) => r.width >= (controls[i].matches('.split-button-arrow') ? 12 : min) && r.height >= min && (!i || r.left >= buttons[i-1].right));
     })()`;
     assert.equal(await evaluate(`document.querySelector('.sidebar').offsetWidth`), 180);
-    assert.ok(await evaluate(fits), "grouped toolbar: switch left, create and delete right");
-    await click(".session-view-switch");
-    await check(`${names} === 'Recent,Peer,Older'`, "restart notices must not promote older sessions");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.session-list h3'), n => n.textContent)`),
-      ["最近"], "one timeline heading even across different dates");
-    assert.equal(await evaluate(`document.querySelectorAll('.session-row[aria-roledescription], .session-group-heading').length`), 0);
-    assert.match(await evaluate(`${switchButton}.ariaLabel`), /切换到分组视图.*当前.*时序视图/);
-    await check(`JSON.parse(localStorage.getItem('timem.sidebar-layout.v1')).sessionView === 'timeline'`, "view not saved");
-    assert.ok(await evaluate(fits), "timeline toolbar: switch left, create and delete right");
-    const viewColors = await evaluate(`(() => {
-      const root = document.documentElement;
-      const before = root.dataset.theme;
-      const selected = ${switchButton}.firstElementChild;
-      selected.style.transition = 'none';
-      const samples = ['dark', 'light'].map(mode => {
-        root.dataset.theme = mode;
-        const css = getComputedStyle(selected);
-        return { mode, text: css.color, background: css.backgroundColor };
-      });
-      root.dataset.theme = before;
-      selected.style.transition = '';
-      return samples;
-    })()`);
-    for (const { text, background } of viewColors) {
-      const bg = luminance(background), fg = luminance(text);
-      assert.ok((Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05) >= 3, JSON.stringify(viewColors));
-    }
-    assert.notEqual(viewColors[0].text, viewColors[1].text);
+    assert.ok(await evaluate(fits), "toolbar: right-aligned cluster below the brand");    // The arrow menu must stay inside the sidebar at its narrowest width.
+    // Focus like a real click, so the later focus move fires blur.
+    await evaluate(`document.querySelector('.split-button-arrow').focus(); document.querySelector('.split-button-arrow').click()`);
+    await waitFor(() => evaluate(`!!document.querySelector('.split-button-menu')`), "arrow menu did not open");
+    assert.ok(await evaluate(`(() => { const m = document.querySelector('.split-button-menu').getBoundingClientRect(); const s = document.querySelector('.sidebar').getBoundingClientRect(); return m.left >= s.left && m.right <= s.right; })()`), "arrow menu escapes the sidebar");
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.split-button-item'), b => b.textContent)`), ["新建 Agent", "新建团队"]);
+    await evaluate(`document.querySelector('.session-delete-manage').focus()`);
+    await waitFor(() => evaluate(`!document.querySelector('.split-button-menu')`), "arrow menu did not close when focus left it");
     await click(".session-delete-manage");
     await check(`!!document.querySelector('.session-delete-cancel')`, "missing delete cancel");
     assert.ok(await evaluate(fits), "toolbar overflow while deleting");
-    assert.ok(await evaluate(`${switchButton}.disabled`), "view switch must not disrupt delete selection");
+    assert.ok(await evaluate(`document.querySelector('.split-button-main').disabled && document.querySelector('.split-button-arrow').disabled`), "create controls must not disrupt delete selection");
     await click(".session-delete-cancel");
-    await evaluate(`document.querySelectorAll('.session-row .session')[2].click()`);
+    await evaluate(`document.querySelectorAll('.session-row .session')[1].click()`);
     await check(`document.querySelector('.session-row.active .session-name').textContent === 'Older'`, "selection changed");
     const withMessage = (session, name, at) => ({
       ...session, display_name: name,
@@ -759,34 +751,23 @@ try {
     await check(`${names} === 'Live,Recent,Peer'`, "a newer activity window must promote the session immediately");
     const sameWindow = withMessage(peerRow, "Peer updated", start + 45 * 60_000 - 1);
     send({ type: "session_updated", session: sameWindow });
-    await check(`${names} === 'Live,Peer updated,Recent'`, "the updated peer joins the current window without passing Live");
+    await check(`${names} === 'Live,Recent,Peer updated'`, "the updated peer joins the current window without passing the team block");
     const nextWindow = withMessage(sameWindow, "Peer", start + 45 * 60_000);
     send({ type: "session_updated", session: nextWindow });
     await check(`${names} === 'Peer,Live,Recent'`, "crossing the boundary by 1 ms must reorder without advancing the clock");
-    await click(".session-view-switch");
-    await check(`${names} === 'Peer'`, "view switch lost collapsed state");
-    await click(".session-group-toggle");
-    await check(`${names} === 'Live,Recent,Peer'`, "manual order lost");
     const many = Array.from({ length: 60 }, (_, i) => row(`Many-${i}`, start - 2 * hour, null));
     projected.sessions = [live, peerRow, recent, ...many];
     for (const peer of peers) peer.send({ type: "hello", snapshot: projected, event_cursor: eventSequence, event_replay_floor: 0 });
     await check(`document.querySelectorAll('.session-row').length === 63`, "long list missing");
     const scroll = `document.querySelector('.session-list').scrollTop`;
     await evaluate(`${scroll} = 260`);
-    await check(`${scroll} === 260`, "group list not scrollable");
-    await click(".session-view-switch");
-    await check(`${scroll} === 0`, "timeline should open at recent activity");
-    await evaluate(`${scroll} = 112`);
-    await click(".session-view-switch");
-    await check(`${scroll} === 260`, "grouped offset lost");
-    await click(".session-view-switch");
-    await check(`${scroll} === 112`, "timeline offset lost");
+    await check(`${scroll} === 260`, "long list not scrollable");
     await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await click(".mobile-session-button");
     await check(`!!document.querySelector('.sidebar.mobile-open')`, "mobile sidebar did not open");
     assert.ok(await evaluate(fits), "mobile toolbar overflow");
     await click(".session-create-actions button");
-    await check(`document.querySelector('${group}').value === ''`, "timeline did not default to Unsorted");
+    await check(`document.querySelector('${group}').value === ''`, "toolbar creation must default to no team");
     assert.ok(await evaluate(`document.querySelector('.session-modal').scrollWidth <= document.querySelector('.session-modal').clientWidth`));
     await selectGroup("archive");
     send({ type: "session_groups_updated", groups: [team, { ...archive, name: "Renamed" }] });
@@ -802,7 +783,7 @@ try {
     assert.equal(createCommand.group_id, team.id);
     assert.equal(reorderCommands, 0);
     assert.deepEqual(pageErrors, []);
-    console.log("PASS session views: restart-safe recent order, immediate updates in stable 45-minute windows, grouped order, compact toolbar, live group choice and removal");
+    console.log("PASS session views: restart-safe recent order with team blocks, immediate updates in stable 45-minute windows, compact toolbar and arrow menu, live team choice and removal");
   }
 } finally {
   try { browser?.close(); } catch {}

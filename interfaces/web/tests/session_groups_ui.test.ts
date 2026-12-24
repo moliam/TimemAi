@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { TeamBranches } from "../src/team_branches";
 import { en } from "../src/i18n/strings.en";
 import { zh } from "../src/i18n/strings.zh";
 
@@ -25,9 +28,6 @@ describe("recent view with team blocks", () => {
       /const renderSessionRows = \(rows: Session\[\]\) =>\s*rows\.map\(\(session\) => \{/,
     );
     expect(source).toContain('className="session-block session-block-single"');
-    expect(source).toMatch(
-      /const shown = expanded \? members : members\.slice\(0, TIMELINE_TEAM_PREVIEW_MEMBERS\);/,
-    );
     expect(source).toContain('className="session-team-more"');
     expect(source).toContain('t("sessions.teamMore", { count: hidden })');
     // Team title shows a bare count, never a "members"/"人" wording.
@@ -36,9 +36,10 @@ describe("recent view with team blocks", () => {
     );
     expect(zh.sessions.teamMemberCount).not.toMatch(/人/);
     expect(en.sessions.teamMemberCount).not.toMatch(/members?/i);
-    expect(styles).toContain(".session-team-block .session-group-toggle {");
     expect(styles).toContain(".session-group-count {");
     expect(styles).toContain(".session-team-more {");
+    // The fold toggle must stay one line; narrow sidebars ellipsize instead of orphaning a character.
+    expect(styles).toMatch(/\.session-team-more \{[^}]*white-space: nowrap; overflow: hidden; text-overflow: ellipsis;/);
   });
 
   it("offers creation from every team heading and from the split button", () => {
@@ -57,7 +58,7 @@ describe("recent view with team blocks", () => {
     // disabled while any Session is still inside.
     expect(source).toMatch(/disabled=\{runtimeLocked \|\| sessionDeleteMode \|\| members\.length > 0\}/);
     expect(source).toMatch(/members\.length > 0\s*\? t\("sessions.emptyGroupFirst"\)/);
-    expect(en.sessions.emptyGroupFirst).toContain("Move every session out of this team before deleting it");
+    expect(en.sessions.emptyGroupFirst).toContain("Move every Agent out of this team before deleting it");
     // Split button: main = new Agent, menu = new Agent / new team.
     expect(source).toContain("function SplitButton(");
     expect(source).toMatch(/label=\{t\("sessions\.newAgent"\)\}/);
@@ -88,7 +89,7 @@ describe("recent view with team blocks", () => {
     );
     expect(source).toContain('className="session-group-unread-dot"');
     expect(source).not.toContain("session-group-content-indicator");
-    expect(styles).toMatch(/\.session-group-heading \{[^}]*margin: 1px 2px 0;[^}]*padding: 2px;/);
+    expect(styles).toMatch(/\.session-group-heading \{[^}]*margin: 1px 2px 0;[^}]*padding: 2px 2px 0;/);
     expect(styles).toContain(".session-group:first-child .session-group-heading { margin-top: 0; }");
     expect(styles).toContain(".session-group-unread-dot {");
     expect(styles).not.toContain(".session-group-content-indicator");
@@ -108,10 +109,10 @@ describe("recent view with team blocks", () => {
     );
   });
 
-  it("renames group and Session names from hover edit buttons into inline inputs", () => {
+  it("renames group and Session names from the team edit control or Session actions into inline inputs", () => {
     expect(source).toContain('className="session-group-actions"');
     expect(source).toContain('className="session-group-name-editor"');
-    expect(source).toContain('className="session-rename-button"');
+    expect(source).toContain('className="session-team-option session-rename-action"');
     expect(source).toMatch(/onClick=\{\(\) =>\s*beginRename\(session\)\s*\}/);
     expect(source).toContain("onBlur={(event) => {");
     expect(source).toMatch(
@@ -122,8 +123,27 @@ describe("recent view with team blocks", () => {
     expect(styles).toContain(
       ".session-group-heading:hover .session-group-actions",
     );
-    expect(styles).toContain(".session-row:hover .session-rename-button");
-    expect(styles).toContain(".session-row.has-workers .session-rename-button");
+    expect(styles).toContain(".session-row:is(:hover, :has(:focus-visible), .menu-open) .session-action-button");
+  });
+
+  it("draws one decorative connector per nonempty team, not one stroke per row", () => {
+    const branches = (rows: number) => renderToStaticMarkup(createElement(TeamBranches, { rows }));
+    expect(branches(0)).toBe("");
+    for (const rows of [1, 4, 100]) {
+      const svg = branches(rows);
+      expect(svg).toContain('aria-hidden="true"');
+      expect(svg.match(/<path\b/g)).toHaveLength(1);
+    }
+    expect(styles).not.toContain(".session-group-list > .session-row::before");
+    expect(styles).not.toContain(".session-group-list > .session-team-more::before");
+    expect(styles).not.toContain("font-weight: 720; letter-spacing: .025em");
+    expect(source).toContain('className="session-group-icon"');
+    expect(source).not.toContain("session-group-folder");
+    // One worker per Session: no debug-only worker tree in the sidebar.
+    expect(source).not.toContain("session-expand");
+    // The single recent view keeps one quiet heading above the list.
+    expect(source).toContain('<h2 className="session-recent-heading">{t("sessions.recent")}</h2>');
+    expect(styles).not.toContain(".worker-list");
   });
 
   it("uses symmetric compact sidebars while preserving stored layout preferences", () => {
@@ -165,7 +185,7 @@ describe("recent view with team blocks", () => {
       /\.session-row \{[^}]*min-height: 24px;[^}]*border-radius: 4px;/,
     );
     expect(styles).toMatch(
-      /\.session-row \.session \{[^}]*min-height: 24px;[^}]*padding: 0 2px 0 34px;/,
+      /\.session-row \.session \{[^}]*min-height: 24px;[^}]*padding: 0 2px 0 7px;/,
     );
     expect(styles).toContain(".session-name { line-height: 1.15; }");
   });
@@ -205,9 +225,19 @@ describe("recent view with team blocks", () => {
     // Host order events still apply (another client may reorder).
     expect(source).toContain('if (event.type === "session_order_updated") {');
     expect(source).toContain('type: "session_group_move"');
-    expect(source).toContain('className="session-team-button"');
+    expect(source).toContain('className="session-action-button session-more-button"');
     expect(source).toContain('className="session-team-menu"');
-    expect(source).toContain('role="menuitemradio"');
+    // The menu sits outside the 12px session button, so it must carry the
+    // sidebar typography itself; `font: inherit` alone resolves to the 16px browser default.
+    expect(styles).toMatch(/\.session-team-menu \{[^}]*font-size: 12px; line-height: 16px;/);
+    expect(source).toContain('aria-pressed={session.group_id === group.id}');
+    // The sortable row wrapper is always transformed, so each row is its own
+    // stacking context; the row whose team menu is open must be lifted above
+    // its later sibling rows or the dropdown's clicks land on the next Session.
+    expect(source).toContain(
+      'sessionMenu?.id === session.session_id ? "menu-open" : ""',
+    );
+    expect(styles).toMatch(/\.session-row\.menu-open \{ z-index: 4; \}/);
     expect(styles).toContain(
       "/* Long-press sorting for Session navigation. */",
     );

@@ -42,6 +42,7 @@ import {
   composerSendDecision,
   decisionKey,
   decisionsFromSessions,
+  resolveEndpointDecision,
   draftForSession,
   enqueueDecision,
   finishDraftSubmission,
@@ -84,7 +85,6 @@ import {
   sessionCreateDecision,
   sessionInteractionLockReason,
   sessionRenameDecision,
-  sessionWorkerTreeRows,
   sessionTurnKey,
   setSessionDraft,
   tailPath,
@@ -375,6 +375,22 @@ describe("web topic view model", () => {
     expect(decisions).toHaveLength(1);
     expect(decisions[0].turnId).toBe("turn_1");
     expect(decisions[0].event.payload.request_id).toBe("req-1");
+  });
+
+  it("uses the worker resolution to retire a self-modify confirmation across reconnect", () => {
+    const waiting = { ...topic("core.user.endpoint.request", { request_id: "ep-1" }, "waiting_user_with_timeout"), worker_id: "primary" };
+    const resolved = { ...topic("core.user.endpoint.resolved", { request_id: "ep-1", accepted: false }), worker_id: "primary" };
+    const active = session("session_1");
+    const asEvent = (value: CoreTopicEvent, event_id: string): WebTurnEvent => ({
+      source: "core_topic", event_id, created_at_ms: 2, payload: value as unknown as Record<string, unknown>,
+    });
+    active.turns = [{ ...turn("turn_1"), state: "working", events: [asEvent(waiting, "pending")] }];
+    const decisions = decisionsFromSessions([active]);
+    expect(decisions).toHaveLength(1);
+    expect(resolveEndpointDecision(decisions, { ...resolved, worker_id: "other" })).toEqual(decisions);
+    expect(resolveEndpointDecision(decisions, resolved)).toEqual([]);
+    active.turns[0].events.push(asEvent(resolved, "expired"));
+    expect(decisionsFromSessions([active])).toEqual([]);
   });
 
   it("does not resurrect decisions from completed turns", () => {
@@ -5166,89 +5182,6 @@ describe("web topic view model", () => {
     );
     expect(withoutAnswer.turns[0].final_answer).toBeNull();
     expect(withoutAnswer.messages.map((message) => message.id)).toEqual(["u1"]);
-  });
-});
-
-describe("session worker tree", () => {
-  it("keeps parent and child workers in a stable visual hierarchy", () => {
-    const workers = [
-      {
-        worker_id: "child_b",
-        context_id: "ctx_b",
-        display_name: "Child B",
-        ordinal: 3,
-        state: "ready",
-        parent_worker_id: "root",
-      },
-      {
-        worker_id: "root",
-        context_id: "ctx_root",
-        display_name: "Primary",
-        ordinal: 0,
-        state: "working",
-        parent_worker_id: null,
-      },
-      {
-        worker_id: "child_a",
-        context_id: "ctx_a",
-        display_name: "Child A",
-        ordinal: 2,
-        state: "working",
-        parent_worker_id: "root",
-      },
-      {
-        worker_id: "grandchild",
-        context_id: "ctx_g",
-        display_name: "Grandchild",
-        ordinal: 4,
-        state: "ready",
-        parent_worker_id: "child_a",
-      },
-    ];
-    expect(
-      sessionWorkerTreeRows(workers).map(({ worker, depth, isLast }) => [
-        worker.worker_id,
-        depth,
-        isLast,
-      ]),
-    ).toEqual([
-      ["root", 0, true],
-      ["child_a", 1, false],
-      ["grandchild", 2, true],
-      ["child_b", 1, true],
-    ]);
-  });
-
-  it("keeps orphaned and cyclic workers visible", () => {
-    const workers = [
-      {
-        worker_id: "orphan",
-        context_id: "ctx_o",
-        display_name: "Orphan",
-        ordinal: 0,
-        state: "ready",
-        parent_worker_id: "missing",
-      },
-      {
-        worker_id: "cycle_a",
-        context_id: "ctx_a",
-        display_name: "A",
-        ordinal: 1,
-        state: "ready",
-        parent_worker_id: "cycle_b",
-      },
-      {
-        worker_id: "cycle_b",
-        context_id: "ctx_b",
-        display_name: "B",
-        ordinal: 2,
-        state: "ready",
-        parent_worker_id: "cycle_a",
-      },
-    ];
-    expect(
-      sessionWorkerTreeRows(workers).map(({ worker }) => worker.worker_id),
-    ).toEqual(["orphan", "cycle_a", "cycle_b"]);
   });
 });
 

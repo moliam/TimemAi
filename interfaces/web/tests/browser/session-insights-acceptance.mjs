@@ -1,4 +1,4 @@
-// Real-browser acceptance for Session Insights: compact header chip, click to
+// Real-browser acceptance for Agent Insights: compact header chip, click to
 // open the floating panel, drag the panel, reorder rows, pin/collapse, and
 // local preference persistence. Pure source assertions cannot see pointer or
 // layout defects, so this drives a real Chromium target against a mock Host.
@@ -1440,7 +1440,7 @@ async function main() {
     assert(await browser.evaluate(`document.querySelector('.session-insights-chip-label').textContent === 'tokens/s'`), "default top item is the token speed label");
     const chipValueTracking = await browser.evaluate(`getComputedStyle(document.querySelector('.session-insights-chip-value')).letterSpacing`);
     assert(parseFloat(chipValueTracking) <= -0.1, `chip value tracking tightened: ${chipValueTracking}`);
-    assert(await browser.evaluate(`!document.querySelector('.chat-header').textContent.includes('Session Insights')`), "collapsed header does not render the Session Insights title");
+    assert(await browser.evaluate(`!document.querySelector('.chat-header').textContent.includes('Agent Insights')`), "collapsed header does not render the Agent Insights title");
 
     const chip = await center(browser, ".session-insights-chip");
     await click(browser, chip);
@@ -1596,7 +1596,7 @@ async function main() {
     await click(browser, collapsePoint);
     await waitFor(() => browser.evaluate(`!document.querySelector('.session-insights-panel')`), "collapse hides the floating panel");
     assert(await browser.evaluate(`document.querySelector('.session-insights-chip').getAttribute('aria-expanded') === 'false'`), "chip is collapsed after the action");
-    assert(await browser.evaluate(`!document.querySelector('.chat-header').textContent.includes('Session Insights')`), "collapsed header still omits the title bar");
+    assert(await browser.evaluate(`!document.querySelector('.chat-header').textContent.includes('Agent Insights')`), "collapsed header still omits the title bar");
 
     // Reload: order and panel position persist; panel is collapsed by default.
     await browser.call("Page.reload");
@@ -1619,11 +1619,11 @@ async function main() {
     assert(await browser.evaluate(`document.querySelector('.worker-role-panel')?.getAttribute('aria-label') === '角色'`), "right sidebar accessible name must read 角色 in Chinese");
     assert(await browser.evaluate(`document.querySelector('.worker-role-restore')?.getAttribute('aria-label') === '显示角色面板'`), "collapsed right sidebar control must be localized in Chinese");
     assert(await browser.evaluate(`document.querySelector('.mobile-role-button')?.getAttribute('aria-label') === '打开角色面板'`), "mobile role entry must be localized in Chinese");
-    assert(await browser.evaluate(`document.querySelector('.mailbox-header-button')?.getAttribute('title') === '跨会话信息，在 AI 提示词中提供会话ID 可进行跨会话 AI 交流合作。'`), "mailbox header hover must explain cross-session collaboration");
+    assert(await browser.evaluate(`document.querySelector('.mailbox-header-button')?.getAttribute('title') === '在 AI 提示词中提供 Agent ID，即可与其他 Agent 协作。'`), "mailbox header hover must explain cross-session collaboration");
     await browser.evaluate(`document.querySelector('.mailbox-header-button')?.click()`);
     await waitFor(() => browser.evaluate(`!!document.querySelector('#mailbox-panel')`), "mailbox panel opens in Chinese");
-    assert(await browser.evaluate(`document.querySelector('#mailbox-panel .side-panel-title strong')?.textContent === '跨会话信息'`), "mailbox panel title must read 跨会话信息");
-    assert(await browser.evaluate(`[...document.querySelectorAll('#mailbox-panel .mailbox-address-label')].some((node) => node.textContent === '本会话 ID')`), "mailbox session label must read 本会话 ID");
+    assert(await browser.evaluate(`document.querySelector('#mailbox-panel .side-panel-title strong')?.textContent === '跨 Agent 信息'`), "mailbox panel title must read 跨 Agent 信息");
+    assert(await browser.evaluate(`[...document.querySelectorAll('#mailbox-panel .mailbox-address-label')].some((node) => node.textContent === '本 Agent ID')`), "mailbox session label must read 本 Agent ID");
     await browser.evaluate(`document.querySelector('#mailbox-panel .side-panel-header .icon-button')?.click()`);
     await waitFor(() => browser.evaluate(`!document.querySelector('#mailbox-panel')`), "mailbox panel closes after Chinese copy check");
     const chipZh = await center(browser, ".session-insights-chip");
@@ -1663,11 +1663,11 @@ async function main() {
     await browser.evaluate(`document.querySelector('.worker-role-restore')?.click()`);
     await waitFor(() => browser.evaluate(`document.querySelector('.worker-role-panel > header > span')?.textContent?.trim() === '角色'`), "right sidebar title must read 角色 in Chinese");
 
-    console.log("PASS Session Insights: compact chip, draggable panel, persisted order/position, pin and collapse all verified in a real browser.");
+    console.log("PASS Agent Insights: compact chip, draggable panel, persisted order/position, pin and collapse all verified in a real browser.");
   } finally {
     await browser.close();
     await host.close();
   }
 }
 
-main().catch((error) => { console.error("FAIL Session Insights:", error); process.exitCode = 1; });
+main().catch((error) => { console.error("FAIL Agent Insights:", error); process.exitCode = 1; });

@@ -191,6 +191,8 @@ export type Session = {
     model_endpoint_ids?: string[];
     /** Per-endpoint session reasoning selections keyed by endpoint id. */
     endpoint_reasoning_efforts?: Record<string, string>;
+    /** Per-endpoint "allow automatic adjustment" opt-outs; absent means on. */
+    endpoint_reasoning_auto_adjust?: Record<string, boolean>;
     /** Per-endpoint session input-token window overrides keyed by endpoint id. */
     endpoint_max_input_tokens?: Record<string, number>;
     reasoning_effort?: string | null;
@@ -567,7 +569,9 @@ export type Activity = {
     | "reasoning_notice"
     | "model_service_issue";
   toolgen_phase?: string;
-  compact_phase?: "requested" | "completed";
+  compact_phase?: "requested" | "completed" | "provider_fallback";
+  /** Why the provider-native strategy was skipped (phase provider_fallback). */
+  fallback_reason?: string;
   estimated_prompt_tokens?: number;
   before_tokens?: number;
   after_tokens?: number;
@@ -599,6 +603,10 @@ export type ModelEndpoint = {
   max_llm_output_tokens: number;
   stream: boolean;
   function_calling: boolean;
+  /** User preference; only meaningful once native_compaction_observation.supported. */
+  native_compaction?: boolean;
+  /** Host-filtered to the endpoint's current identity; absent when unknown. */
+  native_compaction_observation?: { identity: string; supported: boolean; reason: string } | null;
   api_key_configured: boolean;
   http_headers: Record<string, string>;
   request_fields: Record<string, unknown>;
@@ -731,6 +739,7 @@ export type Snapshot = {
     version: string;
     protocol_version: number;
     supports_skill_count?: boolean;
+    supports_session_system_prompt?: boolean;
     supports_default_skills?: boolean;
     supports_session_create_endpoint?: boolean;
     port: number;
@@ -813,6 +822,7 @@ export type SkillResult =
   | { kind: "changed" };
 
 export type WireEvent =
+  | { type: "session_system_prompt_result"; session_id: string; request_id: string; text: string }
   | { type: "default_skill_result"; request_id: string; result: SkillResult }
   | { type: "default_skills_changed"; sessions_changed?: boolean }
   | { type: "skill_result"; session_id: string; request_id: string; result: SkillResult }
@@ -1090,6 +1100,8 @@ export type WireEvent =
     };
 
 export type ClientCommand =
+  | { type: "session_system_prompt_get"; session_id: string }
+  | { type: "session_system_prompt_update"; session_id: string; text: string; previous: string }
   | { type: "default_skills"; action: DefaultSkillAction }
   | { type: "skills"; session_id: string; action: SkillAction }
   | {
@@ -1264,6 +1276,12 @@ export type ClientCommand =
       reasoning_effort: string;
     }
   | {
+      type: "session_endpoint_reasoning_auto_adjust_update";
+      session_id: string;
+      endpoint_id: string;
+      enabled: boolean;
+    }
+  | {
       type: "session_endpoint_max_input_tokens_update";
       session_id: string;
       endpoint_id: string;
@@ -1284,6 +1302,7 @@ export type ClientCommand =
         max_llm_output_tokens: number;
         stream: boolean;
         function_calling: boolean;
+        native_compaction?: boolean;
         api_key?: string;
         http_headers: Record<string, string>;
         request_fields: Record<string, unknown>;

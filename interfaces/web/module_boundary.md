@@ -10,6 +10,26 @@ Before changing this module, read `docs/turn-state-projection-architecture.md` f
 
 It may contain:
 
+- The header "Model & context" popover renders the per-endpoint "allow
+  automatic adjustment" checkbox from `runtime_profile.endpoint_reasoning_auto_adjust`
+  only (no local shadow; the map holds opt-outs, absent = checked by default) and
+  sends `session_endpoint_reasoning_auto_adjust_update`;
+  the reasoning picker shows `endpoint_reasoning_efforts` as delivered by the
+  Host, so a level stored by a model `reason_effort` step appears live.
+- The Skill catalog (`skill_panel.tsx` → `SkillList`, shared by the session
+  dialog and the system-defaults page) has a two-option radio scope: "All
+  skills" shows every row; "Enabled" shows only enabled rows but keeps each
+  directory header with its path, so the user still sees where a skill comes
+  from. The search box filters inside the chosen scope. The system-defaults
+  page renders the same component at the dialog's one-line density (26px
+  rows, 30px switches); the MCP defaults page keeps the same density so both
+  tabs stay aligned.
+- Every selected state inside the endpoint editor (stream/transport/adaptive
+  checkboxes, reasoning-level chips, chain membership, share options) and the
+  header popover checkboxes uses the single `--selection-*` palette (blue in
+  dark and light themes); do not reintroduce per-control accent literals.
+- The Session toolbar System prompt dialog keeps a local draft and reads and saves through correlated Host replies. An ACK is not a save receipt; a conflicting or unconfirmed save requires a fresh read.
+
 - React/assistant-ui components, Markdown and syntax highlighting, responsive
   layout, accessibility, themes, animation, and browser-local preferences.
 - `mermaid_render.ts` uses bounded, deterministic layout alternatives and crossing indicators without rewriting source. `svg_diagram.tsx` draws Core-confirmed static images as isolated images only and owns the background render probe: on a running `core.diagram.review` it decodes and paints the exact source offscreen, answers once with `confirmed` or `render_failed`, and renders no dialog; the user is never asked to confirm. Legacy `timem-svg` references require the matching confirmed source or ID from the same turn.
@@ -36,16 +56,23 @@ It may contain:
   (localStorage, cross-tab sync), typed zh/en catalogs with compile-time key
   parity, and the `t()`/`useT()` entry. Catalogs cover Interface chrome text
   only; Host projections, model output, and user data are never translated.
+  A product Session is labeled Agent in both catalogs and all Web chrome.
   User-visible inline strings and CSS `content` literals outside the catalog
   are defects (guarded by `tests/i18n_source_guard.test.ts`); see
   `docs/web-i18n-architecture.md`.
-- The browser remembers the grouped/timeline sidebar preference, not a copy
-  of Session order. `session_navigation.ts` orders new Host projections
-  immediately under one Recent heading. Local 45-minute windows are stable
-  sort keys, not refresh timers. Unchanged Sessions reuse their keys. System
-  notices such as runtime restarts are not conversation activity. Only grouped
-  view can request manual sorting. New Session chooses a current Host group by
-  ID or Unsorted; only a Host projection establishes membership.
+- `session_navigation.ts` presents new Host projections under one Recent
+  heading. Local 45-minute windows are stable sort keys, not refresh timers.
+  Unchanged Sessions reuse their keys. Runtime restarts are not conversation
+  activity. A team previews its three most recent members. Whole-team disclosure,
+  preview expansion and the decorative branches in `team_branches.tsx` are local
+  presentation, not a separate order or roster. Only visible members participate
+  in sidebar drag and drop; disclosure does not change the selected or working Agent. Creating or dragging a Session can request a team
+  by ID or no team; only a Host projection establishes membership. The row’s
+  compact actions copy the projected Session ID to the clipboard and reveal
+  the team picker or inline rename editor. Opening either action is local UI.
+  The team block is a quiet zone: no border or shadow, a background one step
+  between the sidebar and a card, and the team name at weight 500 so it never
+  competes with the member rows.
 - `turn_summary.tsx` gives each work summary an independent, keyboard-operable
   disclosure outside the work frame. `turn_diagrams.tsx` consumes the bounded
   ordered publication IDs and inline diagrams, or, for older history, closed diagram fences in public
@@ -168,6 +195,8 @@ It must not contain:
 The browser may understand every public topic field and choose its own visual
 representation. It must not merge events from different session or request ids.
 
+
+Endpoint authoring uses Host endpoint reports and the scoped confirmation/resolution topics. The advanced mapping editor holds only a local JSON draft; the Client neither applies it optimistically nor validates gateway-specific wire semantics.
 
 Endpoint sharing is isolated in `src/endpoint_share.tsx`: a transient top-level
 Portal dialog above Settings owns category checkboxes, opaque share content,

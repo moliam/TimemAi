@@ -141,7 +141,7 @@ async function checkDefaultLayouts(browser, waitFor) {
       const key = 'timem-web-locale-v1'; localStorage.setItem(key, '${locale}');
       window.dispatchEvent(new StorageEvent('storage', {key}));
     })()`);
-    await waitFor(() => evaluate(`document.querySelector('.skill-apply')?.textContent === '${locale === "zh" ? "立即应用到所有会话" : "Apply to all sessions now"}'`), "localized batch action");
+    await waitFor(() => evaluate(`document.querySelector('.skill-apply')?.textContent === '${locale === "zh" ? "立即应用到所有 Agent" : "Apply to all Agents now"}'`), "localized batch action");
   };
   for (const [width, theme, locale] of [[1440, 'dark', 'zh'], [375, 'light', 'zh'], [320, 'dark', 'en'], [960, 'light', 'en']]) {
     await call('Emulation.setDeviceMetricsOverride', {width,height:780,deviceScaleFactor:1,mobile:false});
@@ -181,16 +181,17 @@ export async function setupSkills(browser, mem, waitFor) {
   assert.match(await evaluate(`document.querySelector('.skill-defaults-link button').textContent.trim()`), /^(打开系统设置|Open system settings)$/);
   await evaluate(`document.querySelector('.skill-defaults-link button').click()`);
   await waitFor(() => evaluate(`!document.querySelector('dialog.skill-panel') && !!document.querySelector('.default-skills-list .skill-switch:not(:disabled)')`), "shortcut opens system defaults");
-  assert.equal(await evaluate(`document.querySelectorAll('.default-skills-list .skill-row').length`), 3, "two user documents and one built-in");
-  await waitFor(() => evaluate(badge(1)), "fresh session inherits the built-in diagram skill only");
+  assert.equal(await evaluate(`document.querySelectorAll('.default-skills-list .skill-row').length`), 4, "two user documents and two built-ins");
+  await waitFor(() => evaluate(badge(2)), "fresh session inherits both reviewed product skills");
   await checkDefaultTypography(browser, waitFor);
+  await setDefault(browser, waitFor, 'self-modify', false);
   const diagramGroup = `Array.from(document.querySelectorAll('.default-skills-list .skill-group')).find(group => group.textContent.includes('timem_diagram'))`;
   const diagramCount = `(${diagramGroup})?.querySelector('h4 span')?.textContent`;
   assert.ok(await evaluate(`(${diagramGroup})?.querySelector('[role=switch]')?.getAttribute('aria-checked') === 'true'`), 'built-in diagram starts on');
   const countBefore = await evaluate(diagramCount);
   await setDefault(browser, waitFor, 'timem_diagram', false);
   assert.notEqual(await evaluate(diagramCount), countBefore, 'directory count reflects enablement, not just the number of files');
-  assert.ok(await evaluate(badge(1)), "editing the template must not change a pre-existing session");
+  assert.ok(await evaluate(badge(2)), "editing the template must not change a pre-existing session");
   await reviewDefaults(browser, waitFor, []);
   assert.match(await evaluate(`document.querySelector('.skill-review strong').textContent`), /关闭|Turn off/);
   await browser.call('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
@@ -201,7 +202,7 @@ export async function setupSkills(browser, mem, waitFor) {
   await evaluate(`document.querySelector('.default-skills-list header button').click()`);
   await setDefault(browser, waitFor, 'fixture-default', true);
   await setDefault(browser, waitFor, 'fixture-common', true);
-  assert.ok(await evaluate(badge(1)), "no automatic update when the default count changes");
+  assert.ok(await evaluate(badge(2)), "no automatic update when the default count changes");
   // Review is independent of the local search. Both names must still be shown.
   await evaluate(`(() => {
     const input = document.querySelector('.default-skills-list input[type=search]');
@@ -216,7 +217,7 @@ export async function setupSkills(browser, mem, waitFor) {
   await setDefault(browser, waitFor, 'fixture-common', false);
   await closeSettings(browser, waitFor);
   await evaluate(`document.querySelector('.skills-button').click()`);
-  await waitFor(() => evaluate(`document.querySelector('dialog.skill-panel .skill-switch[aria-checked=true]')?.closest('.skill-row')?.textContent.includes('timem_diagram')`), "original session still has its creation snapshot after toggles and cancellation");
+  await waitFor(() => evaluate(`['timem_diagram','self-modify'].every(name => Array.from(document.querySelectorAll('dialog.skill-panel .skill-switch[aria-checked=true]')).some(e => e.closest('.skill-row')?.textContent.includes(name)))`), "original session still has its creation snapshot after toggles and cancellation");
   await evaluate(`document.querySelector('.skill-defaults-link button').click()`);
   await waitFor(() => evaluate(`!!document.querySelector('.skill-apply:not(:disabled)')`), "defaults reloaded before stale check");
   const changedFile = join(mem, 'home/.codex/skills/fixture-default/SKILL.md');

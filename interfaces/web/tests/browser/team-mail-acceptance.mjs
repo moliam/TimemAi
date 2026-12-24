@@ -88,7 +88,7 @@ const groupMail = {
 };
 let sessions = [
   session("session-a", "Alice", "team-core", 0, groupMail),
-  session("session-b", "Bob", "team-core", 1, null),
+  { ...session("session-b", "Bob", "team-core", 1, null), state: "interrupted", workers: [worker("interrupted")] },
   session("session-c", "Carol", null, 0, null),
 ];
 const makeSnapshot = () => ({
@@ -367,11 +367,23 @@ async function main() {
     assert(coreHeading.includes("Timem 开发"), `team heading name: ${coreHeading}`);
     assert(coreHeading.includes("2") && !coreHeading.includes("人") && !/member/i.test(coreHeading), `team count must be a bare number: ${coreHeading}`);
     assert((await browser.evaluate(`document.querySelector(".session-team-block[data-team-id='team-core'] .session-group-count")?.textContent`)) === "2", "team count element");
-    assert((await browser.evaluate(`document.querySelector(".session-team-block[data-team-id='team-core'] .session-group-toggle")?.tagName`)) === "DIV", "team title is not a collapse toggle");
+    assert(await exists(".session-team-block[data-team-id='team-core'] button.session-group-toggle[aria-expanded='true']"), "nonempty team starts open");
     // Carol (no team) stands on her own with the no-team hint on hover.
     assert((await browser.evaluate(`document.querySelector('${rowFor("session-c")}')?.closest('.session-team-block')`)) === null, "teamless Session must not sit inside a team block");
     assert((await browser.evaluate(`document.querySelector('${rowFor("session-c")} .session')?.getAttribute('title')`))?.includes("未加入团队"), "teamless row hover hint");
     assert((await browser.evaluate(`document.querySelector('${rowFor("session-a")} .session')?.getAttribute('title')`))?.includes("团队: Timem 开发"), "team row hover hint names the team");
+
+    // A status replaces the decorative bot, it must not displace the label.
+    const alignment = await browser.evaluate(`(() => {
+      const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+      const idle = box('${rowFor("session-a")} .session-member-icon svg');
+      const stopped = box('${rowFor("session-b")} .session-interrupted-icon svg');
+      const label = (id) => box('[data-session-id="' + id + '"] .session-name').left;
+      return { idle: idle.left + idle.width / 2, stopped: stopped.left + stopped.width / 2,
+        names: [label('session-a'), label('session-b')], single: label('session-c') };
+    })()`);
+    assert(Math.abs(alignment.idle - alignment.stopped) < 1 && alignment.names[0] === alignment.names[1]
+      && alignment.single < alignment.names[0], `team icon and name columns: ${JSON.stringify(alignment)}`);
 
     // Split button: main part = new Agent; the arrow opens a menu with the
     // new-team entry.
@@ -390,6 +402,7 @@ async function main() {
     await browser.evaluate(`document.querySelector('.session-group-editor')?.requestSubmit()`);
     await waitFor(async () => (await exists(".session-team-block[data-team-id='team-3']")), "created team block must appear from the Host list");
     assert((await text(".session-team-block[data-team-id='team-3'] .session-group-count")) === "0", "empty team count");
+    assert(!(await exists("[data-team-id='team-3'] :is(.session-team-branches, .session-team-more)")), "a new empty team has neither branches nor a fold action");
     await waitFor(() => exists(".session-team-offer"), "first-Agent guide must appear after the Host confirms the team");
     assert((await text(".session-team-offer-text")).includes("设计"), "guide names the team");
     await browser.click(".session-team-offer-accept");
@@ -399,19 +412,43 @@ async function main() {
     await browser.click(".new-session-backdrop .icon-button");
     await waitFor(async () => !(await exists(".new-session-backdrop")), "new Agent dialog must close");
 
+    // Without hover the team control wrapper is transparent to hit testing:
+    // the last stretch of a session row stays clickable as the Session itself
+    // (the hidden team button must not shadow the row tail).
+    await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 400, y: 400 });
+    await sleep(200);
+    const teamHit = await browser.evaluate(`(() => { const row = document.querySelector('${rowFor("session-c")}'); const c = row.querySelector('.session-more-button').getBoundingClientRect(); const hit = document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2); return { visible: getComputedStyle(row.querySelector('.session-more-button')).opacity, inControl: !!hit?.closest('.session-action-control'), inSession: !!hit?.closest('.session') }; })()`);
+    assert(Number(teamHit.visible) === 0 && !teamHit.inControl && teamHit.inSession, `team control wrapper must not shadow the row without hover: ${JSON.stringify(teamHit)}`);
+
     // The team menu is keyboard/pointer reachable from the row and offers
     // every team plus "leave"; the current team is marked and disabled.
     await browser.evaluate(`document.querySelector('${rowFor("session-c")}')?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`);
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...(await (async () => { const p = await browser.evaluate(`(() => { const r = document.querySelector('${rowFor("session-c")}').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`); return p; })()) });
-    await waitFor(() => browser.evaluate(`getComputedStyle(document.querySelector('${rowFor("session-c")} .session-team-button')).visibility === 'visible'`), "team button must appear on hover");
-    await browser.evaluate(`document.querySelector('${rowFor("session-c")} .session-team-button')?.click()`);
+    await waitFor(() => browser.evaluate(`getComputedStyle(document.querySelector('${rowFor("session-c")} .session-more-button')).opacity === '1'`), "team button must appear on hover");
+    await browser.evaluate(`document.querySelector('${rowFor("session-c")} .session-more-button')?.click()`);
     await waitFor(() => exists(`${rowFor("session-c")} .session-team-menu`), "team menu must open");
-    const options = await browser.evaluate(`Array.from(document.querySelectorAll('${rowFor("session-c")} .session-team-option')).map((el) => ({ text: el.textContent, checked: el.getAttribute('aria-checked'), disabled: el.disabled }))`);
+    const rowActions = await browser.evaluate(`(() => {
+      const row = document.querySelector('${rowFor("session-c")}');
+      const buttons = [...row.querySelectorAll('.session-action-button')];
+      return { sizes: buttons.map((button) => [button.offsetWidth, button.offsetHeight]), labels: [...row.querySelectorAll('.session-actions-menu button')].map((button) => button.textContent.trim()) };
+    })()`);
+    assert(JSON.stringify(rowActions.labels) === JSON.stringify(["移动到团队", "重命名"])
+      && rowActions.sizes.length === 2 && rowActions.sizes.every(([w, h]) => w === h && w >= 18 && w <= 22), `compact row actions: ${JSON.stringify(rowActions)}`);
+    await browser.click(`${rowFor("session-c")} .session-rename-action`);
+    await waitFor(() => exists(`${rowFor("session-c")} .session-rename-input`), "rename opens the inline editor");
+    await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await waitFor(async () => !(await exists(`${rowFor("session-c")} .session-rename-input`)), "Escape closes the inline editor");
+    await browser.evaluate(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.copiedSessionId = text; } } })`);
+    await browser.click(`${rowFor("session-c")} .session-copy-id`);
+    await waitFor(() => browser.evaluate(`window.copiedSessionId === 'session-c'`), "copies the exact session ID");
+    await browser.click(`${rowFor("session-c")} .session-more-button`);
+    await browser.click(`${rowFor("session-c")} .session-move-action`);
+    const options = await browser.evaluate(`Array.from(document.querySelectorAll('${rowFor("session-c")} .session-team-option:not(.session-team-back)')).map((el) => ({ text: el.textContent, checked: el.getAttribute('aria-pressed'), disabled: el.disabled }))`);
     assert(options.length === 4, `three teams + leave: ${JSON.stringify(options)}`);
     assert(options[0].text === "Timem 开发" && options[0].checked === "false", `first team option: ${JSON.stringify(options[0])}`);
     assert(options[3].text.startsWith("移出团队") && options[3].checked === "true" && options[3].disabled, `leave is current for a teamless Session: ${JSON.stringify(options[3])}`);
     // Choosing a team sends exactly one move command and closes the menu.
-    await browser.evaluate(`document.querySelectorAll('${rowFor("session-c")} .session-team-option')[1]?.click()`);
+    await browser.evaluate(`document.querySelectorAll('${rowFor("session-c")} .session-team-option:not(.session-team-back)')[1]?.click()`);
     await waitFor(() => moves().length === 1, `menu must send session_group_move: ${JSON.stringify(host.commands.map((c) => c.type))}`);
     assert(moves()[0].session_id === "session-c" && moves()[0].group_id === "team-web", JSON.stringify(moves()[0]));
     await waitFor(async () => !(await exists(`${rowFor("session-c")} .session-team-menu`)), "menu must close after choosing");
@@ -452,9 +489,10 @@ async function main() {
     // "no team" bucket heading to drop on).
     await browser.evaluate(`document.querySelector('${rowFor("session-b")}')?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`);
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...(await (async () => { const p = await browser.evaluate(`(() => { const r = document.querySelector('${rowFor("session-b")}').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`); return p; })()) });
-    await waitFor(() => browser.evaluate(`getComputedStyle(document.querySelector('${rowFor("session-b")} .session-team-button')).visibility === 'visible'`), "team button must appear on hover (Bob)");
-    await browser.evaluate(`document.querySelector('${rowFor("session-b")} .session-team-button')?.click()`);
+    await waitFor(() => browser.evaluate(`getComputedStyle(document.querySelector('${rowFor("session-b")} .session-more-button')).opacity === '1'`), "team button must appear on hover (Bob)");
+    await browser.evaluate(`document.querySelector('${rowFor("session-b")} .session-more-button')?.click()`);
     await waitFor(() => exists(`${rowFor("session-b")} .session-team-menu`), "team menu must open (Bob)");
+    await browser.click(`${rowFor("session-b")} .session-move-action`);
     await browser.evaluate(`Array.from(document.querySelectorAll('${rowFor("session-b")} .session-team-option')).find((el) => el.textContent.startsWith('移出团队'))?.click()`);
     await waitFor(() => moves().length === 3, `leave must send the move: ${JSON.stringify(host.commands.map((c) => c.type))}`);
     assert(moves()[2].session_id === "session-b" && moves()[2].group_id === null, JSON.stringify(moves()[2]));
@@ -484,20 +522,34 @@ async function main() {
     const sentLines = await browser.evaluate(`Array.from(document.querySelectorAll('#mailbox-panel .mailbox-sent-line, #mailbox-panel details')).map((el) => el.textContent)`);
     assert(sentLines.some((l) => l.includes("ship it") && l.includes("id_carol001")), `sent group mail lists every recipient: ${JSON.stringify(sentLines)}`);
 
-    // Theme pass: the menu stays legible and inside the viewport.
+    // At the narrowest supported width, the menu must stay inside the
+    // scrolling list, not just the viewport, and must accept real clicks.
+    await browser.evaluate(`document.querySelector('.app-shell').style.setProperty('--left-sidebar-width', '180px')`);
     for (const theme of ["dark", "light"]) {
       await browser.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
       await browser.frames();
-      await browser.evaluate(`document.querySelector('${rowFor("session-a")} .session-team-button')?.click()`);
+      await browser.evaluate(`document.querySelector('${rowFor("session-a")} .session-more-button')?.click()`);
       await waitFor(() => exists(`${rowFor("session-a")} .session-team-menu`), `menu must open (${theme})`);
-      const geometry = await browser.evaluate(`(() => { const m = document.querySelector('${rowFor("session-a")} .session-team-menu'); const r = m.getBoundingClientRect(); const o = m.querySelector('.session-team-option'); return { right: r.right, viewport: innerWidth, bottom: r.bottom, height: innerHeight, color: getComputedStyle(o).color, bg: getComputedStyle(m).backgroundColor }; })()`);
+      const geometry = await browser.evaluate(`(() => {
+        const menu = document.querySelector('${rowFor("session-a")} .session-team-menu');
+        const { left, right, bottom } = menu.getBoundingClientRect();
+        const list = menu.closest('.session-list');
+        const listLeft = list.getBoundingClientRect().left;
+        return {
+          left, right, bottom, listLeft, listRight: listLeft + list.clientWidth,
+          viewport: innerWidth, height: innerHeight,
+          color: getComputedStyle(menu.querySelector('.session-team-option')).color,
+          bg: getComputedStyle(menu).backgroundColor,
+        };
+      })()`);
       assert(geometry.right <= geometry.viewport + 1 && geometry.bottom <= geometry.height + 1, `menu inside viewport (${theme}): ${JSON.stringify(geometry)}`);
+      assert(geometry.left >= geometry.listLeft - 1 && geometry.right <= geometry.listRight + 1, `menu inside list (${theme}): ${JSON.stringify(geometry)}`);
       assert(geometry.color !== geometry.bg && geometry.color !== "rgba(0, 0, 0, 0)", `menu text legible (${theme}): ${JSON.stringify(geometry)}`);
       assert(geometry.bg !== "rgba(0, 0, 0, 0)", `menu has a surface (${theme}): ${JSON.stringify(geometry)}`);
       // The button is a toggle: pressing it again closes the menu without
       // sending anything, so the theme pass never mutates membership.
       const beforeMoves = moves().length;
-      await browser.click(`${rowFor("session-a")} .session-team-button`);
+      await browser.click(`${rowFor("session-a")} .session-more-button`);
       await waitFor(async () => !(await exists(`${rowFor("session-a")} .session-team-menu`)), `menu must close on toggle (${theme})`);
       assert(moves().length === beforeMoves, `opening/closing the menu must not move (${theme})`);
       // A real choice does send: pick the *other* team (the one session-a
@@ -505,9 +557,12 @@ async function main() {
       // passes exercising the same transition.
       const otherTeam = theme === "dark" ? "前端" : "Timem 开发";
       const otherId = theme === "dark" ? "team-web" : "team-core";
-      await browser.click(`${rowFor("session-a")} .session-team-button`);
+      await browser.click(`${rowFor("session-a")} .session-more-button`);
       await waitFor(() => exists(`${rowFor("session-a")} .session-team-menu`), `menu must reopen (${theme})`);
-      await browser.evaluate(`Array.from(document.querySelectorAll('${rowFor("session-a")} .session-team-option')).find((el) => el.textContent === ${JSON.stringify(otherTeam)})?.click()`);
+      await browser.click(`${rowFor("session-a")} .session-move-action`);
+      const option = `${rowFor("session-a")} .session-team-option:nth-of-type(${theme === "dark" ? 3 : 2})`;
+      assert((await text(option)) === otherTeam, `move target (${theme})`);
+      await browser.click(option);
       await waitFor(() => moves().length === beforeMoves + 1, `choosing a team must send the move (${theme})`);
       assert(moves()[moves().length - 1].session_id === "session-a" && moves()[moves().length - 1].group_id === otherId, JSON.stringify(moves()));
       await waitFor(async () => await browser.evaluate(`(() => { const row = document.querySelector('${rowFor("session-a")}'); return Boolean(row && row.closest('.session-group')?.textContent?.includes(${JSON.stringify(otherTeam)})); })()`), `session-a must move to ${otherTeam} on the Host event (${theme})`);

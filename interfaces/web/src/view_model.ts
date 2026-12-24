@@ -11,7 +11,6 @@ import {
   CoreTopicEvent,
   Decision,
   Session,
-  SessionWorker,
   TurnCompletion,
   VersionedTurnProjection,
   WebTurn,
@@ -695,54 +694,6 @@ export function resolveActiveSessionId(
   return sessions[0]?.session_id ?? "";
 }
 
-export type SessionWorkerTreeRow = {
-  worker: SessionWorker;
-  depth: number;
-  isLast: boolean;
-};
-
-export function sessionWorkerTreeRows(
-  workers: readonly SessionWorker[],
-): SessionWorkerTreeRow[] {
-  const ordered = [...workers].sort(
-    (left, right) =>
-      left.ordinal - right.ordinal ||
-      left.worker_id.localeCompare(right.worker_id),
-  );
-  const byId = new Map(ordered.map((worker) => [worker.worker_id, worker]));
-  const children = new Map<string, SessionWorker[]>();
-  const roots: SessionWorker[] = [];
-  for (const worker of ordered) {
-    const parentId = worker.parent_worker_id;
-    if (!parentId || parentId === worker.worker_id || !byId.has(parentId)) {
-      roots.push(worker);
-      continue;
-    }
-    children.set(parentId, [...(children.get(parentId) ?? []), worker]);
-  }
-  const rows: SessionWorkerTreeRow[] = [];
-  const visited = new Set<string>();
-  const append = (worker: SessionWorker, depth: number, isLast: boolean) => {
-    if (visited.has(worker.worker_id)) return;
-    visited.add(worker.worker_id);
-    rows.push({ worker, depth, isLast });
-    const nested = children.get(worker.worker_id) ?? [];
-    nested.forEach((child, index) =>
-      append(child, depth + 1, index === nested.length - 1),
-    );
-  };
-  roots.forEach((worker, index) =>
-    append(worker, 0, index === roots.length - 1),
-  );
-  // A malformed parent cycle has no root. Keep every worker visible instead of
-  // dropping it from the Session tree.
-  ordered
-    .filter((worker) => !visited.has(worker.worker_id))
-    .forEach((worker, index, remaining) => {
-      append(worker, 0, index === remaining.length - 1);
-    });
-  return rows;
-}
 
 export type TurnInteractionPhase =
   | { kind: "idle" }
@@ -2089,6 +2040,16 @@ export function resolveDiagramReview(decisions: Decision[], event: CoreTopicEven
     item.session_id === event.session_id && item.payload.request_id === event.payload.request_id));
 }
 
+export const ENDPOINT_DECISION_REQUEST = "core.user.endpoint.request";
+export const ENDPOINT_DECISION_RESOLVED = "core.user.endpoint.resolved";
+
+export function resolveEndpointDecision(decisions: Decision[], event: CoreTopicEvent) {
+  const id = event.payload.request_id;
+  if (event.topic.name !== ENDPOINT_DECISION_RESOLVED || typeof id !== "string") return decisions;
+  return decisions.filter(({ event: item }) => !(item.topic.name === ENDPOINT_DECISION_REQUEST &&
+    item.session_id === event.session_id && item.worker_id === event.worker_id && item.payload.request_id === id));
+}
+
 export function decisionsFromSessions(sessions: readonly Session[]) {
   let decisions: Decision[] = [];
   for (const session of sessions) {
@@ -2099,6 +2060,10 @@ export function decisionsFromSessions(sessions: readonly Session[]) {
         const topic = event.payload as unknown as CoreTopicEvent;
         if (topic.topic?.name === "core.diagram.result") {
           decisions = resolveDiagramReview(decisions, topic);
+          continue;
+        }
+        if (topic.topic?.name === ENDPOINT_DECISION_RESOLVED) {
+          decisions = resolveEndpointDecision(decisions, topic);
           continue;
         }
         const decision = requestDecision(topic, turn.turn_id);
@@ -3074,6 +3039,19 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
           createdAt: Date.now(),
         };
       }
+      if (payload.phase === "provider_fallback") {
+        return {
+          id: clientId(),
+          sessionId: event.session_id,
+          tone: "notice",
+          kind: "context_compress",
+          compact_phase: "provider_fallback",
+          title: "Native compaction unavailable",
+          fallback_reason: typeof payload.reason === "string" ? payload.reason : undefined,
+          detail: "",
+          createdAt: Date.now(),
+        };
+      }
       const before =
         typeof payload.estimated_before_tokens === "number"
           ? payload.estimated_before_tokens
@@ -3415,7 +3393,8 @@ export function requestDecision(
   return {
     event,
     turnId: turnId ?? undefined,
-    title: isLongRunningCommand ? "Long-running command" : "Decision required",
+    title: isLongRunningCommand ? "Long-running command" : event.topic.name === ENDPOINT_DECISION_REQUEST
+      ? t("endpoints.confirmWrite") : "Decision required",
     detail,
   };
 }

@@ -381,7 +381,7 @@ describe("readable timer lifecycle presentation", () => {
       prompt: "空闲跟进", event: "session_idle",
     })!;
     const idleHtml = renderToStaticMarkup(<TimerInvocation timer={idle} />);
-    expect(idleHtml).toContain("会话空闲时");
+    expect(idleHtml).toContain("Agent 空闲时");
   });
 
   it("renders timer_cancel as a delete row naming the timer", () => {

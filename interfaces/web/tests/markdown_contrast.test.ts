@@ -64,7 +64,7 @@ describe("formatted Markdown contrast", () => {
     expect(styles).toContain(".markdown-body :not(pre) > code");
     expect(styles).toContain("color: var(--markdown-inline-code-fg);");
     expect(styles).toContain("border: 0;");
-    expect(styles).toContain("padding: .16em .38em;");
+    expect(styles).toContain("padding: 2px 5px;");
     expect(styles).toContain("font-family: var(--ui-font);");
     expect(styles).toContain("font-size: .9em;");
     expect(styles).toContain("font-weight: 400;");

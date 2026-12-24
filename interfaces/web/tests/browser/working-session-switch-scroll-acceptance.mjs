@@ -305,7 +305,7 @@ async function main() {
     const semantic = (event) => ({ type: "semantic_event", event_seq: ++eventSeq, event });
     const viewportGeometry = () => browser.evaluate(`(() => { const v = document.querySelector('.aui-thread-viewport'); return { top: Math.round(v.scrollTop), height: v.scrollHeight, client: v.clientHeight, distance: Math.round(v.scrollHeight - v.scrollTop - v.clientHeight) }; })()`);
     const clickSession = (id) => browser.evaluate(`document.querySelector('[data-session-id="${id}"] .session')?.click()`);
-    await waitFor(async () => (await bodyText()).includes("正在加载会话内容"), "omitted session should show the loading placeholder");
+    await waitFor(async () => (await bodyText()).includes("正在加载聊天内容"), "omitted session should show the loading placeholder");
     await waitFor(() => commands.some((c) => c.type === "session_turns_load"), "client should request omitted turns on selection");
     peer.send(semantic({ type: "turn_started", session_id: "session-1", context_id: "context-1", worker_id: "worker-1", turn: liveTurn("first chunk") }));
     await waitFor(async () => (await bodyText()).includes("first chunk"), "live output should render while turns are still omitted");

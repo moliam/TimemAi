@@ -420,7 +420,7 @@ async function main() {
     assert(await exists('.endpoint-api-key input[type="password"]'), 'API key hide failed');
     await browser.evaluate(`document.querySelector('button[aria-label="关闭设置"]').click()`);
     await browser.call('Emulation.clearDeviceMetricsOverride');
-    await waitFor(() => exists('.session-working-icon[aria-label="会话正在工作"]'), "initial working spinner missing");
+    await waitFor(() => exists('.session-working-icon[aria-label="Agent 正在工作"]'), "initial working spinner missing");
     await waitFor(() => exists('button[aria-label="Cancel current turn"]'), "Stop button missing");
     await waitFor(() => exists('.turn-assistant-frame.working'), "formal working frame missing before the first process event");
     assert(!(await exists('.turn-starting-status')), "obsolete placeholder working rendered before the first process event");
@@ -677,7 +677,7 @@ async function main() {
 
     // Clicking Stop is transport-only. Until Host returns its authoritative
     // Session, the browser must keep rendering the previous Host state.
-    assert(await exists('.session-working-icon[aria-label="会话正在工作"]'), "Stop click changed the spinner before Host state arrived");
+    assert(await exists('.session-working-icon[aria-label="Agent 正在工作"]'), "Stop click changed the spinner before Host state arrived");
     assert(
       !(await contains('.completion-card[aria-label="Turn completion statistics"]', "Cancelled")),
       "Stop click rendered Cancelled before Host state arrived",
@@ -690,7 +690,7 @@ async function main() {
       target_command_id: "submit-original",
     });
 
-    await waitFor(async () => !(await exists('.session-working-icon[aria-label="会话正在工作"]')), "Host-confirmed Session did not stop the spinner");
+    await waitFor(async () => !(await exists('.session-working-icon[aria-label="Agent 正在工作"]')), "Host-confirmed Session did not stop the spinner");
     await waitFor(
       () => contains('.completion-card[aria-label="Turn completion statistics"]', "Cancelled"),
       "Host-confirmed Session did not render Cancelled",
@@ -753,7 +753,7 @@ async function main() {
       worker_id: "worker-1", turn_id: "turn-1", event: { kind: "model_request", round: 1 },
     });
     await sleep(180);
-    assert(!(await exists('.session-working-icon[aria-label="会话正在工作"]')), "late Core event revived spinner");
+    assert(!(await exists('.session-working-icon[aria-label="Agent 正在工作"]')), "late Core event revived spinner");
 
     // Every valid operation above must preserve the pinned transport (initial
     // load + classic-mode pin reload). The page reload below is the next action
@@ -775,7 +775,7 @@ async function main() {
       () => contains('.completion-card[aria-label="Turn completion statistics"]', "Cancelled"),
       "Host snapshot did not restore Cancelled after refresh",
     );
-    assert(!(await exists('.session-working-icon[aria-label="会话正在工作"]')), "Host cancelled snapshot revived spinner");
+    assert(!(await exists('.session-working-icon[aria-label="Agent 正在工作"]')), "Host cancelled snapshot revived spinner");
 
     host.send({
       type: "turn_finished", session_id: "session-1", turn_id: "turn-1",
@@ -795,7 +795,7 @@ async function main() {
     });
     await sleep(180);
     assert(await contains('.completion-card[aria-label="Turn completion statistics"]', "Cancelled"), "late event erased terminal Cancelled state");
-    assert(!(await exists('.session-working-icon[aria-label="会话正在工作"]')), "late post-finish event revived Session spinner");
+    assert(!(await exists('.session-working-icon[aria-label="Agent 正在工作"]')), "late post-finish event revived Session spinner");
 
     const cancelCommand = sent("turn_cancel")[0];
     host.send({ type: "command_ack", command_id: cancelCommand.command_id, status: "committed" });

@@ -150,7 +150,12 @@ describe("header endpoint selector", () => {
 
 it("keeps editor checkboxes compact instead of styled as text inputs", () => {
   expect(styles).toContain('.endpoint-transport-toggle > span { display: flex; align-items: center; gap: 7px; }');
-  expect(styles).toContain('.endpoint-transport-toggle input { width: 14px; height: 14px; margin: 0; accent-color: #64bbaa; }');
+  expect(styles).toContain('.endpoint-transport-toggle input { width: 14px; height: 14px; margin: 0; accent-color: var(--selection-accent); }');
+  // Every selected control inside the endpoint editor shares one accent.
+  const accents = [...styles.matchAll(/\.endpoint-(?:api-protocol \.endpoint-stream-toggle|transport-toggle|reasoning-adaptive|share-options) input \{[^}]*accent-color: ([^;]+);/g)].map((m) => m[1]);
+  expect(accents.length).toBeGreaterThanOrEqual(4);
+  expect(new Set(accents)).toEqual(new Set(["var(--selection-accent)"]));
+  expect(styles).toContain('.endpoint-reasoning-chip input:checked + span { color: var(--selection-text); border-color: var(--selection-border); background: var(--selection-surface); }');
   const bareTextInputRules =
     styles.match(/\.endpoint-editor-grid input(?!:not)/g) ?? [];
   expect(bareTextInputRules).toEqual([]);
@@ -397,8 +402,7 @@ it("marks unchecked reasoning chips as disabled and reports the enabled count", 
   expect(panel).toContain('data-enabled={levelEnabled ? "true" : "false"}');
   expect(panel).toContain('title={levelEnabled ? undefined : t("endpoints.reasoningLevelDisabled")}');
   expect(panel).toContain('{!levelEnabled && <em className="endpoint-reasoning-chip-state">');
-  // Candidates must stay the single source the chips and the count share.
-  expect(source).toContain('const reasoningLevelCandidates = selectedModel?.efforts ?? ["none", ...REASONING_EFFORT_OPTIONS];');
+  // Candidate values (including deployment-defined levels) are covered in model_endpoints.test.ts.
   // Unchecked chips remain clickable (the toggle is how a level gets enabled).
   expect(panel).toContain("onChange={e =>\n                updateAllowedReasoning(level, e.target.checked)");
   expect(styles).toContain('.endpoint-reasoning-chip[data-enabled="false"] span {');

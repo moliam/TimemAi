@@ -20,6 +20,14 @@ export type ModelEndpoint = {
   requirements?: EndpointRequirements;
   catalog_id?: string | null;
   reasoning_effort?: string | null;
+  native_compaction?: boolean;
+  native_compaction_observation?: NativeCompactionObservation | null;
+};
+
+export type NativeCompactionObservation = {
+  identity: string;
+  supported: boolean;
+  reason: string;
 };
 
 export type ModelEndpointDraft = {
@@ -41,6 +49,7 @@ export type ModelEndpointDraft = {
   requirements?: EndpointRequirements;
   catalog_id?: string | null;
   reasoning_effort?: string | null;
+  native_compaction?: boolean;
 };
 
 type ModelEndpointProfile = {
@@ -263,6 +272,7 @@ function comparableEndpointDraft(draft: ModelEndpointDraft): unknown {
     max_llm_output_tokens: draft.max_llm_output_tokens,
     stream: draft.stream,
     function_calling: draft.function_calling,
+    native_compaction: draft.native_compaction ?? true,
     api_key: draft.api_key ?? null,
     http_headers: draft.http_headers ?? {},
     request_fields: draft.request_fields ?? {},
@@ -276,6 +286,7 @@ function comparableEndpointDraft(draft: ModelEndpointDraft): unknown {
         ? null
         : [...new Set(requirements.allowed_reasoning)],
       adaptive_reasoning: requirements.adaptive_reasoning ?? null,
+      wire: requirements.wire ?? null,
       field_sources: requirements.field_sources,
     } : null,
   });
@@ -331,6 +342,23 @@ export function endpointCatalogModel(
   );
 }
 
+export function endpointReasoningCandidates(catalogLevels?: readonly string[], declared?: readonly string[] | null): readonly string[] {
+  return catalogLevels ?? [...new Set(["none", ...REASONING_EFFORT_OPTIONS, ...(declared ?? [])])];
+}
+
+export type EndpointWire = Record<string, unknown>;
+
+export function parseEndpointWire(text: string): { value: EndpointWire | null; valid: boolean } {
+  if (!text.trim()) return { value: null, valid: true };
+  if (new TextEncoder().encode(text).length > 8192) return { value: null, valid: false };
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      return { value: value as EndpointWire, valid: true };
+    }
+  } catch { /* keep invalid JSON in the draft */ }
+  return { value: null, valid: false };
+}
 
 export type EndpointRequirements = {
   version: number;
@@ -338,6 +366,7 @@ export type EndpointRequirements = {
   allowed_reasoning?: string[] | null;
   adaptive_reasoning?: boolean | null;
   field_sources: Record<string, "template" | "user">;
+  wire?: EndpointWire | null;
 };
 
 export function effectiveAllowedReasoning(
@@ -563,6 +592,7 @@ export function endpointImportCommandErrorMessage(
 
 export function endpointSaveErrorMessage(error: string | undefined): string {
   if (!error) return t("errors.endpointSaveRetry");
+  if (error.startsWith("endpoint_wire_") || error === "model_requirements_too_large") return t("endpoints.wireRejected");
   if (error === "model_endpoint_name_conflict") return t("errors.endpointNameConflict");
   if (error.startsWith("empty_model endpoint name")) return t("errors.endpointNameRequired");
   if (error.startsWith("empty_model endpoint model")) return t("errors.endpointModelRequired");
@@ -716,6 +746,39 @@ export function restoreEndpointTemplateReasoning(
   };
 }
 
+/** The UI offers native compaction only after the endpoint demonstrated it. */
+export function nativeCompactionSupported(endpoint: ModelEndpoint | undefined): boolean {
+  return endpoint?.api_protocol === "openai-responses"
+    && endpoint.native_compaction_observation?.supported === true;
+}
+
+/**
+ * Upsert payload that flips only the native compaction preference. The Host
+ * keeps the stored key, headers, request fields and private CA when the
+ * report's masked or absent values come back unchanged.
+ */
+export function toggleEndpointNativeCompaction(endpoint: ModelEndpoint, enabled: boolean): ModelEndpointDraft {
+  return {
+    id: endpoint.id,
+    name: endpoint.name,
+    model: endpoint.model,
+    api_protocol: endpoint.api_protocol,
+    response_protocol: endpoint.response_protocol,
+    base_url: endpoint.base_url,
+    max_llm_input_tokens: endpoint.max_llm_input_tokens,
+    max_llm_output_tokens: endpoint.max_llm_output_tokens,
+    stream: endpoint.stream,
+    function_calling: endpoint.function_calling,
+    native_compaction: enabled,
+    http_headers: endpoint.http_headers,
+    request_fields: endpoint.request_fields,
+    allow_cross_origin_redirects: endpoint.allow_cross_origin_redirects,
+    requirements: endpoint.requirements,
+    catalog_id: endpoint.catalog_id,
+    reasoning_effort: endpoint.reasoning_effort,
+  };
+}
+
 export function functionCallingDefault(model: CatalogModel | undefined, protocol: string): boolean {
   if (protocol === "openai-responses") return true;
   return model?.protocols.find((profile) => profile.protocol === protocol)?.function_calling !== "unsupported";
@@ -767,6 +830,7 @@ export function applyEndpointTemplate(draft: ModelEndpointDraft, model?: Catalog
   const suggestions: Partial<ModelEndpointDraft> = {
     name: model.label, model: model.model, ...(base_url === undefined ? {} : { base_url }), api_protocol: protocol.protocol,
     stream: true, function_calling: functionCallingDefault(model, effectiveProtocol),
+    native_compaction: true,
     reasoning_effort: protocol.fixed_effort ?? model.default_effort,
     max_llm_input_tokens: budget.input,
     max_llm_output_tokens: budget.output,

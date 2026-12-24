@@ -183,7 +183,7 @@ describe("splitMarkdownBlocks incremental stability", () => {
     expect(css).toContain(':root[data-theme="light"] .stream-working-trailer.tool-active { color: #b07f2e; }');
     expect(css).toContain(':root[data-theme="light"] .stream-working-trailer.model-waiting { color: #286a9b; }');
     expect(css).toMatch(/\.stream-working-trailer \{[^}]*justify-content: space-between/);
-    expect(css).toContain('.stream-working-total { gap: 6px; margin-left: auto; color: #77857e; }');
+    expect(css).toContain('.stream-working-total { gap: 6px; margin-left: auto; color: #8a9a92; }');
     expect(mainSource).toContain('const ThinkingPreviewWindow = memo(function ThinkingPreviewWindow(');
     expect(mainSource).toContain('className="stream-thinking-window"');
     expect(mainSource).toContain('const thinkingTailShown = preview?.thinking_tail ?? "";');

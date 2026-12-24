@@ -37,7 +37,7 @@ describe("thread working indicator", () => {
     expect(body).toContain("font-family: var(--agent-other-font), var(--agent-chinese-font), sans-serif");
     expect(body).toContain("font-weight: var(--agent-font-weight)");
     expect(body).toContain("font-size: var(--content-size)");
-    expect(body).toContain("line-height: 1.68");
+    expect(body).toContain("line-height: var(--content-lh-md)");
     expect(body).toContain("color: #dce6ea");
     expect(styles).toContain(':root[data-theme="light"] .thread-memo-text { color: #2f3d38; }');
   });

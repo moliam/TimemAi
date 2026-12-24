@@ -42,8 +42,7 @@ async function waitFor(check, message, timeout = 12000) {
 }
 
 const SESSION_NAME = "Scroll tip acceptance";
-// Grouped view hover shows the name plus the Session ID line.
-const GROUPED_TIP = `${SESSION_NAME}\nID: session-1`;
+const SINGLE_TIP = `${SESSION_NAME}\nNo team\nID: session-1`;
 
 const worker = (state) => ({
   worker_id: "worker-1", context_id: "context-1", display_name: "Primary",
@@ -292,21 +291,18 @@ async function main() {
     await waitFor(() => browser.evaluate(`Boolean(document.querySelector(".session-name"))`), "session row rendered");
 
     const layoutKey = 'timem.sidebar-layout.v1';
-    const reloadView = async (view) => {
-      await browser.evaluate(`window.beforeViewReload = true`);
+    // Layouts from both sides of the view migration retain their width;
+    // a legacy grouped setting cannot resurrect the retired view switch.
+    for (const layout of [{ leftWidth: 246 }, { leftWidth: 200, sessionView: "grouped" }]) {
+      await browser.evaluate(`localStorage.setItem('${layoutKey}', JSON.stringify(${JSON.stringify(layout)})); window.beforeViewReload = true`);
       await browser.call("Page.reload");
       await waitFor(() => browser.evaluate(`!window.beforeViewReload &&
-        !!document.querySelector('.session-list[data-view="${view}"] .session-name')`), `${view} after reload`);
-    };
-    // Older layouts saved the sidebar width but had no view preference.
-    await browser.evaluate(`localStorage.setItem('${layoutKey}', JSON.stringify({ leftWidth: 246 }))`);
-    await reloadView("timeline");
-    assert(await browser.evaluate(`document.querySelector('.app-shell').style.getPropertyValue('--left-sidebar-width') === '246px'`),
-      "defaulting the view preserves the stored width");
-    await browser.evaluate(`document.querySelector('.session-view-switch').click()`);
-    await waitFor(() => browser.evaluate(`JSON.parse(localStorage.getItem('${layoutKey}')).sessionView === 'grouped'`),
-      "explicit grouped view saved");
-    await reloadView("grouped");
+        !!document.querySelector('.session-list .session-recent-heading') &&
+        !!document.querySelector('.session-block-single .session-name')`), "recent view after reload");
+      assert(await browser.evaluate(`!document.querySelector('.session-view-switch') &&
+        document.querySelector('.app-shell').style.getPropertyValue('--left-sidebar-width') === '${layout.leftWidth}px'`),
+        "recent view preserves the stored width");
+    }
 
     const switchLanguage = (locale) => browser.evaluate(`(() => {
       const key = 'timem-web-locale-v1';
@@ -321,7 +317,7 @@ async function main() {
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 950, button: "none", buttons: 0 });
     await sleep(120);
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: center.x, y: center.y, button: "none", buttons: 0 });
-    await waitFor(async () => (await tip(browser))?.text === GROUPED_TIP, "tip appears on hover");
+    await waitFor(async () => (await tip(browser))?.text === SINGLE_TIP, "tip appears on hover");
 
     // 2. The regression: scroll bursts from autoscrolling regions must not kill the tip.
     await browser.evaluate(`(() => {
@@ -330,7 +326,7 @@ async function main() {
     })()`);
     await sleep(450);
     const afterBurst = await tip(browser);
-    assert(afterBurst && afterBurst.text === GROUPED_TIP, "tip survives injected scroll bursts");
+    assert(afterBurst && afterBurst.text === SINGLE_TIP, "tip survives injected scroll bursts");
 
     // 3. A real in-place scroll shifts the element but keeps it under the pointer:
     //    the tip must re-anchor to the moved rect (gap 8px above the element).
@@ -356,16 +352,16 @@ async function main() {
     // sleep budget.
     await waitFor(async () => {
       const followed = await tip(browser);
-      if (!followed || followed.text !== GROUPED_TIP) return false;
-      const nameTop = await browser.evaluate(`document.querySelector(".session-name").getBoundingClientRect().top`);
+      if (!followed || followed.text !== SINGLE_TIP) return false;
+      const buttonTop = await browser.evaluate(`document.querySelector("button.session").getBoundingClientRect().top`);
       // The tip floats 8px above the element: its bottom edge tracks rect.top.
-      return Math.abs((followed.top + followed.height + 8) - nameTop) <= 3;
+      return Math.abs((followed.top + followed.height + 8) - buttonTop) <= 3;
     }, "tip re-anchored above the moved element");
     const followed = await tip(browser);
-    assert(followed && followed.text === GROUPED_TIP, "tip survives a real in-place scroll");
-    const nameTop = await browser.evaluate(`document.querySelector(".session-name").getBoundingClientRect().top`);
-    assert(Math.abs((followed.top + followed.height + 8) - nameTop) <= 3,
-      `tip re-anchored above the moved element (tip.bottom=${followed.top + followed.height}, expected=${nameTop - 8})`);
+    assert(followed && followed.text === SINGLE_TIP, "tip survives a real in-place scroll");
+    const buttonTop = await browser.evaluate(`document.querySelector("button.session").getBoundingClientRect().top`);
+    assert(Math.abs((followed.top + followed.height + 8) - buttonTop) <= 3,
+      `tip re-anchored above the moved element (tip.bottom=${followed.top + followed.height}, expected=${buttonTop - 8})`);
 
     // 4. Once the element scrolls away from the resting pointer, the tip hides.
     await browser.evaluate(`(() => { document.querySelector(".session-list").scrollTop += 60; return true; })()`);
@@ -376,7 +372,7 @@ async function main() {
     await sleep(150);
     const recenter = await centerOf(browser, ".session-name");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: recenter.x, y: recenter.y, button: "none", buttons: 0 });
-    await waitFor(async () => (await tip(browser))?.text === GROUPED_TIP, "tip revives on re-entry");
+    await waitFor(async () => (await tip(browser))?.text === SINGLE_TIP, "tip revives on re-entry");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 950, button: "none", buttons: 0 });
     await waitFor(async () => !(await tip(browser)), "tip hides on pointerout");
 
@@ -386,14 +382,14 @@ async function main() {
     //    focus isolates the activation path itself (same event a keyboard user
     //    produces via Tab navigation).
     await browser.evaluate(`document.querySelector(".brand-logo-toggle").focus()`);
-    await waitFor(async () => (await tip(browser))?.text === "Hide session navigation", "tip appears via focusin");
+    await waitFor(async () => (await tip(browser))?.text === "Hide Agent navigation", "tip appears via focusin");
 
     // The portal temporarily borrows the title. A language change while
     // focused must not leave the old text visible or put it back on blur.
     await switchLanguage("zh");
-    await waitFor(async () => (await tip(browser))?.text === "隐藏会话导航", "focused tip follows the new language");
+    await waitFor(async () => (await tip(browser))?.text === "隐藏 Agent 导航", "focused tip follows the new language");
     await browser.evaluate(`document.querySelector(".brand-logo-toggle").blur()`);
-    await waitFor(() => browser.evaluate(`document.querySelector(".brand-logo-toggle").title === "隐藏会话导航"`), "localized title restored on blur");
+    await waitFor(() => browser.evaluate(`document.querySelector(".brand-logo-toggle").title === "隐藏 Agent 导航"`), "localized title restored on blur");
 
     const hover = async (selector, expected) => {
       const point = await centerOf(browser, selector);
@@ -401,40 +397,34 @@ async function main() {
       await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point, button: "none", buttons: 0 });
       await waitFor(async () => expected.test((await tip(browser))?.text ?? ""), `localized tip for ${selector}`);
     };
-    await hover(".new-session-group", /新建会话分组/);
-    // The button stays mounted and focused as it flips. Without moving the
-    // pointer, the tooltip must name the next action, not the one just taken.
-    const view = ".session-view-switch";
-    await hover(view, /切换到时序视图.*45/);
-    const point = await centerOf(browser, view);
+    await hover(".new-session-group", /新建 Agent/);
+    // The split button is now the persistent keyboard-operated menu in Recent.
+    // Its focused title must track a locale switch without pointer movement.
+    const arrow = ".session-create-actions .split-button-arrow";
+    await hover(arrow, /更多操作/);
+    const point = await centerOf(browser, arrow);
     for (const type of ["mousePressed", "mouseReleased"]) {
       await browser.call("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
     }
-    await waitFor(async () => (await tip(browser))?.text === "切换到分组视图", "tip follows the switch under a stationary pointer");
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.split-button-menu')`), "new agent/team menu");
     await switchLanguage("en");
-    await waitFor(async () => (await tip(browser))?.text === "Switch to grouped view", "localized next view");
-    assert(await browser.evaluate(`document.activeElement.matches('${view}') && document.activeElement.ariaLabel.includes('timeline')`),
-      "switch keeps keyboard focus and names the current view");
-    // The pointer click above starts the icon's rotateY flip (.22s). A running
-    // CSS transition is not cancelled when the media feature later flips, and on
-    // a loaded runner it is still mid-flight here. Let the motion that the
-    // previous setting permitted finish before asserting the reduced one.
-    await waitFor(async () => browser.evaluate(`document.querySelector('${view}').getAnimations({ subtree: true }).length === 0`),
-      "pointer toggle animation settles before emulating reduced motion");
+    await waitFor(async () => (await tip(browser))?.text === "More actions", "localized split button tip");
+    assert(await browser.evaluate(`document.activeElement.matches('${arrow}') && document.activeElement.ariaExpanded === 'true'
+      && document.activeElement.ariaLabel === 'More actions'`), "menu keeps keyboard focus and announces its state");
     await browser.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     for (const type of ["keyDown", "keyUp"]) {
       await browser.call("Input.dispatchKeyEvent", { type, key: " ", code: "Space", windowsVirtualKeyCode: 32 });
     }
-    await waitFor(async () => (await tip(browser))?.text.startsWith("Switch to timeline view"), "keyboard toggles the same control");
+    await waitFor(() => browser.evaluate(`document.activeElement.ariaExpanded === 'false' && !document.querySelector('.split-button-menu')`),
+      "keyboard toggles the same control");
     await browser.evaluate(`new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame)))`);
-    assert(await browser.evaluate(`document.querySelector('${view}').getAnimations({ subtree: true }).length === 0`),
-      "reduced motion changes view without animation");
+    assert(await browser.evaluate(`document.querySelector('${arrow}').getAnimations({ subtree: true }).length === 0`),
+      "reduced motion toggles the menu without animation");
     await browser.call("Emulation.setEmulatedMedia", { features: [] });
     await switchLanguage("zh");
-    await hover(".session-group-new", /未分组.*新建会话/);
-    // Grouped view appends the Session ID line; the exact text is checked above.
-    await hover(".session-name", /^Scroll tip acceptance\nID: session-1$/);
-    await hover(".session-rename-button", /重命名.*Scroll tip acceptance/);
+    await hover(".session-name", /^Scroll tip acceptance\n未加入团队\nID: session-1$/);
+    await hover(".session-copy-id", /^复制 Agent ID$/);
+    await hover(".session-more-button", /^更多操作$/);
     await hover(".mcp-button", /MCP.*已连接/);
     assert(await browser.evaluate(`(() => {
       const button = document.querySelector('.mcp-button');
@@ -444,34 +434,36 @@ async function main() {
     await switchLanguage("en");
     await waitFor(async () => (await tip(browser))?.text.includes("Manage MCP servers"), "hovered MCP tip switches back to English");
 
-    // The timeline hides group headings. The name and the rest of the row
-    // share a tooltip that follows the Host even under a stationary pointer.
+    // A membership change moves the row into a new block. Re-enter it there;
+    // subsequent team renames and locale changes must update a stationary tip.
     await switchLanguage("zh");
-    await browser.evaluate(`document.querySelector('${view}').click()`);
-    await waitFor(() => browser.evaluate(`!!document.querySelector('.session-list[data-view="timeline"] .session-name')`), "timeline visible");
-    const expectGroup = (label) => waitFor(
-      async () => (await tip(browser))?.text === `${SESSION_NAME}\n${label}\nID: session-1`,
-      `timeline session tooltip: ${label}`,
+    const expectTeam = (label, endpoint) => waitFor(
+      async () => (await tip(browser))?.text === `${SESSION_NAME}\n${label}\nID: session-1\n${endpoint}`,
+      `team tooltip: ${label}`,
     );
-    await hover(".session-name", /未分组/);
-    await expectGroup("未分组");
+    await hover(".session-name", /未加入团队/);
     const groups = name => host.publish({ type: "session_groups_updated", groups: [{ id: "g1", name }] });
     groups("Client A");
     host.publish({ type: "session_group_changed", session_id: "session-1", group_id: "g1" });
-    await expectGroup("分组: Client A");
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.session-team-block .session-name')`), "session joined team");
+    await hover(".session-group-new", /Client A.*新建 Agent/);
+    await hover(".session-name", /团队: Client A/);
+    await expectTeam("团队: Client A", "接入点: 未配置");
     groups("项目 Alpha");
-    await expectGroup("分组: 项目 Alpha");
+    await expectTeam("团队: 项目 Alpha", "接入点: 未配置");
     assert(await browser.evaluate(`document.querySelector('.session-list .session-recent-heading')?.textContent === '最近'`),
       "the recent heading is shown in Chinese");
     await switchLanguage("en");
-    await expectGroup("Group: 项目 Alpha");
+    await expectTeam("Team: 项目 Alpha", "Endpoint: Not configured");
     assert(await browser.evaluate(`document.querySelector('.session-list .session-recent-heading')?.textContent === 'Recent'`),
       "the recent heading follows the live language switch");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 950, button: "none", buttons: 0 });
     await browser.evaluate(`document.querySelector('button.session').focus()`);
-    await expectGroup("Group: 项目 Alpha");
+    await expectTeam("Team: 项目 Alpha", "Endpoint: Not configured");
     host.publish({ type: "session_groups_updated", groups: [] });
-    await expectGroup("Unsorted");
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.session-block-single button.session')`), "session left team");
+    await browser.evaluate(`document.querySelector('button.session').focus()`);
+    await waitFor(async () => (await tip(browser))?.text === SINGLE_TIP, "focus now names no team");
 
     assert(pageErrors.length === 0, `unexpected page errors: ${pageErrors.slice(0, 3).join(" | ")}`);
     console.log("PASS global-title-tip-scroll-acceptance: hover tip appears, survives scroll bursts, re-anchors on real scroll, hides when the element scrolls away or the pointer leaves, and reappears on click focus.");

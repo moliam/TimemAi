@@ -234,8 +234,8 @@ it("uses the structured run_bash edit summary in ordinary and stream rows", () =
   expect(styles).toContain('.stream-tool-head > .bash-edit-preview { flex: 1; }');
 });
 
-it("increases readable tool invocation summaries by half a pixel", () => {
-  expect(styles).toContain('.tool-invocation-preview { font-size: 11px !important; line-height: 1.5; }');
+it("keeps readable tool invocation summaries on a whole-pixel line box", () => {
+  expect(styles).toContain('.tool-invocation-preview { font-size: 11px !important; line-height: 17px; }');
   expect(styles).toContain('.bash-edit-preview { font-size: 11.5px !important; }');
   expect(source).toContain('className="stream-tool-command-preview tool-invocation-preview"');
   expect(source).toContain('className="tool-activity-command tool-invocation-preview"');
@@ -330,8 +330,13 @@ it("uses one typography contract for system-level notices", () => {
   expect(activityView).toContain('className="system-notice-title"');
   expect(memo).toContain('system-notice memo-notice');
   expect(memo).toContain('className="system-notice-detail system-notice-long-detail"');
-  expect(compact.match(/system-notice context-compress-notice/g)).toHaveLength(2);
-  const requestedCompact = compact.slice(compact.indexOf('compact_phase === "requested"'), compact.indexOf("const breakdown"));
+  // requested, provider fallback and the breakdown share one contract.
+  expect(compact.match(/system-notice context-compress-notice/g)).toHaveLength(3);
+  const fallbackCompact = compact.slice(compact.indexOf('compact_phase === "provider_fallback"'), compact.indexOf("const breakdown"));
+  expect(fallbackCompact).toContain('className="turn-work-item notice system-notice context-compress-notice"');
+  expect(fallbackCompact).toContain('<strong className="system-notice-title">{t("context.nativeCompactionFallback")}</strong>');
+  expect(fallbackCompact).toContain('<span className="system-notice-detail">{activity.fallback_reason}</span>');
+  const requestedCompact = compact.slice(compact.indexOf('compact_phase === "requested"'), compact.indexOf('compact_phase === "provider_fallback"'));
   expect(requestedCompact).toContain('<strong className="system-notice-title">{t("context.compressing")}</strong>');
   expect(requestedCompact).not.toContain('t("context.dynamic")');
   expect(requestedCompact).not.toContain('className="system-notice-detail"');

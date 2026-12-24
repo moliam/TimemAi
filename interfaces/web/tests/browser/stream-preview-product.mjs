@@ -404,6 +404,82 @@ async function verifyDiagram(browser) {
 
 // Check actual Markdown click -> ticket -> popup. Load that URL in the
 // controlled target as well so geometry and text selection can be inspected.
+const CUSTOM_SYSTEM_MARKER = "Session-specific acceptance marker: {{CURRENT_PROTOCOL_LANG}}";
+
+async function openSystemPrompt(browser) {
+  await waitFor(() => browser.evaluate(`!!document.querySelector('.system-prompt-button:not(:disabled)')`), "system prompt button missing");
+  await browser.evaluate(`document.querySelector('.system-prompt-button').click()`);
+  await waitFor(() => browser.evaluate(`!!document.querySelector('.session-system-prompt[open] textarea:not(:disabled)')`), "system prompt did not load");
+}
+
+async function setSystemPrompt(browser, text) {
+  await browser.evaluate(`(() => {
+    const input = document.querySelector('.session-system-prompt textarea');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, ${JSON.stringify(text)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+}
+
+async function saveSystemPrompt(browser) {
+  await waitFor(() => browser.evaluate(`!!document.querySelector('.session-system-prompt button[type=submit]:not(:disabled)')`), "system prompt save not enabled");
+  await browser.evaluate(`document.querySelector('.session-system-prompt button[type=submit]').click()`);
+  await waitFor(() => browser.evaluate(`document.querySelector('.session-system-prompt [role=status]')?.textContent === 'Saved'`), "Host did not confirm the system prompt save");
+}
+
+async function closeSystemPrompt(browser) {
+  await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await browser.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await waitFor(() => browser.evaluate(`!document.querySelector('.session-system-prompt[open]')`), "Escape did not dismiss the editor");
+}
+
+async function verifySystemPromptEditor(browser) {
+  await openSystemPrompt(browser);
+  assert(await browser.evaluate(`document.querySelector('.session-system-prompt textarea').value === ''`), "new system prompt was not empty");
+  const useLocale = (locale) => browser.evaluate(`(() => {
+    const key = 'timem-web-locale-v1';
+    const oldValue = localStorage.getItem(key);
+    localStorage.setItem(key, ${JSON.stringify(locale)});
+    window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue: ${JSON.stringify(locale)} }));
+  })()`);
+  const placeholderIs = (prefix) => browser.evaluate(`document.querySelector('.session-system-prompt textarea').placeholder.startsWith(${JSON.stringify(prefix)})`);
+  await waitFor(() => placeholderIs("For example: You are an Agent that reviews the xxx code"), "English review example missing");
+  await useLocale("zh");
+  await waitFor(() => placeholderIs("例如：你是一个对 xxx 代码进行 Review 的 Agent"), "Chinese review example missing");
+  await useLocale("en");
+  await waitFor(() => placeholderIs("For example: You are an Agent that reviews the xxx code"), "English review example did not return");
+  await setSystemPrompt(browser, "界".repeat(2731));
+  assert(await browser.evaluate(`document.querySelector('.session-system-prompt textarea').getAttribute('aria-invalid') === 'true' && document.querySelector('.session-system-prompt button[type=submit]').disabled`), "UTF-8 limit is not enforced in the editor");
+  const initialTheme = await browser.evaluate(`document.documentElement.dataset.theme`);
+  await browser.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 680, deviceScaleFactor: 1, mobile: true });
+  const colors = [];
+  for (const theme of ["dark", "light"]) {
+    colors.push(await browser.evaluate(`(() => {
+      document.documentElement.dataset.theme = '${theme}';
+      const dialog = document.querySelector('.session-system-prompt');
+      const bounds = dialog.getBoundingClientRect();
+      return { fits: bounds.left >= 0 && bounds.right <= innerWidth && bounds.bottom <= innerHeight, background: getComputedStyle(dialog).backgroundColor };
+    })()`));
+  }
+  assert(colors.every(theme => theme.fits) && colors[0].background !== colors[1].background, "editor did not fit in both mobile themes");
+  await browser.call("Emulation.clearDeviceMetricsOverride");
+  await browser.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(initialTheme)}`);
+  await setSystemPrompt(browser, CUSTOM_SYSTEM_MARKER);
+  await saveSystemPrompt(browser);
+  await closeSystemPrompt(browser);
+  await browser.call("Page.reload", { ignoreCache: true });
+  await waitFor(() => browser.evaluate(`!!${sessionButton("HTTP streaming acceptance")}`), "system prompt session missing after reload");
+  await browser.evaluate(`${sessionButton("HTTP streaming acceptance")}.click()`);
+  await openSystemPrompt(browser);
+  assert(await browser.evaluate(`document.querySelector('.session-system-prompt textarea').value === ${JSON.stringify(CUSTOM_SYSTEM_MARKER)}`), "Host did not restore the saved text after reload");
+  await closeSystemPrompt(browser);
+  await waitFor(() => browser.evaluate(`!!${sessionButton("Untitled 1")}`), "peer session did not appear");
+  await browser.evaluate(`${sessionButton("Untitled 1")}.click()`);
+  await openSystemPrompt(browser);
+  assert(await browser.evaluate(`document.querySelector('.session-system-prompt textarea').value === ''`), "custom prompt leaked to the peer session");
+  await closeSystemPrompt(browser);
+  await browser.evaluate(`${sessionButton("HTTP streaming acceptance")}.click()`);
+}
+
 async function verifyReader(browser, chatUrl) {
   const clicked = await browser.call("Runtime.evaluate", {
     expression: `document.querySelector('.turn-final-delivery .markdown-local-file-link').click()`,
@@ -501,11 +577,35 @@ async function verifyMarkdown(browser) {
     })()`);
     assert(!info.xss && !info.script && !info.bad, `markdown safety: ${JSON.stringify(info)}`);
     assert(info.table && info.task && info.code && info.source && info.overflow, `markdown layout: ${JSON.stringify(info)}`);
+    const point = await browser.evaluate(`(() => {
+      const view = document.querySelector('main > .viewer');
+      if (!view || view.scrollHeight <= view.clientHeight || view.scrollWidth > view.clientWidth + 1) return null;
+      const r = view.getBoundingClientRect();
+      return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+    })()`);
+    assert(point, `long Markdown must have a vertical scrollport without horizontal overflow (${theme})`);
+    await browser.call("Input.dispatchMouseEvent", {type: "mouseWheel", ...point, deltaX: 0, deltaY: 480});
+    await waitFor(() => browser.evaluate(`document.querySelector('.viewer').scrollTop > 0`), `wheel scroll (${theme})`);
+    await browser.evaluate(`document.querySelector('nav a').focus()`);
+    for (const type of ["keyDown", "keyUp"]) {
+      await browser.call("Input.dispatchKeyEvent", {type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9});
+    }
+    assert(await browser.evaluate(`document.activeElement.matches('main > .viewer')`), `Markdown scrollport is keyboard reachable (${theme})`);
+    for (const type of ["keyDown", "keyUp"]) {
+      await browser.call("Input.dispatchKeyEvent", {type, key: "End", code: "End", windowsVirtualKeyCode: 35});
+    }
+    await waitFor(() => browser.evaluate(`(() => {
+      const view = document.querySelector('.viewer');
+      const last = document.querySelector('.md-body > :last-child');
+      const rect = view.getBoundingClientRect();
+      return last.textContent === 'End of guide' && last.getBoundingClientRect().bottom <= rect.bottom
+        && view.scrollHeight - view.clientHeight - view.scrollTop <= 2 && document.querySelector('nav').getBoundingClientRect().top >= 0;
+    })()`), `keyboard reaches end of guide with controls visible (${theme})`);
     const link = await browser.evaluate(`[...document.querySelectorAll('nav a')].find(a => /View source|查看源码/.test(a.textContent)).href`);
     await browser.call("Page.navigate", {url: link});
     await waitFor(() => browser.evaluate(`!!document.querySelector('.row code')`), "markdown source toggle failed");
   }
-  console.log("PASS actual file link: Markdown renders safely with table, task list, highlighted code, theme and source toggle");
+  console.log("PASS actual file link: long Markdown scrolls by wheel and keyboard, renders safely and switches to source");
 }
 
 async function main() {
@@ -517,6 +617,8 @@ async function main() {
   await writeFile(join(mem, "Cargo.toml"), readFixture);
   const scenario = process.env.STREAM_PREVIEW_SCENARIO ?? "normal";
   const protocol = process.env.STREAM_PREVIEW_PROTOCOL ?? "xml";
+  const promptFixture = scenario === "normal" && protocol === "xml" && process.env.STREAM_UI_MODE !== "false";
+  const origin = `http://127.0.0.1:${process.env.TIMEM_STREAM_TEST_PORT ?? "18987"}`;
   const readerFixture = protocol === "native" && process.env.STREAM_UI_MODE !== "false" && scenario === "normal";
   let svgId, chartId, draftId;
   const diagramFixture = scenario === "diagram" && protocol === "native";
@@ -543,6 +645,8 @@ async function main() {
       "```rust", "fn main() { println!(\"hi\"); }", "```", "",
       "<script>window.__md_xss = true</script>", "",
       "[bad](javascript:alert(1)) [ok](https://example.com)", "",
+      ...Array.from({length: 100}, (_, i) => `Paragraph ${i + 1} of the long guide.\n`),
+      "End of guide",
     ].join("\n"));
   }
   const responses = process.env.STREAM_API_PROTOCOL === "openai-responses";
@@ -697,7 +801,7 @@ async function main() {
   });
   await new Promise(resolve => model.listen(0,"127.0.0.1",resolve));
   const hostBinary = process.env.TIMEM_STREAM_TEST_BINARY || resolve(root,"../../target/debug/timem");
-  const startHost = () => spawn(hostBinary, ["--no-open","--space",mem,"--port","18987",...(diagramFixture ? ["--bash-approval","approve"] : [])], {
+  const startHost = () => spawn(hostBinary, ["--no-open","--space",mem,"--port",new URL(origin).port,...(diagramFixture ? ["--bash-approval","approve"] : [])], {
     ...(diagramFixture ? {cwd:mem} : {}),
     env:{PATH:process.env.PATH,HOME:mem,USERPROFILE:mem,...(readerFixture ? {TIMEM_WORK_INSTRUCTION_HOME:join(mem,"home")} : {}),TIMEM_API_KEY:"dummy",TIMEM_API_PROTOCOL:responses ? "openai-responses" : "openai-compatible",TIMEM_RESPONSE_PROTOCOL:protocol === "native" ? "xml" : protocol,TIMEM_TOOL_CALL_MODE:protocol === "native" ? "native" : "inline",TIMEM_BASE_URL:`http://127.0.0.1:${model.address().port}/v1`,TIMEM_MODEL:"preview-test",TIMEM_WORK_INSTRUCTIONS:"off"}, stdio:["ignore","pipe","pipe"]
   });
@@ -724,8 +828,8 @@ async function main() {
     assert(modelInputs[1].includes("stream readfile acceptance fixture"), "fixture content missing from next model input");
   };
   try {
-    await waitFor(async()=>{try{return (await fetch("http://127.0.0.1:18987/")).ok;}catch{return false;}},"product did not start",30000);
-    socket = new WebSocket("ws://127.0.0.1:18987/ws");
+    await waitFor(async()=>{try{return (await fetch(`${origin}/`)).ok;}catch{return false;}},"product did not start",30000);
+    socket = new WebSocket(`${origin.replace("http:", "ws:")}/ws`);
     let sessionId;
     socket.addEventListener("message",({data})=>{let e=JSON.parse(String(data)); received.push(e); if(e.type==="semantic_event")e=e.event; if(e.type==="session_created")sessionId=e.session.session_id;});
     await new Promise((resolve,reject)=>{socket.addEventListener("open",resolve,{once:true});socket.addEventListener("error",reject,{once:true});});
@@ -735,7 +839,7 @@ async function main() {
     await waitFor(()=>received.some(e=>e.type==="command_ack" && e.command_id==="fixture-endpoint" && e.status==="committed"),"endpoint creation failed");
     socket.send(JSON.stringify({type:"model_endpoint_apply",command_id:"fixture-apply",session_id:sessionId,endpoint_id:"e2e-stream"}));
     await waitFor(()=>received.some(e=>e.type==="command_ack" && e.command_id==="fixture-apply" && e.status==="committed"),"endpoint apply failed");
-    browser = await startBrowser("http://127.0.0.1:18987/");
+    browser = await startBrowser(`${origin}/`);
     // The CDP target may still be on about:blank right after creation, where
     // localStorage access is denied; wait until the app origin is live.
     await waitFor(async () => {
@@ -749,6 +853,7 @@ async function main() {
     await waitFor(()=>browser.evaluate(`!!document.querySelector('textarea[aria-label="Message Timem"]')`),"composer missing");
     await waitFor(() => browser.evaluate(`!!${sessionButton("HTTP streaming acceptance")}`), "session button missing");
     await browser.evaluate(`${sessionButton("HTTP streaming acceptance")}?.click()`);
+    if (promptFixture) await verifySystemPromptEditor(browser);
     if (readerFixture) await setupSkills(browser, mem, waitFor);
     if (diagramFixture) {
       await browser.evaluate(`document.querySelector('.skills-button').click()`);
@@ -781,13 +886,18 @@ async function main() {
     }
     await waitFor(()=>browser.evaluate(`document.querySelector('.response-preview')?.textContent.includes('HTTP early response')`),"real HTTP response preview absent");
     await waitFor(()=>browser.evaluate(`document.querySelector('.response-preview')?.textContent.includes('HTTP early response')`),"real HTTP response preview absent");
+    if (promptFixture) {
+      const body = JSON.parse(modelInputs.find(input => input.includes(CUSTOM_SYSTEM_MARKER)) ?? "{}");
+      const system = body.messages?.find(message => message.role === "system")?.content;
+      assert(typeof system === "string" && system.endsWith(CUSTOM_SYSTEM_MARKER), "outgoing System block omitted the literal prompt suffix");
+    }
     assert(requests===1,"response finished before browser observed preview");
     if (scenario === "interaction") {
       appendStreaming("\n\n" + Array.from({length:180}, (_,i) => `Paragraph ${i} streaming text.`).join("\n\n"));
       // streamReveal renders at a fixed pace; on throttled runners
       // 180 paragraphs can exceed 60s, so give the reveal a wider window.
       await waitFor(() => browser.evaluate(`document.querySelector('.response-preview')?.textContent.includes('Paragraph 179')`), "long streamed response missing", 300000);
-      await browser.call("Browser.grantPermissions", {origin:"http://127.0.0.1:18987", permissions:["clipboardReadWrite", "clipboardSanitizedWrite"]});
+      await browser.call("Browser.grantPermissions", {origin:origin, permissions:["clipboardReadWrite", "clipboardSanitizedWrite"]});
       await browser.evaluate(`(() => { const node=document.querySelector('.response-preview .markdown-body p');const r=document.createRange();r.selectNodeContents(node);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(r); })()`);
       await browser.call("Input.dispatchKeyEvent", {type:"keyDown",key:"c",code:"KeyC",modifiers:4,commands:["copy"]});
       await browser.call("Input.dispatchKeyEvent", {type:"keyUp",key:"c",code:"KeyC",modifiers:4});
@@ -855,7 +965,7 @@ async function main() {
       await waitFor(reason, "render failure reason missing from the tool row");
       await waitFor(() => !!releaseFinal, "valid draft did not complete");
       assert(await browser.evaluate(`!document.querySelector('.published-artifact, .svg-diagram') && document.querySelectorAll('.turn-stream-tools .mermaid-diagram').length === 1`), "draft rendered before publish");
-      const api = (id, session = sessionId) => `http://127.0.0.1:18987/api/artifact?session_id=${session}&id=${id}`;
+      const api = (id, session = sessionId) => `${origin}/api/artifact?session_id=${session}&id=${id}`;
       assert((await fetch(api(svgId))).status === 404, "draft accessible before publication");
       releaseFinal();
       await waitFor(() => !!releaseAnswer, "publication sequence did not finish");
@@ -964,7 +1074,7 @@ async function main() {
       assert(await waitForProcessExit(child, 5000), "fixture Host did not stop");
       child = launch();
       await waitFor(async () => {
-        try { return (await fetch(`http://127.0.0.1:18987/api/artifact?session_id=${sessionId}&id=${svgId}`)).ok; }
+        try { return (await fetch(`${origin}/api/artifact?session_id=${sessionId}&id=${svgId}`)).ok; }
         catch { return false; }
       }, "published artifact not available after a cold restart", 30000);
     }
@@ -988,6 +1098,15 @@ async function main() {
       await browser.evaluate(`${head}.click()`);
       await waitFor(() => browser.evaluate(`!!document.querySelector('.turn-diagrams-list > figure:first-child .mermaid-diagram')`), "earliest direct Mermaid missing from the gallery");
       await waitFor(() => browser.evaluate(`Array.from(document.querySelectorAll('.turn-diagrams-summary .published-artifact'),n=>n.dataset.artifactId).join(',') === '${svgId},${chartId}'`),"published IDs not restored in order");
+    }
+    if (promptFixture) {
+      await openSystemPrompt(browser);
+      await setSystemPrompt(browser, "");
+      await saveSystemPrompt(browser);
+      await closeSystemPrompt(browser);
+      await openSystemPrompt(browser);
+      assert(await browser.evaluate(`document.querySelector('.session-system-prompt textarea').value === ''`), "Host did not clear the custom prompt");
+      await closeSystemPrompt(browser);
     }
     const chatUrl = await browser.evaluate(`location.href`);
     if (readerFixture) {

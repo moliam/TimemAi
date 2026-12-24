@@ -116,7 +116,7 @@ describe("link affordance styling", () => {
 
   it("turns address labels into a clickable chip", () => {
     const body = ruleBody(".markdown-body a.markdown-address-link");
-    expect(body).toContain("padding: .1em .42em;");
+    expect(body).toContain("padding: 1px 6px;");
     expect(body).toContain("border: 1px solid var(--link-chip-border);");
     expect(body).toContain("border-radius: 6px;");
     expect(body).toContain("background-color: var(--link-chip-bg);");

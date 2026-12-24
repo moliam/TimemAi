@@ -240,7 +240,7 @@ async function main() {
     await waitFor(async () => !(await browser.evaluate(`!!(${teamBlock("Renamed")})`)), "the empty team disappears after the confirmed delete");
     // A non-empty team cannot be deleted: the button is disabled with the reason.
     assert(await browser.evaluate(`(${teamBlock("E2E Team")}).querySelector('.session-group-actions button[aria-label^="Delete"]').disabled`), "non-empty team delete is disabled");
-    assert((await browser.evaluate(`(${teamBlock("E2E Team")}).querySelector('.session-group-actions button[aria-label^="Delete"]').title`)).includes("Move every session out"), "disabled delete explains why");
+    assert((await browser.evaluate(`(${teamBlock("E2E Team")}).querySelector('.session-group-actions button[aria-label^="Delete"]').title`)).includes("Move every Agent out"), "disabled delete explains why");
     // Delete mode disables every creation/team control and hides the guide.
     await browser.evaluate(`document.querySelector('.session-delete-manage').click()`);
     await waitFor(() => exists(".session-management-actions.deleting"), "delete mode");
@@ -270,18 +270,132 @@ async function main() {
     const lightCount = await browser.evaluate(`(() => { const c = document.querySelector('.session-team-block .session-group-count'); return { bg: getComputedStyle(c).backgroundColor, color: getComputedStyle(c).color }; })()`);
     assert(lightCount.bg !== "rgba(0, 0, 0, 0)" && lightCount.bg !== lightCount.color, `light count contrast: ${JSON.stringify(lightCount)}`);
     await browser.evaluate(`document.documentElement.dataset.theme = 'dark'`);
+    // Check compact hit targets and probe the SVG against actual icon centers,
+    // without tying its geometry to a viewBox or a particular row height.
+    async function checkBranches(team, expanded) {
+      const geometry = await browser.evaluate(`(() => {
+        const team = ${teamBlock(team)};
+        const badge = team.querySelector('.session-group-icon').getBoundingClientRect();
+        const count = team.querySelector('.session-group-count').getBoundingClientRect();
+        const path = team.querySelector('.session-team-branches path');
+        const box = path.getBoundingClientRect();
+        const inverse = path.getScreenCTM().inverse();
+        const point = path.ownerSVGElement.createSVGPoint();
+        const onStroke = (x, y) => {
+          point.x = x;
+          point.y = y;
+          return path.isPointInStroke(point.matrixTransform(inverse));
+        };
+        const rows = [...team.querySelectorAll('.session-row, .session-team-more')];
+        const targets = rows.map(row => row.querySelector('.session-member-icon, .session-team-more > svg').getBoundingClientRect());
+        const hitHeights = rows.map(row => (row.querySelector('.session') ?? row).getBoundingClientRect().height);
+        const rects = rows.map(row => row.getBoundingClientRect());
+        const gaps = rects.slice(1).map((rect, i) => rect.top - rects[i].bottom);
+        const fold = team.querySelector('.session-team-more');
+        const spine = badge.left + badge.width / 2;
+        let continuous = true;
+        for (let y = box.top + 1; y < rows.at(-1).getBoundingClientRect().top; y++) {
+          if (!onStroke(spine, y)) continuous = false;
+        }
+        return {
+          anchored: Math.abs(box.left - spine) < 1 && box.top > badge.bottom,
+          badgeHeight: badge.height,
+          countHeight: count.height,
+          continuous,
+          connected: targets.every(r => r.left > box.right && onStroke(box.right - 1, r.top + r.height / 2)),
+          aligned: targets.every(r => Math.abs(r.left + r.width / 2 - targets[0].left - targets[0].width / 2) < 1),
+          tail: Math.abs(box.bottom - targets.at(-1).top - targets.at(-1).height / 2) < 1,
+          expanded: fold?.getAttribute('aria-expanded') ?? null,
+          hitHeights,
+          gaps,
+          fits: !fold || fold.scrollWidth <= fold.clientWidth,
+        };
+      })()`);
+      // Header decorations sit below the interactive row scale. A narrow,
+      // hovered heading can hide the count, so only measure it when shown.
+      assert(geometry.badgeHeight > 0 && geometry.badgeHeight <= 20
+        && geometry.countHeight < geometry.badgeHeight,
+        `compact team header (${team}): ${geometry.badgeHeight}px badge, ${geometry.countHeight}px count`);
+      // Keep the controls at least 24 CSS px tall without returning to the
+      // roomier 28 px rows. Both the member button and fold button count.
+      assert(geometry.hitHeights.every(height => height >= 24 && height < 28),
+        `compact team targets (${team}): ${JSON.stringify(geometry.hitHeights)}`);
+      assert(geometry.gaps.every(gap => gap >= 1 && gap <= 3),
+        `visible separation between team rows (${team}): ${JSON.stringify(geometry.gaps)}`);
+      assert(geometry.anchored && geometry.continuous && geometry.connected && geometry.aligned && geometry.tail
+        && geometry.fits && geometry.expanded === expanded, `team branches (${team}): ${JSON.stringify(geometry)}`);
+    }
+    await checkBranches("E2E Team", null);
     // Preview fold: 4 members show 3 + "1 more"; expanding shows all and folds back.
     const moreTeam = client.inbox.filter((e) => e.type === "session_groups_updated").at(-1).groups.find((g) => g.name === "Second");
     const createdIds = [];
     for (const name of ["Dave", "Erin", "Frank"]) { const before = client.inbox.filter((e) => e.type === "session_created").length; send(client.ws, { type: "session_create", command_id: `c-${name}`, display_name: name, workspace_dir: mem, group_id: moreTeam.id, model_endpoint_id: "e2e" }); await waitFor(() => client.inbox.filter((e) => e.type === "session_created").length > before, `${name} created`, 20000); createdIds.push(client.inbox.filter((e) => e.type === "session_created").at(-1).session.session_id); }
-    await waitFor(async () => (await browser.evaluate(`(${teamBlock("Second")}).querySelectorAll('[data-session-id]').length`)) === 3, "Second previews 3 rows");
+    // Three visible rows are also valid *before* the fourth event reaches
+    // Chrome. Wait for the projected total and preview in the same paint.
+    await waitFor(() => browser.evaluate(`(() => {
+      const team = ${teamBlock("Second")};
+      return team.querySelector('.session-group-count').textContent === '4'
+        && team.querySelectorAll('[data-session-id]').length === 3;
+    })()`), "Second previews 3 of 4 rows");
     const foldLabel = await browser.evaluate(`(${teamBlock("Second")}).querySelector('.session-team-more')?.textContent`);
     assert(foldLabel === "1 more", `fold label: ${JSON.stringify(foldLabel)} count=${await browser.evaluate(`(${teamBlock("Second")}).querySelector('.session-group-count')?.textContent`)}`);
+    await checkBranches("Second", "false");
+    await browser.call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1.25, mobile: false });
+    await browser.evaluate(`document.documentElement.dataset.theme = 'light'`);
     await browser.evaluate(`(${teamBlock("Second")}).querySelector('.session-team-more').click()`);
     await waitFor(async () => (await browser.evaluate(`(${teamBlock("Second")}).querySelectorAll('[data-session-id]').length`)) === 4, "expanded shows all 4");
-    assert(await browser.evaluate(`(${teamBlock("Second")}).querySelector('.session-team-more').textContent.startsWith('Show only')`), "fold-back label");
+    assert(await browser.evaluate(`(${teamBlock("Second")}).querySelector('.session-team-more').textContent.startsWith('Latest')`), "fold-back label");
+    // The screenshot case: a hovered member directly above the active one.
+    const secondMembers = `[data-team-id="${moreTeam.id}"] .session-row`;
+    const activeMemberId = await browser.evaluate(`(() => {
+      const row = document.querySelectorAll(${JSON.stringify(secondMembers)})[1];
+      row.scrollIntoView({ block: 'nearest' });
+      return row.dataset.sessionId;
+    })()`);
+    await browser.click(`[data-session-id="${activeMemberId}"] .session`);
+    await waitFor(() => exists(`[data-session-id="${activeMemberId}"].active`), "second member selected");
+    const hoverPoint = await browser.evaluate(`(() => {
+      const row = document.querySelector(${JSON.stringify(secondMembers)}).getBoundingClientRect();
+      return { x: row.left + row.width / 4, y: row.top + row.height / 2 };
+    })()`);
+    await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...hoverPoint });
+    assert(await browser.evaluate(`(() => {
+      const [hovered, selected] = document.querySelectorAll(${JSON.stringify(secondMembers)});
+      return hovered.matches(':hover:not(.active)') && selected.matches('.active:not(:hover)');
+    })()`), "adjacent member is hovered independently of the selected member");
+    await checkBranches("Second", "true");
+    // Whole-team disclosure is independent of the existing preview toggle.
+    const heading = `[data-team-id="${moreTeam.id}"] button.session-group-toggle`;
+    const headingState = (expanded, expectedRows) => browser.evaluate(`(() => {
+      const button = document.querySelector(${JSON.stringify(heading)});
+      const list = document.getElementById(button.getAttribute('aria-controls'));
+      return button.getAttribute('aria-expanded') === '${expanded}'
+        && list.hidden === ${!expanded}
+        && (getComputedStyle(list).display !== 'none') === ${expanded}
+        && list.querySelectorAll('[data-session-id]').length === ${expectedRows}
+        && button.querySelector('.session-group-count').textContent === '4';
+    })()`);
+    await browser.evaluate(`document.querySelector(${JSON.stringify(heading)}).focus()`);
+    await key(" ", "Space", 32, " ");
+    await waitFor(() => headingState(false, 0), "Space collapses the entire team");
+    assert(await browser.evaluate(`(() => {
+      const button = document.querySelector(${JSON.stringify(heading)});
+      const block = button.closest('.session-team-block');
+      return document.activeElement === button && block.dataset.activeMember === 'true'
+        && !block.querySelector('.session-team-branches, .session-team-more');
+    })()`), "collapsed heading keeps focus and active-member marker, with no tree or preview button");
+    await key("Enter", "Enter", 13, "\r");
+    await waitFor(() => headingState(true, 4), "Enter restores the full member list");
+    assert(await exists(`[data-session-id="${activeMemberId}"].active`), "whole-team disclosure leaves the selected Agent unchanged");
     await browser.evaluate(`(${teamBlock("Second")}).querySelector('.session-team-more').click()`);
     await waitFor(async () => (await browser.evaluate(`(${teamBlock("Second")}).querySelectorAll('[data-session-id]').length`)) === 3, "folded back to 3");
+    await browser.click(heading);
+    await waitFor(() => headingState(false, 0), "click collapses from member preview");
+    await browser.click(heading);
+    await waitFor(() => headingState(true, 3), "click restores the three-member preview");
+    await checkBranches("Second", "false");
+    await browser.call("Emulation.clearDeviceMetricsOverride");
+    await browser.evaluate(`document.documentElement.dataset.theme = 'dark'`);
     // Block order is the flat recent order of each team's most active member
     // (activity windows are 45 minutes wide, so a real-time run cannot cross
     // one; the window rule itself is covered by session_navigation.test.ts).

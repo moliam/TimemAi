@@ -151,14 +151,17 @@ function useSkillCatalog({ listener, send }: SkillTransport, open: boolean, sess
     back: () => { setDetail(undefined); setError(undefined); } };
 }
 
-function DirectoryGroup({ root, enabledNames, request, busy, filter, defaults }: {
+function DirectoryGroup({ root, enabledNames, request, busy, filter, defaults, onlyEnabled }: {
   root: SkillDirectory; enabledNames: Set<string>; request: (action: SkillAction) => void;
-  busy: boolean; filter: string; defaults: boolean;
+  busy: boolean; filter: string; defaults: boolean; onlyEnabled: boolean;
 }) {
   const t = useT();
   const [expanded, setExpanded] = useState(true);
-  const items = root.entries.filter(e => !filter || `${e.name} ${e.description}`.toLowerCase().includes(filter));
-  if (filter && !items.length) return null;
+  // "Enabled only" narrows the rows; the directory header (with its path)
+  // stays so the user still sees where each enabled skill comes from.
+  const visible = onlyEnabled ? root.entries.filter(e => e.enabled) : root.entries;
+  const items = visible.filter(e => !filter || `${e.name} ${e.description}`.toLowerCase().includes(filter));
+  if ((filter || onlyEnabled) && !items.length) return null;
   const toggle = (entry: SkillEntry) => {
     if (!entry.enabled && enabledNames.has(entry.name) && !window.confirm(t("skills.switchConfirm", { name: entry.name }))) return;
     request({ op: "toggle", id: entry.id, enabled: !entry.enabled });
@@ -289,12 +292,19 @@ function SkillPanel(props: { state: ReturnType<typeof useSkillCatalog>; onClose:
   </dialog>, document.body);
 }
 
+type SkillScope = "all" | "enabled";
+
 function SkillList({ state, defaults = false }: { state: ReturnType<typeof useSkillCatalog>; defaults?: boolean }) {
   const t = useT();
   const [filter, setFilter] = useState("");
+  const [scope, setScope] = useState<SkillScope>("all");
   const { catalog, busy, request } = state;
+  // "All" matches every row; "enabled" only the enabled ones. The search box
+  // applies inside the chosen scope.
   const entries = catalog?.directories.flatMap(group => group.entries) ?? [];
+  const scoped = scope === "enabled" ? entries.filter(e => e.enabled) : entries;
   const query = filter.toLowerCase().trim();
+  const matchesQuery = (item: SkillEntry) => `${item.name} ${item.description}`.toLowerCase().includes(query);
   return <>
     <div className="skill-tools">
       <label className="skill-search"><Search size={15} aria-hidden="true" />
@@ -302,7 +312,14 @@ function SkillList({ state, defaults = false }: { state: ReturnType<typeof useSk
       </label>
       {defaults ? <button type="button" className="skill-icon" disabled={busy} onClick={() => request({ op: "scan" })}>
         <RefreshCw size={15} />{t("skills.scan")}
-      </button> : <span aria-live="polite">{busy ? t("common.loading") : catalog && t("skills.count", { count: catalog.enabledNames.size })}</span>}
+      </button> : null}
+      <fieldset className="skill-scope" onChange={e => setScope((e.target as unknown as HTMLInputElement).value === "enabled" ? "enabled" : "all")}>
+        <legend className="sr-only">{t("skills.scopeLegend")}</legend>
+        {(["all", "enabled"] as const).map(value => <label key={value} className="skill-scope-option">
+          <input type="radio" name={defaults ? "skill-scope-defaults" : "skill-scope-session"} value={value} checked={scope === value} />
+          <span>{t(value === "all" ? "skills.scopeAll" : "skills.scopeEnabled", { count: value === "enabled" ? catalog?.enabledNames.size ?? 0 : 0 })}</span>
+        </label>)}
+      </fieldset>
     </div>
     <div className="skill-scroll" aria-busy={busy}>
       {defaults && busy && !catalog && <p role="status">{t("common.loading")}</p>}
@@ -314,8 +331,9 @@ function SkillList({ state, defaults = false }: { state: ReturnType<typeof useSk
           <button type="button" disabled={busy} onClick={() => request({ op: "forget", name })}>{t("skills.forget")}</button></div>)}
       </details>}
       {catalog?.directories.length === 0 && <p>{t(defaults ? "skills.defaultsEmpty" : "skills.empty")}</p>}
-      {catalog && query && !entries.some(item => `${item.name} ${item.description}`.toLowerCase().includes(query)) && <p>{t("skills.noMatches")}</p>}
-      {catalog?.directories.map(root => <DirectoryGroup defaults={defaults} key={root.path} root={root} enabledNames={catalog.enabledNames} filter={query} request={request} busy={busy} />)}
+      {catalog && query && !scoped.some(matchesQuery) && <p>{t("skills.noMatches")}</p>}
+      {catalog && !query && scope === "enabled" && !scoped.length && <p>{t("skills.noEnabled")}</p>}
+      {catalog?.directories.map(root => <DirectoryGroup defaults={defaults} key={root.path} root={root} enabledNames={catalog.enabledNames} filter={query} request={request} busy={busy} onlyEnabled={scope === "enabled"} />)}
     </div>
   </>;
 }

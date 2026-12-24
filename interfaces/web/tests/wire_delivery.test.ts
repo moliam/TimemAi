@@ -57,6 +57,7 @@ describe("production wire delivery contract", () => {
     { type: "favorite_capacity_reached", capacity: { used_bytes: 268435456, limit_bytes: 268435456, used_percent: 100 } },
     { type: "favorite_capacity_updated", capacity: { used_bytes: 0, limit_bytes: null, used_percent: null } },
     { type: "favorite_deleted", favorite_id: "favorite-a" },
+    { type: "session_system_prompt_result", session_id: "session-a", request_id: "r", text: "custom text" },
     { type: "session_api_key_revealed", session_id: "session-a", api_key: "secret" },
     { type: "default_skill_result", request_id: "r", result: { kind: "changed" } },
     { type: "skill_result", request_id: "r", session_id: "s", result: { kind: "content", path: "SKILL.md", text: "preview" } },

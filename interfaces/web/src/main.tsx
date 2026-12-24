@@ -1,3 +1,4 @@
+import { SessionSystemPromptButton, type PromptReply } from "./session_system_prompt";
 import { ArtifactScope, PublishedArtifact } from "./published_artifact";
 import { confirmedDrawings, ConfirmedDiagrams, probeDiagram, renderProbe, SVG_REVIEW, SVG_RESULT, type DiagramReply } from "./svg_diagram";
 import { useThrottledValue } from "./use_throttled_value";
@@ -8,7 +9,7 @@ import { ToolBanner, ToolBannerDetails } from "./tool_banner";
 import { EMPTY_TURN_EDITS_SUMMARY, FileEditsChip, FileEditsPanel, TurnEditsSummaryBox, turnFileChangesSummary } from "./file_edits_view";
 import { insideMergeableStreamRow, useSelectionGestureGuard } from "./selection_gesture";
 import { EndpointSharePanel, type ShareTransport, type ShareResult } from "./endpoint_share";
-import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, type ProviderSpec } from "./model_endpoints";
+import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, parseEndpointWire, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, nativeCompactionSupported, toggleEndpointNativeCompaction, type ProviderSpec } from "./model_endpoints";
 import { persistComposerDraftTexts, readComposerDraftTexts } from "./composer_drafts";
 import { SESSION_CREATE_CONFIRM_TIMEOUT_MS, sessionCreateFailure, sessionCreateUnconfirmed } from "./session_create_guard";
 import { createComposerWriteThrough, type ComposerWriteThrough } from "./composer_input";
@@ -72,9 +73,9 @@ import {
   CornerUpLeft,
   Cpu,
   Database,
+  Ellipsis,
   Eye,
   EyeOff,
-  Folder,
   FolderOpen,
   Gauge,
   Infinity as InfinityIcon,
@@ -244,6 +245,9 @@ import {
   decisionKey,
   decisionsFromSessions,
   resolveDiagramReview,
+  resolveEndpointDecision,
+  ENDPOINT_DECISION_REQUEST,
+  ENDPOINT_DECISION_RESOLVED,
   draftForSession,
   enqueueDecision,
   finishSessionDraftSubmission,
@@ -272,7 +276,6 @@ import {
   sessionRenameDecision,
   sessionTurnKey,
   sessionVisuallyWorking,
-  sessionWorkerTreeRows,
   setSessionDraft,
   streamProcessOutlineSections,
   StreamProcessOutlineSection,
@@ -402,6 +405,7 @@ import { FileLinkProvider } from "./file_links";
 import { BrowserPerformanceTrace } from "./performance_trace";
 import { createFrameTask, FrameTask } from "./frame_task";
 import { useSessionTimelineBlocks } from "./session_navigation";
+import { TeamBranches } from "./team_branches";
 import { reconcileSessionTimelineCache } from "./session_timeline_cache";
 import { observeTimelineContent, requestTimelineNavigationWork } from "./timeline_navigation_work";
 import { selectedUserMessageText, useTimedClipboardCopy } from "./clipboard_copy";
@@ -715,16 +719,24 @@ function TimemApp() {
     groups: [],
   });
   const [sessionGroups, setSessionGroups] = useState<SessionGroup[]>([]);
-  // Which Session's "move to team" menu is open. Pure UI state: the move
-  // itself is a command and membership comes back from the Host.
-  const [teamMenuSessionId, setTeamMenuSessionId] = useState<string | null>(
-    null,
-  );
+  // One open row disclosure; membership still comes only from the Host.
+  const [sessionMenu, setSessionMenu] = useState<{ id: string; page: "actions" | "teams" } | null>(null);
   // Teams preview their newest members and fold the rest; the ids here are
   // fully expanded. Pure UI state, never persisted.
   const [expandedTeamIds, setExpandedTeamIds] = useState<Set<string>>(
     () => new Set(),
   );
+  // Whole-team disclosure is independent of the member preview.
+  const [collapsedTeamIds, setCollapsedTeamIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  useEffect(() => {
+    setCollapsedTeamIds((current) => {
+      if (current.size === 0) return current;
+      const next = new Set(sessionGroups.filter(({ id }) => current.has(id)).map(({ id }) => id));
+      return next.size === current.size ? current : next;
+    });
+  }, [sessionGroups]);
   // The team just created; the sidebar offers to create its first Agent.
   const [firstAgentTeam, setFirstAgentTeam] = useState<SessionGroup | null>(
     null,
@@ -875,6 +887,7 @@ function TimemApp() {
   memorySettingsOpenRef.current =
     showAppearance && settingsSection === "memory";
   const [skillBaseline, setSkillBaseline] = useState(0);
+  const systemPromptReply = useRef<((reply: PromptReply) => boolean) | null>(null);
   const skillListener = useRef<SkillListener | null>(null);
   const defaultSkillListener = useRef<SkillListener | null>(null);
   const [showMcp, setShowMcp] = useState(false);
@@ -893,9 +906,6 @@ function TimemApp() {
   const [deleteMessageCandidate, setDeleteMessageCandidate] =
     useState<ChatMessageDeleteCandidate | null>(null);
   const [renamingSessionId, setRenamingSessionId] = useState("");
-  const [expandedSessionIds, setExpandedSessionIds] = useState<Set<string>>(
-    () => new Set(),
-  );
   const [unreadCompletedSessionIds, setUnreadCompletedSessionIds] = useState<
     Set<string>
   >(() => new Set());
@@ -995,6 +1005,17 @@ function TimemApp() {
   const sessionCreateTimerRef = useRef<number | undefined>(undefined);
   const pendingAttachmentRemoveIdsRef = useRef<Set<string>>(new Set());
   const pendingDecisionKeysRef = useRef<Set<string>>(new Set());
+  // A replied decision stays disabled until the Host removes it; drop the
+  // pending mark as soon as that decision is gone so nothing can stick.
+  useEffect(() => {
+    const live = new Set(decisions.map((decision) => decisionKey(decision)));
+    const stale = [...pendingDecisionKeys].filter((key) => !live.has(key));
+    if (stale.length === 0) return;
+    for (const key of stale) pendingDecisionKeysRef.current.delete(key);
+    setPendingDecisionKeys((current) =>
+      new Set([...current].filter((key) => live.has(key))),
+    );
+  }, [decisions, pendingDecisionKeys]);
   const pendingRenameSessionIdsRef = useRef<Set<string>>(new Set());
   const pendingDeleteSessionIdsRef = useRef<Set<string>>(new Set());
   const pendingDeleteMessageKeysRef = useRef<Set<string>>(new Set());
@@ -2117,7 +2138,7 @@ function TimemApp() {
 
   const moveSessionToTeam = useCallback(
     (sessionId: string, groupId: string | null) => {
-      setTeamMenuSessionId(null);
+      setSessionMenu(null);
       sendCommand({
         type: "session_group_move",
         session_id: sessionId,
@@ -2128,6 +2149,7 @@ function TimemApp() {
   );
 
   const beginRename = useCallback((session: Session) => {
+    setSessionMenu(null);
     setRenamingSessionId(session.session_id);
     setRenameDraft(session.display_name);
   }, []);
@@ -2161,8 +2183,8 @@ function TimemApp() {
           setRenamingSessionId("");
           setRenameDraft("");
           reportUiError(
-            "Rename session failed",
-            "Reconnect to Timem Web before renaming this session.",
+            "Rename Agent failed",
+            "Reconnect to Timem Web before renaming this Agent.",
             sessionId,
           );
           return;
@@ -2200,7 +2222,6 @@ function TimemApp() {
     setServer(snapshot.server);
     applyBetaDebugDefault(snapshot.server.debug_mode);
     performanceTraceRef.current.setEnabled(snapshot.server.performance_trace);
-    if (!snapshot.server.debug_mode) setExpandedSessionIds(new Set());
     const authoritativeRoleLibrary = snapshot.role_library ?? {
       roles: snapshot.sessions[0]?.roles ?? [],
       groups: [],
@@ -2354,12 +2375,25 @@ function TimemApp() {
         );
         return;
       }
+      if (event.type === "session_system_prompt_result") {
+        if (!fromSemantic) {
+          sentCommandsRef.current.delete(event.request_id);
+          systemPromptReply.current?.(event);
+        }
+        return;
+      }
       if (event.type === "command_ack") {
         if (event.status === "accepted") {
           const pending = sentCommandsRef.current.get(event.command_id);
           if (pending?.type === "default_skills" && pending.action.op === "apply_all") {
             defaultSkillListener.current?.(event);
           }
+          return;
+        }
+        if (event.status === "rejected" && systemPromptReply.current?.({
+          request_id: event.command_id, error: event.error ?? "session_system_prompt_failed",
+        })) {
+          sentCommandsRef.current.delete(event.command_id);
           return;
         }
         if (event.status === "rejected" && finishEndpointShare(
@@ -2555,7 +2589,7 @@ function TimemApp() {
             reportUiError(
               "API key update rejected",
               event.error ||
-                "The runtime rejected this Session credential. Check the value and try again.",
+                "The runtime rejected this Agent credential. Check the value and try again.",
               sessionId,
             );
           } else if (isModelSubmissionCommand(completed)) {
@@ -2710,6 +2744,12 @@ function TimemApp() {
           // the whole team so the new row is never hidden behind "more".
           if (event.session.group_id) {
             const createdGroupId = event.session.group_id;
+            setCollapsedTeamIds((current) => {
+              if (!current.has(createdGroupId)) return current;
+              const next = new Set(current);
+              next.delete(createdGroupId);
+              return next;
+            });
             setExpandedTeamIds((current) =>
               current.has(createdGroupId) ? current : new Set(current).add(createdGroupId),
             );
@@ -2854,11 +2894,6 @@ function TimemApp() {
           current?.session_id === event.session_id ? null : current,
         );
         toolCountBySessionRef.current.delete(event.session_id);
-        setExpandedSessionIds((current) => {
-          const next = new Set(current);
-          next.delete(event.session_id);
-          return next;
-        });
         setDecisions((current) =>
           current.filter(
             (decision) => decision.event.session_id !== event.session_id,
@@ -3102,7 +3137,7 @@ function TimemApp() {
           id: clientId(),
           sessionId: event.session_id,
           tone: "notice",
-          title: "Session setting updated",
+          title: "Agent setting updated",
           detail: `${runtimeOptionLabel(event.key)}: ${event.value}`,
           createdAt: Date.now(),
         };
@@ -3623,6 +3658,18 @@ function TimemApp() {
           event.session_id,
         );
         setPendingToolgenRequests(new Set(pendingToolgenRequestsRef.current));
+        // Decisions only live while their turn is working (the same rule
+        // decisionsFromSessions applies to snapshots); drop them when the turn
+        // ends so a replied card cannot linger in a perpetual pending state.
+        setDecisions((current) =>
+          current.filter(
+            (decision) =>
+              decision.event.session_id !== event.session_id ||
+              (event.turn_id != null &&
+                decision.turnId !== undefined &&
+                decision.turnId !== event.turn_id),
+          ),
+        );
         cancellingSessionIds.current.delete(event.session_id);
         setStopClickLockedSessionIds((current) => {
           const next = new Set(current);
@@ -3684,6 +3731,7 @@ function TimemApp() {
         return next;
       });
       if (topic.topic.name === SVG_RESULT) setDecisions(current => resolveDiagramReview(current, topic));
+      if (topic.topic.name === ENDPOINT_DECISION_RESOLVED) setDecisions(current => resolveEndpointDecision(current, topic));
       // Automatic render probe for a preview Core accepted statically: paint the
       // exact source offscreen and answer once. No dialog, no user decision.
       const probe = renderProbe(topic, event.turn_id);
@@ -4305,7 +4353,7 @@ function TimemApp() {
     : "Connection lost";
   const runtimeDisconnectedDetail = runtimeUnavailable
     ? "Restart timem and reopen the authenticated URL to continue."
-    : "Reconnecting to Timem runtime… sending and session changes are paused until it reconnects.";
+    : "Reconnecting to Timem runtime… sending and Agent changes are paused until it reconnects.";
   const showRuntimeUnavailableDialog =
     runtimeUnavailable && !runtimeUnavailableDialogDismissed;
   useEffect(() => {
@@ -4412,6 +4460,13 @@ function TimemApp() {
   const headerDefaultEffort =
     endpointCatalogModel(headerModelEndpoint, server?.model_catalog ?? [])
       ?.default_effort ?? "";
+  // Per-endpoint switch; absent means on (default). Read from the Host's
+  // runtime profile only (never a local shadow), so a model-stored level and
+  // a user toggle land in the same place.
+  const headerReasoningAutoAdjust =
+    activeSession?.runtime_profile?.endpoint_reasoning_auto_adjust?.[
+      headerActiveEndpointId ?? ""
+    ] !== false;
   const headerContextUsage = activeSession
     ? sessionContextUsage(activeSession)
     : undefined;
@@ -4504,6 +4559,7 @@ function TimemApp() {
       const key = decisionKey(decision);
       if (pendingDecisionKeysRef.current.has(key)) return;
       pendingDecisionKeysRef.current.add(key);
+      setPendingDecisionKeys((current) => new Set(current).add(key));
       const event = decision.event;
       const sent = sendCommand({
         type: "topic_reply",
@@ -4515,10 +4571,15 @@ function TimemApp() {
             ? event.payload.request_id
             : undefined,
         decision: decisionValue,
-        payload: review ?? { summary: decision.detail },
+        payload: event.topic.name === ENDPOINT_DECISION_REQUEST ? {} : review ?? { summary: decision.detail },
       });
-      queueMicrotask(() => pendingDecisionKeysRef.current.delete(key));
       if (!sent) {
+        pendingDecisionKeysRef.current.delete(key);
+        setPendingDecisionKeys((current) => {
+          const next = new Set(current);
+          next.delete(key);
+          return next;
+        });
         reportUiError(
           "Decision reply failed",
           "Reconnect to Timem Web before replying to this runtime request.",
@@ -4597,8 +4658,7 @@ function TimemApp() {
                                         : undefined;
                                       const groupHint = groupName === undefined ? t("sessions.unsorted")
                                         : t("sessions.timelineGroup", { name: groupName });
-                                      // Both sidebar views show the Session ID on hover/focus so a
-                                      // Session can be identified without opening the inspector.
+                                      // Keep the ID available even when the name is truncated.
                                       const idHint = t("sessions.timelineId", { id: session.session_id });
                                       const renamingSession =
                                         pendingRenameSessionIds.has(
@@ -4610,19 +4670,30 @@ function TimemApp() {
                                         );
                                       const visuallyWorking =
                                         sessionVisuallyWorking(session);
+                                      const statusIcon = visuallyWorking ? (
+                                        <span
+                                          className="session-working-icon"
+                                          role="img"
+                                          title={t("sessions.workingBadge")}
+                                          aria-label={t("sessions.workingBadge")}
+                                        />
+                                      ) : session.state === "interrupted" ? (
+                                        <span
+                                          className="session-interrupted-icon"
+                                          role="img"
+                                          title={t("sessions.restartInterruptedBadge")}
+                                          aria-label={t("sessions.restartInterruptedBadge")}
+                                        >
+                                          <CircleStop size={15} aria-hidden="true" />
+                                        </span>
+                                      ) : unreadCompletedSessionIds.has(session.session_id) ? (
+                                        <span
+                                          className="session-unread-dot"
+                                          title={t("sessions.completedBadge")}
+                                          aria-label={t("sessions.completedBadge")}
+                                        />
+                                      ) : null;
                                       const renameLabel = t("sessions.rename", { name: session.display_name });
-                                      const workersLabel = server?.debug_mode
-                                        ? t(
-                                            runtimeLocked
-                                              ? "sessions.workersLocked"
-                                              : session.workers.length === 0
-                                                ? "sessions.noWorkers"
-                                                : expandedSessionIds.has(session.session_id)
-                                                  ? "sessions.hideWorkers"
-                                                  : "sessions.showWorkers",
-                                            { name: session.display_name },
-                                          )
-                                        : undefined;
                                       // The Host keeps `active_model_endpoint_id`
                                       // on the failover target after the turn
                                       // settles (until the user re-applies an
@@ -4652,58 +4723,13 @@ function TimemApp() {
                                                 session.session_id ||
                                               renamingSession
                                             }
-                                            className={`session-row ${server?.debug_mode && session.workers.length > 0 ? "has-workers" : ""} ${session.session_id === activeSession?.session_id ? "active" : ""} ${visuallyWorking ? "working" : ""} ${unreadCompletedSessionIds.has(session.session_id) ? "has-unread-completion" : ""} ${renamingSession ? "renaming-session" : ""} ${renamingSessionId === session.session_id || runtimeLocked ? "controls-suppressed" : ""} ${sessionDeleteMode ? "delete-selecting" : ""} ${selectedDeleteSessionId === session.session_id ? "delete-selected" : ""}`}
+                                            className={`session-row ${session.session_id === activeSession?.session_id ? "active" : ""} ${visuallyWorking ? "working" : ""} ${unreadCompletedSessionIds.has(session.session_id) ? "has-unread-completion" : ""} ${renamingSession ? "renaming-session" : ""} ${renamingSessionId === session.session_id || runtimeLocked ? "controls-suppressed" : ""} ${sessionDeleteMode ? "delete-selecting" : ""} ${selectedDeleteSessionId === session.session_id ? "delete-selected" : ""} ${sessionMenu?.id === session.session_id ? "menu-open" : ""}`}
                                             aria-busy={
                                               renamingSession ||
                                               deletingSession ||
                                               undefined
                                             }
                                           >
-                                            {server?.debug_mode && (
-                                              <button
-                                                type="button"
-                                                className={`session-expand ${session.workers.length > 0 ? "available" : ""} ${expandedSessionIds.has(session.session_id) ? "expanded" : ""}`}
-                                                title={workersLabel}
-                                                aria-label={workersLabel}
-                                                aria-expanded={
-                                                  session.workers.length > 0 &&
-                                                  expandedSessionIds.has(
-                                                    session.session_id,
-                                                  )
-                                                }
-                                                disabled={
-                                                  runtimeLocked ||
-                                                  sessionDeleteMode ||
-                                                  renamingSessionId ===
-                                                    session.session_id ||
-                                                  session.workers.length === 0
-                                                }
-                                                onClick={() =>
-                                                  setExpandedSessionIds(
-                                                    (current) => {
-                                                      const next = new Set(
-                                                        current,
-                                                      );
-                                                      if (
-                                                        next.has(
-                                                          session.session_id,
-                                                        )
-                                                      )
-                                                        next.delete(
-                                                          session.session_id,
-                                                        );
-                                                      else
-                                                        next.add(
-                                                          session.session_id,
-                                                        );
-                                                      return next;
-                                                    },
-                                                  )
-                                                }
-                                              >
-                                                <ChevronRight size={13} />
-                                              </button>
-                                            )}
                                             {renamingSessionId ===
                                             session.session_id ? (
                                               <input
@@ -4754,9 +4780,14 @@ function TimemApp() {
                                                 title={
                                                   runtimeLocked
                                                     ? t("sessions.locked")
-                                                    : [session.display_name, groupHint, idHint]
-                                                      .filter(Boolean)
-                                                      .join("\n")
+                                                    : [
+                                                        session.display_name,
+                                                        groupHint,
+                                                        idHint,
+                                                        groupName !== undefined && sessionEndpointName
+                                                          ? `${t("newSession.endpoint")}: ${sessionEndpointName}`
+                                                          : null,
+                                                      ].filter(Boolean).join("\n")
                                                 }
                                                 aria-description={groupHint}
                                                 aria-label={
@@ -4800,32 +4831,11 @@ function TimemApp() {
                                                   closeMobileSidebar();
                                                 }}
                                               >
-                                                {visuallyWorking ? (
-                                                  <span
-                                                    className="session-working-icon"
-                                                    role="img"
-                                                    title={t("sessions.workingBadge")}
-                                                    aria-label={t("sessions.workingBadge")}
-                                                  />
-                                                ) : session.state ===
-                                                  "interrupted" ? (
-                                                  <span
-                                                    className="session-interrupted-icon"
-                                                    role="img"
-                                                    title={t("sessions.restartInterruptedBadge")}
-                                                    aria-label={t("sessions.restartInterruptedBadge")}
-                                                  >
-                                                    <CircleStop size={15} aria-hidden="true" />
+                                                {groupName === undefined ? statusIcon : (
+                                                  <span className="session-member-icon">
+                                                    {statusIcon ?? <Bot size={14} aria-hidden="true" />}
                                                   </span>
-                                                ) : unreadCompletedSessionIds.has(
-                                                    session.session_id,
-                                                  ) ? (
-                                                  <span
-                                                    className="session-unread-dot"
-                                                    title={t("sessions.completedBadge")}
-                                                    aria-label={t("sessions.completedBadge")}
-                                                  />
-                                                ) : null}
+                                                )}
                                                 <span className="session-identity">
                                                   <span
                                                     className="session-name"
@@ -4874,85 +4884,92 @@ function TimemApp() {
                                             {!sessionDeleteMode &&
                                               renamingSessionId !==
                                                 session.session_id && (
-                                                <span className="session-team-control">
+                                                <div
+                                                  className="session-action-control"
+                                                  onPointerDown={(event) => event.stopPropagation()}
+                                                  onBlur={(event) => {
+                                                    if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+                                                      setSessionMenu(null);
+                                                    }
+                                                  }}
+                                                  onKeyDown={(event) => {
+                                                    if (event.key === "Escape" && sessionMenu?.id === session.session_id) {
+                                                      event.preventDefault();
+                                                      event.stopPropagation();
+                                                      event.currentTarget.querySelector<HTMLButtonElement>(".session-more-button")?.focus();
+                                                      setSessionMenu(null);
+                                                    } else if (event.key === " " || event.key === "Enter") {
+                                                      event.stopPropagation();
+                                                    }
+                                                  }}
+                                                >
+                                                  <SessionIdCopyButton id={session.session_id} disabled={runtimeLocked || renamingSession} />
                                                   <button
                                                     type="button"
-                                                    className="session-team-button"
-                                                    title={t("sessions.moveToTeam", { name: session.display_name })}
-                                                    aria-label={t("sessions.moveToTeam", { name: session.display_name })}
-                                                    aria-haspopup="menu"
-                                                    aria-expanded={teamMenuSessionId === session.session_id}
+                                                    className="session-action-button session-more-button"
+                                                    title={t("common.moreActions")}
+                                                    aria-label={t("common.moreActions")}
+                                                    aria-expanded={sessionMenu?.id === session.session_id}
                                                     disabled={runtimeLocked || renamingSession}
-                                                    onClick={(event) => {
-                                                      event.stopPropagation();
-                                                      setTeamMenuSessionId((current) =>
-                                                        current === session.session_id ? null : session.session_id,
-                                                      );
-                                                    }}
+                                                    onClick={() => setSessionMenu((current) =>
+                                                      current?.id === session.session_id ? null : { id: session.session_id, page: "actions" },
+                                                    )}
                                                   >
-                                                    <Users size={12} />
+                                                    <Ellipsis size={14} aria-hidden="true" />
                                                   </button>
-                                                  {teamMenuSessionId === session.session_id && (
-                                                    <div
-                                                      className="session-team-menu"
-                                                      role="menu"
-                                                      aria-label={t("sessions.moveToTeamMenu")}
-                                                      onBlur={(event) => {
-                                                        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
-                                                          setTeamMenuSessionId(null);
-                                                      }}
-                                                    >
-                                                      {sessionGroups.length === 0 && (
-                                                        <div className="session-team-menu-empty">{t("sessions.noTeams")}</div>
-                                                      )}
-                                                      {sessionGroups.map((group) => (
-                                                        <button
-                                                          key={group.id}
-                                                          type="button"
-                                                          role="menuitemradio"
-                                                          aria-checked={session.group_id === group.id}
-                                                          className={`session-team-option${session.group_id === group.id ? " current" : ""}`}
-                                                          disabled={session.group_id === group.id}
-                                                          onClick={() => moveSessionToTeam(session.session_id, group.id)}
-                                                        >
-                                                          {session.group_id === group.id
-                                                            ? t("sessions.currentTeam", { name: group.name })
-                                                            : group.name}
+                                                  {sessionMenu?.id === session.session_id && !runtimeLocked && !renamingSession && (
+                                                    sessionMenu.page === "actions" ? (
+                                                      <div className="session-team-menu session-actions-menu" role="group" aria-label={t("common.moreActions")}>
+                                                        <button type="button" className="session-team-option session-move-action" onClick={() => setSessionMenu({ id: session.session_id, page: "teams" })}>
+                                                          <Users size={12} aria-hidden="true" />
+                                                          {t("sessions.moveToTeam")}
+                                                          <ChevronRight size={12} aria-hidden="true" />
                                                         </button>
-                                                      ))}
-                                                      {sessionGroups.length > 0 && <div className="session-team-menu-separator" role="separator" />}
-                                                      <button
-                                                        type="button"
-                                                        role="menuitemradio"
-                                                        aria-checked={session.group_id == null}
-                                                        className={`session-team-option${session.group_id == null ? " current" : ""}`}
-                                                        disabled={session.group_id == null}
-                                                        onClick={() => moveSessionToTeam(session.session_id, null)}
-                                                      >
-                                                        {t("sessions.leaveTeam")}
-                                                      </button>
-                                                    </div>
+                                                        <button type="button" className="session-team-option session-rename-action" onClick={() => beginRename(session)}>
+                                                          <Pencil size={12} aria-hidden="true" />
+                                                          {t("sessions.renameAction")}
+                                                        </button>
+                                                      </div>
+                                                    ) : (
+                                                      <div className="session-team-menu" role="group" aria-label={t("sessions.moveToTeamMenu")}>
+                                                        <button type="button" className="session-team-option session-team-back" autoFocus onClick={(event) => {
+                                                          event.currentTarget.closest(".session-action-control")?.querySelector<HTMLButtonElement>(".session-more-button")?.focus();
+                                                          setSessionMenu({ id: session.session_id, page: "actions" });
+                                                        }}>
+                                                          <ChevronLeft size={12} aria-hidden="true" />
+                                                          {t("sessions.moveToTeamMenu")}
+                                                        </button>
+                                                        {sessionGroups.length === 0 && (
+                                                          <div className="session-team-menu-empty">{t("sessions.noTeams")}</div>
+                                                        )}
+                                                        {sessionGroups.map((group) => (
+                                                          <button
+                                                            key={group.id}
+                                                            type="button"
+                                                            aria-pressed={session.group_id === group.id}
+                                                            className={`session-team-option${session.group_id === group.id ? " current" : ""}`}
+                                                            disabled={session.group_id === group.id}
+                                                            onClick={() => moveSessionToTeam(session.session_id, group.id)}
+                                                          >
+                                                            {session.group_id === group.id
+                                                              ? t("sessions.currentTeam", { name: group.name })
+                                                              : group.name}
+                                                          </button>
+                                                        ))}
+                                                        {sessionGroups.length > 0 && <div className="session-team-menu-separator" role="separator" />}
+                                                        <button
+                                                          type="button"
+                                                          aria-pressed={session.group_id == null}
+                                                          className={`session-team-option${session.group_id == null ? " current" : ""}`}
+                                                          disabled={session.group_id == null}
+                                                          onClick={() => moveSessionToTeam(session.session_id, null)}
+                                                        >
+                                                          {t("sessions.leaveTeam")}
+                                                        </button>
+                                                      </div>
+                                                    )
                                                   )}
-                                                </span>
-                                              )}
-                                            {!sessionDeleteMode &&
-                                              renamingSessionId !==
-                                                session.session_id && (
-                                                <button
-                                                  type="button"
-                                                  className="session-rename-button"
-                                                  title={renameLabel}
-                                                  aria-label={renameLabel}
-                                                  disabled={
-                                                    runtimeLocked ||
-                                                    renamingSession
-                                                  }
-                                                  onClick={() =>
-                                                    beginRename(session)
-                                                  }
-                                                >
-                                                  <Pencil size={12} />
-                                                </button>
+                                                </div>
                                               )}
                                             {sessionDeleteMode && (
                                               <button
@@ -4987,88 +5004,25 @@ function TimemApp() {
                                               </button>
                                             )}
                                           </SortableSessionRow>
-                                          {server?.debug_mode &&
-                                            session.workers.length > 0 &&
-                                            expandedSessionIds.has(
-                                              session.session_id,
-                                            ) && (
-                                              <div
-                                                className="worker-list"
-                                                role="tree"
-                                                aria-label={t("sessions.workerList", { name: session.display_name, count: session.workers.length })}
-                                              >
-                                                {sessionWorkerTreeRows(
-                                                  session.workers,
-                                                ).map(
-                                                  ({
-                                                    worker,
-                                                    depth,
-                                                    isLast,
-                                                  }) => {
-                                                    const workerName =
-                                                      worker.display_name ||
-                                                      `ID${worker.ordinal}`;
-                                                    return (
-                                                      <div
-                                                        className={`worker-row ${depth > 0 ? "child-worker" : "root-worker"} ${isLast ? "last-child" : ""}`}
-                                                        role="treeitem"
-                                                        aria-level={depth + 1}
-                                                        key={worker.worker_id}
-                                                        title={t("sessions.workerTitle", {
-                                                          name: workerName,
-                                                          level: depth + 1,
-                                                          worker: worker.worker_id,
-                                                          context: worker.context_id,
-                                                        })}
-                                                        style={
-                                                          {
-                                                            "--worker-depth":
-                                                              depth,
-                                                          } as CSSProperties
-                                                        }
-                                                      >
-                                                        <span
-                                                          className="worker-relation"
-                                                          aria-hidden="true"
-                                                        >
-                                                          <span />
-                                                        </span>
-                                                        {worker.state ===
-                                                        "working" ? (
-                                                          <LoaderCircle
-                                                            className="worker-working-icon"
-                                                            size={12}
-                                                            aria-label={t("sessions.workerWorking", { name: workerName })}
-                                                          />
-                                                        ) : (
-                                                          <span
-                                                            className="worker-idle-spacer"
-                                                            aria-hidden="true"
-                                                          />
-                                                        )}
-                                                        <span
-                                                          className="worker-name"
-                                                          title={workerName}
-                                                        >
-                                                          {workerName}
-                                                        </span>
-                                                      </div>
-                                                    );
-                                                  },
-                                                )}
-                                              </div>
-                                            )}
                                         </Fragment>
                                       );
                                     });
+  const visibleTeamMembers = (id: string, members: Session[]) =>
+    collapsedTeamIds.has(id) ? []
+      : expandedTeamIds.has(id) ? members : members.slice(0, TIMELINE_TEAM_PREVIEW_MEMBERS);
   const renderTimelineBlocks = () => timelineBlocks.map((block) => {
     if (block.kind === "session") {
       return <div className="session-block session-block-single" key={`single:${block.session.session_id}`}>{renderSessionRows([block.session])}</div>;
     }
     const { group, sessions: members } = block;
     const expanded = expandedTeamIds.has(group.id);
-    const shown = expanded ? members : members.slice(0, TIMELINE_TEAM_PREVIEW_MEMBERS);
+    const hasMembers = members.length > 0;
+    const collapsed = hasMembers && collapsedTeamIds.has(group.id);
+    const shown = visibleTeamMembers(group.id, members);
+    const Heading = hasMembers ? "button" : "div";
+    const listId = `team-members-${group.id}`;
     const hidden = members.length - shown.length;
+    const canFold = members.length > TIMELINE_TEAM_PREVIEW_MEMBERS;
     const editing = sessionGroupEditor?.id === group.id;
     const hasUnreadCompletion = members.some((session) => unreadCompletedSessionIds.has(session.session_id));
     const teamTitle = t("sessions.timelineGroup", { name: group.name });
@@ -5077,6 +5031,7 @@ function TimemApp() {
         key={`team:${group.id}`}
         className={`session-group session-team-block ${hasUnreadCompletion ? "has-unread-completion" : ""}`}
         data-team-id={group.id}
+        data-active-member={activeSession?.group_id === group.id || undefined}
         aria-label={teamTitle}
       >
         <div className="session-group-heading">
@@ -5106,13 +5061,31 @@ function TimemApp() {
               />
             </form>
           ) : (
-            <div className="session-group-toggle" title={teamTitle}>
-              <Folder size={13} className="session-group-folder" aria-hidden="true" />
+            <Heading className="session-group-toggle" title={teamTitle} {...(hasMembers ? {
+              type: "button" as const,
+              "aria-expanded": !collapsed,
+              "aria-controls": listId,
+              onClick: () => {
+                setCollapsedTeamIds((current) => {
+                  const next = new Set(current);
+                  if (next.has(group.id)) next.delete(group.id);
+                  else next.add(group.id);
+                  return next;
+                });
+                if (!collapsed) {
+                  setSessionMenu((current) => current && members.some(({ session_id }) => session_id === current.id) ? null : current);
+                }
+              },
+            } : {})}>
+              <Users size={18} strokeWidth={1.8} className="session-group-icon" aria-hidden="true" />
               <span className="session-group-name">{group.name}</span>
               {/* Count only: no "members"/"人" wording. */}
               <span className="session-group-count" title={t("sessions.teamMemberCount", { count: members.length })}>{members.length}</span>
               {hasUnreadCompletion && <span className="session-group-unread-dot" aria-label={t("sessions.unreadBadge")} />}
-            </div>
+              {hasMembers && (collapsed
+                ? <ChevronRight className="session-group-chevron" size={12} aria-hidden="true" />
+                : <ChevronDown className="session-group-chevron" size={12} aria-hidden="true" />)}
+            </Heading>
           )}
           {!editing && (
             <div className="session-group-actions">
@@ -5159,22 +5132,23 @@ function TimemApp() {
             </div>
           )}
         </div>
-        <div className="session-group-list">
+        <div className="session-group-list" id={listId} hidden={collapsed}>
+          <TeamBranches rows={shown.length + (!collapsed && canFold ? 1 : 0)} />
           {renderSessionRows(shown)}
-          {/* Folded members offer "more"; an expanded team keeps the button
-              so the user can fold it back. */}
-          {(hidden > 0 || expanded) && (
+          {!collapsed && canFold && (
             <button
               type="button"
               className="session-team-more"
               aria-expanded={expanded}
+              title={expanded ? t("sessions.teamLessTitle", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : undefined}
               onClick={() => setExpandedTeamIds((current) => {
                 const next = new Set(current);
                 if (next.has(group.id)) next.delete(group.id); else next.add(group.id);
                 return next;
               })}
             >
-              {expanded ? t("sessions.teamLess", { count: members.length }) : t("sessions.teamMore", { count: hidden })}
+              {expanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+              {expanded ? t("sessions.teamLess", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : t("sessions.teamMore", { count: hidden })}
             </button>
           )}
         </div>
@@ -5635,13 +5609,7 @@ function TimemApp() {
                 items={timelineBlocks.flatMap((block) =>
                   block.kind === "session"
                     ? [`session:${block.session.session_id}`]
-                    : block.sessions
-                        .slice(
-                          0,
-                          expandedTeamIds.has(block.group.id)
-                            ? block.sessions.length
-                            : TIMELINE_TEAM_PREVIEW_MEMBERS,
-                        )
+                    : visibleTeamMembers(block.group.id, block.sessions)
                         .map((session) => `session:${session.session_id}`),
                 )}
                 strategy={verticalListSortingStrategy}
@@ -5656,7 +5624,10 @@ function TimemApp() {
                     <span>{t("sessions.loading")}</span>
                   </div>
                 ) : (
-                  renderTimelineBlocks()
+                  <>
+                    <h2 className="session-recent-heading">{t("sessions.recent")}</h2>
+                    {renderTimelineBlocks()}
+                  </>
                 )}
               </SortableContext>
             </DndContext>
@@ -5777,6 +5748,26 @@ function TimemApp() {
                     contextOverride={headerContextOverride && headerContextBound}
                     compressPending={headerContextCompressPending}
                     buttonRef={runtimeButtonRef}
+                    reasoningAutoAdjust={headerReasoningAutoAdjust}
+                    onReasoningAutoAdjustChange={(enabled) => {
+                      if (!activeSession) return;
+                      // The switch is per endpoint like the reasoning picker;
+                      // without a bound endpoint there is nothing to toggle.
+                      if (!headerActiveEndpointId) return;
+                      const accepted = sendCommand({
+                        type: "session_endpoint_reasoning_auto_adjust_update",
+                        session_id: activeSession.session_id,
+                        endpoint_id: headerActiveEndpointId,
+                        enabled,
+                      });
+                      if (!accepted) {
+                        reportUiError(
+                          "Reasoning auto-adjust update failed",
+                          t("errors.checkConnection"),
+                          activeSession.session_id,
+                        );
+                      }
+                    }}
                     onReasoningChange={(effort) => {
                       if (!activeSession) return;
                       const accepted =
@@ -5798,6 +5789,20 @@ function TimemApp() {
                           "Reasoning update failed",
                           t("errors.checkConnection"),
                           activeSession.session_id,
+                        );
+                      }
+                    }}
+                    onNativeCompactionChange={(enabled) => {
+                      if (!headerModelEndpoint) return;
+                      const accepted = sendCommand({
+                        type: "model_endpoint_upsert",
+                        endpoint: toggleEndpointNativeCompaction(headerModelEndpoint, enabled),
+                      });
+                      if (!accepted) {
+                        reportUiError(
+                          "Endpoint update failed",
+                          t("errors.checkConnection"),
+                          activeSession?.session_id,
                         );
                       }
                     }}
@@ -5965,6 +5970,25 @@ function TimemApp() {
                     {activeToolCount}
                   </span>
                 </button>
+              )}
+              {server?.supports_session_system_prompt && activeSession && (
+                <SessionSystemPromptButton
+                  key={`${skillBaseline}:${activeSession.session_id}:${connected}`}
+                  sessionId={activeSession.session_id}
+                  sessionName={activeSession.display_name}
+                  disabled={!connected || !snapshotReady || runtimeLocked}
+                  send={sendCommand}
+                  forget={(id) => sentCommandsRef.current.delete(id)}
+                  reply={systemPromptReply}
+                  onOpen={() => {
+                    setShowAppearance(false);
+                    setShowRuntime(false);
+                    setShowMcp(false);
+                    setShowToolRepo(false);
+                    if (showMailbox) closeMailboxPanel();
+                    if (showTimers) closeTimersPanel();
+                  }}
+                />
               )}
               <SkillButton
                 key={`${skillBaseline}:${sessionWorkLocked}:${activeSessionKey}:${activeSession?.current_dir}`}
@@ -6314,7 +6338,6 @@ function TimemApp() {
                 : false
             }
             onLoadMoreHistory={loadMoreHistory}
-            onSend={sendText}
             onSendForSession={sendTextForSession}
             onMessageQueueCommand={(command) => sendCommand(command)}
             selectedRoleIds={selectedRoleIdsForSession}
@@ -6762,8 +6785,8 @@ function TimemApp() {
                   sessionId,
                 );
                 reportUiError(
-                  "Delete session failed",
-                  "Reconnect to Timem Web before deleting this session.",
+                  "Delete Agent failed",
+                  "Reconnect to Timem Web before deleting this Agent.",
                   sessionId,
                 );
               }
@@ -7008,6 +7031,22 @@ function SplitButton({
         </div>
       )}
     </div>
+  );
+}
+
+function SessionIdCopyButton({ id, disabled }: { id: string; disabled: boolean }) {
+  const t = useT();
+  const { copyState, copy, copyLabel, copyClass } = useTimedClipboardCopy(id, {
+    idle: t("sessions.copyId"),
+    copied: t("sessions.idCopied"),
+    failed: t("sessions.copyIdFailed"),
+  });
+  return (
+    <button type="button" className={`session-action-button session-copy-id ${copyClass}`}
+      title={copyLabel} aria-label={copyLabel} disabled={disabled} onClick={() => void copy()}>
+      {copyState === "copied" ? <Check size={12} aria-hidden="true" /> :
+        copyState === "failed" ? <CircleX size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+    </button>
   );
 }
 
@@ -9922,14 +9961,14 @@ function ToolRepoPanel({
         ? `${sortedTools.length} of ${session.tools.length} tools`
         : `${sortedTools.length} tool${sortedTools.length === 1 ? "" : "s"}`;
   const toolRepoEmptyTitle = !session
-    ? "No active session"
+    ? "No active Agent"
     : searchPending
       ? "Searching ToolRepo…"
       : hasToolSearch
         ? "No matching tools"
         : "No reusable tools yet";
   const toolRepoEmptyText = !session
-    ? "Select or create a session to browse its ToolRepo."
+    ? "Select or create an Agent to browse its ToolRepo."
     : searchPending
       ? "Searching tool names and file contents. Results will update automatically."
       : hasToolSearch
@@ -9989,7 +10028,7 @@ function ToolRepoPanel({
                 }
               }}
               placeholder={
-                session ? "Search names and code" : "Select a session first"
+                session ? "Search names and code" : "Select an Agent first"
               }
               aria-label="Search ToolRepo"
             />
@@ -10814,7 +10853,6 @@ function TimemThread({
   selectedRoleIds,
   onRolesConsumed,
   onLoadMoreHistory,
-  onSend,
   onSendForSession,
   onMessageQueueCommand,
   onCancel,
@@ -10863,7 +10901,6 @@ function TimemThread({
     favoriteId?: string,
   ) => boolean;
   onLoadMoreHistory: (session: Session) => void;
-  onSend: (text: string, commandId?: string) => boolean;
   onSendForSession: (
     sessionId: string,
     text: string,
@@ -14240,6 +14277,20 @@ const TurnInteraction = memo(function TurnInteraction({
     visibleUserEntries.every(({ systemKind }) => systemKind !== null);
 
   const scope = useMemo(() => ({ sessionId, token: queryToken() }), [sessionId]);
+  // 审批请求必须始终可见：stream 模式下工作面板默认收起，卡片不能跟着面板一起被折叠。
+  const decisionCards = decisions
+    .filter((item) => item.event.topic.name !== SVG_REVIEW)
+    .map((decision, index) => (
+      <InlineDecision
+        key={decisionKey(decision)}
+        decision={decision}
+        pending={pendingDecisionKeys.has(decisionKey(decision))}
+        locked={sessionInteractionLocked}
+        position={index + 1}
+        total={decisions.length}
+        onReply={(reply) => onDecisionReply(decision, reply)}
+      />
+    ));
   return (
     <ArtifactScope value={scope}>
     <article
@@ -14286,7 +14337,7 @@ const TurnInteraction = memo(function TurnInteraction({
       )}
       {showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0) && (
         <section
-          className={`turn-assistant-frame ${isWorking ? "working" : interrupted ? "interrupted" : turn.state} ${workStreamVisible ? "" : "collapsed-work"}`}
+          className={`turn-assistant-frame ${isWorking ? "working" : interrupted ? "interrupted" : turn.state} ${workStreamVisible ? "" : "collapsed-work"}${!workStreamVisible && decisionCards.length > 0 ? " decision-open" : ""}`}
         >
           {canToggleWorkStream && (
             <div className="turn-assistant-heading">
@@ -14432,17 +14483,7 @@ const TurnInteraction = memo(function TurnInteraction({
                       })}
                     </button>
                   )}
-                  {decisions.filter(item => item.event.topic.name !== SVG_REVIEW).map((decision, index) => (
-                    <InlineDecision
-                      key={decisionKey(decision)}
-                      decision={decision}
-                      pending={pendingDecisionKeys.has(decisionKey(decision))}
-                      locked={sessionInteractionLocked}
-                      position={index + 1}
-                      total={decisions.length}
-                      onReply={(reply) => onDecisionReply(decision, reply)}
-                    />
-                  ))}
+                  {decisionCards}
                 </div>
               </div>
               {hasLiveUsage && <LiveTurnUsage turn={turn} />}
@@ -14459,6 +14500,11 @@ const TurnInteraction = memo(function TurnInteraction({
                   {pendingUpdates} new update{pendingUpdates === 1 ? "" : "s"}
                 </button>
               )}
+            </div>
+          )}
+          {!workStreamVisible && decisionCards.length > 0 && (
+            <div className="turn-work-panel turn-decision-panel">
+              <div className="turn-work-scroll has-content">{decisionCards}</div>
             </div>
           )}
         </section>
@@ -16378,7 +16424,10 @@ function HeaderModelControl({
   compressPending,
   buttonRef,
   onReasoningChange,
+  reasoningAutoAdjust,
+  onReasoningAutoAdjustChange,
   onContextLimitChange,
+  onNativeCompactionChange,
   onCompact,
   onClear,
   onOpenModelPanel,
@@ -16393,6 +16442,11 @@ function HeaderModelControl({
   reasoningValue: string;
   defaultEffort: string;
   reasoningLocked: boolean;
+  /** The user's "allow automatic adjustment" switch for the active endpoint.
+   * On: the runtime offers the reason_effort tool and stores model-requested
+   * levels as the session selection, so this picker follows them live. */
+  reasoningAutoAdjust: boolean;
+  onReasoningAutoAdjustChange: (enabled: boolean) => void;
   contextUsed: number;
   contextLimit: number | undefined;
   contextOverride: boolean;
@@ -16400,6 +16454,9 @@ function HeaderModelControl({
   buttonRef: MutableRefObject<HTMLButtonElement | null>;
   onReasoningChange: (effort: string) => void;
   onContextLimitChange: (tokens: number | null) => void;
+  /** Null when no session is bound; the row itself only renders once the
+   * endpoint demonstrated the capability. */
+  onNativeCompactionChange: ((enabled: boolean) => void) | null;
   onCompact: (() => boolean) | null;
   onClear: (() => void) | null;
   onOpenModelPanel: () => void;
@@ -16648,7 +16705,16 @@ function HeaderModelControl({
             ) : (
               <span className="header-model-popover-muted">{t("modelService.reasoningUnavailable")}</span>
             )}
-            <span />
+            <label className="header-model-popover-toggle" title={t("headerModel.reasoningAutoAdjustHint")}>
+              <input
+                type="checkbox"
+                checked={reasoningAutoAdjust}
+                disabled={reasoningLocked || !session}
+                aria-label={t("headerModel.reasoningAutoAdjust")}
+                onChange={(event) => onReasoningAutoAdjustChange(event.target.checked)}
+              />
+              <span>{t("headerModel.reasoningAutoAdjust")}</span>
+            </label>
           </div>
           <div className="header-model-popover-row">
             <span className="header-model-popover-label">{t("headerModel.contextLength")}</span>
@@ -16721,6 +16787,30 @@ function HeaderModelControl({
               )}
             </span>
           </div>
+          {nativeCompactionSupported(endpoint) && (
+            <div className="header-model-popover-row">
+              <span
+                className="header-model-popover-label"
+                title={t("headerModel.nativeCompactionHint")}
+              >
+                {t("headerModel.nativeCompaction")}
+              </span>
+              <label className="header-model-popover-toggle">
+                <input
+                  type="checkbox"
+                  checked={endpoint?.native_compaction !== false}
+                  aria-label={t("headerModel.nativeCompaction")}
+                  onChange={(event) => onNativeCompactionChange?.(event.target.checked)}
+                />
+                <span>
+                  {endpoint?.native_compaction === false
+                    ? t("headerModel.nativeCompactionOff")
+                    : t("headerModel.nativeCompactionOn")}
+                </span>
+              </label>
+              <span />
+            </div>
+          )}
           <div className="header-model-popover-row header-model-popover-files-row">
             <span
               className="header-model-popover-label"
@@ -17399,6 +17489,25 @@ function ContextCompressNotice({ activity }: { activity: Activity }) {
       </div>
     );
   }
+  if (activity.compact_phase === "provider_fallback") {
+    return (
+      <div
+        className="turn-work-item notice system-notice context-compress-notice"
+        role="status"
+        aria-label={t("context.nativeCompactionFallback")}
+      >
+        <span className="activity-mark" aria-hidden="true">
+          <Gauge size={13} />
+        </span>
+        <div className="system-notice-line">
+          <strong className="system-notice-title">{t("context.nativeCompactionFallback")}</strong>
+          {activity.fallback_reason && (
+            <span className="system-notice-detail">{activity.fallback_reason}</span>
+          )}
+        </div>
+      </div>
+    );
+  }
   const breakdown = hasBreakdown
     ? t("context.textToolBreakdown", {
         textBefore: formatTokens(activity.text_before_tokens) ?? "?",
@@ -17572,7 +17681,7 @@ function McpPanel({
           <span className="eyebrow">MCP</span>
           <h2>
             <strong className="mcp-session-name">
-              {session?.display_name ?? "Current session"}
+              {session?.display_name ?? "Current Agent"}
             </strong>{" "}
             's Capabilities
           </h2>
@@ -17736,7 +17845,7 @@ function McpPanel({
                         type="button"
                         role="switch"
                         aria-checked={active}
-                        aria-label={`${active ? "Disable" : "Enable"} ${server.config.name} for this session`}
+                        aria-label={`${active ? "Disable" : "Enable"} ${server.config.name} for this Agent`}
                         className={`mcp-session-toggle session-toggle ${connectionState}`}
                         title={
                           deleteMode
@@ -20287,7 +20396,7 @@ const SettingsCenter = memo(function SettingsCenter(
                       aria-live="polite"
                     >
                       {switchPending
-                        ? "Switching MEM and loading its sessions…"
+                        ? "Switching MEM and loading its Agents…"
                         : !cleanedPath
                           ? "Enter an absolute MEM directory."
                           : pathUnchanged
@@ -20801,7 +20910,7 @@ function CompletionCard({
   const toolGenTitle = toolGenPending
     ? "ToolGen is starting for this task..."
     : toolGenBlocked
-      ? "Another ToolGen task is already running in this session"
+      ? "Another ToolGen task is already running in this Agent"
       : "Extract reusable tool from this task";
   const facts = [
     [
@@ -21443,6 +21552,7 @@ function ModelEndpointEditor({
     max_llm_output_tokens: endpoint?.max_llm_output_tokens ?? 20_000,
     stream: endpoint?.stream ?? true,
     function_calling: endpoint?.function_calling ?? true,
+    native_compaction: endpoint?.native_compaction ?? true,
     api_key: revealedApiKey,
     http_headers: revealedHeaders ?? endpoint?.http_headers ?? {},
     request_fields: revealedRequestFields ?? endpoint?.request_fields ?? {},
@@ -21460,6 +21570,7 @@ function ModelEndpointEditor({
   const [requestRows, setRequestRows] = useState<StructuredRow[]>(() =>
     requestFieldRows(revealedRequestFields ?? endpoint?.request_fields ?? {}),
   );
+  const [wireText, setWireText] = useState(() => draft.requirements?.wire ? JSON.stringify(draft.requirements.wire, null, 2) : "");
   const initialDraftRef = useRef<ModelEndpointDraft>(structuredClone(draft));
   const [showApiKey, setShowApiKey] = useState(false);
   const [showHeaders, setShowHeaders] = useState(!endpoint);
@@ -21520,7 +21631,7 @@ function ModelEndpointEditor({
   // unknown models). Only checked chips are enabled for this endpoint; unchecked
   // ones stay visible but are marked disabled so the panel never suggests a
   // level the session selector will not accept.
-  const reasoningLevelCandidates = selectedModel?.efforts ?? ["none", ...REASONING_EFFORT_OPTIONS];
+  const reasoningLevelCandidates = endpointReasoningCandidates(selectedModel?.efforts, allowed);
   const updateAllowedReasoning = (level: string, checked: boolean) => setDraft((current) => {
     const model = catalog.find((candidate) => candidate.provider === current.requirements?.provider && candidate.model === current.model);
     const currentDaily = current.reasoning_effort === REASONING_EFFORT_DISABLED
@@ -21578,7 +21689,7 @@ function ModelEndpointEditor({
     // can be larger than a typed value smaller than the output budget.
     setContextWindowCustomDraft(String(Math.max(tokens, output + 1)));
   };
-  const dailyReasoningOptions = allowed != null
+  const dailyReasoningOptions: readonly string[] = allowed != null
     ? displayedAllowed
     : selectedModel?.efforts ?? REASONING_EFFORT_OPTIONS;
   const apiKey = draft.api_key ?? "";
@@ -21593,8 +21704,12 @@ function ModelEndpointEditor({
   const apiKeyVisibilityLabel = showApiKey ? t("endpoints.apiKeyHide") : t("endpoints.apiKeyShow");
   const headers = structuredRecord(headerRows);
   const parsedRequestFields = parseRequestFieldRows(requestRows);
+  const wire = parseEndpointWire(wireText);
+  const wireAllowed = !draft.catalog_id && !draft.requirements?.provider && draft.api_protocol === "openai-compatible";
+  const wireInvalid = !wire.valid || (wire.value !== null && !wireAllowed);
   const endpointDraft = {
     ...draft,
+    requirements: { ...(draft.requirements ?? initialEndpointRequirements()), wire: wire.value },
     http_headers: headers,
     request_fields: parsedRequestFields.value,
   };
@@ -21607,6 +21722,7 @@ function ModelEndpointEditor({
     duplicateHeaderNames ||
     duplicateRequestNames ||
     !!parsedRequestFields.error ||
+    wireInvalid ||
     !endpointDraftValid(endpointDraft);
   const save = () => {
     if (!saveDisabled) onSave(endpointDraft);
@@ -21763,6 +21879,17 @@ function ModelEndpointEditor({
               onChange={(event) => edit({ function_calling: event.target.checked })}
             />
             <span>{t("endpoints.functionCallingLabel")}</span>
+          </label>}
+          {nativeCompactionSupported(endpoint) && <label
+            className="endpoint-stream-toggle"
+            title={t("endpoints.nativeCompactionHint")}
+          >
+            <input
+              type="checkbox"
+              checked={draft.native_compaction !== false}
+              onChange={(event) => edit({ native_compaction: event.target.checked })}
+            />
+            <span>{t("endpoints.nativeCompactionLabel")}</span>
           </label>}
         </div>
         <label>
@@ -21942,7 +22069,7 @@ function ModelEndpointEditor({
                 {dailyReasoningOptions.map((effort) => (
                   <option key={effort} value={effort}>{effort}{selectedModel?.default_effort === effort && !selectedProtocol?.fixed_effort ? t("endpoints.defaultSuffix") : ""}</option>
                 ))}
-                {!selectedModel && <option value={REASONING_EFFORT_DISABLED}>{t("endpoints.reasoningEffortDisabled")}</option>}
+                {!selectedModel && !dailyReasoningOptions.includes(REASONING_EFFORT_DISABLED) && (!wire.value?.reasoning_by_effort || Object.keys(wire.value.reasoning_by_effort).length === 0) && <option value={REASONING_EFFORT_DISABLED}>{t("endpoints.reasoningEffortDisabled")}</option>}
               </select>
               {selectedProtocol?.fixed_effort ? <small className="endpoint-constraint-note">{t("endpoints.fixedReasoningNote", { level: selectedProtocol.fixed_effort })}</small> : selectedModel?.middle_default ? <small>{t("endpoints.middleDefaultNote")}</small> : null}
             </label>
@@ -21954,6 +22081,14 @@ function ModelEndpointEditor({
         </section>
         {capabilityIssue && <p role="alert" className="wide endpoint-validation-note">{endpointCapabilityIssueMessage(capabilityIssue)}</p>}
         <details className="wide endpoint-advanced"><summary>{t("endpoints.advancedSection")}</summary><div className="endpoint-editor-grid">
+        {(wireAllowed || wireText !== "") && (
+          <label className="wide">
+            {t("endpoints.wireJson")}
+            <textarea spellCheck={false} rows={5} maxLength={8192} value={wireText}
+              aria-invalid={wireInvalid || undefined} onChange={(event) => setWireText(event.target.value)} />
+            <small>{t(wireInvalid ? "endpoints.wireJsonInvalid" : "endpoints.wireJsonHint")}</small>
+          </label>
+        )}
         <label className="wide endpoint-transport-toggle">
           <span>
             <input
@@ -22215,11 +22350,11 @@ function RuntimeSettingsPanel({
         <div className="session-credential-heading">
           <KeyRound size={15} />
           <div>
-            <strong>Session API key</strong>
+            <strong>Agent API key</strong>
             <small>
               {session
                 ? session.display_name
-                : "Create or select a session first"}
+                : "Create or select an Agent first"}
             </small>
           </div>
         </div>
@@ -22230,7 +22365,7 @@ function RuntimeSettingsPanel({
               value={apiKeyDraft}
               autoComplete="new-password"
               spellCheck={false}
-              aria-label="API key for current session"
+              aria-label="API key for current Agent"
               placeholder={
                 credentialPending && keyConfigured
                   ? "Loading API key…"
@@ -22278,8 +22413,8 @@ function RuntimeSettingsPanel({
       </div>
       <p>
         {session
-          ? `Runtime settings for ${session.display_name}. Changes apply only to this Session.`
-          : "Create or select a Session to configure its runtime."}
+          ? `Runtime settings for ${session.display_name}. Changes apply only to this Agent.`
+          : "Create or select an Agent to configure its runtime."}
       </p>
       <div className="runtime-options">
         {runtimeOptions.map((option) => {
@@ -22396,7 +22531,7 @@ function RuntimeSettingsPanel({
       {(pendingRuntimeLabel || credentialPending) && (
         <p className="runtime-pending-status" role="status" aria-live="polite">
           {credentialPending
-            ? "Saving the Session API key…"
+            ? "Saving the Agent API key…"
             : pendingRuntimeLabel}
         </p>
       )}
@@ -23090,7 +23225,7 @@ function SessionDeleteDialog({
     <div
       className="modal-backdrop"
       role="presentation"
-      aria-label="Dismiss delete session confirmation"
+      aria-label="Dismiss delete Agent confirmation"
       onClick={closeIfIdle}
     >
       <section
@@ -23112,14 +23247,14 @@ function SessionDeleteDialog({
       >
         <div className="modal-titlebar">
           <div>
-            <span className="eyebrow">DELETE SESSION</span>
+            <span className="eyebrow">DELETE AGENT</span>
             <h2>Delete “{session.display_name}”?</h2>
           </div>
           <button
             type="button"
             className="icon-button"
-            title="Close delete session confirmation"
-            aria-label="Close delete session confirmation"
+            title="Close delete Agent confirmation"
+            aria-label="Close delete Agent confirmation"
             disabled={pending}
             onClick={closeIfIdle}
           >
@@ -23127,8 +23262,8 @@ function SessionDeleteDialog({
           </button>
         </div>
         <p id={descriptionId}>
-          This permanently deletes the session, its stored task history,
-          settings, and session tools.{" "}
+          This permanently deletes the Agent, its stored task history,
+          settings, and tools.{" "}
           {session.state === "working" && "Current work will be stopped."} This
           cannot be undone.
         </p>
@@ -23139,7 +23274,7 @@ function SessionDeleteDialog({
             role="status"
             aria-live="polite"
           >
-            Stopping workers and deleting session…
+            Stopping workers and deleting Agent…
           </p>
         )}
         <div className="decision-actions">
@@ -23158,7 +23293,7 @@ function SessionDeleteDialog({
             onClick={onConfirm}
           >
             {pending ? <LoaderCircle size={16} /> : <Trash2 size={15} />}{" "}
-            {pending ? "Deleting…" : "Delete session"}
+            {pending ? "Deleting…" : "Delete Agent"}
           </button>
         </div>
       </section>
@@ -23460,23 +23595,34 @@ function InlineDecision({
   total: number;
   onReply: (decision: "accept" | "decline" | "always_allow") => void;
 }) {
-  const disabled = locked;
-  const status = locked ? "Session interaction is temporarily locked." : "";
+  const disabled = locked || pending;
+  const status = locked ? "Agent interaction is temporarily locked." : "";
   const canAlwaysAllow =
     decision.event.topic.name === "core.user.approval.request";
   const denyLabel = locked
-    ? "Decision is locked while the session changes"
+    ? "Decision is locked while the Agent changes"
     : "Deny this runtime request";
   const allowLabel = locked
-    ? "Decision is locked while the session changes"
+    ? "Decision is locked while the Agent changes"
     : "Allow this runtime request";
   const alwaysAllowLabel = locked
-    ? "Decision is locked while the session changes"
-    : "Allow and stop asking for this session";
+    ? "Decision is locked while the Agent changes"
+    : "Allow and stop asking for this Agent";
   return (
-    <section className="inline-decision" aria-label="Decision required">
+    <section
+      className="inline-decision"
+      aria-label="Decision required"
+      aria-busy={pending}
+    >
       <div className="inline-decision-heading">
         <span className="eyebrow">
+          {pending && (
+            <LoaderCircle
+              className="inline-decision-pending"
+              size={12}
+              aria-hidden="true"
+            />
+          )}
           RUNTIME REQUEST{total > 1 ? ` · ${position} OF ${total}` : ""}
         </span>
         <h2>{decision.title}</h2>
