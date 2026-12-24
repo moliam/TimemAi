@@ -1213,7 +1213,7 @@ fn attach_session(
                         "{}",
                         guidance_card(
                             "Detached safely",
-                            "No directory choice or message was sent. The session remains owned by the Host.",
+                            "No directory choice or message was sent. The Agent remains owned by the Host.",
                             "Run `timem attach` whenever you are ready to load the choices again.",
                         )
                     );
