@@ -217,10 +217,8 @@ pub(crate) fn resource_scope(core: &AgentCore, input: &Value) -> Option<Resource
             session: core.current_session_id.clone()?,
         });
     }
-    if core.diagram_selected {
-        return crate::skills::builtin_document(path).map(ResourceScope::Skill);
-    }
-    None
+    crate::skills::builtin_document(path, core.diagram_selected, core.endpoint_selected)
+        .map(ResourceScope::Skill)
 }
 
 pub(crate) fn execute_scoped(

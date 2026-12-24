@@ -1435,6 +1435,8 @@ fn zhipu_native_stream_tool_roundtrip_over_real_http() {
             send_parallel_tool_calls: true,
             tool_choice: NativeToolChoice::Auto,
             critical_reasoning: false,
+            reasoning_adjust: 0,
+            native_compaction_replays: Vec::new(),
         };
         let audit = test_audit_file("zhipu-roundtrip");
         let mut client = test_http_client();

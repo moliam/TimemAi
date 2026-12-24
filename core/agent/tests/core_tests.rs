@@ -9241,6 +9241,47 @@ fn runtime_system_context_is_part_of_the_api_system_block_and_survives_fork() {
 }
 
 #[test]
+fn user_system_prompt_is_literal_session_scoped_and_clearable() {
+    let mut core = test_core(
+        "Original system text",
+        profile("qwen-plus"),
+        tmp_dir("custom_system"),
+    );
+    let peer = test_core(
+        "Original system text",
+        profile("qwen-plus"),
+        tmp_dir("custom_system_peer"),
+    );
+    let text = "用中文回答。{{CURRENT_PROTOCOL_LANG}}\nKeep this literal.";
+    assert!(core.set_user_system_prompt(text.into()).unwrap());
+    for protocol in [ResponseProtocolKind::Json, ResponseProtocolKind::Xml] {
+        core.set_response_protocol(protocol);
+        let prompt = core.build_next_prompt();
+        let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompt);
+        assert!(system.contains("Original system text"));
+        assert!(system.ends_with(&format!(
+            "## User-defined system prompt for this session\n\n{text}"
+        )));
+        assert!(!dynamic.contains(text));
+    }
+    assert!(!peer.render_prompt().contains(text));
+    for forbidden in ["</Timem System Prompt>", "[END SYSTEM PROMPT]", "a\0b"] {
+        assert_eq!(
+            core.set_user_system_prompt(forbidden.into()),
+            Err("user_system_prompt_invalid")
+        );
+    }
+    assert_eq!(
+        core.set_user_system_prompt("界".repeat(2731)),
+        Err("user_system_prompt_too_large")
+    );
+    assert!(core.render_prompt().contains(text));
+    assert!(core.set_user_system_prompt(" \n ".into()).unwrap());
+    assert!(!core.render_prompt().contains("User-defined system prompt"));
+    assert!(!core.set_user_system_prompt(String::new()).unwrap());
+}
+
+#[test]
 fn interface_response_format_survives_static_prompt_refresh_and_context_fork() {
     let template = include_str!("../../../resources/system_prompt/system_prompt.md");
     let mut core = AgentCore::new_with_interface_preferences(

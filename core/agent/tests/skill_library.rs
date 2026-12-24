@@ -511,7 +511,7 @@ fn skill_locations_resolve_host_home_and_tool_overrides() {
                 f.0.join("sandbox")
             },
         )
-        .env(MODE, "first,second,shared,timem_diagram");
+        .env(MODE, "first,second,self-modify,shared,timem_diagram");
     assert!(child.status().unwrap().success());
     #[cfg(windows)]
     {
@@ -525,7 +525,7 @@ fn skill_locations_resolve_host_home_and_tool_overrides() {
     fs::write(&installed, "untrusted change").unwrap();
     child
         .env("TIMEM_WORK_INSTRUCTION_HOME", f.0.join("sandbox"))
-        .env(MODE, "isolated,timem_diagram");
+        .env(MODE, "isolated,self-modify,timem_diagram");
     assert!(child.status().unwrap().success());
 }
 
@@ -557,7 +557,7 @@ fn timem_diagram_requires_the_selected_product_document_and_supports_local_off()
     let lib = store.skill_library("drawing", locations.clone()).unwrap();
     lib.initialize().unwrap();
     assert!(!lib.catalog(&cwd).unwrap().follows_defaults);
-    assert_eq!(enabled(&lib, &cwd), ["timem_diagram"]);
+    assert_eq!(enabled(&lib, &cwd), ["timem_diagram", "self-modify"]);
     let mut core = AgentCore::new_with_interface_preferences(
         "{{MARKDOWN_DIAGRAM_GUIDANCE}}",
         CoreProfile {
@@ -617,7 +617,13 @@ fn diagram_system_default_only_seeds_a_missing_allowlist() {
     let independent = store
         .skill_library("independent", locations.clone())
         .unwrap();
-    let id = &defaults.catalog().unwrap().directories[0].entries[0].id;
+    let catalog = defaults.catalog().unwrap();
+    let id = &catalog.directories[0].entries[0].id;
+    let ep = catalog.directories[0]
+        .entries
+        .iter()
+        .find(|e| e.name == "self-modify")
+        .unwrap();
     initial.initialize().unwrap();
     let other = SessionStore::new(f.0.join("another_mem"));
     let revision = defaults.catalog().unwrap().default_revision.unwrap();
@@ -631,15 +637,17 @@ fn diagram_system_default_only_seeds_a_missing_allowlist() {
             .unwrap_err(),
         "skill_stale"
     );
-    assert_eq!(enabled(&initial, &f.0), ["timem_diagram"]);
+    assert_eq!(enabled(&initial, &f.0), ["timem_diagram", "self-modify"]);
     let file = store.root().join("default_skills.json");
     assert!(
         !file.exists(),
         "creating a session must not materialize MEM defaults"
     );
+    // Explicit choices are independent, not another copy of the product defaults.
     independent.toggle(&f.0, id, true).unwrap();
     defaults.toggle(id, false).unwrap();
-    assert_eq!(enabled(&initial, &f.0), ["timem_diagram"]);
+    defaults.toggle(&ep.id, false).unwrap();
+    assert_eq!(enabled(&initial, &f.0), ["timem_diagram", "self-modify"]);
     assert_eq!(enabled(&independent, &f.0), ["timem_diagram"]);
     let reopened = SessionStore::new(store.root());
     let fresh = reopened.skill_library("fresh", locations.clone()).unwrap();
@@ -650,7 +658,7 @@ fn diagram_system_default_only_seeds_a_missing_allowlist() {
         .default_skills(locations.clone())
         .toggle(id, true)
         .unwrap();
-    assert_eq!(enabled(&initial, &f.0), ["timem_diagram"]);
+    assert_eq!(enabled(&initial, &f.0), ["timem_diagram", "self-modify"]);
     fresh.initialize().unwrap();
     assert!(enabled(&fresh, &f.0).is_empty());
     fs::write(file, b"invalid").unwrap();
@@ -822,4 +830,93 @@ fn public_plugin_trees_are_walked_to_a_bounded_depth_and_listed_once() {
             .all(|e| e.name != "skill-creator"),
         "from(home) alone stays isolated"
     );
+}
+
+#[test]
+fn self_modify_is_only_exposed_when_the_host_and_session_both_enable_it() {
+    use agent_core::{skills::SkillLocations, AgentCore, CoreProfile};
+    let f = Fixture::new();
+    let store = SessionStore::new(f.0.join("mem"));
+    let library = store
+        .skill_library(
+            "authoring",
+            SkillLocations::from(None).with_builtin_skills(),
+        )
+        .unwrap();
+    library.initialize().unwrap();
+    let uri = "timem://skills/self-modify/SKILL.md";
+    let entry = library
+        .catalog(&f.0)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|dir| dir.entries)
+        .find(|entry| entry.path == uri)
+        .unwrap();
+    let mut core = AgentCore::new(
+        "",
+        CoreProfile {
+            model: "test".into(),
+        },
+        &f.0,
+    );
+    core.bind_skill_library(library.clone());
+    assert!(!core.capability_contains_tool("endpoint"));
+    assert!(!core.render_prompt().contains(uri));
+    core.enable_endpoint_authoring();
+    assert!(core.capability_contains_tool("endpoint"));
+    assert!(core.render_prompt().contains(uri));
+    assert!(!core.render_prompt().contains("## 输入对象"));
+    library.toggle(&f.0, &entry.id, false).unwrap();
+    core.bind_skill_library(library);
+    assert!(!core.capability_contains_tool("endpoint"));
+    assert!(!core.render_prompt().contains(uri));
+}
+
+#[test]
+fn a_saved_selection_of_the_former_make_ep_uri_keeps_the_renamed_guide() {
+    use agent_core::{skills::SkillLocations, AgentCore, CoreProfile};
+    let f = Fixture::new();
+    let store = SessionStore::new(f.0.join("mem"));
+    let locations = || SkillLocations::from(None).with_builtin_skills();
+    let library = store.skill_library("renamed", locations()).unwrap();
+    library.initialize().unwrap();
+    let legacy = "timem://skills/make-ep/SKILL.md";
+    let current = "timem://skills/self-modify/SKILL.md";
+    let entry = library
+        .catalog(&f.0)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|dir| dir.entries)
+        .find(|entry| entry.path == current)
+        .unwrap();
+    assert_eq!(entry.name, "self-modify");
+    library.toggle(&f.0, &entry.id, true).unwrap();
+    // Rewrite only the saved URI: this is what a MEM written before the rename holds.
+    let file = store.metadata_path_for_session("renamed").with_file_name("skills.json");
+    let saved = fs::read_to_string(&file).unwrap();
+    let rewritten = saved.replace(current, legacy);
+    assert_ne!(saved, rewritten, "the enabled choice must pin the URI");
+    fs::write(&file, rewritten).unwrap();
+    let reopened = store.skill_library("renamed", locations()).unwrap();
+    let catalog = reopened.catalog(&f.0).unwrap();
+    assert!(catalog.inactive.is_empty(), "a pre-rename selection must not become inactive: {:?}", catalog.inactive);
+    let listed: Vec<_> = catalog
+        .directories
+        .iter()
+        .flat_map(|dir| dir.entries.iter().map(|e| (e.name.as_str(), e.path.as_str(), e.enabled)))
+        .collect();
+    assert_eq!(
+        listed,
+        // initialize() applied the product defaults; the renamed entry is on.
+        [("timem_diagram", "timem://skills/timem_diagram/SKILL.md", true), ("self-modify", current, true)]
+    );
+    let mut core = AgentCore::new("", CoreProfile { model: "test".into() }, &f.0);
+    core.bind_skill_library(reopened);
+    core.enable_endpoint_authoring();
+    assert!(core.capability_contains_tool("endpoint"), "the saved selection still offers the endpoint tool");
+    // The resident index points at the current URI; both URIs resolve to the
+    // same bundled document, so a model reading the old path still gets it.
+    assert!(core.render_prompt().contains(current), "the resident index names the current URI");
 }

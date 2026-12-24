@@ -205,6 +205,9 @@ pub fn request_uses_reasoning(body: &Value) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedModelRequest {
     pub critical_reasoning: bool,
+    /// Model-requested offset relative to H0 that produced `body`; kept so the
+    /// transport can re-validate the wire against the same demand.
+    pub reasoning_adjust: i32,
     pub body: Value,
     pub prompt_cache_plan: Value,
     pub structured_output: StructuredOutputHint,
@@ -259,7 +262,26 @@ pub fn build_model_request_with_reasoning(
     structured_output: StructuredOutputHint,
     critical_reasoning: bool,
 ) -> Value {
-    let reasoning = crate::model_requirements::resolve_reasoning(config, critical_reasoning);
+    build_model_request_with_reasoning_adjusted(
+        config,
+        blocks,
+        structured_output,
+        critical_reasoning,
+        0,
+    )
+}
+
+/// `reasoning_adjust` is the model-requested offset relative to H0; see
+/// `model_requirements::resolve_reasoning`.
+pub fn build_model_request_with_reasoning_adjusted(
+    config: &ModelServiceConfig,
+    blocks: &[ModelPromptBlock],
+    structured_output: StructuredOutputHint,
+    critical_reasoning: bool,
+    reasoning_adjust: i32,
+) -> Value {
+    let reasoning =
+        crate::model_requirements::resolve_reasoning(config, critical_reasoning, reasoning_adjust);
     build_model_request_with_policy(config, blocks, structured_output, &reasoning)
 }
 
@@ -297,14 +319,26 @@ pub fn prepare_model_request_with_reasoning(
     rendered_prompt: &str,
     critical_reasoning: bool,
 ) -> PreparedModelRequest {
+    prepare_model_request_with_reasoning_adjusted(config, rendered_prompt, critical_reasoning, 0)
+}
+
+/// The transport-level entry point for one interaction; `reasoning_adjust` is
+/// the model-requested offset carried by `ModelInteractionRequest`.
+pub fn prepare_model_request_with_reasoning_adjusted(
+    config: &ModelServiceConfig,
+    rendered_prompt: &str,
+    critical_reasoning: bool,
+    reasoning_adjust: i32,
+) -> PreparedModelRequest {
     let prompt_blocks = plan_prompt_cache(rendered_prompt);
     let structured_output = plan_structured_output(config);
     let model_blocks = model_prompt_blocks(&prompt_blocks);
-    let mut body = build_model_request_with_reasoning(
+    let mut body = build_model_request_with_reasoning_adjusted(
         config,
         &model_blocks,
         structured_output,
         critical_reasoning,
+        reasoning_adjust,
     );
     if config.api_protocol == ApiProtocol::Anthropic {
         enforce_anthropic_cache_control_limit(&mut body);
@@ -312,6 +346,7 @@ pub fn prepare_model_request_with_reasoning(
     let cache_mark_count = count_cache_control_marks(&body);
     PreparedModelRequest {
         critical_reasoning,
+        reasoning_adjust,
         body,
         prompt_cache_plan: prompt_cache_plan_audit(&prompt_blocks),
         structured_output,
@@ -339,10 +374,11 @@ pub fn prepare_model_interaction_http_request(
     let mut request = PreparedModelHttpRequest {
         endpoint: config.endpoint(),
         headers: model_http_headers(config),
-        model_request: prepare_model_request_with_reasoning(
+        model_request: prepare_model_request_with_reasoning_adjusted(
             config,
             &interaction.rendered_prompt,
             interaction.critical_reasoning,
+            interaction.reasoning_adjust,
         ),
     };
     if interaction.is_native() {
@@ -855,7 +891,7 @@ fn apply_native_interaction(
                 })],
                 _ => Vec::new(),
             };
-            append_openai_responses_exchanges(&mut input, interaction);
+            append_openai_responses_exchanges(config, &mut input, interaction);
             body["input"] = Value::Array(input);
         }
         ApiProtocol::Anthropic => {
@@ -993,7 +1029,7 @@ fn openai_chat_exchange_messages(
             .first()
             .and_then(|call| call.assistant_continuation.as_ref())
         {
-            if crate::model_requirements::capabilities(config).map(|m| m.id.as_str())
+            if crate::endpoint_wire::continuation_identity(config).as_deref()
                 == Some(metadata.catalog_id.as_str())
                 && config.model == metadata.model
             {
@@ -1047,10 +1083,18 @@ fn openai_responses_exchange_items(exchange: &crate::NativeExchange) -> Vec<Valu
 }
 
 fn append_openai_responses_exchanges(
+    config: &ModelServiceConfig,
     input: &mut Vec<Value>,
     interaction: &ModelInteractionRequest,
 ) {
     let blocks = plan_prompt_cache(&interaction.rendered_prompt);
+    // An opaque compaction item is readable only by the endpoint identity
+    // that produced it; for any other identity the marker stays a message.
+    let request_identity = crate::native_compaction::native_compaction_identity(config);
+    let replay = interaction
+        .native_compaction_replays
+        .iter()
+        .find(|replay| replay.identity == request_identity);
     let mut ordered = Vec::new();
     let mut tail = Vec::new();
     for block in blocks
@@ -1058,6 +1102,20 @@ fn append_openai_responses_exchanges(
         .filter(|block| block.role == PromptBlockRole::User)
     {
         let delta_id = prompt_delta_id(&block.text);
+        if let Some(replay) = replay {
+            if delta_id.as_deref() == Some(replay.record_delta_id.as_str()) {
+                ordered.push(replay.item.clone());
+                continue;
+            }
+            if delta_id
+                .as_deref()
+                .is_some_and(|id| replay.covered_delta_ids.contains(id))
+            {
+                // Covered history is folded into the item; neither its empty
+                // boundary nor its native exchanges may be replayed.
+                continue;
+            }
+        }
         let is_tail = block.text.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER;
         let item = json!({"role":"user","content":[{"type":"input_text","text":block.text}]});
         if is_tail {
@@ -1219,10 +1277,21 @@ fn model_http_headers(config: &ModelServiceConfig) -> Vec<(String, String)> {
     let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
     match config.api_protocol {
         ApiProtocol::OpenAiCompatible | ApiProtocol::OpenAiResponses => {
-            headers.push((
-                "Authorization".to_string(),
-                format!("Bearer {}", config.api_key),
-            ));
+            use crate::endpoint_wire::Auth;
+            headers.push(
+                match config
+                    .openai_compatible
+                    .requirements
+                    .wire
+                    .as_ref()
+                    .map(|w| w.auth)
+                    .unwrap_or_default()
+                {
+                    Auth::Bearer => ("Authorization".into(), format!("Bearer {}", config.api_key)),
+                    Auth::ApiKey => ("api-key".into(), config.api_key.clone()),
+                    Auth::XApiKey => ("x-api-key".into(), config.api_key.clone()),
+                },
+            );
         }
         ApiProtocol::Anthropic => {
             headers.push(("x-api-key".to_string(), config.api_key.clone()));
@@ -1751,9 +1820,7 @@ pub fn parse_model_response(
                 return Err("model_reasoning_continuation_too_large".into());
             }
             call.assistant_continuation = Some(crate::interaction::AssistantContinuation {
-                catalog_id: crate::model_requirements::capabilities(config)
-                    .map(|m| m.id.clone())
-                    .unwrap_or_default(),
+                catalog_id: crate::endpoint_wire::continuation_identity(config).unwrap_or_default(),
                 model: config.model.clone(),
                 reasoning_content: reasoning.to_owned(),
             });

@@ -41,6 +41,9 @@ impl PromptComponentRole {
                 // Ordinary RUNTIME text. Keep its origin so a quote in a user
                 // message or checkpoint cannot suppress a live warning.
                 "resource_caps" | "compaction_rejection" => kind.to_string(),
+                // Provider-native compaction payload: the record header is
+                // looked up by type and the opaque item never renders as text.
+                "native_compaction_record" | "native_compaction_item" => kind.to_string(),
                 "runtime_note"
                 | "user_interrupted_work"
                 | "turn_progress_reminder"

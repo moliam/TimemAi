@@ -1,0 +1,32 @@
+kind: tool
+id: reason_effort
+binding_type: builtin
+binding_name: reason_effort
+summary: Ask for one step of stronger or lighter reasoning when the current depth is clearly wrong for the work.
+description: |
+  Call this only when the current reasoning depth is genuinely hurting the
+  work, not routinely and not out of curiosity.
+  boost: the task needs deeper thought than you are getting, for example a
+  design with competing constraints, a subtle bug whose cause is still hidden
+  after real inspection, or repeated failed attempts that need a different
+  plan.
+  decrease: steps are mechanical (reading files, running straightforward
+  commands, formatting) and answers are taking clearly longer than the work
+  needs. Prefer decrease when progress is fine but slow.
+
+  The result is {"status":"applied"}, or a limit status such as
+  {"status":"cannot boost, already at high limit"} when that direction has
+  nothing left; do not ask again in that direction. Do not call it to report
+  status, and do not call it more than a few times per turn; a flip-flopping
+  pattern is a planning problem, not a depth problem.
+input_schema: |
+  {
+    "type":"object","additionalProperties":false,
+    "properties":{
+      "op":{"type":"string","enum":["boost","decrease"],"description":"One step stronger or lighter reasoning."},
+      "reason":{"type":"string","maxLength":200,"description":"Optional one-line reason shown to the user; not used for decisions."}
+    },
+    "required":["op"]
+  }
+example_json: |
+  {"reason_effort":{"op":"decrease","reason":"remaining steps are mechanical file moves"}}

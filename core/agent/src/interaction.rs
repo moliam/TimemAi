@@ -119,6 +119,8 @@ pub struct CapabilityProbeIdentity {
     pub enable_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +151,15 @@ pub struct InteractionConfig {
     /// Host-loaded durable probe result. Core validates the complete identity
     /// before use and ignores stale or mismatched records.
     pub persisted_capability_probe: Option<PersistedCapabilityProbe>,
+    /// Provider-native context compaction for this endpoint: the user's
+    /// preference plus Core's durable observation of whether the endpoint
+    /// accepted a compaction trigger. Off unless a Host projects it.
+    pub native_compaction: crate::native_compaction::NativeCompactionConfig,
+    /// The user's "allow automatic adjustment" switch for the active
+    /// endpoint, projected by the Host. The Host defaults it to on; when a
+    /// user opted out it is off: the `reason_effort` tool is hidden from the
+    /// model and a model-issued step is rejected even if it guesses the name.
+    pub reasoning_auto_adjust: bool,
 }
 
 impl Default for InteractionConfig {
@@ -164,6 +175,8 @@ impl Default for InteractionConfig {
             native_tools_supported: Some(true),
             capability_probe_endpoint_id: None,
             persisted_capability_probe: None,
+            native_compaction: crate::native_compaction::NativeCompactionConfig::default(),
+            reasoning_auto_adjust: false,
         }
     }
 }
@@ -252,6 +265,14 @@ pub struct ModelInteractionRequest {
     /// compaction. Requirements v1 applies H0 normally and may boost this call;
     /// manual compaction remains at H0. v0 retains legacy behavior.
     pub critical_reasoning: bool,
+    /// Model-requested offset relative to the daily level for this request
+    /// (see `reasoning::resolve_daily`). Persists across turns; only the
+    /// `reason_effort` tool changes it. Legacy (version 0) endpoints ignore it.
+    pub reasoning_adjust: i32,
+    /// Visible provider-native compaction records for replay. The protocol
+    /// layer replaces each record's marker block with the opaque item when
+    /// the request identity matches the record; see `native_compaction`.
+    pub native_compaction_replays: Vec<crate::native_compaction::NativeCompactionReplay>,
 }
 
 impl ModelInteractionRequest {
@@ -269,6 +290,8 @@ impl ModelInteractionRequest {
             send_parallel_tool_calls: false,
             tool_choice: NativeToolChoice::Auto,
             critical_reasoning: false,
+            reasoning_adjust: 0,
+            native_compaction_replays: Vec::new(),
         }
     }
 

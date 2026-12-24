@@ -37,6 +37,7 @@ pub mod chat_library;
 mod command_output;
 mod compaction_recovery;
 pub mod mcp;
+pub mod native_compaction;
 pub use capability::CapabilityHostProfile;
 use capability::CapabilityRegistry;
 mod artifacts;
@@ -50,6 +51,9 @@ pub mod data_layout;
 pub mod diagram;
 #[path = "../../../resources/capabilities/skills/timem_diagram/cli.rs"]
 pub mod diagram_cli;
+#[path = "../../../resources/capabilities/tools/endpoint.rs"]
+pub mod endpoint;
+pub mod endpoint_wire;
 pub mod executor;
 #[path = "../../../resources/capabilities/tools/file_edits.rs"]
 pub mod file_edits;
@@ -69,6 +73,8 @@ pub mod model_stream;
 pub mod model_transport;
 pub mod negotiation;
 mod notification;
+#[path = "../../../resources/capabilities/tools/reason_effort.rs"]
+pub mod reason_effort;
 pub mod reasoning;
 #[path = "../../../resources/capabilities/tools/timer_after.rs"]
 pub mod timer_after;
@@ -158,8 +164,8 @@ pub use file_edits::{FileEditEntry, FileEditOp, FileEditsEvidence};
 pub use host::{
     capability_negotiation_topic_event, context_compress_requested_topic_event,
     context_compress_topic_event, core_initialized_topic_event,
-    core_initialized_topic_event_with_worker, normalize_user_supplements,
-    normalize_user_supplements_with_context, resolve_topic_reply,
+    core_initialized_topic_event_with_worker, native_compaction_fallback_topic_event,
+    normalize_user_supplements, normalize_user_supplements_with_context, resolve_topic_reply,
     running_shell_job_exit_topic_event, runtime_root_repair_help_topic_event,
     session_worker_default_display_name, toolgen_topic_event, topic_event_status_hint,
     work_instruction_load_topic_event, CoreActionTopic, CoreContextCompressTopic,
@@ -208,6 +214,13 @@ pub use model_service_config::{
 pub use model_transport::{
     call_model, call_model_with_cancel, validate_model_private_ca_pem, HttpModelClient,
 };
+pub use native_compaction::{
+    interpret_native_compaction_response, native_compaction_attempt_allowed,
+    native_compaction_enabled, native_compaction_identity, native_compaction_identity_parts,
+    prepare_native_compaction_http_request, prepare_native_compaction_probe_request,
+    NativeCompactionConfig, NativeCompactionFailure, NativeCompactionObservation,
+    NativeCompactionReplay, NATIVE_COMPACTION_PROBE_MAX_OUTPUT_TOKENS,
+};
 pub use negotiation::{
     capability_probe_identity, force_reprobe_interaction, negotiate_interaction,
     negotiate_interaction_outcome, NegotiationOutcome,
@@ -225,6 +238,7 @@ pub use prompt_cache::{
     PromptBlockRole, PromptParts,
 };
 pub use prompt_components::{PromptComponent, PromptComponentRole};
+pub use reasoning::{ReasoningAdjustDirection, ReasoningAdjustOutcome};
 pub use redaction::{redact_value, REDACTED};
 pub use reminder_config::{
     default_config_root, default_resources_dir, load_reminder_tips_config,
@@ -1470,8 +1484,25 @@ pub trait ActionRuntime {
 
     fn on_core_topic_events(&mut self, _events: &[host::CoreTopicEvent]) {}
 
+    fn endpoint_command(&mut self, _command: endpoint::Command) -> Result<Value, String> {
+        Err("endpoint_host_unavailable".into())
+    }
+    fn confirm_endpoint(&mut self, _event: &CoreTopicEvent) -> HostDecision {
+        HostDecision::Decline
+    }
+
     fn request_diagram_review(&mut self, _event: &CoreTopicEvent) -> Option<TopicReply> {
         None
+    }
+
+    /// Stores a model-requested reasoning level as the session's own
+    /// selection for the active endpoint (persisted, re-projected and
+    /// broadcast by the Host). Called by `reason_effort` after a step was
+    /// applied so the user's picker shows the level the next request uses.
+    /// Hosts without a session store return an error; the tool then reports
+    /// the failure instead of pretending the level changed.
+    fn apply_reasoning_level(&mut self, _level: &str) -> Result<(), String> {
+        Err("reasoning_level_host_unavailable".into())
     }
 
     /// Sends a mailbox send request to the runtime-owned mailbox ledger and
@@ -1617,8 +1648,19 @@ impl ActionRuntime for RunningOutputBridge<'_> {
         self.inner.on_core_topic_events(events);
     }
 
+    fn endpoint_command(&mut self, command: endpoint::Command) -> Result<Value, String> {
+        self.inner.endpoint_command(command)
+    }
+    fn confirm_endpoint(&mut self, event: &CoreTopicEvent) -> HostDecision {
+        self.inner.confirm_endpoint(event)
+    }
+
     fn request_diagram_review(&mut self, event: &CoreTopicEvent) -> Option<TopicReply> {
         self.inner.request_diagram_review(event)
+    }
+
+    fn apply_reasoning_level(&mut self, level: &str) -> Result<(), String> {
+        self.inner.apply_reasoning_level(level)
     }
 
     fn request_mail_send(&mut self, event: &host::CoreTopicEvent) -> Option<host::MailSendReply> {
@@ -2209,14 +2251,47 @@ pub enum TurnImageAnchor {
     Supplement(String),
 }
 
+pub const MAX_USER_SYSTEM_PROMPT_BYTES: usize = 8 * 1024;
+
+pub fn validate_user_system_prompt(text: &str) -> Result<(), &'static str> {
+    if text.len() > MAX_USER_SYSTEM_PROMPT_BYTES {
+        return Err("user_system_prompt_too_large");
+    }
+    if text.contains('\0')
+        || response_protocol::KNOWN_PROMPT_BOUNDARIES
+            .iter()
+            .any(|spec| text.contains(spec.static_end))
+    {
+        return Err("user_system_prompt_invalid");
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct AgentCore {
     memory_dir: PathBuf,
     static_prompt: String,
     runtime_system_context: String,
+    user_system_prompt: String,
     skill_library: Option<skills::SkillLibrary>,
     diagram_renderer: Option<diagram::Renderer>,
     diagram_selected: bool,
+    endpoint_available: bool,
+    endpoint_selected: bool,
+    /// Model-requested offset relative to the daily reasoning level (see
+    /// `reasoning::resolve_daily`). Persists across turns until the endpoint
+    /// loses its ordered subset or a new session core is built; only the
+    /// `reason_effort` builtin changes it.
+    reasoning_adjust: i32,
+    reasoning_adjustments: u8,
+    /// True when the active endpoint declares an ordered reasoning subset the
+    /// `reason_effort` tool may move within. Projected by the Host per turn.
+    reasoning_adjust_available: bool,
+    /// Ordered non-disabled levels of the active endpoint's daily policy plus
+    /// the index of the daily level inside it, the same shape
+    /// `model_requirements` resolves against. Used only to report `at_limit`;
+    /// the wire level is always re-resolved from the config.
+    reasoning_levels: Option<(Vec<String>, usize)>,
     diagram_budget: Arc<diagram_cli::Budget>,
     residents: prompt_render::ResidentDeltas,
     rendered_static_prompt: String,
@@ -2452,14 +2527,22 @@ impl AgentCore {
             &assistant_speaker_name,
             ToolCallMode::Inline,
             interface_preferences,
+            "",
         );
         let mut core = Self {
             memory_dir: memory_dir.to_path_buf(),
             static_prompt,
             runtime_system_context: String::new(),
+            user_system_prompt: String::new(),
             skill_library: None,
             diagram_renderer: None,
             diagram_selected: false,
+            endpoint_available: false,
+            endpoint_selected: false,
+            reasoning_adjust: 0,
+            reasoning_adjustments: 0,
+            reasoning_adjust_available: false,
+            reasoning_levels: None,
             diagram_budget: Arc::default(),
             residents: Default::default(),
             rendered_static_prompt,
@@ -2618,6 +2701,7 @@ impl AgentCore {
         if self.resolved_tool_call_mode != ToolCallMode::Native {
             let mut request = ModelInteractionRequest::inline(rendered_prompt);
             request.critical_reasoning = self.reasoning_critical();
+            request.reasoning_adjust = self.reasoning_adjust;
             return request;
         }
         let mut tools = self.capabilities.native_builtin_tool_definitions();
@@ -2642,6 +2726,8 @@ impl AgentCore {
                 NativeToolChoice::Auto
             },
             critical_reasoning: self.reasoning_critical(),
+            reasoning_adjust: self.reasoning_adjust,
+            native_compaction_replays: self.native_compaction_replay().into_iter().collect(),
         }
     }
 
@@ -2790,6 +2876,108 @@ impl AgentCore {
         self.context_compress_required && self.threshold_compaction_reasoning_required
     }
 
+    /// Current model-requested offset relative to the daily reasoning level.
+    pub fn reasoning_adjust(&self) -> i32 {
+        self.reasoning_adjust
+    }
+
+    /// Projects whether the `reason_effort` tool may be offered for this turn
+    /// and exposes or hides it accordingly so the model never spends a call
+    /// on an unavailable one. `available` is the Host's combination of the
+    /// user's "allow automatic adjustment" switch for the active endpoint
+    /// and the endpoint's declared ordered subset; hiding the tool also makes
+    /// `adjust_reasoning` fail closed, so a model that guesses the name
+    /// cannot change anything.
+    pub fn configure_reasoning_adjust(
+        &mut self,
+        available: bool,
+        levels: Option<(Vec<String>, usize)>,
+    ) {
+        let rebase = self.reasoning_adjust_available && self.reasoning_levels != levels;
+        if !rebase
+            && self.reasoning_adjust_available == available
+            && self.capabilities.contains_tool("reason_effort") == available
+        {
+            return;
+        }
+        self.reasoning_adjust_available = available;
+        self.reasoning_levels = levels;
+        self.capabilities.set_reason_effort_tool(available);
+        // A different ordered subset, daily anchor, or no subset at all
+        // re-bases the offset, so a stale step count never leaks into it.
+        if rebase || !available {
+            self.reasoning_adjust = 0;
+        }
+        self.refresh_rendered_static_prompt();
+    }
+
+    /// Applies one model-requested step. The caller has already validated the
+    /// tool input; the result tells the model whether the step changed the
+    /// effective level (`applied`) or already sat at the end of the declared
+    /// subset (`at_limit`) without naming any level.
+    pub fn adjust_reasoning(
+        &mut self,
+        direction: ReasoningAdjustDirection,
+    ) -> Result<(ReasoningAdjustOutcome, Option<String>), &'static str> {
+        use crate::reasoning::{
+            MAX_REASONING_ADJUSTMENTS_PER_TURN, REASONING_ADJUST_MAX, REASONING_ADJUST_MIN,
+        };
+        if !self.reasoning_adjust_available {
+            return Err("reasoning_adjust_unavailable");
+        }
+        if self.reasoning_adjustments >= MAX_REASONING_ADJUSTMENTS_PER_TURN {
+            return Err("reasoning_adjust_exhausted");
+        }
+        self.reasoning_adjustments += 1;
+        let delta = match direction {
+            ReasoningAdjustDirection::Boost => 1,
+            ReasoningAdjustDirection::Decrease => -1,
+        };
+        let next =
+            (self.reasoning_adjust + delta).clamp(REASONING_ADJUST_MIN, REASONING_ADJUST_MAX);
+        let Some((levels, anchor)) = &self.reasoning_levels else {
+            self.reasoning_adjust = next;
+            return Ok((ReasoningAdjustOutcome::Applied, None));
+        };
+        let from = crate::reasoning::shifted_level(levels, *anchor, self.reasoning_adjust);
+        let to = crate::reasoning::shifted_level(levels, *anchor, next);
+        // A step that changes nothing (already at an end of the enabled
+        // range) must not move the counter either, otherwise a no-op at the
+        // boundary would silently pre-pay the opposite step later.
+        match (&from, &to) {
+            (Some(a), Some(b)) if a == b => Ok((
+                ReasoningAdjustOutcome::AtLimit {
+                    at_high: levels.last().is_some_and(|top| top == a),
+                },
+                None,
+            )),
+            _ => {
+                self.reasoning_adjust = next;
+                Ok((ReasoningAdjustOutcome::Applied, to))
+            }
+        }
+    }
+
+    /// Restores the offset after a failed Host storage so a step the Host
+    /// never accepted is not kept as a pending offset. Package-private to
+    /// the `reason_effort` executor.
+    pub fn restore_reasoning_adjust(&mut self, previous: i32) {
+        self.reasoning_adjust = previous;
+        self.reasoning_adjustments = self.reasoning_adjustments.saturating_sub(1);
+    }
+
+    /// Re-bases the offset after the Host stored `level` as the session's
+    /// own selection: the stored level is the new daily level, so the next
+    /// request sends it directly and later steps count from it again.
+    pub fn reasoning_level_stored(&mut self, level: &str) {
+        if let Some((levels, _)) = &self.reasoning_levels {
+            if let Some(anchor) = levels.iter().position(|l| l == level) {
+                self.reasoning_levels = Some((levels.clone(), anchor));
+            }
+        }
+        self.reasoning_adjust = 0;
+    }
+
     fn register_native_exchange(&mut self, exchange: NativeExchange) {
         self.native_exchanges.push(exchange);
     }
@@ -2848,9 +3036,13 @@ impl AgentCore {
         fork.bash_approval_mode = self.bash_approval_mode;
         fork.assistant_speaker_name = self.assistant_speaker_name.clone();
         fork.runtime_system_context = self.runtime_system_context.clone();
+        fork.user_system_prompt = self.user_system_prompt.clone();
         fork.assistant_replay_mode = self.assistant_replay_mode;
         fork.current_prompt_cwd = cwd.as_ref().to_path_buf();
         fork.tool_repo_session_id = self.tool_repo_session_id.clone();
+        fork.endpoint_available = self.endpoint_available;
+        fork.reasoning_adjust_available = self.reasoning_adjust_available;
+        fork.reasoning_levels = self.reasoning_levels.clone();
         fork.skill_library = self.skill_library.clone();
         fork.diagram_renderer = self.diagram_renderer;
         fork.refresh_session_skills();
@@ -2877,6 +3069,22 @@ impl AgentCore {
         }
         self.runtime_system_context = context.to_string();
         self.refresh_rendered_static_prompt();
+    }
+
+    /// Replaces the user-owned System suffix for this session only.
+    pub fn set_user_system_prompt(&mut self, text: String) -> Result<bool, &'static str> {
+        validate_user_system_prompt(&text)?;
+        let text = if text.trim().is_empty() {
+            String::new()
+        } else {
+            text
+        };
+        if self.user_system_prompt == text {
+            return Ok(false);
+        }
+        self.user_system_prompt = text;
+        self.refresh_rendered_static_prompt();
+        Ok(true)
     }
 
     pub fn assistant_speaker_name(&self) -> &str {
@@ -3584,6 +3792,13 @@ impl AgentCore {
         self.refresh_session_skills();
     }
 
+    /// A host must actually provide the private request/reply path before
+    /// the selected product guide or its tool can be used.
+    pub fn enable_endpoint_authoring(&mut self) {
+        self.endpoint_available = true;
+        self.refresh_session_skills();
+    }
+
     pub fn bind_skill_library(&mut self, library: skills::SkillLibrary) {
         self.skill_library = Some(library);
         self.refresh_session_skills();
@@ -3601,6 +3816,7 @@ impl AgentCore {
                         .capabilities
                         .contains_tool(crate::os::local_shell_tool_name())
                     && self.capabilities.contains_tool("readfile"),
+                self.endpoint_available && self.capabilities.contains_tool("readfile"),
             )
             .unwrap_or_else(|error| {
                 eprintln!("[timem_skill_warning] {error}");
@@ -3608,6 +3824,11 @@ impl AgentCore {
             });
         self.residents.session_skills = next.index;
         self.diagram_selected = next.diagram;
+        self.endpoint_selected = next.self_modify;
+        if self.capabilities.contains_tool("endpoint") != next.self_modify {
+            self.capabilities.set_endpoint_tool(next.self_modify);
+            self.refresh_rendered_static_prompt();
+        }
     }
 
     fn refresh_rendered_static_prompt(&mut self) {
@@ -3627,8 +3848,10 @@ impl AgentCore {
             &self.assistant_speaker_name,
             self.resolved_tool_call_mode,
             self.interface_preferences,
+            &self.user_system_prompt,
         );
     }
+
     pub fn set_capability_registry(&mut self, capabilities: CapabilityRegistry) {
         self.capabilities = capabilities.without_tool("toolgen");
         self.refresh_session_skills();
@@ -3675,6 +3898,7 @@ impl AgentCore {
         self.capabilities = base_capabilities
             .with_mcp_tools(&tools)?
             .without_tool("toolgen");
+        self.refresh_session_skills();
         self.mcp_runtime = runtime;
         self.mcp_servers = servers
             .into_iter()
@@ -4065,10 +4289,15 @@ impl AgentCore {
         let mut visible_delta_ids = BTreeSet::new();
         let mut visible_slice_count = 0usize;
         let mut text_tokens = 0_u32;
+        // A visible provider compaction record folds the covered deltas' tool
+        // exchanges into its opaque item; they no longer enter the request.
+        let native_compaction_covered = self.native_compaction_covered_in_view();
         for delta in &self.deltas {
             // Native rendering retains delta boundaries even without text slices:
             // their owned tool exchanges still enter the model request.
-            if self.resolved_tool_call_mode == ToolCallMode::Native {
+            if self.resolved_tool_call_mode == ToolCallMode::Native
+                && !native_compaction_covered.contains(&delta.delta_id)
+            {
                 visible_delta_ids.insert(delta.delta_id.clone());
             }
             for slice in
@@ -4076,7 +4305,10 @@ impl AgentCore {
             {
                 visible_delta_ids.insert(delta.delta_id.clone());
                 visible_slice_count += 1;
-                text_tokens = text_tokens.saturating_add(estimate_prompt_tokens(&slice.text));
+                text_tokens = text_tokens.saturating_add(
+                    Self::native_compaction_record_tokens(&slice)
+                        .unwrap_or_else(|| estimate_prompt_tokens(&slice.text)),
+                );
             }
         }
         let native_tokens = self
@@ -4800,6 +5032,9 @@ impl AgentCore {
         self.forced_compaction_refusals = 0;
         self.current_round = 0;
         self.round_budget = self.configured_round_budget;
+        // The offset persists across turns (user decision); only the per-turn
+        // adjustment budget restarts.
+        self.reasoning_adjustments = 0;
         self.current_stats = UsageStats::zero();
         self.repair_attempted = false;
         self.diagram_budget = Arc::default();
@@ -5455,27 +5690,9 @@ impl AgentCore {
             self.manual_compact_trailer_pending = false;
             self.process_scope_prompted_session = None;
             // Resident work and skill slots are outside the compressed timeline.
-            // Worker-role descriptions and the tool-repository hint are
-            // anchors too. Re-inject only when compaction actually dropped
-            // them, so a retained copy is never duplicated.
-            for context in self.last_worker_role_contexts.clone() {
-                if !self.visible_context_contains(&context) {
-                    slices.push(("runtime_note".to_string(), context));
-                }
-            }
-            if let Some(context) = self.last_tool_repo_hint_context.clone() {
-                if !self.visible_context_contains(&context) {
-                    slices.push(("runtime_note".to_string(), context));
-                }
-            }
-            if let Some(note) = self.take_process_aggregate_scopes_if_needed() {
-                slices.push(("runtime_note".to_string(), note));
-            }
-            // The restart fact must survive compaction summaries that dropped
-            // the original notice.
-            if let Some(restate) = self.restart_notice_restate.clone() {
-                slices.push(("runtime_note".to_string(), restate));
-            }
+            // Worker roles, the tool repository, process scopes and the restart
+            // fact are anchors too; re-inject only what compaction dropped.
+            slices.extend(self.compaction_anchor_notes());
         }
         if compacted_successfully {
             // The compacted request history no longer carries the previously
@@ -5526,45 +5743,9 @@ impl AgentCore {
             // Keep every assistant-authored compaction summary, but retire the
             // prior CWD/memo confirmation before appending its replacement.
             self.hide_prompt_slices_by_type("context_compressed");
-            // The runtime-held memo survives compaction; restate it so the
-            // next submission still carries the long-task reminder.
-            let memo_line = self
-                .active_memo
-                .as_ref()
-                .map(|memo| format!("\nmemo active: {memo}"))
-                .unwrap_or_default();
-            // Timers survive compaction; restate them so the compacted
-            // context still expects their prompts to arrive later.
-            let timers_line = self.active_timers_confirmation_line();
-            // The compacted context no longer carries the mailbox address;
-            // restate it once in this runtime confirmation instead of on every
-            // request.
-            let mailbox_line = self
-                .mailbox_reminder_line()
-                .map(|line| format!("\n{line}"))
-                .unwrap_or_default();
-            // Detached jobs are invisible to the summary; restate them so the
-            // model does not assume everything finished.
-            let jobs_line = self
-                .running_jobs_reminder_line()
-                .map(|line| format!("\n{line}"))
-                .unwrap_or_default();
-            // The resident work-file delta already carries the pointer.
-            // Only fall back to the bare path when no context was accepted yet.
-            let work_file_line = if self.residents.work_file.is_none() {
-                self.session_work_file
-                    .as_ref()
-                    .map(|path| format!("\nsession work file: {path}"))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
             slices.push((
                 "context_compressed".to_string(),
-                format!(
-                    "context compressed successfully.\nCWD: {}{memo_line}{timers_line}{mailbox_line}{jobs_line}{work_file_line}",
-                    self.current_prompt_cwd.display()
-                ),
+                self.context_compressed_note(),
             ));
             self.pending_runtime_state_reminder = false;
         }
@@ -6963,6 +7144,16 @@ impl AgentCore {
 
     fn render_prompt_slices(&self) -> Vec<PromptSlice> {
         prompt_render::render_prompt_slices(&self.deltas)
+            .into_iter()
+            .map(|mut slice| {
+                // The record header is opaque metadata; searches and context
+                // views see the same marker the model sees.
+                if slice.prompt_type == native_compaction::NATIVE_COMPACTION_RECORD_PROMPT_TYPE {
+                    slice.text = native_compaction::NATIVE_COMPACTION_MARKER.to_string();
+                }
+                slice
+            })
+            .collect()
     }
     fn remaining_rounds(&self) -> u32 {
         if self.round_budget == UNLIMITED_ROUND_BUDGET {
@@ -9196,6 +9387,70 @@ Runtime tool_call ids:",
         })
     }
 
+    /// Runtime anchors a compaction may have dropped from the visible context:
+    /// worker roles, the tool-repository hint, process scopes and the restart
+    /// fact. Shared by the model-driven and the provider-native strategies.
+    fn compaction_anchor_notes(&mut self) -> Vec<(String, String)> {
+        let mut notes = Vec::new();
+        // Resident work and skill slots are outside the compressed timeline.
+        // Re-inject only what compaction actually dropped, so a retained copy
+        // is never duplicated.
+        for context in self.last_worker_role_contexts.clone() {
+            if !self.visible_context_contains(&context) {
+                notes.push(("runtime_note".to_string(), context));
+            }
+        }
+        if let Some(context) = self.last_tool_repo_hint_context.clone() {
+            if !self.visible_context_contains(&context) {
+                notes.push(("runtime_note".to_string(), context));
+            }
+        }
+        if let Some(note) = self.take_process_aggregate_scopes_if_needed() {
+            notes.push(("runtime_note".to_string(), note));
+        }
+        // The restart fact must survive compaction summaries that dropped
+        // the original notice.
+        if let Some(restate) = self.restart_notice_restate.clone() {
+            notes.push(("runtime_note".to_string(), restate));
+        }
+        notes
+    }
+
+    /// The runtime confirmation that follows every successful compaction. The
+    /// compacted context no longer carries CWD, the memo, timers, the mailbox
+    /// address, detached jobs or the work-file pointer; they are restated once
+    /// here instead of on every request.
+    fn context_compressed_note(&self) -> String {
+        let memo_line = self
+            .active_memo
+            .as_ref()
+            .map(|memo| format!("\nmemo active: {memo}"))
+            .unwrap_or_default();
+        let timers_line = self.active_timers_confirmation_line();
+        let mailbox_line = self
+            .mailbox_reminder_line()
+            .map(|line| format!("\n{line}"))
+            .unwrap_or_default();
+        let jobs_line = self
+            .running_jobs_reminder_line()
+            .map(|line| format!("\n{line}"))
+            .unwrap_or_default();
+        // The resident work-file delta already carries the pointer. Only fall
+        // back to the bare path when no context was accepted yet.
+        let work_file_line = if self.residents.work_file.is_none() {
+            self.session_work_file
+                .as_ref()
+                .map(|path| format!("\nsession work file: {path}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        format!(
+            "context compressed successfully.\nCWD: {}{memo_line}{timers_line}{mailbox_line}{jobs_line}{work_file_line}",
+            self.current_prompt_cwd.display()
+        )
+    }
+
     /// Hide every visible slice with the exact structured prompt type. Used
     /// when lifecycle cleanup must not reinterpret or match user/model text.
     fn hide_prompt_slices_by_type(&mut self, prompt_type: &str) {
@@ -9248,6 +9503,9 @@ Runtime tool_call ids:",
         let estimated_before_tokens = self.dynamic_context_token_estimate().total_tokens();
         let before_delta_count = self.deltas.len();
         if !delta_id_set.is_empty() {
+            // Discarding a provider compaction record orphans the history it
+            // hid; restore that history before the record disappears.
+            self.restore_native_compaction_covered(&delta_id_set);
             self.deltas
                 .retain(|delta| !delta_id_set.contains(&delta.delta_id));
             self.native_exchanges

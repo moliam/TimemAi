@@ -110,6 +110,8 @@ fn acceptance_request(
         send_parallel_tool_calls: parallel,
         tool_choice,
         critical_reasoning: critical,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     }
 }
 
@@ -367,4 +369,150 @@ fn every_catalog_profile_accepts_chat_compression_and_tool_scenarios() {
         "目录只覆盖了 {} 个 provider，新增厂商可能漏了验收",
         providers.len()
     );
+}
+
+#[test]
+fn custom_endpoint_wire_is_checked_across_levels_tools_and_continuations() {
+    let mut cfg = acceptance_config(
+        "fixture-model",
+        "",
+        "openai-compatible",
+        "https://example.invalid/v1",
+        true,
+        Some("low"),
+    );
+    cfg.openai_compatible.catalog_id = None;
+    cfg.interaction.model_endpoint_id = Some("one".into());
+    cfg.interaction.capability_probe_endpoint_id = Some("one".into());
+    cfg.openai_compatible.requirements = serde_json::from_value(json!({
+        "version":1, "allowed_reasoning":["none","low","high","max"], "adaptive_reasoning":true,
+        "wire":{"omit_stream_options":true,"auth":"x_api_key","replay_reasoning_content":true,
+            "reasoning_by_effort":{
+                "none":{"enable_thinking":false},
+                "low":{"reasoning_effort":"light","thinking":{"type":"enabled"}},
+                "high":{"chat_template_kwargs":{"enable_thinking":true},"thinking_budget":4096,"deliberation":{"cap":4096}},
+                "max":{}
+            }}
+    })).unwrap();
+    let ordinary = acceptance_request(
+        ToolCallMode::Inline,
+        vec![],
+        NativeToolChoice::Auto,
+        vec![],
+        false,
+        false,
+    );
+    let req = prepare_model_interaction_http_request(&cfg, &ordinary);
+    assert!(req
+        .headers
+        .contains(&("x-api-key".into(), cfg.api_key.clone())));
+    assert!(!req
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+    let body = req.model_request.body;
+    assert_eq!(body["reasoning_effort"], "light");
+    assert!(body.get("stream_options").is_none());
+    crate::model_payload::validate_request(&cfg, &body, false, 0).unwrap();
+    let critical = acceptance_request(
+        ToolCallMode::Native,
+        vec![acceptance_tool()],
+        NativeToolChoice::Required,
+        vec![],
+        true,
+        true,
+    );
+    let mut body = body_for(&cfg, &critical);
+    assert_eq!(body["thinking_budget"], 4096);
+    assert_eq!(body["deliberation"]["cap"], 4096);
+    assert_eq!(body["tool_choice"], "auto");
+    assert_eq!(body["parallel_tool_calls"], true);
+    assert_admissible(&cfg, &body, "custom chat");
+    crate::model_payload::validate_request(&cfg, &body, true, 0).unwrap();
+    body["tool_choice"] = json!("required");
+    assert!(validate_request(&cfg, &body).is_err());
+    body["deliberation"]["cap"] = json!(7);
+    assert!(crate::model_payload::validate_request(&cfg, &body, true, 0).is_err());
+    let parsed = parse_model_response(&cfg,&json!({"choices":[{"finish_reason":"tool_calls","message":{
+        "reasoning_content":REASONING_MARKER,"tool_calls":[{"id":"call_acceptance_1","type":"function","function":{"name":"timem_acceptance_probe","arguments":"{\"slot\":1}"}}]
+    }}]})).unwrap();
+    let exchange = NativeExchange {
+        delta_id: RESUME_DELTA_ID.into(),
+        assistant_text: String::new(),
+        calls: parsed.tool_calls,
+        results: vec![NativeToolResult {
+            call_id: "call_acceptance_1".into(),
+            name: "timem_acceptance_probe".into(),
+            content: "ok".into(),
+            is_error: false,
+        }],
+    };
+    let resume = acceptance_request(
+        ToolCallMode::Native,
+        vec![acceptance_tool()],
+        NativeToolChoice::Auto,
+        vec![exchange],
+        false,
+        false,
+    );
+    assert!(body_for(&cfg, &resume)
+        .to_string()
+        .contains(REASONING_MARKER));
+    cfg.interaction.model_endpoint_id = Some("other".into());
+    assert!(!body_for(&cfg, &resume)
+        .to_string()
+        .contains(REASONING_MARKER));
+    for effort in ["max", "none"] {
+        cfg.openai_compatible.reasoning_effort = Some(effort.into());
+        let b = body_for(&cfg, &ordinary);
+        assert!(b.get("reasoning_effort").is_none());
+        assert!(b.get("deliberation").is_none());
+        assert_eq!(
+            b.get("enable_thinking"),
+            (effort == "none").then_some(&Value::Bool(false))
+        );
+        crate::model_payload::validate_request(&cfg, &b, false, 0).unwrap();
+    }
+    let before = crate::capability_probe_identity(&cfg);
+    cfg.openai_compatible
+        .requirements
+        .wire
+        .as_mut()
+        .unwrap()
+        .omit_stream_options = false;
+    assert_ne!(before, crate::capability_probe_identity(&cfg));
+    for field in [
+        "model",
+        "messages",
+        "tools",
+        "command",
+        "api_key",
+        "stream",
+        "output_config",
+        "reasoning_EFFORT",
+    ] {
+        let mut invalid = cfg.clone();
+        invalid
+            .openai_compatible
+            .requirements
+            .wire
+            .as_mut()
+            .unwrap()
+            .reasoning_by_effort
+            .get_mut("high")
+            .unwrap()
+            .insert(field.into(), json!(true));
+        assert!(crate::model_requirements::validate_config(&invalid).is_err());
+    }
+    cfg.request_fields.insert("deliberation".into(), json!({}));
+    assert!(crate::model_requirements::validate_config(&cfg).is_err());
+    cfg.request_fields.remove("deliberation");
+    cfg.openai_compatible
+        .requirements
+        .wire
+        .as_mut()
+        .unwrap()
+        .reasoning_by_effort
+        .remove("high");
+    assert!(crate::model_requirements::validate_config(&cfg).is_err());
 }

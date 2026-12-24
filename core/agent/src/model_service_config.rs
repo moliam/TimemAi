@@ -268,6 +268,15 @@ fn model_service_config_from_sources_with_key_policy(
         interaction: crate::InteractionConfig {
             tool_call_mode,
             parallel_tool_calls,
+            native_compaction: crate::native_compaction::NativeCompactionConfig {
+                // Direct configuration (CLI/env) opts in explicitly; Hosts
+                // project the per-endpoint preference instead.
+                enabled: match env.get("TIMEM_NATIVE_COMPACTION") {
+                    Some(value) => parse_bool_env("TIMEM_NATIVE_COMPACTION", value)?,
+                    None => false,
+                },
+                observation: None,
+            },
             ..crate::InteractionConfig::default()
         },
         openai_compatible: OpenAiCompatibleOptions {

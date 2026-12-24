@@ -85,7 +85,7 @@ pub(super) fn selected(roots: &[Root], name: &str, choice: &Choice) -> Option<Sk
     if builtin::is_reference(&choice.root, &choice.path)
         && roots.iter().any(|r| r.scope == SkillScope::Builtin)
     {
-        let entry = builtin::entry();
+        let entry = builtin::entry(choice.path.to_str()?);
         return (entry.id == choice.id && entry.name == name).then_some(entry);
     }
     let root = roots
@@ -221,19 +221,33 @@ impl Settings {
         let mut bytes = 0;
         for root in roots {
             if root.scope == SkillScope::Builtin {
-                let mut entry = builtin::entry();
-                entry.enabled = self.choices.get(&entry.name).is_some_and(|c| {
-                    c.enabled && builtin::is_reference(&c.root, &c.path) && c.id == entry.id
-                });
-                if entry.enabled {
-                    active.insert(entry.name.clone());
-                }
                 let installed = builtin::installed_path();
-                if let Some(path) = installed.as_deref().and_then(Path::to_str) {
-                    entry.path = path.to_owned();
-                }
-                if Some(entry.id.as_str()) == preview_id {
-                    preview = Some((entry.path.clone(), builtin::TEXT.into()));
+                let mut entries = Vec::new();
+                for uri in builtin::URIS {
+                    let mut entry = builtin::entry(uri);
+                    entry.enabled = self.choices.get(&entry.name).is_some_and(|c| {
+                        c.enabled
+                            && builtin::is_reference(&c.root, &c.path)
+                            && matches!(
+                                c.path.to_str(),
+                                Some(path) if path == *uri
+                                    || (*uri == builtin::SELF_MODIFY && path == builtin::SELF_MODIFY_LEGACY)
+                            )
+                            && c.id == entry.id
+                    });
+                    if entry.enabled {
+                        active.insert(entry.name.clone());
+                    }
+                    if *uri == builtin::DIAGRAM {
+                        if let Some(path) = installed.as_deref().and_then(Path::to_str) {
+                            entry.path = path.to_owned();
+                        }
+                    }
+                    if Some(entry.id.as_str()) == preview_id {
+                        preview = builtin::builtin_document(uri, true, true)
+                            .map(|text| (entry.path.clone(), text.into()));
+                    }
+                    entries.push(entry);
                 }
                 directories.push(SkillDirectory {
                     path: installed
@@ -242,7 +256,7 @@ impl Settings {
                         .unwrap_or(builtin::ROOT)
                         .to_owned(),
                     scope: SkillScope::Builtin,
-                    entries: vec![entry],
+                    entries,
                     skipped: 0,
                     limited: false,
                     unavailable: false,

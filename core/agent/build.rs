@@ -8,6 +8,8 @@ fn main() {
         "../../resources/capabilities/tools/capmgr.yaml",
         "../../resources/capabilities/tools/memmgr.yaml",
         "../../resources/capabilities/skills/timem_diagram/SKILL.md",
+        "../../resources/capabilities/skills/self-modify/SKILL.md",
+        "../../resources/capabilities/tools/endpoint.yaml",
         "../../resources/capabilities/skills/timem_diagram/cli.rs",
         "../../resources/capabilities/skills/timem_diagram/channel.rs",
         "../../resources/capabilities/tools/readfile.yaml",

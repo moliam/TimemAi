@@ -114,12 +114,15 @@ fn higher_than_h0_trailer_is_injected_only_for_a_real_reasoning_upgrade() {
     let base = format!("body\n\n{}", crate::prompt_render::RESPONSE_TRAILER);
     let mut h0_request = crate::ModelInteractionRequest::inline(base.clone());
     h0_request.critical_reasoning = false;
-    assert_eq!(apply_higher_than_h0_trailer(&config, &mut h0_request), None);
+    assert_eq!(
+        apply_reasoning_change_trailer(&config, &mut h0_request, None),
+        None
+    );
     assert_eq!(h0_request.rendered_prompt, base);
 
     let mut upgraded_request = crate::ModelInteractionRequest::inline(base.clone());
     upgraded_request.critical_reasoning = true;
-    let upgrade = apply_higher_than_h0_trailer(&config, &mut upgraded_request).unwrap();
+    let upgrade = apply_reasoning_change_trailer(&config, &mut upgraded_request, None).unwrap();
     assert_eq!(
         (upgrade.from.as_str(), upgrade.to.as_str()),
         ("low", "high")
@@ -132,7 +135,7 @@ fn higher_than_h0_trailer_is_injected_only_for_a_real_reasoning_upgrade() {
     let mut non_upgraded_critical = crate::ModelInteractionRequest::inline(base.clone());
     non_upgraded_critical.critical_reasoning = true;
     assert_eq!(
-        apply_higher_than_h0_trailer(&config, &mut non_upgraded_critical),
+        apply_reasoning_change_trailer(&config, &mut non_upgraded_critical, None),
         None
     );
     assert_eq!(non_upgraded_critical.rendered_prompt, base);
@@ -164,7 +167,7 @@ fn higher_than_h0_trailer_preserves_context_compression_protocol() {
     ] {
         let mut request = crate::ModelInteractionRequest::inline(format!("body\n\n{source}"));
         request.critical_reasoning = true;
-        assert!(apply_higher_than_h0_trailer(&config, &mut request).is_some());
+        assert!(apply_reasoning_change_trailer(&config, &mut request, None).is_some());
         let (body, trailer) =
             crate::prompt_render::split_formatted_response_trailer(&request.rendered_prompt);
         assert_eq!(body, "body");

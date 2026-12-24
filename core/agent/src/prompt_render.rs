@@ -306,6 +306,7 @@ pub(crate) fn render_static_prompt_for_mode(
         assistant_heading,
         tool_call_mode,
         InterfacePreferences::default(),
+        "",
     )
 }
 
@@ -316,6 +317,7 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     assistant_heading: &str,
     tool_call_mode: ToolCallMode,
     interface_preferences: InterfacePreferences,
+    user_system_prompt: &str,
 ) -> String {
     // 1. Fill {{RESPONSE_PROTOCOL_SECTION}} from protocol suite
     let protocol_section = if tool_call_mode == ToolCallMode::Native {
@@ -415,6 +417,12 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
         static_prompt
     };
 
+    // This is literal user text, not another input to template substitution.
+    let static_prompt = if user_system_prompt.is_empty() {
+        static_prompt
+    } else {
+        format!("{static_prompt}\n\n## User-defined system prompt for this session\n\n{user_system_prompt}")
+    };
     protocol_suite
         .prompt_boundaries()
         .wrap_static_prompt(&static_prompt)
@@ -571,6 +579,18 @@ pub(crate) fn append_rendered_deltas_for_mode(
                 && last_slice_index + 1 == slice.slice_index;
             last_component_id = slice.component_id.clone();
             last_slice_index = slice.slice_index;
+            // A provider compaction record header is metadata: one marker line
+            // stands in for the opaque item and continuation chunks add nothing.
+            let is_compaction_record =
+                slice.prompt_type == crate::native_compaction::NATIVE_COMPACTION_RECORD_PROMPT_TYPE;
+            if is_compaction_record && is_continuation {
+                continue;
+            }
+            let visible_text = if is_compaction_record {
+                crate::native_compaction::NATIVE_COMPACTION_MARKER
+            } else {
+                slice.text.as_str()
+            };
             if is_raw_xml_assistant_response(&slice.prompt_type, boundaries) {
                 if let Some(previous_role) = last_role.take() {
                     if let Some(close) =
@@ -610,9 +630,9 @@ pub(crate) fn append_rendered_deltas_for_mode(
             }
             if is_continuation {
                 if boundaries.uses_xml_role_elements() {
-                    out.push_str(&escape_xml_text(&slice.text));
+                    out.push_str(&escape_xml_text(visible_text));
                 } else {
-                    out.push_str(&slice.text);
+                    out.push_str(visible_text);
                 }
                 last_was_action_result = is_action_result_prompt_type(&slice.prompt_type);
                 continue;
@@ -656,15 +676,15 @@ pub(crate) fn append_rendered_deltas_for_mode(
                 });
             } else if boundaries.uses_xml_role_elements() {
                 out.push_str(&escape_xml_text(if next_joins {
-                    slice.text.as_str()
+                    visible_text
                 } else {
-                    slice.text.trim()
+                    visible_text.trim()
                 }));
             } else {
                 out.push_str(if next_joins {
-                    slice.text.as_str()
+                    visible_text
                 } else {
-                    slice.text.trim()
+                    visible_text.trim()
                 });
             }
             // A following same-component chunk reattaches verbatim, so this
@@ -715,6 +735,10 @@ pub(crate) fn render_delta_slices(delta: &PromptDelta) -> Vec<PromptSlice> {
         .slices
         .iter()
         .filter(|slice| !delta.hidden_slice_ids.contains(&slice.slice_id))
+        // The opaque provider compaction item is protocol payload, never text.
+        .filter(|slice| {
+            slice.prompt_type != crate::native_compaction::NATIVE_COMPACTION_ITEM_PROMPT_TYPE
+        })
         .cloned()
         .collect()
 }

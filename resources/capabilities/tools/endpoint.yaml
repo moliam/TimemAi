@@ -1,0 +1,24 @@
+kind: tool
+id: endpoint
+binding_type: builtin
+binding_name: endpoint
+summary: Inspect or author live model endpoints with the self-modify skill and individual approval.
+description: |
+  Read the built-in self-modify SKILL.md first. list/get are redacted. validate
+  checks a JSON draft offline. save asks for one-time confirmation, then
+  persists and broadcasts the actual endpoint. For edits pass both id and
+  revision from get. Never supply credentials or send a masked value.
+input_schema: |
+  {
+    "type":"object","additionalProperties":false,
+    "properties":{
+      "op":{"type":"string","enum":["list","get","validate","save"]},
+      "offset":{"type":"integer","minimum":0,"description":"List page offset."},
+      "id":{"type":"string","minLength":1,"maxLength":128,"description":"Get or edit a Host endpoint."},
+      "revision":{"type":"string","minLength":1,"maxLength":128,"description":"Required on edits; use get first."},
+      "json":{"type":"string","minLength":2,"maxLength":16384,"description":"One serialized self-modify create object or partial edit. No secrets."}
+    },
+    "required":["op"]
+  }
+example_json: |
+  {"endpoint":{"op":"list"}}

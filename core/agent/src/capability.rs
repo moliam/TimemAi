@@ -31,6 +31,10 @@ const MAILBOX_MANIFEST: &str = include_str!("../../../resources/capabilities/too
 const TOOLGEN_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/toolgen.yaml");
 const TURN_FINISHED_MANIFEST: &str =
     include_str!("../../../resources/capabilities/tools/task_finished.yaml");
+/// Compiled but not registered by `builtin()`: the Host exposes it only when
+/// the active endpoint declares an ordered reasoning subset.
+const REASON_EFFORT_MANIFEST: &str =
+    include_str!("../../../resources/capabilities/tools/reason_effort.yaml");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityBinding {
@@ -492,6 +496,19 @@ impl CapabilityRegistry {
         Ok(self)
     }
 
+    pub(crate) fn set_endpoint_tool(&mut self, enabled: bool) {
+        if enabled {
+            let manifest = parse_tool_manifest(include_str!(
+                "../../../resources/capabilities/tools/endpoint.yaml"
+            ))
+            .expect("built-in endpoint manifest");
+            validate_manifest(&manifest).expect("valid endpoint tool");
+            self.tools.insert(manifest.id.clone(), manifest);
+        } else {
+            self.tools.remove("endpoint");
+        }
+    }
+
     pub(crate) fn enable_toolgen(&mut self) -> Result<(), String> {
         let mut manifest = parse_tool_manifest(TOOLGEN_MANIFEST)?;
         inject_platform_prompt_values(&mut manifest, self.host_profile);
@@ -501,6 +518,20 @@ impl CapabilityRegistry {
         }
         self.tools.insert(manifest.id.clone(), manifest);
         Ok(())
+    }
+
+    /// The `reason_effort` tool is only meaningful when the model may move
+    /// within a declared ordered reasoning subset; the Host projects that per
+    /// turn and hides the tool otherwise.
+    pub(crate) fn set_reason_effort_tool(&mut self, enabled: bool) {
+        if enabled {
+            let manifest = parse_tool_manifest(REASON_EFFORT_MANIFEST)
+                .expect("built-in reason_effort manifest");
+            validate_manifest(&manifest).expect("valid reason_effort tool");
+            self.tools.insert(manifest.id.clone(), manifest);
+        } else {
+            self.tools.remove("reason_effort");
+        }
     }
 
     pub(crate) fn disable_toolgen(&mut self) {

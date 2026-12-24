@@ -291,9 +291,29 @@ pub enum CoreSessionWorkerEvent {
     /// but must not rewrite it from worker/topic arrival order.
     TurnProjection(agent_core::TurnProjection),
     Topics(Vec<CoreTopicEvent>),
+    /// Private capability call. Never serialized into the public event stream.
+    EndpointCommand {
+        command: agent_core::endpoint::Command,
+        reply: mpsc::SyncSender<Result<serde_json::Value, String>>,
+        expires: Instant,
+        cancelled: Arc<AtomicBool>,
+    },
+    /// Private request/ reply: store `level` as the session's own reasoning
+    /// selection for the active endpoint so the picker and the next request
+    /// agree. Never serialized into the public event stream.
+    ReasoningLevelApply {
+        level: String,
+        reply: mpsc::SyncSender<Result<(), String>>,
+        expires: Instant,
+        cancelled: Arc<AtomicBool>,
+    },
     CapabilityProbePersistence {
         identity: agent_core::CapabilityProbeIdentity,
         record: Option<agent_core::PersistedCapabilityProbe>,
+    },
+    NativeCompactionObservationPersistence {
+        endpoint_id: String,
+        observation: Option<agent_core::NativeCompactionObservation>,
     },
     ModelRequest {
         round: u32,
@@ -504,6 +524,7 @@ enum PendingRuntimeUpdate {
         value: String,
     },
     MaxRounds(u32),
+    UserSystemPrompt(String),
     ClaudeCodexToolDiscovery(bool),
     ModelToolResultBytes(usize),
     ContextCompressThresholdPercent(u8),
@@ -1252,6 +1273,21 @@ impl CoreSessionWorkerHandle {
             PendingRuntimeUpdate::OpenAiCompatible { key, value },
             CoreSessionWorkerCommand::RuntimeConfigUpdated,
         )
+    }
+
+    /// Coalesced; read at the next request boundary without creating a turn.
+    pub fn update_user_system_prompt(&self, text: String) -> Result<(), String> {
+        agent_core::validate_user_system_prompt(&text)?;
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            return Err("core_session_worker_stopped".into());
+        }
+        let mut pending = self
+            .pending_runtime_updates
+            .lock()
+            .map_err(|_| "core_runtime_update_poisoned")?;
+        pending.retain(|update| !matches!(update, PendingRuntimeUpdate::UserSystemPrompt(_)));
+        pending.push(PendingRuntimeUpdate::UserSystemPrompt(text));
+        Ok(())
     }
 
     pub fn update_max_rounds(&self, max_rounds: u32) -> Result<(), String> {
@@ -2847,7 +2883,8 @@ fn apply_worker_runtime_update(
         }
         // Model routes are consumed atomically by the dedicated request-boundary
         // hook and are never passed through this field-by-field updater.
-        PendingRuntimeUpdate::ModelServiceRoute { .. } => {}
+        PendingRuntimeUpdate::ModelServiceRoute { .. }
+        | PendingRuntimeUpdate::UserSystemPrompt(_) => {}
     }
     core.notify_runtime_config_changed();
 }
@@ -2937,6 +2974,17 @@ impl TurnUi for WorkerTurnUi {
             .send(CoreSessionWorkerEvent::TurnProjection(projection.clone()));
     }
 
+    fn take_user_system_prompt_update(&mut self) -> Option<String> {
+        let mut pending = self.pending_runtime_updates.lock().ok()?;
+        let index = pending
+            .iter()
+            .position(|update| matches!(update, PendingRuntimeUpdate::UserSystemPrompt(_)))?;
+        match pending.remove(index) {
+            PendingRuntimeUpdate::UserSystemPrompt(text) => Some(text),
+            _ => unreachable!("matched user system prompt update"),
+        }
+    }
+
     fn take_resident_work_refresh(&mut self) -> Option<String> {
         self.supplement_mailbox
             .lock()
@@ -2960,7 +3008,11 @@ impl TurnUi for WorkerTurnUi {
                             // Model routes are consumed atomically by the
                             // dedicated request-boundary hook; draining them
                             // here would silently drop a user reorder.
-                            matches!(update, PendingRuntimeUpdate::ModelToolResultBytes(_))
+                            matches!(
+                                update,
+                                PendingRuntimeUpdate::ModelToolResultBytes(_)
+                                    | PendingRuntimeUpdate::UserSystemPrompt(_)
+                            )
                         });
                     *updates = deferred;
                     applicable
@@ -3091,6 +3143,19 @@ impl TurnUi for WorkerTurnUi {
             });
     }
 
+    fn on_persisted_native_compaction_observation(
+        &mut self,
+        endpoint_id: &str,
+        observation: Option<&agent_core::NativeCompactionObservation>,
+    ) {
+        let _ = self.event_tx.send(
+            CoreSessionWorkerEvent::NativeCompactionObservationPersistence {
+                endpoint_id: endpoint_id.to_string(),
+                observation: observation.cloned(),
+            },
+        );
+    }
+
     fn on_model_interaction_reasoning(&mut self, round: u32, reasoning: &str, truncated: bool) {
         self.pending_debug_reasoning = Some((round, reasoning.to_string(), truncated));
     }
@@ -3187,6 +3252,74 @@ impl TurnUi for WorkerTurnUi {
         // external session, worker channel, topic and exact request id.
         reply.session_id = event.session_id.clone();
         Some(reply)
+    }
+
+    fn apply_reasoning_level(&mut self, level: &str) -> Result<(), String> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let expires = Instant::now() + Duration::from_secs(10);
+        self.event_tx
+            .send(CoreSessionWorkerEvent::ReasoningLevelApply {
+                level: level.to_owned(),
+                reply,
+                expires,
+                cancelled: self.cancel_requested.clone(),
+            })
+            .map_err(|_| "reasoning_level_host_unavailable")?;
+        while !self.cancel_requested.load(Ordering::SeqCst) {
+            let wait = expires
+                .checked_duration_since(Instant::now())
+                .ok_or("reasoning_level_result_unknown_check_before_retry")?;
+            match rx.recv_timeout(wait.min(Duration::from_millis(50))) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("reasoning_level_result_unknown_check_before_retry".into())
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        Err("cancelled".into())
+    }
+
+    fn endpoint_command(
+        &mut self,
+        command: agent_core::endpoint::Command,
+    ) -> Result<serde_json::Value, String> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let expires = Instant::now() + Duration::from_secs(10);
+        self.event_tx
+            .send(CoreSessionWorkerEvent::EndpointCommand {
+                command,
+                reply,
+                expires,
+                cancelled: self.cancel_requested.clone(),
+            })
+            .map_err(|_| "endpoint_host_unavailable")?;
+        while !self.cancel_requested.load(Ordering::SeqCst) {
+            let wait = expires
+                .checked_duration_since(Instant::now())
+                .ok_or("endpoint_result_unknown_check_before_retry")?;
+            match rx.recv_timeout(wait.min(Duration::from_millis(50))) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("endpoint_result_unknown_check_before_retry".into())
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        Err("endpoint_cancelled".into())
+    }
+
+    fn confirm_endpoint(&mut self, event: &CoreTopicEvent) -> HostDecision {
+        if event.topic.name != agent_core::endpoint::CONFIRM || event.request_id().is_none() {
+            return HostDecision::Decline;
+        }
+        let mut event = event
+            .clone()
+            .with_worker_scope(&self.context_id, &self.worker_id);
+        event.session_id = self.session_id.clone();
+        self.wait_for_topic_reply(event, Some(agent_core::endpoint::CONFIRM_TIMEOUT))
+            .filter(|reply| !reply.always_allow)
+            .map_or(HostDecision::Decline, |reply| reply.decision)
     }
 
     /// Sends a mailbox send topic and waits for the Host-owned mailbox ledger

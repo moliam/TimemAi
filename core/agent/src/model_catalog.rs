@@ -511,6 +511,11 @@ pub fn validate(
 /// native-safe protocol projections; custom/legacy endpoints are unchanged.
 pub fn validate_request(config: &crate::ModelServiceConfig, body: &Value) -> Result<(), String> {
     crate::model_requirements::validate_config(config)?;
+    if !supports_required_tool_choice(config)
+        && body.get("tool_choice").and_then(Value::as_str) == Some("required")
+    {
+        return Err("catalog_required_tool_choice_not_supported".into());
+    }
     let model = crate::model_requirements::capabilities(config);
     let id = if config.openai_compatible.requirements.version > 0 {
         match model {
@@ -603,11 +608,6 @@ pub fn validate_request(config: &crate::ModelServiceConfig, body: &Value) -> Res
             return Err("catalog_deepseek_reasoning_mismatch".into());
         }
     }
-    if !supports_required_tool_choice(config)
-        && body.get("tool_choice").and_then(Value::as_str) == Some("required")
-    {
-        return Err("catalog_required_tool_choice_not_supported".into());
-    }
     validate(
         id,
         &config.model,
@@ -652,6 +652,9 @@ pub fn uses_kimi_chat(config: &crate::ModelServiceConfig) -> bool {
 /// all, so they keep the standard contract (true) instead of being downgraded
 /// on a guess.
 pub fn supports_required_tool_choice(config: &crate::ModelServiceConfig) -> bool {
+    if let Some(wire) = &config.openai_compatible.requirements.wire {
+        return wire.required_tool_choice;
+    }
     crate::model_requirements::capabilities(config)
         .and_then(|m| {
             m.protocols
@@ -685,6 +688,15 @@ pub fn uses_deepseek_chat(config: &crate::ModelServiceConfig) -> bool {
 /// Chat providers whose documented multi-turn/tool contract requires replaying
 /// the full assistant message, including opaque reasoning_content.
 pub fn chat_preserves_reasoning(config: &crate::ModelServiceConfig) -> bool {
+    if let Some(wire) = &config.openai_compatible.requirements.wire {
+        return wire.replay_reasoning_content
+            && config.api_protocol == crate::ApiProtocol::OpenAiCompatible
+            && config
+                .interaction
+                .model_endpoint_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty());
+    }
     uses_zhipu_chat(config)
         || uses_kimi_chat(config)
         || uses_kimi_k2_thinking(config)

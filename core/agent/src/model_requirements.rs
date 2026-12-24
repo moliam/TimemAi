@@ -19,6 +19,9 @@ pub struct EndpointRequirements {
     pub allowed_reasoning: Option<Vec<String>>,
     #[serde(default)]
     pub adaptive_reasoning: Option<bool>,
+    /// Optional non-secret protocol mapping for a custom endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<crate::endpoint_wire::EndpointWire>,
     /// Template suggestions vs explicit user edits. Never contains credentials.
     #[serde(default)]
     pub field_sources: BTreeMap<String, FieldSource>,
@@ -82,6 +85,15 @@ impl EndpointRequirements {
                 return Err("invalid_allowed_reasoning".into());
             }
         }
+        if let Some(wire) = &self.wire {
+            if self.version != 1 || self.provider.is_some() {
+                return Err("endpoint_wire_requires_custom_chat".into());
+            }
+            if serde_json::to_vec(self).map_or(true, |s| s.len() > 8192) {
+                return Err("model_requirements_too_large".into());
+            }
+            wire.validate(self.allowed_reasoning.as_deref())?;
+        }
         const FIELDS: &[&str] = &[
             "name",
             "model",
@@ -110,6 +122,9 @@ impl EndpointRequirements {
 pub fn validate_config(config: &ModelServiceConfig) -> Result<(), String> {
     let settings = &config.openai_compatible.requirements;
     settings.validate()?;
+    if let Some(wire) = &settings.wire {
+        wire.validate_config(config)?;
+    }
     if let Some(p) = provider(config) {
         // Provider-level admission is table-driven (model_catalog::PROVIDERS);
         // per-model protocol admission stays closed by the catalog profiles.
@@ -167,7 +182,15 @@ pub fn validate_config(config: &ModelServiceConfig) -> Result<(), String> {
     Ok(())
 }
 
-pub fn resolve_reasoning(config: &ModelServiceConfig, critical: bool) -> EffectiveReasoning {
+/// Resolve the effective policy for one request. `critical` is the H1
+/// scheduling flag; `adjust` is the model-requested offset relative to H0
+/// (see `reasoning::resolve_daily`). The offset only applies to the daily
+/// policy with a declared ordered subset and never to a protocol-fixed effort.
+pub fn resolve_reasoning(
+    config: &ModelServiceConfig,
+    critical: bool,
+    adjust: i32,
+) -> EffectiveReasoning {
     let settings = &config.openai_compatible.requirements;
     let model = capabilities(config);
     let preference = ReasoningPreference::from_legacy(
@@ -223,7 +246,140 @@ pub fn resolve_reasoning(config: &ModelServiceConfig, critical: bool) -> Effecti
         settings.adaptive_reasoning,
         &levels,
         critical && fixed.is_none(),
+        if fixed.is_none() { adjust } else { 0 },
     )
+}
+
+/// The model-facing `reason_effort` tool can only move within a declared
+/// ordered subset. Legacy (version 0) endpoints, unknown orderings, disabled
+/// reasoning and protocol-fixed efforts fail closed: the tool is neither
+/// exposed nor accepted.
+pub fn reasoning_adjust_available(config: &ModelServiceConfig) -> bool {
+    let settings = &config.openai_compatible.requirements;
+    if settings.version == 0 || config.openai_compatible.enable_thinking == Some(false) {
+        return false;
+    }
+    let Some(model) = capabilities(config) else {
+        return settings.allowed_reasoning.is_some();
+    };
+    if model
+        .protocols
+        .iter()
+        .find(|p| p.protocol == config.api_protocol.label())
+        .and_then(|p| p.fixed_effort.as_deref())
+        .is_some()
+    {
+        return false;
+    }
+    match (
+        &config.openai_compatible.reasoning_effort,
+        settings.allowed_reasoning.as_ref(),
+    ) {
+        (Some(_), _) | (None, Some(_)) => true,
+        (None, None) => !model.efforts.is_empty(),
+    }
+}
+
+/// Host projection for the `reason_effort` tool: whether it may be offered
+/// for this endpoint, the ordered non-disabled levels it moves within, and
+/// the index of the daily level inside that list. Both come from the same
+/// resolution `resolve_reasoning` uses, so `at_limit` matches the wire.
+pub fn reasoning_adjust_projection(
+    config: &ModelServiceConfig,
+) -> (bool, Option<(Vec<String>, usize)>) {
+    if !reasoning_adjust_available(config) {
+        return (false, None);
+    }
+    let settings = &config.openai_compatible.requirements;
+    let levels: Vec<String> = match capabilities(config) {
+        Some(m) => m
+            .efforts
+            .iter()
+            .filter(|e| {
+                settings
+                    .allowed_reasoning
+                    .as_ref()
+                    .is_none_or(|a| a.contains(e))
+            })
+            .filter(|e| !matches!(e.as_str(), "none" | "disabled"))
+            .cloned()
+            .collect(),
+        None => settings
+            .allowed_reasoning
+            .iter()
+            .flatten()
+            .filter(|e| !matches!(e.as_str(), "none" | "disabled"))
+            .cloned()
+            .collect(),
+    };
+    let daily = resolve_reasoning(config, false, 0)
+        .intensity_label()
+        .to_owned();
+    let Some(anchor) = levels.iter().position(|v| v == &daily) else {
+        return (false, None);
+    };
+    if levels.len() < 2 {
+        return (false, None);
+    }
+    (true, Some((levels, anchor)))
+}
+
+/// Whether one more `reason_effort` step in `direction` would change the
+/// effective wire level. `None` when the tool is unavailable for this config.
+pub fn reasoning_adjust_outcome(
+    config: &ModelServiceConfig,
+    current: i32,
+    direction: i32,
+) -> Option<bool> {
+    if !reasoning_adjust_available(config) {
+        return None;
+    }
+    let from = resolve_reasoning(config, false, current);
+    let to = resolve_reasoning(config, false, current + direction);
+    Some(label(&from) != label(&to))
+}
+
+fn label(reasoning: &EffectiveReasoning) -> String {
+    match reasoning {
+        EffectiveReasoning::Disabled => "none".to_owned(),
+        EffectiveReasoning::Enabled { intensity } => intensity.clone().unwrap_or_default(),
+        EffectiveReasoning::Unspecified => String::new(),
+    }
+}
+
+/// True when the policy is above the normal H0 baseline in the declared
+/// ordering. Used for the model-facing trailer, which is only for increases.
+pub fn is_above_daily(config: &ModelServiceConfig, reasoning: &EffectiveReasoning) -> bool {
+    let settings = &config.openai_compatible.requirements;
+    if settings.version == 0 {
+        return false;
+    }
+    let steps: Vec<&String> = match capabilities(config) {
+        Some(m) => m
+            .efforts
+            .iter()
+            .filter(|e| {
+                settings
+                    .allowed_reasoning
+                    .as_ref()
+                    .is_none_or(|a| a.contains(e))
+            })
+            .collect(),
+        None => settings.allowed_reasoning.iter().flatten().collect(),
+    };
+    let position = |r: &EffectiveReasoning| match r {
+        EffectiveReasoning::Enabled { intensity } => intensity
+            .as_deref()
+            .and_then(|level| steps.iter().position(|v| v.as_str() == level)),
+        _ => None,
+    };
+    match (
+        position(&resolve_reasoning(config, false, 0)),
+        position(reasoning),
+    ) {
+        (Some(a), Some(b)) => b > a,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -232,17 +388,37 @@ pub struct ReasoningUpgrade {
     pub to: String,
 }
 
-/// UI-neutral projection: only a real, known upward change is a notice.
-pub fn reasoning_upgrade(config: &ModelServiceConfig, critical: bool) -> Option<ReasoningUpgrade> {
-    if !critical || config.openai_compatible.requirements.version == 0 {
+/// UI-neutral projection: only a real, known change of the wire level between
+/// two consecutive requests is a notice. `previous` is the level the last
+/// request of this turn used (None before the first request, which compares
+/// against H0). The projection is direction-agnostic; the UI decides how to
+/// phrase it.
+pub fn reasoning_change(
+    config: &ModelServiceConfig,
+    previous: Option<&str>,
+    critical: bool,
+    adjust: i32,
+) -> Option<ReasoningUpgrade> {
+    if config.openai_compatible.requirements.version == 0 {
         return None;
     }
-    let label = |r: EffectiveReasoning| match r {
-        EffectiveReasoning::Disabled => Some("none".to_owned()),
-        EffectiveReasoning::Enabled { intensity } => intensity,
-        EffectiveReasoning::Unspecified => None,
-    };
-    let from = label(resolve_reasoning(config, false))?;
-    let to = label(resolve_reasoning(config, true))?;
+    let baseline = label(&resolve_reasoning(config, false, 0));
+    if baseline.is_empty() {
+        return None;
+    }
+    let from = previous
+        .filter(|p| !p.is_empty())
+        .unwrap_or(&baseline)
+        .to_owned();
+    let to = label(&resolve_reasoning(config, critical, adjust));
     (from != to).then_some(ReasoningUpgrade { from, to })
+}
+
+/// Backward-compatible H0 → H1 projection used by tests and callers that do
+/// not track the previous request.
+pub fn reasoning_upgrade(config: &ModelServiceConfig, critical: bool) -> Option<ReasoningUpgrade> {
+    if !critical {
+        return None;
+    }
+    reasoning_change(config, None, critical, 0)
 }

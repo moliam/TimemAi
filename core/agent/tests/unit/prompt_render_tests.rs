@@ -570,6 +570,7 @@ fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
             "ASSISTANT",
             mode,
             InterfacePreferences::markdown().with_claude_codex_tool_discovery(true),
+            "",
         );
         assert!(
             prompt.len() <= 4096,
@@ -601,6 +602,7 @@ fn non_markdown_answers_never_advertise_mermaid_rendering() {
             "ASSISTANT",
             ToolCallMode::Native,
             preferences,
+            "",
         );
         assert!(!prompt.contains("charts and diagrams"));
         assert!(!prompt.contains("`mermaid`"));

@@ -22,6 +22,8 @@ fn legacy_session_owns_its_mcp_selection() -> bool {
 pub struct StoredSession {
     pub session_id: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_system_prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_endpoint_id: Option<String>,
     /// Ordered failover chain of model endpoint ids. The first entry is the
@@ -34,6 +36,12 @@ pub struct StoredSession {
     /// Per-endpoint session reasoning selections keyed by endpoint id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub endpoint_reasoning_efforts: BTreeMap<String, String>,
+    /// Per-endpoint explicit "allow automatic adjustment" opt-outs keyed by
+    /// endpoint id. Absent means on (default): the `reason_effort` tool is
+    /// offered; a `false` entry hides it and a model-issued adjustment is not
+    /// honoured.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub endpoint_reasoning_auto_adjust: BTreeMap<String, bool>,
     /// Per-endpoint session input-token window overrides keyed by endpoint id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub endpoint_max_input_tokens: BTreeMap<String, u32>,
@@ -1933,10 +1941,12 @@ pub fn new_stored_session(
 ) -> StoredSession {
     let now = now_ms();
     StoredSession {
+        user_system_prompt: String::new(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
         endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
         endpoint_max_input_tokens: BTreeMap::new(),
         telemetry_reset_at_ms: None,
         session_id: session_id.into(),

@@ -918,6 +918,29 @@ pub fn context_compress_topic_event(
     context_reduction_event(session_id, report, "completed")
 }
 
+/// The provider-native compaction strategy did not run; the turn falls back to
+/// the model-driven `context_compress` request in the same round. Shares the
+/// compaction topic so the UI shows the reason next to the compaction notice.
+pub fn native_compaction_fallback_topic_event(
+    session_id: impl Into<String>,
+    reason: &str,
+) -> CoreTopicEvent {
+    CoreTopicEvent::new(
+        session_id,
+        CoreTopic::new(
+            CORE_TOPIC_CONTEXT_COMPRESS,
+            json!({
+                "name": CORE_TOPIC_CONTEXT_COMPRESS,
+            }),
+        ),
+        CoreSessionState::Running,
+        json!({
+            "phase": "provider_fallback",
+            "reason": reason,
+        }),
+    )
+}
+
 /// History was reduced, but no checkpoint was accepted. This must not fire
 /// the Host's normal after_compression, attachment or resident refresh hooks.
 pub(crate) fn emergency_trim_topic_event(
@@ -2070,6 +2093,10 @@ pub trait TurnUi {
 
     /// A replacement for the current work slots, not an input. Only consumed
     /// when a model request was already needed; it can never start a turn.
+    fn take_user_system_prompt_update(&mut self) -> Option<String> {
+        None
+    }
+
     fn take_resident_work_refresh(&mut self) -> Option<String> {
         None
     }
@@ -2147,6 +2174,15 @@ pub trait TurnUi {
     ) {
     }
 
+    /// Persists or clears Core's durable observation of whether an endpoint
+    /// accepted a provider-native compaction. Hosts key it only by endpoint id.
+    fn on_persisted_native_compaction_observation(
+        &mut self,
+        _endpoint_id: &str,
+        _observation: Option<&crate::native_compaction::NativeCompactionObservation>,
+    ) {
+    }
+
     fn on_core_topic_events(&mut self, _events: &[CoreTopicEvent]) {}
 
     /// Background render probe for a diagram preview. Hosts without a client
@@ -2154,6 +2190,18 @@ pub trait TurnUi {
     /// worker continues. This is never a shell approval.
     fn request_diagram_review(&mut self, _event: &CoreTopicEvent) -> Option<TopicReply> {
         None
+    }
+
+    fn endpoint_command(&mut self, _command: crate::endpoint::Command) -> Result<Value, String> {
+        Err("endpoint_host_unavailable".into())
+    }
+    fn confirm_endpoint(&mut self, _event: &CoreTopicEvent) -> HostDecision {
+        HostDecision::Decline
+    }
+    /// Stores a model-requested reasoning level as the session's own selection
+    /// for the active endpoint (see `ActionRuntime::apply_reasoning_level`).
+    fn apply_reasoning_level(&mut self, _level: &str) -> Result<(), String> {
+        Err("reasoning_level_host_unavailable".into())
     }
 
     /// Sends a mailbox send request and returns the mail id the Host assigned
@@ -2318,7 +2366,7 @@ pub struct NoopTurnUi;
 
 impl TurnUi for NoopTurnUi {}
 
-fn next_topic_request_id(kind: &str) -> String {
+pub(crate) fn next_topic_request_id(kind: &str) -> String {
     let seq = TOPIC_REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("request_{kind}_{seq}")
 }

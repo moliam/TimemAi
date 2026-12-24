@@ -12,6 +12,10 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
 
 ## Belongs here
 
+- Core validates the session-specific user System suffix and appends it literally
+  after the base prompt and its protocol trailer, inside the System boundary. It
+  does not belong to dynamic prompt history or context snapshots.
+
 - Protocol-neutral runtime data structures and algorithms.
 - `command_output` owns bounded retention and post-exit drain policy for finite command bindings and tool self-tests. Platform owns interruptible pipe reads; capture deadlines do not establish descendant ownership. Finite command bindings drain output before nonblocking stdin delivery and apply one execution deadline to input backpressure and process waiting. Input setup, write failure, or exit before complete delivery cannot be reported as success; no detached writer thread is created. Command-binding timeouts and input failures retain bounded captured stdout/stderr when available, or report capture failure separately, without replacing the timeout outcome or extending execution deadlines.
 - The authoritative per-Session Turn Gate and minimal Turn reducer: durable
@@ -94,7 +98,7 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   type: a terminal host, server host, or desktop app may expose local command
   execution, while a mobile app or sandboxed host may not.
 - Prompt context construction and runtime-injected context sections.
-- `skills/builtin` pins the `timem_diagram` document and its exact read-only URI. Only a missing MEM default list selects it initially in hosts with bundled skills; saved selections, including an empty list, take precedence. The immutable product URI (including legacy digest selections) follows binary upgrades, while filesystem selections remain content-pinned. Only advertise and resolve the built-in guide when selected and supported. No provider definitions or inline tools for the Skill. Static Markdown guidance recommends charts and diagrams when they aid understanding: direct Mermaid for simple diagrams, or a relevant skill listed in `resident_skills` for complex diagrams. Never assume a specific skill is enabled.
+- `skills/builtin` pins the `timem_diagram` and `self-modify` documents and their exact read-only URIs; the former `make-ep` URI stays a read-only alias of the same document so saved selections survive the rename, while only the current URI is listed and toggled. Only a missing MEM default list selects them initially in hosts with bundled skills; saved selections, including an empty list, take precedence. The immutable product URI (including legacy digest selections) follows binary upgrades, while filesystem selections remain content-pinned. Only advertise and resolve the built-in guide when selected and supported. The diagram guide does not add tools. The self-modify guide is the single on-demand entry for Agent-driven changes to its own persistent configuration: today it covers endpoint authoring and names the user-only panels for Skill switches and the system prompt instead of bypassing them. It exposes `endpoint` only when selected and the Host provides the private authoring path; it does not add provider definitions. Static Markdown guidance recommends charts and diagrams when they aid understanding: direct Mermaid for simple diagrams, or a relevant skill listed in `resident_skills` for complex diagrams. Never assume a specific skill is enabled.
 - `resources/capabilities/skills/timem_diagram` owns the compiled CLI and command-scoped channel. `run_bash` / `run_powershell` bind the current executable and a random loopback capability only to an approved foreground process tree. Never infer calls from commands or stdout. The Core worker services bounded requests during direct and parallel waits, owns Session/Turn scope and limits, and revokes the channel on completion, handoff or cancellation. Never let the child select a MEM, Session or renderer.
 - `diagram.rs` owns the restricted SVG validator, bounded optional client paint probe and offline Mermaid VM. `draw` validates and stores a draft; `publish` commits read access and emits an append-only `core.diagram.published` reference. Simple Mermaid fences remain ordinary direct Markdown. Do not describe product gallery behavior in model guidance.
 - `artifacts.rs` extends SessionStore with bounded Session-local SQLite storage independent of Delta retention. IDs never select filesystem paths. `readfile` resolves `timem://artifacts/<id>` in the bound Session, including for parallel calls; its read is not a publish. Only a published diagram can be projected to a browser. Do not infer revisions, re-inject sources or treat untrusted Markdown as publication authority.
@@ -478,10 +482,30 @@ Callers may also supply `EffectiveReasoning` to `build_model_request_with_policy
 Protocol adapters must not reinterpret scheduling flags or downgrade intensity.
 Anthropic uses adaptive thinking and output effort, not invented token budgets;
 unsupported protocol-level effort is rejected before HTTP. Model-specific adaptive
-support is validated upstream (no model-name heuristics or silent legacy fallback). A model-facing reasoning trailer is injected only when the resolved request policy is a real increase above the normal H0 baseline; a critical scheduling flag or enabled thinking alone is insufficient. The trailer asks the model to use the stronger pass for direction, methodology, and corrective reflection while preserving the active response/compaction protocol.
+support is validated upstream (no model-name heuristics or silent legacy fallback). A model-facing reasoning trailer is injected only when the resolved request policy is a real increase above the normal H0 baseline; a critical scheduling flag or enabled thinking alone is insufficient.
+The `reason_effort` builtin (`resources/capabilities/tools/reason_effort.{yaml,rs}`)
+is the only writer of `AgentCore.reasoning_adjust`, an offset the Host re-bases
+from `model_requirements::reasoning_adjust_projection` at every turn start
+(ordered non-disabled levels plus the daily anchor). The tool is inserted into
+the capability registry only while that projection is available; otherwise it
+is hidden and `adjust_reasoning` fails closed. The offset persists across
+turns, is capped at `MAX_REASONING_ADJUSTMENTS_PER_TURN` per turn, and is reset
+when the projection changes. `shifted_level` exists only to answer
+`applied` versus the limit status; the wire level is always re-resolved from
+the config. The change projection (`reasoning_change`) compares consecutive
+requests of one turn instead of always comparing against H0, so a persistent
+boost is reported once and a later decrease is still visible.
+The Host gates the projection with the user's per-endpoint switch
+(`InteractionConfig.reasoning_auto_adjust`, on unless the Host projects a user opt-out); when it is
+off the tool is absent from the schema and `adjust_reasoning` fails closed.
+After a real step the executor calls `ActionRuntime::apply_reasoning_level`
+with the new level; the Host stores it as the session selection and Core
+re-bases (`reasoning_level_stored`), so the stored level is the single
+authority for both the picker and the next request. A step that does not
+change the effective level leaves the offset untouched. The trailer asks the model to use the stronger pass for direction, methodology, and corrective reflection while preserving the active response/compaction protocol.
 
 ### 模型白名单接入
-`model_catalog` 负责内置/启动目录 JSON 描述、UI 无关投影、默认值、native-safe 约束及预算准入。`model_requirements` 以显式供应商+模型匹配能力并解析本次需求，模板 ID 仅为建议来源（v0 保留绑定兼容）。`model_payload` 选择描述中已注册的适配器并做最终字段一致性校验。配置不能执行脚本或任意 JSON path；新增同协议模型只需描述文件，新 wire 行为必须实现并测试处理器。详见 `docs/model-endpoint-architecture.md`。
+`model_catalog` 负责内置/启动目录 JSON 描述、UI 无关投影、默认值、native-safe 约束及预算准入。`model_requirements` 以显式供应商+模型匹配能力并解析本次需求，模板 ID 仅为建议来源（v0 保留绑定兼容）。`model_payload` 选择描述中已注册的适配器并做最终字段一致性校验。配置不能执行脚本或任意 JSON path；自定义 Chat 的 `endpoint_wire` 负责有界、无凭据的每档字面字段与传输开关；未覆盖的新 wire 行为必须实现并测试处理器。详见 `docs/model-endpoint-architecture.md`。
 
 ### Responses SSE
 Responses 复用有界 SSE 分帧与 HTTP 取消/超时传输。会话预览只接收 response.output_text.delta，忽略 reasoning 与函数参数增量；权威结果必须来自 response.completed 或 response.incomplete 的完整 response，复用非流式的文本、函数调用、用量解析。缺失/重复/结构错误的结束事件或 error/response.failed 均拒绝作为成功结果。函数调用不从未完成参数增量执行。

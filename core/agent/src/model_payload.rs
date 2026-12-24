@@ -19,6 +19,15 @@ pub(crate) fn apply_reasoning(
     body: &mut Value,
     reasoning: &EffectiveReasoning,
 ) {
+    if config
+        .openai_compatible
+        .requirements
+        .wire
+        .as_ref()
+        .is_some_and(|wire| wire.apply(body, reasoning))
+    {
+        return;
+    }
     if adapter(config) == Some(crate::model_catalog::ReasoningAdapter::KimiChatReasoning) {
         // Kimi K3 always reasons; top-level reasoning_effort is the documented
         // strength switch (low/high/max). No thinking/enable_thinking wire.
@@ -187,9 +196,11 @@ pub(crate) fn validate_request(
     config: &ModelServiceConfig,
     body: &Value,
     critical: bool,
+    reasoning_adjust: i32,
 ) -> Result<(), String> {
     crate::model_requirements::validate_config(config)?;
-    let reasoning = crate::model_requirements::resolve_reasoning(config, critical);
+    let reasoning =
+        crate::model_requirements::resolve_reasoning(config, critical, reasoning_adjust);
     let mut expected = json!({});
     apply_reasoning(config, &mut expected, &reasoning);
     for key in [
@@ -201,6 +212,14 @@ pub(crate) fn validate_request(
     ] {
         if body.get(key) != expected.get(key) {
             return Err(format!("model_demand_payload_mismatch:{key}"));
+        }
+    }
+    if let Some(wire) = &config.openai_compatible.requirements.wire {
+        wire.check_payload(body, &expected)?;
+        // The mapped string may differ from the policy ID. The effective
+        // level was checked before mapping; compare the entire row instead.
+        if !wire.reasoning_by_effort.is_empty() {
+            return Ok(());
         }
     }
     if let Some(allowed) = &config.openai_compatible.requirements.allowed_reasoning {

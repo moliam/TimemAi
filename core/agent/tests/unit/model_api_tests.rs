@@ -1137,6 +1137,8 @@ fn native_request() -> ModelInteractionRequest {
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     }
 }
 
@@ -1158,6 +1160,8 @@ What is in this screenshot?"
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     }
 }
 
@@ -2107,6 +2111,8 @@ fn builtin_tool_schemas_render_per_protocol_without_weakening_registry_validatio
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     };
 
     let anthropic =
@@ -2393,6 +2399,8 @@ fn native_exchange_can_be_owned_by_a_visible_delta_without_text_slices() {
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     };
 
     for protocol in [
@@ -2466,6 +2474,8 @@ fn native_exchanges_follow_owning_delta_order_for_all_providers() {
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     };
     for protocol in [
         ApiProtocol::OpenAiCompatible,
@@ -3388,7 +3398,7 @@ fn demand_v1_daily_adaptive_mapping_and_final_wire_validation() {
                     StructuredOutputHint::None,
                     critical,
                 );
-                crate::model_payload::validate_request(&cfg, &body, critical).unwrap();
+                crate::model_payload::validate_request(&cfg, &body, critical, 0).unwrap();
                 let path = if protocol == ApiProtocol::OpenAiResponses {
                     "/reasoning/effort"
                 } else {
@@ -3404,7 +3414,7 @@ fn demand_v1_daily_adaptive_mapping_and_final_wire_validation() {
                 }
                 let mut wrong = body.clone();
                 *wrong.pointer_mut(path).unwrap() = json!("max"); // valid enum, wrong demand
-                assert!(crate::model_payload::validate_request(&cfg, &wrong, critical).is_err());
+                assert!(crate::model_payload::validate_request(&cfg, &wrong, critical, 0).is_err());
             }
             let upgrade = reasoning_upgrade(&cfg, true).unwrap();
             assert_eq!(
