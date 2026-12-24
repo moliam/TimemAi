@@ -13,7 +13,7 @@
       "model_id": "kivy-deepseek-v4_1-flash-1214",
       "label": "kivy-deepseek-v4-1-flash-1214",
       "connection": {
-        "default_base_url": "http://llm-gateway-proxy.inner.chj.cloud/llm-gateway/v1",
+        "default_base_url": "http://llm-gateway.internal.example.com/llm-gateway/v1",
         "allow_base_url_override": true,
         "auth_handler": "bearer_api_key"
       },

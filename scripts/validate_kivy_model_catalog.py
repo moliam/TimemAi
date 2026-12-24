@@ -1,4 +1,4 @@
-"""Offline contract checks for the shipped Kivy (chj.cloud llm-gateway) template.
+"""Offline contract checks for the shipped Kivy (example llm-gateway) template.
 
 Mirrors validate_deepseek_model_catalog.py, but the template is configuration,
 not bundled code: it ships under docs/examples/catalog (evidence snapshot beside it in
@@ -15,7 +15,7 @@ from jsonschema import Draft202012Validator
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_ID = "kivy-deepseek-v4_1-flash-1214"
-BASE_URL = "http://llm-gateway-proxy.inner.chj.cloud/llm-gateway/v1"
+BASE_URL = "http://llm-gateway.internal.example.com/llm-gateway/v1"
 
 
 def validate(catalog, sources):
@@ -64,7 +64,7 @@ def validate(catalog, sources):
 
     check_refs(catalog)
     for source in sources["sources"].values():
-        assert urlparse(source["url"]).hostname == "llm-gateway-proxy.inner.chj.cloud"
+        assert urlparse(source["url"]).hostname == "llm-gateway.internal.example.com"
         assert len(source["sha256"]) == 64
         assert all(c in "0123456789abcdef" for c in source["sha256"])
     excerpt = sources["sources"]["kivy-gateway-kivy-deepseek-v4_1-flash-1214-doc"]["excerpt"]

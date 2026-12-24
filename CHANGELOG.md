@@ -586,7 +586,7 @@
 
 ### Added
 
-- Shipped example template for the Kivy llm-gateway (chj.cloud) model
+- Shipped example template for the Kivy llm-gateway (example host) model
   `kivy-deepseek-v4_1-flash-1214` under `docs/examples/catalog/`, loaded via
   `TIMEM_MODEL_CATALOG_DIR` with no Rust change: its Chat Completions wire is
   the plain top-level `reasoning_effort` enum, so it rides the generic `openai`

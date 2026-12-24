@@ -457,7 +457,7 @@ fn enum_body_field_gateway_template_loads_from_an_external_catalog() {
         // gateway answers 404 Route Not Found without it.
         assert_eq!(
             p.base_url,
-            "http://llm-gateway-proxy.inner.chj.cloud/llm-gateway/v1"
+            "http://llm-gateway.internal.example.com/llm-gateway/v1"
         );
         assert_eq!(p.reasoning_adapter, ReasoningAdapter::EnumBodyField);
         // `required` tool_choice is a schema value the gateway does not document
