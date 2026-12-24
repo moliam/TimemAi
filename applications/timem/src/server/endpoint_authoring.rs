@@ -509,13 +509,13 @@ fn toggle_skill(
     let cwd = cwd_for(session)?;
     // The preview is only valid for the cwd it was computed in: the Host owns
     // the session's cwd, so a preview from any other directory is stale.
+    // The session cwd is canonical (verbatim prefix, resolved links and long
+    // names on Windows, `/private/var` on macOS); a client may spell the same
+    // directory differently, so compare both in canonical form. A preview cwd
+    // that no longer resolves cannot be the live cwd either.
     let preview_cwd = expected["cwd"].as_str().ok_or("skill_stale")?;
-    if Path::new(preview_cwd) != cwd.as_path() {
-        if std::env::var_os("TIMEM_DIAG_SKILL_STALE").is_some() {
-            eprintln!(
-                "DIAG skill_stale cwd approved={preview_cwd:?} live={cwd:?} session={session:?}"
-            );
-        }
+    let preview_cwd = std::fs::canonicalize(preview_cwd).map_err(|_| "skill_stale".to_string())?;
+    if preview_cwd != cwd.as_path() {
         return Err("skill_stale".into());
     }
     let library = store.skill_library(session, locations.clone())?;
@@ -525,25 +525,7 @@ fn toggle_skill(
         .iter()
         .flat_map(|directory| directory.entries.iter())
         .find(|entry| entry.id == id)
-        .ok_or_else(|| {
-            if std::env::var_os("TIMEM_DIAG_SKILL_STALE").is_some() {
-                let ids: Vec<&str> = live
-                    .directories
-                    .iter()
-                    .flat_map(|directory| directory.entries.iter())
-                    .map(|entry| entry.id.as_str())
-                    .collect();
-                eprintln!(
-                    "DIAG skill_stale id approved={id:?} live_ids={ids:?} live_paths={:?}",
-                    live.directories
-                        .iter()
-                        .flat_map(|directory| directory.entries.iter())
-                        .map(|entry| &entry.path)
-                        .collect::<Vec<_>>()
-                );
-            }
-            "skill_stale".to_string()
-        })?;
+        .ok_or("skill_stale")?;
     // `cwd` was checked against the session above; the entry itself must
     // still be the same file in the same state the user approved.
     // Compare the file as a path (separator- and verbatim-prefix-agnostic on
@@ -551,12 +533,6 @@ fn toggle_skill(
     // comparison would reject the same file purely because of its spelling.
     let approved_path = expected["path"].as_str().ok_or("skill_stale")?;
     if Path::new(approved_path) != Path::new(&entry.path) {
-        if std::env::var_os("TIMEM_DIAG_SKILL_STALE").is_some() {
-            eprintln!(
-                "DIAG skill_stale path approved={approved_path:?} live={:?}",
-                entry.path
-            );
-        }
         return Err("skill_stale".into());
     }
     let mut approved = expected.clone();
@@ -565,12 +541,6 @@ fn toggle_skill(
         object.remove("path");
     }
     if serde_json::json!({"enabled": entry.enabled}) != approved {
-        if std::env::var_os("TIMEM_DIAG_SKILL_STALE").is_some() {
-            eprintln!(
-                "DIAG skill_stale state approved={approved:?} live_enabled={:?}",
-                entry.enabled
-            );
-        }
         return Err("skill_stale".into());
     }
     let result = skills::execute(

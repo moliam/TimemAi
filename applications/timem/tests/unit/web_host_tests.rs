@@ -33066,6 +33066,34 @@ fn timem_aboutme_skill_toggle_saves_only_a_fresh_preview_of_this_session() {
         }
     }
     assert_eq!(refreshed, std::slice::from_ref(&sid));
+    // The session cwd is canonical; a client may spell the same directory
+    // differently (a link, a short or verbatim name on Windows). The same
+    // directory in another spelling is still the live cwd, not a stale preview.
+    #[cfg(unix)]
+    {
+        let alias = root.join("project-alias");
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+        let mut respelled = preview(&library())["ordinary-one"].1.clone();
+        assert_eq!(
+            respelled["cwd"],
+            json!(project),
+            "the preview is built from the canonical spelling"
+        );
+        respelled["cwd"] = json!(alias);
+        let accepted = run(&one, false, respelled).unwrap_or_else(|error| {
+            panic!("the same cwd in another spelling must be accepted: {error}")
+        });
+        assert_eq!(accepted["result"]["kind"], "changed", "{accepted}");
+        assert_eq!(
+            preview(&library())["ordinary-one"].1["enabled"],
+            false,
+            "the toggle was applied through the respelled preview"
+        );
+        // Leave the Skill enabled again so the preview applied above stays
+        // consumed for the check that follows.
+        let reapplied = run(&one, true, preview(&library())["ordinary-one"].1.clone()).unwrap();
+        assert_eq!(reapplied["result"]["kind"], "changed", "{reapplied}");
+    }
     // The same preview is no longer valid once it has been applied.
     assert_eq!(run(&one, true, expected_one).unwrap_err(), "skill_stale");
     shutdown_timer_workers(&state);
