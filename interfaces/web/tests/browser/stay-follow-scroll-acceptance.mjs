@@ -308,8 +308,20 @@ async function main() {
     // "Latest content" excludes the reserved bottom gap (a layout anchor the
     // follower may legitimately sit inside while a run folds).
     const viewportGeometry = () => browser.evaluate(`(() => { const v = document.querySelector('.aui-thread-viewport'); const gap = document.querySelector('.chat-scroll-shrink-gap')?.getBoundingClientRect().height ?? 0; const height = v.scrollHeight; const client = v.clientHeight; const top = Math.round(v.scrollTop); return { top, height, client, gap: Math.round(gap), distance: Math.round(height - gap - top - client) }; })()`);
+    // "Rests at the latest content" is a settled state, not an instant one: a
+    // fold commits through a height animation of up to 700ms whose completion
+    // hands the final layout back to the follower, and a loaded runner (macOS)
+    // advances those frames late. Wait for the rest instead of sampling once
+    // after a fixed delay; the bound is still strict, only the timing is not
+    // assumed.
     const expectFollowing = async (label) => {
-      const geometry = await viewportGeometry();
+      let geometry = await viewportGeometry();
+      if (geometry.distance > 2) {
+        try {
+          await waitFor(async () => (await viewportGeometry()).distance <= 2, label, 2500);
+        } catch {}
+        geometry = await viewportGeometry();
+      }
       if (geometry.distance > 2 && process.env.DEBUG_SCROLL) {
         console.log("WRITES " + JSON.stringify(await browser.evaluate("window.__writes")).slice(0, 6000));
         console.log("SCROLLS " + JSON.stringify(await browser.evaluate("window.__scrolls")).slice(0, 3000));
