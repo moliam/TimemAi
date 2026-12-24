@@ -434,10 +434,17 @@ async function main() {
       events = [...events, talk(`Progress note ${n} ${"n".repeat(200)}`, n)];
       await send({ type: "turn_updated", session_id: "session-1", turn: liveTurnWith(events, "") }, `Progress note ${n}`);
       // The previous run folds in this commit. The reserved gap must absorb
-      // the whole collapse even though the view was a few dozen pixels short.
+      // the whole collapse even though the view was a few dozen pixels short,
+      // so the view must not be dragged toward older content. When the folded
+      // block is taller than the note that replaces it, the newest content
+      // itself moves up by the difference; a view still resting on the newest
+      // content (distance ≈ 0) moved with it legitimately and is not a drag.
       await sleep(60);
       const clamped = await viewportGeometry();
-      assert(!(clamped.top < beforeFold.top - 2), `fold ${n} must not pull the view up to older content (before=${JSON.stringify(beforeFold)}, after=${JSON.stringify(clamped)})`);
+      assert(
+        clamped.top >= beforeFold.top - 2 || Math.abs(clamped.distance) <= 2,
+        `fold ${n} must not pull the view up to older content (before=${JSON.stringify(beforeFold)}, after=${JSON.stringify(clamped)})`,
+      );
       await sleep(450);
       await expectFollowing(`after fold ${n}`);
     }
