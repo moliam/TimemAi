@@ -1,10 +1,13 @@
+mod agent_api;
 mod command_dedup;
 mod command_lane;
 mod desktop_launch;
+mod endpoint_authoring;
 mod file_preview;
 mod mem_maintenance;
 mod model_endpoint_import;
 mod model_endpoint_share;
+mod reasoning_adjust;
 mod response_preview;
 mod self_upgrade;
 mod session_model_telemetry;
@@ -15,28 +18,6 @@ use timem_session::skills::{DefaultSkillAction, SkillAction, SkillLocations, Ski
 mod websocket_delivery;
 mod work_diagrams;
 use work_diagrams::WorkDiagrams;
-
-#[cfg(test)]
-use command_dedup::COMMAND_DEDUP_CAPACITY;
-use command_dedup::{CommandDedupCache, CommandDedupState, MAX_COMMAND_DEDUP_RESULT_BYTES};
-use command_lane::TicketCommandLane;
-#[cfg(test)]
-use desktop_launch::{browser_auto_open_allowed_for, browser_command};
-use desktop_launch::{open_browser, open_directory_in_terminal, should_auto_open_browser};
-use mem_maintenance::*;
-use model_endpoint_import::{
-    scan_model_endpoint_imports, ModelEndpointImportCandidate, ModelEndpointImportCandidateReport,
-    MAX_MODEL_ENDPOINT_IMPORT_CANDIDATES,
-};
-use self_upgrade::{SharedUpgradeRuntime, UpgradePhase};
-use session_model_telemetry::{
-    restore_session_model_telemetry, SessionModelTelemetryState, WebModelTelemetry,
-};
-use websocket_delivery::{command_ack, finish_command_dedup};
-#[cfg(test)]
-use websocket_delivery::{
-    command_lane, execute_browser_command, reserve_command_dedup, run_ordered_blocking_queue,
-};
 
 use crate::semantic_delivery::OrderedEventDelivery;
 use crate::session_groups::{
@@ -96,8 +77,24 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+#[cfg(test)]
+use command_dedup::COMMAND_DEDUP_CAPACITY;
+use command_dedup::{CommandDedupCache, CommandDedupState, MAX_COMMAND_DEDUP_RESULT_BYTES};
+use command_lane::TicketCommandLane;
+#[cfg(test)]
+use desktop_launch::{browser_auto_open_allowed_for, browser_command};
+use desktop_launch::{open_browser, open_directory_in_terminal, should_auto_open_browser};
+use mem_maintenance::*;
+use model_endpoint_import::{
+    scan_model_endpoint_imports, ModelEndpointImportCandidate, ModelEndpointImportCandidateReport,
+    MAX_MODEL_ENDPOINT_IMPORT_CANDIDATES,
+};
+use self_upgrade::{SharedUpgradeRuntime, UpgradePhase};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use session_model_telemetry::{
+    restore_session_model_telemetry, SessionModelTelemetryState, WebModelTelemetry,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{IsTerminal, Write},
@@ -129,6 +126,11 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{broadcast, mpsc as tokio_mpsc, oneshot, Notify},
     time::{sleep, timeout, Instant},
+};
+use websocket_delivery::{command_ack, finish_command_dedup};
+#[cfg(test)]
+use websocket_delivery::{
+    command_lane, execute_browser_command, reserve_command_dedup, run_ordered_blocking_queue,
 };
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web_assets.rs"));
@@ -180,6 +182,9 @@ const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 /// serialized snapshot exceeds it, the context is not restored after restart
 /// (the session starts from an empty dynamic context instead of failing).
 const MAX_PROMPT_CONTEXT_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+/// Prefix on errors raised after the server has served, i.e. during graceful
+/// shutdown. Lets the entry point distinguish them from startup failures.
+pub const SHUTDOWN_PHASE_ERROR_PREFIX: &str = "graceful_shutdown_error:";
 const MAX_SESSION_UPLOADS: usize = 20;
 const MAX_BROWSER_COMMAND_BYTES: usize = 1024 * 1024;
 const BROWSER_COMMAND_QUEUE_CAPACITY: usize = 32;
@@ -245,6 +250,7 @@ struct AppState {
     command_lanes: Arc<Mutex<HashMap<String, Arc<TicketCommandLane>>>>,
     command_global_barrier: Arc<RwLock<()>>,
     mem_epoch: Arc<RwLock<u64>>,
+    agent_api: Arc<agent_api::AgentApi>,
     debug: Option<Arc<DebugStore>>,
     runtime_log: RuntimeLog,
     lifecycle_diagnostics: LifecycleDiagnostics,
@@ -450,6 +456,13 @@ struct ModelEndpointConfig {
     function_calling: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     capability_probe: Option<agent_core::PersistedCapabilityProbe>,
+    /// User preference: prefer the provider's native compaction. The UI only
+    /// offers it once the endpoint demonstrated the capability.
+    #[serde(default = "default_true")]
+    native_compaction: bool,
+    /// Core's durable probe result for the current endpoint identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_compaction_observation: Option<agent_core::NativeCompactionObservation>,
 }
 
 fn default_true() -> bool {
@@ -486,6 +499,9 @@ struct ModelEndpointReport {
     private_ca_configured: bool,
     reasoning_effort: Option<String>,
     function_calling: bool,
+    native_compaction: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_compaction_observation: Option<agent_core::NativeCompactionObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rate_limited_since_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -521,6 +537,18 @@ impl From<&ModelEndpointConfig> for ModelEndpointReport {
             private_ca_configured: !endpoint.private_ca_pem.is_empty(),
             reasoning_effort: endpoint.reasoning_effort.clone(),
             function_calling: endpoint.function_calling,
+            native_compaction: endpoint.native_compaction,
+            // A record for another identity says nothing about this endpoint.
+            native_compaction_observation: endpoint.native_compaction_observation.clone().filter(
+                |observation| {
+                    observation.identity
+                        == agent_core::native_compaction_identity_parts(
+                            &endpoint.api_protocol,
+                            &endpoint.base_url,
+                            &endpoint.model,
+                        )
+                },
+            ),
             rate_limited_since_ms: None,
             probing: false,
         }
@@ -783,6 +811,8 @@ struct WebSession {
     #[serde(skip)]
     preview_throttle: response_preview::PreviewThrottleState,
     runtime_profile: WebSessionRuntimeProfile,
+    #[serde(skip)]
+    user_system_prompt: String,
     contexts: Vec<WebContext>,
     workers: Vec<WebWorker>,
     active_context_id: String,
@@ -900,6 +930,8 @@ struct WebSessionRuntime {
     /// Per-endpoint session reasoning selections keyed by endpoint id; they
     /// take precedence over the session-wide override.
     endpoint_reasoning_efforts: BTreeMap<String, String>,
+    /// Per-endpoint "allow automatic adjustment" switch; absent means off.
+    endpoint_reasoning_auto_adjust: BTreeMap<String, bool>,
     /// Per-endpoint session input-token window overrides keyed by endpoint id.
     endpoint_max_input_tokens: BTreeMap<String, u32>,
     settings: RuntimeSettings,
@@ -920,6 +952,9 @@ struct WebSessionRuntimeProfile {
     reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     endpoint_reasoning_efforts: BTreeMap<String, String>,
+    /// Endpoint ids whose "allow automatic adjustment" switch is on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    endpoint_reasoning_auto_adjust: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     endpoint_max_input_tokens: BTreeMap<String, u32>,
     model: String,
@@ -1563,6 +1598,11 @@ enum WireEvent {
         value: String,
         runtime_profile: WebSessionRuntimeProfile,
     },
+    SessionSystemPromptResult {
+        session_id: String,
+        request_id: String,
+        text: String,
+    },
     SessionWorkInstructionUpdated {
         session_id: String,
         work_instruction: WebWorkInstructionView,
@@ -1819,6 +1859,7 @@ struct ServerInfo {
     version: String,
     protocol_version: u8,
     supports_skill_count: bool,
+    supports_session_system_prompt: bool,
     supports_default_skills: bool,
     supports_session_create_endpoint: bool,
     port: u16,
@@ -1974,6 +2015,8 @@ struct ModelEndpointInput {
     reasoning_effort: Option<String>,
     #[serde(default = "default_true")]
     function_calling: bool,
+    #[serde(default = "default_true")]
+    native_compaction: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2284,10 +2327,26 @@ enum ClientCommand {
         endpoint_id: String,
         reasoning_effort: String,
     },
+    /// Per-endpoint "allow automatic adjustment" switch for the `reason_effort`
+    /// tool. Off by default; on exposes the tool and lets model steps store
+    /// the resulting level as the session's own selection.
+    SessionEndpointReasoningAutoAdjustUpdate {
+        session_id: String,
+        endpoint_id: String,
+        enabled: bool,
+    },
     SessionEndpointMaxInputTokensUpdate {
         session_id: String,
         endpoint_id: String,
         max_input_tokens: Option<u32>,
+    },
+    SessionSystemPromptGet {
+        session_id: String,
+    },
+    SessionSystemPromptUpdate {
+        session_id: String,
+        text: String,
+        previous: String,
     },
     SessionWorkInstructionRefresh {
         session_id: String,
@@ -2514,7 +2573,10 @@ impl ClientCommand {
             | Self::SessionRuntimeUpdate { session_id, .. }
             | Self::SessionReasoningEffortUpdate { session_id, .. }
             | Self::SessionEndpointReasoningEffortUpdate { session_id, .. }
+            | Self::SessionEndpointReasoningAutoAdjustUpdate { session_id, .. }
             | Self::SessionEndpointMaxInputTokensUpdate { session_id, .. }
+            | Self::SessionSystemPromptGet { session_id }
+            | Self::SessionSystemPromptUpdate { session_id, .. }
             | Self::SessionWorkInstructionRefresh { session_id }
             | Self::SessionWorkInstructionSelectionUpdate { session_id, .. }
             | Self::SessionUsageReset { session_id }
@@ -2585,7 +2647,9 @@ impl ClientCommand {
                     | SkillAction::Scan
                     | SkillAction::Targets { .. },
                 ..
-            } | Self::SessionApiKeyReveal { .. }
+            } | Self::SessionSystemPromptGet { .. }
+                | Self::SessionSystemPromptUpdate { .. }
+                | Self::SessionApiKeyReveal { .. }
                 | Self::McpServerSecretsReveal { .. }
                 | Self::ModelEndpointSecretReveal { .. }
                 | Self::ModelEndpointShareExport { .. }
@@ -2596,6 +2660,8 @@ impl ClientCommand {
         matches!(
             self,
             Self::DefaultSkills { .. } | Self::Skills { .. } | Self::ModelEndpointShareImport { .. }
+                | Self::SessionSystemPromptGet { .. }
+                | Self::SessionSystemPromptUpdate { .. }
                 | Self::TurnHistoryPage { .. }
                 | Self::HistoryPage { .. }
                 | Self::SessionTurnLocate { .. }
@@ -2691,6 +2757,7 @@ pub async fn run(
         crate::os::LaunchParent::capture()
     };
     let template = WorkerTemplate::from_environment(&launch)?;
+    let agent_api = Arc::new(agent_api::AgentApi::new(launch.agent_api));
     let preferred_web_port = preferred_web_port(&template.initial_space);
     println!("Starting Timem Web and restoring the selected workspace...");
     let token = launch
@@ -2801,6 +2868,7 @@ pub async fn run(
         command_lanes: Arc::new(Mutex::new(HashMap::new())),
         command_global_barrier: Arc::new(RwLock::new(())),
         mem_epoch: Arc::new(RwLock::new(1)),
+        agent_api,
         debug,
         runtime_log,
         lifecycle_diagnostics: diagnostics.clone(),
@@ -2918,6 +2986,7 @@ pub async fn run(
     }
     spawn_idle_temporary_maintenance_loop(state.clone());
     spawn_model_endpoint_health_scanner(state.clone());
+    spawn_startup_native_compaction_probes(&state);
     let shutdown_reason = Arc::new(Mutex::new(None));
     let serve_result = axum::serve(
         listener,
@@ -2933,7 +3002,12 @@ pub async fn run(
     .map_err(|error| error.to_string());
     serve_result?;
     diagnostics.event("graceful_shutdown_cleanup_started", serde_json::Value::Null);
-    cleanup_guard.cleanup()?;
+    // The server did start and serve; anything failing from here on is a
+    // shutdown-phase error. Tag it so the entry point reports it as such
+    // instead of "could not start".
+    cleanup_guard
+        .cleanup()
+        .map_err(|error| format!("{SHUTDOWN_PHASE_ERROR_PREFIX}{error}"))?;
     agent_core::resource_caps::cleanup_instance_resource_limits();
     diagnostics.event("graceful_shutdown_completed", serde_json::Value::Null);
     let reason = shutdown_reason
@@ -3080,6 +3154,8 @@ impl WebRuntimeCleanupGuard {
 
     fn cleanup(mut self) -> Result<(), String> {
         let result = shutdown_web_runtime(&self.state);
+        // Mark cleaned regardless of outcome: Drop must never repeat a shutdown
+        // that already ran, whether or not it reported an error.
         self.cleaned = true;
         result
     }
@@ -3136,7 +3212,9 @@ fn persist_prompt_context_snapshots(
             .prompt_context_path_for_session(&session_id)
             .try_exists()
             .map_err(|error| format!("prompt_context_stat_failed:{error}"))?;
-        // Invalidate first: any export/write failure must not retain an older generation.
+        // Invalidate first: any export/write failure must not retain an older
+        // generation. The snapshot is a single-use handoff; a stale one is
+        // worse than none because restore would resurrect the wrong context.
         if let Err(error) = remove_prompt_context_snapshot(state, &session_id) {
             first_error.get_or_insert(error);
             continue;
@@ -3153,6 +3231,16 @@ fn persist_prompt_context_snapshots(
                 if let Err(error) = write_prompt_context_snapshot(state, &session_id, &snapshot) {
                     first_error.get_or_insert(error);
                 }
+            }
+            // A busy worker cannot answer within the bounded shutdown wait, so
+            // its context cannot be exported and the invalidated snapshot stays
+            // gone. That is an expected skip during shutdown, not a runtime
+            // failure: report it, but do not fail the shutdown (which would
+            // surface as a bogus "could not start" on the next launch).
+            Ok(Err(error)) | Err(error) if error == "prompt_context_export_timeout" => {
+                eprintln!(
+                    "[timem_web_warning] prompt_context_export_skipped session_id={session_id:?} reason={error}"
+                );
             }
             // Shutdown continues, but the caller receives the persistence failure.
             Ok(Err(error)) | Err(error) => {
@@ -4019,11 +4107,16 @@ fn build_router(state: AppState, port: u16) -> Router {
             upgrade_check: post(upgrade_check),
             upgrade_apply: post(upgrade_apply),
             upgrade_restart: post(upgrade_restart),
+            agent_status: get(agent_api::status),
+            agent_submit: post(agent_api::submit),
+            agent_result: get(agent_api::result),
+            agent_recent: get(agent_api::recent),
             websocket: get(websocket),
             static_assets: get(static_asset),
         },
         MAX_UPLOAD_BYTES + 64 * 1024,
         4 * 1024,
+        64 * 1024,
     )
 }
 
@@ -5774,14 +5867,18 @@ fn handle_command_with_id(
                     }));
                 }
                 if let Some(turn) = turn_for_command_id(state, &session_id, command_id)? {
-                    redeliver_recorded_turn(
-                        state,
-                        &session_id,
-                        command_id,
-                        input_kind.as_deref(),
-                        &text,
-                        &turn,
-                    )?;
+                    // Concurrent external retries can reach this lookup after
+                    // HTTP preflight. Never re-drive an existing external Turn.
+                    if !command_id.starts_with(agent_api::COMMAND_PREFIX) {
+                        redeliver_recorded_turn(
+                            state,
+                            &session_id,
+                            command_id,
+                            input_kind.as_deref(),
+                            &text,
+                            &turn,
+                        )?;
+                    }
                     return Ok(Some(WireEvent::TurnUpdated { session_id, turn }));
                 }
             }
@@ -5841,6 +5938,11 @@ fn handle_command_with_id(
                 if turn_in_progress || (queue_nonempty && !resume_directly) {
                     if resume_directly {
                         return Err("resume_directly_requires_idle_session".to_string());
+                    }
+                    // External Agent requests never join the browser queue: the
+                    // caller receives an explicit busy outcome and decides itself.
+                    if command_id.is_some_and(|id| id.starts_with(agent_api::COMMAND_PREFIX)) {
+                        return Err("session_busy".to_string());
                     }
                     let command_id = command_id
                         .ok_or_else(|| "message_queue_command_id_required".to_string())?;
@@ -6371,6 +6473,48 @@ fn handle_command_with_id(
                 "decline" => HostDecision::Decline,
                 _ => return Err("invalid_topic_reply_decision".to_string()),
             };
+            if topic_name == agent_core::endpoint::CONFIRM {
+                let Some((id, worker)) = request_id.as_deref().zip(worker_id.as_deref()) else {
+                    return Err("endpoint_confirmation_missing_scope".into());
+                };
+                if always_allow || !is_primary_worker(state, &session_id, worker) {
+                    return Err("invalid_endpoint_confirmation".into());
+                }
+                let pending = {
+                    let sessions = state
+                        .sessions
+                        .lock()
+                        .map_err(|_| "session_store_poisoned")?;
+                    sessions
+                        .get(&session_id)
+                        .and_then(|session| {
+                            let active = session.active_turn_id.as_deref()?;
+                            let turn = session.turns.iter().find(|turn| turn.turn_id == active)?;
+                            turn.events.iter().rev().find(|item| {
+                                item.source == "core_topic"
+                                    && item.payload["worker_id"] == worker
+                                    && item.payload["payload"]["request_id"] == id
+                                    && matches!(
+                                        item.payload["topic"]["name"].as_str(),
+                                        Some(
+                                            agent_core::endpoint::CONFIRM
+                                                | agent_core::endpoint::RESOLVED
+                                        )
+                                    )
+                            })
+                        })
+                        .is_some_and(|item| {
+                            item.payload["topic"]["name"] == agent_core::endpoint::CONFIRM
+                        })
+                };
+                if !pending {
+                    return Err("stale_endpoint_confirmation".into());
+                }
+                let reply = TopicReply::new(session_id.clone(), topic_name, decision, json!({}))
+                    .with_request_id(id);
+                relay_topic_reply_to_requesting_worker(state, &session_id, Some(worker), reply)?;
+                return Ok(None);
+            }
             if topic_name == diagram::REVIEW {
                 let Some((id, worker)) = request_id.as_deref().zip(worker_id.as_deref()) else {
                     return Err("diagram_reply_missing_scope".into());
@@ -6493,6 +6637,32 @@ fn handle_command_with_id(
                 },
             );
         }
+        ClientCommand::SessionSystemPromptGet { session_id } => {
+            let request_id = command_id.ok_or("session_system_prompt_request_id_required")?;
+            let sessions = state
+                .sessions
+                .lock()
+                .map_err(|_| "session_store_poisoned")?;
+            let session = sessions.get(&session_id).ok_or("session_not_found")?;
+            return Ok(Some(WireEvent::SessionSystemPromptResult {
+                text: session.user_system_prompt.clone(),
+                session_id,
+                request_id: request_id.into(),
+            }));
+        }
+        ClientCommand::SessionSystemPromptUpdate {
+            session_id,
+            text,
+            previous,
+        } => {
+            let request_id = command_id.ok_or("session_system_prompt_request_id_required")?;
+            let text = update_session_system_prompt(state, &session_id, text, &previous)?;
+            return Ok(Some(WireEvent::SessionSystemPromptResult {
+                text,
+                session_id,
+                request_id: request_id.into(),
+            }));
+        }
         ClientCommand::SessionWorkInstructionRefresh { session_id } => {
             let work_instruction = refresh_session_work_instruction(state, &session_id)?;
             publish_semantic(
@@ -6559,6 +6729,25 @@ fn handle_command_with_id(
                 },
             );
         }
+        ClientCommand::SessionEndpointReasoningAutoAdjustUpdate {
+            session_id,
+            endpoint_id,
+            enabled,
+        } => {
+            let runtime_profile = update_session_endpoint_reasoning_auto_adjust(
+                state,
+                &session_id,
+                &endpoint_id,
+                enabled,
+            )?;
+            publish_semantic(
+                state,
+                WireEvent::SessionRuntimeUpdated {
+                    session_id,
+                    runtime_profile,
+                },
+            );
+        }
         ClientCommand::SessionEndpointMaxInputTokensUpdate {
             session_id,
             endpoint_id,
@@ -6590,15 +6779,7 @@ fn handle_command_with_id(
                 session.model_telemetry.clear_observations();
                 session.model_telemetry.projection()
             };
-            let stored = {
-                let sessions = state
-                    .sessions
-                    .lock()
-                    .map_err(|_| "session_store_poisoned".to_string())?;
-                let session = sessions.get(&session_id).ok_or("session_not_found")?;
-                stored_session_from_web_session(state, session)
-            };
-            current_session_store(state)?.upsert_session(&stored)?;
+            persist_web_session(state, &session_id)?;
             let event = WireEvent::SessionUsageReset {
                 session_id: session_id.clone(),
                 reset_at_ms,
@@ -6692,22 +6873,10 @@ fn handle_command_with_id(
                 .flatten();
             let endpoint_id = upsert_model_endpoint(state, *endpoint)?;
             let updated_endpoint = model_endpoint_config(state, &endpoint_id)?;
-            let event = WireEvent::ModelEndpointsUpdated {
-                endpoints: model_endpoint_reports(state)?,
-            };
-            publish_semantic(state, event.clone());
-            if let Some(previous_endpoint) = previous_endpoint {
-                for (session_id, runtime_profile) in
-                    sync_endpoint_runtime_fields(state, &previous_endpoint, &updated_endpoint)?
-                {
-                    publish_semantic(
-                        state,
-                        WireEvent::SessionRuntimeUpdated {
-                            session_id,
-                            runtime_profile,
-                        },
-                    );
-                }
+            let event =
+                publish_endpoint_change(state, previous_endpoint.as_ref(), &updated_endpoint)?;
+            if native_compaction_probe_due_on_save(&updated_endpoint) {
+                spawn_native_compaction_probe(state, &updated_endpoint.id);
             }
             return Ok(Some(event));
         }
@@ -8378,6 +8547,7 @@ fn create_session_in_group(
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
         endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
         endpoint_max_input_tokens: BTreeMap::new(),
         settings,
         env: session_env,
@@ -8434,6 +8604,7 @@ fn create_session_in_group(
             WebSession {
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: session_id.clone(),
+                user_system_prompt: String::new(),
                 created_at_ms: now_ms_i64(),
                 omitted_turn_activity_at_ms: None,
                 turns_omitted: false,
@@ -9280,9 +9451,13 @@ fn append_interrupted_queued_message_history(
 
 fn restore_stored_session(
     state: &AppState,
-    stored: StoredSession,
+    mut stored: StoredSession,
     record_runtime_restart: bool,
 ) -> Result<(), String> {
+    if let Err(error) = agent_core::validate_user_system_prompt(&stored.user_system_prompt) {
+        eprintln!("[timem_web_warning] invalid_stored_session_system_prompt: {error}");
+        stored.user_system_prompt.clear();
+    }
     let stored_current_dir = PathBuf::from(&stored.current_dir);
     let stored_workspace_available = stored_current_dir.is_dir();
     let current_dir = if stored_workspace_available {
@@ -9326,6 +9501,7 @@ fn restore_stored_session(
         model_endpoint_ids: stored.model_endpoint_ids.clone(),
         reasoning_effort_override: stored.reasoning_effort_override.clone(),
         endpoint_reasoning_efforts: stored.endpoint_reasoning_efforts.clone(),
+        endpoint_reasoning_auto_adjust: stored.endpoint_reasoning_auto_adjust.clone(),
         endpoint_max_input_tokens: stored.endpoint_max_input_tokens.clone(),
         settings,
         env: session_env,
@@ -9476,6 +9652,7 @@ fn restore_stored_session(
             WebSession {
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: stored.session_id.clone(),
+                user_system_prompt: stored.user_system_prompt.clone(),
                 created_at_ms: stored.created_at_ms,
                 omitted_turn_activity_at_ms: None,
                 turns_omitted: false,
@@ -14410,18 +14587,68 @@ fn reject_queued_dispatch(state: &AppState, session_id: &str, command_id: &str, 
     publish_message_queue(state, session_id);
 }
 
-fn persist_web_session(state: &AppState, session_id: &str) -> Result<(), String> {
-    let stored = {
-        let sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned".to_string())?;
-        let session = sessions
-            .get(session_id)
-            .ok_or_else(|| "session_not_found".to_string())?;
-        stored_session_from_web_session(state, session)
+fn update_session_system_prompt(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    previous: &str,
+) -> Result<String, String> {
+    agent_core::validate_user_system_prompt(&text)?;
+    if state.session_restore_in_progress.load(Ordering::SeqCst) {
+        return Err("session_system_prompt_restoring".into());
+    }
+    let text = if text.trim().is_empty() {
+        String::new()
+    } else {
+        text
     };
-    current_session_store(state)?.upsert_session(&stored)
+    let store = current_session_store(state)?;
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?;
+    let session = sessions.get_mut(session_id).ok_or("session_not_found")?;
+    if session.user_system_prompt != previous {
+        return Err("session_system_prompt_conflict".into());
+    }
+    if session.user_system_prompt == text {
+        return Ok(text);
+    }
+    let manager = state
+        .manager
+        .lock()
+        .map_err(|_| "worker_manager_poisoned")?;
+    let handles = session
+        .workers
+        .iter()
+        .filter_map(|worker| manager.handle(&worker.worker_id))
+        .collect::<Vec<_>>();
+    drop(manager);
+    let mut stored = stored_session_from_web_session_with_store(&store, session);
+    stored.user_system_prompt.clone_from(&text);
+    store.upsert_session(&stored).map_err(|error| {
+        eprintln!("[timem_web_warning] session_system_prompt_persistence_failed: {error}");
+        "session_system_prompt_persistence_failed"
+    })?;
+    session.user_system_prompt.clone_from(&text);
+    for handle in handles {
+        if let Err(error) = handle.update_user_system_prompt(text.clone()) {
+            eprintln!("[timem_web_warning] session_system_prompt_worker_update_failed: {error}");
+        }
+    }
+    Ok(text)
+}
+
+fn persist_web_session(state: &AppState, session_id: &str) -> Result<(), String> {
+    // Keep the Session locked through the write so a concurrent metadata
+    // save cannot restore a snapshot taken before a System prompt edit.
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?;
+    let session = sessions.get(session_id).ok_or("session_not_found")?;
+    let store = current_session_store(state)?;
+    store.upsert_session(&stored_session_from_web_session_with_store(&store, session))
 }
 
 fn persist_web_session_candidate(state: &AppState, session: &WebSession) -> Result<(), String> {
@@ -14443,10 +14670,12 @@ fn stored_session_from_web_session_with_store(
     session: &WebSession,
 ) -> StoredSession {
     StoredSession {
+        user_system_prompt: session.user_system_prompt.clone(),
         model_endpoint_id: session.runtime.model_endpoint_id.clone(),
         model_endpoint_ids: session.runtime.model_endpoint_ids.clone(),
         reasoning_effort_override: session.runtime.reasoning_effort_override.clone(),
         endpoint_reasoning_efforts: session.runtime.endpoint_reasoning_efforts.clone(),
+        endpoint_reasoning_auto_adjust: session.runtime.endpoint_reasoning_auto_adjust.clone(),
         endpoint_max_input_tokens: session.runtime.endpoint_max_input_tokens.clone(),
         telemetry_reset_at_ms: session
             .telemetry_reset_at_ms
@@ -15150,7 +15379,7 @@ fn attach_worker_to_session_context(
     parent_worker_id: Option<String>,
     primary: bool,
 ) -> Result<String, String> {
-    let (runtime, current_dir, mcp_server_ids) = {
+    let (runtime, current_dir, mcp_server_ids, user_system_prompt) = {
         let sessions = state
             .sessions
             .lock()
@@ -15179,6 +15408,7 @@ fn attach_worker_to_session_context(
             session.runtime.clone(),
             PathBuf::from(&context.current_dir),
             session.mcp_server_ids.clone(),
+            session.user_system_prompt.clone(),
         )
     };
 
@@ -15187,6 +15417,8 @@ fn attach_worker_to_session_context(
         state
             .template
             .new_core_at(&mem, &current_dir, &runtime.settings, runtime.env.clone())?;
+    core.set_user_system_prompt(user_system_prompt.clone())?;
+    core.enable_endpoint_authoring();
     core.bind_diagram_renderer(DIAGRAM_PROGRAM);
     core.bind_skill_library(
         mem.session_store
@@ -15261,6 +15493,16 @@ fn attach_worker_to_session_context(
     let session = sessions
         .get_mut(session_id)
         .ok_or_else(|| "session_not_found".to_string())?;
+    if session.user_system_prompt != user_system_prompt {
+        let manager = state
+            .manager
+            .lock()
+            .map_err(|_| "worker_manager_poisoned")?;
+        let handle = manager
+            .handle(&worker_id)
+            .ok_or("created_worker_not_found")?;
+        handle.update_user_system_prompt(session.user_system_prompt.clone())?;
+    }
     let context = session
         .contexts
         .iter_mut()
@@ -16208,6 +16450,8 @@ fn normalize_model_endpoint_input(
     }
     settings.config.openai_compatible.catalog_id = input.catalog_id.clone();
     settings.config.openai_compatible.requirements = input.requirements.clone();
+    settings.config.http_headers = http_headers.clone();
+    settings.config.request_fields = request_fields.clone();
     settings.config.openai_compatible.reasoning_effort = reasoning_effort.clone();
     agent_core::model_requirements::validate_config(&settings.config)?;
     let endpoint_id = existing
@@ -16216,6 +16460,14 @@ fn normalize_model_endpoint_input(
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| unique_web_id("endpoint"));
     let function_calling = input.function_calling || api_protocol == "openai-responses";
+    // The probe result belongs to one identity; a changed protocol, gateway or
+    // model leaves the capability unknown until the next probe.
+    let native_compaction_observation = existing
+        .and_then(|item| item.native_compaction_observation.clone())
+        .filter(|observation| {
+            observation.identity
+                == agent_core::native_compaction_identity_parts(&api_protocol, &base_url, &model)
+        });
     let mut endpoint = ModelEndpointConfig {
         catalog_id: input.catalog_id,
         requirements: input.requirements,
@@ -16236,6 +16488,8 @@ fn normalize_model_endpoint_input(
         reasoning_effort,
         function_calling,
         capability_probe: None,
+        native_compaction: input.native_compaction,
+        native_compaction_observation,
     };
     settings.config.interaction.native_tools_supported =
         model_endpoint_native_tools_knowledge(&endpoint);
@@ -16299,6 +16553,31 @@ fn model_endpoint_reports(state: &AppState) -> Result<Vec<ModelEndpointReport>, 
         .collect())
 }
 
+fn publish_endpoint_change(
+    state: &AppState,
+    previous_endpoint: Option<&ModelEndpointConfig>,
+    updated_endpoint: &ModelEndpointConfig,
+) -> Result<WireEvent, String> {
+    let event = WireEvent::ModelEndpointsUpdated {
+        endpoints: model_endpoint_reports(state)?,
+    };
+    publish_semantic(state, event.clone());
+    if let Some(previous_endpoint) = previous_endpoint {
+        for (session_id, runtime_profile) in
+            sync_endpoint_runtime_fields(state, previous_endpoint, updated_endpoint)?
+        {
+            publish_semantic(
+                state,
+                WireEvent::SessionRuntimeUpdated {
+                    session_id,
+                    runtime_profile,
+                },
+            );
+        }
+    }
+    Ok(event)
+}
+
 fn upsert_model_endpoint(state: &AppState, input: ModelEndpointInput) -> Result<String, String> {
     let mut mem = state
         .mem
@@ -16321,6 +16600,15 @@ fn upsert_model_endpoint(state: &AppState, input: ModelEndpointInput) -> Result<
         return Err("model_endpoint_name_conflict".to_string());
     }
     let endpoint_id = endpoint.id.clone();
+    store_normalized_endpoint(&mut mem, existing_index, endpoint)?;
+    Ok(endpoint_id)
+}
+
+fn store_normalized_endpoint(
+    mem: &mut WebMemState,
+    existing_index: Option<usize>,
+    endpoint: ModelEndpointConfig,
+) -> Result<(), String> {
     let mut next = mem.model_endpoints.clone();
     if let Some(index) = existing_index {
         next[index] = endpoint;
@@ -16330,7 +16618,7 @@ fn upsert_model_endpoint(state: &AppState, input: ModelEndpointInput) -> Result<
     next.sort_by(|left, right| left.name.cmp(&right.name));
     save_model_endpoints(&mem.layout.memory_dir(), &next)?;
     mem.model_endpoints = next;
-    Ok(endpoint_id)
+    Ok(())
 }
 
 fn unique_import_name(base: &str, taken: &BTreeSet<String>) -> String {
@@ -16422,6 +16710,7 @@ fn import_model_endpoints(
                 api_key,
                 reasoning_effort: candidate.reasoning_effort.clone(),
                 function_calling: true,
+                native_compaction: true,
                 http_headers: candidate.http_headers.clone(),
                 request_fields: candidate.request_fields.clone(),
                 allow_cross_origin_redirects: false,
@@ -16848,6 +17137,12 @@ fn project_endpoint_onto_config(
             .then_some(endpoint.private_ca_pem.clone()),
     };
     project_model_endpoint_capability(config, endpoint);
+    config.interaction.native_compaction.enabled = endpoint.native_compaction;
+    let native_compaction_identity = agent_core::native_compaction_identity(config);
+    config.interaction.native_compaction.observation = endpoint
+        .native_compaction_observation
+        .clone()
+        .filter(|observation| observation.identity == native_compaction_identity);
     Ok(())
 }
 
@@ -16877,6 +17172,20 @@ fn supported_reasoning_levels(config: &ModelServiceConfig) -> Vec<String> {
     agent_core::model_requirements::capabilities(config)
         .map(|model| model.efforts.clone())
         .unwrap_or_default()
+}
+
+/// Effective per-endpoint "allow automatic adjustment" switch. The map only
+/// records explicit opt-outs, so an absent entry (new session, legacy session,
+/// newly bound endpoint) means on.
+fn endpoint_reasoning_auto_adjust_enabled(map: &BTreeMap<String, bool>, endpoint_id: &str) -> bool {
+    map.get(endpoint_id).copied().unwrap_or(true)
+}
+
+/// Projects the user's per-endpoint "allow automatic adjustment" switch onto
+/// the live config so Core can decide whether the `reason_effort` tool is
+/// offered for this turn. Absent means on.
+fn apply_session_reasoning_auto_adjust(config: &mut ModelServiceConfig, enabled: Option<bool>) {
+    config.interaction.reasoning_auto_adjust = enabled.unwrap_or(true);
 }
 
 fn apply_session_reasoning_override(
@@ -16933,6 +17242,13 @@ fn bind_endpoint_to_runtime(
     let reasoning_override =
         session_endpoint_reasoning_override(runtime, &endpoint.id).map(str::to_string);
     apply_session_reasoning_override(&mut runtime.settings.config, reasoning_override.as_deref());
+    apply_session_reasoning_auto_adjust(
+        &mut runtime.settings.config,
+        runtime
+            .endpoint_reasoning_auto_adjust
+            .get(&endpoint.id)
+            .copied(),
+    );
 
     runtime.model_endpoint_id = Some(endpoint.id.clone());
     runtime.active_model_endpoint_id = Some(endpoint.id.clone());
@@ -17003,6 +17319,14 @@ fn worker_model_service_route_for_session(
             &mut fallback,
             session_endpoint_reasoning_override(&session.runtime, endpoint_id),
         );
+        apply_session_reasoning_auto_adjust(
+            &mut fallback,
+            session
+                .runtime
+                .endpoint_reasoning_auto_adjust
+                .get(endpoint_id)
+                .copied(),
+        );
         failover.push(fallback);
     }
     Ok(WorkerModelServiceRoute { config, failover })
@@ -17038,7 +17362,7 @@ fn endpoint_apply_error_with_rollback(
 fn commit_model_endpoint_candidate(
     state: &AppState,
     session_id: &str,
-    candidate: WebSession,
+    mut candidate: WebSession,
     previous_route: WorkerModelServiceRoute,
     handles: &[timem_session::CoreSessionWorkerHandle],
 ) -> Result<WebSessionRuntimeProfile, String> {
@@ -17046,13 +17370,16 @@ fn commit_model_endpoint_candidate(
         .sessions
         .lock()
         .map_err(|_| "session_store_poisoned".to_string())?;
-    if !sessions.contains_key(session_id) {
+    let Some(session) = sessions.get_mut(session_id) else {
         return Err(endpoint_apply_error_with_rollback(
             handles,
             &previous_route,
             "session_not_found".to_string(),
         ));
-    }
+    };
+    candidate
+        .user_system_prompt
+        .clone_from(&session.user_system_prompt);
     if let Err(error) = persist_web_session_candidate(state, &candidate) {
         return Err(endpoint_apply_error_with_rollback(
             handles,
@@ -17061,9 +17388,6 @@ fn commit_model_endpoint_candidate(
         ));
     }
     let profile = candidate.runtime_profile.clone();
-    let session = sessions
-        .get_mut(session_id)
-        .expect("session presence checked before persistence");
     session.runtime = candidate.runtime;
     session.max_llm_input_tokens = candidate.max_llm_input_tokens;
     session.runtime_profile = profile.clone();
@@ -17209,6 +17533,14 @@ fn apply_model_endpoint_chain(
         apply_session_reasoning_override(
             &mut config,
             session_endpoint_reasoning_override(&candidate.runtime, &endpoint.id),
+        );
+        apply_session_reasoning_auto_adjust(
+            &mut config,
+            candidate
+                .runtime
+                .endpoint_reasoning_auto_adjust
+                .get(&endpoint.id)
+                .copied(),
         );
         failover.push(config);
     }
@@ -17400,6 +17732,14 @@ fn update_session_endpoint_override(
             &mut active_config,
             session_endpoint_reasoning_override(&candidate.runtime, &endpoint_id),
         );
+        apply_session_reasoning_auto_adjust(
+            &mut active_config,
+            candidate
+                .runtime
+                .endpoint_reasoning_auto_adjust
+                .get(&endpoint_id)
+                .copied(),
+        );
         candidate.runtime.settings.config = active_config;
         candidate
             .runtime
@@ -17482,6 +17822,31 @@ fn update_session_endpoint_reasoning_effort(
                 .runtime
                 .endpoint_reasoning_efforts
                 .insert(endpoint_id_owned, effort.clone());
+        }
+        Ok(())
+    })
+}
+
+/// Per-endpoint "allow automatic adjustment" switch. Absent means on, so the
+/// map only keeps explicit opt-outs; turning it on removes the entry.
+fn update_session_endpoint_reasoning_auto_adjust(
+    state: &AppState,
+    session_id: &str,
+    endpoint_id: &str,
+    enabled: bool,
+) -> Result<WebSessionRuntimeProfile, String> {
+    let endpoint_id_owned = endpoint_id.to_string();
+    update_session_endpoint_override(state, session_id, endpoint_id, |candidate| {
+        if enabled {
+            candidate
+                .runtime
+                .endpoint_reasoning_auto_adjust
+                .remove(&endpoint_id_owned);
+        } else {
+            candidate
+                .runtime
+                .endpoint_reasoning_auto_adjust
+                .insert(endpoint_id_owned, false);
         }
         Ok(())
     })
@@ -17601,6 +17966,224 @@ fn mark_endpoint_rate_limited(state: &AppState, endpoint_id: &str, now: u128) ->
 
 /// Probes one endpoint. Ok(true) = available, Ok(false) = rate-limited,
 /// Err = other transport error (availability judgement unchanged).
+/// Responses endpoints only: the trigger is a Responses input item type. An
+/// endpoint without a key cannot answer a probe.
+fn native_compaction_probe_applicable(endpoint: &ModelEndpointConfig) -> bool {
+    endpoint.api_protocol == "openai-responses" && !endpoint.api_key.is_empty()
+}
+
+fn native_compaction_observation_is_current(endpoint: &ModelEndpointConfig) -> bool {
+    endpoint
+        .native_compaction_observation
+        .as_ref()
+        .is_some_and(|observation| {
+            observation.identity
+                == agent_core::native_compaction_identity_parts(
+                    &endpoint.api_protocol,
+                    &endpoint.base_url,
+                    &endpoint.model,
+                )
+        })
+}
+
+/// Saving re-asks endpoints that are unknown or answered "unsupported": the
+/// gateway may have gained the capability since the last probe.
+fn native_compaction_probe_due_on_save(endpoint: &ModelEndpointConfig) -> bool {
+    native_compaction_probe_applicable(endpoint)
+        && endpoint
+            .native_compaction_observation
+            .as_ref()
+            .is_none_or(|observation| {
+                !native_compaction_observation_is_current(endpoint) || !observation.supported
+            })
+}
+
+/// A restart re-asks only unknown endpoints; a recorded "unsupported" stands
+/// until the user saves the endpoint again.
+fn native_compaction_probe_due_at_startup(endpoint: &ModelEndpointConfig) -> bool {
+    native_compaction_probe_applicable(endpoint)
+        && endpoint
+            .native_compaction_observation
+            .as_ref()
+            .is_none_or(|_| !native_compaction_observation_is_current(endpoint))
+}
+
+/// Probes whether the endpoint folds a tiny window into an opaque compaction
+/// item. `Err` leaves the capability unknown (transport trouble, protocol
+/// rejected); the answer is only remembered for the identity that gave it.
+fn probe_model_endpoint_native_compaction(
+    endpoint: &ModelEndpointConfig,
+    base_config: &ModelServiceConfig,
+) -> Result<agent_core::NativeCompactionObservation, String> {
+    let mut config = base_config.clone();
+    project_endpoint_onto_config(&mut config, endpoint)?;
+    let identity = agent_core::native_compaction_identity(&config);
+    let http_request = agent_core::prepare_native_compaction_probe_request(&config)?;
+    let mut client = HttpModelClient::default();
+    let audit_file = std::env::temp_dir().join(format!(
+        "timem_model_endpoint_compaction_probe_{}.jsonl",
+        endpoint.id
+    ));
+    match client.native_compact(&config, &http_request, &audit_file, &mut || false) {
+        Ok(_) => Ok(agent_core::NativeCompactionObservation {
+            identity,
+            supported: true,
+            reason: "compaction_item_observed".to_string(),
+        }),
+        Err(agent_core::NativeCompactionFailure::Unsupported(reason)) => {
+            Ok(agent_core::NativeCompactionObservation {
+                identity,
+                supported: false,
+                reason,
+            })
+        }
+        Err(agent_core::NativeCompactionFailure::Transient(reason)) => Err(reason),
+    }
+}
+
+/// Stores or clears a probe result for the endpoint as long as its identity is
+/// unchanged. A stale record (endpoint edited meanwhile) is ignored.
+fn persist_native_compaction_observation(
+    state: &AppState,
+    endpoint_id: &str,
+    observation: agent_core::NativeCompactionObservation,
+) -> Result<(), String> {
+    let mut mem = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned".to_string())?;
+    let Some(index) = mem
+        .model_endpoints
+        .iter()
+        .position(|endpoint| endpoint.id == endpoint_id)
+    else {
+        return Ok(());
+    };
+    if !native_compaction_probe_applicable(&mem.model_endpoints[index])
+        || observation.identity
+            != agent_core::native_compaction_identity_parts(
+                &mem.model_endpoints[index].api_protocol,
+                &mem.model_endpoints[index].base_url,
+                &mem.model_endpoints[index].model,
+            )
+    {
+        return Ok(());
+    }
+    if mem.model_endpoints[index]
+        .native_compaction_observation
+        .as_ref()
+        == Some(&observation)
+    {
+        return Ok(());
+    }
+    let mut next = mem.model_endpoints.clone();
+    next[index].native_compaction_observation = Some(observation);
+    save_model_endpoints(&mem.layout.memory_dir(), &next)?;
+    mem.model_endpoints = next;
+    Ok(())
+}
+
+/// Clears a stored observation (Core observed success after an "unsupported"
+/// record, so the record no longer holds). A stale or missing record is a no-op.
+fn clear_native_compaction_observation(state: &AppState, endpoint_id: &str) -> Result<(), String> {
+    let mut mem = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned".to_string())?;
+    let Some(index) = mem
+        .model_endpoints
+        .iter()
+        .position(|endpoint| endpoint.id == endpoint_id)
+    else {
+        return Ok(());
+    };
+    if mem.model_endpoints[index]
+        .native_compaction_observation
+        .is_none()
+    {
+        return Ok(());
+    }
+    let mut next = mem.model_endpoints.clone();
+    next[index].native_compaction_observation = None;
+    save_model_endpoints(&mem.layout.memory_dir(), &next)?;
+    mem.model_endpoints = next;
+    Ok(())
+}
+
+/// Probes one endpoint synchronously, persists the answer, re-broadcasts the
+/// endpoint reports and lets bound Sessions pick the result up.
+fn run_native_compaction_probe(state: &AppState, endpoint_id: &str) {
+    let prepared = model_endpoint_config_if_exists(state, endpoint_id)
+        .ok()
+        .flatten()
+        .and_then(|endpoint| {
+            state
+                .template
+                .settings
+                .lock()
+                .ok()
+                .map(|settings| (endpoint, settings.config.clone()))
+        });
+    let Some((endpoint, base_config)) = prepared else {
+        return;
+    };
+    match probe_model_endpoint_native_compaction(&endpoint, &base_config) {
+        Ok(observation) => {
+            if persist_native_compaction_observation(state, endpoint_id, observation).is_err() {
+                return;
+            }
+            if let Ok(updated) = model_endpoint_reports(state) {
+                publish_semantic(
+                    state,
+                    WireEvent::ModelEndpointsUpdated { endpoints: updated },
+                );
+            }
+            refresh_sessions_bound_to_endpoints(state, &[endpoint_id.to_string()]);
+        }
+        Err(error) => state.runtime_log.record(
+            "native_compaction_probe_failed",
+            json!({ "endpoint_id": endpoint_id, "error": error }),
+        ),
+    }
+}
+
+/// Probes one endpoint on a dedicated thread so a slow gateway never blocks
+/// the command that triggered the probe.
+fn spawn_native_compaction_probe(state: &AppState, endpoint_id: &str) {
+    let state = state.clone();
+    let endpoint_id = endpoint_id.to_string();
+    let _ = std::thread::Builder::new()
+        .name("timem-native-compaction-probe".to_string())
+        .spawn(move || run_native_compaction_probe(&state, &endpoint_id));
+}
+
+/// Probes Responses endpoints whose capability is still unknown, sequentially
+/// so a restart never bursts every gateway at once.
+fn spawn_startup_native_compaction_probes(state: &AppState) {
+    let endpoint_ids = state
+        .mem
+        .lock()
+        .map(|mem| {
+            mem.model_endpoints
+                .iter()
+                .filter(|endpoint| native_compaction_probe_due_at_startup(endpoint))
+                .map(|endpoint| endpoint.id.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if endpoint_ids.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    let _ = std::thread::Builder::new()
+        .name("timem-native-compaction-probe".to_string())
+        .spawn(move || {
+            for endpoint_id in endpoint_ids {
+                run_native_compaction_probe(&state, &endpoint_id);
+            }
+        });
+}
+
 fn probe_model_endpoint(
     endpoint: &ModelEndpointConfig,
     base_config: &ModelServiceConfig,
@@ -20443,6 +21026,26 @@ fn handle_scoped_worker_event(
     event: CoreSessionWorkerEvent,
 ) {
     match event {
+        CoreSessionWorkerEvent::EndpointCommand {
+            command,
+            reply,
+            expires,
+            cancelled,
+        } => {
+            endpoint_authoring::dispatch(
+                state, session_id, worker_id, command, reply, expires, cancelled,
+            );
+        }
+        CoreSessionWorkerEvent::ReasoningLevelApply {
+            level,
+            reply,
+            expires,
+            cancelled,
+        } => {
+            reasoning_adjust::dispatch_apply(
+                state, session_id, worker_id, level, reply, expires, cancelled,
+            );
+        }
         CoreSessionWorkerEvent::CommandAccepted { command_id } => {
             mark_core_command_accepted(state, session_id, &command_id);
         }
@@ -20952,6 +21555,37 @@ fn handle_scoped_worker_event(
                         event: wire_payload,
                     },
                 );
+            }
+        }
+        CoreSessionWorkerEvent::NativeCompactionObservationPersistence {
+            endpoint_id,
+            observation,
+        } => {
+            let persisted = match &observation {
+                Some(observation) => {
+                    persist_native_compaction_observation(state, &endpoint_id, observation.clone())
+                }
+                None => clear_native_compaction_observation(state, &endpoint_id),
+            };
+            match persisted {
+                Ok(()) => {
+                    if let Ok(updated) = model_endpoint_reports(state) {
+                        publish_semantic(
+                            state,
+                            WireEvent::ModelEndpointsUpdated { endpoints: updated },
+                        );
+                    }
+                }
+                Err(error) => state.runtime_log.record(
+                    "native_compaction_observation_persistence_failed",
+                    json!({
+                        "session_id": session_id,
+                        "context_id": context_id,
+                        "worker_id": worker_id,
+                        "endpoint_id": endpoint_id,
+                        "error": error,
+                    }),
+                ),
             }
         }
         CoreSessionWorkerEvent::CapabilityProbePersistence { identity, record } => {
@@ -22020,6 +22654,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: 1,
             supports_skill_count: true,
+            supports_session_system_prompt: true,
             supports_default_skills: true,
             supports_session_create_endpoint: true,
             port,
@@ -22751,6 +23386,7 @@ impl WebSessionRuntimeProfile {
         profile.active_model_endpoint_id = runtime.active_model_endpoint_id.clone();
         profile.model_endpoint_ids = runtime.model_endpoint_ids.clone();
         profile.endpoint_reasoning_efforts = runtime.endpoint_reasoning_efforts.clone();
+        profile.endpoint_reasoning_auto_adjust = runtime.endpoint_reasoning_auto_adjust.clone();
         profile.endpoint_max_input_tokens = runtime.endpoint_max_input_tokens.clone();
         profile
     }
@@ -22761,6 +23397,7 @@ impl WebSessionRuntimeProfile {
             active_model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
             endpoint_reasoning_efforts: BTreeMap::new(),
+            endpoint_reasoning_auto_adjust: BTreeMap::new(),
             endpoint_max_input_tokens: BTreeMap::new(),
             reasoning_effort: settings.config.openai_compatible.reasoning_effort.clone(),
             model: settings.config.model.clone(),
@@ -22956,6 +23593,7 @@ struct WebLaunchOptions {
     include_reasoning_in_context: Option<String>,
     debug: bool,
     open_browser: bool,
+    agent_api: bool,
 }
 
 impl Default for WebLaunchOptions {
@@ -22978,6 +23616,7 @@ impl Default for WebLaunchOptions {
             include_reasoning_in_context: None,
             debug: false,
             open_browser: true,
+            agent_api: false,
         }
     }
 }
@@ -23037,6 +23676,10 @@ impl WebLaunchOptions {
                     index += 1;
                 }
                 "--public-host" => string(&mut options.public_host)?,
+                "--agent-api" => {
+                    options.agent_api = true;
+                    index += 1;
+                }
                 "--space" => string(&mut options.space)?,
                 argument if argument.starts_with("--space=") => {
                     options.space = Some(argument["--space=".len()..].to_string());
@@ -23297,7 +23940,7 @@ pub(crate) fn print_version() {
 }
 
 fn print_help() {
-    println!("Timem Web\n\nUsage: timem [options]\n       timem diagram --help       built-in diagram Skill CLI\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
+    println!("Timem Web\n\nUsage: timem [options]\n       timem diagram --help       built-in diagram Skill CLI\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --agent-api                  expose /api/agent/v1 for external Agents (same access rules as the WebUI)\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
 }
 
 fn public_access_url(configured_host: Option<&str>, port: u16, token: &str) -> Option<String> {

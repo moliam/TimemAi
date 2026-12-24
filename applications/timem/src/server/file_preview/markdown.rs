@@ -83,7 +83,10 @@ pub(super) fn render(reader: Reader, target: &Path, file: &FileInfo) -> axum::re
             reader.label("文件为空。", "This file is empty.")
         ));
     }
-    let body = format!(r#"<article class="md-body">{html}</article>"#);
+    let body = format!(
+        r#"<section tabindex="0" class="viewer" aria-label="{}"><article class="md-body">{html}</article></section>"#,
+        reader.label("文档内容", "Document contents")
+    );
     reader.document(file, "Markdown", &controls, &body)
 }
 

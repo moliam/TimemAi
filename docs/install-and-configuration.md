@@ -303,6 +303,12 @@ Use environment variables below when supplying defaults for new Sessions,
 running the terminal UI, or automating startup. They are optional for opening
 and configuring Timem Web.
 
+### External Agent access
+
+Start with `timem --agent-api` to let other Agents talk to an existing Session.
+They use the same Host address and (for remote access with `--public`) the same
+WebUI token. See [Agent API, Skill and Feishu setup](agent-api.md).
+
 ## Env Files
 
 Timem reads process environment variables. It does not load env files
@@ -351,6 +357,8 @@ export TIMEM_API_KEY=...
 export TIMEM_API_PROTOCOL=openai-responses
 export TIMEM_BASE_URL=https://api.openai.com/v1
 export TIMEM_MODEL=...
+# 可选：上下文压缩优先使用 OpenAI 原生 compaction（默认关闭；网关不支持时自动回退到模型驱动压缩）
+export TIMEM_NATIVE_COMPACTION=1
 ```
 
 Anthropic:

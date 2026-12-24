@@ -307,6 +307,45 @@ Concrete skills are loaded through overlays or examples, not compiled into
 release-quality skill that can be loaded by pointing `TIMEM_CAPABILITIES_DIR` at
 the example capability root.
 
+## `reason_effort`
+
+`reason_effort` lets the model move its own reasoning depth one step within the
+endpoint's declared ordered subset. It is the only writer of the Core-owned
+offset that `model_requirements::resolve_reasoning` applies on top of the daily
+level, and it never learns level names or the size of the range.
+
+Expected shape:
+
+```json
+{"reason_effort":{"op":"decrease","reason":"remaining steps are mechanical"}}
+```
+
+- `op`: `boost` or `decrease` (required). `reason` is optional, at most 200
+  characters, shown to the user only. The tool description tells the model
+  only when to call and what the result statuses mean; it never explains
+  runtime mechanics (level names, range size, how the step is applied).
+- Result `status`: `applied`, or `cannot boost, already at high limit` /
+  `cannot decrease, already at low limit` when the step changes nothing. The
+  boundary reported is the real position, not the requested direction.
+- The steppable range is exactly the user-enabled `allowed_reasoning` subset
+  for the active endpoint (intersected with catalog efforts when a catalog
+  model is bound); no level name such as "low" is assumed to exist.
+- The change applies to the model's next request and is capped at four
+  adjustments per turn. A step that changes nothing (already at an end) does
+  not move the counter. A threshold compaction never drops below H1.
+- After a real step Core hands the new level to the Host
+  (`ActionRuntime::apply_reasoning_level` → `CoreSessionWorkerEvent::ReasoningLevelApply`),
+  which stores it as the session's own per-endpoint selection through the same
+  path as a user pick; the Web picker therefore follows the level live and
+  Core re-bases its offset on the stored level. A Host storage failure is
+  reported as a tool error.
+- Availability is fail closed: the user's "allow automatic adjustment" switch
+  for the endpoint is off, requirements v0, disabled reasoning, protocol fixed
+  effort, unknown ordering, or a single level hide the tool from the model and
+  reject execution with `reasoning_adjust_unavailable`. A model step that
+  arrives after the user turned the switch off is rejected by the Host
+  (`reasoning_auto_adjust_disabled`).
+
 ## `self_tool`
 
 `self_tool` exposes Timem runtime self-information and prompt-context cwd

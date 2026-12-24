@@ -31,6 +31,12 @@ pub struct BrowserRouteHandlers<S> {
     pub upgrade_check: MethodRouter<S>,
     pub upgrade_apply: MethodRouter<S>,
     pub upgrade_restart: MethodRouter<S>,
+    /// Optional external Agent surface. The product host decides whether it
+    /// is enabled; the Bridge only owns paths, methods and body bounds.
+    pub agent_status: MethodRouter<S>,
+    pub agent_submit: MethodRouter<S>,
+    pub agent_result: MethodRouter<S>,
+    pub agent_recent: MethodRouter<S>,
     pub websocket: MethodRouter<S>,
     pub static_assets: MethodRouter<S>,
 }
@@ -44,6 +50,7 @@ pub fn build_browser_router<S>(
     handlers: BrowserRouteHandlers<S>,
     max_request_bytes: usize,
     max_performance_trace_bytes: usize,
+    max_agent_request_bytes: usize,
 ) -> Router
 where
     S: Clone + Send + Sync + 'static,
@@ -68,6 +75,24 @@ where
             handlers
                 .performance_trace
                 .layer(DefaultBodyLimit::max(max_performance_trace_bytes)),
+        )
+        .route(
+            "/api/agent/v1/sessions/:session_id/status",
+            handlers.agent_status,
+        )
+        .route(
+            "/api/agent/v1/sessions/:session_id/requests",
+            handlers
+                .agent_submit
+                .layer(DefaultBodyLimit::max(max_agent_request_bytes)),
+        )
+        .route(
+            "/api/agent/v1/sessions/:session_id/requests/:request_id",
+            handlers.agent_result,
+        )
+        .route(
+            "/api/agent/v1/sessions/:session_id/outputs",
+            handlers.agent_recent,
         )
         .route("/ws", handlers.websocket)
         .route("/", handlers.static_assets.clone())
@@ -110,6 +135,10 @@ mod tests {
             upgrade_check: post(|| async { "upgrade_check" }),
             upgrade_apply: post(|| async { "upgrade_apply" }),
             upgrade_restart: post(|| async { "upgrade_restart" }),
+            agent_status: get(|| async { "agent_status" }),
+            agent_submit: post(|_: Bytes| async { "agent_submit" }),
+            agent_result: get(|| async { "agent_result" }),
+            agent_recent: get(|| async { "agent_recent" }),
             websocket: get(|| async { "websocket" }),
             static_assets: get(|request: Request<Body>| async move {
                 format!("asset:{}", request.uri().path()).into_response()
@@ -129,7 +158,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_routes_dispatch_only_the_expected_http_methods() {
-        let router = build_browser_router((), handlers(), 1024, 64);
+        let router = build_browser_router((), handlers(), 1024, 64, 64);
 
         for (path, expected) in [
             ("/api/health", "health"),
@@ -138,6 +167,12 @@ mod tests {
             ("/api/snapshot", "snapshot"),
             ("/api/upgrade/status", "upgrade_status"),
             ("/api/file-preview/ticket_1", "file_preview"),
+            ("/api/agent/v1/sessions/session_a/status", "agent_status"),
+            (
+                "/api/agent/v1/sessions/session_a/requests/request_a",
+                "agent_result",
+            ),
+            ("/api/agent/v1/sessions/session_a/outputs", "agent_recent"),
             ("/ws", "websocket"),
             ("/unknown", "asset:/unknown"),
         ] {
@@ -215,7 +250,7 @@ mod tests {
 
     #[tokio::test]
     async fn route_composition_applies_bounds_and_browser_security_headers() {
-        let router = build_browser_router((), handlers(), 8, 4);
+        let router = build_browser_router((), handlers(), 8, 4, 8);
         let oversized = router
             .clone()
             .oneshot(

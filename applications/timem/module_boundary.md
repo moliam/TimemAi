@@ -25,6 +25,9 @@ The product Web host is split by internal responsibility under `src/server/`:
   local graphical-session auto-open check. It does not own Web or Agent lifecycle decisions.
 - `websocket_delivery.rs` owns authenticated browser command delivery after generic WebSocket
   framing.
+- `agent_api.rs` owns the opt-in HTTP adapter for external conversations: Web
+  Host access policy, bounded submissions and waits, and narrow Session/Turn
+  views. It reuses Host admission and Core execution, with no separate ledger.
 - `mem_maintenance.rs` owns bounded memory-space maintenance.
 - `server.rs` remains the parent composition module while further behavior-preserving extraction is
   performed incrementally. New code should enter the narrowest existing submodule rather than
@@ -120,6 +123,11 @@ The product Web host is split by internal responsibility under `src/server/`:
   snapshot and consumes it before import so a crash cannot replay an old
   generation. Core defines whether a snapshot is empty; the Host must not drop
   Native exchanges, memo state, or pending notices by inspecting text deltas.
+  A worker that cannot answer within the bounded shutdown wait is reported as
+  an expected skip and never fails the shutdown; its invalidated snapshot is
+  not resurrected. Errors raised after the server has served carry
+  `SHUTDOWN_PHASE_ERROR_PREFIX` and are reported as shutdown errors, not as
+  startup failures.
 - Memory-space-scoped Worker Role library ownership. Roles and Role groups are
   shared by every Session in the active memory space, persisted atomically
   outside individual Session directories, and projected into snapshots and
@@ -194,6 +202,11 @@ MCP map values for editing. Such plaintext is a direct reply to the requesting
 WebSocket only: it must not enter broadcast events, snapshots, prompt context,
 history, activity, or audit. The browser must discard the reply after closing
 the editor, changing Session/mem, reconnecting, or saving.
+
+The custom System prompt is persisted with Session metadata and projected to
+that Session’s current and newly created Workers. The editor reads and saves
+with requester-only results (no snapshot or replay payload); the Host rejects
+a save if its previously read text no longer matches.
 
 Core topic routing is keyed by the cross-language scope tuple
 `session_id/context_id/worker_id` plus the authoritative Core `TurnToken`.
@@ -291,7 +304,16 @@ only when its complete secret-free Core identity matches the currently bound end
 normalized base URL, model, and relevant reasoning options. Persistence must validate both the
 Session runtime snapshot that emitted the event and, while holding the MEM lock, an identity rebuilt
 from the current durable endpoint. A late event is discarded if either identity has drifted, so an
-endpoint edit cannot be overwritten by an older probe result. The Host may project exact catalog
+endpoint edit cannot be overwritten by an older probe result. The per-endpoint
+"allow automatic adjustment" switch (`StoredSession.endpoint_reasoning_auto_adjust`,
+which only records explicit opt-outs: absent = on) is projected onto the live config as
+`InteractionConfig.reasoning_auto_adjust` next to the session reasoning override,
+and is sent as `session_endpoint_reasoning_auto_adjust_update`. A model-applied
+`reason_effort` step arrives as the private `ReasoningLevelApply` worker event;
+`server/reasoning_adjust.rs` re-checks the switch and stores the level through
+the same `update_session_endpoint_reasoning_effort` path as a user pick, so
+persistence, re-projection and the `SessionRuntimeUpdated` broadcast are shared.
+The Host may project exact catalog
 knowledge or an unknown value into Core, but it must not classify provider failures or invent a
 capability result.
 
@@ -318,6 +340,10 @@ oversized, or failed replacement snapshots must never silently reuse older state
 ### 模型白名单接入
 Web host 持久化接入点 catalog_id，公开 Core 的 model_catalog 投影，保存时调用 Core 准入检查，并向会话配置传递绑定。界面负责展示、交互和提前提示，不作为约束的唯一执行点。
 
+
+### Endpoint authoring adapter
+
+`server/endpoint_authoring.rs` handles the private Worker event for the selected built-in self-modify skill. It resolves the live MEM under the command mutation barrier, accepts only the active primary Worker, and runs the same endpoint normalization, store, report and binding refresh as the settings command. Read operations redact secrets; revision checks run again after single-use confirmation. AI saves never run deployment commands or invoke the save-time availability probe.
 
 ### Endpoint Base64 sharing adapter
 

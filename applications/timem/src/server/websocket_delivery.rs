@@ -221,21 +221,10 @@ fn enqueue_reserved_browser_command(
     command_tx: &tokio_mpsc::Sender<BrowserCommand>,
     mut command: BrowserCommand,
 ) -> BrowserCommandEnqueueOutcome {
-    if let Some((key, lane)) = command_lane(state, &command.command) {
-        match lane.issue() {
-            Ok(ticket) => {
-                command.accepted_lane = Some(AcceptedCommandLane {
-                    key,
-                    lane,
-                    lanes: Arc::clone(&state.command_lanes),
-                    ticket,
-                })
-            }
-            Err(error) => {
-                return reject_reserved_enqueue(state, command, error);
-            }
-        }
-    }
+    command.accepted_lane = match issue_command_lane(state, &command.command) {
+        Ok(lane) => lane,
+        Err(error) => return reject_reserved_enqueue(state, command, error),
+    };
     let command_id = command.command_id.clone();
     match command_tx.try_send(command) {
         Ok(()) => BrowserCommandEnqueueOutcome::Accepted(command_id),
@@ -518,10 +507,29 @@ pub(super) fn command_lane(
     })
 }
 
+pub(super) fn issue_command_lane(
+    state: &AppState,
+    command: &ClientCommand,
+) -> Result<Option<AcceptedCommandLane>, String> {
+    if command.mutation_lane().is_none() {
+        return Ok(None);
+    }
+    let (key, lane) = command_lane(state, command)
+        .ok_or_else(|| "command_lane_store_poisoned".to_string())?;
+    let ticket = lane.issue()?;
+    Ok(Some(AcceptedCommandLane {
+        key,
+        lane,
+        lanes: Arc::clone(&state.command_lanes),
+        ticket,
+    }))
+}
+
 fn durable_command_result(event: &WireEvent) -> Option<Value> {
     if matches!(
         event,
-        WireEvent::SkillResult { .. }
+        WireEvent::SessionSystemPromptResult { .. }
+            | WireEvent::SkillResult { .. }
             | WireEvent::DefaultSkillResult { .. }
             | WireEvent::SessionApiKeyRevealed { .. }
             | WireEvent::McpServerSecretsRevealed { .. }
@@ -591,6 +599,9 @@ pub(super) fn command_ack(
 }
 
 fn validate_command_id(command_id: &str) -> Result<(), String> {
+    if command_id.starts_with(agent_api::COMMAND_PREFIX) {
+        return Err("command_id_reserved".to_string());
+    }
     if command_id.is_empty() {
         return Err("command_id_empty".to_string());
     }

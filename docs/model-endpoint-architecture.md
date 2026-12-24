@@ -19,6 +19,10 @@ Core 是唯一语义权威。链路：接入点配置 → 能力与配置校验 
 
 允许推理集合与日常强度分离。集合顺序来自模型声明；用户只选择子集，不通过排列改变强弱。未知集合不推测排序。H0 每次实际采用；H1 在压缩与周期复核时，从非 none 且不低于 H0 的集合取第二高，只有一项取该项；不降级。默认随日常推理开启，显式关闭保留。只有实际升级时投影 old/new，不展示思维内容。
 
+模型侧可通过内置工具 `reason_effort`（`op: boost|decrease`，可选 `reason`）在已声明的有序集合内一步步调整：每次请求的有效档位 = 日常档位 + 偏移（在非 none/disabled 的集合内 clamp）。偏移由 Core 持有并跨 Turn 持久；每 Turn 最多 4 次调整；端点的有序子集或日常锚点变化时偏移归零。H1 与偏移叠加时取两者较高者，阈值压缩永不因 decrease 降级。可用档位就是用户为该接入点开启的 `allowed_reasoning` 子集（目录模型再与模型 efforts 取交），不假定存在名为 low 的最低档：decrease 在子集内往低走一步，到子集最低档即回 `cannot decrease, already at low limit`；boost 同理到子集最高档回 `cannot boost, already at high limit`。工具只返回 `applied` 或上述两种触界文案，不向模型暴露档位名或集合大小。
+
+暴露条件还要求用户在"模型与上下文 → 推理"旁勾选 **允许自动调整**（会话级、按接入点持久化，默认开；存储只记录显式关闭的接入点）：未勾选时工具不进入 tool schema，模型即便猜到名字发出调整也返回 `reasoning_adjust_unavailable`；勾选时 Core 才在每 turn 开始投影可用性。一步真正生效时，Core 把新档位交给 Host，Host 按与用户手选完全相同的路径（校验、持久化、重投影、`SessionRuntimeUpdated` 广播）写成本接入点的会话选择，于是 UI 的档位下拉实时跟随，下一次请求直接用该档位，Core 偏移归零、以该档位为新基准。Host 存储失败则工具报错而不是悄悄保留偏移。档位变化（升或降）通过与 H1 相同的 `reasoning_upgrade` 事件投影，按同一 Turn 内上一次请求的实际档位比较，仅在变化时发出；模型侧 trailer 仍只在高于 H0 时注入。
+
 协议下拉框按当前供应商/模型的 Core 能力投影筛选，不能把通用协议列表当作所有模型的能力。仅无能力声明的自定义服务保留通用列表；已有不兼容的显式协议保留为禁用项并标注不支持，阻止保存，不静默替换。OpenAI 供应商不提供 Anthropic Messages；网关协议转换不能推定为官方模型能力。
 
 ## Function calling 与能力探测
@@ -29,9 +33,27 @@ Core 以 Host 稳定 endpoint ID、API 协议、去除凭据/查询/片段并规
 
 持久负结果在当前 Turn 第 1 个正式轮次及之后每 10 轮（1、11、21……）前强制重探。再次明确不支持时更新负记录；不确定结果恢复 Native 并清除旧负记录。协商阶段通过 `core.model.capability_negotiation` 结构化 topic 暴露，界面不得从自然语言错误或请求时序重建策略。
 
+## 原生上下文压缩（Responses `compaction_trigger`）
+
+上下文压缩的触发状态机（阈值、硬超预算、手动请求）与压缩后验证（25% 目标、复核轮）对所有接入点相同；OpenAI Responses 接入点可把**执行策略**换成提供商原生 compaction。Core 用模型本会看到的窗口构造请求：去掉强制压缩 trailer、不带工具与图片、`store:false`、`stream:false`，以 `{"type":"compaction_trigger"}` 作为最后一个 input 项发往 `/responses`。只有 2xx 且 `output[]` 含非空 `encrypted_content` 的 `compaction` 项才算成功——网关返回 200 但正常作答不算支持。
+
+失败分类：400/404/405/422、`status=incomplete`、200 但无 compaction 项为 `Unsupported`，按身份持久记忆，后续压缩不再询问该接入点；其他状态与传输错误为 `Transient`，仅本次回退。回退在同一轮完成模型驱动 `context_compress`，并通过 `core.context.compress` topic `phase=provider_fallback` + `reason` 投影，界面只显示结构化原因，不解析文本。
+
+条目身份为 `协议|规范化网关|模型`。成功后可见历史被隐藏，上下文以一条记录（JSON 头：身份、覆盖的 delta→slice、`item_tokens`）+ 不透明条目 + 锚点与 `context_compressed` 提示落盘；记录渲染为固定 marker，条目永不作为文本进入提示词。Responses 输入仅在身份匹配时用条目替换记录块并跳过被覆盖历史及其工具交换；切到其他身份时恢复被覆盖历史并隐藏记录——切换接入点不丢历史，也不把新端点读不了的条目发给它。再次原生压缩继承前一条记录的覆盖范围；记录被整体丢弃时在同一个 shrink 内恢复其覆盖的历史。
+
+能力只能靠探测，不得按协议名、模型名或供应商推断：OpenAI 官方网关、CLI 代理（上游 ChatGPT Codex 后端）、各类兼容网关对 `/responses/compact` 与 trigger 的支持互不相同。Host 在保存接入点（观测缺失、身份变更或曾不支持）和启动（观测缺失或身份变更）时后台探测：两条短事实 + trigger，`max_output_tokens` 512；结果按身份持久化在接入点上，经 `model_endpoints` 报告（身份不匹配的旧记录不投影）广播并刷新绑定 Session；仅 Responses 且有密钥的接入点探测，`Transient` 结果不改变观测。
+
+接入点 `native_compaction` 为用户偏好，默认开启；Host 把它投影为 Core `InteractionConfig.native_compaction.enabled`（CLI/环境变量 `TIMEM_NATIVE_COMPACTION` 显式开启，默认关闭）。WebUI 只在观测为 `supported` 时显示「原生压缩」开关；取消勾选即沿用模型驱动压缩。
+
 ## 配置扩展
 
-新模型只需新增版本化 JSON 描述，引用已实现适配器；不修改 Rust/TS 或编译。目录通过 `TIMEM_MODEL_CATALOG_DIR` 显式指定，在启动时读取；当前运行实例不热替换。限制文件大小、文件数与模型数，重复 ID、未知版本、未实现适配器或无效约束拒绝加载，不能声称支持。新增 wire 行为必须实现并测试适配器，禁止配置执行脚本或任意 JSON path 程序。
+新模型只需新增版本化 JSON 描述，引用已实现适配器；不修改 Rust/TS 或编译。目录通过 `TIMEM_MODEL_CATALOG_DIR` 显式指定，在启动时读取；当前运行实例不热替换。限制文件大小、文件数与模型数，重复 ID、未知版本、未实现适配器或无效约束拒绝加载，不能声称支持。新增不在下述声明能力内的线协议行为必须实现并测试，不能执行脚本、命令或任意 JSON path 程序。
+
+### 不增加厂商的接入点映射
+
+未绑定目录模板和厂商的自定义 Chat Completions 接入点可使用 `requirements.version=1` 与 `requirements.wire`。`reasoning_by_effort` 用逻辑档位映射到完整字面 JSON 行（必须与 `allowed_reasoning` 完全一致）；空行不发送任何映射字段，`none` 为关闭档。每轮只选择一行，保留 Core 的日常/关键轮档位策略，且在出网边界再次检查该行。支持 `thinking`、`reasoning_effort`、`chat_template_kwargs` 等和有界自定义字段，不能覆盖消息、模型、工具等受管字段或与静态 `request_fields` 重名。`auth` 选择 bearer、api_key 或 x_api_key，实际密钥由接入点单独存储；`omit_stream_options`、`required_tool_choice` 和 `replay_reasoning_content` 分别控制对应的 Chat 行为。续轮回放只在同一端点、地址、模型和映射身份生效。
+
+Web 高级设置可编辑映射 JSON；[内置 self-modify](session-skills.md#内置-self-modify) 的接入点指引也能根据部署文档生成并修改。Host 校验并复用接入点保存、`model_endpoints_updated` 广播与绑定刷新，毋须重启或热改全局目录。self-modify 保存不触发原生压缩的保存时探测，不声称远端已验证。
 
 ## 可用性与顺序回切
 

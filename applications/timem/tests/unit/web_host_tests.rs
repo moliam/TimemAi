@@ -1671,10 +1671,12 @@ fn corrupt_session_index_record_is_backed_up_while_valid_sessions_remain_usable(
     let store = SessionStore::new(&memory_dir);
     std::fs::create_dir_all(store.sessions_dir()).unwrap();
     let valid = StoredSession {
+        user_system_prompt: String::new(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
         endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
         endpoint_max_input_tokens: BTreeMap::new(),
         telemetry_reset_at_ms: None,
         session_id: "session-valid".to_string(),
@@ -6294,10 +6296,12 @@ fn missing_workspace_session_restores_with_silent_fallback_without_losing_metada
         .unwrap();
     store
         .upsert_session(&StoredSession {
+            user_system_prompt: String::new(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
             reasoning_effort_override: None,
             endpoint_reasoning_efforts: BTreeMap::new(),
+            endpoint_reasoning_auto_adjust: BTreeMap::new(),
             endpoint_max_input_tokens: BTreeMap::new(),
             telemetry_reset_at_ms: None,
             session_id: session_id.to_string(),
@@ -9100,10 +9104,12 @@ fn corrupt_snapshot_degrades_to_history_only_restore_without_blocking_session() 
         .unwrap();
     store
         .upsert_session(&StoredSession {
+            user_system_prompt: String::new(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
             reasoning_effort_override: None,
             endpoint_reasoning_efforts: BTreeMap::new(),
+            endpoint_reasoning_auto_adjust: BTreeMap::new(),
             endpoint_max_input_tokens: BTreeMap::new(),
             telemetry_reset_at_ms: None,
             session_id: session_id.to_string(),
@@ -10398,7 +10404,7 @@ fn ask_mode_does_not_announce_work_instructions_before_user_acceptance() {
     assert!(work_instruction_notice_event(&state, session_id).is_some());
 }
 
-fn routing_test_state() -> AppState {
+pub(crate) fn routing_test_state() -> AppState {
     let config = ModelServiceConfig {
         interaction: Default::default(),
         model: "test-model".to_string(),
@@ -10481,6 +10487,7 @@ fn routing_test_state() -> AppState {
         mailbox_send_lane_locks: Arc::new(Mutex::new(HashMap::new())),
         resource_samples: Arc::new(session_resource_monitor::ResourceSampleCache::new()),
         file_previews: Arc::new(file_preview::FilePreviewLinks::default()),
+        agent_api: Arc::new(agent_api::AgentApi::default()),
     }
 }
 
@@ -10695,7 +10702,7 @@ async fn file_preview_highlights_source_across_languages() {
 async fn file_preview_renders_markdown_safely() {
     let source = b"# Guide\n\nHello **world**.\n\n- [x] done\n- [ ] todo\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\n<script>window.__md_xss = true</script>\n\n[bad](javascript:alert(1)) [ok](https://example.com)\n\n![pic](secret.png)\n";
     let html = file_preview_fixture("guide.md", source, "view=rendered&theme=dark&lang=en").await;
-    assert!(html.contains("class=\"md-body\""));
+    assert!(html.contains(r#"<section tabindex="0" class="viewer" aria-label="Document contents"><article class="md-body">"#));
     assert!(html.contains("<h1>Guide</h1>"), "{html}");
     assert!(html.contains("<strong>world</strong>"));
     assert!(html.contains("<table>"));
@@ -11030,6 +11037,7 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
         session_work_file_size_bytes: 0,
     };
     WebSession {
+        user_system_prompt: String::new(),
         session_id: session_id.to_string(),
         created_at_ms: 1,
         omitted_turn_activity_at_ms: None,
@@ -11097,6 +11105,7 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
             model_endpoint_ids: Vec::new(),
             reasoning_effort_override: None,
             endpoint_reasoning_efforts: BTreeMap::new(),
+            endpoint_reasoning_auto_adjust: BTreeMap::new(),
             endpoint_max_input_tokens: BTreeMap::new(),
             settings,
             env: BTreeMap::new(),
@@ -11144,6 +11153,7 @@ fn test_runtime_profile() -> WebSessionRuntimeProfile {
         active_model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
         endpoint_max_input_tokens: BTreeMap::new(),
         reasoning_effort: None,
         model: "model".to_string(),
@@ -12898,6 +12908,86 @@ fn web_runtime_shutdown_detaches_active_workers_so_ctrl_c_can_exit() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn runtime_shutdown_skips_a_busy_owner_export_without_failing() {
+    // Regression for the production failure "prompt_context_export_failed:
+    // <session>:prompt_context_export_timeout": the owner worker is mid-model
+    // call and cannot answer ExportContext within the bounded shutdown wait.
+    // Shutdown must not fail on that expected skip. The single-use handoff
+    // rule still holds: the invalidated snapshot is not resurrected.
+    let state = routing_test_state();
+    let dir = std::env::temp_dir().join(unique_web_id("web_shutdown_busy_owner"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let core = AgentCore::new(
+        STATIC_PROMPT,
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let worker_id = state
+        .manager
+        .lock()
+        .unwrap()
+        .spawn_worker_in_session_with_model_client(
+            core,
+            state.template.settings.lock().unwrap().config.clone(),
+            CoreSessionWorkerWorkspace::new(&dir, dir.join("audit.json"), "test-web", "local"),
+            "session_a".to_string(),
+            "context_busy_owner_shutdown",
+            Some("BusyOwner".to_string()),
+            None,
+            BlockingShutdownModel {
+                entered: Arc::clone(&entered),
+            },
+        )
+        .unwrap();
+    // Make the Host's owner map point at the busy worker, as a real session does.
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut("session_a").unwrap();
+        session.primary_worker_id = worker_id.clone();
+        session.workers[0].worker_id = worker_id.clone();
+        session.contexts[0].worker_ids = vec![worker_id.clone()];
+        session.contexts[0].context_id = "context_busy_owner_shutdown".to_string();
+        session.active_context_id = "context_busy_owner_shutdown".to_string();
+        session.workers[0].context_id = "context_busy_owner_shutdown".to_string();
+    }
+    let path = current_session_store(&state)
+        .unwrap()
+        .prompt_context_path_for_session("session_a");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"last usable snapshot").unwrap();
+
+    state
+        .manager
+        .lock()
+        .unwrap()
+        .handle(&worker_id)
+        .unwrap()
+        .run_turn("block", None)
+        .unwrap();
+    let started = Instant::now();
+    while entered.load(Ordering::SeqCst) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    {
+        let manager = state.manager.lock().unwrap();
+        persist_prompt_context_snapshots(&state, &manager)
+            .expect("a busy owner's export timeout is an expected shutdown skip, not an error");
+    }
+    assert!(
+        !path.exists(),
+        "a snapshot is a single-use handoff; a busy worker's context cannot be exported, so the old generation must not be resurrected"
+    );
+    let manager = std::mem::take(&mut *state.manager.lock().unwrap());
+    manager.shutdown_all_detached().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 struct CancelThenFinishModel {
     calls: Arc<AtomicUsize>,
     entered: Arc<AtomicUsize>,
@@ -13655,6 +13745,7 @@ fn debug_worker_event_pipeline_persists_native_dumps_metrics_and_repair_history(
                 observed_tool_calls: 2,
             }),
             interaction_request: Some(Box::new(agent_core::ModelInteractionRequest {
+                native_compaction_replays: Vec::new(),
                 images: Vec::new(),
                 images_delta_id: None,
                 supplement_image_groups: Vec::new(),
@@ -13687,6 +13778,7 @@ fn debug_worker_event_pipeline_persists_native_dumps_metrics_and_repair_history(
                 send_parallel_tool_calls: true,
                 tool_choice: agent_core::NativeToolChoice::Auto,
                 critical_reasoning: false,
+                reasoning_adjust: 0,
             })),
             api_payload: Some(Box::new(json!({
                 "messages": [
@@ -18274,6 +18366,7 @@ wire_api = "responses"
         normalize_model_endpoint_input(
             None,
             ModelEndpointInput {
+                native_compaction: true,
                 requirements: Default::default(),
                 catalog_id: None,
                 id: None,
@@ -18320,6 +18413,7 @@ fn model_endpoint_import_scan_and_apply_round_trip() {
     upsert_model_endpoint(
         &state,
         ModelEndpointInput {
+            native_compaction: true,
             requirements: Default::default(),
             catalog_id: None,
             id: None,
@@ -18436,6 +18530,8 @@ fn model_endpoint_delete_many_is_atomic_and_bounded() {
     let root = std::env::temp_dir().join(unique_web_id("timem_web_endpoint_delete_many"));
     set_test_mem(&state, root.clone(), ".test_mem");
     let endpoint = |id: &str, name: &str| ModelEndpointConfig {
+        native_compaction: true,
+        native_compaction_observation: None,
         requirements: Default::default(),
         catalog_id: None,
         id: id.to_string(),
@@ -18563,6 +18659,8 @@ fn model_endpoint_scale_and_concurrency_performance_profile() {
 
     fn endpoint(index: usize) -> ModelEndpointConfig {
         ModelEndpointConfig {
+            native_compaction: true,
+            native_compaction_observation: None,
             requirements: Default::default(),
             catalog_id: None,
             id: format!("endpoint-{index:05}"),
@@ -18627,6 +18725,7 @@ fn model_endpoint_scale_and_concurrency_performance_profile() {
         upsert_model_endpoint(
             &state,
             ModelEndpointInput {
+                native_compaction: true,
                 requirements: Default::default(),
                 catalog_id: None,
                 id: Some(format!("endpoint-{:05}", count - 1)),
@@ -18688,6 +18787,7 @@ fn model_endpoint_scale_and_concurrency_performance_profile() {
                 upsert_model_endpoint(
                     &state,
                     ModelEndpointInput {
+                        native_compaction: true,
                         requirements: Default::default(),
                         catalog_id: None,
                         id: Some(format!("endpoint-{index:05}")),
@@ -18776,6 +18876,7 @@ fn model_endpoint_headers_accept_safe_special_values_and_reject_injection() {
 #[test]
 fn model_endpoint_rejects_token_limits_outside_supported_lists() {
     let zero_input = ModelEndpointInput {
+        native_compaction: true,
         requirements: Default::default(),
         catalog_id: None,
         id: None,
@@ -18801,6 +18902,7 @@ fn model_endpoint_rejects_token_limits_outside_supported_lists() {
     );
 
     let custom_input = ModelEndpointInput {
+        native_compaction: true,
         requirements: Default::default(),
         catalog_id: None,
         id: None,
@@ -18823,6 +18925,7 @@ fn model_endpoint_rejects_token_limits_outside_supported_lists() {
     assert!(normalize_model_endpoint_input(None, custom_input).is_ok());
 
     let invalid_output = ModelEndpointInput {
+        native_compaction: true,
         requirements: Default::default(),
         catalog_id: None,
         id: None,
@@ -18851,6 +18954,7 @@ fn model_endpoint_rejects_token_limits_outside_supported_lists() {
 #[test]
 fn model_endpoint_rejects_invalid_private_ca_before_persisting() {
     let input = ModelEndpointInput {
+        native_compaction: true,
         requirements: Default::default(),
         catalog_id: None,
         id: None,
@@ -18880,6 +18984,7 @@ fn model_endpoint_rejects_invalid_private_ca_before_persisting() {
 #[test]
 fn model_endpoint_stream_accepts_responses_but_not_anthropic() {
     let input = ModelEndpointInput {
+        native_compaction: true,
         requirements: Default::default(),
         catalog_id: None,
         id: None,
@@ -18958,6 +19063,7 @@ impl ModelClient for EndpointRequestBoundaryModel {
 fn endpoint_boundary_input(id: &str, effort: &str) -> ModelEndpointInput {
     let endpoint_b = id == "endpoint-boundary-b";
     ModelEndpointInput {
+        native_compaction: true,
         catalog_id: None,
         requirements: agent_core::model_requirements::EndpointRequirements {
             version: 1,
@@ -18968,6 +19074,7 @@ fn endpoint_boundary_input(id: &str, effort: &str) -> ModelEndpointInput {
                 vec!["medium".to_string(), "high".to_string()]
             }),
             adaptive_reasoning: Some(false),
+            wire: None,
             field_sources: Default::default(),
         },
         id: Some(id.to_string()),
@@ -20258,6 +20365,8 @@ fn model_endpoint_apply_persistence_failure_rolls_back_worker_memory_and_disk() 
 #[test]
 fn session_sticky_key_is_scoped_per_session_and_shared_across_failover() {
     let sticky_endpoint = |id: &str, model: &str, static_key: &str| ModelEndpointConfig {
+        native_compaction: true,
+        native_compaction_observation: None,
         catalog_id: None,
         requirements: Default::default(),
         id: id.to_string(),
@@ -20412,6 +20521,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
         TEST_PORT,
         ClientCommand::ModelEndpointUpsert {
             endpoint: Box::new(ModelEndpointInput {
+                native_compaction: true,
                 requirements: Default::default(),
                 catalog_id: None,
                 id: Some("endpoint-one".to_string()),
@@ -20535,6 +20645,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
         TEST_PORT,
         ClientCommand::ModelEndpointUpsert {
             endpoint: Box::new(ModelEndpointInput {
+                native_compaction: true,
                 requirements: Default::default(),
                 catalog_id: None,
                 id: Some("endpoint-one".to_string()),
@@ -20587,6 +20698,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
         TEST_PORT,
         ClientCommand::ModelEndpointUpsert {
             endpoint: Box::new(ModelEndpointInput {
+                native_compaction: true,
                 requirements: Default::default(),
                 catalog_id: None,
                 id: Some("endpoint-one".to_string()),
@@ -23214,6 +23326,8 @@ fn stale_capability_probe_event_cannot_overwrite_an_edited_endpoint() {
     set_test_mem(&state, root.clone(), ".test_mem");
 
     let old_endpoint = ModelEndpointConfig {
+        native_compaction: true,
+        native_compaction_observation: None,
         catalog_id: None,
         requirements: Default::default(),
         id: "capability-race-endpoint".to_string(),
@@ -23313,6 +23427,8 @@ fn model_endpoint_native_tools_knowledge_requires_an_exact_catalog_route() {
         |model: &agent_core::model_catalog::CatalogModel,
          protocol: &agent_core::model_catalog::CatalogProtocol| {
             ModelEndpointConfig {
+                native_compaction: true,
+                native_compaction_observation: None,
                 catalog_id: Some(model.id.clone()),
                 requirements: agent_core::model_requirements::EndpointRequirements {
                     provider: Some(model.provider.clone()),
@@ -24864,18 +24980,31 @@ fn register_timer_model_worker<M>(state: &AppState, model: M, label: &str) -> St
 where
     M: ModelClient + Send + 'static,
 {
+    register_fixture_model_worker(state, model, label, |_, _| {})
+}
+
+fn register_fixture_model_worker<M>(
+    state: &AppState,
+    model: M,
+    label: &str,
+    configure: impl FnOnce(&mut AgentCore, &str),
+) -> String
+where
+    M: ModelClient + Send + 'static,
+{
     let ordinal = state.sessions.lock().unwrap().len() as u32;
     let session_id = unique_web_id("timer_session");
     let context_id = test_context_id(&session_id);
     let worker_dir = std::env::temp_dir().join(format!("timem_web_timer_{label}_{}", now_ms()));
     std::fs::create_dir_all(&worker_dir).unwrap();
-    let core = AgentCore::new(
+    let mut core = AgentCore::new(
         STATIC_PROMPT,
         CoreProfile {
             model: "test-model".to_string(),
         },
         &worker_dir,
     );
+    configure(&mut core, &session_id);
     let config = state.template.settings.lock().unwrap().config.clone();
     let worker_id = state
         .manager
@@ -24936,6 +25065,97 @@ fn drain_until(state: &AppState, deadline_ms: u64, ready: impl Fn() -> bool, wha
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn session_system_prompt_is_private_persisted_and_applied_only_to_its_worker() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_custom_system"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let captures = Arc::new(Mutex::new(Vec::new()));
+    let worker = |label| {
+        register_timer_model_worker(
+            &state,
+            TimerPromptCaptureModel {
+                prompts: Arc::clone(&captures),
+            },
+            label,
+        )
+    };
+    let session_id = worker("custom_system");
+    let peer_id = worker("plain_system");
+    let text = "Literal user System configuration {{CURRENT_PROTOCOL_LANG}}";
+    let store = current_session_store(&state).unwrap();
+    let update = |sid: &str, text: &str, previous: &str| ClientCommand::SessionSystemPromptUpdate {
+        session_id: sid.into(),
+        text: text.into(),
+        previous: previous.into(),
+    };
+    let get = |sid: &str| ClientCommand::SessionSystemPromptGet {
+        session_id: sid.into(),
+    };
+    let call = |id: &str, cmd| handle_command_with_id(&state, TEST_PORT, Some(id), cmd);
+    assert!(get(&session_id).result_is_sensitive() && get(&session_id).result_is_direct());
+    let command = update(&session_id, text, "");
+    assert!(command.result_is_sensitive() && command.result_is_direct());
+    let mut events = state.events.subscribe();
+    assert!(
+        matches!(call("save-custom", command).unwrap(), Some(WireEvent::SessionSystemPromptResult {
+        session_id: sid, request_id, text: saved,
+    }) if sid == session_id && request_id == "save-custom" && saved == text)
+    );
+    assert!(events.try_recv().is_err());
+    assert!(
+        !serde_json::to_string(&state.sessions.lock().unwrap()[&session_id])
+            .unwrap()
+            .contains(text)
+    );
+    assert_eq!(
+        call("stale-save", update(&session_id, "other", "")).unwrap_err(),
+        "session_system_prompt_conflict"
+    );
+    assert_eq!(
+        call("unknown", get("missing-session")).unwrap_err(),
+        "session_not_found"
+    );
+    persist_web_session(&state, &session_id).unwrap();
+    let stored = store.load_session(&session_id).unwrap().unwrap();
+    assert_eq!(stored.user_system_prompt, text);
+    assert!(
+        matches!(call("get-peer", get(&peer_id)).unwrap(), Some(WireEvent::SessionSystemPromptResult {
+        session_id: sid, request_id, text: saved,
+    }) if sid == peer_id && request_id == "get-peer" && saved.is_empty())
+    );
+
+    let send = |sid: &str| {
+        submit_turn(&state, sid, "Test prompt scope".into()).unwrap();
+        drive_endpoint_boundary_turn_until_ready(&state, sid);
+    };
+    send(&session_id);
+    send(&peer_id);
+    assert!(
+        matches!(call("clear", update(&session_id, " \n", text)).unwrap(), Some(WireEvent::SessionSystemPromptResult { text: saved, .. }) if saved.is_empty())
+    );
+    send(&session_id);
+    let prompts = captures.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompts[0]);
+    assert!(system.ends_with(text));
+    assert!(!dynamic.contains(text));
+    assert!(prompts[1..].iter().all(|prompt| !prompt.contains(text)));
+    assert!(store
+        .load_session(&session_id)
+        .unwrap()
+        .unwrap()
+        .user_system_prompt
+        .is_empty());
+    drop(prompts);
+    shutdown_timer_workers(&state);
+    for sid in [session_id, peer_id] {
+        let dir = PathBuf::from(&state.sessions.lock().unwrap()[&sid].current_dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -31139,7 +31359,7 @@ fn skill_commands_limit_targets_to_this_mem_and_send_private_results_only_to_req
     assert!(matches!(
         handle_command_with_id(&state, TEST_PORT, Some("count"), count).unwrap(),
         Some(WireEvent::SkillResult {
-            session_id, request_id, result: SkillResult::EnabledCount { count: 1 }
+            session_id, request_id, result: SkillResult::EnabledCount { count: 2 }
         }) if session_id == "session_a" && request_id == "count"
     ));
     assert!(events.try_recv().is_err());
@@ -31376,6 +31596,12 @@ fn skill_defaults_freeze_at_creation_and_restore_and_apply_once_across_groups() 
         .flat_map(|d| &d.entries)
         .find(|e| e.enabled && e.name == "timem_diagram")
         .unwrap();
+    let self_modify = catalog
+        .directories
+        .iter()
+        .flat_map(|d| &d.entries)
+        .find(|e| e.name == "self-modify" && e.enabled)
+        .unwrap();
     let toggle = |enabled| {
         defaults(DefaultSkillAction::Toggle {
             id: diagram.id.clone(),
@@ -31396,6 +31622,11 @@ fn skill_defaults_freeze_at_creation_and_restore_and_apply_once_across_groups() 
         .session_restore_in_progress
         .store(false, std::sync::atomic::Ordering::SeqCst);
     toggle(false).unwrap();
+    defaults(DefaultSkillAction::Toggle {
+        id: self_modify.id.clone(),
+        enabled: false,
+    })
+    .unwrap();
     assert!(
         matches!(events.try_recv(), Ok(WireEvent::SemanticEvent {event, ..}) if matches!(*event, WireEvent::DefaultSkillsChanged { sessions_changed: false }))
     );
@@ -31403,7 +31634,7 @@ fn skill_defaults_freeze_at_creation_and_restore_and_apply_once_across_groups() 
         apply(catalog.default_revision.unwrap()).unwrap_err(),
         "skill_stale"
     );
-    assert_eq!((count(&original), count(&legacy)), (1, 1));
+    assert_eq!((count(&original), count(&legacy)), (2, 2));
     let fresh = create();
     assert_eq!(count(&fresh), 0);
     state
@@ -31715,4 +31946,339 @@ fn session_model_telemetry_live_updates_pair_by_worker_then_clear_on_reset() {
         WireEvent::SessionModelTelemetryUpdated { session_id, telemetry }
             if session_id == "session_a" && telemetry.samples == 0
     )));
+}
+
+#[test]
+fn native_compaction_preference_defaults_on_and_the_observation_follows_the_endpoint_identity() {
+    // An endpoint saved by an older client (field absent) prefers native compaction.
+    let mut input: ModelEndpointInput = serde_json::from_value(json!({
+        "name": "Legacy",
+        "model": "gpt-x",
+        "api_protocol": "openai-responses",
+        "response_protocol": "xml",
+        "base_url": "https://api.example.test/v1",
+        "max_llm_input_tokens": 100_000,
+        "max_llm_output_tokens": 10_000,
+    }))
+    .unwrap();
+    assert!(input.native_compaction);
+    input.api_key = Some("secret-native".to_string());
+    let base_config = ModelServiceConfig {
+        interaction: Default::default(),
+        model: "test-model".to_string(),
+        base_url: "http://127.0.0.1".to_string(),
+        api_key: "test".to_string(),
+        http_headers: Default::default(),
+        request_fields: Default::default(),
+        timeout_secs: 1,
+        max_llm_output_tokens: 1_024,
+        max_llm_input_tokens: 10_000,
+        api_protocol: agent_core::ApiProtocol::OpenAiCompatible,
+        response_protocol: ResponseProtocolKind::Xml,
+        openai_compatible: agent_core::OpenAiCompatibleOptions::default(),
+        http_transport: Default::default(),
+    };
+    let endpoint = normalize_model_endpoint_input(None, input.clone()).unwrap();
+    assert!(endpoint.native_compaction);
+    assert!(endpoint.native_compaction_observation.is_none());
+    assert!(native_compaction_probe_due_on_save(&endpoint));
+    assert!(native_compaction_probe_due_at_startup(&endpoint));
+    let mut config = base_config.clone();
+    project_endpoint_onto_config(&mut config, &endpoint).unwrap();
+    assert!(config.interaction.native_compaction.enabled);
+    assert!(config.interaction.native_compaction.observation.is_none());
+
+    let unsupported = agent_core::NativeCompactionObservation {
+        identity: agent_core::native_compaction_identity(&config),
+        supported: false,
+        reason: "http_404".to_string(),
+    };
+    let mut endpoint = endpoint;
+    endpoint.native_compaction_observation = Some(unsupported.clone());
+    // "Unsupported" stands across restarts until the user saves the endpoint again.
+    assert!(native_compaction_probe_due_on_save(&endpoint));
+    assert!(!native_compaction_probe_due_at_startup(&endpoint));
+    let mut config = base_config.clone();
+    project_endpoint_onto_config(&mut config, &endpoint).unwrap();
+    assert_eq!(
+        config.interaction.native_compaction.observation.as_ref(),
+        Some(&unsupported)
+    );
+    assert_eq!(
+        ModelEndpointReport::from(&endpoint)
+            .native_compaction_observation
+            .as_ref(),
+        Some(&unsupported)
+    );
+
+    // Opting out is a preference only: the observed capability is kept.
+    input.native_compaction = false;
+    let opted_out = normalize_model_endpoint_input(Some(&endpoint), input.clone()).unwrap();
+    assert!(!opted_out.native_compaction);
+    assert_eq!(
+        opted_out.native_compaction_observation,
+        Some(unsupported.clone())
+    );
+    let mut config = base_config.clone();
+    project_endpoint_onto_config(&mut config, &opted_out).unwrap();
+    assert!(!config.interaction.native_compaction.enabled);
+    assert_eq!(
+        config.interaction.native_compaction.observation,
+        Some(unsupported.clone())
+    );
+
+    // Editing the model changes the identity: the old answer is dropped and
+    // the probe is due again.
+    input.native_compaction = true;
+    input.model = "gpt-y".to_string();
+    let edited = normalize_model_endpoint_input(Some(&endpoint), input).unwrap();
+    assert!(edited.native_compaction_observation.is_none());
+    assert!(native_compaction_probe_due_on_save(&edited));
+    let mut stale = edited.clone();
+    stale.native_compaction_observation = Some(unsupported.clone());
+    let mut config = base_config.clone();
+    project_endpoint_onto_config(&mut config, &stale).unwrap();
+    assert!(config.interaction.native_compaction.observation.is_none());
+    assert!(ModelEndpointReport::from(&stale)
+        .native_compaction_observation
+        .is_none());
+
+    // Only Responses endpoints that can authenticate are probed.
+    let mut keyless = endpoint.clone();
+    keyless.api_key = String::new();
+    assert!(!native_compaction_probe_due_on_save(&keyless));
+    let mut compatible = endpoint.clone();
+    compatible.api_protocol = "openai-compatible".to_string();
+    assert!(!native_compaction_probe_due_at_startup(&compatible));
+}
+
+#[test]
+fn self_modify_worker_confirmation_commits_live_and_custom_wire_is_used() {
+    use agent_core::endpoint::{Command, Draft, CONFIRM};
+    use std::collections::VecDeque;
+    struct Author(VecDeque<String>);
+    impl ModelClient for Author {
+        fn call_model(
+            &mut self,
+            _config: &ModelServiceConfig,
+            prompt: &str,
+            _audit_file: &Path,
+            _cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            assert!(prompt.contains("timem://skills/self-modify/SKILL.md"));
+            let response = self.0.pop_front().expect("unexpected model round");
+            if response.contains("<endpoint>") {
+                assert!(prompt.contains("## 输入对象"));
+            }
+            Ok(LlmResponse {
+                content: response,
+                model_name: "fixture".into(),
+                usage: UsageStats::zero(),
+                tool_calls: vec![],
+                truncated: false,
+            })
+        }
+    }
+    let state = routing_test_state();
+    let tmp = std::env::temp_dir().join(unique_web_id("timem_self_modify"));
+    set_test_mem(&state, tmp.clone(), "self-modify");
+    let guide = include_str!("../../../../resources/capabilities/skills/self-modify/SKILL.md");
+    let mut example: Value = serde_json::from_str(
+        guide
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    example["http_headers"] = json!({"x-route":"test"});
+    let tool_response = |patch: &Value, target: Option<(&str, &str)>| {
+        let target = target
+            .map(|(id, revision)| format!("<id>{id}</id><revision>{revision}</revision>"))
+            .unwrap_or_default();
+        format!("<ASSISTANT><actions><endpoint><op>save</op>{target}<json><![CDATA[{patch}]]></json></endpoint></actions></ASSISTANT>")
+    };
+    let read_guide = confirmed_xml_response(
+        "<actions><readfile><path>timem://skills/self-modify/SKILL.md</path></readfile></actions>",
+    );
+    let done = confirmed_xml_response("<final_answer>Endpoint operation finished.</final_answer>");
+    let store = current_session_store(&state).unwrap();
+    let worker = |responses: Vec<String>| {
+        register_fixture_model_worker(&state, Author(responses.into()), "self_modify", |core, sid| {
+            core.enable_endpoint_authoring();
+            let library = store
+                .skill_library(sid, SkillLocations::from(None).with_builtin_skills())
+                .unwrap();
+            library.initialize().unwrap();
+            core.bind_skill_library(library);
+        })
+    };
+    let confirm = |sid: &str, grant: &str| {
+        let mut request = None;
+        let start = Instant::now();
+        while request.is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "did not request confirmation: {:?}",
+                state.sessions.lock().unwrap()[sid].turns.last()
+            );
+            for (sid2, ctx, wid, event) in drain_worker_events(&state) {
+                if let CoreSessionWorkerEvent::Topics(topics) = &event {
+                    if sid2 == sid {
+                        if let Some(t) = topics.iter().find(|t| t.topic.name == CONFIRM) {
+                            request = Some((wid.clone(), t.request_id().unwrap().to_string()));
+                        }
+                    }
+                }
+                handle_scoped_worker_event(&state, &sid2, &ctx, &wid, event);
+            }
+            if request.is_none() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let (wid, id) = request.unwrap();
+        let reply = |decision: &str| ClientCommand::TopicReply {
+            session_id: sid.into(),
+            worker_id: Some(wid.clone()),
+            topic_name: CONFIRM.into(),
+            request_id: Some(id.clone()),
+            decision: decision.into(),
+            payload: json!({}),
+        };
+        assert!(handle_command(&state, TEST_PORT, reply("always_allow")).is_err());
+        handle_command(&state, TEST_PORT, reply(grant)).unwrap();
+        drive_endpoint_boundary_turn_until_ready(&state, sid);
+    };
+    let sid = worker(vec![
+        read_guide.clone(),
+        tool_response(&example, None),
+        done.clone(),
+        read_guide.clone(),
+        tool_response(&example, None),
+        done.clone(),
+    ]);
+    let mut events = state.events.subscribe();
+    submit_turn(
+        &state,
+        &sid,
+        "Create a gateway, but decline the confirmation".into(),
+    )
+    .unwrap();
+    confirm(&sid, "decline");
+    assert!(state.mem.lock().unwrap().model_endpoints.is_empty());
+    assert!(!std::iter::from_fn(||events.try_recv().ok()).any(|e| matches!(e,WireEvent::SemanticEvent{event,..} if matches!(*event,WireEvent::ModelEndpointsUpdated{..}))));
+    submit_turn(&state, &sid, "Create the gateway and approve".into()).unwrap();
+    confirm(&sid, "accept");
+    let ep = state.mem.lock().unwrap().model_endpoints[0].clone();
+    assert!(std::iter::from_fn(||events.try_recv().ok()).any(|e| matches!(e, WireEvent::SemanticEvent{event,..} if matches!(*event,WireEvent::ModelEndpointsUpdated{ref endpoints} if endpoints.iter().any(|v|v.id==ep.id)))));
+    let inspect =
+        || endpoint_authoring::execute(&state, Command::Get { id: ep.id.clone() }).unwrap();
+    let before = inspect();
+    let version = before["revision"].as_str().unwrap().to_owned();
+    assert_eq!(before["http_headers"]["x-route"], "****");
+    assert!(agent_core::model_catalog::models()
+        .iter()
+        .all(|m| m.model != ep.model));
+    assert_eq!(
+        apply_model_endpoint(&state, &sid, &ep.id)
+            .unwrap()
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
+    );
+    let edit = worker(vec![
+        read_guide,
+        tool_response(
+            &json!({"reasoning_effort":"none"}),
+            Some((&ep.id, &version)),
+        ),
+        done,
+    ]);
+    submit_turn(
+        &state,
+        &edit,
+        "Disable reasoning for that same endpoint".into(),
+    )
+    .unwrap();
+    confirm(&edit, "accept");
+    assert_eq!(
+        state.sessions.lock().unwrap()[&sid]
+            .runtime_profile
+            .reasoning_effort
+            .as_deref(),
+        Some("none")
+    );
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        match event {
+            WireEvent::SemanticEvent { event, .. } => matches!(*event,
+                WireEvent::SessionRuntimeUpdated { session_id, runtime_profile }
+                    if session_id == sid && runtime_profile.reasoning_effort.as_deref() == Some("none")),
+            _ => false,
+        }
+    }));
+    let after = inspect();
+    assert_eq!(after["reasoning_effort"], "none");
+    assert_eq!(
+        after["requirements"]["wire"],
+        before["requirements"]["wire"]
+    );
+    let memory = state.mem.lock().unwrap().layout.memory_dir();
+    let persisted = load_model_endpoints_resilient(&memory)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(persisted.id, ep.id);
+    assert_eq!(persisted.http_headers["x-route"], "test");
+    let mut cfg = test_runtime_settings().config;
+    for (saved, expected) in [(&ep, "enabled"), (&persisted, "disabled")] {
+        project_endpoint_onto_config(&mut cfg, saved).unwrap();
+        let body = agent_core::prepare_model_http_request(&cfg, "test")
+            .model_request
+            .body;
+        assert_eq!(body["thinking"]["type"], expected);
+        assert_eq!(
+            body.get("reasoning_effort").and_then(Value::as_str),
+            (expected == "enabled").then_some("high")
+        );
+    }
+    assert_eq!(
+        endpoint_authoring::execute(
+            &state,
+            Command::Validate(Draft {
+                target: Some((ep.id.clone(), version)),
+                patch: json!({"stream":false})
+            })
+        )
+        .unwrap_err(),
+        "endpoint_revision_conflict"
+    );
+    let version = after["revision"].as_str().unwrap().to_owned();
+    let invalid = |patch| {
+        endpoint_authoring::execute(
+            &state,
+            Command::Validate(Draft {
+                target: Some((ep.id.clone(), version.clone())),
+                patch,
+            }),
+        )
+    };
+    assert!(invalid(json!({"base_url":"https://different.example.invalid/v1"})).is_err());
+    assert!(invalid(json!({"api_key":"fixture-should-not-save"})).is_err());
+    assert!(invalid(json!({"command":"false"})).is_err());
+    assert!(invalid(json!({"request_fields":{"extension":{"api_key":"synthetic"}}})).is_err());
+    let worker_dirs = state
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|s| s.session_id == sid || s.session_id == edit)
+        .map(|s| s.current_dir.clone())
+        .collect::<Vec<_>>();
+    shutdown_timer_workers(&state);
+    for dir in worker_dirs {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
 }
