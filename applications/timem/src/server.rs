@@ -8354,22 +8354,25 @@ fn schedule_mcp_server_refresh(state: &AppState, server_id: &str) -> Result<bool
                 },
             };
             let connected = report.state == "connected";
-            let accepted = state.mem.lock().ok().is_some_and(|mut mem| {
-                if mem.space != space
-                    || !mem
+            // The report is only accepted while it still describes the current
+            // mem state and connection; a config replaced meanwhile is stale.
+            let still_current = |mem: &WebMemState| {
+                mem.space == space
+                    && mem
                         .mcp_configs
                         .iter()
                         .any(|current| current.same_connection(&config))
-                {
-                    return false;
-                }
-                mem.mcp_reports.insert(config.id.clone(), report);
-                true
-            });
-            if !accepted {
+            };
+            if !state.mem.lock().ok().is_some_and(|mem| still_current(&mem)) {
                 runtime.disconnect(&config.id);
                 return;
             }
+            // Mark the sessions before the connected report becomes visible:
+            // a connected report means the discovered tools are ready, and
+            // every session using this server must already carry the pending
+            // revision that applies them. Observers that act on the report
+            // would otherwise race the marking and apply a revision that is
+            // bumped again right after.
             let session_ids = if connected {
                 mark_sessions_using_mcp_server(&state, &config.id).unwrap_or_default()
             } else {
@@ -8388,6 +8391,17 @@ fn schedule_mcp_server_refresh(state: &AppState, server_id: &str) -> Result<bool
                     })
                     .unwrap_or_default()
             };
+            let accepted = state.mem.lock().ok().is_some_and(|mut mem| {
+                if !still_current(&mem) {
+                    return false;
+                }
+                mem.mcp_reports.insert(config.id.clone(), report);
+                true
+            });
+            if !accepted {
+                runtime.disconnect(&config.id);
+                return;
+            }
             for session_id in session_ids {
                 if let Ok(event) = mcp_updated_event(&state, Some(session_id)) {
                     publish_semantic(&state, event);
