@@ -523,12 +523,25 @@ fn toggle_skill(
         .ok_or("skill_stale")?;
     // `cwd` was checked against the session above; the entry itself must
     // still be the same file in the same state the user approved.
+    // Compare the file as a path (separator- and verbatim-prefix-agnostic on
+    // Windows) and the rest of the approved state exactly; a JSON string
+    // comparison would reject the same file purely because of its spelling.
+    let approved_path = expected["path"].as_str().ok_or("skill_stale")?;
+    if Path::new(approved_path) != Path::new(&entry.path) {
+        if std::env::var_os("TIMEM_DIAG_SKILL_STALE").is_some() {
+            eprintln!("DIAG skill_stale path approved={approved_path:?} live={:?}", entry.path);
+        }
+        return Err("skill_stale".into());
+    }
     let mut approved = expected.clone();
     if let Some(object) = approved.as_object_mut() {
         object.remove("cwd");
+        object.remove("path");
     }
-    let live_state = serde_json::json!({"path": entry.path, "enabled": entry.enabled});
-    if live_state != approved {
+    if serde_json::json!({"enabled": entry.enabled}) != approved {
+        if std::env::var_os("TIMEM_DIAG_SKILL_STALE").is_some() {
+            eprintln!("DIAG skill_stale state approved={approved:?} live_enabled={:?}", entry.enabled);
+        }
         return Err("skill_stale".into());
     }
     let result = skills::execute(

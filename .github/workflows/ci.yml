@@ -176,6 +176,10 @@ jobs:
 
       - name: Rust check and tests
         shell: pwsh
+        env:
+          # TEMPORARY diagnostic capture for the Windows-only skill_stale
+          # mismatch; remove once the root cause is confirmed.
+          TIMEM_DIAG_SKILL_STALE: "1"
         run: |
           cargo check --workspace --all-targets --locked
           cargo test --workspace --locked -- --test-threads=1
