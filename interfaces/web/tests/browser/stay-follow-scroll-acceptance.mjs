@@ -330,10 +330,6 @@ async function main() {
       return geometry;
     };
     await waitFor(async () => (await bodyText()).includes("old task b"), "restored history should render");
-    // Local reproduction knob: emulate another platform's glyph metrics.
-    if (process.env.STAY_FOLLOW_FONT) {
-      await browser.evaluate(`(() => { const style = document.createElement("style"); style.textContent = ${JSON.stringify(process.env.STAY_FOLLOW_FONT)}; document.head.appendChild(style); })()`);
-    }
     await sleep(500);
     // Instrument every programmatic scrollTop write on the viewport with the
     // writer's stack, so a jump can be attributed instead of guessed.

@@ -1078,9 +1078,11 @@ async function main() {
     assert(afterTick.text.includes("newest tick"), `inline thinking strip follows newest reasoning: ${JSON.stringify(afterTick)}`);
     assert(Math.abs(afterTick.windowWidth - beforeTick.windowWidth) < 1 && Math.abs(afterTick.gap - beforeTick.gap) < 1, `inline thinking strip updates without shifting the row: ${JSON.stringify({ beforeTick, afterTick })}`);
     publishThinking(33, "   \n  ");
-    await sleep(160);
-    assert(
-      await browser.evaluate(`!document.querySelector('.stream-thinking-window')`),
+    // The strip leaves on the next render; a loaded runner may take longer
+    // than a fixed delay to commit it. The requirement is unchanged: once the
+    // whitespace-only revision is applied, no empty strip may remain.
+    await waitFor(
+      () => browser.evaluate(`!document.querySelector('.stream-thinking-window')`),
       "whitespace-only reasoning must not render an empty strip",
     );
     // The thinking chain display is an instance-wide preference in

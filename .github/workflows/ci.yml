@@ -113,6 +113,10 @@ jobs:
 
       - name: Run production CI gate
         shell: bash
+        env:
+          # TEMPORARY: capture stay-follow fold geometry on macOS; remove
+          # once the fold rest position is explained.
+          DEBUG_SCROLL: "1"
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == "Linux" ]]; then
@@ -182,10 +186,6 @@ jobs:
 
       - name: Web dependencies, tests, and production build
         shell: pwsh
-        env:
-          # TEMPORARY: capture stay-follow fold geometry on macOS; remove
-          # once the fold-2 rest position is explained.
-          DEBUG_SCROLL: "1"
         run: |
           pnpm --dir interfaces/web install --frozen-lockfile
           pnpm --dir interfaces/web test
