@@ -330,6 +330,10 @@ async function main() {
       return geometry;
     };
     await waitFor(async () => (await bodyText()).includes("old task b"), "restored history should render");
+    // Local reproduction knob: emulate another platform's glyph metrics.
+    if (process.env.STAY_FOLLOW_FONT) {
+      await browser.evaluate(`(() => { const style = document.createElement("style"); style.textContent = ${JSON.stringify(process.env.STAY_FOLLOW_FONT)}; document.head.appendChild(style); })()`);
+    }
     await sleep(500);
     // Instrument every programmatic scrollTop write on the viewport with the
     // writer's stack, so a jump can be attributed instead of guessed.
@@ -428,12 +432,14 @@ async function main() {
       await send({ type: "turn_updated", session_id: "session-1", turn: liveTurnWith(events, `tail before fold ${n} ${"t".repeat(300)}`) }, `tail before fold ${n}`);
       await sleep(60);
       const beforeFold = await viewportGeometry();
+      if (process.env.DEBUG_SCROLL) console.log(`BEFORE FOLD ${n} ${JSON.stringify(beforeFold)}`);
       events = [...events, talk(`Progress note ${n} ${"n".repeat(200)}`, n)];
       await send({ type: "turn_updated", session_id: "session-1", turn: liveTurnWith(events, "") }, `Progress note ${n}`);
       // The previous run folds in this commit. The reserved gap must absorb
       // the whole collapse even though the view was a few dozen pixels short.
       await sleep(60);
       const clamped = await viewportGeometry();
+      if (process.env.DEBUG_SCROLL) console.log(`CLAMPED ${n} ${JSON.stringify(clamped)}`);
       assert(!(clamped.top < beforeFold.top - 2), `fold ${n} must not pull the view up to older content (before=${JSON.stringify(beforeFold)}, after=${JSON.stringify(clamped)})`);
       await sleep(450);
       await expectFollowing(`after fold ${n}`);
