@@ -529,7 +529,10 @@ fn toggle_skill(
     let approved_path = expected["path"].as_str().ok_or("skill_stale")?;
     if Path::new(approved_path) != Path::new(&entry.path) {
         if std::env::var_os("TIMEM_DIAG_SKILL_STALE").is_some() {
-            eprintln!("DIAG skill_stale path approved={approved_path:?} live={:?}", entry.path);
+            eprintln!(
+                "DIAG skill_stale path approved={approved_path:?} live={:?}",
+                entry.path
+            );
         }
         return Err("skill_stale".into());
     }
@@ -540,7 +543,10 @@ fn toggle_skill(
     }
     if serde_json::json!({"enabled": entry.enabled}) != approved {
         if std::env::var_os("TIMEM_DIAG_SKILL_STALE").is_some() {
-            eprintln!("DIAG skill_stale state approved={approved:?} live_enabled={:?}", entry.enabled);
+            eprintln!(
+                "DIAG skill_stale state approved={approved:?} live_enabled={:?}",
+                entry.enabled
+            );
         }
         return Err("skill_stale".into());
     }
