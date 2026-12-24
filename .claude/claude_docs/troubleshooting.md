@@ -82,6 +82,21 @@ Related: [api_overview.md §有序事件] [testing.md §Web 验收]
 - **修复边界 9**：产品侧 `e3b9df3f` 防抖到期时一次 rect 复查仍在视口才激活（净改善，但定时器触发时第二次滚动尚未应用，单独不够）；测试侧 `49428825` 两次滚动放进同一任务 + 单帧等待，穿越 ≈0ms 与 runner 速度无关。案例 9：`e3b9df3f` + `49428825`。
 - **预防 8/9**：浏览器验收里凡“产品有时限（宽限期/防抖）”的用例，不要用逐 await 的 CDP 往返或固定帧数去模拟“快速”操作——它们在慢 runner 上会把“快速”变成“慢速”。连发或同任务内完成才是速度无关的。
 - 案例 2：`66006d28`，`core/agent/tests/skill_library.rs::skill_locations_resolve_host_home_and_tool_overrides`。
+- **症状 10**：`windows-latest` 的 `skill_library` 两测试失败（`an_external_skill_merely_named_like_the_former_guide_keeps_its_own_selection`、`public_plugin_trees_are_walked_to_a_bounded_depth_and_listed_once`），panic 于 `.expect("the user skill is listed")` 与 `contains` 断言；Linux/ubuntu 全绿。
+- **根因 10**：`SkillEntry.path` / `SkillDirectory.path` 是 `ui_contract` 的 **wire `String`**，测试用 `ends_with("old-name/SKILL.md")`、`contains("/.claude/plugins/")` 做**纯字符串**匹配，Windows 分隔符为 `\`，永不命中。注意 `Path::ends_with` 按组件比较本可跨平台，但这里调用的是 `String::ends_with`。
+- **修复边界 10**：测试内加 `ends_with_components` / `contains_components`，用 `Path::components()` 做组件比较（随 OS 语义切分）；断言语义不变。
+- **预防 10**：凡比较 wire `String` 路径，一律用 `Path` 组件比较或 `canonicalize`，禁止 `/` 字面 `ends_with`/`contains`；Linux 上 `\` 不被当分隔符，这类错误**只能在 Windows 暴露**。排查命令：`rg -n 'ends_with\("[^"]*/|contains\("[^"]*/[^"]*/'`。案例 10：`aaf878f6`。
+- **症状 11**：`macos-latest` 的 `diagram_cli_tests::timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation` 断言 `expected["cwd"]` 失败：left `/private/var/folders/…`，right `/var/folders/…`。
+- **根因 11**：CLI 侧 cwd 经 `canonicalize()`（macOS `/var` → `/private/var`），测试期望值用 `temp_dir()` 原始路径；与症状 2 的 Windows verbatim 同源，都是「比较双方规范化来源不一致」。
+- **修复边界 11**：期望值改 `self.cwd.canonicalize().unwrap()`；语义不变。案例 11：`a4454326`（Windows 同型 `d5652406`）。
+- **症状 12**：远端 stable 升至 rustc/clippy 1.101 后，本地 1.96 全绿但远端 `-D warnings` 连续三类编译失败：`AtomicU64::fetch_update` deprecated（改 `try_update`）；`try_update` 在 MSRV 1.89 又是 unstable（`E0658`）；clippy 新 lint `items_after_test_module`、`unnecessary_lazy_evaluations`。
+- **根因 12**：工具链三方（MSRV 1.89 / 本地 1.96 / 远端 1.101）对同一 API 的稳定性与 lint 集合不同，任一单版本通过都不代表远端通过。
+- **修复边界 12**：有界并发计数器改 `try_acquire_slot`（`fetch_add` + 超限 `fetch_sub` 回退），三方通用且语义不变；`mod tests` 移到文件末尾；`then(|| a/b)` 保留惰性求值（`then_some` 会在 latency=0 时做除法）并 `#[allow(clippy::unnecessary_lazy_evaluations)]` 注明理由。案例 12：`1f422c38`、`cf630f78`、`89e32dcd`。
+- **预防 12**：本地装齐 `1.89.0`（MSRV）与 `1.101.0`（远端 stable，含 clippy/rustfmt），用 `RUSTUP_TOOLCHAIN=1.101.0 RUSTFLAGS="-D warnings" CARGO_INCREMENTAL=0 scripts/ci.sh` 跑完整门禁一次性暴露，比逐轮远端试错快一个量级。
+- **症状 13**：`ubuntu-latest` 的 `sensitive_scan --current` 报私有域名命中（Kivy llm-gateway 示例），但本地门禁此前「通过」。
+- **根因 13**：`sensitive_scan` 用 `git ls-files` 只扫**已跟踪**文件；本地在提交前跑时新文件未入索引，扫描范围不含它们，形成假阴性。
+- **修复边界 13**：示例改中性占位域名（`llm-gateway.internal.example.com`），校验脚本与 Rust 断言同步。案例 13：`c00426e5`。
+- **预防 13**：`sensitive_scan --current` 必须在**提交后**复跑才算数；提交前的「ok」不可信。历史提交中的私有域名需另行决定是否清理。
 
 ## §Web 布局溢出
 - **症状**：工作流里（`.turn-stream-tools`）系统注入条目（mailbox/timer 的 `[x] 发来 mail:` 卡片）正文一长就横向撑出页面，省略号不出现；手输 supplement 正常。

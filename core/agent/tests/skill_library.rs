@@ -958,7 +958,10 @@ fn public_plugin_trees_are_walked_to_a_bounded_depth_and_listed_once() {
     );
     for (name, root) in &found {
         if name == "codex-skill-creator" {
-            assert_eq!(*root, home.join(".codex/skills/.system").to_string_lossy());
+            // Compare as paths: `join` keeps the literal `/` in the literal on
+            // Windows while the scanned root uses `\`; `Path::eq` compares
+            // components and is separator-agnostic.
+            assert_eq!(Path::new(root.as_str()), home.join(".codex/skills/.system"));
             continue;
         }
         assert!(
