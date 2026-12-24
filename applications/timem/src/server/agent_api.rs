@@ -733,7 +733,7 @@ pub(super) async fn submit(
         state
             .agent_api
             .submitting
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_CONCURRENT_SUBMITS).then_some(n + 1)
             });
     if capacity.is_err() {
@@ -874,7 +874,7 @@ pub(super) async fn result(
     if state
         .agent_api
         .waiting
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_CONCURRENT_WAITS).then_some(n + 1)
         })
         .is_err()
