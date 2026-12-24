@@ -35,6 +35,19 @@ use std::{
 pub(super) const COMMAND_PREFIX: &str = "agent_api:";
 pub(super) const EXTERNAL_SUPPLEMENT_KIND: &str = "external_request";
 const MAX_TEXT_BYTES: usize = 16 * 1024;
+/// Reserves one slot in a bounded counter, leaving it untouched once the cap
+/// is reached. `fetch_update` is deprecated on current stable and `try_update`
+/// is still unstable at the MSRV, so the reserve uses the portable
+/// increment-then-roll-back shape with the same acquire/release ordering.
+fn try_acquire_slot(counter: &AtomicU64, cap: u64) -> bool {
+    let previous = counter.fetch_add(1, Ordering::AcqRel);
+    if previous < cap {
+        return true;
+    }
+    counter.fetch_sub(1, Ordering::AcqRel);
+    false
+}
+
 const MAX_CONCURRENT_SUBMITS: u64 = 32;
 const MAX_CONCURRENT_WAITS: u64 = 64;
 const MAX_WAIT: Duration = Duration::from_secs(300);
@@ -729,14 +742,7 @@ pub(super) async fn submit(
         }))).into_response();
     }
 
-    let capacity =
-        state
-            .agent_api
-            .submitting
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_CONCURRENT_SUBMITS).then_some(n + 1)
-            });
-    if capacity.is_err() {
+    if !try_acquire_slot(&state.agent_api.submitting, MAX_CONCURRENT_SUBMITS) {
         return api_error(StatusCode::TOO_MANY_REQUESTS, "api_busy", None);
     }
     struct SubmitGuard(std::sync::Arc<AgentApi>);
@@ -871,14 +877,7 @@ pub(super) async fn result(
     }
     let command_id = permit.command_id(&request_id);
     let deadline = Instant::now() + wait_ms(&query);
-    if state
-        .agent_api
-        .waiting
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_CONCURRENT_WAITS).then_some(n + 1)
-        })
-        .is_err()
-    {
+    if !try_acquire_slot(&state.agent_api.waiting, MAX_CONCURRENT_WAITS) {
         return api_error(StatusCode::TOO_MANY_REQUESTS, "api_busy", None);
     }
     struct Guard<'a>(&'a AtomicU64);
