@@ -11195,10 +11195,8 @@ function TimemThread({
     }
     const pinned = followThreadLatest.current && !followHoldOffRef.current && !previousScrollMetrics.current;
     resetStreamScrollGap();
-    if (pinned) {
-      viewport.scrollTop = streamContentScrollTop(viewport);
-      lastFollowPinRef.current = viewport.scrollTop;
-    }
+    if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
+    if (pinned) lastFollowPinRef.current = viewport.scrollTop;
   }, []);
   useEffect(() => {
     resetStreamScrollGapFollowed();
@@ -12319,10 +12317,9 @@ function TimemThread({
         || previousScrollMetrics.current
       ) return;
       const target = streamContentScrollTop(viewport);
-      if (target > viewport.scrollTop) {
-        viewport.scrollTop = target;
-        lastFollowPinRef.current = target;
-      }
+      const rePinned = target > viewport.scrollTop;
+      if (target > viewport.scrollTop) viewport.scrollTop = target;
+      if (rePinned) lastFollowPinRef.current = target;
     };
     const scheduleRePin = () => {
       if (scheduled) return;
