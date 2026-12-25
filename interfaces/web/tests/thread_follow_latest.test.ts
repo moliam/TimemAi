@@ -36,10 +36,10 @@ describe("thread latest-content following", () => {
     // 贴底目标一律是最新内容的底边（streamContentScrollTop），底部预留的空槽不算
     // 内容——否则空槽存在期间会多滚一段，等空槽被吃掉时又回弹。
     expect(source).toMatch(
-      /followThreadLatest\.current = true;\s*viewport\.scrollTop = streamContentScrollTop\(viewport\);\s*const frame = window\.requestAnimationFrame/,
+      /followThreadLatest\.current = true;\s*viewport\.scrollTop = streamContentScrollTop\(viewport\);\s*lastFollowPinRef\.current = viewport\.scrollTop;\s*const frame = window\.requestAnimationFrame/,
     );
     expect(source).toMatch(
-      /if \(!followThreadLatest\.current \|\| previousScrollMetrics\.current\) return;\s*viewport\.scrollTop = streamContentScrollTop\(viewport\)/,
+      /if \(!followThreadLatest\.current \|\| previousScrollMetrics\.current\) return;\s*viewport\.scrollTop = streamContentScrollTop\(viewport\);\s*lastFollowPinRef\.current = viewport\.scrollTop;/,
     );
     expect(source).toContain("window.cancelAnimationFrame(frame)");
   });
@@ -116,12 +116,13 @@ describe("thread latest-content following", () => {
     expect(armAt).toBeGreaterThan(stopAt);
     const arm = source.slice(armAt, source.indexOf("  }, []);", armAt));
     const stop = source.slice(stopAt, source.indexOf("  }, []);", stopAt));
-    // The watch covers DOM changes and size changes of the active pane only,
+    // The watch covers the active pane and independent viewport resizes,
     // coalesced to one check per frame, and never polls.
     expect(arm).toContain("new MutationObserver(scheduleRePin)");
     expect(arm).toContain("new ResizeObserver(scheduleRePin)");
     expect(arm).toContain("mutation?.observe(pane, {");
     expect(arm).toContain("resize?.observe(pane);");
+    expect(arm).toContain("resize?.observe(viewport);");
     expect(arm).toContain("scheduled = window.requestAnimationFrame(rePin);");
     expect(arm).toContain("if (scheduled) return;");
     // Arming tears the previous watch down first: re-activation and a turn

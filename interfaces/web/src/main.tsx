@@ -11176,8 +11176,8 @@ function TimemThread({
   const restoredSessionIdRef = useRef<string | undefined>(undefined);
   const restoredFollowFrameRef = useRef<number | null>(null);
   const restoredFollowWatchRef = useRef<{ mutation: MutationObserver | { disconnect(): void }; resize: ResizeObserver | { disconnect(): void }; deadline: number } | null>(null);
-  // 贴底观察器最近一次钉底写入的滚动位置：随后的 scroll 事件若仍停在这个位置，
-  // 说明视图还跟着观察器、没有用户位移；内容此时长高只能是把底部推远。
+  // 最近一次程序贴底的位置。排队的 scroll 事件可能在内容增长或视口变矮后才到达。
+  // 仍停在这个位置的跟随者没有主动离开底部。
   const lastFollowPinRef = useRef<number | null>(null);
   // Set by the history-prepend restore effect; the timeline-signature follow
   // effect consumes it so a prepend commit keeps its restored scroll position.
@@ -11197,9 +11197,6 @@ function TimemThread({
   // 最近一次 scroll 事件后的视口几何。onScroll 需要它来判断 scrollTop 变小是
   // 用户上滚还是布局收缩；滚动条拖动、辅助技术滚动不会经过 wheel/touch/key。
   const lastScrollMetricsRef = useRef<ScrollMetrics | null>(null);
-  // 与 lastScrollMetricsRef 同帧的底部空槽：内容高度要从滚动范围里扣掉当时的空槽，
-  // 否则空槽清零会被误算成内容增长或收缩。
-  const lastScrollGapRef = useRef(0);
   // 用户主动上滚后置位：回到底部或点“跳到最新”之前，不再自动贴底。
   const followHoldOffRef = useRef(false);
   useLayoutEffect(() => {
@@ -11210,7 +11207,6 @@ function TimemThread({
       // Both the commit and scroll handlers must compare against the fold pin.
       // The next preview can grow before the queued scroll event arrives.
       lastScrollMetricsRef.current = metrics;
-      lastScrollGapRef.current = streamScrollGap;
       lastFollowPinRef.current = metrics.scrollTop;
       pinnedScrollTopRef.current = metrics.scrollTop;
       pinnedScrollHeightRef.current = metrics.scrollHeight;
@@ -11273,6 +11269,7 @@ function TimemThread({
       ) {
         const target = streamContentScrollTop(viewport);
         if (target > viewport.scrollTop) viewport.scrollTop = target;
+        lastFollowPinRef.current = viewport.scrollTop;
       }
       pinnedScrollTopRef.current = viewport.scrollTop;
       pinnedScrollHeightRef.current = viewport.scrollHeight;
@@ -12382,6 +12379,8 @@ function TimemThread({
       });
       resize?.observe(pane);
     }
+    // Composer growth can resize only the scrollport, not its content.
+    resize?.observe(viewport);
     // First correction after the whole commit (layout + passive).
     restoredFollowFrameRef.current = window.requestAnimationFrame(rePin);
   }, []);
@@ -12430,7 +12429,7 @@ function TimemThread({
       scrollHeight: viewport.scrollHeight,
       clientHeight: viewport.clientHeight,
     };
-    lastScrollGapRef.current = streamScrollGap;
+    lastFollowPinRef.current = followThreadLatest.current ? viewport.scrollTop : null;
     // The restore lands on the first committed frame's height, but the
     // activation keeps settling for a few hundred ms: the archive fold flips
     // in later effects, the reserved bottom gap is cleared, the completed
@@ -12650,9 +12649,11 @@ function TimemThread({
     }
     followThreadLatest.current = true;
     viewport.scrollTop = streamContentScrollTop(viewport);
+    lastFollowPinRef.current = viewport.scrollTop;
     const frame = window.requestAnimationFrame(() => {
       if (!followThreadLatest.current || previousScrollMetrics.current) return;
       viewport.scrollTop = streamContentScrollTop(viewport);
+      lastFollowPinRef.current = viewport.scrollTop;
     });
     return () => window.cancelAnimationFrame(frame);
   }, [activeSessionId, latestTurn?.turn_id]);
@@ -12718,7 +12719,10 @@ function TimemThread({
     // 只跟随「变高」：变矮（工具收纳、工作过程归档）绝不能把内容整体推下去。
     // 目标是最新内容的底边，底部预留空槽不算内容。
     const target = streamContentScrollTop(viewport);
-    if (target > viewport.scrollTop) viewport.scrollTop = target;
+    if (target > viewport.scrollTop) {
+      viewport.scrollTop = target;
+      lastFollowPinRef.current = viewport.scrollTop;
+    }
   }, [latestTurnVersion]);
 
   // Pin the captured hydration anchor back to its viewport offset. Growth
@@ -12981,11 +12985,6 @@ function TimemThread({
           event.preventDefault();
         }}
         onScroll={(event) => {
-          let nearBottom = isNearScrollBottom({
-            scrollTop: event.currentTarget.scrollTop,
-            scrollHeight: event.currentTarget.scrollHeight - streamScrollGap,
-            clientHeight: event.currentTarget.clientHeight,
-          });
           // 用户反馈：工作时空槽会被滚成整屏空白，把聊天区顶出屏幕、滚回来还像在
           // 刷新。空槽只是布局锚：存在时把滚动位置夹在内容底边，滚到底就是最新
           // 内容，永远进不了那片空白；上滚超过空槽高度后（此时缩短总高度不会夹
@@ -13005,7 +13004,7 @@ function TimemThread({
                 scrollHeight: event.currentTarget.scrollHeight,
                 clientHeight: event.currentTarget.clientHeight,
               };
-              lastScrollGapRef.current = streamScrollGap;
+              lastFollowPinRef.current = event.currentTarget.scrollTop;
               if (activeSessionId)
                 sessionScrollPositionsRef.current.set(activeSessionId, {
                   scrollTop: event.currentTarget.scrollTop,
@@ -13025,12 +13024,10 @@ function TimemThread({
             clientHeight: event.currentTarget.clientHeight,
           };
           const previousMetrics = lastScrollMetricsRef.current;
-          const previousGap = lastScrollGapRef.current;
           const userScrollUp = previousMetrics
             ? classifyPinnedScrollChange(previousMetrics, currentMetrics) === "user-scroll-up"
             : false;
           lastScrollMetricsRef.current = currentMetrics;
-          lastScrollGapRef.current = streamScrollGap;
           if (userScrollUp) {
             // 滚动条拖动、辅助技术滚动等不会经过 wheel/touch/key；只要几何证明
             // 是用户上滚，就在这里脱钩，避免下一条流式内容把视口拉回底部。
@@ -13038,39 +13035,16 @@ function TimemThread({
             followThreadLatest.current = false;
             lastFollowPinRef.current = null;
           }
-          // 用户反馈：任务结束时视图停在旧位置，不再跟到最终答案。最终答案、归档
-          // 折叠与空槽清零可能落在同一帧：跟随者还停在上一帧的内容底边，scroll
-          // 事件却已看到长高后的内容，仅凭瞬时距离会把它当成用户离开了底部而永久
-          // 脱钩。跟随者没有上滚而内容长高了，多出来的距离不是用户走过的：把它从
-          // 距离里扣掉再判定是否仍在底部。这里只修正判定，不写滚动位置——钉底由
-          // 贴底观察器在提交后完成，两个写入方不会在同一帧互相拉扯。
-          let layoutGrowth = 0;
-          if (
-            followThreadLatest.current
-            && !followHoldOffRef.current
-            && previousMetrics
+          // 钉底后内容增长、空槽消耗、输入区变高都能把底边推远。位置没动时
+          // 仍由观察器重新贴底；真实上滚已在上面脱钩，必须用实际距离判断返回。
+          const atPin = followThreadLatest.current && !followHoldOffRef.current
             && lastFollowPinRef.current !== null
-            && Math.abs(currentMetrics.scrollTop - lastFollowPinRef.current) <= 1
-          ) {
-            const content = currentMetrics.scrollHeight - streamScrollGap;
-            const previousContent = previousMetrics.scrollHeight - previousGap;
-            layoutGrowth = Math.max(0, content - previousContent);
-          }
-          const distanceToBottom =
-            event.currentTarget.scrollHeight -
-            streamScrollGap -
-            event.currentTarget.scrollTop -
-            event.currentTarget.clientHeight -
-            layoutGrowth;
-          nearBottom = isNearScrollBottom({
-            scrollTop: event.currentTarget.scrollTop + layoutGrowth,
-            scrollHeight: event.currentTarget.scrollHeight - streamScrollGap,
-            clientHeight: event.currentTarget.clientHeight,
-          });
+            && Math.abs(currentMetrics.scrollTop - lastFollowPinRef.current) <= 1;
+          const contentHeight = currentMetrics.scrollHeight - streamScrollGap;
           const follow = resolveFollowLatest({
             holdOff: followHoldOffRef.current,
-            nearBottom,
-            distanceToBottom,
+            nearBottom: atPin || isNearScrollBottom({ ...currentMetrics, scrollHeight: contentHeight }),
+            distanceToBottom: contentHeight - currentMetrics.scrollTop - currentMetrics.clientHeight,
           });
           followHoldOffRef.current = follow.holdOff;
           followThreadLatest.current = follow.follow;

@@ -123,7 +123,9 @@ It may contain:
   stable baseline, never an explicit expansion. Only a transition into the
   folded state may reserve scroll space, not an already folded initial mount.
   Follow-latest is UI-owned scroll anchoring: a follower is re-pinned by a
-  bounded Mutation/Resize watch (downward only, one check per frame) that
+  bounded Mutation/Resize watch (downward only, one check per frame) on
+  the active pane and the scrollport itself. A delayed scroll still at a
+  programmatic bottom pin is not a detach when the composer grows. The watch
   stays armed while the Session works and for a fixed settling window after
   activation and turn end; an upward scrollTop move counts as the reader
   only when it exceeds the scroll range that disappeared (content shrink or

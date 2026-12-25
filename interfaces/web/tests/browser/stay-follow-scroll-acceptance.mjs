@@ -11,8 +11,8 @@ import { createStartupDiagnostics } from "./browser-startup.mjs";
 // 用户反馈：不切换会话、一直停留在正在工作的活跃会话上，长时间任务期间
 // 视口偶尔会跳回一个旧位置（而不是停在最新内容）。
 // 场景：单会话长流式输出 + 串行工具调用折叠（工具完成后随下一个 call /
-// 回复到来收起，预留底部空槽再被新内容吃掉）+ 最终答案落地。全程用户零
-// 交互；每个事件之后视口都必须停在最新内容（distance<=2）。
+// 回复到来收起，预留底部空槽再被新内容吃掉）+ 最终答案落地。除主动上翻反例外，
+// 每个事件之后视口都必须停在最新内容（distance<=2）。
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const chromeCandidates = [
   process.env.CHROME_BIN,
@@ -398,16 +398,40 @@ async function main() {
     await expectFollowing("turn start");
     let events = [];
     const text0 = "after viewport shrink " + "w".repeat(400);
-    // Phase 1a: the viewport itself gets shorter with no user scroll — the
-    // composer grows (attachments bar, working memo chip, draft lines), or the
-    // window resizes. The browser clamps scrollTop to the new maximum; that is
-    // not the reader scrolling up, and the follower must stay attached.
-    await browser.evaluate(`document.querySelector('.composer-wrap')?.style.setProperty('padding-bottom', '240px')`);
-    await sleep(300);
+    // Replay the macOS ordering: a queued pin scroll is delivered after the
+    // composer grows but before ResizeObserver can re-pin the shorter viewport.
+    const beforeResize = await viewportGeometry();
+    const shorter = await browser.evaluate(`(() => {
+      const viewport = document.querySelector('.aui-thread-viewport');
+      document.querySelector('.composer-wrap').style.setProperty('padding-bottom', '240px');
+      viewport.dispatchEvent(new Event('scroll'));
+      return viewport.clientHeight;
+    })()`);
+    assert(beforeResize.client - shorter > 72, "composer must shrink the viewport beyond the near-bottom band");
+    await expectFollowing("viewport-only resize with a delayed pin scroll");
     await send({ type: "turn_updated", session_id: "session-1", turn: liveTurnWith(events, text0) }, "after viewport shrink");
     await sleep(450);
     await expectFollowing("after the viewport got shorter");
-    await browser.evaluate(`document.querySelector('.composer-wrap')?.style.removeProperty('padding-bottom')`);
+    // A small scrollbar drag inside the near-bottom band must still detach.
+    // Observe real resize delivery and let the coalesced correction run.
+    const reading = await browser.evaluate(`(async () => {
+      const viewport = document.querySelector('.aui-thread-viewport');
+      viewport.scrollTop -= 12;
+      viewport.dispatchEvent(new Event('scroll'));
+      const start = viewport.scrollTop;
+      const height = viewport.clientHeight;
+      document.querySelector('.composer-wrap').style.setProperty('padding-bottom', '300px');
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return { start, end: viewport.scrollTop, height, resized: viewport.clientHeight };
+    })()`);
+    assert(reading.resized < reading.height && Math.abs(reading.end - reading.start) <= 1,
+      `a resize must not pull a detached reader to the bottom: ${JSON.stringify(reading)}`);
+    await browser.evaluate(`(() => {
+      const viewport = document.querySelector('.aui-thread-viewport');
+      viewport.scrollTop = viewport.scrollHeight;
+      viewport.dispatchEvent(new Event('scroll'));
+      document.querySelector('.composer-wrap').style.removeProperty('padding-bottom');
+    })()`);
     await sleep(300);
 
     // Phase 1: long streaming answer, many chunks, no interaction.

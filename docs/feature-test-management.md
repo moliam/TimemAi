@@ -1598,6 +1598,7 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
   - `ScrollMetrics` 增加可选 `clientHeight`，分类器以可滚动范围（`scrollHeight - clientHeight`）的缩小量判定夹取；三处几何记录同步带上视口高度。
 - 测试看护：`thread_follow_latest.test.ts`（观察者结构、期限、工作期持续武装、三处 clientHeight）、`scroll.test.ts`（视口变高夹取与混合夹取）、真实 Chrome `working-session-switch-scroll-acceptance.mjs`（切换+迟到历史+turn 结束）与 `stay-follow-scroll-acceptance.mjs`（零交互：稀疏流式块、视口变矮/变高、预览变短、串行工具折叠、最终答案），均已加入 `test:browser`。
 - 折叠预留或消耗空槽时，若重新贴底，同步更新提交和滚动事件的几何基线。`scroll.test.ts` 回放 macOS 的延迟事件：折叠夹取后预览增长 110px 不脱钩，读者额外上滚 3px 仍脱钩。
+- `stay-follow-scroll-acceptance.mjs` 在输入区撑高后、观察器纠正前同步派发延迟的贴底滚动事件；不等下一条消息就须恢复至距底边 ≤2px。反例：主动上翻 12px 后再次缩小视口，保留阅读位置，回到底部后继续跟随。
 - 贴底验收超出 2px 时输出最近的视口写入、滚动事件和尺寸变化，按页面相对时间对照空槽与内容高度；仅测试页有界采样，不记录消息正文。
 - 验证：`pnpm --dir interfaces/web test`（1293）、`tsc --noEmit`、`pnpm build`、上述两个 Chrome 脚本各 3–4 次全绿，`omitted-turns`/`stop-ui`/`chat-library-turn-jump`/`team-mail` 验收无回归。
 
