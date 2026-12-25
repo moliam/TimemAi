@@ -124,7 +124,6 @@ const snapshot = {
       temporary_capacity_bytes: null,
       conversation_capacity_bytes: null,
       mailbox_capacity_bytes: null,
-      claude_codex_tool_discovery: false,
       model_tool_result_bytes: 16384,
       context_compress_threshold_percent: 90,
       restore_prompt_context_on_startup: false,

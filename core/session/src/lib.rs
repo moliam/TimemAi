@@ -386,7 +386,6 @@ enum CoreSessionWorkerCommand {
     },
     RuntimeConfigUpdated,
     MaxRoundsUpdated,
-    InterfacePreferencesUpdated,
     ModelToolResultBytesUpdated,
     UpdateApiKey {
         api_key: String,
@@ -532,7 +531,6 @@ enum PendingRuntimeUpdate {
     MaxRounds(u32),
     UserSystemPrompt(String),
     ExternalReplyGuidance(agent_core::ExternalReplyGuidance),
-    ClaudeCodexToolDiscovery(bool),
     ModelToolResultBytes(usize),
     ContextCompressThresholdPercent(u8),
     ModelServiceRoute {
@@ -1428,16 +1426,6 @@ impl CoreSessionWorkerHandle {
         )
     }
 
-    pub fn update_claude_codex_tool_discovery(&self, enabled: bool) -> Result<(), String> {
-        if self.shutdown_requested.load(Ordering::SeqCst) {
-            return Err("core_session_worker_stopped".to_string());
-        }
-        self.enqueue_runtime_update(
-            PendingRuntimeUpdate::ClaudeCodexToolDiscovery(enabled),
-            CoreSessionWorkerCommand::InterfacePreferencesUpdated,
-        )
-    }
-
     fn enqueue_runtime_update(
         &self,
         update: PendingRuntimeUpdate,
@@ -2181,7 +2169,6 @@ impl CoreSessionWorker {
                     | CoreSessionWorkerCommand::ChangeCwd { .. }
                     | CoreSessionWorkerCommand::RuntimeConfigUpdated
                     | CoreSessionWorkerCommand::MaxRoundsUpdated
-                    | CoreSessionWorkerCommand::InterfacePreferencesUpdated
                     | CoreSessionWorkerCommand::ModelToolResultBytesUpdated
                     | CoreSessionWorkerCommand::UpdateApiKey { .. }
                     | CoreSessionWorkerCommand::UpdateHttpHeaders { .. }
@@ -2481,8 +2468,7 @@ impl CoreSessionWorker {
                         core.notify_runtime_config_changed();
                     }
                     CoreSessionWorkerCommand::RuntimeConfigUpdated
-                    | CoreSessionWorkerCommand::MaxRoundsUpdated
-                    | CoreSessionWorkerCommand::InterfacePreferencesUpdated => {
+                    | CoreSessionWorkerCommand::MaxRoundsUpdated => {
                         ui.apply_pending_runtime_updates(&mut core, &mut config);
                     }
                     CoreSessionWorkerCommand::ModelToolResultBytesUpdated => {
@@ -2982,9 +2968,6 @@ fn apply_worker_runtime_update(
             }
         }
         PendingRuntimeUpdate::MaxRounds(max_rounds) => core.set_max_rounds(max_rounds),
-        PendingRuntimeUpdate::ClaudeCodexToolDiscovery(enabled) => {
-            core.set_claude_codex_tool_discovery(enabled);
-        }
         PendingRuntimeUpdate::ModelToolResultBytes(max_bytes) => {
             let _ = core.set_model_tool_result_bytes(max_bytes);
         }

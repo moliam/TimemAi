@@ -86,7 +86,7 @@ const makeSnapshot = (session, resourceCaps = DEFAULT_CAPS) => ({
       temporary_capacity_bytes: null, conversation_capacity_bytes: null,
       mailbox_capacity_bytes: null, mailbox_files: 0, favorite_bytes: 0,
       conversation_bytes: 0, mailbox_bytes: 0, temporary_bytes: 0,
-      claude_codex_tool_discovery: false, model_tool_result_bytes: 16384,
+      model_tool_result_bytes: 16384,
       context_compress_threshold_percent: 90, restore_prompt_context_on_startup: false,
       system_cpu_cap_percent: 85, system_mem_cap_percent: 85,
       system_cpu_cap_enabled: true, system_mem_cap_enabled: true,
@@ -362,6 +362,12 @@ async function saveActionFlow() {
     await waitFor(() => browser.evaluate(`document.body.textContent.includes('Resource caps acceptance turn')`), "snapshot after locale/theme");
 
     await openSystemPane(browser);
+    const betaSwitches = await browser.evaluate(`Array.from(
+      document.querySelectorAll('.toolgen-beta-card [role="switch"]'),
+      button => button.getAttribute('aria-label')
+    )`);
+    assert(betaSwitches.length === 1 && betaSwitches[0] === "Enable ToolGen Beta",
+      `only ToolGen remains in Beta, got ${JSON.stringify(betaSwitches)}`);
     const clean = await capsButtonStyle(browser);
     assert(clean.label === "保存", `save action uses the short 保存 label, got ${JSON.stringify(clean.label)}`);
     assert(clean.disabled, "clean caps state disables save");

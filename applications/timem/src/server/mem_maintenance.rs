@@ -107,8 +107,6 @@ pub(super) struct WebMemSettings {
     pub(super) conversation_capacity_bytes: Option<u64>,
     #[serde(default = "default_mem_mailbox_capacity_bytes")]
     pub(super) mailbox_capacity_bytes: Option<u64>,
-    #[serde(default = "default_claude_codex_tool_discovery")]
-    pub(super) claude_codex_tool_discovery: bool,
     #[serde(default = "default_model_tool_result_bytes")]
     pub(super) model_tool_result_bytes: usize,
     #[serde(default = "default_context_compress_threshold_percent")]
@@ -146,7 +144,6 @@ impl WebMemSettings {
             }),
             conversation_capacity_bytes: Some(MEM_CAPACITY_128_MB),
             mailbox_capacity_bytes: default_mem_mailbox_capacity_bytes(),
-            claude_codex_tool_discovery: default_claude_codex_tool_discovery(),
             model_tool_result_bytes: default_model_tool_result_bytes(),
             context_compress_threshold_percent: default_context_compress_threshold_percent(),
             restore_prompt_context_on_startup: default_restore_prompt_context_on_startup(),
@@ -160,10 +157,6 @@ impl WebMemSettings {
 }
 
 const fn default_system_cap_enabled() -> bool {
-    true
-}
-
-const fn default_claude_codex_tool_discovery() -> bool {
     true
 }
 

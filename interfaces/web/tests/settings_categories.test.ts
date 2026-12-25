@@ -56,11 +56,11 @@ describe("settings category regroup", () => {
     const start = main.indexOf('{section === "governance" && (');
     const end = main.indexOf('{section === "about" && (');
     const pane = main.slice(start, end);
+    expect(pane).not.toContain("beta.toolDiscovery");
     for (const token of [
       "system-resource-caps",
       "system.betaFeaturesTitle",
       "<strong>{t(\"beta.enableToolGen\")}</strong>",
-      "<strong>{t(\"beta.toolDiscovery\")}</strong>",
     ]) {
       expect(pane).toContain(token);
     }

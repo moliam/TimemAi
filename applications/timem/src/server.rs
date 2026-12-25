@@ -416,7 +416,6 @@ impl WebMemState {
             temporary_capacity_bytes: self.settings.temporary_capacity_bytes,
             conversation_capacity_bytes: self.settings.conversation_capacity_bytes,
             mailbox_capacity_bytes: self.settings.mailbox_capacity_bytes,
-            claude_codex_tool_discovery: self.settings.claude_codex_tool_discovery,
             model_tool_result_bytes: self.settings.model_tool_result_bytes,
             context_compress_threshold_percent: self.settings.context_compress_threshold_percent,
             include_reasoning_in_context: self.settings.include_reasoning_in_context,
@@ -1708,7 +1707,6 @@ enum WireEvent {
         temporary_capacity_bytes: Option<u64>,
         conversation_capacity_bytes: Option<u64>,
         mailbox_capacity_bytes: Option<u64>,
-        claude_codex_tool_discovery: bool,
         model_tool_result_bytes: usize,
         context_compress_threshold_percent: u8,
         include_reasoning_in_context: bool,
@@ -1923,7 +1921,6 @@ struct WebMemInfo {
     temporary_capacity_bytes: Option<u64>,
     conversation_capacity_bytes: Option<u64>,
     mailbox_capacity_bytes: Option<u64>,
-    claude_codex_tool_discovery: bool,
     model_tool_result_bytes: usize,
     context_compress_threshold_percent: u8,
     include_reasoning_in_context: bool,
@@ -2501,9 +2498,6 @@ enum ClientCommand {
         max_bytes: Option<u64>,
     },
     MemStorageUsageQuery,
-    BetaClaudeCodexToolDiscoveryUpdate {
-        enabled: bool,
-    },
     SystemModelToolResultBytesUpdate {
         max_bytes: usize,
     },
@@ -2563,7 +2557,6 @@ impl ClientCommand {
             | Self::MemTemporaryRetentionUpdate { .. }
             | Self::MemConversationCapacityUpdate { .. }
             | Self::MemMailboxCapacityUpdate { .. }
-            | Self::BetaClaudeCodexToolDiscoveryUpdate { .. }
             | Self::SystemModelToolResultBytesUpdate { .. }
             | Self::SystemContextCompressThresholdUpdate { .. }
             | Self::SystemIncludeReasoningInContextUpdate { .. }
@@ -2662,7 +2655,6 @@ impl ClientCommand {
                 | Self::MemTemporaryRetentionUpdate { .. }
                 | Self::MemConversationCapacityUpdate { .. }
                 | Self::MemMailboxCapacityUpdate { .. }
-                | Self::BetaClaudeCodexToolDiscoveryUpdate { .. }
                 | Self::SystemModelToolResultBytesUpdate { .. }
                 | Self::SystemContextCompressThresholdUpdate { .. }
                 | Self::SystemIncludeReasoningInContextUpdate { .. }
@@ -7270,7 +7262,6 @@ fn handle_command_with_external_access(
                 temporary_capacity_bytes: max_bytes,
                 conversation_capacity_bytes: settings.conversation_capacity_bytes,
                 mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
-                claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
                 include_reasoning_in_context: settings.include_reasoning_in_context,
@@ -7325,7 +7316,6 @@ fn handle_command_with_external_access(
                 temporary_capacity_bytes: settings.temporary_capacity_bytes,
                 conversation_capacity_bytes: max_bytes,
                 mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
-                claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
                 include_reasoning_in_context: settings.include_reasoning_in_context,
@@ -7370,7 +7360,6 @@ fn handle_command_with_external_access(
                 temporary_capacity_bytes: settings.temporary_capacity_bytes,
                 conversation_capacity_bytes: settings.conversation_capacity_bytes,
                 mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
-                claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
                 include_reasoning_in_context: settings.include_reasoning_in_context,
@@ -7409,42 +7398,6 @@ fn handle_command_with_external_access(
                 process_bytes,
             }));
         }
-        ClientCommand::BetaClaudeCodexToolDiscoveryUpdate { enabled } => {
-            let (memory_dir, settings) = {
-                let mem = state
-                    .mem
-                    .lock()
-                    .map_err(|_| "mem_state_poisoned".to_string())?;
-                let mut settings = mem.settings.clone();
-                settings.claude_codex_tool_discovery = enabled;
-                (mem.layout.memory_dir(), settings)
-            };
-            save_web_mem_settings(&memory_dir, &settings)?;
-            state
-                .mem
-                .lock()
-                .map_err(|_| "mem_state_poisoned".to_string())?
-                .settings = settings.clone();
-            update_all_worker_tool_discovery_preferences(state, enabled)?;
-            let event = WireEvent::MemSettingsUpdated {
-                temporary_retention_days: settings.temporary_retention_days,
-                temporary_capacity_bytes: settings.temporary_capacity_bytes,
-                conversation_capacity_bytes: settings.conversation_capacity_bytes,
-                mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
-                claude_codex_tool_discovery: enabled,
-                model_tool_result_bytes: settings.model_tool_result_bytes,
-                context_compress_threshold_percent: settings.context_compress_threshold_percent,
-                include_reasoning_in_context: settings.include_reasoning_in_context,
-                restore_prompt_context_on_startup: settings.restore_prompt_context_on_startup,
-                system_cpu_cap_percent: settings.system_cpu_cap_percent,
-                system_mem_cap_percent: settings.system_mem_cap_percent,
-                system_cpu_cap_enabled: settings.system_cpu_cap_enabled,
-                system_mem_cap_enabled: settings.system_mem_cap_enabled,
-                resource_caps: resource_caps_projection(&settings),
-            };
-            publish_semantic(state, event.clone());
-            return Ok(Some(event));
-        }
         ClientCommand::SystemModelToolResultBytesUpdate { max_bytes } => {
             validate_model_tool_result_bytes(max_bytes)?;
             let (memory_dir, settings) = {
@@ -7468,7 +7421,6 @@ fn handle_command_with_external_access(
                 temporary_capacity_bytes: settings.temporary_capacity_bytes,
                 conversation_capacity_bytes: settings.conversation_capacity_bytes,
                 mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
-                claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: max_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
                 include_reasoning_in_context: settings.include_reasoning_in_context,
@@ -7505,7 +7457,6 @@ fn handle_command_with_external_access(
                 temporary_capacity_bytes: settings.temporary_capacity_bytes,
                 conversation_capacity_bytes: settings.conversation_capacity_bytes,
                 mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
-                claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: percent,
                 include_reasoning_in_context: settings.include_reasoning_in_context,
@@ -7549,7 +7500,6 @@ fn handle_command_with_external_access(
                 temporary_capacity_bytes: settings.temporary_capacity_bytes,
                 conversation_capacity_bytes: settings.conversation_capacity_bytes,
                 mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
-                claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
                 include_reasoning_in_context: enabled,
@@ -7584,7 +7534,6 @@ fn handle_command_with_external_access(
                 temporary_capacity_bytes: settings.temporary_capacity_bytes,
                 conversation_capacity_bytes: settings.conversation_capacity_bytes,
                 mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
-                claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
                 include_reasoning_in_context: settings.include_reasoning_in_context,
@@ -7637,7 +7586,6 @@ fn handle_command_with_external_access(
                 temporary_capacity_bytes: settings.temporary_capacity_bytes,
                 conversation_capacity_bytes: settings.conversation_capacity_bytes,
                 mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
-                claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
                 include_reasoning_in_context: settings.include_reasoning_in_context,
@@ -7715,7 +7663,6 @@ fn handle_command_with_external_access(
                 temporary_capacity_bytes: settings.temporary_capacity_bytes,
                 conversation_capacity_bytes: settings.conversation_capacity_bytes,
                 mailbox_capacity_bytes: settings.mailbox_capacity_bytes,
-                claude_codex_tool_discovery: settings.claude_codex_tool_discovery,
                 model_tool_result_bytes: settings.model_tool_result_bytes,
                 context_compress_threshold_percent: settings.context_compress_threshold_percent,
                 include_reasoning_in_context: settings.include_reasoning_in_context,
@@ -16451,38 +16398,6 @@ fn update_all_worker_model_tool_result_bytes(
     Ok(())
 }
 
-fn update_all_worker_tool_discovery_preferences(
-    state: &AppState,
-    enabled: bool,
-) -> Result<(), String> {
-    let worker_ids = state
-        .sessions
-        .lock()
-        .map_err(|_| "session_store_poisoned".to_string())?
-        .values()
-        .flat_map(|session| {
-            session
-                .workers
-                .iter()
-                .map(|worker| worker.worker_id.clone())
-        })
-        .collect::<Vec<_>>();
-    let manager = state
-        .manager
-        .lock()
-        .map_err(|_| "worker_manager_poisoned".to_string())?;
-    for worker_id in worker_ids {
-        if let Some(handle) = manager.handle(&worker_id) {
-            match handle.update_claude_codex_tool_discovery(enabled) {
-                Ok(()) => {}
-                Err(error) if error == "core_session_worker_stopped" => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Ensures a user-initiated Turn has a live primary worker. Stopped workers
 /// are intentionally retained in the manager so diagnostics can still see
 /// their final state; they are not usable for execution and must be replaced
@@ -23322,7 +23237,6 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             }),
             conversation_capacity_bytes: Some(MEM_CAPACITY_128_MB),
             mailbox_capacity_bytes: default_mem_mailbox_capacity_bytes(),
-            claude_codex_tool_discovery: false,
             model_tool_result_bytes: default_model_tool_result_bytes(),
             system_cpu_cap_percent: agent_core::resource_caps::DEFAULT_SYSTEM_CPU_CAP_PERCENT,
             system_mem_cap_percent: agent_core::resource_caps::DEFAULT_SYSTEM_MEM_CAP_PERCENT,
@@ -23591,9 +23505,7 @@ impl WorkerTemplate {
             STATIC_PROMPT,
             settings.config.core_profile(),
             &memory_dir,
-            InterfacePreferences::markdown()
-                .with_choice_support(true)
-                .with_claude_codex_tool_discovery(mem.settings.claude_codex_tool_discovery),
+            InterfacePreferences::markdown().with_choice_support(true),
         );
         core.change_prompt_cwd(current_dir.display().to_string())?;
         core.set_response_protocol(settings.config.response_protocol);

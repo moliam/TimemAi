@@ -340,7 +340,7 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     };
     let diagram_guidance = match interface_preferences.assistant_response_format {
         AssistantResponseFormat::Markdown => {
-            "\n- Use charts and diagrams thoughtfully and appropriately when needed to make information much faster and easier to understand. Use a `mermaid` fence directly for simple diagrams, or use a relevant skill if one is listed in `resident_skills` for complex expression."
+            "\n- Use a `mermaid` fence directly for simple diagrams, or use a relevant skill if one is listed in `resident_skills` for complex expression. Use diagrams when needed to make information better understood."
         }
         _ => "",
     };
@@ -370,23 +370,6 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     } else {
         format!("{with_protocol}\n\n{reasoning_effort_guidance}")
     };
-    let tool_discovery_instruction = if interface_preferences.claude_codex_tool_discovery {
-        r#"If a task appears to involve some specific skill out of your scope, maybe in third-party agent's reusable skill or tool, search:
-1. Infer the required capability from intent, not a named skill.
-2. Inspect exposed tools, project/user Claude and Codex skill directories, and enabled plugin paths.
-3. Cover Linux, macOS, and Windows locations, including symlinks and junctions.
-4. Use available platform-native tools to enumerate files. Follow linked directories safely, prevent cycles, and do not use methods that may omit them.
-5. Match SKILL.md frontmatter (name, description, requires) or head part to the task.
-6. Read only matched instructions and required references.
-7. Verify dependencies, authentication, permissions, and a minimal read-only call when possible.
-8. Report candidate, loaded, or usable based only on verified evidence; disclose incomplete discovery."#
-    } else {
-        ""
-    };
-    let with_protocol = with_protocol.replace(
-        "{{CLAUDE_CODEX_TOOL_DISCOVERY_INSTRUCTION}}",
-        tool_discovery_instruction,
-    );
     let with_protocol = with_protocol.replace("{{RESPONSE_PROTOCOL_SECTION}}", &protocol_section);
     let response_mode_instruction = if tool_call_mode == ToolCallMode::Native {
         NATIVE_RESPONSE_MODE_INSTRUCTION

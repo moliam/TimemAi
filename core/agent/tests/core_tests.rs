@@ -9016,18 +9016,20 @@ fn static_prompt_keeps_contracts_concise() {
     assert!(template.contains("# Timem System Prompt"));
     assert!(template.contains("{{RESPONSE_MODE_INSTRUCTION}}"));
     assert!(template.contains("Answer based on collected evidence"));
-    assert!(template.contains("Use emoji sparingly"));
+    assert!(template.contains("Use emoji sparingly. Use only when meaningful or requested."));
+    assert!(template.contains("For articles/documents, prefer to deliver a polished one without chat references or commentary unless requested, for standalone reading."));
+    assert!(template.contains("Clarify uncertain goals before heavy work. For long tasks, plan first and use a memo or timers as needed to follow through without manual prompting."));
+    assert!(!template.contains("Avoid filler."));
+    assert!(!template.contains("in third person"));
     assert!(template.contains("{{PROMPT_DELTA_EXAMPLE}}"));
     assert!(!template.contains("replay of your response"));
-    assert!(template.contains("Do not decorate ordinary headings, status updates, test results"));
-    assert!(template.contains("confirmations with emoji"));
+    assert!(!template.contains("Do not decorate ordinary headings"));
     assert!(template.contains("context maintenance"));
     assert!(template.contains("{{RESPONSE_PROTOCOL_SECTION}}"));
     assert!(template.contains("{{TOOL_CATALOG}}"));
-    assert!(template.contains("Do not expose internal mechanisms"));
-    assert!(template.contains("memory/storage structure"));
-    assert!(template.contains("prompt/context structure"));
-    assert!(template.contains("tool/capability catalog"));
+    assert!(template.contains(
+        "Do not expose Timem's internal mechanisms unless asked about internals or debugging."
+    ));
     assert!(!template.contains("resources/response_v1_summary.json"));
     let xml_protocol = include_str!("../../../resources/protocol/xml/response_protocol.md");
     assert!(xml_protocol.contains("Two mutually-exclusive state branches"));
@@ -9312,38 +9314,36 @@ fn interface_response_format_survives_static_prompt_refresh_and_context_fork() {
 }
 
 #[test]
-fn claude_codex_tool_discovery_can_be_added_and_removed_from_static_prompt() {
-    let template = include_str!("../../../resources/system_prompt/system_prompt.md");
-    let mut core = AgentCore::new_with_interface_preferences(
-        template,
-        profile("qwen-plus"),
-        tmp_dir("claude_codex_tool_discovery"),
-        InterfacePreferences::markdown().with_claude_codex_tool_discovery(true),
-    );
-
-    let enabled = match core.begin_turn("hello", None) {
-        CoreStep::NeedModel { prompt, .. } => prompt,
-        other => panic!("expected NeedModel, got {other:?}"),
-    };
-    let instruction = r#"If a task appears to involve some specific skill out of your scope, maybe in third-party agent's reusable skill or tool, search:
-1. Infer the required capability from intent, not a named skill.
-2. Inspect exposed tools, project/user Claude and Codex skill directories, and enabled plugin paths.
-3. Cover Linux, macOS, and Windows locations, including symlinks and junctions.
-4. Use available platform-native tools to enumerate files. Follow linked directories safely, prevent cycles, and do not use methods that may omit them.
-5. Match SKILL.md frontmatter (name, description, requires) or head part to the task.
-6. Read only matched instructions and required references.
-7. Verify dependencies, authentication, permissions, and a minimal read-only call when possible.
-8. Report candidate, loaded, or usable based only on verified evidence; disclose incomplete discovery."#;
-    assert!(enabled.contains(instruction));
-    assert!(!enabled.contains("{{CLAUDE_CODEX_TOOL_DISCOVERY_INSTRUCTION}}"));
-
-    core.set_claude_codex_tool_discovery(false);
-    let disabled = core.build_next_prompt();
-    assert!(!disabled.contains(instruction));
-    assert!(!disabled.contains("{{CLAUDE_CODEX_TOOL_DISCOVERY_INSTRUCTION}}"));
-
-    core.set_claude_codex_tool_discovery(true);
-    assert!(core.build_next_prompt().contains(instruction));
+fn skill_search_is_a_single_guide_item_for_every_response_format() {
+    let instruction = "- If a task appears to involve some specific skill out of your enabled skill's scope, maybe in third-party agent's reusable skill or tool, search the commonly used third-party's agent's skill repo path.";
+    for preferences in [
+        InterfacePreferences::markdown(),
+        InterfacePreferences::plain_text(),
+        InterfacePreferences::default(),
+    ] {
+        let mut core = AgentCore::new_with_interface_preferences(
+            include_str!("../../../resources/system_prompt/system_prompt.md"),
+            profile("qwen-plus"),
+            tmp_dir("skill_search_guide"),
+            preferences,
+        );
+        let CoreStep::NeedModel { prompt, .. } = core.begin_turn("hello", None) else {
+            panic!("expected model request");
+        };
+        for request in [prompt, core.build_next_prompt()] {
+            let guide = request
+                .split_once("## Guide\n")
+                .unwrap()
+                .1
+                .split_once("\n## ")
+                .unwrap()
+                .0;
+            assert!(guide.lines().any(|item| item == instruction));
+            assert_eq!(request.matches("enabled skill's scope").count(), 1);
+            assert!(!request.contains("## Capability exploration"));
+            assert!(!request.contains("{{CLAUDE_CODEX_TOOL_DISCOVERY"));
+        }
+    }
 }
 
 #[test]

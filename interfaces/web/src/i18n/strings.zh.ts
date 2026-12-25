@@ -1198,7 +1198,7 @@ export const zh = {
     upgradeRestarting: "正在重启…",
     upgradeFailed: "升级失败，当前版本未受影响。",
     betaFeaturesTitle: "Beta 功能",
-    betaFeaturesDesc: "以下功能仍处于 Beta 阶段，可分别配置。",
+    betaFeaturesDesc: "工具生成功能仍处于 Beta 阶段。",
   },
   beta: {
     title: "Beta",
@@ -1210,9 +1210,6 @@ export const zh = {
     toolGenActiveWait: "ToolGen 任务进行中，等待结束后才能更改此设置。",
     toolGenAvailable: "ToolGen 动作与生成界面可用。",
     toolGenHidden: "ToolGen 动作与生成界面已隐藏。",
-    toolDiscovery: "Claude/Codex 工具发现",
-    toolDiscoveryDesc: "引导模型在任务适合本地 Skill 或工具时，搜索 Claude 和 Codex 的内置 Skill、工具目录，并采用合适的现有工具。设置由当前 MEM 保存，并从下一次模型 API 请求开始生效。",
-    toolDiscoveryAria: "Enable Claude Codex tool discovery Beta",
     saving: "保存中…",
     pendingWait: "等待 Host 保存并应用此设置。",
     instructionPresent: "发现指令已存在于 System Prompt。",

@@ -791,7 +791,6 @@ export type Snapshot = {
       temporary_capacity_bytes: number | null;
       conversation_capacity_bytes: number | null;
       mailbox_capacity_bytes: number | null;
-      claude_codex_tool_discovery: boolean;
       model_tool_result_bytes: ModelToolResultBytes;
       context_compress_threshold_percent: ContextCompressThresholdPercent;
       include_reasoning_in_context: boolean;
@@ -1060,7 +1059,6 @@ export type WireEvent =
       temporary_capacity_bytes: number | null;
       conversation_capacity_bytes: number | null;
       mailbox_capacity_bytes: number | null;
-      claude_codex_tool_discovery: boolean;
       model_tool_result_bytes: ModelToolResultBytes;
       context_compress_threshold_percent: ContextCompressThresholdPercent;
       include_reasoning_in_context: boolean;
@@ -1465,7 +1463,6 @@ export type ClientCommand =
   | { type: "mem_conversation_capacity_update"; max_bytes: number | null }
   | { type: "mem_mailbox_capacity_update"; max_bytes: number | null }
   | { type: "mem_storage_usage_query" }
-  | { type: "beta_claude_codex_tool_discovery_update"; enabled: boolean }
   | { type: "system_model_tool_result_bytes_update"; max_bytes: ModelToolResultBytes }
   | {
       type: "system_context_compress_threshold_update";

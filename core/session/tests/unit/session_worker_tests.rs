@@ -5496,7 +5496,7 @@ fn model_tool_result_budget_hot_update_consumes_newest_and_preserves_other_updat
             value: "next-model".to_string(),
         });
         updates.push(PendingRuntimeUpdate::ModelToolResultBytes(20 * 1024));
-        updates.push(PendingRuntimeUpdate::ClaudeCodexToolDiscovery(true));
+        updates.push(PendingRuntimeUpdate::MaxRounds(9));
         updates.push(PendingRuntimeUpdate::ModelToolResultBytes(8 * 1024));
     }
 
@@ -5514,10 +5514,7 @@ fn model_tool_result_budget_hot_update_consumes_newest_and_preserves_other_updat
             value,
         } if value == "next-model"
     ));
-    assert!(matches!(
-        updates[1],
-        PendingRuntimeUpdate::ClaudeCodexToolDiscovery(true)
-    ));
+    assert!(matches!(updates[1], PendingRuntimeUpdate::MaxRounds(9)));
 }
 
 #[test]
@@ -5934,19 +5931,13 @@ fn context_compress_threshold_update_rechecks_existing_context_before_next_model
 }
 
 #[test]
-fn claude_codex_tool_discovery_updates_before_next_model_request_of_active_turn() {
-    use std::sync::mpsc;
-
-    struct BlockingPromptCapturingModel {
+fn skill_search_guide_is_stable_across_an_active_turn() {
+    struct PromptCapturingModel {
         captured: Arc<Mutex<Vec<String>>>,
-        first_call_entered: mpsc::Sender<()>,
-        release_first_call: mpsc::Receiver<()>,
-        second_call_entered: mpsc::Sender<()>,
-        release_second_call: mpsc::Receiver<()>,
         calls: usize,
     }
 
-    impl ModelClient for BlockingPromptCapturingModel {
+    impl ModelClient for PromptCapturingModel {
         fn call_model(
             &mut self,
             config: &ModelServiceConfig,
@@ -5956,34 +5947,14 @@ fn claude_codex_tool_discovery_updates_before_next_model_request_of_active_turn(
         ) -> Result<LlmResponse, String> {
             self.captured.lock().unwrap().push(prompt.to_string());
             self.calls += 1;
-            match self.calls {
-                1 => {
-                    self.first_call_entered.send(()).unwrap();
-                    self.release_first_call
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("test should release the first model request");
-                }
-                2 => {
-                    self.second_call_entered.send(()).unwrap();
-                    self.release_second_call
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("test should release the second model request");
-                }
-                _ => {
-                    return Ok(LlmResponse {
-                        tool_calls: Vec::new(),
-                        content: r#"{"status":"ALL_FINISHED","final_answer":"Done"}"#.to_string(),
-                        model_name: config.model.clone(),
-                        usage: UsageStats::zero(),
-                        truncated: false,
-                    });
-                }
-            }
+            let content = if self.calls <= 2 {
+                r#"{"status":"working","working_still_action":{"self_tool":{"type":"params"}}}"#
+            } else {
+                r#"{"status":"ALL_FINISHED","final_answer":"Done"}"#
+            };
             Ok(LlmResponse {
                 tool_calls: Vec::new(),
-                content:
-                    r#"{"status":"working","working_still_action":{"self_tool":{"type":"params"}}}"#
-                        .to_string(),
+                content: content.to_string(),
                 model_name: config.model.clone(),
                 usage: UsageStats::zero(),
                 truncated: false,
@@ -5991,7 +5962,7 @@ fn claude_codex_tool_discovery_updates_before_next_model_request_of_active_turn(
         }
     }
 
-    let dir = tmp_dir("active_turn_claude_codex_tool_discovery_update");
+    let dir = tmp_dir("active_turn_skill_search_guide");
     let core = AgentCore::new_with_interface_preferences(
         include_str!("../../../../resources/system_prompt/system_prompt.md"),
         CoreProfile {
@@ -6001,46 +5972,18 @@ fn claude_codex_tool_discovery_updates_before_next_model_request_of_active_turn(
         InterfacePreferences::markdown(),
     );
     let captured = Arc::new(Mutex::new(Vec::new()));
-    let (first_call_entered_tx, first_call_entered_rx) = mpsc::channel();
-    let (release_first_call_tx, release_first_call_rx) = mpsc::channel();
-    let (second_call_entered_tx, second_call_entered_rx) = mpsc::channel();
-    let (release_second_call_tx, release_second_call_rx) = mpsc::channel();
     let worker = CoreSessionWorker::spawn_with_model_client(
         core,
         test_config(),
-        test_worker_config(&dir, "active_turn_claude_codex_tool_discovery_update", 1),
-        BlockingPromptCapturingModel {
+        test_worker_config(&dir, "active_turn_skill_search_guide", 1),
+        PromptCapturingModel {
             captured: Arc::clone(&captured),
-            first_call_entered: first_call_entered_tx,
-            release_first_call: release_first_call_rx,
-            second_call_entered: second_call_entered_tx,
-            release_second_call: release_second_call_rx,
             calls: 0,
         },
     );
     let handle = worker.handle();
 
     handle.run_turn("hello", None).expect("turn should start");
-    first_call_entered_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("first model request should start");
-    handle
-        .update_claude_codex_tool_discovery(true)
-        .expect("active-turn discovery enable should succeed");
-    release_first_call_tx
-        .send(())
-        .expect("first model request should be released");
-
-    second_call_entered_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("second model request should start");
-    handle
-        .update_claude_codex_tool_discovery(false)
-        .expect("active-turn discovery disable should succeed");
-    release_second_call_tx
-        .send(())
-        .expect("second model request should be released");
-
     loop {
         match worker.events().recv_timeout(Duration::from_secs(5)) {
             Ok(CoreSessionWorkerEvent::TurnFinished { .. }) => break,
@@ -6049,36 +5992,16 @@ fn claude_codex_tool_discovery_updates_before_next_model_request_of_active_turn(
         }
     }
 
-    let instruction = r#"If a task appears to involve some specific skill out of your scope, maybe in third-party agent's reusable skill or tool, search:
-1. Infer the required capability from intent, not a named skill.
-2. Inspect exposed tools, project/user Claude and Codex skill directories, and enabled plugin paths.
-3. Cover Linux, macOS, and Windows locations, including symlinks and junctions.
-4. Use available platform-native tools to enumerate files. Follow linked directories safely, prevent cycles, and do not use methods that may omit them.
-5. Match SKILL.md frontmatter (name, description, requires) or head part to the task.
-6. Read only matched instructions and required references.
-7. Verify dependencies, authentication, permissions, and a minimal read-only call when possible.
-8. Report candidate, loaded, or usable based only on verified evidence; disclose incomplete discovery."#;
     let captured = captured.lock().unwrap();
     assert_eq!(
         captured.len(),
         3,
         "test model should receive three requests"
     );
-    assert!(
-        !captured[0].contains(instruction),
-        "the already in-flight request must keep the disabled prompt"
-    );
-    assert!(
-        captured[1].contains(instruction),
-        "enabling must affect the next model request"
-    );
-    assert!(
-        !captured[2].contains(instruction),
-        "disabling must remove the instruction from the next model request"
-    );
-    assert!(captured
-        .iter()
-        .all(|prompt| { !prompt.contains("{{CLAUDE_CODEX_TOOL_DISCOVERY_INSTRUCTION}}") }));
+    for prompt in captured.iter() {
+        assert_eq!(prompt.matches("enabled skill's scope").count(), 1);
+        assert!(!prompt.contains("## Capability exploration"));
+    }
 
     worker.shutdown().unwrap();
 }

@@ -127,7 +127,7 @@ const makeSnapshot = (session, resourceCaps = fullResourceCaps) => ({
       temporary_capacity_bytes: null, conversation_capacity_bytes: null,
       mailbox_capacity_bytes: null, mailbox_files: 0, favorite_bytes: 0,
       conversation_bytes: 0, mailbox_bytes: 0, temporary_bytes: 0,
-      claude_codex_tool_discovery: false, model_tool_result_bytes: 16384,
+      model_tool_result_bytes: 16384,
       context_compress_threshold_percent: 90, restore_prompt_context_on_startup: false,
       system_cpu_cap_percent: 85, system_mem_cap_percent: 85,
       system_cpu_cap_enabled: true, system_mem_cap_enabled: true,

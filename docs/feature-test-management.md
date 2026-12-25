@@ -1771,6 +1771,12 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 外部回复登记通知（`core.external.reply.recorded`）：Host 仅在 `recorded` 时向 WebUI 时间线追加净化通知（payload 精确 `{channel, phase}`，无 request_id、无回复正文），原始 `core.external.reply` 私有 topic 与 `external_reply` 动作行不广播。`agent_api_smoke.mjs` 的 scoped 场景断言 WS 收到 3 条通知（1 progress + 2 final）、全部挂在 scoped Turn、键集精确、不含回复正文，且无私有 topic/动作行。`interfaces/web/tests/view_model.test.ts` 断言四种 channel/phase 生成 `external_reply_notice`（tone notice、无正文）、非法组合返回 null、`core.action` 的 `external_reply` 返回 null。`interfaces/web/tests/browser/external-reply-notice-acceptance.mjs`（已入 `test:browser` 链）：快照重放恢复通知行；live 推送 4 条均渲染为独立 `.external-reply-notice` 系统行、`role=status`、可见、文案正确；场景含 1 个 `.stream-tool-run`，通知不在其内且折叠区无「已登记」文案；图标为 Lucide `send`、与 `core.context.compact` 参照行同为 13px；暗/浅 × 1280/390 几何无溢出。突变验证：把通知 tone 改为 `action` 后验收在「快照恢复」处超时（被折进工具组）。
 - Agent 列表 robot 图标（`interfaces/web/tests/browser/session-robot-mark-acceptance.mjs`，已入 `test:browser` 链）：假 host 快照含独立空闲 / 独立工作中 / 团队成员 / 接受外部输入四种行。断言：独立空闲行为 `lucide-bot`、16px 槽位（`--team-icon` 回退）且不在团队块内；团队成员同样 `lucide-bot` 且槽位尺寸与独立行一致；独立工作中 spinner 占图标位、无游离状态图标；外部输入行只有 `lucide-globe-check`（覆盖其他图标）；恰好两个普通行显示 robot；暗/浅 × 1280/390 几何。突变验证：恢复「独立行只渲染 statusIcon」后验收在 `marks:0` 处失败。
 
+### 固定 Guide 与 Skill 搜索
+
+- `static_prompt_keeps_contracts_concise`：文章和文档按独立阅读交付，不强制第三人称；保留表情、内部机制和长任务约束。图示指引只对 Markdown 生效。
+- `skill_search_is_a_single_guide_item_for_every_response_format`、`skill_search_guide_is_stable_across_an_active_turn`：第三方 Skill 搜索建议固定在 Guide 内且仅出现一次，不另设标题，不改变 Skills/MCP 的选择或权限。
+- `retired_discovery_setting_is_ignored_and_not_projected_or_saved`：旧 MEM 的开、关值均忽略，保存时移除旧键，其余配置保留。快照和更新不再下发旧键，旧命令拒绝。`resource-caps-save-acceptance.mjs` 验证管控面板的 Beta 区仅保留 ToolGen。
+
 ### Unattended tasks
 
 `scripts/update_static_prompt_snapshot.sh --check` checks the JSON and XML Guide for unattended tasks. `fixed_prompt_guidance_fits_one_page_in_every_mode` checks that native and inline guidance keeps the routing example within the existing 4,096-byte budget. Consider the trigger and who can respond before asking for input. For example, direct choices to the sending Agent via mailbox; do not assume a human is available for any task not directly requested by a user. These are examples, not fixed transport rules.

@@ -614,7 +614,7 @@ fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
             suite,
             "ASSISTANT",
             mode,
-            InterfacePreferences::markdown().with_claude_codex_tool_discovery(true),
+            InterfacePreferences::markdown(),
             "",
             crate::ExternalReplyGuidance::default(),
         );
@@ -629,7 +629,9 @@ fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
                 "missing trigger guidance: {marker}"
             );
         }
-        assert!(prompt.contains("charts and diagrams"));
+        assert_eq!(prompt.matches("enabled skill's scope").count(), 1);
+        assert!(!prompt.contains("## Capability exploration"));
+        assert!(prompt.contains("Use a `mermaid` fence directly for simple diagrams, or use a relevant skill if one is listed in `resident_skills` for complex expression. Use diagrams when needed to make information better understood."));
         assert!(prompt.contains("`mermaid`"));
         assert!(prompt.contains("`resident_skills`"));
         assert!(!prompt.contains("timem_diagram"));
@@ -657,7 +659,7 @@ fn non_markdown_answers_never_advertise_mermaid_rendering() {
             "",
             crate::ExternalReplyGuidance::default(),
         );
-        assert!(!prompt.contains("charts and diagrams"));
+        assert!(!prompt.contains("Use diagrams when needed"));
         assert!(!prompt.contains("`mermaid`"));
         assert!(!prompt.contains("`timem-artifact`"));
         assert!(!prompt.contains("{{MARKDOWN_DIAGRAM_GUIDANCE}}"));

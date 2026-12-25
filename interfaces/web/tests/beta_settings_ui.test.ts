@@ -34,7 +34,6 @@ describe("System settings UI contract", () => {
     expect(mainSource).not.toContain('selectSettingsSection("system")');
     expect(mainSource).toContain('t("system.betaFeaturesTitle")');
     expect(mainSource).toContain('<strong>{t("beta.enableToolGen")}</strong>');
-    expect(mainSource).toContain('<strong>{t("beta.toolDiscovery")}</strong>');
     expect(zh.settings.context).toBe("上下文");
     expect(zh.settings.chatUi).toBe("聊天界面");
     expect(zh.settings.governance).toBe("管控");
@@ -162,19 +161,13 @@ describe("System settings UI contract", () => {
     expect(copy).not.toMatch(/--debug|浏览器|browser|撤回|retract|invalid repl/i);
   });
 
-  it("keeps discovery Host-authoritative and effective from the next request", () => {
-    expect(mainSource).toContain(
-      'type: "beta_claude_codex_tool_discovery_update"',
-    );
+  it("removes the retired discovery toggle and its wire command", () => {
     expect(mainSource).not.toContain('t("beta.pendingWait")');
     expect(mainSource).not.toContain('t("beta.instructionPresent")');
-    expect(zh.beta.toolDiscoveryDesc).toContain("从下一次模型 API 请求开始生效");
-    expect(mainSource).toContain(
-      "server?.mem?.claude_codex_tool_discovery ?? false",
-    );
-    expect(protocolSource).toContain(
-      '| { type: "beta_claude_codex_tool_discovery_update"; enabled: boolean }',
-    );
-    expect(protocolSource).toContain("claude_codex_tool_discovery: boolean");
+    expect(mainSource).not.toMatch(/toolDiscovery|claude_codex_tool_discovery/i);
+    expect(protocolSource).not.toContain("claude_codex_tool_discovery");
+    for (const { beta } of [zh, en]) {
+      expect(Object.keys(beta).some((key) => key.startsWith("toolDiscovery"))).toBe(false);
+    }
   });
 });

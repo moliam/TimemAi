@@ -1,6 +1,6 @@
 # Prompt 协议、模型能力与会话 Skill
 <!-- Topic: prompt_skills | Created: 2026-12-21 | Updated: 2026-12-25 -->
-<!-- Size: ~60 lines | Archive at: 600 lines -->
+<!-- Size: 63 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 静态模板 `resources/system_prompt/system_prompt.md`；实际拼装查 `core/agent/src/prompt_render.rs`，不能只看模板。
@@ -36,6 +36,7 @@ Related: [data_model.md §会话落盘] [architecture.md §Turn 与输入] [test
 Related: [testing.md §协议验收] [data_model.md §空间与配置] [hardware_ops.md §配置来源] [project_structure.md §按改动定位]
 
 ## §Skill 与 MCP
+- 第三方 Skill 搜索是固定 Guide 的建议，不授予权限，也没有独立 Beta 开关。旧 MEM 的 `claude_codex_tool_discovery` 读时忽略、下次保存时移除，不影响 Skills/MCP 配置。回归见 `retired_discovery_setting_is_ignored_and_not_projected_or_saved`。
 - Agent 菜单「接受外部请求」只打开 Host 配置面板，不提交聊天任务；外部接入属于用户配置，不由 `timem-aboutme` 代开。手动 `timem feishu` 仍内置，见 `docs/agent-api.md`。
 - 内置 `timem-aboutme`（原 `self-modify`，更早 `make-ep`；旧 URI 是同一文档的只读别名，旧名下已保存的选择在加载时迁移，只有当前 URI 进目录；重键只接受**改名前发行版实际签发的 id**——`former_aboutme_id()` = `identity(ROOT, self-modify URI, 同, "builtin-v1")`，HEAD 对 `make-ep` 行也映射到同一 id，其他 id 的旧行在旧版本本就不启用、原样留在旧键下不升级，文件不被重写；见 `skill_library::a_saved_selection_of_the_former_make_ep_uri…` / `…under_the_former_self_modify_name…`）。**系统开关迁移**：旧格式 MEM（无 `builtin_off`）只保存用户显式开过的行（`enabled:false` 非法、关闭=删行），所以「缺失=关」只对**当时已存在**的内置成立——`builtin::legacy_missing_means_off(uri)` 仅对 `timem_diagram` 为真；`timem-aboutme` 在旧格式文件中缺失视为「从未决定」→ 默认开，且迁移结果绝不把它写进 `builtin_off`、不改写文件；显式关闭的唯一权威来源是新格式 `builtin_off`。见 `a_legacy_allowlist_without_the_guide_keeps_it_on_and_never_rewrites_the_file` / `a_file_that_already_carries_builtin_off_is_never_rewritten_by_migration`（2026-12-25 用户反馈：升级后 aboutme 被误判为关闭，根因即此）是 Agent 改自身配置的按需入口：正文不常驻，选中且 Web Host 提供私有通道时才多出 `endpoint` 工具；Skill 开关与系统提示词仍只能用户在面板改，Skill 明确要求不绕过。发行版新增运行参数优先用 `timem-aboutme/cli.rs` → `skill_cli.rs` → Host 现有 UI 更新路径，不新增 schema。按当前活动接入点设置而非改共享默认值，独立确认后检查下一请求（`stream-preview-product.mjs` 场景 `timem-aboutme`）。它只在支持私有工具通道的 Web Host 且系统启用时注入；使用现有接入点保存/广播，不热改目录。自定义 Chat 的 `requirements.wire` 优先于为单一网关新增 provider。验收要跑未入目录的模型，验证关闭档删字段和续轮身份隔离；见 `docs/model-endpoint-architecture.md`。
 - Skill 索引每行一个 `[名称, 简介, 路径]` JSON 数组，简介前 160 字符，普通索引最多 12 KiB，另外附固定内置条目。正文按需 `readfile`，后续引用相对 Skill 定位。
@@ -59,4 +60,4 @@ Related: [data_model.md §空间与配置] [api_overview.md §有序事件] [tes
 Related: [data_model.md §图件存储] [testing.md §协议验收] [troubleshooting.md §图示滚动] [project_structure.md §启动路径]
 
 ---
-*Updated: 2026-12-25 | Reason: 补充内置 Skill 旧格式迁移规则（缺失≠关闭，仅对当时已存在的内置成立）；补充 timem-aboutme 重键规则；补充上下文组成旁路估算归属与压缩阈值隔离、chip 临时态判定*
+*Updated: 2026-12-25 | Reason: 区分固定搜索建议与 Skills/MCP 配置；补充内置 Skill 旧格式迁移规则（缺失≠关闭，仅对当时已存在的内置成立）；补充 timem-aboutme 重键规则；补充上下文组成旁路估算归属与压缩阈值隔离、chip 临时态判定*

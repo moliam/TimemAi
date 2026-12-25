@@ -40,6 +40,8 @@ validate_one() {
     return 1
   fi
   local forbidden=(
+    '## Capability exploration'
+    '{{CLAUDE_CODEX_TOOL_DISCOVERY'
     '#### `draw`'
     '#### `publish`'
     "TIMEM_CLI"

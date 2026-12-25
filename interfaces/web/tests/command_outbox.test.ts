@@ -15,7 +15,7 @@ describe("live command correlation", () => {
     ).toBe(true);
     expect(
       commandNeedsReliableDelivery({
-        type: "beta_claude_codex_tool_discovery_update",
+        type: "system_include_reasoning_in_context_update",
         enabled: true,
       }),
     ).toBe(true);

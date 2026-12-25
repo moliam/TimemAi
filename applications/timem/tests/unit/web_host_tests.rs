@@ -8769,7 +8769,6 @@ fn snapshot_reports_the_active_mem_space_and_paths() {
         snapshot.server.mem.conversation_capacity_bytes,
         Some(MEM_CAPACITY_128_MB)
     );
-    assert!(snapshot.server.mem.claude_codex_tool_discovery);
     assert_eq!(snapshot.server.mem.model_tool_result_bytes, 16 * 1024);
     assert_eq!(snapshot.server.mem.context_compress_threshold_percent, 90);
 }
@@ -8786,7 +8785,6 @@ fn web_mem_capacity_defaults_follow_launch_mode_without_overriding_saved_values(
         normal.conversation_capacity_bytes,
         Some(MEM_CAPACITY_128_MB)
     );
-    assert!(normal.claude_codex_tool_discovery);
     assert_eq!(normal.model_tool_result_bytes, 16 * 1024);
     assert_eq!(normal.context_compress_threshold_percent, 90);
 
@@ -8804,7 +8802,6 @@ fn web_mem_capacity_defaults_follow_launch_mode_without_overriding_saved_values(
     assert_eq!(saved.temporary_retention_days, None);
     assert_eq!(saved.temporary_capacity_bytes, None);
     assert_eq!(saved.conversation_capacity_bytes, Some(MEM_CAPACITY_512_MB));
-    assert!(saved.claude_codex_tool_discovery);
     assert_eq!(saved.model_tool_result_bytes, 16 * 1024);
     assert_eq!(saved.context_compress_threshold_percent, 90);
 
@@ -9255,55 +9252,46 @@ fn corrupt_snapshot_degrades_to_history_only_restore_without_blocking_session() 
 }
 
 #[test]
-fn claude_codex_tool_discovery_setting_is_authoritative_and_mem_persistent() {
+fn retired_discovery_setting_is_ignored_and_not_projected_or_saved() {
     let state = routing_test_state();
-    assert!(
-        snapshot_for(&state, TEST_PORT)
-            .server
-            .mem
-            .claude_codex_tool_discovery
-    );
-
     let memory_dir = state.mem.lock().unwrap().layout.memory_dir();
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::BetaClaudeCodexToolDiscoveryUpdate { enabled: false },
-    )
-    .unwrap();
-    assert!(
-        !load_web_mem_settings(&memory_dir, false)
-            .unwrap()
-            .claude_codex_tool_discovery
-    );
-
-    let event = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::BetaClaudeCodexToolDiscoveryUpdate { enabled: true },
-    )
-    .unwrap()
-    .unwrap();
-    let WireEvent::MemSettingsUpdated {
-        claude_codex_tool_discovery,
-        ..
-    } = event
-    else {
-        panic!("expected authoritative MEM settings event")
-    };
-    assert!(claude_codex_tool_discovery);
-    assert!(
-        snapshot_for(&state, TEST_PORT)
-            .server
-            .mem
-            .claude_codex_tool_discovery
-    );
-
-    assert!(
-        load_web_mem_settings(&memory_dir, false)
-            .unwrap()
-            .claude_codex_tool_discovery
-    );
+    std::fs::create_dir_all(&memory_dir).unwrap();
+    let path = web_mem_settings_path(&memory_dir);
+    for legacy in [true, false] {
+        let old = serde_json::json!({
+            "claude_codex_tool_discovery": legacy,
+            "include_reasoning_in_context": false,
+            "model_tool_result_bytes": 10240
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let settings = load_web_mem_settings(&memory_dir, false).unwrap();
+        assert_eq!(settings.model_tool_result_bytes, 10240);
+        assert!(!settings.include_reasoning_in_context);
+        state.mem.lock().unwrap().settings = settings;
+        let event = handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SystemModelToolResultBytesUpdate { max_bytes: 8192 },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(event, WireEvent::MemSettingsUpdated { .. }));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for value in [
+            saved,
+            serde_json::to_value(snapshot_for(&state, TEST_PORT).server.mem).unwrap(),
+            serde_json::to_value(event).unwrap(),
+        ] {
+            assert!(value.get("claude_codex_tool_discovery").is_none());
+            assert_eq!(value["model_tool_result_bytes"], 8192);
+            assert_eq!(value["include_reasoning_in_context"], false);
+        }
+        assert!(serde_json::from_value::<ClientCommand>(serde_json::json!({
+            "type": "beta_claude_codex_tool_discovery_update", "enabled": legacy
+        }))
+        .is_err());
+    }
 }
 
 #[test]
@@ -9428,7 +9416,6 @@ fn mem_temporary_retention_is_mem_scoped_persisted_and_applies_to_all_temporary_
         temporary_retention_days,
         temporary_capacity_bytes,
         conversation_capacity_bytes,
-        claude_codex_tool_discovery,
         ..
     } = event
     else {
@@ -9437,7 +9424,6 @@ fn mem_temporary_retention_is_mem_scoped_persisted_and_applies_to_all_temporary_
     assert_eq!(temporary_retention_days, Some(5));
     assert_eq!(temporary_capacity_bytes, None);
     assert_eq!(conversation_capacity_bytes, Some(MEM_CAPACITY_128_MB));
-    assert!(claude_codex_tool_discovery);
 
     let retained = read_all_history_records(&store.history_path_for_session("session_a")).unwrap();
     assert!(retained.iter().any(|record| matches!(

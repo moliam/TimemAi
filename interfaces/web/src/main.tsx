@@ -994,8 +994,6 @@ function TimemApp() {
     useState(false);
   const [pendingMemMailboxCapacity, setPendingMemMailboxCapacity] =
     useState(false);
-  const [pendingClaudeCodexToolDiscovery, setPendingClaudeCodexToolDiscovery] =
-    useState(false);
   const [pendingModelToolResultBytes, setPendingModelToolResultBytes] =
     useState(false);
   const [pendingContextCompressThreshold, setPendingContextCompressThreshold] =
@@ -1523,7 +1521,6 @@ function TimemApp() {
       !pendingMemRetention &&
       !pendingMemConversationCapacity &&
       !pendingMemMailboxCapacity &&
-      !pendingClaudeCodexToolDiscovery &&
       !pendingModelToolResultBytes &&
       !pendingContextCompressThreshold &&
       !pendingRestorePromptContext &&
@@ -1536,7 +1533,6 @@ function TimemApp() {
     closeAppearancePanel,
     favoriteCapacityUpdating,
     memTemporaryItemsDeleting,
-    pendingClaudeCodexToolDiscovery,
     pendingContextCompressThreshold,
     pendingModelToolResultBytes,
     pendingMemConversationCapacity,
@@ -1869,26 +1865,6 @@ function TimemApp() {
     },
     [reportUiError, sendCommand],
   );
-  const saveClaudeCodexToolDiscovery = useCallback(
-    (enabled: boolean) => {
-      setPendingClaudeCodexToolDiscovery(true);
-      if (
-        !sendCommand({
-          type: "beta_claude_codex_tool_discovery_update",
-          enabled,
-        })
-      ) {
-        setPendingClaudeCodexToolDiscovery(false);
-        reportUiError(
-          "Beta setting failed",
-          "Reconnect to Timem Web before changing Claude/Codex tool discovery.",
-          "system",
-        );
-      }
-    },
-    [reportUiError, sendCommand],
-  );
-
   const saveMemFavoriteCapacity = useCallback(
     (maxBytes: number | null) => {
       setFavoriteCapacityUpdating(true);
@@ -2092,7 +2068,6 @@ function TimemApp() {
     setSelectedTool(null);
     setPendingToolgenRequests(new Set());
     setPendingMemSwitch(false);
-    setPendingClaudeCodexToolDiscovery(false);
     setPendingModelToolResultBytes(false);
     setPendingContextCompressThreshold(false);
     setPendingRestorePromptContext(false);
@@ -2534,8 +2509,6 @@ function TimemApp() {
             setPendingMemConversationCapacity(false);
           if (completed?.type === "mem_mailbox_capacity_update")
             setPendingMemMailboxCapacity(false);
-          if (completed?.type === "beta_claude_codex_tool_discovery_update")
-            setPendingClaudeCodexToolDiscovery(false);
           if (completed?.type === "system_model_tool_result_bytes_update")
             setPendingModelToolResultBytes(false);
           if (completed?.type === "system_context_compress_threshold_update")
@@ -2656,7 +2629,6 @@ function TimemApp() {
         setPendingMemRetention(false);
         setPendingMemConversationCapacity(false);
         setPendingMemMailboxCapacity(false);
-        setPendingClaudeCodexToolDiscovery(false);
         setPendingModelToolResultBytes(false);
         setPendingContextCompressThreshold(false);
         setPendingIncludeReasoningInContext(false);
@@ -2673,8 +2645,6 @@ function TimemApp() {
                   conversation_capacity_bytes:
                     event.conversation_capacity_bytes,
                   mailbox_capacity_bytes: event.mailbox_capacity_bytes,
-                  claude_codex_tool_discovery:
-                    event.claude_codex_tool_discovery,
                   model_tool_result_bytes: event.model_tool_result_bytes,
                   context_compress_threshold_percent:
                     event.context_compress_threshold_percent,
@@ -6331,11 +6301,6 @@ function TimemApp() {
               }
               restorePromptContextPending={pendingRestorePromptContext}
               onRestorePromptContextChange={saveRestorePromptContextOnStartup}
-              claudeCodexToolDiscoveryEnabled={
-                server?.mem?.claude_codex_tool_discovery ?? false
-              }
-              claudeCodexToolDiscoveryPending={pendingClaudeCodexToolDiscovery}
-              onClaudeCodexToolDiscoveryChange={saveClaudeCodexToolDiscovery}
               memPath={server?.mem?.space_dir ?? ""}
               connected={connected}
               connectionLabel={connectionLabel}
@@ -18955,9 +18920,6 @@ type SettingsCenterProps = {
   restorePromptContextOnStartup: boolean;
   restorePromptContextPending: boolean;
   onRestorePromptContextChange: (enabled: boolean) => void;
-  claudeCodexToolDiscoveryEnabled: boolean;
-  claudeCodexToolDiscoveryPending: boolean;
-  onClaudeCodexToolDiscoveryChange: (enabled: boolean) => void;
   memPath: string;
   connected: boolean;
   connectionLabel: string;
@@ -19044,9 +19006,6 @@ const SettingsCenter = memo(function SettingsCenter(
     restorePromptContextOnStartup,
     restorePromptContextPending,
     onRestorePromptContextChange,
-    claudeCodexToolDiscoveryEnabled,
-    claudeCodexToolDiscoveryPending,
-    onClaudeCodexToolDiscoveryChange,
     memPath,
     connected,
     connectionLabel,
@@ -19263,7 +19222,6 @@ const SettingsCenter = memo(function SettingsCenter(
     includeReasoningInContextPending ||
     resourceCapsPending ||
     restorePromptContextPending ||
-    claudeCodexToolDiscoveryPending ||
     favoriteCapacityPending ||
     switchPending ||
     temporaryItemsDeleting;
@@ -20164,30 +20122,7 @@ const SettingsCenter = memo(function SettingsCenter(
                     </small>
                   </div>
                 </section>
-<section className="settings-group toolgen-beta-card">
-                  <div className="settings-group-heading">
-                    <div>
-                      <strong>{t("beta.toolDiscovery")}</strong>
-                      <p>{t("beta.toolDiscoveryDesc")}</p>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      className="settings-feature-switch"
-                      aria-checked={claudeCodexToolDiscoveryEnabled}
-                      aria-label={t("beta.toolDiscoveryAria")}
-                      disabled={claudeCodexToolDiscoveryPending || !connected}
-                      onClick={() =>
-                        onClaudeCodexToolDiscoveryChange(
-                          !claudeCodexToolDiscoveryEnabled,
-                        )
-                      }
-                    >
-                      <span className="settings-feature-switch-thumb" />
-                    </button>
-                  </div>
-                </section>
-<section className="toolgen-beta-note">
+                <section className="toolgen-beta-note">
                   <TriangleAlert size={16} />
                   <div>
                     <strong>{t("beta.capabilityTitle")}</strong>

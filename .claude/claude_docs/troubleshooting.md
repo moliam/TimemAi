@@ -1,6 +1,6 @@
 # 排错记录：症状、证据与回归边界
 <!-- Topic: troubleshooting | Created: 2026-12-21 | Updated: 2026-12-25 -->
-<!-- Size: ~222 lines | Archive at: 600 lines -->
+<!-- Size: ~223 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 先记录失败目标、实际命中数、二进制来源及复现条件；只保留脱敏证据。历史案例按提交定位，不预设当前仍有同一缺陷。
@@ -116,6 +116,7 @@ Related: [api_overview.md §有序事件] [testing.md §Web 验收]
 - **预防**：column 方向的 flex 容器不要加 `flex-wrap`；浏览器验收用几何断言（`scrollWidth - clientWidth <= 1`、`getBoundingClientRect().right <= innerWidth`、`getComputedStyle().whiteSpace`）而非只断言元素存在。复现手法：把 `tests/browser/timer-ui-acceptance.mjs` 的 harness 复制为探针脚本，`root` 指向 `interfaces/web`，`browser-startup.mjs` 用绝对路径 import。
 
 ## §Web 半像素与对比度审计
+- `session-robot-mark-acceptance.mjs` 的团队图标呼吸动画：Chrome 可把动画阴影色序列化成 `oklab()`，同色的 `color-mix()` 却返回 `color(srgb …)`。不能用字符串包含判断颜色；在透明 Canvas 比较 RGBA，保留前景、背景和动画变化断言。把峰值蓝色 30% 改成 20% 应失败。
 - **症状**：headless Chrome DOM 审计（暗/浅 × 1440/390 × 11 视图）报 326 处 1px 边半像素、280 处 WCAG<4.5；用户要求 1px 线必须整数像素。
 - **根因**（四类，均已实测验证）：① 无单位 `line-height: 1.x` × 字号产生小数行高（16.5/15.6/15.225）向下传导，让后续所有带边控件落 .19/.25/.5；② `border-collapse: collapse` 让相邻表格行平分 1px（36.5/37）；③ 行内 code `vertical-align: .02em`/em 内衬撑大行盒；④ 右锚 flex 组里带文字按钮的固有宽度小数（"Stop" 63.64）把左侧 attach 拖到 .36。
 - **修复边界**：正文链改 px 行高变量 `--content-lh*`；表格 `border-collapse: separate; border-spacing: 0`；有文字的按钮用 `min-width` 取整（图标圆钮不动，移动端显式 `min-width:0`）；弱化文本按实际字号加深到 ≥4.5:1。案例见工作文件（2026-12-23 UI 精致化轮）。
@@ -219,4 +220,4 @@ Related: [能力契约](../../docs/capability-system.md)
 - 修法：回退自己的改动只用两种方式——① 先 `git diff -- <file> > /tmp/x.patch` 备份，再 checkout，然后把队友的 hunk 从 patch 手工套回；② `git checkout -p` 逐 hunk 只回退自己的。发现误删立刻通知原作者，**先让他另存编辑器缓冲，再跑任何 cargo**。
 
 ---
-*Updated: 2026-12-25 | Reason: 补充固定提示预算和多文件 diff 与历史详情页预算错配；记录贴底、飞书和团队群邮的异步验收边界；补充 Windows Skill 旧格式夹具和 macOS Chrome 路径定位；新增共享工作树下文件级 checkout 抹掉队友未提交改动的根因与两种安全回退方式；新增测试改进程 cwd 后 guard 先存后切的隔离缺陷（单跑不复现、串行全跑才现）；新增飞书回复 Markdown 不渲染（网关固定 `--text`，`text` 类型不解析 Markdown，需 `--markdown`→`post`）；增补飞书冷启动状态缺计数的根因与回归；新增思维链开关被会话缓存 env 压过的根因与修法；增补群邮部分失败与补投回归；团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*
+*Updated: 2026-12-25 | Reason: 记录动画色空间序列化差异；补充固定提示预算和多文件 diff 与历史详情页预算错配；记录贴底、飞书和团队群邮的异步验收边界；补充 Windows Skill 旧格式夹具和 macOS Chrome 路径定位；新增共享工作树下文件级 checkout 抹掉队友未提交改动的根因与两种安全回退方式；新增测试改进程 cwd 后 guard 先存后切的隔离缺陷（单跑不复现、串行全跑才现）；新增飞书回复 Markdown 不渲染（网关固定 `--text`，`text` 类型不解析 Markdown，需 `--markdown`→`post`）；增补飞书冷启动状态缺计数的根因与回归；新增思维链开关被会话缓存 env 压过的根因与修法；增补群邮部分失败与补投回归；团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*

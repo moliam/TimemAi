@@ -1201,7 +1201,7 @@ export const en: Strings = {
     upgradeRestarting: "Restarting…",
     upgradeFailed: "Upgrade failed; the current version is unchanged.",
     betaFeaturesTitle: "Beta features",
-    betaFeaturesDesc: "These features remain in Beta and can be configured separately.",
+    betaFeaturesDesc: "Tool generation is still in Beta.",
   },
   beta: {
     title: "Beta",
@@ -1213,9 +1213,6 @@ export const en: Strings = {
     toolGenActiveWait: "A ToolGen task is active; wait for it to finish before changing this setting.",
     toolGenAvailable: "ToolGen actions and generation UI are available.",
     toolGenHidden: "ToolGen actions and generation UI are hidden.",
-    toolDiscovery: "Claude/Codex tool discovery",
-    toolDiscoveryDesc: "Guides the model to search the built-in skill and tool catalogs of Claude and Codex when a task fits a local skill or tool, and to adopt a suitable existing tool. Saved by the current MEM and effective from the next model API request.",
-    toolDiscoveryAria: "Enable Claude Codex tool discovery Beta",
     saving: "Saving…",
     pendingWait: "Waiting for the Host to persist and apply this setting.",
     instructionPresent: "The discovery instruction is present in the System Prompt.",

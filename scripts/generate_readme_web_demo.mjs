@@ -126,7 +126,6 @@ const snapshot = {
       space: "demo", data_dir: "/workspace/.timem", space_dir: "/workspace/.timem/demo",
       memory_dir: "/workspace/.timem/demo/memory", temporary_retention_days: 5,
       temporary_capacity_bytes: null, conversation_capacity_bytes: null,
-      claude_codex_tool_discovery: true,
     },
     runtime_options: [], session_env_defaults: {}, workspace_dirs: ["/workspace/timem"], mcp_servers: [],
     model_endpoints: [{
