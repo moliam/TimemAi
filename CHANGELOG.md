@@ -562,7 +562,21 @@
 
 ## [Unreleased]
 
-- Built-in `self-modify` (formerly `make-ep`; saved selections keep working) is the on-demand entry for Agent-driven changes to its own configuration and lets Web Sessions create or edit live model endpoints from deployment docs, with one-time confirmation and declarative custom Chat reasoning and continuation settings.
+- Built-in `timem-aboutme` (formerly `self-modify` and `make-ep`) is the on-demand entry for Agent-driven changes to its own configuration and lets Web Agents create or edit live model endpoints from deployment docs, with one-time confirmation and declarative custom Chat reasoning and continuation settings.
+
+### Changed
+
+- Built-in Skills (`timem_diagram`, `timem-aboutme`) are now system settings:
+  the Agent-level panel shows them as system on/off instead of per-Agent
+  switches, and a system change applies from each Agent's next turn on.
+  Upgrading from a pre-system-settings MEM keeps the explicit opt-outs it can
+  prove: a legacy list that omitted `timem_diagram` stays off, but
+  `timem-aboutme` (shipped later than most legacy lists) turns on when the
+  old file has no row for it, since such a file cannot record a decision about
+  a Skill that did not exist yet. A user who had turned the guide off under
+  its former name `self-modify` and wants it off again turns it off once in
+  the system Skill settings; the explicit new-format list is never rewritten
+  by the migration.
 
 ### Fixed
 
