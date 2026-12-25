@@ -28474,7 +28474,7 @@ fn new_team(state: &AppState, name: &str) -> String {
 #[test]
 fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
     let (_guard, state, alice) = mailbox_e2e_setup("team_alice");
-    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
     let team = new_team(&state, "Timem dev");
     handle_command(
         &state,
@@ -28486,8 +28486,9 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
     )
     .unwrap();
     let name_alice = load_mailbox_state(&state, &alice).unwrap().mailbox_name;
-    let bob = team_member(&state, "Bob", &team, "id_bob00001", &prompts);
-    let carol = team_member(&state, "Carol", &team, "id_carol001", &prompts);
+    let bob = team_member(&state, "Bob", &team, "id_bob00001", &bob_prompts);
+    let carol_prompts = Arc::new(Mutex::new(Vec::new()));
+    let carol = team_member(&state, "Carol", &team, "id_carol001", &carol_prompts);
     let name_bob = "id_bob00001".to_string();
     let name_carol = "id_carol001".to_string();
 
@@ -28515,7 +28516,11 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
             );
         }
     }
-    assert!(prompts.lock().unwrap().is_empty(), "no model request yet");
+    assert!(bob_prompts.lock().unwrap().is_empty(), "no Bob request yet");
+    assert!(
+        carol_prompts.lock().unwrap().is_empty(),
+        "no Carol request yet"
+    );
     for member in [&bob, &carol] {
         let mailbox = load_mailbox_state(&state, member).unwrap();
         let entry = mailbox
@@ -28554,8 +28559,8 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
     assert_eq!(out.recipients, vec![name_bob.clone(), name_carol.clone()]);
 
     // The silent note is presented exactly once, on Bob's next request.
-    submit_and_drive_direct_resume(&state, &bob, &prompts);
-    let prompt = prompts.lock().unwrap().last().unwrap().clone();
+    submit_and_drive_direct_resume(&state, &bob, &bob_prompts);
+    let prompt = bob_prompts.lock().unwrap().last().unwrap().clone();
     assert!(
         prompt.contains("standup notes") && prompt.contains(&name_alice),
         "{prompt}"
@@ -28565,7 +28570,7 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
         "{prompt}"
     );
     assert!(
-        prompts
+        bob_prompts
             .lock()
             .unwrap()
             .iter()
@@ -28595,8 +28600,10 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
             "unmentioned member stays idle"
         );
     }
-    drain_and_handle_all_worker_events(&state);
-    let carol_prompt = prompts
+    // A worker can still be preparing its request when its event queue is empty.
+    // Wait for the Host terminal projection before inspecting Carol's capture.
+    wait_until_session_idle(&state, &carol);
+    let carol_prompt = carol_prompts
         .lock()
         .unwrap()
         .iter()
@@ -28608,17 +28615,23 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
         carol_prompt.contains(&format!("@{name_carol}")),
         "{carol_prompt}"
     );
-    let bob_mailbox = load_mailbox_state(&state, &bob).unwrap();
-    let bob_entry = bob_mailbox
+    let carol_mailbox = load_mailbox_state(&state, &carol).unwrap();
+    let carol_entry = carol_mailbox
         .entries
         .iter()
         .find(|e| e.id == woken_id)
         .unwrap();
     assert_eq!(
-        bob_entry.state, "read",
+        carol_entry.state, "read",
         "woken members consume synchronously"
     );
-    // The sender is told the mentioned mail was read (Bob was woken).
+    // The unmentioned member still receives the same silent copy.
+    assert!(load_mailbox_state(&state, &bob)
+        .unwrap()
+        .entries
+        .iter()
+        .any(|entry| entry.id == woken_id && entry.state == "read"));
+    // The sender sees the aggregate receipt because Carol was woken.
     let alice_out = load_mailbox_state(&state, &alice).unwrap();
     assert_eq!(
         alice_out
@@ -28643,7 +28656,6 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
                 && current_turn_id(&sessions[&carol]).is_some()
         );
     }
-    drain_and_handle_all_worker_events(&state);
     wait_until_session_idle(&state, &bob);
     wait_until_session_idle(&state, &carol);
 
@@ -28672,7 +28684,7 @@ fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
             "unmentioned member stays idle on a bare-form mention"
         );
     }
-    drain_and_handle_all_worker_events(&state);
+    wait_until_session_idle(&state, &carol);
 }
 
 /// The oversized refusal is the only send that may reach the ledger without
@@ -28702,21 +28714,6 @@ fn mailbox_send_oversized_without_recipient_records_failure_without_panicking() 
 
 fn member_mailbox(state: &AppState, session_id: &str) -> String {
     load_mailbox_state(state, session_id).unwrap().mailbox_name
-}
-
-/// Drains every worker event once (no readiness wait).
-fn drain_and_handle_all_worker_events(state: &AppState) {
-    let started = Instant::now();
-    loop {
-        let mut progressed = false;
-        for (event_session_id, context_id, worker_id, event) in drain_worker_events(state) {
-            progressed = true;
-            handle_scoped_worker_event(state, &event_session_id, &context_id, &worker_id, event);
-        }
-        if !progressed || started.elapsed() > Duration::from_secs(15) {
-            break;
-        }
-    }
 }
 
 /// `send_multi` addresses explicit ids and `reply` answers a thread: the
@@ -28761,7 +28758,8 @@ fn send_multi_and_reply_keep_one_thread_across_participants() {
         vec![name_bob.clone(), name_carol.clone()],
         "deduplicated in order"
     );
-    drain_and_handle_all_worker_events(&state);
+    wait_until_session_idle(&state, &bob);
+    wait_until_session_idle(&state, &carol);
 
     // Bob replies to the thread: Alice and Carol see it, Bob does not.
     let reply = handle_mailbox_send_topic(

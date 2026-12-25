@@ -448,8 +448,15 @@ async function main() {
     await browser.evaluate(`document.querySelector('dialog.external-access input[name="external-access-feishu"][value=""]').click()`);
     await waitFor(async () => !(await browser.evaluate(panelState)).save.disabled, "save enabled after turning Feishu off");
     host.state.nextConflict = true;
+    const getsBeforeConflict = host.state.gets;
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
-    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 3 && /已被其他客户端更改/.test(current.alert ?? "") && current; }, "409 keeps the conflict notice after reloading");
+    // The conflict alert appears before the follow-up GET finishes. During
+    // that reload Save and the tabs are disabled even on the stale draft.
+    state = await waitFor(async () => {
+      const current = await browser.evaluate(panelState);
+      return host.state.puts.length === 3 && host.state.gets > getsBeforeConflict
+        && /已被其他客户端更改/.test(current.alert ?? "") && current.feishu.some((row) => row.value === "" && !row.disabled) && current;
+    }, "409 keeps the conflict notice after reloading");
     assert(state.feishu.find((row) => row.value === "").checked && state.save.disabled, `conflict reload shows the other client's Feishu value (off) and disables Save: ${JSON.stringify(state.feishu)}`);
     await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:first-child').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "通用" && current; }, "general tab after conflict");
@@ -506,7 +513,14 @@ async function main() {
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-new")?.checked && /配置检测通过：team-new/.test(current.text) && current; }, "ready probe selects the bot");
     assert(!state.save.disabled && state.save.text === "保存", "ready probe leaves the actual connection to the user's Save");
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
-    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === putsBeforeProbes + 1 && current.save.disabled && current; }, "probed bot saved by the user");
+    // team-new is ready locally, but the PUT projection says it isn't listening.
+    // The disabled button only lasts while the request is in flight.
+    state = await waitFor(async () => {
+      const current = await browser.evaluate(panelState);
+      return host.state.puts.length === putsBeforeProbes + 1 && current.notice && current.save.text === "保存并重连" && current;
+    }, "probed bot saved by the user");
+    assert(state.feishu.find((row) => row.value === "team-new")?.checked && !state.save.disabled, `the newly saved bot stays selected and offers reconnect: ${JSON.stringify(state.save)}`);
+    assert(/已保存，但飞书网关未在运行。/.test(state.notice) && state.status.includes("已保存，未运行") && !state.status.includes("监听中"), `saved bot must not claim to be listening: ${state.notice} ${JSON.stringify(state.status)}`);
     assert(host.state.puts[putsBeforeProbes].feishu_profile === "team-new", `Save persists the probed bot: ${JSON.stringify(host.state.puts[putsBeforeProbes])}`);
     assert(host.state.probes.join(",") === "cli_cccc,cli_newbie,cli_newbie", `one probe per click, two for the bot that first needed adding then succeeded: ${host.state.probes}`);
     // 7c-4: "Let the AI help me connect" closes the panel and sends one natural-language request

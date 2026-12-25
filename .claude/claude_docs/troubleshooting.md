@@ -1,6 +1,6 @@
 # 排错记录：症状、证据与回归边界
 <!-- Topic: troubleshooting | Created: 2026-12-21 | Updated: 2026-12-25 -->
-<!-- Size: ~217 lines | Archive at: 600 lines -->
+<!-- Size: ~220 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 先记录失败目标、实际命中数、二进制来源及复现条件；只保留脱敏证据。历史案例按提交定位，不预设当前仍有同一缺陷。
@@ -18,6 +18,8 @@ Related files: [testing.md §专项门禁] [build_system.md §构建顺序] [har
 - **找不到图示程序或发现多份**：定位 `applications/timem/build.rs` 的 `diagram_program`。确认正式构建中只有一个 `mermaid.worker-*.js`，不要靠手工删除受控块消除报错。
 - **Host 行为没测到**：`--bin timem` 不含 `server::tests`。用 `cargo test -p timem --lib --locked -- --list` 确认实际名称，再指定过滤器。
 - **产品浏览器场景无法启动**：区分二进制缺失、18987 端口冲突、浏览器不可用与断言失败；检查 `TIMEM_STREAM_TEST_BINARY` 是否仍指向另一份构建。
+- **macOS 贴底脱钩**：输入区变高会单独缩小视口，时间线高度不一定变。`stay-follow-scroll-acceptance.mjs` 在改完布局的同一任务内派发迟到的 `scroll`，先验收无新消息时的贴底，再验证用户上翻后的保位。只观察内容或只扣除内容增长都不够。
+- **飞书验收时序**：409 的冲突提示早于重新 GET 结束，切标签前等待加载完成；保存新探测的机器人时 `disabled` 可能只是 PUT 在途，按回执核对状态和重连操作（`external-access-acceptance.mjs`）。
 - **静态快照绿但 Markdown 不符**：静态展开默认不走指定 Markdown 分支。对照 `prompt_render_tests.rs` 的格式组合和产品首请求，不用索引名称的全文出现次数判断重复注入。
 
 Related: [build_system.md §构建顺序] [testing.md §Rust 定位] [testing.md §协议验收]
@@ -170,6 +172,7 @@ Related: [hardware_ops.md §作业治理] [hardware_ops.md §升级与诊断] [d
 
 ## §Agent 群邮：部分失败、共享正文和唤醒
 
+- 群邮测试里事件队列暂空不代表模型已收到请求。先核对被点名者的 Turn，再用 `wait_until_session_idle` 有界驱动 Host 事件至终态并检查各自的模型捕获，避免对共享锁内的空结果断言导致次生 `PoisonError`。
 - 验证群邮不能只看一张已读回执：Host 接受、收件方接手、全员确认是不同事实。混合可达/不可达收件人和发送结果未确认都必须单测，避免误导模型整组重发。
 - 共享正文的 `to` 可随接收封套变化，存储幂等应校验其他正文和名单一致；出件索引的 `peer` 可能是展示摘要，不是合法回信地址。测试覆盖团队首次发信（邮箱未建立）、补投、陌生回执和显式提及边界。
 
@@ -214,4 +217,4 @@ Related: [能力契约](../../docs/capability-system.md)
 - 修法：回退自己的改动只用两种方式——① 先 `git diff -- <file> > /tmp/x.patch` 备份，再 checkout，然后把队友的 hunk 从 patch 手工套回；② `git checkout -p` 逐 hunk 只回退自己的。发现误删立刻通知原作者，**先让他另存编辑器缓冲，再跑任何 cargo**。
 
 ---
-*Updated: 2026-12-25 | Reason: 补充 Windows Skill 旧格式夹具和 macOS Chrome 路径定位；新增共享工作树下文件级 checkout 抹掉队友未提交改动的根因与两种安全回退方式；新增测试改进程 cwd 后 guard 先存后切的隔离缺陷（单跑不复现、串行全跑才现）；新增飞书回复 Markdown 不渲染（网关固定 `--text`，`text` 类型不解析 Markdown，需 `--markdown`→`post`）；增补飞书冷启动状态缺计数的根因与回归；新增思维链开关被会话缓存 env 压过的根因与修法；增补群邮部分失败与补投回归；团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*
+*Updated: 2026-12-25 | Reason: 记录贴底、飞书和团队群邮的异步验收边界；补充 Windows Skill 旧格式夹具和 macOS Chrome 路径定位；新增共享工作树下文件级 checkout 抹掉队友未提交改动的根因与两种安全回退方式；新增测试改进程 cwd 后 guard 先存后切的隔离缺陷（单跑不复现、串行全跑才现）；新增飞书回复 Markdown 不渲染（网关固定 `--text`，`text` 类型不解析 Markdown，需 `--markdown`→`post`）；增补飞书冷启动状态缺计数的根因与回归；新增思维链开关被会话缓存 env 压过的根因与修法；增补群邮部分失败与补投回归；团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*

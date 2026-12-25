@@ -1604,6 +1604,8 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 ## 2026-12-21 Session Team 复审：`send_team` 无团队时的假成功、无收件人越界、裸 id 提及不唤醒
 
+- `send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned`：独立捕获两位收件人的模型请求，立即核对仅被点名者启动，再驱动 Host 到该 Turn 结束并核对正文和两侧索引。事件队列暂空不是完成信号。
+
 - 复审发现（`20e9f680`）：
   1. `send_team` 在 Session 不在团队 / 团队无其他成员时，Host 返回伪 id `mail_team_none_<ms>` 且以 `HostDecision::Accept` 回复；工具据此输出「Mail sent to the team (mail id …)」——模型被告知发送成功，实际没有任何投递、账本或通知。超长正文拒收路径同样返回 `sent` 口径的结果（既有行为，一并修正）。
   2. `handle_mailbox_send_topic` 在 `recipients` 为空且正文超长时继续执行，`sender_ledger_peer` 无条件索引 `recipients[0]` → panic（Host 线程崩溃）。该路径只有带 `to` 的测试，没有覆盖。
@@ -1761,7 +1763,7 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 - `python3 -B scripts/agent_api_gateway_test.py`: explicit parallel-wait negotiation, ordered submission, in-flight redelivery suppression, and correct reply correlation while another result is blocked. Receipt reaction tests cover bot identity, the 15 weighted emoji, authorized routing, redelivery, bounded async dispatch, skipped commands, and failure isolation. The real Host smoke with a mock CLI verifies that private, group-mention and managed paths react to the original message.
 
-- Browser acceptance `interfaces/web/tests/browser/external-access-acceptance.mjs`: the selected Agent opens General/Feishu configuration without sending a chat command. Covers explicit enable without the flag, local profile/application ID selection, stale save, and reconnect feedback. The real Host smoke also checks per-Agent isolation, saving/readback/disabling and managed gateway replies with a mock CLI. The manual `timem feishu` smoke preserves explicit sender allow-listing despite an inherited environment entry.
+- Browser acceptance `interfaces/web/tests/browser/external-access-acceptance.mjs`: the selected Agent opens General/Feishu configuration without sending a chat command. Covers explicit enable without the flag, local profile/application ID selection, stale save, and reconnect feedback. A conflict must finish the reload before tab navigation; saving a probed bot must show the returned saved-but-not-running status and an enabled reconnect action, not just an in-flight disabled button. The real Host smoke also checks per-Agent isolation, saving/readback/disabling and managed gateway replies with a mock CLI. The manual `timem feishu` smoke preserves explicit sender allow-listing despite an inherited environment entry.
 
 - `cargo test --locked -p timem --lib agent_api`: flag and authentication, request IDs, terminal outcome mapping.
 - `cargo test --locked -p timem_http_websocket`: route methods and request bounds.
