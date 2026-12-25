@@ -433,15 +433,22 @@ impl DefaultSkills {
         }
         if settings.builtin_off.is_none() {
             // The old MEM file stored only enabled choices. Its absence meant
-            // product defaults; an existing file that omitted a skill meant off.
+            // product defaults; an existing file that omitted a skill meant off
+            // for a skill that existed back then. A built-in introduced after
+            // such a file was saved has no row to omit, so it stays on (see
+            // `builtin::legacy_missing_means_off`).
             settings.builtin_off = Some(
                 builtin::URIS
                     .iter()
                     .filter(|uri| {
-                        let entry = builtin::entry(uri);
-                        !settings.choices.get(&entry.name).is_some_and(|c| {
-                            builtin::is_reference(&c.root, &c.path) && c.id == entry.id
-                        })
+                        builtin::legacy_missing_means_off(uri)
+                            && !settings
+                                .choices
+                                .get(&builtin::entry(uri).name)
+                                .is_some_and(|c| {
+                                    builtin::is_reference(&c.root, &c.path)
+                                        && c.id == builtin::entry(uri).id
+                                })
                     })
                     .map(|uri| (*uri).to_owned())
                     .collect(),

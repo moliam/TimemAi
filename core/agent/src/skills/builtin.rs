@@ -30,15 +30,26 @@ pub(crate) fn builtin_document(path: &str, diagram: bool, endpoint: bool) -> Opt
 }
 
 // A setting always pins the reviewed URI, never the path shown by an installer.
-/// True for a former URI of the timem-aboutme guide.
 /// The id a pre-rename release computed for this guide: it keyed the entry by
 /// the `self-modify` URI (and mapped `make-ep` onto it) before the rename.
 pub(super) fn former_aboutme_id() -> String {
     document::identity(ROOT, SELF_MODIFY_LEGACY, SELF_MODIFY_LEGACY, "builtin-v1")
 }
 
+/// True for a former URI of the timem-aboutme guide.
 pub(super) fn is_legacy_aboutme(path: &str) -> bool {
     path == SELF_MODIFY_LEGACY || path == MAKE_EP_LEGACY
+}
+
+/// A legacy allowlist (pre-system-settings format) only ever stored the
+/// built-ins a user had explicitly toggled. It cannot prove an opt-out for a
+/// built-in that was introduced late: the guide shipped as `self-modify`
+/// after releases that had `timem_diagram` alone, so a file saved then never
+/// carried its row. Missing from such a file means "never decided", not "off".
+/// Only a built-in that existed throughout legacy history keeps the old
+/// reading (missing = off).
+pub(super) fn legacy_missing_means_off(uri: &str) -> bool {
+    uri == DIAGRAM
 }
 
 pub(super) fn choice(uri: &str, id: String, enabled: bool) -> super::Choice {

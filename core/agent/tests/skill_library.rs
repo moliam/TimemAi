@@ -804,15 +804,24 @@ fn bundled_skills_follow_system_settings_and_ignore_legacy_agent_choices() {
     assert_eq!(original.enabled_count(&f.0).unwrap(), 2);
     let file = store.root().join("default_skills.json");
     assert!(!file.exists());
-    // A pre-upgrade empty system allowlist is an explicit system-level opt-out.
+    // A pre-upgrade empty system allowlist opted out of the built-ins that
+    // existed back then (timem_diagram). The guide was introduced after files
+    // like this were saved, so its absence is no opt-out: it stays on.
     fs::write(&file, r#"{"custom":[],"choices":{}}"#).unwrap();
-    assert_eq!(original.enabled_count(&f.0).unwrap(), 0);
-    assert_eq!(fresh.enabled_count(&f.0).unwrap(), 0);
-    assert!(defaults.toggle(&rows[0].id, true).unwrap());
-    assert!(!defaults.toggle(&rows[0].id, true).unwrap());
-    assert_eq!(original.enabled_count(&f.0).unwrap(), 1);
+    assert_eq!(enabled(&original, &f.0), ["timem-aboutme"]);
+    assert_eq!(enabled(&fresh, &f.0), ["timem-aboutme"]);
+    let diagram = rows.iter().find(|r| r.name == "timem_diagram").unwrap();
+    let aboutme = rows.iter().find(|r| r.name == "timem-aboutme").unwrap();
+    assert!(defaults.toggle(&diagram.id, true).unwrap());
+    assert!(!defaults.toggle(&diagram.id, true).unwrap());
+    assert_eq!(enabled(&original, &f.0), ["timem_diagram", "timem-aboutme"]);
+    // The new format is explicit: turning the guide off persists in builtin_off.
+    assert!(defaults.toggle(&aboutme.id, false).unwrap());
+    assert_eq!(enabled(&original, &f.0), ["timem_diagram"]);
+    assert!(defaults.toggle(&aboutme.id, true).unwrap());
+    assert_eq!(original.enabled_count(&f.0).unwrap(), 2);
     fresh.initialize().unwrap();
-    assert_eq!(fresh.enabled_count(&f.0).unwrap(), 1);
+    assert_eq!(enabled(&fresh, &f.0), ["timem_diagram", "timem-aboutme"]);
     assert_eq!(fs::read_to_string(&old_agent_file).unwrap(), legacy_text);
     let rev = defaults.catalog().unwrap().default_revision.unwrap();
     let report = store
@@ -826,7 +835,7 @@ fn bundled_skills_follow_system_settings_and_ignore_legacy_agent_choices() {
             .choices_added,
         0
     );
-    assert_eq!(fresh.enabled_count(&f.0).unwrap(), 1);
+    assert_eq!(fresh.enabled_count(&f.0).unwrap(), 2);
     fs::write(file, b"invalid").unwrap();
     assert_eq!(
         original.enabled_count(&f.0).unwrap_err(),
@@ -1048,6 +1057,68 @@ fn timem_aboutme_requires_host_support_and_system_enablement() {
 }
 
 #[test]
+fn a_legacy_allowlist_without_the_guide_keeps_it_on_and_never_rewrites_the_file() {
+    use agent_core::skills::SkillLocations;
+    let f = Fixture::new();
+    let store = SessionStore::new(f.0.join("mem"));
+    let locations = SkillLocations::from(None).with_builtin_skills();
+    let defaults = store.default_skills(locations.clone());
+    let lib = store.skill_library("legacy", locations.clone()).unwrap();
+    lib.initialize().unwrap();
+    let file = store.root().join("default_skills.json");
+    // A real pre-upgrade file: the user only ever added ordinary skills, so the
+    // allowlist carries no built-in row at all (the guide did not exist yet).
+    let legacy = r#"{"custom":[],"choices":{"codex-web-search":{"root":"/home/u/.claude/skills","path":"/home/u/.claude/skills/codex-web-search/SKILL.md","id":"91cb5d79c91e49dc5c50329e5ab4645a67f5d3beb85b4b231a0bf1f1cde3017d","enabled":true}}}"#;
+    fs::write(&file, legacy).unwrap();
+    assert_eq!(enabled(&lib, &f.0), ["timem-aboutme"]);
+    let fresh = store.skill_library("fresh", locations.clone()).unwrap();
+    fresh.initialize().unwrap();
+    assert_eq!(enabled(&fresh, &f.0), ["timem-aboutme"]);
+    // Reading never rewrites a legacy file; the first explicit system toggle
+    // converts it to the new format, and the guide is not listed as off.
+    assert_eq!(fs::read_to_string(&file).unwrap(), legacy);
+    let rows = defaults.catalog().unwrap().directories.remove(0).entries;
+    let diagram = rows.iter().find(|r| r.name == "timem_diagram").unwrap();
+    assert!(defaults.toggle(&diagram.id, true).unwrap());
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved["builtin_off"],
+        serde_json::json!([]),
+        "the guide never lands in builtin_off through migration"
+    );
+    assert_eq!(
+        saved["choices"]["codex-web-search"]["enabled"], true,
+        "ordinary skills survive the conversion"
+    );
+    assert_eq!(enabled(&lib, &f.0), ["timem_diagram", "timem-aboutme"]);
+}
+
+#[test]
+fn a_file_that_already_carries_builtin_off_is_never_rewritten_by_migration() {
+    use agent_core::skills::SkillLocations;
+    let f = Fixture::new();
+    let store = SessionStore::new(f.0.join("mem"));
+    let locations = SkillLocations::from(None).with_builtin_skills();
+    let lib = store.skill_library("explicit", locations.clone()).unwrap();
+    lib.initialize().unwrap();
+    let file = store.root().join("default_skills.json");
+    // New format with the guide explicitly off: an opt-out stays an opt-out
+    // and touches nothing else (the diagram keeps its default).
+    let explicit =
+        r#"{"custom":[],"choices":{},"builtin_off":["timem://skills/timem-aboutme/SKILL.md"]}"#;
+    fs::write(&file, explicit).unwrap();
+    assert_eq!(enabled(&lib, &f.0), ["timem_diagram"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), explicit);
+    // New format with only the diagram off: the guide is on, and stays out of the list.
+    let explicit =
+        r#"{"custom":[],"choices":{},"builtin_off":["timem://skills/timem_diagram/SKILL.md"]}"#;
+    fs::write(&file, explicit).unwrap();
+    assert_eq!(enabled(&lib, &f.0), ["timem-aboutme"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), explicit);
+}
+
+#[test]
 fn a_saved_selection_of_the_former_make_ep_uri_keeps_the_renamed_guide() {
     use agent_core::{skills::SkillLocations, AgentCore, CoreProfile};
     let f = Fixture::new();
@@ -1203,15 +1274,33 @@ fn a_saved_selection_under_the_former_self_modify_name_keeps_the_renamed_guide()
         .flat_map(|dir| dir.entries.iter())
         .find(|e| e.path == current)
         .unwrap();
-    assert!(
-        !guide.enabled,
-        "a stale id must not be upgraded into an enabled builtin: {:?}",
-        guide
-    );
+    // The stale row stays unreviewed and the file is not rewritten. The guide
+    // now follows the system default (on, since this legacy file never opted
+    // out); to prove the stale row did not itself turn it on, opt out in the
+    // explicit new format and keep the stale row: the guide must stay off.
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
         unreviewed,
         "reading never rewrites the saved setting"
+    );
+    let opted_out = serde_json::json!({
+        "custom": [],
+        "choices": { "self-modify": { "root": "timem://skills", "path": "timem://skills/self-modify/SKILL.md", "id": "0".repeat(former_id.len()), "enabled": true } },
+        "builtin_off": ["timem://skills/timem-aboutme/SKILL.md"],
+    });
+    fs::write(&file, opted_out.to_string()).unwrap();
+    let reopened = store.skill_library("former_name", locations()).unwrap();
+    let catalog = reopened.catalog(&f.0).unwrap();
+    let guide = catalog
+        .directories
+        .iter()
+        .flat_map(|dir| dir.entries.iter())
+        .find(|e| e.path == current)
+        .unwrap();
+    assert!(
+        !guide.enabled,
+        "a stale id must not be upgraded into an enabled builtin: {:?}",
+        guide
     );
 
     // Restore the reviewed pre-rename selection for the Core check below.
