@@ -623,6 +623,12 @@ fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
             "fixed guidance grew to {} bytes",
             prompt.len()
         );
+        for marker in ["unattended", "timer", "mailbox", "sending Agent"] {
+            assert!(
+                prompt.contains(marker),
+                "missing trigger guidance: {marker}"
+            );
+        }
         assert!(prompt.contains("charts and diagrams"));
         assert!(prompt.contains("`mermaid`"));
         assert!(prompt.contains("`resident_skills`"));

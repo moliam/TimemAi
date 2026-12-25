@@ -1773,7 +1773,7 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 ### Unattended tasks
 
-`scripts/update_static_prompt_snapshot.sh --check` checks the JSON and XML Guide for unattended tasks. Consider the trigger and who can respond before asking for input. For example, direct choices to the sending Agent via mailbox; do not assume a human is available for any task not directly requested by a user. These are examples, not fixed transport rules.
+`scripts/update_static_prompt_snapshot.sh --check` checks the JSON and XML Guide for unattended tasks. `fixed_prompt_guidance_fits_one_page_in_every_mode` checks that native and inline guidance keeps the routing example within the existing 4,096-byte budget. Consider the trigger and who can respond before asking for input. For example, direct choices to the sending Agent via mailbox; do not assume a human is available for any task not directly requested by a user. These are examples, not fixed transport rules.
 
 ### Cross-instance mailbox transport
 
