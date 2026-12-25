@@ -1597,6 +1597,7 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
   - `reserveStreamScrollGap` 贴底判定改为与「内容底边」距离 ≤1；layout-shrink 补偿钳到内容底边，避免与 scroll 处理器的空槽钳制同帧互相拉扯。
   - `ScrollMetrics` 增加可选 `clientHeight`，分类器以可滚动范围（`scrollHeight - clientHeight`）的缩小量判定夹取；三处几何记录同步带上视口高度。
 - 测试看护：`thread_follow_latest.test.ts`（观察者结构、期限、工作期持续武装、三处 clientHeight）、`scroll.test.ts`（视口变高夹取与混合夹取）、真实 Chrome `working-session-switch-scroll-acceptance.mjs`（切换+迟到历史+turn 结束）与 `stay-follow-scroll-acceptance.mjs`（零交互：稀疏流式块、视口变矮/变高、预览变短、串行工具折叠、最终答案），均已加入 `test:browser`。
+- 贴底验收超出 2px 时输出最近的视口写入、滚动事件和尺寸变化，按页面相对时间对照空槽与内容高度；仅测试页有界采样，不记录消息正文。
 - 验证：`pnpm --dir interfaces/web test`（1293）、`tsc --noEmit`、`pnpm build`、上述两个 Chrome 脚本各 3–4 次全绿，`omitted-turns`/`stop-ui`/`chat-library-turn-jump`/`team-mail` 验收无回归。
 
 ## 2026-12-21 Session Team 复审：`send_team` 无团队时的假成功、无收件人越界、裸 id 提及不唤醒

@@ -322,9 +322,12 @@ async function main() {
         } catch {}
         geometry = await viewportGeometry();
       }
-      if (geometry.distance > 2 && process.env.DEBUG_SCROLL) {
-        console.log("WRITES " + JSON.stringify(await browser.evaluate("window.__writes")).slice(0, 6000));
-        console.log("SCROLLS " + JSON.stringify(await browser.evaluate("window.__scrolls")).slice(0, 3000));
+      if (geometry.distance > 2) {
+        const trace = await browser.evaluate(`({
+          writes: window.__writes.slice(-10), scrolls: window.__scrolls.slice(-16),
+          layouts: window.__layouts.slice(-16),
+        })`);
+        console.log(`${label}: recent viewport changes ${JSON.stringify(trace)}`);
       }
       assert(geometry.distance <= 2, `${label}: the view must rest at the latest content (distance=${geometry.distance}, geometry=${JSON.stringify(geometry)})`);
       return geometry;
@@ -336,6 +339,22 @@ async function main() {
     await browser.evaluate(`(() => {
       const proto = Element.prototype;
       const d = Object.getOwnPropertyDescriptor(proto, "scrollTop");
+      const viewport = document.querySelector(".aui-thread-viewport");
+      const gap = viewport.querySelector(".chat-scroll-shrink-gap");
+      const sample = () => ({
+        ms: Math.round(performance.now()), top: Math.round(viewport.scrollTop),
+        h: viewport.scrollHeight, c: viewport.clientHeight, gap: gap?.style.height,
+      });
+      const record = (list, entry) => {
+        if (list.length >= 400) list.splice(0, 200);
+        list.push(entry);
+      };
+      window.__layouts = [];
+      const sizes = new ResizeObserver(() => record(window.__layouts, sample()));
+      sizes.observe(viewport);
+      if (gap) sizes.observe(gap);
+      const pane = viewport.querySelector('[data-session-timeline-active="true"]');
+      if (pane) sizes.observe(pane);
       window.__writes = [];
       Object.defineProperty(proto, "scrollTop", {
         configurable: true,
@@ -344,8 +363,7 @@ async function main() {
           if (this.classList && this.classList.contains("aui-thread-viewport")) {
             const stack = (new Error().stack || "").split("\\n").slice(2, 7)
               .map((s) => s.trim().replace(/^at /, "").slice(0, 90)).join(" <- ");
-            window.__writes.push({ before: Math.round(d.get.call(this)), v: Math.round(v), h: this.scrollHeight, c: this.clientHeight, stack });
-            if (window.__writes.length > 400) window.__writes.splice(0, 200);
+            record(window.__writes, { ...sample(), v: Math.round(v), stack });
           }
           return d.set.call(this, v);
         },
@@ -354,7 +372,7 @@ async function main() {
       document.addEventListener("scroll", (e) => {
         const t = e.target;
         if (t.classList && t.classList.contains("aui-thread-viewport"))
-          window.__scrolls.push({ top: Math.round(t.scrollTop), h: t.scrollHeight, c: t.clientHeight });
+          record(window.__scrolls, sample());
       }, true);
     })()`);
     await browser.evaluate(`window.__writes.length = 0; window.__scrolls.length = 0;`);
