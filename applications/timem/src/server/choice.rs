@@ -97,7 +97,12 @@ pub(super) fn confirm(
 ) -> Result<(), String> {
     let mut choices = state.choices.lock().map_err(|_| "choice_store_poisoned")?;
     let card = choices.confirm(session_id, id, selection, clock_ms())?;
+    // ChoiceConfirm already owns the session command lane. Claim the pick before
+    // releasing the store, but never hold the store across worker admission.
+    let delivery = choices.take(id).ok_or("choice_delivery_missing")?;
     publish_semantic(state, WireEvent::ChoiceUpdated { choice: card });
+    drop(choices);
+    dispatch(state, delivery);
     Ok(())
 }
 
@@ -183,36 +188,32 @@ pub(super) fn tick(state: &AppState) {
         else {
             continue;
         };
-        let result = deliver(state, &delivery);
-        let retry = match &result {
-            // The Turn is busy with another input; keep the card resolved and
-            // retry on a later tick.
-            Ok(false) => true,
-            Ok(true) => false,
-            Err(error) => {
-                publish_semantic(
-                    state,
-                    WireEvent::HostError {
-                        message: format!("choice_delivery_failed:{error}"),
-                    },
-                );
-                let card = state
-                    .choices
-                    .lock()
-                    .ok()
-                    .and_then(|mut choices| choices.fail_delivery(&delivery.card.id));
-                if let Some(card) = card {
-                    publish_semantic(state, WireEvent::ChoiceUpdated { choice: card });
-                }
-                false
-            }
-        };
-        if retry {
+        dispatch(state, delivery);
+    }
+}
+
+fn dispatch(state: &AppState, delivery: ChoiceDelivery) {
+    match deliver(state, &delivery) {
+        Ok(accepted) => {
             if let Ok(mut choices) = state.choices.lock() {
-                choices.settled(delivery, true);
+                choices.settled(delivery, !accepted);
             }
-        } else if let Ok(mut choices) = state.choices.lock() {
-            choices.settled(delivery, false);
+        }
+        Err(error) => {
+            publish_semantic(
+                state,
+                WireEvent::HostError {
+                    message: format!("choice_delivery_failed:{error}"),
+                },
+            );
+            let card = state
+                .choices
+                .lock()
+                .ok()
+                .and_then(|mut choices| choices.fail_delivery(&delivery.card.id));
+            if let Some(card) = card {
+                publish_semantic(state, WireEvent::ChoiceUpdated { choice: card });
+            }
         }
     }
 }
@@ -222,7 +223,6 @@ fn deliver(state: &AppState, delivery: &ChoiceDelivery) -> Result<bool, String> 
         card,
         text,
         system_input,
-        next_turn,
     } = delivery;
     let session_id = &card.session_id;
     let active = {
@@ -231,6 +231,15 @@ fn deliver(state: &AppState, delivery: &ChoiceDelivery) -> Result<bool, String> 
             .lock()
             .map_err(|_| "session_store_poisoned")?;
         let session = sessions.get(session_id).ok_or("session_not_found")?;
+        // A stopped Turn can revoke a claim between take() and this session lock.
+        if !state
+            .choices
+            .lock()
+            .map_err(|_| "choice_store_poisoned")?
+            .is_in_flight(&card.id)
+        {
+            return Ok(true);
+        }
         current_turn_id(session).map(str::to_owned)
     };
     let command_id = format!("choice:{}:{}", card.turn_id, card.id);
@@ -238,7 +247,7 @@ fn deliver(state: &AppState, delivery: &ChoiceDelivery) -> Result<bool, String> 
         return Ok(true);
     }
     let turn = match active {
-        Some(active) if !next_turn && active == card.turn_id => try_append_scoped_turn_supplement(
+        Some(active) if active == card.turn_id => try_append_scoped_turn_supplement(
             state,
             session_id,
             text.clone(),

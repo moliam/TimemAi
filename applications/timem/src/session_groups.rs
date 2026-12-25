@@ -7,12 +7,110 @@ use std::path::{Path, PathBuf};
 pub const MAX_SESSION_GROUPS: usize = 64;
 pub const MAX_SESSION_GROUP_NAME_CHARS: usize = 80;
 const MAX_SESSION_GROUP_ID_BYTES: usize = 160;
+/// Bound on `session_groups.json` applied on both load and save, so every
+/// file this binary writes is one it can read back. 64 teams at the 8 KiB
+/// prompt bound already exceed it; the save rejects with
+/// `session_group_store_too_large` instead of writing an unloadable file.
 const MAX_SESSION_GROUP_FILE_BYTES: u64 = 512 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// A team. On disk (`session_groups.json`) the record carries the team-wide
+/// prompt; on the wire it never does: snapshots and `session_groups_updated`
+/// list every team, so serialising the prompt here would hand every team's
+/// text to every client and every replay. The prompt is read and written only
+/// through the dedicated `session_group_system_prompt_*` commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionGroup {
     pub id: String,
     pub name: String,
+    /// Team-wide system prompt: a separate section of every member's system
+    /// prompt on each model request. Absent in stores written before the
+    /// field existed; validated on load so a corrupt value cannot reach a
+    /// prompt. Blank means "no team prompt".
+    pub system_prompt: String,
+}
+
+/// Wire shape of a team: identity only, plus whether a team prompt exists so
+/// the UI can mark it without reading it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionGroupSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub has_system_prompt: bool,
+}
+
+impl From<SessionGroup> for SessionGroupSummary {
+    fn from(group: SessionGroup) -> Self {
+        Self::from(&group)
+    }
+}
+
+impl From<&SessionGroup> for SessionGroupSummary {
+    fn from(group: &SessionGroup) -> Self {
+        Self {
+            id: group.id.clone(),
+            name: group.name.clone(),
+            has_system_prompt: !group.system_prompt.is_empty(),
+        }
+    }
+}
+
+/// The on-disk record: the full team including its prompt. Separate from the
+/// wire shape so persisting never depends on the narrow projection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct StoredSessionGroup {
+    id: String,
+    name: String,
+    /// Absent in stores written before team prompts existed, and omitted
+    /// while empty so a team without a prompt round-trips byte-for-byte and
+    /// an older binary still understands the file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    system_prompt: String,
+}
+
+impl From<SessionGroup> for StoredSessionGroup {
+    fn from(group: SessionGroup) -> Self {
+        Self {
+            id: group.id,
+            name: group.name,
+            system_prompt: group.system_prompt,
+        }
+    }
+}
+
+impl From<StoredSessionGroup> for SessionGroup {
+    fn from(stored: StoredSessionGroup) -> Self {
+        Self {
+            id: stored.id,
+            name: stored.name,
+            system_prompt: stored.system_prompt,
+        }
+    }
+}
+
+impl Serialize for SessionGroup {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SessionGroupSummary::from(self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionGroup {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Accepts both the wire shape (a client sending a group) and the
+        // stored record. A prompt arriving from a client is ignored: only the
+        // dedicated command may change it.
+        #[derive(Deserialize)]
+        struct Wire {
+            id: String,
+            name: String,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            id: wire.id,
+            name: wire.name,
+            system_prompt: String::new(),
+        })
+    }
 }
 
 pub fn session_groups_path(memory_dir: &Path) -> PathBuf {
@@ -59,8 +157,22 @@ pub fn validate_session_groups(groups: &[SessionGroup]) -> Result<(), String> {
         if !names.insert(group.name.to_lowercase()) {
             return Err("session_group_name_duplicate".into());
         }
+        agent_core::validate_user_system_prompt(&group.system_prompt)
+            .map_err(|_| "session_group_system_prompt_invalid".to_string())?;
     }
     Ok(())
+}
+
+/// Normalised team prompt for storage: blank-only text is stored as empty
+/// (= no team prompt). Rejects text the Core would refuse to place in a
+/// prompt instead of silently truncating it.
+pub fn normalize_session_group_system_prompt(text: &str) -> Result<String, String> {
+    agent_core::validate_user_system_prompt(text).map_err(str::to_string)?;
+    Ok(if text.trim().is_empty() {
+        String::new()
+    } else {
+        text.to_string()
+    })
 }
 
 pub fn load_session_groups(memory_dir: &Path) -> Result<Vec<SessionGroup>, String> {
@@ -74,8 +186,11 @@ pub fn load_session_groups(memory_dir: &Path) -> Result<Vec<SessionGroup>, Strin
         return Err("session_group_store_invalid".into());
     }
     let bytes = fs::read(path).map_err(|_| "session_group_store_read_failed".to_string())?;
-    let groups = serde_json::from_slice::<Vec<SessionGroup>>(&bytes)
-        .map_err(|_| "session_group_store_parse_failed".to_string())?;
+    let groups = serde_json::from_slice::<Vec<StoredSessionGroup>>(&bytes)
+        .map_err(|_| "session_group_store_parse_failed".to_string())?
+        .into_iter()
+        .map(SessionGroup::from)
+        .collect::<Vec<_>>();
     validate_session_groups(&groups)?;
     Ok(groups)
 }
@@ -85,9 +200,21 @@ pub fn save_session_groups(memory_dir: &Path, groups: &[SessionGroup]) -> Result
     let path = session_groups_path(memory_dir);
     let guard = MemGuard::for_memory_domain(memory_dir, "session-groups");
     guard.with_write(|| {
-        let mut payload = serde_json::to_vec_pretty(groups)
+        let stored = groups
+            .iter()
+            .cloned()
+            .map(StoredSessionGroup::from)
+            .collect::<Vec<_>>();
+        let mut payload = serde_json::to_vec_pretty(&stored)
             .map_err(|_| "session_group_store_serialize_failed".to_string())?;
         payload.push(b'\n');
+        // The loader refuses a file above the same bound, so a payload that
+        // would cross it is rejected here, before the write: saving it would
+        // succeed and the next start would lose every team. The old file
+        // stays in place.
+        if payload.len() as u64 > MAX_SESSION_GROUP_FILE_BYTES {
+            return Err("session_group_store_too_large".to_string());
+        }
         agent_core::atomic_write_file(&path, &payload)
             .map_err(|_| "session_group_store_write_failed".to_string())
     })?

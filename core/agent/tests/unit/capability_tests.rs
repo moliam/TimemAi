@@ -1542,6 +1542,26 @@ fn native_schema_generation_synthesizes_required_any_without_decoration() {
 }
 
 #[test]
+fn mailbox_native_examples_pass_runtime_input_validation() {
+    let registry = CapabilityRegistry::builtin();
+    let mailbox = registry
+        .native_tool_definitions()
+        .into_iter()
+        .find(|tool| tool.name == "mailbox")
+        .unwrap();
+    let (_, examples) = mailbox
+        .description
+        .split_once("Valid argument examples:\n")
+        .unwrap();
+    assert!(!examples.trim().is_empty());
+    for line in examples.lines() {
+        let args: Value = serde_json::from_str(line).unwrap();
+        assert!(args.is_object());
+        registry.validate_action_input("mailbox", &args).unwrap();
+    }
+}
+
+#[test]
 fn builtin_native_schemas_preserve_runtime_constraints_and_argument_examples() {
     let tools =
         CapabilityRegistry::builtin_for_host(CapabilityHostProfile::with_local_command_execution())

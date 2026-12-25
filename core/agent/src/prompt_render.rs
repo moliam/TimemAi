@@ -312,8 +312,6 @@ pub(crate) fn render_static_prompt_for_mode(
         assistant_heading,
         tool_call_mode,
         InterfacePreferences::default(),
-        "",
-        crate::ExternalReplyGuidance::default(),
     )
 }
 
@@ -324,8 +322,6 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     assistant_heading: &str,
     tool_call_mode: ToolCallMode,
     interface_preferences: InterfacePreferences,
-    user_system_prompt: &str,
-    external_reply_guidance: crate::ExternalReplyGuidance,
 ) -> String {
     // 1. Fill {{RESPONSE_PROTOCOL_SECTION}} from protocol suite
     let protocol_section = if tool_call_mode == ToolCallMode::Native {
@@ -419,38 +415,21 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
         &with_caps,
         protocol_suite.response_schema_summary(),
     );
-    // The everyday completion trailer is constant, so it belongs to the
-    // cacheable static prefix. Keeping it out of the dynamic tail makes each
-    // request a strict extension of the previous one, which is what
-    // prompt-prefix caches require; compression and reasoning-upgrade
-    // trailers stay request-local because they intentionally replace the
-    // prompt.
+    // Custom sections (user, team and runtime guidance) are NOT part of the
+    // static prompt: they are rendered as the first resident slots by
+    // `ResidentDeltas::append`, right after the base system prompt.
+    // The everyday completion trailer closes the static prompt. It is
+    // constant, so it belongs to the cacheable static prefix (each request is
+    // a strict extension of the previous one, which is what prompt-prefix
+    // caches require), and it must stay the LAST sentence: the cache planner
+    // recognises it only as a suffix of the whole prompt, and the model should
+    // read every custom section (runtime guidance, Agent prompt, team prompt)
+    // before the closing instruction. Compression and reasoning-upgrade
+    // trailers stay request-local because they intentionally replace it.
     let static_prompt = if tool_call_mode == ToolCallMode::Native {
         format!("{static_prompt}\n\n{NATIVE_RESPONSE_TRAILER}")
     } else {
         static_prompt
-    };
-
-    // Runtime guidance is a Core constant and stays a separate section so it is
-    // never merged with, edited through, or confused for user text.
-    let static_prompt = if external_reply_guidance.any() {
-        let mut guidance = crate::EXTERNAL_REPLY_GUIDANCE.to_string();
-        if external_reply_guidance.feishu {
-            guidance.push(' ');
-            guidance.push_str(crate::EXTERNAL_REPLY_FEISHU_GUIDANCE);
-        }
-        format!(
-            "{static_prompt}\n\n{}\n\n{guidance}",
-            crate::EXTERNAL_REPLY_GUIDANCE_HEADING
-        )
-    } else {
-        static_prompt
-    };
-    // This is literal user text, not another input to template substitution.
-    let static_prompt = if user_system_prompt.is_empty() {
-        static_prompt
-    } else {
-        format!("{static_prompt}\n\n## User-defined system prompt\n\n{user_system_prompt}")
     };
     protocol_suite
         .prompt_boundaries()
@@ -475,6 +454,13 @@ pub(crate) fn render_prompt_with_rendered_static(
 /// native exchange ordering and cache planning, never compression handles.
 #[derive(Debug, Default)]
 pub(crate) struct ResidentDeltas {
+    /// This Agent's own system prompt, heading included (`USER_SYSTEM_PROMPT_HEADING`).
+    pub user_system_prompt: Option<String>,
+    /// The team-wide system prompt, heading included (`TEAM_SYSTEM_PROMPT_HEADING`).
+    pub team_system_prompt: Option<String>,
+    /// Host-selected runtime guidance, heading included
+    /// (`EXTERNAL_REPLY_GUIDANCE_HEADING`); never user text.
+    pub runtime_guidance: Option<String>,
     pub work_instructions: Option<String>,
     pub session_skills: Option<String>,
     pub work_file: Option<String>,
@@ -519,7 +505,10 @@ pub(crate) const RESIDENT_PREFIX: &str = "resident_";
 /// them. Mirrors the append order of `ResidentDeltas::append` followed by
 /// `CheckpointResidents::append`, so a slot is measured exactly where the
 /// prompt carries it.
-pub(crate) const RESIDENT_SLOTS: [&str; 9] = [
+pub(crate) const RESIDENT_SLOTS: [&str; 12] = [
+    "resident_user_prompt",
+    "resident_team_prompt",
+    "resident_runtime_guidance",
     "resident_work",
     "resident_skills",
     "resident_work_file",
@@ -614,6 +603,21 @@ impl PromptComposition {
             CharCounts::of(&out)
         };
         let resident_slots = [
+            residents
+                .user_system_prompt
+                .as_deref()
+                .map(|t| slot("resident_user_prompt", t))
+                .unwrap_or_default(),
+            residents
+                .team_system_prompt
+                .as_deref()
+                .map(|t| slot("resident_team_prompt", t))
+                .unwrap_or_default(),
+            residents
+                .runtime_guidance
+                .as_deref()
+                .map(|t| slot("resident_runtime_guidance", t))
+                .unwrap_or_default(),
             residents
                 .work_instructions
                 .as_deref()
@@ -725,7 +729,15 @@ impl ResidentDeltas {
     fn append(&self, out: &mut String, boundaries: &PromptBoundarySpec, can_read: bool) {
         // Stable order: keep the most frequently updated work file last. Unlike
         // PromptDelta, slots have no time, history sequence, or shrinkable slices.
+        // The additional system prompts open the Resident area, each present
+        // only when its source has content, independent of one another.
         for (id, text) in [
+            ("resident_user_prompt", self.user_system_prompt.as_deref()),
+            ("resident_team_prompt", self.team_system_prompt.as_deref()),
+            (
+                "resident_runtime_guidance",
+                self.runtime_guidance.as_deref(),
+            ),
             ("resident_work", self.work_instructions.as_deref()),
             (
                 "resident_skills",

@@ -8000,10 +8000,12 @@ fn session_group_validation_rejects_case_insensitive_duplicate_names() {
         SessionGroup {
             id: "group-a".to_string(),
             name: "Work".to_string(),
+            system_prompt: String::new(),
         },
         SessionGroup {
             id: "group-b".to_string(),
             name: "work".to_string(),
+            system_prompt: String::new(),
         },
     ];
     assert_eq!(
@@ -8079,7 +8081,15 @@ fn session_groups_create_session_in_group_persist_and_reject_delete_while_nonemp
     )
     .unwrap_err();
     assert_eq!(error, "session_group_not_empty");
-    assert_eq!(current_mem_state(&state).unwrap().session_groups, groups);
+    // The event carried identities only; the MEM state still holds the teams.
+    let summaries: Vec<crate::session_groups::SessionGroupSummary> = current_mem_state(&state)
+        .unwrap()
+        .session_groups
+        .iter()
+        .cloned()
+        .map(Into::into)
+        .collect();
+    assert_eq!(summaries, groups);
     assert!(state.sessions.lock().unwrap().contains_key(&session_id));
     assert_eq!(
         current_session_store(&state)
@@ -8156,9 +8166,11 @@ fn session_group_reorder_updates_and_persists_exact_existing_groups() {
     )
     .unwrap();
 
+    let reordered_summaries: Vec<crate::session_groups::SessionGroupSummary> =
+        reordered.iter().cloned().map(Into::into).collect();
     assert!(matches!(
         event,
-        Some(WireEvent::SessionGroupsUpdated { groups }) if groups == reordered
+        Some(WireEvent::SessionGroupsUpdated { groups }) if groups == reordered_summaries
     ));
     assert_eq!(current_mem_state(&state).unwrap().session_groups, reordered);
     let persisted = load_session_groups(&state.mem.lock().unwrap().layout.memory_dir()).unwrap();
@@ -8175,6 +8187,7 @@ fn session_group_reorder_rejects_changed_membership() {
             groups: vec![SessionGroup {
                 id: "unknown".to_string(),
                 name: "Unknown".to_string(),
+                system_prompt: String::new(),
             }],
         },
     )
@@ -15968,6 +15981,37 @@ fn blocking_action_progress_reaches_web_event_stream_before_command_finishes() {
 }
 
 #[test]
+fn live_event_window_rolls_without_losing_diagrams_or_reusing_timeline_slots() {
+    let state = routing_test_state();
+    start_web_turn(&state, "session_a", "stream").unwrap();
+    let published = append_active_turn_event(
+        &state,
+        "session_a",
+        "core_topic",
+        json!({"topic":{"name":diagram::PUBLISHED}}),
+    )
+    .unwrap();
+    let mut last = published.timeline_seq;
+    for i in 0..LIVE_TURN_EVENT_LIMIT + 64 {
+        let row = append_active_turn_event(
+            &state,
+            "session_a",
+            "core_topic",
+            json!({"topic":{"name":CORE_TOPIC_ACTION},"payload":{"event":"output","sequence":i}}),
+        )
+        .unwrap();
+        assert!(row.timeline_seq > last);
+        last = row.timeline_seq;
+    }
+    let sessions = state.sessions.lock().unwrap();
+    let turn = sessions["session_a"].turns.last().unwrap();
+    assert_eq!(turn.events.len(), LIVE_TURN_EVENT_LIMIT);
+    assert_eq!(turn.events[0].event_id, published.event_id);
+    assert_eq!(turn.events[1].payload["payload"]["sequence"], 65);
+    assert_eq!(turn.events.last().unwrap().timeline_seq, Some(last));
+}
+
+#[test]
 fn active_turn_event_windows_are_bounded_and_session_isolated() {
     const SESSION_COUNT: usize = 5;
     const EVENTS_PER_SESSION: usize = 575;
@@ -16546,7 +16590,66 @@ fn register_toolgen_publish_worker(state: &AppState) -> String {
 }
 
 #[test]
-fn choice_final_confirmation_waits_for_origin_and_starts_one_new_turn() {
+fn choice_accepted_stop_closes_card_before_worker_finishes() {
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "choice-cancel");
+    start_web_turn_with_command_id(&state, &session_id, "ask", Some("ask-id")).unwrap();
+    let (context, worker) = primary_worker_scope(&state, &session_id).unwrap();
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        &context,
+        &worker,
+        CoreSessionWorkerEvent::TurnStarted {
+            command_id: Some("ask-id".into()),
+        },
+    );
+    let event = agent_core::host::choice_topic_event(
+        &session_id,
+        "stop-pick",
+        "继续吗？",
+        &["继续".into(), "停止".into()],
+        -1,
+        "final",
+    )
+    .with_worker_scope(&context, &worker);
+    choice::post_topic(&state, &session_id, &context, &worker, event);
+    assert_eq!(
+        choice::snapshot(&state)[0].state,
+        timem_session::choice::ChoiceState::Pending
+    );
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TurnCancel {
+            session_id: session_id.clone(),
+            target_command_id: Some("ask-id".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        choice::snapshot(&state)[0].state,
+        timem_session::choice::ChoiceState::Cancelled
+    );
+    let late = || {
+        choice::confirm(
+            &state,
+            &session_id,
+            "stop-pick",
+            timem_session::choice::ChoiceSelection {
+                option_index: Some(0),
+                custom_text: None,
+            },
+        )
+    };
+    assert_eq!(late().unwrap_err(), "choice_already_resolved");
+    choice::clear(&state);
+    assert_eq!(late().unwrap_err(), "choice_not_found");
+    assert!(choice::snapshot(&state).is_empty());
+}
+
+#[test]
+fn choice_final_confirmation_after_origin_closes_starts_one_new_turn() {
     let state = routing_test_state();
     let session_id = register_real_worker(&state, "choice-final");
     let origin = start_web_turn(&state, &session_id, "ask a question").unwrap();
@@ -16575,19 +16678,17 @@ fn choice_final_confirmation_waits_for_origin_and_starts_one_new_turn() {
         )
     };
     let command_id = format!("choice:{}:final-pick", origin.turn_id);
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        &context_id,
+        &worker_id,
+        CoreSessionWorkerEvent::TurnFinished {
+            outcome: turn_finished_outcome("done", true),
+        },
+    );
     confirm().unwrap();
-    choice::tick(&state);
-    assert!(turn_for_command_id(&state, &session_id, &command_id)
-        .unwrap()
-        .is_none());
     assert_eq!(confirm().unwrap_err(), "choice_already_resolved");
-    {
-        let mut sessions = state.sessions.lock().unwrap();
-        let session = sessions.get_mut(&session_id).unwrap();
-        session.turns.last_mut().unwrap().state = "completed".to_string();
-        session.state = "ready".to_string();
-        session.active_turn_id = None;
-    }
     choice::tick(&state);
     choice::tick(&state);
     let turn = turn_for_command_id(&state, &session_id, &command_id)
@@ -16599,6 +16700,49 @@ fn choice_final_confirmation_waits_for_origin_and_starts_one_new_turn() {
         turn.user_entries[0].text,
         "继续吗？\n用户选择了第 1 项：继续"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn choice_final_confirmation_immediately_supplements_open_origin_once() {
+    let state = routing_test_state();
+    let session_id = register_blocking_progress_worker(&state);
+    let origin = submit_turn(&state, &session_id, "run blocking command".to_string()).unwrap();
+    let (context_id, worker_id) = primary_worker_scope(&state, &session_id).unwrap();
+    let event = agent_core::host::choice_topic_event(
+        &session_id,
+        "pick-now",
+        "继续吗？",
+        &["继续".into(), "停止".into()],
+        -1,
+        "final",
+    )
+    .with_worker_scope(&context_id, &worker_id);
+    choice::post_topic(&state, &session_id, &context_id, &worker_id, event);
+    let confirm = || {
+        handle_command(&state, 0, serde_json::from_value(json!({
+        "type":"choice_confirm", "session_id":session_id,"choice_id":"pick-now", "option_index":0
+    })).unwrap())
+    };
+    confirm().unwrap();
+    // No scheduler tick or Turn completion between confirmation and admission.
+    let command_id = format!("choice:{}:pick-now", origin.turn_id);
+    let recorded = || {
+        turn_for_command_id(&state, &session_id, &command_id)
+            .unwrap()
+            .expect("confirmed pick must immediately reach the open Turn")
+    };
+    let turn = recorded();
+    assert_eq!(turn.turn_id, origin.turn_id);
+    assert_eq!(turn.user_entries[1].kind, "supplement");
+    assert_eq!(
+        turn.user_entries[1].text,
+        "继续吗？\n用户选择了第 1 项：继续"
+    );
+    assert_eq!(confirm().unwrap_err(), "choice_already_resolved");
+    choice::tick(&state);
+    assert_eq!(recorded().user_entries.len(), 2);
+    assert!(state.choices.lock().unwrap().deliveries().is_empty());
 }
 
 #[cfg(unix)]
@@ -25719,9 +25863,10 @@ fn session_system_prompt_is_private_persisted_and_applied_only_to_its_worker() {
     send(&session_id);
     let prompts = captures.lock().unwrap();
     assert_eq!(prompts.len(), 3);
+    // The Agent's own prompt is a resident delta, not part of the static prompt.
     let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompts[0]);
-    assert!(system.ends_with(text));
-    assert!(!dynamic.contains(text));
+    assert!(!system.contains(text));
+    assert!(dynamic.contains(&format!("## user's additional system prompt\n\n{text}")));
     assert!(prompts[1..].iter().all(|prompt| !prompt.contains(text)));
     assert!(store
         .load_session(&session_id)
@@ -26468,6 +26613,32 @@ fn mailbox_terminal_notices_surface_once() {
         assert!(notice.contains("m1"), "{notice}");
     }
     assert!(mailbox_terminal_notice(&sent("timeout", true)).is_none());
+}
+
+#[test]
+fn mailbox_group_terminal_notice_names_recipients_not_the_ledger_label() {
+    // Group mail is stored as `first+N`; a notice must not present that label
+    // as one recipient's address.
+    let mut group = mailbox_test_entry("m2", "out", "id_b+1", "sent");
+    group.recipients = vec!["id_a".to_string(), "id_b".to_string()];
+    // `read` for a group deliberately says "at least one recipient", so only
+    // the states that name recipients are checked for the full list. Every
+    // state must still keep the ledger label out of the text.
+    for state in ["read", "timeout", "discarded", "failed"] {
+        group.state = state.to_string();
+        group.notified = false;
+        let notice = mailbox_terminal_notice(&group).expect(state);
+        assert!(!notice.contains("id_b+1"), "{state}: {notice}");
+        if state != "read" {
+            assert!(notice.contains("id_a, id_b"), "{state}: {notice}");
+        }
+    }
+    // A direct mail has no recipients list and keeps naming its one peer.
+    let mut direct = mailbox_test_entry("m3", "out", "id_b", "timeout");
+    direct.notified = false;
+    assert!(mailbox_terminal_notice(&direct)
+        .unwrap()
+        .contains("未被 id_b 读取"));
 }
 
 #[test]
@@ -33407,5 +33578,392 @@ fn fixed_settings_reject_invalid_future_conflicting_and_failed_backup() {
         "settings_backup_failed"
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), "{}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_system"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let alice_prompts = Arc::new(Mutex::new(Vec::new()));
+    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
+    let outsider_prompts = Arc::new(Mutex::new(Vec::new()));
+    let alice = register_direct_resume_capture_worker(&state, Arc::clone(&alice_prompts));
+    let bob = register_direct_resume_capture_worker(&state, Arc::clone(&bob_prompts));
+    let outsider = register_direct_resume_capture_worker(&state, Arc::clone(&outsider_prompts));
+    let create = |name: &str| {
+        let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupCreate { name: name.into() },
+        )
+        .unwrap() else {
+            panic!("expected groups");
+        };
+        groups[groups.len() - 1].id.clone()
+    };
+    let team = create("Timem dev");
+    let other_team = create("Reviewers");
+    // The dialog only opens from a member; every command names that member.
+    // `get`/`update` speak for Alice; `as_member(&sid)` speaks for any member.
+    let as_member = |requester: &str| {
+        let get = {
+            let requester = requester.to_string();
+            move |group_id: &str| ClientCommand::SessionGroupSystemPromptGet {
+                session_id: requester.clone(),
+                group_id: group_id.into(),
+            }
+        };
+        let update = {
+            let requester = requester.to_string();
+            move |group_id: &str, text: &str, previous: &str| {
+                ClientCommand::SessionGroupSystemPromptUpdate {
+                    session_id: requester.clone(),
+                    group_id: group_id.into(),
+                    text: text.into(),
+                    previous: previous.into(),
+                }
+            }
+        };
+        (get, update)
+    };
+    let get = |group_id: &str| as_member(&alice).0(group_id);
+    let update =
+        |group_id: &str, text: &str, previous: &str| as_member(&alice).1(group_id, text, previous);
+    let call = |id: &str, cmd| handle_command_with_id(&state, TEST_PORT, Some(id), cmd);
+    let move_to = |sid: &str, group_id: Option<&str>| {
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupMove {
+                session_id: sid.into(),
+                group_id: group_id.map(str::to_string),
+            },
+        )
+        .unwrap()
+    };
+
+    // Private (never logged/replayed) and request/response (never broadcast).
+    assert!(get(&team).result_is_sensitive() && get(&team).result_is_direct());
+    assert!(
+        update(&team, "x", "").result_is_sensitive() && update(&team, "x", "").result_is_direct()
+    );
+
+    // Members join before the prompt exists; the empty read is the baseline.
+    move_to(&alice, Some(&team));
+    move_to(&bob, Some(&team));
+    assert!(
+        matches!(call("read-empty", get(&team)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult {
+        group_id, request_id, text,
+    }) if group_id == team && request_id == "read-empty" && text.is_empty())
+    );
+
+    let text = "Team rule {{CURRENT_PROTOCOL_LANG}}: answer in the team's language.";
+    let mut events = state.events.subscribe();
+    assert!(
+        matches!(call("save-team", update(&team, text, "")).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult {
+        group_id, request_id, text: saved,
+    }) if group_id == team && request_id == "save-team" && saved == text)
+    );
+    // The only broadcast is the groups list, and it carries identities plus
+    // the "has a prompt" flag, never the prompt. The snapshot is the same.
+    // The semantic envelope carries the list; only the requester's direct
+    // result may hold the text.
+    let WireEvent::SemanticEvent { event, .. } = events.try_recv().unwrap() else {
+        panic!("expected the groups list after a prompt update");
+    };
+    let WireEvent::SessionGroupsUpdated { groups } = *event else {
+        panic!("expected the groups list after a prompt update");
+    };
+    let wire = serde_json::to_string(&WireEvent::SessionGroupsUpdated { groups }).unwrap();
+    assert!(
+        !wire.contains("Team rule"),
+        "team prompt leaked into the list: {wire}"
+    );
+    assert!(wire.contains("\"has_system_prompt\":true"), "{wire}");
+    assert!(events.try_recv().is_err());
+    let snapshot = serde_json::to_string(&snapshot_for(&state, TEST_PORT).session_groups).unwrap();
+    assert!(
+        !snapshot.contains("Team rule"),
+        "team prompt leaked into the snapshot: {snapshot}"
+    );
+    assert!(
+        !serde_json::to_string(&state.sessions.lock().unwrap()[&alice])
+            .unwrap()
+            .contains("Team rule")
+    );
+
+    // Optimistic concurrency, unknown team, Core validation (boundary marker,
+    // size). Blank text is the way to clear; it is stored as empty.
+    assert_eq!(
+        call("stale", update(&team, "other", "")).unwrap_err(),
+        "session_group_system_prompt_conflict"
+    );
+    assert!(
+        matches!(call("same", update(&team, text, text)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text: saved, .. }) if saved == text)
+    );
+    // Alice is not a member of a team that does not exist: membership is
+    // checked first, so the answer never reveals whether a team id exists.
+    assert_eq!(
+        call("unknown", get("missing-team")).unwrap_err(),
+        "session_group_system_prompt_not_member"
+    );
+    assert_eq!(
+        call(
+            "boundary",
+            update(&team, &format!("{text}\n[END SYSTEM PROMPT]"), text)
+        )
+        .unwrap_err(),
+        "user_system_prompt_invalid"
+    );
+    let too_long = "x".repeat(agent_core::MAX_USER_SYSTEM_PROMPT_BYTES + 1);
+    assert_eq!(
+        call("too-long", update(&team, &too_long, text)).unwrap_err(),
+        "user_system_prompt_too_large"
+    );
+    let groups_path = crate::session_groups::session_groups_path(
+        &current_mem_state(&state).unwrap().layout.memory_dir(),
+    );
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&groups_path).unwrap()).unwrap();
+    assert!(on_disk
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|group| group["id"] == team && group["system_prompt"] == text));
+    assert!(
+        on_disk
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|group| group["id"] == other_team && group.get("system_prompt").is_none())
+            || on_disk
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|group| group["id"] == other_team && group["system_prompt"] == "")
+    );
+
+    // The real request of both members: a separate section after the Agent's
+    // own prompt, never inside the roster; a non-member never sees it.
+    let agent_text = "ALICE_OWN_PROMPT";
+    call(
+        "save-agent",
+        ClientCommand::SessionSystemPromptUpdate {
+            session_id: alice.clone(),
+            text: agent_text.into(),
+            previous: String::new(),
+        },
+    )
+    .unwrap();
+    for (sid, prompts) in [
+        (&alice, &alice_prompts),
+        (&bob, &bob_prompts),
+        (&outsider, &outsider_prompts),
+    ] {
+        submit_and_drive_direct_resume(&state, sid, prompts);
+    }
+    // The additional system prompts open the Resident area right after the
+    // static prompt: the Agent's own first, then the team's.
+    let team_section = |prompt: &str| -> String {
+        let at = prompt
+            .find("## team's additional system prompt\n\n")
+            .expect("team section");
+        let end = at
+            + prompt[at..]
+                .find("\n<BEGIN DELTA")
+                .unwrap_or(prompt[at..].len());
+        prompt[at..end].to_string()
+    };
+    {
+        let prompts = alice_prompts.lock().unwrap();
+        let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompts[0]);
+        assert!(!system.contains(agent_text));
+        let own = dynamic
+            .find("## user's additional system prompt\n\n")
+            .expect("agent section");
+        let team_at = dynamic
+            .find("## team's additional system prompt\n\n")
+            .expect("team section");
+        assert!(
+            own < team_at,
+            "the team prompt follows the Agent's own prompt"
+        );
+        assert!(
+            dynamic[own..].contains(agent_text) && !dynamic[own..team_at].contains("Team rule")
+        );
+        assert!(team_section(&prompts[0]).starts_with(
+            "## team's additional system prompt\n\nTeam rule {{CURRENT_PROTOCOL_LANG}}"
+        ));
+        assert!(
+            dynamic.contains("## team's additional system prompt\n\nTeam rule"),
+            "the team prompt follows the Agent's own prompt as a resident delta"
+        );
+        assert!(!system.contains("Team rule"));
+        assert!(
+            !prompts[0].contains("{{CURRENT_PROTOCOL_LANG}}</"),
+            "literal braces are kept"
+        );
+    }
+    assert!(team_section(&bob_prompts.lock().unwrap()[0]).contains(text));
+    assert!(
+        !bob_prompts.lock().unwrap()[0].contains(agent_text),
+        "a teammate's own prompt never leaks"
+    );
+    {
+        let prompts = outsider_prompts.lock().unwrap();
+        assert!(!prompts[0].contains("additional system prompt"));
+        assert!(!prompts[0].contains("Team rule"));
+    }
+
+    // Switching teams swaps the section on the next request; leaving removes
+    // it; the teammate that stayed keeps it; clearing removes it for good.
+    // The dialog is a member's view, so the requester must have joined the
+    // team before its prompt can be written.
+    assert_eq!(
+        call("save-other", update(&other_team, "REVIEW_RULE", "")).unwrap_err(),
+        "session_group_system_prompt_not_member"
+    );
+    move_to(&alice, Some(&other_team));
+    assert!(
+        matches!(call("save-other", update(&other_team, "REVIEW_RULE", "")).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text: saved, .. }) if saved == "REVIEW_RULE")
+    );
+    alice_prompts.lock().unwrap().clear();
+    submit_and_drive_direct_resume(&state, &alice, &alice_prompts);
+    {
+        let prompts = alice_prompts.lock().unwrap();
+        assert!(team_section(&prompts[0]).contains("REVIEW_RULE"));
+        assert!(!prompts[0].contains("Team rule"));
+    }
+    move_to(&alice, None);
+    alice_prompts.lock().unwrap().clear();
+    submit_and_drive_direct_resume(&state, &alice, &alice_prompts);
+    assert!(!alice_prompts.lock().unwrap()[0].contains("team's additional system prompt"));
+    assert!(alice_prompts.lock().unwrap()[0].contains("## user's additional system prompt"));
+    // Alice has left, so Bob (still a member) clears the team prompt.
+    let (bob_get, bob_update) = as_member(&bob);
+    assert!(
+        matches!(call("clear-team", bob_update(&team, " \n", text)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text: saved, .. }) if saved.is_empty())
+    );
+    bob_prompts.lock().unwrap().clear();
+    submit_and_drive_direct_resume(&state, &bob, &bob_prompts);
+    assert!(!bob_prompts.lock().unwrap()[0].contains("team's additional system prompt"));
+    assert!(!bob_prompts.lock().unwrap()[0].contains("Team rule"));
+    assert!(
+        matches!(call("read-cleared", bob_get(&team)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text, .. }) if text.is_empty())
+    );
+
+    // ③ A dialog left open on a team the Agent has left cannot read or write:
+    // the Host checks the requester's current membership, not just the id.
+    assert!(matches!(
+        call("save-team-3", update(&team, "AFTER_LEAVE", ""))
+            .unwrap_err()
+            .as_str(),
+        "session_group_system_prompt_not_member"
+    ));
+    assert_eq!(
+        call("read-after-leave", get(&team)).unwrap_err(),
+        "session_group_system_prompt_not_member"
+    );
+    assert_eq!(
+        call("read-team-3", get(&other_team)).unwrap_err(),
+        "session_group_system_prompt_not_member",
+        "leaving every team also revokes reads"
+    );
+    // A current member of that team still reads it.
+    move_to(&outsider, Some(&other_team));
+    assert!(
+        matches!(call("read-team-3", as_member(&outsider).0(&other_team)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text, .. }) if text == "REVIEW_RULE")
+    );
+    // An unknown requester is rejected too.
+    assert_eq!(
+        handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some("ghost"),
+            ClientCommand::SessionGroupSystemPromptGet {
+                session_id: "missing-session".into(),
+                group_id: other_team.clone(),
+            },
+        )
+        .unwrap_err(),
+        "session_not_found"
+    );
+
+    // ① A rebuilt worker receives the team prompt on its very first request,
+    // not only when the Agent's own prompt differs from the restored one.
+    assert!(matches!(
+        call("save-team-4", update(&team, "REBUILT_RULE", ""))
+            .unwrap_err()
+            .as_str(),
+        "session_group_system_prompt_not_member"
+    ));
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: alice.clone(),
+            group_id: Some(team.clone()),
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(call("save-team-4", update(&team, "REBUILT_RULE", "")).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text: saved, .. }) if saved == "REBUILT_RULE")
+    );
+    alice_prompts.lock().unwrap().clear();
+    submit_and_drive_direct_resume(&state, &alice, &alice_prompts);
+    assert!(team_section(&alice_prompts.lock().unwrap()[0]).contains("REBUILT_RULE"));
+
+    // ② The store refuses a payload the loader could not read back and keeps
+    // the previous file. Exercised on an isolated directory through the store
+    // API (the handler's write path), never on the live MEM state.
+    {
+        let store_dir = std::env::temp_dir().join(unique_web_id("timem_team_store"));
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let mut groups: Vec<crate::session_groups::SessionGroup> = Vec::new();
+        let mut rejected = None;
+        // Each prompt passes the 8 KiB validation, but JSON escaping doubles
+        // every quote, so the byte bound is reached well before the 64-team
+        // limit: the save must refuse and keep the previously saved file.
+        for index in 0..40usize {
+            groups.push(crate::session_groups::SessionGroup {
+                id: unique_web_id("fill_team"),
+                name: format!("Fill {index}"),
+                system_prompt: "\"".repeat(agent_core::MAX_USER_SYSTEM_PROMPT_BYTES),
+            });
+            match save_session_groups(&store_dir, &groups) {
+                Ok(()) => {}
+                Err(error) => {
+                    rejected = Some(error);
+                    groups.pop();
+                    break;
+                }
+            }
+        }
+        let rejected = rejected.expect("the byte bound is reached before the team limit");
+        assert_eq!(rejected, "session_group_store_too_large");
+        assert!(
+            groups.len() < 40,
+            "the byte bound, not the team count, stopped the loop"
+        );
+        // The last accepted file is what the loader reads back, intact.
+        let reloaded = load_session_groups(&store_dir).unwrap();
+        let reloaded_summaries: Vec<crate::session_groups::SessionGroupSummary> =
+            reloaded.iter().cloned().map(Into::into).collect();
+        let groups_summaries: Vec<crate::session_groups::SessionGroupSummary> =
+            groups.iter().cloned().map(Into::into).collect();
+        assert_eq!(reloaded_summaries, groups_summaries);
+        assert!(reloaded
+            .iter()
+            .all(|group| group.system_prompt.len() == agent_core::MAX_USER_SYSTEM_PROMPT_BYTES));
+        std::fs::remove_dir_all(&store_dir).unwrap();
+    }
+
+    shutdown_timer_workers(&state);
+    for sid in [&alice, &bob, &outsider] {
+        let dir = PathBuf::from(&state.sessions.lock().unwrap()[sid].current_dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -572,6 +572,12 @@ fn result_scope(app_id: &str, user_open_id: &str) -> String {
         .collect()
 }
 
+/// `running` counts every other managed gateway. The limit applies to
+/// concurrent child processes, not to saved bindings.
+fn gateway_capacity_exhausted(running: usize) -> bool {
+    running >= MAX_GATEWAYS
+}
+
 async fn activate(
     state: &AppState,
     id: &str,
@@ -589,8 +595,9 @@ async fn activate(
         if bindings.get_mut(id).is_some_and(Binding::running) {
             return Ok(());
         }
+        // This Agent's own slot is reusable; every other binding counts.
         bindings.remove(id);
-        if bindings.len() >= MAX_GATEWAYS {
+        if gateway_capacity_exhausted(bindings.len()) {
             return Err("feishu_gateway_limit");
         }
     }
@@ -917,3 +924,7 @@ pub(super) async fn recover(
         Err(reason) => error((StatusCode::SERVICE_UNAVAILABLE, reason)),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/external_access_tests.rs"]
+mod tests;

@@ -4098,6 +4098,7 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .endpoint-import-fields label { display: grid; gap: 5px; color: #87938e; font-size: 11px; }
 .endpoint-import-fields input { border: 1px solid #303936; border-radius: 7px; padding: 8px 10px; background: #171c1a; color: #dce5e1; font: 12px/1.4 inherit; }
 .endpoint-import-scan { justify-self: start; }
+.endpoint-editor-error { display: grid; gap: 4px; margin: 8px 0 0; padding: 8px 12px; border: 1px solid #6b3a3a; border-radius: 8px; background: #2a1a1a; color: #e6a3a3; font-size: 12px; line-height: 1.5; }
 .endpoint-import-issues { display: grid; gap: 5px; margin: 0; padding: 10px 12px 10px 28px; border: 1px solid #5a4a35; border-radius: 8px; background: #2a2418; color: #d3b48a; font: 11px/1.5 monospace, monospace; }
 .endpoint-import-candidates { display: grid; gap: 7px; }
 .endpoint-import-candidate { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; padding: 10px 11px; border: 1px solid #303936; border-radius: 8px; background: #171c1a; cursor: pointer; }
@@ -8218,6 +8219,9 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .session-system-prompt-icon { display: grid; place-items: center; width: 36px; height: 36px; color: var(--management-accent); background: var(--management-accent-surface); border-radius: 9px; }
 .session-system-prompt-heading h2 { margin: 0; font-size: 16px; font-weight: 680; }
 .session-system-prompt-heading p { margin: 3px 0 0; color: var(--management-muted); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.system-prompt-tabs { display: flex; gap: 2px; margin: 14px 20px 0; padding: 3px; border: 1px solid var(--management-border); border-radius: 9px; background: var(--management-panel-soft); }
+.system-prompt-tabs [role="tab"] { display: inline-flex; align-items: center; gap: 6px; flex: 1; justify-content: center; min-height: 30px; padding: 0 10px; border: 1px solid transparent; border-radius: 7px; background: none; color: var(--management-muted); font: inherit; font-weight: 600; cursor: pointer; }
+.system-prompt-tabs [role="tab"][aria-selected="true"] { background: var(--management-card); color: var(--management-text); border-color: var(--management-border); }
 .session-system-prompt-form { padding: 16px 20px 19px; display: grid; gap: 8px; }
 .session-system-prompt-scope { margin: 0 0 7px; display: flex; align-items: center; gap: 7px; padding: 9px 10px; background: var(--management-panel-soft); border-radius: 8px; color: var(--management-muted); font-size: 12px; line-height: 1.5; }
 .session-system-prompt-scope svg { flex: none; color: var(--management-accent); }

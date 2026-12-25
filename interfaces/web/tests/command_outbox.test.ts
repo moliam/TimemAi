@@ -65,3 +65,23 @@ describe("live command correlation", () => {
     ).toBe(true);
   });
 });
+
+import { commandCorrelation, MAX_LIVE_CORRELATIONS, sendCorrelated } from "../src/command_outbox";
+
+it("bounds unresolved ACKs without evicting live requests or retaining their payloads", () => {
+  const pending = new Map<string, ReturnType<typeof commandCorrelation>>();
+  const command = { type: "turn_submit", session_id: "s", text: "private input" } as const;
+  let sends = 0;
+  const submit = (id: string | undefined) => sendCorrelated(pending, id, command, () => sends++);
+  for (let i = 0; i < MAX_LIVE_CORRELATIONS; ++i) expect(submit(String(i))).toBe(true);
+  expect(submit("overflow")).toBe(false);
+  expect(sends).toBe(MAX_LIVE_CORRELATIONS);
+  expect(pending.get("0")).toEqual({ type: "turn_submit", session_id: "s" });
+  pending.delete("1");
+  expect(submit("0")).toBe(false);
+  expect(submit("next")).toBe(true);
+  pending.clear();
+  expect(() => sendCorrelated(pending, "failed", command, () => { throw Error("closed"); })).toThrow();
+  expect(pending.size).toBe(0);
+  expect(submit("0")).toBe(true);
+});

@@ -569,24 +569,20 @@ fn reason_effort_guidance_tracks_tool_availability_in_every_mode() {
                 "ASSISTANT",
                 mode,
                 InterfacePreferences::default(),
-                "custom instructions",
-                crate::ExternalReplyGuidance::default(),
             );
-            let (system, user) = prompt.split_once("## User-defined system prompt").unwrap();
-            assert_eq!(system.matches(guidance).count(), usize::from(enabled));
-            assert!(!user.contains(guidance));
+            assert_eq!(prompt.matches(guidance).count(), usize::from(enabled));
             assert!(!prompt.contains("{{REASONING_ADJUST_GUIDANCE}}"));
             // It is a Guide bullet, not a trailing paragraph after the catalog.
-            let guide = system.find("## Guide").unwrap();
-            let guide_end = guide + system[guide..].find("\n## ").unwrap();
+            let guide = prompt.find("## Guide").unwrap();
+            let guide_end = guide + prompt[guide..].find("\n## ").unwrap();
             if enabled {
                 assert!(
-                    guide < system.find(guidance).unwrap()
-                        && system.find(guidance).unwrap() < guide_end,
-                    "{system}"
+                    guide < prompt.find(guidance).unwrap()
+                        && prompt.find(guidance).unwrap() < guide_end,
+                    "{prompt}"
                 );
             } else {
-                assert!(!system[guide..guide_end].contains("reasoning effort"));
+                assert!(!prompt[guide..guide_end].contains("reasoning effort"));
             }
         }
     }
@@ -615,8 +611,6 @@ fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
             "ASSISTANT",
             mode,
             InterfacePreferences::markdown(),
-            "",
-            crate::ExternalReplyGuidance::default(),
         );
         assert!(
             prompt.len() <= 4096,
@@ -656,8 +650,6 @@ fn non_markdown_answers_never_advertise_mermaid_rendering() {
             "ASSISTANT",
             ToolCallMode::Native,
             preferences,
-            "",
-            crate::ExternalReplyGuidance::default(),
         );
         assert!(!prompt.contains("Use diagrams when needed"));
         assert!(!prompt.contains("`mermaid`"));

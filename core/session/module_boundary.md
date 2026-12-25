@@ -10,7 +10,7 @@ semantics out of `core/agent`.
 - Worker UI routes diagram review replies on the scoped topic channel, observes cancellation and cannot promote an image review to shell approval.
 - Worker mailbox accepts external requests (`try_add_external_request_with_command_id_after`) under the same `accepting` gate, command-id dedup and dispatch deadline as user supplements; a closed mailbox answers `Ok(false)` so the Host resubmits as a new turn instead of claiming an append. Worker UI forwards `external_reply` drafts on the scoped topic channel and waits five seconds for a Host receipt that is binding-only (`recorded` is not delivery); the receipt payload repeats `request_id`.
 - `run_external_request_turn` starts idle external admission as a runtime-observation turn whose initial supplements carry the keys; `update_external_reply_guidance` is a coalesced, runtime-only Host decision applied at the next request boundary and never persisted or projected.
-- Worker UI forwards a posted `core.choice` question on the scoped topic channel without waiting for a reply (`post_choice` returns false only when no Host is attached); the user's pick is submitted by the Host as a new turn, never as a reply to that topic.
+- Worker UI forwards a posted `core.choice` question on the scoped topic channel without waiting for a reply (`post_choice` returns false only when no Host is attached); the Host immediately submits a confirmed pick to its open originating Turn regardless of placement, never as a reply to that topic. After closure it starts a new Turn when idle, never supplementing an unrelated Turn.
 - Worker UI forwards Core's active Turn reasoning projection, never a model request to persist a level. User changes arrive with the next model route snapshot.
 - `src/skills.rs`: dispatches built-in and user-root MEM default actions independently of any Session, and Session-scoped Skill operations using authoritative cwd and local share-target lookups. `ApplyAll` alone requests an authoritative target snapshot for a one-shot, revision-checked template update. `ShareGroup` resolves every same-group target before the first write so a failed lookup cannot leave a partially merged group, sums the merge report and names no Session.
 - `src/lib.rs`: per-context worker runtime, handles, events, and multi-worker manager. A single pending resident work refresh is not a queued input and is never handed off after a final answer.
@@ -46,3 +46,12 @@ as a request failure that falls back to another path.
 single resolution. Host routes accepted responses through existing Turn
 admission and projects the typed card; the Interface does not own deadlines
 or submit a second chat command after confirmation.
+
+## Projected prompts at the request boundary
+
+`PendingRuntimeUpdate::UserSystemPrompt` and `TeamSystemPrompt` are the two
+Host-projected prompt texts. Both are deferred past the field-by-field config
+updater and consumed only by `apply_user_system_prompt_update` at the next
+model request boundary, so a running request never sees a half-applied prompt
+and neither update can start a Turn. Only the newest projection of each is
+kept. Core validates the text; the Host owns persistence and membership.

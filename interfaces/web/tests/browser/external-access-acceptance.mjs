@@ -378,6 +378,17 @@ async function main() {
             && row.querySelector('.external-access-recovery-name').clientWidth > 0 && error.scrollWidth <= error.clientWidth + 1
             && row.scrollWidth <= row.clientWidth + 1 && error.innerText.includes('App ID');
         })()`), "mobile double-label name and localized reason remain readable");
+        // The dialog shares the product's type language: the eyebrow uses the bundled
+        // display face (never the OS fallback), and the title is a real 600 (an odd
+        // 680 is rounded to bold by system fallbacks and reads heavy).
+        assert(await browser.evaluate(`(() => {
+          const dialog = ${dialog};
+          const eyebrow = getComputedStyle(dialog.querySelector('.eyebrow'));
+          const h2 = getComputedStyle(dialog.querySelector('h2'));
+          const flag = getComputedStyle(dialog.querySelector('.external-access-recovery-flag'));
+          const display = (style) => /^["']?Space Grotesk["']?,/.test(style.fontFamily);
+          return display(eyebrow) && eyebrow.fontWeight === "600" && h2.fontWeight === "600" && display(flag);
+        })()`), "recovery dialog uses the bundled display face and real font weights");
         assert(host.state.recoveryStarts.map(b => b.session_id).join() === "a,c" && host.state.recoveryStarts.every(b => b.mem_epoch === 7 && b.ticket === "startup"), "only selected Agent IDs sent once with claim");
       }
       await browser.evaluate(`${dialog}.querySelector('button.secondary').click()`);

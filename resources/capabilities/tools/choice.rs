@@ -121,7 +121,11 @@ pub(crate) fn execute_action(
             return Err("choice_unavailable".into());
         }
         let request = parse(action)?;
-        let choice_id = next_topic_request_id("choice");
+        // The topic counter restarts with the Host. A stale browser confirmation
+        // must not select an unrelated question in the same restored Agent.
+        use std::hash::BuildHasher;
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(());
+        let choice_id = format!("{}_{nonce:016x}", next_topic_request_id("choice"));
         let event = choice_topic_event(
             core.current_session_id(),
             &choice_id,

@@ -13,7 +13,6 @@ pub struct ChoiceDelivery {
     pub card: ChoiceProjection,
     pub text: String,
     pub system_input: bool,
-    pub next_turn: bool,
 }
 
 struct Entry {
@@ -148,7 +147,6 @@ impl Choices {
             card: entry.card.clone(),
             text,
             system_input: state == ChoiceState::TimedOut,
-            next_turn: entry.card.placement == ChoicePlacement::Final,
         });
         entry.card.clone()
     }
@@ -165,6 +163,12 @@ impl Choices {
         let delivery = entry.delivery.take()?;
         entry.in_flight = true;
         Some(delivery)
+    }
+
+    pub fn is_in_flight(&self, id: &str) -> bool {
+        self.0
+            .iter()
+            .any(|entry| entry.card.id == id && entry.in_flight)
     }
 
     pub fn settled(&mut self, delivery: ChoiceDelivery, retry: bool) {
@@ -198,9 +202,12 @@ impl Choices {
             .filter(|entry| {
                 entry.card.session_id == session_id
                     && entry.card.turn_id == turn_id
-                    && (entry.card.state == ChoiceState::Pending || entry.delivery.is_some())
+                    && (entry.card.state == ChoiceState::Pending
+                        || entry.delivery.is_some()
+                        || entry.in_flight)
             })
             .map(|entry| {
+                entry.in_flight = false;
                 entry.delivery = None;
                 entry.card.state = ChoiceState::Cancelled;
                 entry.card.clone()

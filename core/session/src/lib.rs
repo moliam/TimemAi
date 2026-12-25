@@ -530,6 +530,7 @@ enum PendingRuntimeUpdate {
     },
     MaxRounds(u32),
     UserSystemPrompt(String),
+    TeamSystemPrompt(String),
     ExternalReplyGuidance(agent_core::ExternalReplyGuidance),
     ModelToolResultBytes(usize),
     ContextCompressThresholdPercent(u8),
@@ -1372,6 +1373,23 @@ impl CoreSessionWorkerHandle {
             .map_err(|_| "core_runtime_update_poisoned")?;
         pending.retain(|update| !matches!(update, PendingRuntimeUpdate::UserSystemPrompt(_)));
         pending.push(PendingRuntimeUpdate::UserSystemPrompt(text));
+        Ok(())
+    }
+
+    /// Queues the Host projection of the Session's team-wide prompt. Applied
+    /// at the next model request boundary, exactly like the Agent's own
+    /// prompt; only the newest projection is kept.
+    pub fn update_team_system_prompt(&self, text: String) -> Result<(), String> {
+        agent_core::validate_user_system_prompt(&text)?;
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            return Err("core_session_worker_stopped".into());
+        }
+        let mut pending = self
+            .pending_runtime_updates
+            .lock()
+            .map_err(|_| "core_runtime_update_poisoned")?;
+        pending.retain(|update| !matches!(update, PendingRuntimeUpdate::TeamSystemPrompt(_)));
+        pending.push(PendingRuntimeUpdate::TeamSystemPrompt(text));
         Ok(())
     }
 
@@ -2978,6 +2996,7 @@ fn apply_worker_runtime_update(
         // hook and are never passed through this field-by-field updater.
         PendingRuntimeUpdate::ModelServiceRoute { .. }
         | PendingRuntimeUpdate::UserSystemPrompt(_)
+        | PendingRuntimeUpdate::TeamSystemPrompt(_)
         | PendingRuntimeUpdate::ExternalReplyGuidance(_) => {}
     }
     core.notify_runtime_config_changed();
@@ -3079,6 +3098,17 @@ impl TurnUi for WorkerTurnUi {
         }
     }
 
+    fn take_team_system_prompt_update(&mut self) -> Option<String> {
+        let mut pending = self.pending_runtime_updates.lock().ok()?;
+        let index = pending
+            .iter()
+            .position(|update| matches!(update, PendingRuntimeUpdate::TeamSystemPrompt(_)))?;
+        match pending.remove(index) {
+            PendingRuntimeUpdate::TeamSystemPrompt(text) => Some(text),
+            _ => unreachable!("matched team system prompt update"),
+        }
+    }
+
     fn take_external_reply_guidance_update(&mut self) -> Option<agent_core::ExternalReplyGuidance> {
         let mut pending = self.pending_runtime_updates.lock().ok()?;
         let index = pending
@@ -3117,6 +3147,7 @@ impl TurnUi for WorkerTurnUi {
                                 update,
                                 PendingRuntimeUpdate::ModelToolResultBytes(_)
                                     | PendingRuntimeUpdate::UserSystemPrompt(_)
+                                    | PendingRuntimeUpdate::TeamSystemPrompt(_)
                             )
                         });
                     *updates = deferred;

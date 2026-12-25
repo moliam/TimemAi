@@ -13,8 +13,27 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
 ## Belongs here
 
 - Core validates the session-specific user System suffix and appends it literally
-  after the base prompt and its protocol trailer, inside the System boundary. It
-  does not belong to dynamic prompt history or context snapshots.
+  inside the System boundary. It does not belong to dynamic prompt history or
+  context snapshots.
+- Prompt section order is protocol (2026-12-26, user requirement). The static
+  prompt is the base prompt only: template, tool catalog, response protocol,
+  then the native completion trailer, which must stay the LAST sentence of
+  the static prompt (the cache planner and request-boundary re-renderers
+  recognise a trailer only as a suffix; never insert a custom section into
+  the static prompt after it). The three additional system prompts are
+  NOT part of the static prompt: they open the Resident area as its first
+  runtime deltas, each present only when its source has content and
+  independent of the others, with exact headings, in this order:
+  `## user's additional system prompt` (`resident_user_prompt`, this Agent's
+  own text, `set_user_system_prompt`) -> `## team's additional system prompt`
+  (`resident_team_prompt`, the Host-projected team-wide prompt,
+  `set_team_system_prompt`, never persisted by Core) -> `## runtime's
+  additional system prompt` (`resident_runtime_guidance`, Core's external-
+  reply guidance selected by `set_external_reply_guidance`). They precede
+  `resident_work`, `resident_skills`, `resident_work_file` and
+  `resident_team`, live outside the team roster, and their position grants
+  no permission to override the base prompt. `PROMPT_RESIDENT_SLOT_IDS` and
+  `RESIDENT_SLOTS` start with these three ids.
 
 - Both compaction strategies share `CheckpointResidents`. Runtime restatements
   follow the checkpoint, outside shrinkable/exported history. A native record

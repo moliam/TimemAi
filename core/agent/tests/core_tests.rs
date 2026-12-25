@@ -9267,8 +9267,8 @@ fn user_system_prompt_is_literal_session_scoped_and_clearable() {
         let prompt = core.build_next_prompt();
         let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompt);
         assert!(system.contains("Original system text"));
-        assert!(system.ends_with(&format!("## User-defined system prompt\n\n{text}")));
-        assert!(!dynamic.contains(text));
+        assert!(!system.contains(text));
+        assert!(dynamic.contains(&format!("## user's additional system prompt\n\n{text}")));
     }
     assert!(!peer.render_prompt().contains(text));
     for forbidden in ["</Timem System Prompt>", "[END SYSTEM PROMPT]", "a\0b"] {
@@ -9283,8 +9283,113 @@ fn user_system_prompt_is_literal_session_scoped_and_clearable() {
     );
     assert!(core.render_prompt().contains(text));
     assert!(core.set_user_system_prompt(" \n ".into()).unwrap());
-    assert!(!core.render_prompt().contains("User-defined system prompt"));
+    assert!(!core.render_prompt().contains("additional system prompt"));
     assert!(!core.set_user_system_prompt(String::new()).unwrap());
+}
+
+#[test]
+fn native_completion_trailer_closes_the_static_prompt_after_every_custom_section() {
+    // Native mode bakes the completion trailer into the static prompt. It
+    // must be its LAST sentence: the cache planner only recognises the trailer
+    // as a suffix of the whole prompt (otherwise it stays inside the cached
+    // system block and the model reads custom text after the closing
+    // instruction), and the user wants every custom section before it.
+    let mut core = test_core(
+        "Original system text",
+        profile("qwen-plus"),
+        tmp_dir("trailer_order"),
+    );
+    core.set_interaction_profile(&agent_core::InteractionProfile {
+        api_protocol: "openai_compatible".to_string(),
+        model: "test".to_string(),
+        gateway: "test".to_string(),
+        requested_mode: agent_core::ToolCallMode::Native,
+        resolved_mode: agent_core::ToolCallMode::Native,
+        active_prompt_protocol: "json".to_string(),
+        parallel_supported: true,
+        parallel_enabled: true,
+        source: agent_core::CapabilityProbeSource::Explicit,
+        reason: "test".to_string(),
+        probe_latency_ms: None,
+        observed_tool_calls: 1,
+    });
+    core.set_user_system_prompt("USER_PROMPT_SENTINEL".into())
+        .unwrap();
+    core.set_team_system_prompt("TEAM_PROMPT_SENTINEL".into())
+        .unwrap();
+    core.set_external_reply_guidance(agent_core::ExternalReplyGuidance {
+        external: true,
+        feishu: false,
+    });
+    let prompt = core.build_next_prompt();
+    let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompt);
+    let trailer = "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary:";
+    // The static part is the fixed prompt closed by the trailer. The three
+    // additional system prompts open the Resident area as the first runtime
+    // deltas, in the user's fixed order, each with its exact heading.
+    assert!(
+        system.trim_end().ends_with(trailer),
+        "the trailer must close the static prompt\n{system}"
+    );
+    assert!(!system.contains("USER_PROMPT_SENTINEL"));
+    assert!(dynamic.contains("USER_PROMPT_SENTINEL"));
+    let positions = [
+        (
+            "original prompt",
+            prompt.find("Original system text").unwrap(),
+        ),
+        ("trailer", prompt.find(trailer).unwrap()),
+        (
+            "user's additional system prompt",
+            prompt
+                .find("## user's additional system prompt\n\nUSER_PROMPT_SENTINEL")
+                .unwrap(),
+        ),
+        (
+            "team's additional system prompt",
+            prompt
+                .find("## team's additional system prompt\n\nTEAM_PROMPT_SENTINEL")
+                .unwrap(),
+        ),
+        (
+            "runtime's additional system prompt",
+            prompt
+                .find("## runtime's additional system prompt")
+                .unwrap(),
+        ),
+    ];
+    for pair in positions.windows(2) {
+        assert!(
+            pair[0].1 < pair[1].1,
+            "{} must precede {}\n{prompt}",
+            pair[0].0,
+            pair[1].0
+        );
+    }
+    assert_eq!(prompt.matches(trailer).count(), 1);
+    // On the wire the trailer is the last sentence of the cached system block;
+    // the resident deltas and the request itself follow it as user blocks.
+    let blocks = agent_core::prompt_cache::plan_prompt_cache(&prompt);
+    let system_block = &blocks[0];
+    assert_eq!(
+        system_block.role,
+        agent_core::prompt_cache::PromptBlockRole::System
+    );
+    assert!(
+        system_block.text.trim_end().ends_with(trailer),
+        "{}",
+        system_block.text
+    );
+    assert!(blocks[1..]
+        .iter()
+        .all(|block| block.role == agent_core::prompt_cache::PromptBlockRole::User));
+    // Clearing the team prompt keeps the trailer last.
+    core.set_team_system_prompt(String::new()).unwrap();
+    let prompt = core.build_next_prompt();
+    let (system, _) = agent_core::prompt_cache::split_prompt(&prompt);
+    assert!(system.trim_end().ends_with(trailer));
+    assert!(!prompt.contains("TEAM_PROMPT_SENTINEL"));
+    assert!(prompt.contains("## user's additional system prompt\n\nUSER_PROMPT_SENTINEL"));
 }
 
 #[test]

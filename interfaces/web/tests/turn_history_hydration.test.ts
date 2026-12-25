@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { sessionTurnKey } from "../src/view_model";
 import {
+  TURN_HISTORY_WAIT_LIMIT, TURN_DETAIL_UNITS, historyPageIssue,
   TURN_HISTORY_HYDRATION_CONCURRENCY,
   TURN_HISTORY_MISSING_CACHE_LIMIT,
   createTurnHistoryHydrationQueue,
@@ -98,4 +99,23 @@ describe("turn history hydration scheduler", () => {
     expect(missing.size).toBeLessThanOrEqual(600);
     expect(missing.size).toBeGreaterThan(0);
   });
+});
+
+it("bounds speculative work and promotes an existing explicit expansion", () => {
+  const queue = createTurnHistoryHydrationQueue();
+  const guards = noGuards();
+  for (let i = 0; i < 1000; i++) enqueueTurnHistoryHydration(queue, guards, "s", String(i));
+  enqueueTurnHistoryHydration(queue, guards, "s", "99", true);
+  expect(queue.waiting[0].turnId).toBe("99");
+  enqueueTurnHistoryHydration(queue, guards, "s", "explicit", true);
+  expect(queue.waiting[0].turnId).toBe("explicit");
+  expect(queue.waiting).toHaveLength(TURN_HISTORY_WAIT_LIMIT);
+});
+
+it("rejects stalled/skipped pages and oversized chains before replacing a preview", () => {
+  expect(historyPageIssue(64, 1, 65, TURN_DETAIL_UNITS)).toBeNull();
+  expect(historyPageIssue(64, 0, 64, 1)).toBe("invalid");
+  expect(historyPageIssue(64, 1, 66, 1)).toBe("invalid");
+  expect(historyPageIssue(64, 1, null, TURN_DETAIL_UNITS + 1)).toBe("large");
+  expect(historyPageIssue(16384, 1, null, 1)).toBe("large");
 });

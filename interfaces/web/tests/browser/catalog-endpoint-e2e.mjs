@@ -337,13 +337,36 @@ const reasoningPanel = async (narrow = false) => {
 const verifyReasoningChecks = async () => {
   for(const theme of ['dark','light']) {
     await evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
-    assert(await evaluate(`([...document.querySelectorAll('.endpoint-reasoning-chip')]).every(label=>{
-      const input=label.querySelector('input');const mark=label.querySelector('.endpoint-reasoning-check');
-      if(!mark || (getComputedStyle(mark).visibility==='visible')!==input.checked)return false;
-      const box=label.querySelector('span').getBoundingClientRect();const r=mark.getBoundingClientRect();
-      const text=document.createRange();text.selectNodeContents(label.querySelector('span').firstChild);const t=text.getBoundingClientRect();
-      return r.top>=box.top && r.top<box.top+6 && r.right<=box.right && r.right>box.right-6 && r.left>=t.right;
-    })`),'selected check marks visible, top-right, no text overlap: '+theme);
+    // A disabled level (data-enabled=false) hides its check mark with
+    // display:none, so it has no box to measure. Enabled levels keep the full
+    // geometry contract; disabled ones must announce the state without
+    // overflowing their chip. A sample with no enabled level is a valid state
+    // (fresh draft without a template) and must not fail the geometry check.
+    assert(await evaluate(`(() => {
+      const chips=[...document.querySelectorAll('.endpoint-reasoning-chip')];
+      if(chips.length===0) return false;
+      let enabled=0;
+      for(const label of chips){
+        const input=label.querySelector('input');const mark=label.querySelector('.endpoint-reasoning-check');
+        const box=label.querySelector('span').getBoundingClientRect();
+        if(label.dataset.enabled==='false'){
+          if(!mark || getComputedStyle(mark).display!=='none') return false;
+          const state=label.querySelector('.endpoint-reasoning-chip-state');
+          if(!state || !state.textContent.trim()) return false;
+          const s=state.getBoundingClientRect();
+          if(s.width===0 || s.right>box.right+0.5 || s.left<box.left-0.5) return false;
+          continue;
+        }
+        enabled++;
+        if(!mark || (getComputedStyle(mark).visibility==='visible')!==input.checked)return false;
+        if(input.checked){
+          const r=mark.getBoundingClientRect();
+          const text=document.createRange();text.selectNodeContents(label.querySelector('span').firstChild);const t=text.getBoundingClientRect();
+          if(!(r.top>=box.top && r.top<box.top+6 && r.right<=box.right && r.right>box.right-6 && r.left>=t.right)) return false;
+        }
+      }
+      return enabled>0 || chips.every(l=>l.dataset.enabled==='false');
+    })()`),'selected check marks visible, top-right, no text overlap; disabled levels announced: '+theme);
   }
   await evaluate(`document.documentElement.dataset.theme='dark'`);
 };

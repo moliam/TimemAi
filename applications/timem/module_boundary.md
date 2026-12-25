@@ -218,6 +218,19 @@ that Session’s current and newly created Workers. The editor reads and saves
 with requester-only results (no snapshot or replay payload); the Host rejects
 a save if its previously read text no longer matches.
 
+A team (`SessionGroup`) carries a team-wide System prompt. The on-disk record
+(`session_groups.rs::StoredSessionGroup`) holds the text; the wire shape
+(`SessionGroupSummary`) is identity plus `has_system_prompt` only, so
+snapshots, `session_groups_updated` broadcasts and replays never carry any
+team's text, and a prompt arriving inside a generic group command is ignored.
+Only `session_group_system_prompt_get/update` read or write it: requester-only
+direct results, `previous` optimistic concurrency checked under the MEM lock,
+Core validation (size, boundary markers) with no silent truncation. After a
+save the Host re-projects through `sync_team_rosters`, which pushes both the
+roster and the team prompt to every listed member's primary worker; every
+membership change (move, rename, delete, bind, restore) already goes through
+it, so a moved member never keeps the old team's prompt.
+
 Core topic routing is keyed by the cross-language scope tuple
 `session_id/context_id/worker_id` plus the authoritative Core `TurnToken`.
 Session-level commands currently target the primary worker. A child worker
@@ -367,3 +380,8 @@ only on explicit personal-category selection. Custom fields and URLs can also
 contain secrets; Base64 is encoding, not encryption. Export responses are direct
 to the requesting authenticated socket, excluded from semantic replay and
 command-result caches. No payload is written to command tracing.
+
+The Host retains a rolling 2,000-event window per live Web turn, including
+transient output. Published diagram evidence shares that budget. Trimming
+follows summary folding and never replaces history persistence or changes
+Core state. Detached terminal snapshots retain the smaller 40-event window.

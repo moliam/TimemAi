@@ -80,8 +80,12 @@
 /* Host-restart recovery dialog. Same density and palette as the external
    access panel: 13px text, 30px rows, management tokens, no extra whitespace. */
 .decision-modal.external-access-recovery-dialog { width: min(520px, 100%); padding: 18px 18px 14px; font-size: 13px; line-height: 1.5; }
-.decision-modal.external-access-recovery-dialog h2 { margin: 6px 0 8px; font-size: 16px; font-weight: 680; }
-.external-access-recovery-body { margin: 0 0 10px; color: var(--management-muted); font-size: 12.5px; }
+/* Same type language as the other product panels (insights titles, endpoint
+   menu eyebrow): the bundled display face for the eyebrow, a real 600 for the
+   title instead of an odd 680 that system fallbacks round to bold. */
+.decision-modal.external-access-recovery-dialog .eyebrow { font-family: var(--insights-title-font); font-size: 10px; font-weight: 600; letter-spacing: .08em; }
+.decision-modal.external-access-recovery-dialog h2 { margin: 6px 0 8px; font-size: 16px; font-weight: 600; line-height: 1.4; letter-spacing: 0; }
+.external-access-recovery-body { margin: 0 0 10px; color: var(--management-muted); font-size: 12.5px; line-height: 1.55; }
 .external-access-recovery-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; list-style: none; overflow-y: auto; border: 1px solid var(--management-border); border-radius: 9px; }
 .external-access-recovery-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 92px; align-items: center; gap: 8px; min-height: 30px; padding: 3px 10px; border-top: 1px solid var(--management-border); }
 .external-access-recovery-row:first-child { border-top: 0; }
@@ -92,10 +96,10 @@
 .external-access-recovery-agent input:disabled { cursor: default; }
 .external-access-recovery-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .external-access-recovery-flags { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
-.external-access-recovery-flag { font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 4px; border: 1px solid var(--management-border); color: var(--management-muted); white-space: nowrap; }
+.external-access-recovery-flag { font-family: var(--insights-title-font); font-size: 11px; font-weight: 600; letter-spacing: .01em; line-height: 16px; padding: 0 7px; border-radius: 4px; border: 1px solid var(--management-border); color: var(--management-muted); white-space: nowrap; }
 .external-access-recovery-flag.general { color: var(--management-accent); border-color: var(--management-accent); }
 .external-access-recovery-flag.feishu { color: #f1c56f; border-color: #4a3f22; }
-.external-access-recovery-result { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; font-size: 12px; color: var(--management-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.external-access-recovery-result { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; font-size: 12px; line-height: 1.4; color: var(--management-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .external-access-recovery-result .error { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--danger-text, #f28b85); }
 .external-access-recovery-result .spin { animation: spin 1.2s linear infinite; }
 .external-access-recovery-status { margin: 8px 0 0; font-size: 12px; color: var(--management-muted); }

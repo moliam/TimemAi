@@ -2177,6 +2177,13 @@ pub trait TurnUi {
         None
     }
 
+    /// Latest Host projection of the Session's team-wide prompt; consumed at
+    /// the next request boundary like the Agent's own prompt. Never starts a
+    /// turn by itself.
+    fn take_team_system_prompt_update(&mut self) -> Option<String> {
+        None
+    }
+
     fn take_resident_work_refresh(&mut self) -> Option<String> {
         None
     }

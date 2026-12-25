@@ -903,7 +903,6 @@ export function applyEndpointTemplate(draft: ModelEndpointDraft, model?: Catalog
   const suggestions: Partial<ModelEndpointDraft> = {
     name: model.label, model: model.model, ...(base_url === undefined ? {} : { base_url }), api_protocol: protocol.protocol,
     stream: true, function_calling: functionCallingDefault(model, effectiveProtocol),
-    native_compaction: true,
     reasoning_effort: protocol.fixed_effort ?? model.default_effort,
     max_llm_input_tokens: budget.input,
     max_llm_output_tokens: budget.output,
@@ -913,6 +912,11 @@ export function applyEndpointTemplate(draft: ModelEndpointDraft, model?: Catalog
       Object.assign(next, { [key]: value }); requirements.field_sources[key] = "template";
     }
   }
+  // native_compaction follows the template like the other suggested values, but
+  // it is an endpoint-level preference rather than a template-derived
+  // requirement field: the Core field_sources whitelist rejects it, so it must
+  // never be recorded as a field source.
+  next.native_compaction = true;
   if (effectiveProtocol === "openai-responses") {
     next.function_calling = true;
     requirements.field_sources.function_calling = "template";

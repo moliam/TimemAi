@@ -192,7 +192,7 @@ async function startHost() {
         const records = authoritativeSession.historyRecords ?? [];
         const end = Math.min(command.offset + 16, records.length);
         peer.send({ type: "turn_history_page", session_id: command.session_id, turn_id: command.turn_id,
-          offset: command.offset, records: records.slice(command.offset, end), next_offset: end < records.length ? end : null });
+          offset: command.offset, records: records.slice(command.offset, end), next_offset: command.turn_id === "stalled-page" ? command.offset : end < records.length ? end : null });
         return;
       }
       if (!command.command_id) return;
@@ -643,6 +643,15 @@ async function main() {
         .every(c => c.scoped_failure === (scoped ? true : undefined)), "wrong history capability after Hello");
       assert(failedOffsets().join() === "0,16", "permanent page failure retried: " + failedOffsets());
     }
+    const stalled = { ...oversized, turns: [{ ...oversized.turns[0], turn_id: "stalled-page" }] };
+    host.setSession({ ...stalled, historyRecords: historyRecords.map(r => ({ ...r, turn_id: "stalled-page" })) });
+    host.send({ type: "hello", snapshot: makeSnapshot(stalled) });
+    await waitFor(async () => await contains("body", "本轮详情分页无效")
+      || await contains("body", "Invalid turn detail page"), "stalled cursor not reported");
+    assert(await contains("body", "KEEP_PREVIEW") && !await contains("body", "RESTORE_STEP_0"),
+      "stalled cursor published partial history");
+    assert(host.commands.filter(c => c.type === "turn_history_page" && c.turn_id === "stalled-page").length === 1,
+      "stalled cursor triggered a request loop");
     console.log("PASS Chrome oversized page: preview kept, no retry, other turn hydrated");
   };
   const publish = (revision, response, chat = [], interruption = null) => {

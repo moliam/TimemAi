@@ -23,3 +23,30 @@ const UNCORRELATED_REQUESTS = new Set<ClientCommand["type"]>([
 export function commandNeedsReliableDelivery(command: ClientCommand) {
   return !UNCORRELATED_REQUESTS.has(command.type);
 }
+
+// ACK routing only: never retain the submitted text, tokens or endpoint draft.
+// The Host queue has 32 slots; leave room for completed commands awaiting a
+// browser frame. Never evict a live correlation to admit another command.
+export const MAX_LIVE_CORRELATIONS = 256;
+export function commandCorrelation(command: ClientCommand) {
+  const session_id = "session_id" in command ? command.session_id : undefined;
+  switch (command.type) {
+    case "default_skills": return { type: command.type, op: command.action.op };
+    case "choice_confirm": return { type: command.type, session_id, choice_id: command.choice_id };
+    case "mcp_server_default_toggle": return { type: command.type, server_id: command.server_id };
+    case "mem_switch": return { type: command.type, path: command.path, stop_running: command.stop_running };
+    default: return { type: command.type, session_id };
+  }
+}
+
+export function sendCorrelated(
+  pending: Map<string, ReturnType<typeof commandCorrelation>>,
+  id: string | undefined,
+  command: ClientCommand,
+  send: () => void,
+): boolean {
+  if (id && (pending.has(id) || pending.size >= MAX_LIVE_CORRELATIONS)) return false;
+  send(); // Synchronous WebSocket.send; a throw must not reserve a slot.
+  if (id) pending.set(id, commandCorrelation(command));
+  return true;
+}

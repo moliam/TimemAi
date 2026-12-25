@@ -120,6 +120,28 @@ describe("function calling defaults and ownership", () => {
     expect(functionCallingDefault(modelWith("unsupported"), "openai-responses")).toBe(true);
   });
 
+  it("never records native_compaction as a template field source", () => {
+    // The Core field_sources whitelist (model_requirements.rs FIELDS) rejects
+    // any key outside the template-derived requirement fields; an extra key
+    // makes every template-created endpoint fail to save with
+    // invalid_endpoint_field_source.
+    const CORE_FIELD_SOURCES = ["name", "model", "provider", "api_protocol", "base_url", "function_calling", "stream", "reasoning_effort", "allowed_reasoning", "adaptive_reasoning", "max_llm_input_tokens", "max_llm_output_tokens"];
+    const applied = applyEndpointTemplate(blank(), { ...modelWith("supported"), id: "fixture/kimi" });
+    expect(applied.native_compaction).toBe(true);
+    expect(Object.keys(applied.requirements?.field_sources ?? {})).toEqual(
+      expect.arrayContaining(["model", "api_protocol", "base_url", "reasoning_effort"]),
+    );
+    for (const key of Object.keys(applied.requirements?.field_sources ?? {})) {
+      expect(CORE_FIELD_SOURCES).toContain(key);
+    }
+    expect(applied.requirements?.field_sources).not.toHaveProperty("native_compaction");
+    // A user toggling the preference keeps it out of the field sources too.
+    const toggled = editEndpoint(applied, { native_compaction: false });
+    expect(toggled.native_compaction).toBe(false);
+    expect(toggled.requirements?.field_sources).not.toHaveProperty("native_compaction");
+    expect(endpointDraftChanged(applied, toggled)).toBe(true);
+  });
+
   it("initializes template-owned values and preserves user overrides on ordinary routes", () => {
     const unsupported = modelWith("unsupported");
     const supported = { ...modelWith("supported"), id: "fixture/supported" };

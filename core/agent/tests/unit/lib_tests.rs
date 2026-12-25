@@ -4747,10 +4747,10 @@ fn external_reply_guidance_is_a_separate_optional_section_beside_the_user_prompt
     let guidance_at = prompt.find(EXTERNAL_REPLY_GUIDANCE_HEADING).unwrap();
     let user_at = prompt.find("USER_PROMPT_SENTINEL").unwrap();
     assert!(
-        guidance_at < user_at,
-        "guidance precedes the user-defined prompt"
+        user_at < guidance_at,
+        "the user's additional system prompt precedes runtime guidance"
     );
-    assert!(prompt.contains("## User-defined system prompt\n\nUSER_PROMPT_SENTINEL"));
+    assert!(prompt.contains("## user's additional system prompt\n\nUSER_PROMPT_SENTINEL"));
     // Intent guidance only: no fixed receipt, approval, ordering or format rule.
     for rule in [
         "must reply",
@@ -6695,12 +6695,21 @@ fn prompt_composition_partitions_the_rendered_prompt_and_isolates_thinking() {
     // are non-negative and the catalog really is the embedded catalog text.
     assert!(chars(&composition.tool_catalog) > 0);
     assert!(chars(&composition.system) > 0);
-    // Nine resident slots are always reported, in the stable id order.
+    // Every resident slot is always reported, in the stable id order: the
+    // three additional system prompts open the Resident area.
     assert_eq!(
         composition.resident_slots.len(),
         crate::PROMPT_RESIDENT_SLOT_IDS.len()
     );
-    assert_eq!(crate::PROMPT_RESIDENT_SLOT_IDS[0], "resident_work");
+    assert_eq!(
+        &crate::PROMPT_RESIDENT_SLOT_IDS[..4],
+        [
+            "resident_user_prompt",
+            "resident_team_prompt",
+            "resident_runtime_guidance",
+            "resident_work"
+        ]
+    );
 }
 
 #[test]

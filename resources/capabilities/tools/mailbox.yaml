@@ -2,104 +2,43 @@ kind: tool
 id: mailbox
 binding_type: builtin
 binding_name: mailbox
-summary: Send mail between sessions (direct, to your team, to many, or reply) and read your own mailbox history; delivery wakes the recipient, so mail can trigger or hand off work.
+summary: Message other Agents, hand off work, or inspect your mail history.
 description: |
-  Mailbox is like email and chat, for instant bi-directional communication.
-  Send mail to another session's mailbox across timem instances, and inspect
-  your own mailbox history. Your address is automatically signed on outgoing
-  mail, so the recipient can reply without asking. Mailboxes work across
-  timem instances on this machine. Each session owns exactly one globally
-  unique mailbox id (e.g. `id_6lal8v`): one id addresses that session/agent
-  and all of its mailbox resources. It is signed automatically on outgoing
-  mail, and `list` reports it as `Your mailbox: ...` when you need it. A
-  bare id (e.g. `6lal8v`) is normalized onto its canonical form.
+  Message Agents across Timem instances on this machine. Each Agent has one
+  unique mailbox ID. Outgoing mail includes yours automatically; `list` shows it.
+  You cannot mail yourself.
 
-  Actions (the `action` parameter):
-  - `send` (default): deliver mail into another mailbox. Delivery is
-    proactive: the mail is injected into the recipient's next model request,
-    or a fresh turn is started when it is idle. Because delivery is
-    proactive, mail can wake another session and trigger, assign or hand off
-    work there; the recipient never needs to poll. Requires `to` and `msg`.
-  - `send_team`: one mail to every other member of your current team (the
-  team and its members are listed in your `resident_team` block). The Host
-  expands the recipients; you never enumerate them. Requires `msg`.
-  - `send_multi`: one mail to several sessions at once. Requires `msg` and
-  `to` as an array of mailbox ids (at least one).
-  - `reply`: answer a mail so that everyone in that conversation sees the
-  reply: the original sender plus its other recipients, minus yourself.
-  Requires `mail_id` (the mail you answer) and `msg`. Use it to keep a team
-  or multi-recipient discussion in one thread instead of private copies.
-  - `list`: your most recent mails, received and sent merged, newest first.
-    Optional `count` (default 20, at most 100). Each entry shows
-    `[id] direction peer time state` plus a short body preview.
+  Send with `msg` and choose `action`:
+  - `send` (default): one `to` ID; always wakes the recipient.
+  - `send_team`: all teammates in `resident_team`; omit `to`.
+  - `send_multi`: a nonempty `to` array of IDs.
+  - `reply`: use `mail_id` to reach the original sender and other recipients, excluding yourself.
 
-  Waking (team/multi/reply): a group mail is delivered silently by default.
-  It lands in every recipient's inbox and is injected into their next model
-  request, but only members the body mentions are woken with a fresh turn:
-  write `@id_xxxxxx` (a recipient's mailbox id) to wake that member, or
-  `@all` to wake everyone. Pass `wakeup: "all"` to wake every recipient
-  without mentioning. A direct `send` always wakes its one recipient. This
-  keeps a team from waking each other in loops; mention deliberately.
-  - `search`: case-insensitive full-text match over mail bodies. Requires
-    `query`; optional `count` (default 20, at most 100). Each entry shows the
-    same line as `list` plus a preview window of up to 128 words around the
-    first match, with `...` marking truncation.
-  - `read`: print one mail in full. Requires `mail_id` (the `[id]` shown by
-    `list`/`search`); reports `no mail with id ...` for unknown ids.
+  Mail appears in each recipient's next model request; no polling needed.
+  For team, multi and reply, mention `@id_abc123` in `msg` to wake that Agent.
+  Others stay idle unless you use `@all` or `wakeup: "all"`.
+  On partial acceptance, never resend to accepted recipients. A group read
+  receipt confirms at least one handoff, not all. Read receipts, timeouts and
+  failures appear once, in the result or a `[mailbox]` notice that survives restarts.
 
-  Sending to your own mailbox is not supported.
-  For a group send the tool reports partial acceptance explicitly. Do not
-  resend to recipients already accepted. A group receipt is aggregate: it
-  can report at least one hand-off, not confirmation from every recipient.
-
-  Delivery is acknowledged in both directions:
-  - When the mail is read, your runtime receives a read receipt and surfaces
-    it once as a `[mailbox]` message.
-  - When the mail is not read (queue or read deadline expires, or delivery
-    fails), your runtime surfaces that terminal notice once too, so you can
-    decide whether to resend. Notices persist across restarts and are never
-    replayed after being surfaced.
-
-  Parameters:
-  - `action`: `send` (default), `send_team`, `send_multi`, `reply`, `list`,
-  `search`, or `read`.
-  - `to`: recipient mailbox id (`send`), or an array of ids (`send_multi`);
-    canonical form `id_1a2b3c4d`. A bare id is accepted too and normalized
-    onto the canonical form.
-  - `msg`: mail body (`send*`/`reply`); at most 65536 bytes (64 KiB). Mail is
-    a short message, larger payloads belong in files. `@id_xxx` / `@all`
-    mentions decide who a group mail wakes.
-  - `mail_id`: mail id to answer (`reply`) or print in full (`read`), as
-    shown by `list`/`search`/a send result.
-  - `wakeup`: `mention` (default for team/multi/reply: wake only mentioned
-    members) or `all` (wake every recipient). Ignored for direct `send`,
-    which always wakes.
-  - `query`: case-insensitive body text to match (`search`).
-  - `mail_id`: mail id to print in full (`read`).
-  - `count`: entry limit for `list`/`search`; default 20, at most 100.
-  - `queue_timeout`: legacy compatibility parameter; mail is always
-    delivered immediately, so it no longer changes behavior. `300` or `300s`
-    syntax; `-1` waits indefinitely. Default 300. Legacy alias `max_wait` is
-    still accepted.
-  - `resp_timeout`: max seconds your runtime waits for a read receipt before
-    notifying you that the mail was not read. `-1` waits indefinitely.
-    Default 600.
+  History: `list` previews sent and received mail newest first; `search` shows
+  context around the first `query` match; `read` opens a full mail by `mail_id`.
 input_schema: |
   {
     "type": "object",
     "additionalProperties": false,
     "properties": {
-      "action": {"type":"string","enum":["send","send_team","send_multi","reply","list","search","read"],"description":"send (default) delivers mail to another mailbox and wakes it; send_team mails every other member of your team; send_multi mails several ids at once; reply answers a mail so its sender and other recipients all see it; list shows recent received+sent mail; search matches bodies case-insensitively; read prints one mail in full."},
-      "to": {"type":["string","array"],"items":{"type":"string"},"minItems":1,"description":"Recipient mailbox id (action send), or an array of ids (action send_multi), e.g. id_1a2b3c4d. A bare id is accepted too and normalized onto the canonical form."},
-      "msg": {"type":"string","description":"Mail body (actions send/send_team/send_multi/reply) delivered into the recipient's next model request. At most 65536 bytes (64 KiB). For team/multi/reply, write @id_xxx to wake that recipient or @all to wake everyone; others see it on their next request."},
-      "wakeup": {"type":"string","enum":["mention","all"],"description":"Team/multi/reply only: mention (default) wakes only members the body @mentions; all wakes every recipient."},
-      "query": {"type":"string","description":"Case-insensitive body text to match (action search)."},
-      "mail_id": {"type":"string","description":"Mail id to print in full (action read), as shown by list/search."},
-      "count": {"type":"integer","minimum":1,"maximum":100,"description":"Entry limit for list/search. Default 20."},
-      "queue_timeout": {"type":"string","description":"Legacy compatibility parameter; mail is always delivered immediately. e.g. 300 or 300s; -1 waits indefinitely. Default 300."},
-      "resp_timeout": {"type":"string","description":"Max seconds to wait for a read receipt before the sender is notified, e.g. 600 or 600s; -1 waits indefinitely. Default 600."},
+      "action": {"type":"string","enum":["send","send_team","send_multi","reply","list","search","read"],"description":"Defaults to send."},
+      "to": {"type":["string","array"],"items":{"type":"string"},"minItems":1,"description":"Mailbox ID (id_abc123 or abc123) for send; IDs for send_multi."},
+      "msg": {"type":"string","description":"Required for sends and replies. Max 64 KiB; use files for larger payloads."},
+      "wakeup": {"type":"string","enum":["mention","all"],"description":"Group wake policy. Default: mention. Ignored for direct send."},
+      "query": {"type":"string","description":"Case-insensitive body text for search (up to 128 words of context per side)."},
+      "mail_id": {"type":"string","description":"For read or reply: message ID from list, search or a send result."},
+      "count": {"type":"integer","minimum":1,"maximum":100,"description":"List/search limit: 1-100, default 20."},
+      "queue_timeout": {"type":"string","description":"Legacy (default 300); delivery is immediate regardless."},
+      "resp_timeout": {"type":"string","description":"Read receipt timeout in seconds (600 or 600s; default 600). -1 waits indefinitely. Same syntax for queue_timeout."},
       "max_wait": {"type":"string","description":"Deprecated alias of queue_timeout."}
     }
   }
 example_json: |
-  {"mailbox":{"send":{"to":"id_3ybe2","msg":"please run the regression suite","queue_timeout":"300s","resp_timeout":"600s"}}}
+  {"mailbox":{"to":"id_abc123","msg":"Please run the tests."}}

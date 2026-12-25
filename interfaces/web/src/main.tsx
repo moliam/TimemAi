@@ -147,6 +147,7 @@ import { createPortal } from "react-dom";
 import { Appearance, applyAppearance, loadAppearance } from "./appearance";
 import { getLocale, setLocale, t, useT } from "./i18n";
 import {
+  historyPageIssue,
   createTurnHistoryHydrationQueue,
   enqueueTurnHistoryHydration,
   finishTurnHistoryHydrationChain,
@@ -363,7 +364,7 @@ import {
   savedReasoningLevel,
   toggleEndpointInChain,
 } from "./model_endpoints";
-import { createFrameEventQueue } from "./frame_event_queue";
+import { createFrameEventQueue, inboundBudget } from "./frame_event_queue";
 import {
   estimateTokensFromBytes,
   formatKilobytes,
@@ -387,7 +388,7 @@ import {
   reservedQueuedAttachmentIds,
 } from "./queued_messages";
 
-import { commandNeedsReliableDelivery } from "./command_outbox";
+import { commandNeedsReliableDelivery, commandCorrelation, sendCorrelated } from "./command_outbox";
 import type {
   MailboxSnapshotInfo,
   ResourceCapsProjection,
@@ -525,7 +526,7 @@ const WIRE_FRAME_GZIP_PREFIX = "GZ1\n";
 
 /** ≥64KiB 的大帧（hello/session_turns）由服务端发成 GZ1\n 前缀的 gzip 二进制帧
  * （axum ws 无 permessage-deflate），用原生 DecompressionStream 解码。 */
-async function parseGzipWireEvent(data: Blob | ArrayBuffer): Promise<WireEvent> {
+async function parseGzipWireEvent(data: Blob | ArrayBuffer): Promise<string> {
   const bytes =
     data instanceof Blob
       ? new Uint8Array(await data.arrayBuffer())
@@ -534,12 +535,19 @@ async function parseGzipWireEvent(data: Blob | ArrayBuffer): Promise<WireEvent> 
   if (codec !== WIRE_FRAME_GZIP_PREFIX) {
     throw new Error("unknown binary wire frame");
   }
-  const text = await new Response(
+  let decoded = 0;
+  return new Response(
     new Blob([bytes.subarray(WIRE_FRAME_GZIP_PREFIX.length)])
       .stream()
-      .pipeThrough(new DecompressionStream("gzip")),
+      .pipeThrough(new DecompressionStream("gzip"))
+      .pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          decoded += chunk.byteLength;
+          if (decoded > 64 * 1024 * 1024) throw new Error("runtime frame too large");
+          controller.enqueue(chunk);
+        },
+      })),
   ).text();
-  return JSON.parse(text) as WireEvent;
 }
 
 function initialAccessToken() {
@@ -868,6 +876,9 @@ function TimemApp() {
   const [endpointEditor, setEndpointEditor] = useState<
     ModelEndpoint | "new" | null
   >(null);
+  // Settings-scoped: a rejected upsert must be visible inside the endpoint
+  // editor, which has no chat turn to carry a system activity.
+  const [endpointSaveError, setEndpointSaveError] = useState<string | null>(null);
   const [deleteEndpointCandidates, setDeleteEndpointCandidates] = useState<
     ModelEndpoint[]
   >([]);
@@ -908,7 +919,7 @@ function TimemApp() {
   memorySettingsOpenRef.current =
     showAppearance && settingsSection === "memory";
   const [skillBaseline, setSkillBaseline] = useState(0);
-  const systemPromptReply = useRef<((reply: PromptReply) => boolean) | null>(null);
+  const systemPromptReply = useRef(new Map<string, (reply: PromptReply) => boolean>());
   const skillListener = useRef<SkillListener | null>(null);
   const defaultSkillListener = useRef<SkillListener | null>(null);
   const [showMcp, setShowMcp] = useState(false);
@@ -1018,7 +1029,7 @@ function TimemApp() {
     },
     [],
   );
-  const sentCommandsRef = useRef<Map<string, ClientCommand>>(new Map());
+  const sentCommandsRef = useRef<Map<string, ReturnType<typeof commandCorrelation>>>(new Map());
   const eventCursorRef = useRef(0);
   const semanticDeliveryRef = useRef(false);
   const creatingSessionRef = useRef(false);
@@ -1051,7 +1062,7 @@ function TimemApp() {
   const pendingMcpKeysRef = useRef<Set<string>>(new Set());
   const pendingEndpointDeleteIdsRef = useRef<Set<string>>(new Set());
   const pendingEndpointDeleteCommandRef = useRef("");
-  const turnHistoryPagesRef = useRef(new Map<string, { sessionId: string; turnId: string; records: ChatHistoryRecord[]; offset: number }>());
+  const turnHistoryPagesRef = useRef(new Map<string, { sessionId: string; turnId: string; records: ChatHistoryRecord[]; units: number; offset: number }>());
   const sessionTurnsLoadInFlightRef = useRef(new Set<string>());
   const turnHydrationQueueRef = useRef(createTurnHistoryHydrationQueue());
   const turnHydrationMissingRef = useRef(new Set<string>());
@@ -1479,9 +1490,9 @@ function TimemApp() {
       const tracedCommand =
         performanceTraceRef.current.instrumentCommand(wireCommand);
       try {
-        socket.current.send(JSON.stringify(tracedCommand));
-        if (commandId) sentCommandsRef.current.set(commandId, command);
-        return true;
+        const ws = socket.current;
+        return sendCorrelated(sentCommandsRef.current, commandId, command,
+          () => ws.send(JSON.stringify(tracedCommand)));
       } catch {
         return false;
       }
@@ -1509,7 +1520,7 @@ function TimemApp() {
   // restored-timeline hydration from flooding the Host command channel.
   const startTurnHistoryChain = useCallback((sessionId: string, turnId: string) => {
     const key = sessionTurnKey(sessionId, turnId);
-    turnHistoryPagesRef.current.set(key, { sessionId, turnId, records: [], offset: 0 });
+    turnHistoryPagesRef.current.set(key, { sessionId, turnId, records: [], units: 0, offset: 0 });
     if (!sendCommandRef.current({ type: "turn_history_page", session_id: sessionId, turn_id: turnId,
       offset: 0, scoped_failure: turnHydrationQueueRef.current.scopedFailures || undefined })) {
       turnHistoryPagesRef.current.delete(key);
@@ -2316,7 +2327,7 @@ function TimemApp() {
   // Hello resets the attempt budget so a reload gets a clean slate.
 
   const receive = useCallback(
-    function receiveWireEvent(event: WireEvent, fromSemantic = false) {
+    function receiveWireEvent(event: WireEvent, fromSemantic = false, units = 0) {
       if (!fromSemantic) {
         if (event.type === "hello") {
           // A reconnect may intentionally target an older Host, so Hello resets
@@ -2353,7 +2364,7 @@ function TimemApp() {
           socket.current?.close();
           return;
         }
-        receiveWireEvent(event.event, true);
+        receiveWireEvent(event.event, true, units);
         eventCursorRef.current = event.event_seq;
         return;
       }
@@ -2377,19 +2388,19 @@ function TimemApp() {
       if (event.type === "session_system_prompt_result" || event.type === "session_group_system_prompt_result") {
         if (!fromSemantic) {
           sentCommandsRef.current.delete(event.request_id);
-          systemPromptReply.current?.(event);
+          systemPromptReply.current.get(event.request_id)?.(event);
         }
         return;
       }
       if (event.type === "command_ack") {
         if (event.status === "accepted") {
           const pending = sentCommandsRef.current.get(event.command_id);
-          if (pending?.type === "default_skills" && pending.action.op === "apply_all") {
+          if (pending?.type === "default_skills" && pending.op === "apply_all") {
             defaultSkillListener.current?.(event);
           }
           return;
         }
-        if (event.status === "rejected" && systemPromptReply.current?.({
+        if (event.status === "rejected" && systemPromptReply.current.get(event.command_id)?.({
           request_id: event.command_id, error: event.error ?? "session_system_prompt_failed",
         })) {
           sentCommandsRef.current.delete(event.command_id);
@@ -2545,12 +2556,12 @@ function TimemApp() {
             setMemTemporaryItemsDeleting(false);
           if (completed?.type === "model_endpoint_upsert") {
             // The editor stays open on rejection; only the authoritative
-            // model_endpoints_updated event closes it after a commit.
-            reportUiError(
-              t("errors.endpointSaveTitle"),
-              endpointSaveErrorMessage(event.error),
-              "system",
-            );
+            // model_endpoints_updated event closes it after a commit. The
+            // settings panel has no chat turn, so the rejection is also shown
+            // inside the editor rather than only as a system activity.
+            const detail = endpointSaveErrorMessage(event.error);
+            setEndpointSaveError(detail);
+            reportUiError(t("errors.endpointSaveTitle"), detail, "system");
             return;
           }
           if (completed?.type === "model_endpoint_delete_many") {
@@ -2687,6 +2698,8 @@ function TimemApp() {
         return;
       }
       if (event.type === "hello") {
+        sentCommandsRef.current.clear();
+        turnJumpLocatedMissingRef.current.clear();
         turnHistoryPagesRef.current.clear();
         // A new baseline may point at another MEM or a newer Host that can
         // now read the same IDs. Do not inherit a previous permanent miss.
@@ -3399,6 +3412,7 @@ function TimemApp() {
         setServer((current) =>
           current ? { ...current, model_endpoints: event.endpoints } : current,
         );
+        setEndpointSaveError(null);
         setEndpointEditor(null);
         const availableEndpointIds = new Set(
           event.endpoints.map((endpoint) => endpoint.id),
@@ -3496,7 +3510,11 @@ function TimemApp() {
         const key = sessionTurnKey(event.session_id, event.turn_id);
         const pending = turnHistoryPagesRef.current.get(key);
         if (!pending || pending.offset !== event.offset) return;
-        if (event.type === "turn_history_page_failed") {
+        pending.units += units;
+        const issue = event.type === "turn_history_page" && historyPageIssue(
+          pending.offset, event.records.length, event.next_offset, pending.units,
+        );
+        if (event.type === "turn_history_page_failed" || issue) {
           // Never install a partial chain over the authoritative preview. A
           // permanent size failure must not reset other commands or retry on render.
           turnHistoryPagesRef.current.delete(key);
@@ -3505,7 +3523,8 @@ function TimemApp() {
           // The user may be expanding an older turn while another is active.
           const activity: Activity = {
             id: clientId(), sessionId: event.session_id, tone: "error",
-            title: t("timeline.detailTooLarge"), detail: t("timeline.detailPreviewKept"), createdAt: Date.now(),
+            title: issue === "invalid" ? t("timeline.detailInvalid") : issue === "large" ? t("timeline.detailChainTooLarge") : t("timeline.detailTooLarge"),
+            detail: t("timeline.detailPreviewKept"), createdAt: Date.now(),
           };
           setSessions((current) => current.map((session) => session.session_id !== event.session_id ? session
             : appendTurnEvent(session, event.turn_id, {
@@ -3552,7 +3571,7 @@ function TimemApp() {
       if (event.type === "session_turn_located") {
         if (!event.found) {
           // 收藏指向已删除/轮转的内容：记录为缺失，跳转状态机据此放弃。
-          turnJumpLocatedMissingRef.current.add(`${event.session_id}\u0000${event.turn_id}`);
+          markTurnHistoryMissing(turnJumpLocatedMissingRef.current, `${event.session_id}\u0000${event.turn_id}`);
           setTurnJumpLocateRevision((value) => value + 1);
           return;
         }
@@ -3959,9 +3978,7 @@ function TimemApp() {
     let retryAttempt = 0;
     let hasConnectedOnce = false;
     let disconnectNoticeShown = false;
-    const inboundEvents = createFrameEventQueue<WireEvent>({
-      consume: (events) => events.forEach((event) => receive(event)),
-    });
+    let disposeInbound: (() => void) | undefined;
     const connect = () => {
       if (stopped) return;
       const scheme = window.location.protocol === "https:" ? "wss" : "ws";
@@ -3984,8 +4001,22 @@ function TimemApp() {
         // mailbox caches so the active session refetches after the snapshot.
         setMailboxBySession({});
       };
+      const budget = inboundBudget();
+      const live = () => !stopped && socket.current === ws && ws.readyState === WebSocket.OPEN;
+      const inboundEvents = createFrameEventQueue<{ event: WireEvent; units: number }>({
+        consume: (items) => items.forEach(({ event, units }) => {
+          budget.release(units);
+          if (live()) receive(event, false, units);
+        }),
+      });
+      disposeInbound = inboundEvents.dispose;
       ws.onclose = () => {
-        if (socket.current === ws) socket.current = null;
+        inboundEvents.dispose();
+        if (socket.current === ws) {
+          sentCommandsRef.current.clear();
+          turnHistoryPagesRef.current.clear();
+          socket.current = null;
+        }
         if (stopped) return;
         setConnected(false);
         setSnapshotReady(false);
@@ -4014,25 +4045,33 @@ function TimemApp() {
       ws.onerror = () => setConnected(false);
       let inboundChain: Promise<void> = Promise.resolve();
       ws.onmessage = (message) => {
-        // 大帧异步解压也要保持到达顺序：串行 promise 链保证语义事件不乱序。
+        if (!live()) return;
+        const data: unknown = message.data;
+        const size = typeof data === "string" ? data.length
+          : data instanceof Blob ? data.size : (data as ArrayBuffer).byteLength;
+        if (!budget.reserve(size)) return ws.close(4008, "Inbound backlog full");
+        // Keep asynchronous decompression ordered, including across a disconnect.
         inboundChain = inboundChain
           .then(async () => {
-            const data: unknown = message.data;
-            const event =
-              typeof data === "string"
-                ? (JSON.parse(data) as WireEvent)
-                : await parseGzipWireEvent(data as Blob | ArrayBuffer);
-            inboundEvents.enqueue(event, isLiveTurnProgressEvent(event));
+            if (!live()) return;
+            const text = typeof data === "string" ? data
+              : await parseGzipWireEvent(data as Blob | ArrayBuffer);
+            if (!live()) return;
+            budget.release(size);
+            const units = text.length;
+            if (!budget.reserve(units)) return ws.close(4008, "Decoded backlog full");
+            const event = JSON.parse(text) as WireEvent;
+            inboundEvents.enqueue({ event, units }, isLiveTurnProgressEvent(event));
           })
           .catch(() => {
-            /* Ignore malformed transport data. */
+            if (live()) ws.close(4007, "Invalid runtime frame");
           });
       };
     };
     connect();
     return () => {
       stopped = true;
-      inboundEvents.dispose();
+      disposeInbound?.();
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       cancelAllPendingSessionApiKeyCommands();
       cancelEndpointShare();
@@ -4576,11 +4615,18 @@ function TimemApp() {
     ) === false
       ? headerModelEndpoint?.name ?? headerModelLabel
       : undefined;
+  // A rejected upsert is shown inside the editor; it belongs to that draft
+  // only. Opening, closing or switching the editor never carries it over.
+  const showEndpointEditor = useCallback((next: ModelEndpoint | "new" | null) => {
+    setEndpointSaveError(null);
+    setEndpointEditor(next);
+  }, []);
   const openEndpointSettings = () => {
     setShowRuntime(false);
     setShowMcp(false);
     setShowToolRepo(false);
     setSettingsSection("endpoints");
+    setEndpointSaveError(null);
     setEndpointEditor(null);
     setShowAppearance(true);
   };
@@ -6353,9 +6399,10 @@ function TimemApp() {
               onClose={closeSettingsCenter}
               onRefreshTemporaryItems={refreshMemTemporaryItems}
               onDeleteTemporaryItems={deleteMemTemporaryItems}
-              onEditEndpoint={setEndpointEditor}
+              onEditEndpoint={showEndpointEditor}
               onDeleteEndpoint={setDeleteEndpointCandidates}
               endpointDeletePending={pendingEndpointDelete}
+              endpointSaveError={endpointSaveError}
               onRevealEndpoint={revealModelEndpoint}
               onSaveEndpoint={saveModelEndpoint}
               onSaveTemporaryPolicy={saveMemTemporaryPolicy}
@@ -18979,6 +19026,7 @@ type SettingsCenterProps = {
   endpointDeletePending: boolean;
   onRevealEndpoint: (endpointId: string) => void;
   onSaveEndpoint: (endpoint: ModelEndpointDraft) => void;
+  endpointSaveError: string | null;
 };
 
 const SettingsCenter = memo(function SettingsCenter(
@@ -19062,6 +19110,7 @@ const SettingsCenter = memo(function SettingsCenter(
     endpointDeletePending,
     onRevealEndpoint,
     onSaveEndpoint,
+    endpointSaveError,
   } = props;
   const [days, setDays] = useState<1 | 5 | 10 | null>(retentionDays);
   const [temporaryCapacity, setTemporaryCapacity] = useState<number | null>(
@@ -19680,6 +19729,7 @@ const SettingsCenter = memo(function SettingsCenter(
                 deletePending={endpointDeletePending}
                 onReveal={onRevealEndpoint}
                 onSave={onSaveEndpoint}
+                saveError={endpointSaveError}
               />
             )}
             {section === "context" && (
@@ -20848,6 +20898,7 @@ function EndpointSettingsPane({
   deletePending,
   onReveal,
   onSave,
+  saveError,
 }: {
   shareTransport: ShareTransport;
   catalog: CatalogModel[];
@@ -20867,6 +20918,7 @@ function EndpointSettingsPane({
   deletePending: boolean;
   onReveal: (endpointId: string) => void;
   onSave: (endpoint: ModelEndpointDraft) => void;
+  saveError: string | null;
 }) {
   const [shareTarget, setShareTarget] = useState<ModelEndpoint | "import" | null>(null);
   const closeEndpointShare = useCallback(() => setShareTarget(null), []);
@@ -20939,6 +20991,7 @@ function EndpointSettingsPane({
           }
           onClose={() => onEdit(null)}
           onSave={onSave}
+          saveError={saveError}
         />
       </section>
     );
@@ -21914,7 +21967,9 @@ function ModelEndpointEditor({
   revealedPrivateCaPem,
   onClose,
   onSave,
+  saveError,
 }: {
+  saveError?: string | null;
   catalog: CatalogModel[];
   providers: ProviderSpec[];
   endpoint?: ModelEndpoint;
@@ -22133,6 +22188,11 @@ function ModelEndpointEditor({
           </div>
         </div>
       </div>
+      {saveError && (
+        <div className="endpoint-editor-error" role="alert">
+          {t("errors.endpointSaveTitle")}{saveError ? `：${saveError}` : ""}
+        </div>
+      )}
       <div className="endpoint-catalog-picker">
         <label className="endpoint-catalog-picker-field" title={t("endpoints.useTemplateHint")}>
           <span>{t("endpoints.useTemplate")}</span>

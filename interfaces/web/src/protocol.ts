@@ -100,7 +100,10 @@ export type WorkerRoleLibrary = {
   roles: WorkerRole[];
   groups: WorkerRoleGroup[];
 };
-export type SessionGroup = { id: string; name: string };
+/** A team as listed to clients: identity only. The team prompt is read and
+ * written only through the `session_group_system_prompt_*` commands, so list
+ * broadcasts, snapshots and replays never carry it. */
+export type SessionGroup = { id: string; name: string; has_system_prompt?: boolean };
 
 export type TurnToken = {
   session_id: string;
@@ -874,6 +877,7 @@ export type SkillResult =
 
 export type WireEvent =
   | { type: "session_system_prompt_result"; session_id: string; request_id: string; text: string }
+  | { type: "session_group_system_prompt_result"; group_id: string; request_id: string; text: string }
   | { type: "default_skill_result"; request_id: string; result: SkillResult }
   | { type: "default_skills_changed"; sessions_changed?: boolean; template_changed?: boolean }
   | { type: "skill_result"; session_id: string; request_id: string; result: SkillResult }
@@ -1161,6 +1165,8 @@ export type WireEvent =
 export type ClientCommand =
   | { type: "session_system_prompt_get"; session_id: string }
   | { type: "session_system_prompt_update"; session_id: string; text: string; previous: string }
+  | { type: "session_group_system_prompt_get"; session_id: string; group_id: string }
+  | { type: "session_group_system_prompt_update"; session_id: string; group_id: string; text: string; previous: string }
   | { type: "default_skills"; action: DefaultSkillAction }
   | { type: "skills"; session_id: string; action: SkillAction }
   | {

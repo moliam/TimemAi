@@ -24,8 +24,8 @@ use work_diagrams::WorkDiagrams;
 
 use crate::semantic_delivery::OrderedEventDelivery;
 use crate::session_groups::{
-    load_session_groups, normalize_session_group_name, save_session_groups, SessionGroup,
-    MAX_SESSION_GROUPS,
+    load_session_groups, normalize_session_group_name, normalize_session_group_system_prompt,
+    save_session_groups, SessionGroup, SessionGroupSummary, MAX_SESSION_GROUPS,
 };
 use crate::session_teams::render_resident_team;
 use crate::web_instance::{WebInstanceInfo, WebInstanceLease, WebInstanceRegistration};
@@ -1015,14 +1015,14 @@ struct WebTurn {
     final_answer: Option<String>,
     completion: Option<Value>,
     /// True when restored/snapshot events were slimmed (256-byte string cap,
-    /// core.action skeleton, snapshot tail cap). Live turns keep full events.
+    /// core.action skeleton, snapshot tail cap). Live turns keep a full-fidelity window.
     /// Clients use this flag to pull full detail via `turn_history_page`
     /// instead of rendering `…[truncated]` previews.
     #[serde(skip_serializing_if = "is_false")]
     events_slimmed: bool,
     /// Total events this turn recorded before transport trimming. Lets clients
     /// decide whether a restored turn is cheap enough to hydrate in full; 0
-    /// for live turns, whose projected events are already complete.
+    /// for live turns, which use a rolling projection instead.
     history_event_count: usize,
     /// Authoritative begin-to-end file-change summary of the turn. The host
     /// folds it as events arrive (and once from the full raw history when a
@@ -1581,8 +1581,11 @@ enum WireEvent {
     SessionDeleted {
         session_id: String,
     },
+    /// Team identities only (`has_system_prompt` marks a prompt). Carrying
+    /// `SessionGroup` here would keep every team's prompt inside a broadcast
+    /// value even though serialisation narrows it.
     SessionGroupsUpdated {
-        groups: Vec<SessionGroup>,
+        groups: Vec<SessionGroupSummary>,
     },
     /// A Session moved into, out of, or between teams. The Web protocol has
     /// carried this event since groups were introduced; the Host now emits it.
@@ -1639,6 +1642,11 @@ enum WireEvent {
     },
     SessionSystemPromptResult {
         session_id: String,
+        request_id: String,
+        text: String,
+    },
+    SessionGroupSystemPromptResult {
+        group_id: String,
         request_id: String,
         text: String,
     },
@@ -1896,7 +1904,7 @@ struct WebSnapshot {
     server: ServerInfo,
     sessions: Vec<WebSession>,
     role_library: WorkerRoleLibrary,
-    session_groups: Vec<SessionGroup>,
+    session_groups: Vec<SessionGroupSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2411,6 +2419,23 @@ enum ClientCommand {
         text: String,
         previous: String,
     },
+    /// Reads a team's shared system prompt on behalf of `session_id`, which
+    /// must currently be a member (the dialog only opens from a member). The
+    /// result is delivered only to the requester and never replayed.
+    SessionGroupSystemPromptGet {
+        session_id: String,
+        group_id: String,
+    },
+    /// Replaces a team's shared system prompt on behalf of `session_id`.
+    /// `previous` is the text the client last read (optimistic concurrency,
+    /// like the Agent prompt). The requester must still be a member, so a
+    /// dialog left open on a team the Agent has left cannot write to it.
+    SessionGroupSystemPromptUpdate {
+        session_id: String,
+        group_id: String,
+        text: String,
+        previous: String,
+    },
     SessionWorkInstructionRefresh {
         session_id: String,
     },
@@ -2602,6 +2627,8 @@ impl ClientCommand {
             | Self::SessionGroupDelete { .. }
             | Self::SessionGroupsReorder { .. }
             | Self::SessionGroupMove { .. }
+            | Self::SessionGroupSystemPromptGet { .. }
+            | Self::SessionGroupSystemPromptUpdate { .. }
             | Self::SessionReorder { .. } => Some("session-groups".to_string()),
             Self::SessionCreate {
                 group_id: Some(_), ..
@@ -2709,6 +2736,8 @@ impl ClientCommand {
                 ..
             } | Self::SessionSystemPromptGet { .. }
                 | Self::SessionSystemPromptUpdate { .. }
+                | Self::SessionGroupSystemPromptGet { .. }
+                | Self::SessionGroupSystemPromptUpdate { .. }
                 | Self::SessionApiKeyReveal { .. }
                 | Self::McpServerSecretsReveal { .. }
                 | Self::ModelEndpointSecretReveal { .. }
@@ -2722,6 +2751,8 @@ impl ClientCommand {
             Self::DefaultSkills { .. } | Self::Skills { .. } | Self::ModelEndpointShareImport { .. }
                 | Self::SessionSystemPromptGet { .. }
                 | Self::SessionSystemPromptUpdate { .. }
+                | Self::SessionGroupSystemPromptGet { .. }
+                | Self::SessionGroupSystemPromptUpdate { .. }
                 | Self::TurnHistoryPage { .. }
                 | Self::HistoryPage { .. }
                 | Self::SessionTurnLocate { .. }
@@ -5298,10 +5329,13 @@ fn handle_command_with_external_access(
                 groups.push(SessionGroup {
                     id: unique_web_id("session_group"),
                     name,
+                    system_prompt: String::new(),
                 });
                 Ok(())
             })?;
-            let event = WireEvent::SessionGroupsUpdated { groups };
+            let event = WireEvent::SessionGroupsUpdated {
+                groups: groups.iter().map(SessionGroupSummary::from).collect(),
+            };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
@@ -5319,7 +5353,9 @@ fn handle_command_with_external_access(
             // The team name is the first line of every member's roster.
             let members = group_members(state, &group_id);
             let _ = sync_team_rosters(state, &members);
-            let event = WireEvent::SessionGroupsUpdated { groups };
+            let event = WireEvent::SessionGroupsUpdated {
+                groups: groups.iter().map(SessionGroupSummary::from).collect(),
+            };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
@@ -5351,7 +5387,9 @@ fn handle_command_with_external_access(
                 }
                 Ok(())
             })?;
-            let event = WireEvent::SessionGroupsUpdated { groups };
+            let event = WireEvent::SessionGroupsUpdated {
+                groups: groups.iter().map(SessionGroupSummary::from).collect(),
+            };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
@@ -5382,7 +5420,9 @@ fn handle_command_with_external_access(
                 *current = groups;
                 Ok(())
             })?;
-            let event = WireEvent::SessionGroupsUpdated { groups };
+            let event = WireEvent::SessionGroupsUpdated {
+                groups: groups.iter().map(SessionGroupSummary::from).collect(),
+            };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
@@ -6301,6 +6341,7 @@ fn handle_command_with_external_access(
                     return Err(error);
                 }
                 if let Some(turn_id) = cancelled_session.cancelling_turn_id.as_deref() {
+                    choice::cancel_turn(state, &session_id, turn_id);
                     agent_api::close_turn(state, &session_id, Some(turn_id));
                 }
                 publish_semantic(
@@ -6788,6 +6829,40 @@ fn handle_command_with_external_access(
                 text,
                 session_id,
                 request_id: request_id.into(),
+            }));
+        }
+        ClientCommand::SessionGroupSystemPromptGet {
+            session_id,
+            group_id,
+        } => {
+            let request_id = command_id.ok_or("session_group_system_prompt_request_id_required")?;
+            ensure_session_group_member(state, &session_id, &group_id)?;
+            let text = current_mem_state(state)?
+                .session_groups
+                .iter()
+                .find(|group| group.id == group_id)
+                .ok_or("session_group_not_found")?
+                .system_prompt
+                .clone();
+            return Ok(Some(WireEvent::SessionGroupSystemPromptResult {
+                group_id,
+                request_id: request_id.into(),
+                text,
+            }));
+        }
+        ClientCommand::SessionGroupSystemPromptUpdate {
+            session_id,
+            group_id,
+            text,
+            previous,
+        } => {
+            let request_id = command_id.ok_or("session_group_system_prompt_request_id_required")?;
+            ensure_session_group_member(state, &session_id, &group_id)?;
+            let text = update_session_group_system_prompt(state, &group_id, text, &previous)?;
+            return Ok(Some(WireEvent::SessionGroupSystemPromptResult {
+                group_id,
+                request_id: request_id.into(),
+                text,
             }));
         }
         ClientCommand::SessionWorkInstructionRefresh { session_id } => {
@@ -12895,22 +12970,31 @@ fn apply_mailbox_receipt(
     apply_mailbox_receipt_to_entry(sent, receipt)
 }
 
+/// The recipients a terminal notice names. The sender ledger stores group mail
+/// as `first+N`; that is an index label, not an address, so notices name the
+/// recorded recipients instead.
+fn mailbox_notice_peers(sent: &MailboxEntry) -> String {
+    if sent.recipients.is_empty() {
+        sent.peer.clone()
+    } else {
+        sent.recipients.join(", ")
+    }
+}
+
 fn mailbox_terminal_notice(sent: &MailboxEntry) -> Option<String> {
     if sent.notified || sent.dir != "out" {
         return None;
     }
+    let peers = mailbox_notice_peers(sent);
     let text = match sent.state.as_str() {
         "read" if sent.recipients.len() > 1 => format!(
             "[mailbox] 群发邮件 {} 至少有一名收件方已接收；这不是全员回执",
             sent.id
         ),
-        "read" => format!("[mailbox] 邮件 {} 已被 {} 读取", sent.id, sent.peer),
-        "timeout" => format!(
-            "[mailbox] 邮件 {} 未被 {} 读取（已读超时）",
-            sent.id, sent.peer
-        ),
-        "discarded" => format!("[mailbox] 邮件 {} 被 {} 丢弃（未读取）", sent.id, sent.peer),
-        "failed" => format!("[mailbox] 邮件 {} 投递到 {} 失败", sent.id, sent.peer),
+        "read" => format!("[mailbox] 邮件 {} 已被 {} 读取", sent.id, peers),
+        "timeout" => format!("[mailbox] 邮件 {} 未被 {} 读取（已读超时）", sent.id, peers),
+        "discarded" => format!("[mailbox] 邮件 {} 被 {} 丢弃（未读取）", sent.id, peers),
+        "failed" => format!("[mailbox] 邮件 {} 投递到 {} 失败", sent.id, peers),
         _ => return None,
     };
     Some(text)
@@ -13342,16 +13426,16 @@ pub(crate) struct SessionRosterEntry {
 /// other member with its mailbox address. Members that never minted a
 /// mailbox are listed with a placeholder so the model does not guess ids.
 fn resident_team_for(state: &AppState, session_id: &str) -> Option<String> {
-    let (group_id, groups, peers) = {
+    let (group_name, peers) = {
         let sessions = state.sessions.lock().ok()?;
         let session = sessions.get(session_id)?;
         let group_id = session.group_id.clone()?;
-        let groups = current_mem_state(state).ok()?.session_groups;
-        let group_name = groups
-            .iter()
-            .find(|group| group.id == group_id)?
-            .name
-            .clone();
+        let group_name = with_session_groups(state, |groups| {
+            groups
+                .iter()
+                .find(|group| group.id == group_id)
+                .map(|group| group.name.clone())
+        })??;
         let mut peers: Vec<SessionRosterEntry> = sessions
             .values()
             .filter(|peer| {
@@ -13364,10 +13448,9 @@ fn resident_team_for(state: &AppState, session_id: &str) -> Option<String> {
             })
             .collect();
         peers.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-        (group_name, groups, peers)
+        (group_name, peers)
     };
-    let _ = groups;
-    Some(render_resident_team(&group_id, &peers))
+    Some(render_resident_team(&group_name, &peers))
 }
 
 /// Pushes the current roster of each listed Session's team into its primary
@@ -13378,9 +13461,14 @@ fn sync_team_rosters(state: &AppState, session_ids: &[String]) -> Result<(), Str
     let mut first_error = None;
     for session_id in session_ids {
         let team = resident_team_for(state, session_id);
-        match primary_worker_handle(state, session_id)
-            .and_then(|worker| worker.update_session_team(team))
-        {
+        // Membership defines both projections: the roster and the team-wide
+        // prompt travel together so a moved member never keeps the old team's
+        // prompt.
+        let team_prompt = team_prompt_for(state, session_id);
+        match primary_worker_handle(state, session_id).and_then(|worker| {
+            worker.update_session_team(team)?;
+            worker.update_team_system_prompt(team_prompt.unwrap_or_default())
+        }) {
             Ok(()) => {}
             Err(error) => {
                 // A Session without a bound worker (just created, or being
@@ -14921,6 +15009,121 @@ fn update_session_system_prompt(
     Ok(text)
 }
 
+/// The requester must be a current member of the team it addresses. The
+/// dialog is keyed to the Host's own membership view, so this only fails when
+/// a dialog outlived a move or a leave in another window.
+fn ensure_session_group_member(
+    state: &AppState,
+    session_id: &str,
+    group_id: &str,
+) -> Result<(), String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned".to_string())?;
+    let member = sessions
+        .get(session_id)
+        .ok_or("session_not_found")?
+        .group_id
+        .as_deref()
+        == Some(group_id);
+    if member {
+        Ok(())
+    } else {
+        Err("session_group_system_prompt_not_member".into())
+    }
+}
+
+/// Replaces a team's shared system prompt. The store is the authority: the
+/// `previous` check, validation and persistence all happen under the MEM
+/// lock so two editors of the same team cannot interleave. Every member's
+/// bound workers then receive the new projection; a member without a worker
+/// picks it up when its worker binds. The prompt itself is persisted, never
+/// the projection.
+fn update_session_group_system_prompt(
+    state: &AppState,
+    group_id: &str,
+    text: String,
+    previous: &str,
+) -> Result<String, String> {
+    let text = normalize_session_group_system_prompt(&text)?;
+    if state.session_restore_in_progress.load(Ordering::SeqCst) {
+        return Err("session_group_system_prompt_restoring".into());
+    }
+    {
+        let mut mem = state
+            .mem
+            .lock()
+            .map_err(|_| "mem_state_poisoned".to_string())?;
+        let group = mem
+            .session_groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+            .ok_or("session_group_not_found")?;
+        if group.system_prompt != previous {
+            return Err("session_group_system_prompt_conflict".into());
+        }
+        if group.system_prompt == text {
+            return Ok(text);
+        }
+        let mut groups = mem.session_groups.clone();
+        groups
+            .iter_mut()
+            .find(|candidate| candidate.id == group_id)
+            .expect("group present")
+            .system_prompt
+            .clone_from(&text);
+        save_session_groups(&mem.layout.memory_dir(), &groups)?;
+        mem.session_groups = groups;
+    };
+    // Persisted: project into every member. Failures are reported per worker
+    // and repaired by the next roster sync; the next sync also covers members
+    // whose worker was not bound yet.
+    if let Err(error) = sync_team_rosters(state, &group_members(state, group_id)) {
+        eprintln!("[timem_web_warning] session_group_system_prompt_worker_update_failed: {error}");
+    }
+    let event = WireEvent::SessionGroupsUpdated {
+        groups: session_group_summaries(state)?,
+    };
+    publish_semantic(state, event);
+    Ok(text)
+}
+
+/// Reads the team list under the MEM lock without cloning the whole MEM
+/// state (which carries every team's prompt text).
+fn with_session_groups<T>(state: &AppState, read: impl FnOnce(&[SessionGroup]) -> T) -> Option<T> {
+    let mem = state.mem.lock().ok()?;
+    Some(read(&mem.session_groups))
+}
+
+/// The team prompt projected for `session_id`: its team's prompt, or `None`
+/// when the Session is in no team.
+fn team_prompt_for(state: &AppState, session_id: &str) -> Option<String> {
+    let group_id = {
+        let sessions = state.sessions.lock().ok()?;
+        sessions.get(session_id)?.group_id.clone()?
+    };
+    with_session_groups(state, |groups| {
+        groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .map(|group| group.system_prompt.clone())
+    })?
+}
+
+/// Team identities for a broadcast or snapshot; never the prompt text.
+fn session_group_summaries(state: &AppState) -> Result<Vec<SessionGroupSummary>, String> {
+    let mem = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned".to_string())?;
+    Ok(mem
+        .session_groups
+        .iter()
+        .map(SessionGroupSummary::from)
+        .collect())
+}
+
 fn persist_web_session(state: &AppState, session_id: &str) -> Result<(), String> {
     // Keep the Session locked through the write so a concurrent metadata
     // save cannot restore a snapshot taken before a System prompt edit.
@@ -15805,16 +16008,43 @@ fn attach_worker_to_session_context(
     let session = sessions
         .get_mut(session_id)
         .ok_or_else(|| "session_not_found".to_string())?;
-    if session.user_system_prompt != user_system_prompt {
-        let manager = state
-            .manager
-            .lock()
-            .map_err(|_| "worker_manager_poisoned")?;
-        let handle = manager
-            .handle(&worker_id)
-            .ok_or("created_worker_not_found")?;
-        handle.update_user_system_prompt(session.user_system_prompt.clone())?;
+    // Read both projections while the sessions lock is held, then release it
+    // before touching the manager: `team_prompt_for` re-locks `sessions`, so
+    // calling it here would deadlock the Mutex, and holding it across a worker
+    // call would block every other Session. The team prompt is initialised
+    // unconditionally on every bind, not only when the Agent's own prompt
+    // changed, so a rebuilt worker never starts without its team's prompt.
+    let user_system_prompt_now = session.user_system_prompt.clone();
+    let team_prompt_now = {
+        let group_id = session.group_id.clone();
+        match group_id {
+            Some(group_id) => current_mem_state(state)
+                .ok()
+                .and_then(|mem| {
+                    mem.session_groups
+                        .into_iter()
+                        .find(|group| group.id == group_id)
+                        .map(|group| group.system_prompt)
+                })
+                .unwrap_or_default(),
+            None => String::new(),
+        }
+    };
+    let manager = state
+        .manager
+        .lock()
+        .map_err(|_| "worker_manager_poisoned")?;
+    let handle = manager
+        .handle(&worker_id)
+        .ok_or("created_worker_not_found")?;
+    if user_system_prompt_now != user_system_prompt {
+        handle.update_user_system_prompt(user_system_prompt_now)?;
     }
+    handle.update_team_system_prompt(team_prompt_now)?;
+    drop(manager);
+    let session = sessions
+        .get_mut(session_id)
+        .ok_or_else(|| "session_not_found".to_string())?;
     let context = session
         .contexts
         .iter_mut()
@@ -20143,6 +20373,9 @@ fn append_turn_event(
         created_at_ms,
         timeline_seq: Some(timeline_seq),
     });
+    // Bound the Host copy too, including transient output. History below uses
+    // the original payload, independent of the live projection window.
+    trim_turn_events(&mut turn.events, LIVE_TURN_EVENT_LIMIT);
     // Mid-run `core.action` "output" snapshots are live-only projection
     // events (capped per action): the authoritative finish event carries the
     // final bounded preview into history, so streaming updates stay transient.
@@ -22508,6 +22741,10 @@ fn handle_scoped_worker_event(
                         session.pending_turn_id = None;
                         session.cancelling_turn_id = None;
                         if let Some(active_turn_id) = turn_id.as_deref() {
+                            // Invalidate picks before an idle session becomes visible to dispatch.
+                            if !should_resubmit_unconsumed_supplements {
+                                choice::cancel_turn(state, session_id, active_turn_id);
+                            }
                             if let Some(turn) = session
                                 .turns
                                 .iter_mut()
@@ -22608,11 +22845,6 @@ fn handle_scoped_worker_event(
             }
             let _ = persist_web_session(state, session_id);
             let finished_external_turn = turn_id.clone();
-            if !should_resubmit_unconsumed_supplements {
-                if let Some(turn_id) = turn_id.as_deref() {
-                    choice::cancel_turn(state, session_id, turn_id);
-                }
-            }
             terminal_outcome["message_id"] = json!(message_id);
             publish_core_semantic(
                 state,
@@ -23018,10 +23250,11 @@ fn set_worker_state(state: &AppState, session_id: &str, worker_id: &str, worker_
 /// shrink the reported file set.
 const RESTORED_TURN_EVENT_LIMIT: usize = 40;
 
-/// Keep the newest `RESTORED_TURN_EVENT_LIMIT` events and report whether
-/// anything was dropped.
-fn trim_restored_turn_events(events: &mut Vec<WebTurnEvent>) -> bool {
-    let excess = events.len().saturating_sub(RESTORED_TURN_EVENT_LIMIT);
+const LIVE_TURN_EVENT_LIMIT: usize = 2000;
+
+/// Keep diagram evidence inside the window, then the newest remaining rows.
+fn trim_turn_events(events: &mut Vec<WebTurnEvent>, limit: usize) -> bool {
+    let excess = events.len().saturating_sub(limit);
     if excess == 0 {
         return false;
     }
@@ -23096,7 +23329,7 @@ fn slim_turn_for_snapshot_transport(turn: &mut WebTurn) {
 /// All evidence has already been folded. Select the bounded window (including
 /// protected diagram events) *before* cloning or walking any JSON for preview.
 fn slim_terminal_events(turn: &mut WebTurn) {
-    turn.events_slimmed |= trim_restored_turn_events(&mut turn.events);
+    turn.events_slimmed |= trim_turn_events(&mut turn.events, RESTORED_TURN_EVENT_LIMIT);
     for event in &mut turn.events {
         let payload = slim_restored_action_event(
             truncate_restored_event_value(event.payload.clone(), 0),
@@ -23272,8 +23505,18 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             include_reasoning_in_context: default_include_reasoning_in_context(),
             restore_prompt_context_on_startup: default_restore_prompt_context_on_startup(),
         });
-    let (role_library, session_groups) = current_mem_state(state)
-        .map(|mem| (mem.role_library, mem.session_groups))
+    let (role_library, session_groups) = state
+        .mem
+        .lock()
+        .map(|mem| {
+            (
+                mem.role_library.clone(),
+                mem.session_groups
+                    .iter()
+                    .map(SessionGroupSummary::from)
+                    .collect(),
+            )
+        })
         .unwrap_or_default();
     WebSnapshot {
         choices: choice::snapshot(state),

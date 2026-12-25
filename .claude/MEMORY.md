@@ -1,5 +1,5 @@
 # MEMORY.md — TimemAi Index
-<!-- Hard limit: 200 lines | Warning at 180 | Last updated: 2026-12-25 -->
+<!-- Hard limit: 200 lines | Warning at 180 | Last updated: 2026-12-26 -->
 
 这是仓库开发知识索引，路径和命令以仓库根为基准。先定位问题，再读相关章节，不整库加载。
 规则以 [AGENTS.md](../AGENTS.md) 和目标 `module_boundary.md` 为准；实现现状用源码、行为测试和对应版本核实。
@@ -16,7 +16,7 @@
 | 仓库入口 | [project_structure.md](claude_docs/project_structure.md) | 8 个 Rust 包、一个 `timem`；`dispatch_mode` 分流 Web、Shell、attach、diagram；团队折叠与拖拽仅处理可见成员 |
 | 构建与产物 | [build_system.md](claude_docs/build_system.md) | rustc 与 Cargo 均 ≥ 1.89.0；pnpm 生成受控 `dist`，Cargo 嵌入界面和绘图 worker |
 | 运行与部署 | [hardware_ops.md](claude_docs/hardware_ops.md) | 单 MEM 独占、隔离启动、Shell 配置优先级、平台安装、作业树配额与升级 |
-| 架构与所有权 | [architecture.md](claude_docs/architecture.md) | Core 掌管 Turn；模型调档仅当轮，手选保存为 Agent×接入点默认；已发 `PromptCut` 才证明消费，未消费任务转 Session FIFO；子任务不结束主轮；Web `choice` 由 Host 仲裁并投递；产品显示 Agent，内部保留 Session |
+| 架构与所有权 | [architecture.md](claude_docs/architecture.md) | Core 掌管 Turn；模型调档仅当轮，手选保存为 Agent×接入点默认；已发 `PromptCut` 才证明消费，未消费任务转 Session FIFO；子任务不结束主轮；Web `choice` 确认即投原轮，不分展示位置；产品显示 Agent，内部保留 Session |
 | API 与投递 | [api_overview.md](claude_docs/api_overview.md) | `/ws` 上 `hello` 定基线、语义事件有序、缺口重连；ACK 不替代投影；侧栏 globe-check 只认 Host 有效接收状态；普通外部 API 复用 WebUI 授权；飞书托管独立绑定，重启后首个 Web 客户端可选恢复，机器人和消息来源随问题传递；未运行的 Lark 事件总线可省略消费者计数 |
 | 数据与恢复 | [data_model.md](claude_docs/data_model.md) | 固定配置取租约后对齐；会话元数据、历史、模型上下文分存；重启不自动重发，SQLite 图源按会话隔离 |
 | Prompt 与能力 | [prompt_skills.md](claude_docs/prompt_skills.md) | 运行参数走内置 `timem self`，非新增 schema；常驻索引不含正文；第三方 Skill 搜索建议固定在 Guide，不是开关；内置 Skill 只由 MEM 系统设置管理，普通 Skill 默认值在创建时快照，管理与分享从新 Turn 生效，未定制的 MCP 选择跟随默认；简单图用 Mermaid，复杂表达可选相关 Skill；timem-aboutme 是自我修改的按需 Skill 入口（原 make-ep，旧 URI 别名），以接入点 JSON 配置网关，不增 provider；会话 System 后缀在模板替换后追加；上下文组成是 Core 测量、Host 归一到精确 `prompt_tokens` 的旁路估算，压缩阈值绝不读它；chip 临时态按实际请求档≠用户档判琥珀 |

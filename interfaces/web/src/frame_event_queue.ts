@@ -28,7 +28,7 @@ export function createFrameEventQueue<T>({
   // draining a 50k burst in 24-item batches with `shift()` moves ~n²/2
   // elements and monopolizes the main thread. The consumed prefix is released
   // in one amortized step once it outgrows the live tail.
-  const queue: T[] = [];
+  const queue: (T | undefined)[] = [];
   let head = 0;
   let scheduled: number | null = null;
   let disposed = false;
@@ -56,7 +56,8 @@ export function createFrameEventQueue<T>({
     const started = now();
     const batch: T[] = [];
     while (head < queue.length && batch.length < maxBatch) {
-      batch.push(queue[head]);
+      batch.push(queue[head]!);
+      queue[head] = undefined; // Release consumed payloads even while the tail grows.
       head += 1;
       if (batch.length > 0 && now() - started >= budgetMs) break;
     }
@@ -89,5 +90,23 @@ export function createFrameEventQueue<T>({
       cancelFlush();
     },
     pending: () => queue.length - head,
+  };
+}
+
+// Shared by a single socket's serial decoder and its animation-frame consumer.
+export function inboundBudget(limit = 64 * 1024 * 1024, slots = 4096) {
+  let used = 0;
+  let pending = 0;
+  return {
+    reserve(size: number) {
+      if (pending >= slots || used + size > limit) return false;
+      used += size;
+      pending++;
+      return true;
+    },
+    release(size: number) {
+      used -= size;
+      pending--;
+    },
   };
 }

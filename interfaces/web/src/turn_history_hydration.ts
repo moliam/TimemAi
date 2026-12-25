@@ -47,7 +47,15 @@ export function enqueueTurnHistoryHydration(
   const key = sessionTurnKey(sessionId, turnId);
   if (guards.alreadyRequested(key) || guards.knownMissing(key)) return;
   if (queue.activeKeys.has(key)) return;
-  if (queue.waiting.some((item) => item.key === key)) return;
+  const index = queue.waiting.findIndex((item) => item.key === key);
+  if (index >= 0) {
+    if (!priority) return;
+    queue.waiting.splice(index, 1);
+  }
+  if (queue.waiting.length >= TURN_HISTORY_WAIT_LIMIT) {
+    if (!priority) return; // Speculative only; keep the preview available.
+    queue.waiting.pop();
+  }
   const request = { sessionId, turnId, key };
   if (priority) queue.waiting.unshift(request);
   else queue.waiting.push(request);
@@ -94,4 +102,14 @@ export function markTurnHistoryMissing(missing: Set<string>, key: string): void 
     const oldest = missing.values().next();
     if (!oldest.done) missing.delete(oldest.value);
   }
+}
+
+export const TURN_HISTORY_WAIT_LIMIT = 512;
+export const TURN_DETAIL_UNITS = 16 * 1024 * 1024;
+
+// Count UTF-16 wire units once, before parsing, not the entire growing chain.
+export function historyPageIssue(offset: number, count: number, next: number | null, units: number) {
+  if (next !== null && (!count || next !== offset + count)) return "invalid";
+  if (units > TURN_DETAIL_UNITS || offset + count > 16384) return "large";
+  return null;
 }

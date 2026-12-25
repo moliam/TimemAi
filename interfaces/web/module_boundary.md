@@ -13,7 +13,7 @@ It may contain:
 - The sidebar shows `globe-check` (tinted, no row background change) and an accessible hover hint only for Host-projected `accepts_external_input: true`; while that Agent is working the globe stays in place and breathes colour (`external-mark-breathe`, theme-paired, off under reduced motion) instead of the amber working dot every other Agent shows (snapshot or `session_external_input_changed`). Keep lifecycle indicators separate; never probe each Agent, infer from panel drafts, or assume a saved Feishu profile is running.
 - Every Agent row carries the robot mark in one icon slot, standalone rows (`--team-icon` is undefined outside a team block, so the slot falls back to 16px) exactly like team rows; a working/interrupted/unread status takes that slot instead of sitting beside it. The `globe-check` of an external-input row outranks every other mark and is shown alone.
 - The Agent menu "Accept external requests" entry (only when `server.supports_external_access`) opens `external_access_panel.tsx`: a settings dialog that reads `GET /api/external-access/:session_id` and saves the whole settings with `PUT` (previous values + `mem_epoch`). It renders only the Host projection (status pill saved-not-running vs listening, `feishu_error`), edits a local draft, never shows profile secrets or `user_name`, sends no prompt, and treats a 200 that still reports not-running as "saved, not running" rather than a reconnect. App ID resolution rules live in `external_access.ts` (unique ready match selects; ambiguous/unknown/unready stay unselected).
-- After a Host restart the first Web client that connects (snapshot `server.restoring !== true`, `supports_external_access`) claims the saved Feishu bindings once with `POST /api/external-access-recovery` `{}` → `{items, mem_epoch, ticket}` and opens `external_access_recovery_dialog.tsx`: one row per Agent (name, read-only "general API on" flag, "Feishu binding saved" flag, per-row outcome), Feishu unchecked by default, general-only lists show only Close. Confirming posts `{ticket, mem_epoch, session_id}` once per selected row in list order and records skipped rows without a request; a row is never sent twice, and a claim from another Host process / MEM (different mem identity) is dropped without submitting. The dialog owns the checkbox draft, claim request and per-row delivery; only Host responses establish outcomes. Copy lives under `externalAccess.recovery*` (flat keys), styles under `.external-access-recovery-*` in `external_access_panel.css` at the panel's density.
+- After a Host restart the first Web client that connects (snapshot `server.restoring !== true`, `supports_external_access`) claims the saved Feishu bindings once with `POST /api/external-access-recovery` `{}` → `{items, mem_epoch, ticket}` and opens `external_access_recovery_dialog.tsx`: one row per Agent (name, read-only "general API on" flag, "Feishu binding saved" flag, per-row outcome), Feishu unchecked by default, general-only lists show only Close. Confirming posts `{ticket, mem_epoch, session_id}` once per selected row in list order and records skipped rows without a request; a row is never sent twice, and a claim from another Host process / MEM (different mem identity) is dropped without submitting. The dialog owns the checkbox draft, claim request and per-row delivery; only Host responses establish outcomes. Copy lives under `externalAccess.recovery*` (flat keys), styles under `.external-access-recovery-*` in `external_access_panel.css` at the panel's density. Type follows the product panels, not the OS: the eyebrow and the row flags use `--insights-title-font` (bundled display face) at a real 600 and the title is 600 — an odd weight such as 680 is rounded to bold by system fallbacks, and a stack that only names fonts the OS may lack (Inter/Arial/PingFang/YaHei) renders Linux with Liberation Sans and reads like a system alert.
 - The header "Model & context" popover renders the per-endpoint "allow
   automatic adjustment" checkbox from `runtime_profile.endpoint_reasoning_auto_adjust`
   only (no local shadow; the map holds opt-outs, absent = checked by default) and
@@ -44,7 +44,18 @@ It may contain:
   id together with an edited model id or a switched/cleared provider
   (requirements v1); legacy v0 endpoints keep it because the Host validates
   that pair strictly.
-- The Session toolbar System prompt dialog keeps a local draft and reads and saves through correlated Host replies. An ACK is not a save receipt; a conflicting or unconfirmed save requires a fresh read.
+- The Session toolbar System prompt dialog keeps a local draft and reads and saves through correlated Host replies. Each mounted editor routes its one outstanding reply by request ID even when hidden. Leaving the team removes its reply handler and resets tab selection. An ACK is not a save receipt; a conflicting or unconfirmed save requires a fresh read.
+  Inside a team the dialog is a two-tab editor: `本 Agent` first, the team
+  prompt last (`团队 · <name>`, only when the Host lists the Session's
+  `group_id`). Each tab is its own editor keyed by scope (`agent` /
+  `team:<id>`), so drafts never leak across scopes and a reply whose
+  `session_id`/`group_id` is not the open scope is dropped. The team tab uses
+  only `session_group_system_prompt_*`; the team text never appears in list
+  events or snapshots (`has_system_prompt` marks it). Direct results must be
+  listed in `wire_delivery.ts::DIRECT_EVENT_TYPES` or the semantic gate drops
+  them. Tabs reuse the management tablist visual language under their own
+  `.system-prompt-tabs` class; `aria-selected` is derived from the scope key,
+  never object identity.
 
 - React/assistant-ui components, Markdown and syntax highlighting, responsive
   layout, accessibility, themes, animation, and browser-local preferences.
@@ -125,6 +136,12 @@ It may contain:
   data, plus progressive DOM mounting and UI-owned scroll anchoring for long
   conversations. `turn_history_page_failed` discards only the matching partial
   page chain; retain the Host preview and suppress repeated size failures.
+  Limit speculative waiting to 512 turns; explicit expansion gets priority.
+  Each chain accepts at most 16 Mi UTF-16 wire units and 16,384 records;
+  a non-contiguous cursor leaves the preview intact. Each socket owns its
+  decode/render queue (4,096 frames, 64 Mi aggregate text units or compressed
+  bytes, 64 MiB decompression cap per frame). Disconnect invalidates pending
+  decodes; overflow closes the socket to restore from the Host snapshot.
   Re-negotiate on Hello; serialize detail queries on legacy Hosts whose size
   error has no request coordinates.
   Agent lifecycle state is rendered from the authoritative Host
@@ -169,7 +186,8 @@ It may contain:
   Hosts without cgroup accounting degrade without inventing facts.
 - Live one-shot browser command delivery. The UI may assign a correlation
   `command_id`, but sends only while the WebSocket is open and the initial Host
-  snapshot is ready. It does not persist an outbox, replay commands after
+  snapshot is ready. Keep at most 256 live ACK routing entries, never the
+  submitted payload, and clear on close/Hello. It does not persist an outbox, replay commands after
   reconnect/refresh, or treat `accepted` ACKs as business success. If a command
   never reaches Host, it did not happen and the user may explicitly try again.
   Host projections/events remain the only source of visible business changes.

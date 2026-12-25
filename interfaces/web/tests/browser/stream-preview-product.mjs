@@ -904,7 +904,11 @@ async function main() {
     if (promptFixture) {
       const body = JSON.parse(modelInputs.find(input => input.includes(CUSTOM_SYSTEM_MARKER)) ?? "{}");
       const system = body.messages?.find(message => message.role === "system")?.content;
-      assert(typeof system === "string" && system.endsWith(CUSTOM_SYSTEM_MARKER), "outgoing System block omitted the literal prompt suffix");
+      assert(typeof system === "string" && !system.includes(CUSTOM_SYSTEM_MARKER), "private prompt leaked into the static block");
+      const resident = body.messages.filter(message => message.role !== "system" && typeof message.content === "string"
+        && message.content.includes(CUSTOM_SYSTEM_MARKER));
+      assert(resident.length === 1 && resident[0].content.includes(`## user's additional system prompt\n\n${CUSTOM_SYSTEM_MARKER}`),
+        "expected exactly one literal user prompt in the Resident section");
     }
     assert(requests===1,"response finished before browser observed preview");
     if (scenario === "interaction") {

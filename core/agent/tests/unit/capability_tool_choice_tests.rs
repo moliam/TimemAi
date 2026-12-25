@@ -217,6 +217,42 @@ fn posted_question_carries_the_contract_payload_and_a_core_minted_id() {
 }
 
 #[test]
+fn first_choice_id_does_not_repeat_across_host_restarts() {
+    const CHILD: &str = "TIMEM_CHOICE_ID_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let (mut core, dir) = setup("restart", true);
+        let mut runtime = HostRuntime::new(true);
+        text_of(execute_action(
+            &mut core,
+            &action(json!({ "question": "A?", "options": ["a", "b"] })),
+            &mut runtime,
+        ));
+        let payload = posted_event(&runtime);
+        println!("choice-id:{}", payload["choice_id"].as_str().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let first_pick = || {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.split_once("choice-id:").map(|(_, id)| id.to_owned()))
+            .expect("child posted a choice")
+    };
+    assert_ne!(first_pick(), first_pick());
+}
+
+#[test]
 fn two_posts_in_one_turn_receive_distinct_ids() {
     let (mut core, dir) = setup("ids", true);
     let mut runtime = HostRuntime::new(true);

@@ -1,3 +1,4 @@
+import { inboundBudget } from "../src/frame_event_queue";
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 
@@ -24,4 +25,17 @@ describe("gzip wire frames", () => {
     expect(main).toContain("inboundChain = inboundChain");
     expect(main).toContain("await parseGzipWireEvent(data as Blob | ArrayBuffer)");
   });
+});
+
+it("bounds both pending decoder work and decoded backlog until consumption", () => {
+  const budget = inboundBudget(10, 2);
+  expect(budget.reserve(2)).toBe(true);
+  expect(budget.reserve(3)).toBe(true);
+  expect(budget.reserve(1)).toBe(false);
+  budget.release(2);
+  expect(budget.reserve(8)).toBe(false);
+  expect(budget.reserve(7)).toBe(true);
+  budget.release(7);
+  budget.release(3);
+  expect(budget.reserve(10)).toBe(true);
 });

@@ -1,5 +1,5 @@
 # 权威状态、Turn 与跨层职责
-<!-- Topic: architecture | Created: 2026-12-21 | Updated: 2026-12-24 -->
+<!-- Topic: architecture | Created: 2026-12-21 | Updated: 2026-12-26 -->
 <!-- Size: ~66 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
@@ -51,7 +51,7 @@ Related: [api_overview.md §命令与限额] [data_model.md §恢复与保留] [
 
 Related: [api_overview.md §有序事件] [testing.md §Rust 定位]
 
-`choice` 是非阻塞提问而非审批：Web 声明支持后才向模型发布工具。Core Session 仲裁期限与一次性答复，Host 通过现有 Turn 准入投递；工作中答复优先补原轮，最终答复卡只提交新轮。客户端以快照和事件渲染，不把点击或 ACK 当成回答成功。详见 `docs/capability-system.md`。
+`choice` 是非阻塞提问而非审批：Web 声明支持后才向模型发布工具。Core Session 仲裁期限与一次性答复，Host 通过现有 Turn 准入投递；`working`/`final` 只决定展示位置，确认时立即补入仍开放的提问原轮，原轮已结束则空闲时开新轮。客户端以快照和事件渲染，不把点击或 ACK 当成回答成功。详见 `docs/capability-system.md`。
 
 ## §客户端状态
 - 客户端快速发命令，等 Host 的类型化结果。禁止根据可见输出、Worker 数量、到达顺序、ACK 推测生命周期。
@@ -63,4 +63,4 @@ Related: [api_overview.md §有序事件] [testing.md §Rust 定位]
 Related: [api_overview.md §有序事件] [testing.md §Web 验收]
 
 ---
-*Updated: 2026-12-24 | Reason: 记录产品 Agent 命名、临时调档与手选默认边界及英文指令条件*
+*Updated: 2026-12-26 | Reason: 纠正 choice 展示位置与投递时机的关系*
