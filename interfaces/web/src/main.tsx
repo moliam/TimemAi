@@ -5128,6 +5128,7 @@ function TimemApp() {
         key={`team:${group.id}`}
         className={`session-group session-team-block ${hasUnreadCompletion ? "has-unread-completion" : ""}`}
         data-team-id={group.id}
+        data-working-member={members.some(sessionVisuallyWorking) || undefined}
         data-active-member={activeSession?.group_id === group.id || undefined}
         aria-label={teamTitle}
       >

@@ -1069,7 +1069,8 @@ button:disabled { cursor: not-allowed; }
 .turn-work-item.thinking { font-size: 13.5px; line-height: 1.62; }
 .turn-work-item.thinking .turn-work-detail { color: #b8c2cc; }
 .turn-work-item.thinking .message-content { font-size: 13.5px; line-height: 1.62; }
-.session-working-icon { color: #3b82f6; }
+:root { --agent-working-blue: #3b82f6; }
+.session-working-icon { color: var(--agent-working-blue); }
 .live-turn-usage { margin-top: 6px; padding: 7px 0 0; border-top-color: #343434; color: #8fc9f1; font-size: 10px; }
 .live-turn-usage b { color: inherit; font-weight: 500; }
 
@@ -2839,6 +2840,19 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
 .session-team-block[data-active-member] .session-group-icon {
   color: color-mix(in srgb, var(--management-accent-hover) 65%, var(--management-text));
   background: var(--management-accent-surface-hover);
+}
+.session-team-block[data-working-member] .session-group-icon {
+  --team-working-overlay: inset 0 0 0 var(--team-badge) color-mix(in srgb, var(--agent-working-blue) 30%, transparent);
+  box-shadow: var(--team-working-overlay);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .session-team-block[data-working-member] .session-group-icon {
+    animation: team-mark-breathe 4s ease-in-out infinite;
+  }
+}
+@keyframes team-mark-breathe {
+  0%, 100% { box-shadow: inset 0 0 0 var(--team-badge) transparent; }
+  50% { box-shadow: var(--team-working-overlay); }
 }
 .session-group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-group-unread-dot { width: 6px; height: 6px; flex: none; margin-left: 2px; border-radius: 50%; background: #4aa3ff; box-shadow: 0 0 0 2px #4aa3ff18, 0 0 8px #4aa3ff38; }

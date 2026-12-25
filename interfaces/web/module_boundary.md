@@ -76,7 +76,9 @@ It may contain:
   the team picker or inline rename editor. Opening either action is local UI.
   The team block is a quiet zone: no border or shadow, a background one step
   between the sidebar and a card, and the team name at weight 500 so it never
-  competes with the member rows.
+  competes with the member rows. A translucent overlay in the Agent working
+  dot’s blue breathes over the unchanged team badge background when any member
+  is visually working, even when collapsed. Reduced motion keeps a static tint.
 - `turn_summary.tsx` gives each work summary an independent, keyboard-operable
   disclosure outside the work frame. `turn_diagrams.tsx` consumes the bounded
   ordered publication IDs and inline diagrams, or, for older history, closed diagram fences in public

@@ -65,6 +65,10 @@ function makeSnapshot() {
     sessions: [
       session("s-idle", "Standalone idle"),
       busy,
+      session("s-team-busy", "Busy teammate", {
+        group_id: "team-1", state: "working", active_turn_id: "turn-team-busy",
+        turns: [{ ...idleTurn("team-busy"), state: "working", final_answer: null, completion: null }],
+      }),
       session("s-member", "Team member", { group_id: "team-1" }),
       session("s-external", "External input", { accepts_external_input: true }),
     ],
@@ -235,8 +239,8 @@ async function main() {
   const host = await startHost();
   const browser = await startBrowser(host.url);
   try {
-    await waitFor(() => browser.evaluate(`document.querySelectorAll('.session-row .session').length >= 4`), "session list renders four Agents");
-    const state = await waitFor(async () => { const s = await browser.evaluate(rowState); return s.idle && s.busy && s.member && s.external && s; }, "all four rows found");
+    await waitFor(() => browser.evaluate(`document.querySelectorAll('.session-row .session').length >= 5`), "session list renders five Agents");
+    const state = await waitFor(async () => { const s = await browser.evaluate(rowState); return s.idle && s.busy && s.member && s.external && s; }, "all four original rows found");
     console.log(JSON.stringify(state));
     // Standalone idle: the robot mark, in a 16px slot exactly like team rows.
     assert(state.idle.marks === 1 && state.idle.svg[0] === "lucide lucide-bot" && !state.idle.inTeam, `standalone idle carries the robot mark ${JSON.stringify(state.idle)}`);
@@ -249,6 +253,39 @@ async function main() {
     // External access outranks every other mark: globe alone, nothing beside it.
     assert(state.external.marks === 1 && state.external.svg[0] === "lucide lucide-globe-check" && state.external.strayStatus === 0, `external input shows the globe mark alone ${JSON.stringify(state.external)}`);
     assert(await browser.evaluate(`document.querySelectorAll('.session-row .session .session-member-icon svg.lucide-bot').length === 2`), "exactly the two ordinary rows show a robot");
+    const team = `document.querySelector('.session-team-block[data-team-id="team-1"]')`;
+    await browser.evaluate(`${team}.querySelector('.session-group-toggle').click()`);
+    await waitFor(() => browser.evaluate(`${team}.querySelector('.session-group-toggle').getAttribute('aria-expanded') === 'false'`), "team collapses");
+    const icon = `${team}.querySelector('.session-group-icon')`;
+    for (const theme of ["dark", "light"]) {
+      assert(await browser.evaluate(`(() => {
+        document.documentElement.dataset.theme = '${theme}';
+        const logo = ${icon};
+        const animation = logo.getAnimations().find(a => a.effect.getKeyframes().some(k => k.boxShadow));
+        if (!animation) return false;
+        animation.currentTime = 0;
+        const { backgroundColor, color, boxShadow } = getComputedStyle(logo);
+        animation.currentTime = animation.effect.getTiming().duration / 2;
+        const peak = getComputedStyle(logo);
+        const dot = document.querySelector('.session-row .session-working-icon');
+        const blue = getComputedStyle(dot).backgroundColor;
+        const probe = document.createElement('span');
+        probe.style.color = 'color-mix(in srgb, ' + blue + ' 30%, transparent)';
+        document.body.append(probe);
+        const tint = getComputedStyle(probe).color;
+        probe.remove();
+        return peak.backgroundColor === backgroundColor && peak.color === color
+          && peak.boxShadow !== boxShadow && peak.boxShadow.includes(tint);
+      })()`), `collapsed team logo breathes in ${theme}`);
+    }
+    await browser.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    const background = `getComputedStyle(${icon}).boxShadow`;
+    const workingTint = await browser.evaluate(background);
+    assert(await browser.evaluate(`${icon}.getAnimations().length === 0`), "reduced motion keeps a static team mark");
+    host.send({ type: "turn_finished", session_id: "s-team-busy", turn_id: "turn-team-busy", outcome: { text: "Done", completion: { stop_reason: "TurnComplete" } } });
+    await waitFor(async () => (await browser.evaluate(background)) !== workingTint, "last teammate finishing restores the idle tint");
+    await browser.call("Emulation.setEmulatedMedia", { features: [] });
+    assert(await browser.evaluate(`${icon}.getAnimations().length === 0`), "busy standalone Agent does not animate idle team");
     for (const width of [1280, 390]) {
       await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
       for (const theme of ["dark", "light"]) {
