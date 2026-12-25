@@ -29,6 +29,7 @@ describe("session insights ordering preferences", () => {
       "ttft",
       "cache",
       "context",
+      "composition",
       "flow",
       "calls",
       "cpu",
@@ -42,7 +43,7 @@ describe("session insights ordering preferences", () => {
   it("moves one item to the drop target and ignores invalid ranges", () => {
     const order = DEFAULT_INSIGHT_ORDER;
     expect(moveInsightItem(order, 0, 3).slice(0, 4)).toEqual(["ttft", "cache", "context", "speed"]);
-    expect(moveInsightItem(order, 8, 0)[0]).toBe("mem");
+    expect(moveInsightItem(order, 9, 0)[0]).toBe("mem");
     expect(moveInsightItem(order, 0, 0)).toBe(order);
     expect(moveInsightItem(order, -1, 2)).toBe(order);
     expect(moveInsightItem(order, 2, 99)).toBe(order);

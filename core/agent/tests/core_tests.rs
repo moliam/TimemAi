@@ -11322,8 +11322,13 @@ fn performance_guard_large_context_prompt_render_is_bounded() {
         profile("qwen-plus"),
         tmp_dir("perf_large_prompt_render"),
     );
+    // The history must stay below the compaction threshold so that every
+    // Turn ends in `Final`: this guard measures render time of a large prompt,
+    // not compaction. Each Turn now also carries the runtime's turn-boundary
+    // note (~50 bytes), so the Turn count leaves headroom under the threshold
+    // while the rendered prompt still exceeds 1 MB across 30 renders.
     let repeated_context = "local evidence ".repeat(120);
-    for idx in 0..160 {
+    for idx in 0..150 {
         let _ = core.begin_turn(&format!("user turn {idx}: {repeated_context}"), None);
         let step = core.apply_model_response(LlmResponse {
             tool_calls: Vec::new(),
@@ -11334,7 +11339,10 @@ fn performance_guard_large_context_prompt_render_is_bounded() {
             usage: usage(),
             truncated: false,
         });
-        assert!(matches!(step, CoreStep::Final(_)));
+        assert!(
+            matches!(step, CoreStep::Final(_)),
+            "turn {idx} must not trigger compaction"
+        );
     }
 
     let started = Instant::now();

@@ -273,7 +273,7 @@ import {
   runtimeConnectionLabel,
   sessionCancellationApplies,
   shouldRenderTurnWorkFrame,
-  sessionContextUsage,
+  sessionContextReading,
   sessionContextCompressPending,
   sessionCreateDecision,
   sessionInteractionLockReason as sessionInteractionLockReasonForState,
@@ -4510,16 +4510,31 @@ function TimemApp() {
   const headerDefaultEffort =
     endpointCatalogModel(headerModelEndpoint, server?.model_catalog ?? [])
       ?.default_effort ?? "";
+  // The model may boost/decrease the level for one request (reason_effort).
+  // The chip shows that live level; while it differs from the user's saved
+  // selection the chip is tinted, and it returns to normal on the next request
+  // that uses the saved level again. Only the Host projection decides this.
+  const headerSavedReasoningValue =
+    (headerActiveEndpointId
+      ? activeSession?.runtime_profile?.endpoint_reasoning_efforts?.[
+          headerActiveEndpointId
+        ]
+      : undefined) ??
+    activeSession?.runtime_profile?.reasoning_effort ??
+    "";
+  const headerReasoningTransient =
+    !!liveReasoning &&
+    liveReasoning.effort !== headerSavedReasoningValue &&
+    headerReasoningValue === liveReasoning.effort;
   // Per-endpoint switch; absent means on (default). Read from the Host's
   // runtime profile only (never a local shadow).
   const headerReasoningAutoAdjust =
     activeSession?.runtime_profile?.endpoint_reasoning_auto_adjust?.[
       headerActiveEndpointId ?? ""
     ] !== false;
-  const headerContextUsage = activeSession
-    ? sessionContextUsage(activeSession)
-    : undefined;
-  const headerContextUsed = headerContextUsage?.prompt_tokens ?? 0;
+  const headerContextReading = activeSession ? sessionContextReading(activeSession) : undefined;
+  const headerContextUsed = headerContextReading?.usage.prompt_tokens ?? 0;
+  const headerContextComposition = headerContextReading?.composition;
   const headerContextLimit = activeSession?.max_llm_input_tokens || undefined;
   const headerContextBound =
     !!headerModelEndpoint &&
@@ -4900,12 +4915,14 @@ function TimemApp() {
                                                   <span className="session-member-icon session-external-icon" title={externalHint}>
                                                     <GlobeCheck size={16} aria-hidden="true" />
                                                   </span>
-                                                ) : groupName === undefined ? statusIcon : (
+                                                ) : (
+                                                  // Standalone Agents share the team row's robot mark so every
+                                                  // Agent in the list carries the same identity icon.
                                                   <span className="session-member-icon">
                                                     {statusIcon ?? <Bot size={14} aria-hidden="true" />}
                                                   </span>
                                                 )}
-                                                {externalHint && statusIcon}
+                                                {/* External access outranks every other row mark. */}
                                                 <span className="session-identity">
                                                   <span
                                                     className="session-name"
@@ -5820,9 +5837,11 @@ function TimemApp() {
                     endpointLabel={headerModelLabel}
                     reasoningOptions={headerReasoningOptions}
                     reasoningValue={headerReasoningValue}
+                    reasoningTransient={headerReasoningTransient}
                     defaultEffort={headerDefaultEffort}
                     reasoningLocked={runtimeLocked}
                     contextUsed={headerContextUsed}
+                    contextComposition={headerContextComposition}
                     contextLimit={headerContextLimit}
                     contextOverride={headerContextOverride && headerContextBound}
                     compressPending={headerContextCompressPending}
@@ -13632,7 +13651,9 @@ function TimemThread({
                       ? sessionInteractionLockReason
                       : activeSession.state === "working"
                         ? t("composer.placeholderQueue")
-                        : t("composer.placeholderDirect")
+                        : activeSession.group_id
+                          ? t("composer.placeholderTeam")
+                          : t("composer.placeholderDirect")
                 }
                 ariaLabel={t("composer.messageAria")}
                 hint={composerHint}
@@ -13668,7 +13689,9 @@ function TimemThread({
                   placeholder={
                     activeSession.state === "working"
                       ? t("composer.placeholderQueue")
-                      : t("composer.placeholderDirect")
+                      : activeSession.group_id
+                        ? t("composer.placeholderTeam")
+                        : t("composer.placeholderDirect")
                   }
                   onCommit={applyAuthoritativeComposerText}
                   onLiveCommit={commitComposerExpandedDraft}
@@ -16620,19 +16643,40 @@ function FinalAnswerContent({ text, provisional = false, layoutKey, processSecti
 
 function ContextDonut({
   ratio,
-  size = 16,
+  size = 15,
+  composition,
 }: {
   ratio: number;
   size?: number;
+  /** Optional three-way split of the same exact usage: resident / thinking / interaction. */
+  composition?: import("./protocol").ContextComposition;
 }) {
   const clamped = Math.max(0, Math.min(100, ratio));
   const stroke = size >= 20 ? 2.8 : 2;
   const radius = (size - stroke) / 2;
   const circumference = 2 * Math.PI * radius;
+  const filled = (clamped / 100) * circumference;
   const level = clamped >= 90 ? "critical" : clamped >= 75 ? "warning" : "normal";
+  // The home ring folds the seven Host parts into three: everything the
+  // runtime keeps resident, retained thinking, and ordinary interaction.
+  const shares = composition && composition.prompt_tokens > 0
+    ? (() => {
+        const pick = (...parts: import("./protocol").ContextPart[]) =>
+          composition.parts.filter((part) => parts.includes(part.part)).reduce((sum, part) => sum + part.tokens, 0);
+        const resident = pick("system_prompt", "tool_descriptions", "resident_guidance", "skill_descriptions", "mcp");
+        const thinking = pick("thinking");
+        const interaction = pick("interaction");
+        const total = resident + thinking + interaction || 1;
+        return [
+          { className: "resident", length: (resident / total) * filled },
+          { className: "thinking", length: (thinking / total) * filled },
+          { className: "interaction", length: (interaction / total) * filled },
+        ];
+      })()
+    : null;
   return (
     <svg
-      className={`context-donut ${level}`}
+      className={`context-donut ${level}${shares ? " split" : ""}`}
       width={size}
       height={size}
       viewBox={`0 0 ${size} ${size}`}
@@ -16646,17 +16690,39 @@ function ContextDonut({
         fill="none"
         strokeWidth={stroke}
       />
-      <circle
-        className="context-donut-value"
-        cx={size / 2}
-        cy={size / 2}
-        r={radius}
-        fill="none"
-        strokeWidth={stroke}
-        strokeDasharray={`${(clamped / 100) * circumference} ${circumference}`}
-        strokeLinecap="round"
-        transform={`rotate(-90 ${size / 2} ${size / 2})`}
-      />
+      {shares ? (
+        shares.map((share, index) => {
+          // Lay the three arcs end to end inside the filled span; each dash
+          // is its own length, offset by the arcs before it.
+          const offset = shares.slice(0, index).reduce((sum, item) => sum + item.length, 0);
+          return (
+            <circle
+              key={share.className}
+              className={`context-donut-value ${share.className}`}
+              cx={size / 2}
+              cy={size / 2}
+              r={radius}
+              fill="none"
+              strokeWidth={stroke}
+              strokeDasharray={`${share.length} ${circumference - share.length}`}
+              strokeDashoffset={-offset}
+              transform={`rotate(-90 ${size / 2} ${size / 2})`}
+            />
+          );
+        })
+      ) : (
+        <circle
+          className="context-donut-value"
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          strokeWidth={stroke}
+          strokeDasharray={`${filled} ${circumference}`}
+          strokeLinecap="round"
+          transform={`rotate(-90 ${size / 2} ${size / 2})`}
+        />
+      )}
     </svg>
   );
 }
@@ -16684,6 +16750,8 @@ function HeaderModelControl({
   endpointLabel,
   reasoningOptions,
   reasoningValue,
+  reasoningTransient = false,
+  contextComposition,
   defaultEffort,
   reasoningLocked,
   contextUsed,
@@ -16711,6 +16779,10 @@ function HeaderModelControl({
   endpointLabel: string;
   reasoningOptions: string[];
   reasoningValue: string;
+  /** The live request level differs from the user's saved selection. */
+  reasoningTransient?: boolean;
+  /** Three-way context split for the ring; omitted when usage is not a model_response reading. */
+  contextComposition?: import("./protocol").ContextComposition;
   defaultEffort: string;
   reasoningLocked: boolean;
   /** The user's "allow automatic adjustment" switch for the active endpoint.
@@ -16929,9 +17001,15 @@ function HeaderModelControl({
           {collapsedName}
         </span>
         {selectedReasoning && (
-          <span className="header-model-control-reasoning">{selectedReasoning}</span>
+          <span
+            className="header-model-control-reasoning"
+            data-transient={reasoningTransient ? "true" : undefined}
+            title={reasoningTransient ? t("headerModel.reasoningTransientHint") : undefined}
+          >
+            {selectedReasoning}
+          </span>
         )}
-        <ContextDonut ratio={ratio} size={15} />
+        <ContextDonut ratio={ratio} size={15} composition={contextComposition} />
         <ChevronDown className="header-model-control-chevron" size={11} aria-hidden="true" />
       </button>
       {open && (

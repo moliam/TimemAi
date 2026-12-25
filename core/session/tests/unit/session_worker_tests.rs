@@ -88,6 +88,7 @@ fn manual_compact_ui(
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
         interaction_profile: None,
         pending_debug_reasoning: None,
+        pending_prompt_composition: None,
     };
     (ui, mailbox, manual_flag)
 }
@@ -1701,6 +1702,7 @@ fn external_reply_ui_fixture() -> (
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
         interaction_profile: None,
         pending_debug_reasoning: None,
+        pending_prompt_composition: None,
     };
     (ui, event_rx, reply_tx)
 }
@@ -2726,6 +2728,7 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
         interaction_profile: None,
         pending_debug_reasoning: None,
+        pending_prompt_composition: None,
     };
     let waiter = std::thread::spawn(move || {
         ui.request_host_decision_topic(
@@ -6826,6 +6829,7 @@ fn model_response_event_carries_debug_reasoning_for_the_matching_round() {
             pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
             interaction_profile: None,
             pending_debug_reasoning: None,
+            pending_prompt_composition: None,
         };
         (ui, event_rx)
     }

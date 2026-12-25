@@ -59,7 +59,8 @@ impl PromptComponentRole {
                 | "memo_forcibly_deleted"
                 | "memo_finish_guard"
                 | "forced_compaction_abandoned"
-                | "runtime_input" => "runtime_note".to_string(),
+                | "runtime_input"
+                | "turn_boundary" => "runtime_note".to_string(),
                 "mcp_capability_catalog" => "mcp_capability_catalog".to_string(),
                 "mcp_capability_update" => "mcp_capability_update".to_string(),
                 _ => "result_of_llm_action".to_string(),

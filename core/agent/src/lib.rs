@@ -358,6 +358,42 @@ pub struct UsageStats {
     pub cache_created_tokens: u32,
     pub shrunk_tokens: u32,
 }
+/// One part of the prompt measured in characters, split by script so the
+/// reader can price English (~4 chars/token) and CJK (~1 char/token)
+/// differently. Measurement only: the compaction threshold never reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptPartChars {
+    pub ascii: usize,
+    pub non_ascii: usize,
+}
+
+/// Prompt composition by part, for the UI's "context composition" panel.
+/// `resident_slots` follows `PROMPT_RESIDENT_SLOT_IDS` order. The Host
+/// anchors these estimates to the provider's exact `prompt_tokens`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCompositionBreakdown {
+    pub system: PromptPartChars,
+    pub tool_catalog: PromptPartChars,
+    pub resident_slots: Vec<PromptPartChars>,
+    pub mcp: PromptPartChars,
+    pub thinking: PromptPartChars,
+    pub interaction: PromptPartChars,
+}
+
+/// Resident slot ids in the order `PromptCompositionBreakdown::resident_slots`
+/// lists them (stable; the UI labels rows by id).
+pub const PROMPT_RESIDENT_SLOT_IDS: [&str; 9] = [
+    "resident_work",
+    "resident_skills",
+    "resident_work_file",
+    "resident_team",
+    "resident_roles",
+    "resident_tool_repo",
+    "resident_scopes",
+    "resident_restart",
+    "resident_runtime",
+];
+
 impl UsageStats {
     pub fn zero() -> Self {
         Self {
@@ -530,6 +566,13 @@ pub struct ModelInputOverflowRecovery {
 pub const WORKER_ROLE_CONTEXT_PREFIX: &str = "TIMEM_WORKER_ROLE_CONTEXT: ";
 
 pub const DIRECT_RESUME_USER_INPUT: &str = "user resume directly";
+
+/// Injected by the runtime at the start of every Turn that follows earlier
+/// history, whatever ended that earlier Turn (completion, cancel, budget,
+/// error) and whatever starts this one (user text, timer, mail, queue). The
+/// history carries no other marker between one Turn's last output and the
+/// next Turn's first input; this note is that marker.
+pub const TURN_BOUNDARY_NOTE: &str = "[turn boundary] The above turn ended.";
 
 pub fn worker_role_supporting_context(name: &str, description: &str) -> String {
     format!(
@@ -5255,6 +5298,18 @@ impl AgentCore {
                 "runtime",
             );
         }
+        // A direct resume continues the same Turn; only a genuinely new Turn
+        // that follows existing history gets the boundary note. It is placed
+        // after the interruption/memo notes (which describe how the previous
+        // Turn ended) and before this Turn's own input.
+        if !direct_resume && !self.deltas.is_empty() {
+            self.submit_prompt_component(
+                PromptComponentRole::system(),
+                "turn_boundary",
+                TURN_BOUNDARY_NOTE,
+                "runtime",
+            );
+        }
         let should_memory_precheck = !system_input
             && !text.is_empty()
             && supporting_context
@@ -7081,6 +7136,56 @@ impl AgentCore {
 
     pub fn render_prompt(&self) -> String {
         self.render_prompt_from_deltas(&self.deltas)
+    }
+
+    /// Character counts of the prompt by part, for the UI's context
+    /// composition only. This never feeds the compaction threshold: that
+    /// decision keeps using the provider's exact `prompt_tokens`.
+    pub fn prompt_composition(&self) -> PromptCompositionBreakdown {
+        // The same catalog text that was substituted into the static prompt,
+        // so `system` comes out as the static prompt minus the catalog.
+        let tool_catalog = match self.resolved_tool_call_mode {
+            ToolCallMode::Native => self
+                .capabilities
+                .render_native_builtin_tool_summaries_markdown(),
+            // `Auto` is resolved before it reaches the core; if it ever leaks
+            // here the inline catalog is the conservative stand-in because the
+            // inline renderer is what substitutes `{{TOOL_CATALOG}}`.
+            ToolCallMode::Inline | ToolCallMode::Auto => self
+                .capabilities
+                .render_static_tool_catalog_markdown_for_protocol(
+                    self.response_protocol.suite().lang_format(),
+                ),
+        };
+        let mut composition = prompt_render::PromptComposition::measure(
+            &self.rendered_static_prompt,
+            &tool_catalog,
+            &self.residents,
+            self.response_protocol.suite().prompt_boundaries(),
+            self.capabilities.contains_tool("readfile"),
+            &self.deltas,
+        );
+        // Inline mode carries MCP tools inside the catalog (counted above);
+        // native mode appends a request-scoped section after the residents.
+        if let Some(section) = self.request_scoped_mcp_section() {
+            composition.mcp = prompt_render::CharCounts::of(&section);
+        }
+        let part = |counts: prompt_render::CharCounts| PromptPartChars {
+            ascii: counts.ascii,
+            non_ascii: counts.non_ascii,
+        };
+        PromptCompositionBreakdown {
+            system: part(composition.system),
+            tool_catalog: part(composition.tool_catalog),
+            resident_slots: composition
+                .resident_slots
+                .iter()
+                .map(|slot| part(*slot))
+                .collect(),
+            mcp: part(composition.mcp),
+            thinking: part(composition.thinking),
+            interaction: part(composition.interaction),
+        }
     }
 
     /// Runtime co-signal submitted right after every user supplement

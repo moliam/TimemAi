@@ -78,6 +78,77 @@ fn native_interruption_note_is_not_rendered_as_an_action_result() {
 }
 
 #[test]
+fn a_new_turn_after_history_is_preceded_by_a_runtime_turn_boundary() {
+    let mut core = test_core("turn_boundary_new_turn");
+    // The first Turn has no earlier history: nothing to separate it from.
+    let first = match core.begin_turn("first question", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(!first.contains(TURN_BOUNDARY_NOTE), "{first}");
+
+    // Whatever the first Turn produced, the second Turn's prompt carries the
+    // boundary between that output and its own input, under the runtime role.
+    let second = match core.begin_turn("second question", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    let boundary = second.find(TURN_BOUNDARY_NOTE).expect("turn boundary note");
+    let first_input = second.find("first question").expect("first input");
+    let second_input = second.rfind("second question").expect("second input");
+    assert!(
+        first_input < boundary && boundary < second_input,
+        "{second}"
+    );
+    assert_eq!(second.matches(TURN_BOUNDARY_NOTE).count(), 1, "{second}");
+    // The note sits under the runtime role, ahead of this Turn's own input,
+    // and is never captioned as the result of a model action.
+    let runtime_role = second[..boundary]
+        .rfind("RUNTIME")
+        .expect("runtime role before the boundary");
+    let user_role = second[runtime_role..]
+        .find("USER")
+        .map(|offset| runtime_role + offset)
+        .expect("user role after the boundary");
+    assert!(runtime_role < boundary && boundary < user_role, "{second}");
+    assert!(
+        !second.contains("The following are results of the actions generated in response:"),
+        "{second}"
+    );
+}
+
+#[test]
+fn a_direct_resume_continues_the_same_turn_without_a_boundary() {
+    let mut core = test_core("turn_boundary_direct_resume");
+    let _ = core.begin_turn("old interrupted work", None);
+    core.mark_user_interrupted_work();
+    let resumed = match core.begin_direct_resume_turn(None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    assert!(
+        resumed.contains("NOTE: User interrupted the above work."),
+        "{resumed}"
+    );
+    assert!(!resumed.contains(TURN_BOUNDARY_NOTE), "{resumed}");
+}
+
+#[test]
+fn a_runtime_started_turn_after_history_gets_the_boundary_too() {
+    let mut core = test_core("turn_boundary_runtime_turn");
+    let _ = core.begin_turn("first question", None);
+    let second = match core.begin_runtime_turn("[mailbox] new mail arrived", None) {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("unexpected step: {other:?}"),
+    };
+    let boundary = second.find(TURN_BOUNDARY_NOTE).expect("turn boundary note");
+    let mail = second
+        .rfind("[mailbox] new mail arrived")
+        .expect("runtime input");
+    assert!(boundary < mail, "{second}");
+}
+
+#[test]
 fn forced_compaction_preserves_native_history_and_restricts_model_request() {
     let mut core = test_core("forced_native_compaction_gate");
     core.set_max_llm_input_tokens(3_000);
@@ -6579,4 +6650,92 @@ fn emergency_compaction_bounds_refusals_and_accounts_for_observed_overflow() {
             }
         }
     }
+}
+
+#[test]
+fn prompt_composition_partitions_the_rendered_prompt_and_isolates_thinking() {
+    let mut core = test_core("prompt_composition");
+    core.set_include_reasoning_in_context(true);
+    // A retained model reasoning block and ordinary interaction text.
+    core.set_model_reasoning("think step", false);
+    core.submit_prompt_component_at(
+        PromptComponentRole::assistant("test"),
+        "model_reasoning",
+        "think step",
+        "model_reasoning",
+        10,
+    );
+    core.submit_prompt_component_at(
+        PromptComponentRole::user(),
+        "user_input",
+        "hello user",
+        "user_input",
+        20,
+    );
+    core.submit_prompt_component_at(
+        PromptComponentRole::system(),
+        "result_of_llm_action",
+        "tool output text",
+        "previous_model_response",
+        30,
+    );
+    // Components become prompt deltas (and are measured) once the next
+    // prompt is built, exactly as the request path does.
+    let _ = core.build_next_prompt();
+    let composition = core.prompt_composition();
+    let chars = |part: &crate::PromptPartChars| part.ascii + part.non_ascii;
+    // Thinking only ever counts the `model_reasoning` slice.
+    assert_eq!(chars(&composition.thinking), "think step".len());
+    // Interaction carries the user text and the tool result, not the thinking.
+    assert_eq!(
+        chars(&composition.interaction),
+        "hello user".len() + "tool output text".len()
+    );
+    // The static prompt is split into tool catalog and the rest; both parts
+    // are non-negative and the catalog really is the embedded catalog text.
+    assert!(chars(&composition.tool_catalog) > 0);
+    assert!(chars(&composition.system) > 0);
+    // Nine resident slots are always reported, in the stable id order.
+    assert_eq!(
+        composition.resident_slots.len(),
+        crate::PROMPT_RESIDENT_SLOT_IDS.len()
+    );
+    assert_eq!(crate::PROMPT_RESIDENT_SLOT_IDS[0], "resident_work");
+}
+
+#[test]
+fn prompt_composition_never_feeds_the_compaction_threshold() {
+    // The threshold decision keeps reading the provider's exact prompt_tokens.
+    // This guard fails if the composition estimate ever leaks into it.
+    let mut core = test_core("prompt_composition_threshold");
+    core.set_include_reasoning_in_context(true);
+    // Bulk that the estimator would price far above the observed count.
+    for index in 0..40 {
+        core.submit_prompt_component_at(
+            PromptComponentRole::system(),
+            "result_of_llm_action",
+            "x".repeat(2_000),
+            "previous_model_response",
+            100 + index as i64,
+        );
+    }
+    core.set_model_reasoning(&"y".repeat(2_000), false);
+    core.submit_prompt_component_at(
+        PromptComponentRole::assistant("test"),
+        "model_reasoning",
+        "y".repeat(2_000),
+        "model_reasoning",
+        500,
+    );
+    let _ = core.build_next_prompt();
+    let before = core.prompt_composition();
+    assert!(before.interaction.ascii >= 40 * 2_000);
+    assert!(before.thinking.ascii >= 2_000);
+    // The provider reports a small exact prompt; nothing crosses the threshold.
+    core.last_observed_prompt_tokens = 1_000;
+    core.append_in_turn_shrink_review_if_needed();
+    assert!(
+        !core.context_compress_required,
+        "the composition estimate must not raise the compaction threshold decision"
+    );
 }

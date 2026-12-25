@@ -1,4 +1,5 @@
 use super::*;
+use crate::prompt_render::REASON_EFFORT_GUIDANCE;
 use crate::{
     ApprovalRequest, BashApprovalMode, CapabilityRegistry, CoreActionKind, CoreProfile,
     CoreTopicEvent, FinishedTurnProjection, HostDecision, NoopTurnUi, OutputExpansionRequest,
@@ -882,10 +883,7 @@ fn reason_effort_native_rounds_match_active_projection_and_restore_each_turn() {
             let effort = payload["reasoning"]["effort"].as_str().unwrap();
             assert_eq!(self.current.as_deref(), Some(effort));
             let instructions = payload["instructions"].as_str().unwrap();
-            assert_eq!(
-                instructions.matches("avoid frequent adjustments").count(),
-                1
-            );
+            assert_eq!(instructions.matches(REASON_EFFORT_GUIDANCE).count(), 1);
             self.requests.push(effort.into());
         }
     }

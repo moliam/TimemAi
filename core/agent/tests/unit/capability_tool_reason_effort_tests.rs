@@ -1,6 +1,7 @@
 use crate::model_requirements::{
     reasoning_adjust_available, reasoning_adjust_projection, reasoning_change,
 };
+use crate::prompt_render::REASON_EFFORT_GUIDANCE;
 use crate::response_protocol::ParsedAction;
 use crate::{ActionExecution, ActionRuntime, AgentCore, ReasoningAdjustDirection};
 use serde_json::{json, Value};
@@ -518,14 +519,14 @@ fn switch_off_hides_the_tool_and_rejects_model_steps() {
     assert!(available);
     core.set_capability_registry(crate::capability::CapabilityRegistry::builtin());
     assert!(core.capabilities.contains_tool("reason_effort"));
-    assert!(core
-        .rendered_static_prompt
-        .contains("avoid frequent adjustments"));
+    assert!(core.rendered_static_prompt.contains(REASON_EFFORT_GUIDANCE));
     core.configure_reasoning_adjust(false, levels);
     assert!(!core.capabilities.contains_tool("reason_effort"));
+    // Not adjustable: the Guide carries no such line at all, not an empty bullet.
+    assert!(!core.rendered_static_prompt.contains(REASON_EFFORT_GUIDANCE));
     assert!(!core
         .rendered_static_prompt
-        .contains("avoid frequent adjustments"));
+        .contains("{{REASONING_ADJUST_GUIDANCE}}"));
     let _ = core.begin_turn("question", None);
     let rejected = run(&mut core, "boost", None);
     assert!(

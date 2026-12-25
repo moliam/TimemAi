@@ -333,6 +333,9 @@ pub enum CoreSessionWorkerEvent {
         tool_calls: Vec<agent_core::NativeToolCall>,
         truncated: bool,
         runtime_phase: Option<String>,
+        /// Prompt composition measured for the request that produced this
+        /// response (UI estimate only; compaction never reads it).
+        composition: Option<agent_core::PromptCompositionBreakdown>,
     },
     ModelRetry {
         attempt: u32,
@@ -2128,6 +2131,7 @@ impl CoreSessionWorker {
                 pending_runtime_updates,
                 interaction_profile: None,
                 pending_debug_reasoning: None,
+                pending_prompt_composition: None,
             };
 
             let context_id = identity.context_id.clone();
@@ -2649,6 +2653,9 @@ struct WorkerTurnUi {
     /// Reasoning captured for the in-flight round; attached to the matching
     /// ModelResponse event for the debug dump and never shown as content.
     pending_debug_reasoning: Option<(u32, String, bool)>,
+    /// Prompt composition measured for the request in flight; carried on the
+    /// matching `ModelResponse` so the Host can anchor it to exact usage.
+    pending_prompt_composition: Option<agent_core::PromptCompositionBreakdown>,
 }
 
 fn toolgen_completion_instruction(protocol: ResponseProtocolKind) -> &'static str {
@@ -3275,6 +3282,10 @@ impl TurnUi for WorkerTurnUi {
         self.pending_debug_reasoning = Some((round, reasoning.to_string(), truncated));
     }
 
+    fn on_prompt_composition(&mut self, composition: &agent_core::PromptCompositionBreakdown) {
+        self.pending_prompt_composition = Some(composition.clone());
+    }
+
     fn on_model_interaction_response(&mut self, round: u32, response: &agent_core::LlmResponse) {
         let (reasoning, reasoning_truncated) = match self.pending_debug_reasoning.take() {
             Some((pending_round, reasoning, truncated)) if pending_round == round => {
@@ -3291,6 +3302,7 @@ impl TurnUi for WorkerTurnUi {
             tool_calls: response.tool_calls.clone(),
             truncated: response.truncated,
             runtime_phase: self.phase.clone(),
+            composition: self.pending_prompt_composition.take(),
         });
     }
 

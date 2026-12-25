@@ -13955,6 +13955,7 @@ fn debug_worker_event_pipeline_persists_native_dumps_metrics_and_repair_history(
             }],
             truncated: true,
             runtime_phase: None,
+            composition: None,
         },
     );
     handle_worker_event(
@@ -14364,6 +14365,7 @@ fn live_model_usage_is_retained_in_the_active_turn_and_correct_session() {
             tool_calls: Vec::new(),
             truncated: false,
             runtime_phase: None,
+            composition: None,
             usage: UsageStats {
                 prompt_tokens: 8_200,
                 completion_tokens: 123,
@@ -14383,6 +14385,7 @@ fn live_model_usage_is_retained_in_the_active_turn_and_correct_session() {
             tool_calls: Vec::new(),
             truncated: false,
             runtime_phase: Some("toolgen".to_string()),
+            composition: None,
             usage: UsageStats {
                 prompt_tokens: 3_100,
                 completion_tokens: 80,
@@ -32362,6 +32365,7 @@ fn session_model_telemetry_live_updates_pair_by_worker_then_clear_on_reset() {
         tool_calls: Vec::new(),
         truncated: false,
         runtime_phase: None,
+        composition: None,
     };
     handle_scoped_worker_event(
         &state,

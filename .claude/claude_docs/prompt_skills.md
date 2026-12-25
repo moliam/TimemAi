@@ -1,5 +1,5 @@
 # Prompt 协议、模型能力与会话 Skill
-<!-- Topic: prompt_skills | Created: 2026-12-21 | Updated: 2026-12-24 -->
+<!-- Topic: prompt_skills | Created: 2026-12-21 | Updated: 2026-12-25 -->
 <!-- Size: ~60 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
@@ -20,6 +20,8 @@ Related files: [data_model.md §会话落盘] [testing.md §协议验收] [archi
 - 请求级 `temp_runtime` 只对当次生效。更新待发组件沿用 `build_next_prompt()`，按时间线保留重复角色，不按角色合并。
 - 变更压缩策略同时看 `context_policy.rs`、`compaction_recovery.rs`。验证一次正常请求与一次压缩后请求，确认常驻项不重、不丢。
 - `AGENTS.md`、`CLAUDE.md` 属工作指导候选；本知识索引用路径按需读取，不假设各宿主都能递归展开导入语法。
+- 上下文组成（展示用旁路估算）：Core `AgentCore::prompt_composition()` 在 `session_runtime.rs` 的 `waiting_model` 投影后、经 `TurnUi::on_prompt_composition` 自测，按 ASCII≈4 字符/token、CJK≈1 计价；Host `server/context_composition.rs::anchor()` 用最大余数法归一到本次响应的精确 `prompt_tokens`（无测量 → `None`，不编造）。**压缩阈值只读供应商精确 `prompt_tokens`，绝不读估算**（守卫 `prompt_composition_never_feeds_the_compaction_threshold`）。`model_reasoning` 只有在 Assistant 角色下才是 thinking，System 角色会归 runtime_note。
+- 接入点 chip 临时态：`ActiveTurnProjection.reasoning.effort`（实际请求档）≠ 用户保存档即琥珀；chip 用 `data-transient`，悬停有说明。浏览器验收基线 `reasoning_selection_revision` 必须为 0（`withEndpointReasoningEffort` 会 +1）。
 
 Related: [data_model.md §会话落盘] [architecture.md §Turn 与输入] [testing.md §协议验收]
 
@@ -57,4 +59,4 @@ Related: [data_model.md §空间与配置] [api_overview.md §有序事件] [tes
 Related: [data_model.md §图件存储] [testing.md §协议验收] [troubleshooting.md §图示滚动] [project_structure.md §启动路径]
 
 ---
-*Updated: 2026-12-25 | Reason: 补充 timem-aboutme 重键的已审核 id 规则（交叉 review 发现）*
+*Updated: 2026-12-25 | Reason: 补充 timem-aboutme 重键规则；补充上下文组成旁路估算归属与压缩阈值隔离、chip 临时态判定*

@@ -1,6 +1,6 @@
 # 排错记录：症状、证据与回归边界
 <!-- Topic: troubleshooting | Created: 2026-12-21 | Updated: 2026-12-25 -->
-<!-- Size: ~193 lines | Archive at: 600 lines -->
+<!-- Size: ~214 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 先记录失败目标、实际命中数、二进制来源及复现条件；只保留脱敏证据。历史案例按提交定位，不预设当前仍有同一缺陷。
@@ -204,5 +204,11 @@ Related: [能力契约](../../docs/capability-system.md)
 - 修法：guard **先存后切**——`let _restore = RestoreCwd(current_dir())` 放在 `set_current_dir` 之前；恢复失败不要静默（`eprintln!`/`debug_assert!`），早暴露。Linux 允许删除 cwd 所在目录后再 `set_current_dir` 到外部路径，所以先删后 drop 没问题，前提是保存的是外部原始路径。
 - 定位提示：集成门禁出现"唯一失败且是 cwd/env 相关的 unwrap panic"时，先 `rg -n "set_current_dir" tests/` 核对每个 guard 的捕获顺序，而不是先怀疑阈值。
 
+## §共享工作树下 `git checkout -- <file>` 抹掉队友未提交的改动
+
+- 症状：回退自己的实现后，队友的 `lib.rs` 突然 E0433 找不到他刚写的类型（`PromptComposition`/`CharCounts`）——它们和他未提交的实现一起在被 checkout 的文件里。
+- 根因：同一工作树多人并行编辑，文件级 checkout 不分 hunk 所有者。HEAD 里没有的东西一旦 checkout 就彻底消失（未提交、未 stash），只能从编辑器缓冲或按规格重写恢复。
+- 修法：回退自己的改动只用两种方式——① 先 `git diff -- <file> > /tmp/x.patch` 备份，再 checkout，然后把队友的 hunk 从 patch 手工套回；② `git checkout -p` 逐 hunk 只回退自己的。发现误删立刻通知原作者，**先让他另存编辑器缓冲，再跑任何 cargo**。
+
 ---
-*Updated: 2026-12-25 | Reason: 新增测试改进程 cwd 后 guard 先存后切的隔离缺陷（单跑不复现、串行全跑才现）；新增飞书回复 Markdown 不渲染（网关固定 `--text`，`text` 类型不解析 Markdown，需 `--markdown`→`post`）；增补飞书冷启动状态缺计数的根因与回归；新增思维链开关被会话缓存 env 压过的根因与修法；增补群邮部分失败与补投回归；团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*
+*Updated: 2026-12-25 | Reason: 新增共享工作树下文件级 checkout 抹掉队友未提交改动的根因与两种安全回退方式；新增测试改进程 cwd 后 guard 先存后切的隔离缺陷（单跑不复现、串行全跑才现）；新增飞书回复 Markdown 不渲染（网关固定 `--text`，`text` 类型不解析 Markdown，需 `--markdown`→`post`）；增补飞书冷启动状态缺计数的根因与回归；新增思维链开关被会话缓存 env 压过的根因与修法；增补群邮部分失败与补投回归；团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*

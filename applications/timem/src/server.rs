@@ -2,6 +2,7 @@ mod agent_api;
 mod choice;
 mod command_dedup;
 mod command_lane;
+mod context_composition;
 mod desktop_launch;
 mod endpoint_authoring;
 mod external_access;
@@ -22363,6 +22364,7 @@ fn handle_scoped_worker_event(
             tool_calls,
             truncated,
             runtime_phase,
+            composition,
         } => {
             if let Some(debug) = state.debug.as_ref() {
                 if let Err(error) = debug.record_llm_response(
@@ -22386,7 +22388,16 @@ fn handle_scoped_worker_event(
                 session_id,
                 context_id,
                 worker_id,
-                json!({ "kind": "model_response", "round": round, "usage": usage, "runtime_phase": runtime_phase }),
+                json!({
+                    "kind": "model_response",
+                    "round": round,
+                    "usage": usage,
+                    "runtime_phase": runtime_phase,
+                    // Display-only split of this request's exact prompt_tokens.
+                    "context_composition": composition
+                        .as_ref()
+                        .and_then(|composition| context_composition::anchor(composition, usage.prompt_tokens)),
+                }),
             );
             if let Some(turn_ref) = turn_ref {
                 let telemetry = state.sessions.lock().ok().and_then(|mut sessions| {

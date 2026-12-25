@@ -918,6 +918,9 @@ fn run_session_turn_with_model_client_and_reminder_override(
                 }
                 publish_turn_projection(ui, turn_projection.waiting_model(rounds, reasoning));
                 ui.on_reasoning_upgrade(reasoning_upgrade);
+                // Measured after the prompt was flushed and built, so the
+                // parts add up to exactly what this request sends.
+                ui.on_prompt_composition(&core.prompt_composition());
                 ui.on_model_api_request(rounds, &interaction_request, &api_payload);
                 last_round_for_preview = rounds;
                 let model_call = call_model_with_system_retries(

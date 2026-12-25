@@ -43,7 +43,17 @@ const modelEvents = () => {
   for (let round = 1; round <= 16; round += 1) {
     events.push({
       event_id: `response-${round}`, source: "worker_activity", created_at_ms: 1000 + round,
-      payload: { kind: "model_response", round, usage: { completion_tokens: 40 + round * 10, prompt_tokens: 1000 + round, cached_tokens: 600, reasoning_tokens: 20, llm_calls: 1, tool_calls: 2 } },
+      payload: { kind: "model_response", round, usage: { completion_tokens: 40 + round * 10, prompt_tokens: 1000 + round, cached_tokens: 600, reasoning_tokens: 20, llm_calls: 1, tool_calls: 2 },
+        // Host-anchored split: parts add up to the exact prompt_tokens above.
+        context_composition: (() => { const total = 1000 + round; return { prompt_tokens: total, parts: [
+          { part: "system_prompt", tokens: Math.round(total * 0.20), permille: 200 },
+          { part: "tool_descriptions", tokens: Math.round(total * 0.30), permille: 300 },
+          { part: "resident_guidance", tokens: Math.round(total * 0.10), permille: 100 },
+          { part: "skill_descriptions", tokens: Math.round(total * 0.05), permille: 50 },
+          { part: "mcp", tokens: 0, permille: 0 },
+          { part: "thinking", tokens: Math.round(total * 0.15), permille: 150 },
+          { part: "interaction", tokens: 0, permille: 200 },
+        ].map((part, index, all) => index === all.length - 1 ? { ...part, tokens: total - all.slice(0, -1).reduce((sum, p) => sum + p.tokens, 0) } : part) }; })() },
     });
     events.push({
       event_id: `completed-${round}`, source: "worker_activity", created_at_ms: 1001 + round,
@@ -70,7 +80,7 @@ const makeSession = () => ({
   state: "working", current_dir: "/work", max_llm_input_tokens: 16000,
   runtime_profile: {
     model_endpoint_id: "ep-header", active_model_endpoint_id: "ep-header",
-    model_endpoint_ids: ["ep-header"], reasoning_effort: "high",
+    model_endpoint_ids: ["ep-header"], reasoning_effort: "high", reasoning_selection_revision: 0,
     model: "header-model-1", api_protocol: "openai_chat",
     response_protocol: "openai_chat", base_url: "http://127.0.0.1:1/v1",
     timeout_secs: 600, max_llm_input_tokens: 16000, max_llm_output_tokens: 4096,
@@ -760,6 +770,26 @@ async function main() {
     })()`), "collapsed order is model name, reasoning, donut");
     assert(await browser.evaluate(`!document.querySelector('.header-model-control .lucide-sparkles')`), "collapsed control has no decorative sparkles");
     assert(await browser.evaluate(`document.querySelector('.header-model-control').title.includes('Context usage 7%')`), "collapsed control exposes context usage on hover");
+    // Model-side transient reasoning level: chip shows the live level, is tinted amber, and recovers.
+    host.setSession({ ...makeSession(), turn_projection: { revision: 1, projection: { state: "active",
+      token: { session_id: "session-insights", turn_id: "turn_1", epoch: 1 },
+      stop_requested: false, input_admission: "open", activity: { kind: "waiting_model", round: 1 },
+      reasoning: { endpoint_id: "ep-header", effort: "low", selection_revision: 0 } } } });
+    await waitFor(() => browser.evaluate(`document.querySelector('.header-model-control-reasoning')?.textContent === 'low'`), "chip follows the live low level");
+    const reasoningChipBefore = await browser.evaluate(`(() => { const chip = document.querySelector('.header-model-control-reasoning'); const cs = getComputedStyle(chip); return { text: chip.textContent, transient: chip.dataset.transient, border: cs.borderTopColor, bg: cs.backgroundColor, color: cs.color, hint: chip.title }; })()`);
+    assert(reasoningChipBefore.text === 'low', `chip shows the live level: ${JSON.stringify(reasoningChipBefore)}`);
+    assert(reasoningChipBefore.transient === 'true', `chip is flagged transient: ${JSON.stringify(reasoningChipBefore)}`);
+    assert(reasoningChipBefore.hint && reasoningChipBefore.hint.length > 0, `transient chip explains itself on hover: ${JSON.stringify(reasoningChipBefore)}`);
+    assert(/rgb\(2\d\d, 1\d\d, 1\d\d\)|rgb\(228, 189, 118\)/.test(reasoningChipBefore.border) || reasoningChipBefore.border !== 'rgba(0, 0, 0, 0)', `transient chip has a visible border: ${JSON.stringify(reasoningChipBefore)}`);
+    await browser.evaluate(`(() => { const chip = document.querySelector('.header-model-control-reasoning'); chip.dataset.reasoningBaseline = JSON.stringify({ border: getComputedStyle(chip).borderTopColor, bg: getComputedStyle(chip).backgroundColor, color: getComputedStyle(chip).color }); })()`);
+    const reasoningBaseline = await browser.evaluate(`JSON.parse(document.querySelector('.header-model-control-reasoning').dataset.reasoningBaseline)`);
+    assert(reasoningBaseline.bg !== 'rgba(0, 0, 0, 0)', `transient chip has a tinted fill: ${JSON.stringify(reasoningBaseline)}`);
+    // Back to the saved level on the next request: the chip returns to normal.
+    // The Host re-projects on the next request; a fresh hello carries the new authoritative projection.
+    host.setSession({ ...initialSession, turn_projection: { revision: 2, projection: { state: "active", token: { session_id: "session-insights", turn_id: "turn_1", epoch: 1 }, stop_requested: false, input_admission: "open", activity: { kind: "waiting_model", round: 2 }, reasoning: { endpoint_id: "ep-header", effort: "high", selection_revision: 0 } } } });
+    await waitFor(() => browser.evaluate(`document.querySelector('.header-model-control-reasoning')?.textContent === 'high' && document.querySelector('.header-model-control-reasoning')?.dataset.transient !== 'true'`), "chip returns to the saved level and drops the transient flag");
+    const reasoningChipAfter = await browser.evaluate(`(() => { const chip = document.querySelector('.header-model-control-reasoning'); const cs = getComputedStyle(chip); return { border: cs.borderTopColor, bg: cs.backgroundColor }; })()`);
+    assert(reasoningChipAfter.border !== reasoningBaseline.border && reasoningChipAfter.bg !== reasoningBaseline.bg, `normal chip styling differs from transient: ${JSON.stringify({ reasoningBaseline, reasoningChipAfter })}`);
     const headerAlignment = await browser.evaluate(`(() => {
       const rect = (element) => {
         if (!element) return null;
@@ -1482,7 +1512,7 @@ async function main() {
     const chip = await center(browser, ".session-insights-chip");
     await click(browser, chip);
     await waitFor(() => browser.evaluate(`!!document.querySelector('.session-insights-panel')`), "panel opens on chip click");
-    assert(await browser.evaluate(`document.querySelectorAll('.session-insight-row').length === 10`), "panel lists all ten items");
+    assert(await browser.evaluate(`document.querySelectorAll('.session-insight-row').length === 11`), "panel lists all eleven items (incl. context composition)");
     assert(await browser.evaluate(`!document.querySelector('.session-insights-shield')`), "shield leaves the header while the panel is open");
     // Typography: compact and refined; values keep the bold tabular scale,
     // labels stay sentence-case at a small size, especially for CJK text.
@@ -1525,6 +1555,24 @@ async function main() {
     assert(parseFloat(typography.valueLetterSpacing) <= -0.15, `insight value tracking tightened: ${JSON.stringify(typography)}`);
     assert(await browser.evaluate(`document.querySelector('.session-insights-panel').getBoundingClientRect().width > 300`), "panel renders as a floating card");
     assert(await browser.evaluate(`[...document.querySelectorAll('.session-insight-flow-number')].map(e => e.textContent).every(t => t && t !== '0')`), "token flow shows numeric values");
+    // Context composition: segmented bar + per-part rows with share AND absolute tokens,
+    // resident items folded into work guidance / Skill descriptions (no internal slot names).
+    assert(await browser.evaluate(`!!document.querySelector('.session-insight-composition-bar')`), "composition bar renders");
+    assert(await browser.evaluate(`document.querySelectorAll('.session-insight-composition-segment').length === 6`), "composition bar has one segment per non-empty part");
+    const widths = await browser.evaluate(`[...document.querySelectorAll('.session-insight-composition-segment')].map(e => parseFloat(e.style.width))`);
+    assert(Math.abs(widths.reduce((a, b) => a + b, 0) - 100) < 0.6, `composition segments fill the bar: ${JSON.stringify(widths)}`);
+    const rows = await browser.evaluate(`[...document.querySelectorAll('.session-insight-composition-row[data-part]')].map(e => ({ part: e.dataset.part, percent: e.querySelector('.session-insight-composition-percent').textContent, tokens: e.querySelector('.session-insight-composition-tokens').textContent }))`);
+    assert(rows.length === 7, `seven user-facing parts listed: ${JSON.stringify(rows)}`);
+    assert(rows.every(r => /^\d+\.\d%$/.test(r.percent)), `each row shows a percentage: ${JSON.stringify(rows)}`);
+    assert(rows.every(r => r.tokens && r.tokens !== '0' || r.part === 'mcp'), `non-empty parts show absolute tokens: ${JSON.stringify(rows)}`);
+    assert(rows.find(r => r.part === 'thinking').percent === '15.0%', `thinking share: ${JSON.stringify(rows)}`);
+    assert(await browser.evaluate(`document.querySelector('.session-insight-composition-row.total .session-insight-composition-tokens').textContent === '1.0K'`), `total row equals the exact prompt: ${await browser.evaluate(`document.querySelector('.session-insight-composition-row.total .session-insight-composition-tokens')?.textContent`)}`);
+    const panelText = await browser.evaluate(`document.querySelector('.session-insights-panel').textContent`);
+    assert(!/resident_work|resident_skills|resident_team/.test(panelText), "internal slot ids never reach the UI");
+    assert((panelText.includes('工作指导') && panelText.includes('Skill 说明')) || (panelText.includes('Work guidance') && panelText.includes('Skill descriptions')), "resident items fold into the two user-facing groups");
+    // Home ring splits the same usage into resident / thinking / interaction.
+    assert(await browser.evaluate(`document.querySelectorAll('.header-model-control .context-donut.split .context-donut-value').length === 3`), "home ring renders three arcs");
+    assert(await browser.evaluate(`(() => { const arcs = [...document.querySelectorAll('.header-model-control .context-donut.split .context-donut-value')]; return arcs.some(a => a.classList.contains('thinking') && parseFloat(a.getAttribute('stroke-dasharray')) > 0); })()`), "home ring shows a thinking arc");
     assert(await browser.evaluate(`(() => {
       const row = [...document.querySelectorAll('.session-insight-row')].find(r => r.textContent.includes('LLM'));
       return !!row && !row.textContent.includes('0 0');

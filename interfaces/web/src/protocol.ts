@@ -28,6 +28,30 @@ export function clientId(prefix = "client") {
   return `${prefix}-${Date.now().toString(36)}-${random[0].toString(36)}${random[1].toString(36)}-${clientIdSequence.toString(36)}`;
 }
 
+/** User-facing part of the context window (Host-folded; internal slot ids never cross the wire). */
+export type ContextPart =
+  | "system_prompt"
+  | "tool_descriptions"
+  | "resident_guidance"
+  | "skill_descriptions"
+  | "mcp"
+  | "thinking"
+  | "interaction";
+
+export type ContextPartTokens = {
+  part: ContextPart;
+  /** Estimated tokens of this part inside the request's exact prompt. */
+  tokens: number;
+  /** Share of the exact prompt in thousandths (0..=1000), rounded per part. */
+  permille: number;
+};
+
+/** Display-only split of one request's exact `prompt_tokens`; the parts always sum to it. */
+export type ContextComposition = {
+  prompt_tokens: number;
+  parts: ContextPartTokens[];
+};
+
 export type UsageStats = {
   llm_calls?: number;
   repair_calls?: number;

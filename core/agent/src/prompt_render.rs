@@ -31,7 +31,9 @@ pub(crate) const MANUAL_CONTEXT_COMPRESS_TRAILER: &str = concat!(
     context_compress_caution!(),
     "Your tool calls must start with context_compress:"
 );
-const REASON_EFFORT_GUIDANCE: &str = "Adjust reasoning effort based on task progress and how often your attempts succeed or fail. Balance quality and efficiency, and avoid frequent adjustments.";
+/// One Guide bullet. It is rendered only while the `reason_effort` tool is
+/// actually offered, and the tool's own description carries the usage detail.
+pub(crate) const REASON_EFFORT_GUIDANCE: &str = "You are passed a super-parameter that out of your prompt ctx controlling reasoning effort. You can 'boost' it when avoidable failures keep occurring, or the task itself is hard; or 'decrease' when progress goes very smoothly and efficiently, achieving best cost-time efficiency. Refer to the tool for usage.";
 const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nBatch independent calls when useful. Text alongside calls is visible progress; text alone cannot finish the turn.";
 const NATIVE_RESPONSE_MODE_INSTRUCTION: &str =
     "Use the API tool-call channel for runtime capabilities; ordinary response text is user-visible progress or answers.";
@@ -342,9 +344,32 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
         }
         _ => "",
     };
+    // Same fact that exposes the `reason_effort` tool (the Host's "allow
+    // automatic adjustment" switch plus the endpoint's declared levels): the
+    // Guide never advertises an adjustment the model cannot actually make.
+    let reasoning_effort_guidance = if capabilities.contains_tool("reason_effort") {
+        REASON_EFFORT_GUIDANCE
+    } else {
+        ""
+    };
+    // The Guide placeholder carries it as a bullet. A caller supplying its
+    // own static text without the placeholder still gets the guidance (as a
+    // trailing paragraph) rather than silently losing it.
+    let has_guide_placeholder = static_prompt.contains("{{REASONING_ADJUST_GUIDANCE}}");
+    let guide_bullet = if reasoning_effort_guidance.is_empty() {
+        String::new()
+    } else {
+        format!("- {reasoning_effort_guidance}\n")
+    };
     let with_protocol = static_prompt
         .replace("{{UI_PREFERENCE}}", ui_preference)
-        .replace("{{MARKDOWN_DIAGRAM_GUIDANCE}}", diagram_guidance);
+        .replace("{{MARKDOWN_DIAGRAM_GUIDANCE}}", diagram_guidance)
+        .replace("{{REASONING_ADJUST_GUIDANCE}}", &guide_bullet);
+    let with_protocol = if guide_bullet.is_empty() || has_guide_placeholder {
+        with_protocol
+    } else {
+        format!("{with_protocol}\n\n{reasoning_effort_guidance}")
+    };
     let tool_discovery_instruction = if interface_preferences.claude_codex_tool_discovery {
         r#"If a task appears to involve some specific skill out of your scope, maybe in third-party agent's reusable skill or tool, search:
 1. Infer the required capability from intent, not a named skill.
@@ -398,11 +423,6 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
         )
     } else {
         capabilities.enrich_static_prompt_for_protocol(&with_protocol, protocol_suite.lang_format())
-    };
-    let with_caps = if capabilities.contains_tool("reason_effort") {
-        format!("{with_caps}\n\n{REASON_EFFORT_GUIDANCE}")
-    } else {
-        with_caps
     };
     // A containment note is appended only when the platform actually runs
     // inside a managed facility (cgroup scope / job object); platforms
@@ -511,6 +531,212 @@ impl CheckpointResidents {
 }
 
 pub(crate) const RESIDENT_PREFIX: &str = "resident_";
+
+/// Resident slot ids in the order `PromptComposition::resident_slots` lists
+/// them. Mirrors the append order of `ResidentDeltas::append` followed by
+/// `CheckpointResidents::append`, so a slot is measured exactly where the
+/// prompt carries it.
+pub(crate) const RESIDENT_SLOTS: [&str; 9] = [
+    "resident_work",
+    "resident_skills",
+    "resident_work_file",
+    "resident_team",
+    "resident_roles",
+    "resident_tool_repo",
+    "resident_scopes",
+    "resident_restart",
+    "resident_runtime",
+];
+
+/// The prompt type of a retained model reasoning block; `visible_role`
+/// maps it to Thinking. Every other dynamic type counts as interaction.
+pub(crate) const THINKING_PROMPT_TYPE: &str = "model_reasoning";
+
+/// Character counts of one prompt part, split by how the tokenizer prices
+/// them: ASCII runs at roughly four characters per token, non-ASCII (CJK,
+/// full-width punctuation, emoji) at roughly one. Display-only; the Host
+/// anchors these counts to the provider's exact `prompt_tokens`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CharCounts {
+    pub ascii: usize,
+    pub non_ascii: usize,
+}
+
+impl CharCounts {
+    pub(crate) fn of(text: &str) -> Self {
+        let mut counts = Self::default();
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                counts.ascii += 1;
+            } else {
+                counts.non_ascii += 1;
+            }
+        }
+        counts
+    }
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.ascii += other.ascii;
+        self.non_ascii += other.non_ascii;
+    }
+}
+
+/// Prompt composition by part, for the UI's context composition panel only.
+/// Every part is rendered through the same wrapper the prompt uses, so the
+/// parts add up to the text the request actually carries. Nothing here feeds
+/// the compaction threshold; that decision keeps reading the provider's
+/// exact `prompt_tokens`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PromptComposition {
+    /// The static prompt with the tool catalog substituted in.
+    pub system: CharCounts,
+    /// The tool catalog text that was substituted into the static prompt.
+    pub tool_catalog: CharCounts,
+    /// One entry per `RESIDENT_SLOTS`, in that order; empty slots are zero.
+    pub resident_slots: [CharCounts; RESIDENT_SLOTS.len()],
+    /// The request-scoped MCP section appended in native mode (Inline mode
+    /// carries MCP tools inside the catalog, counted in `tool_catalog`).
+    pub mcp: CharCounts,
+    /// Model reasoning blocks retained in the context.
+    pub thinking: CharCounts,
+    /// Everything else in the dynamic history: user input, tool results,
+    /// runtime notes, turn boundaries.
+    pub interaction: CharCounts,
+}
+
+impl PromptComposition {
+    /// Measures the prompt parts the way `render_prompt_with_residents`
+    /// renders them: `system` is the static prompt with the catalog removed,
+    /// residents are each rendered through `append_runtime_delta`, and the
+    /// dynamic deltas are split by prompt type. Hidden slices and opaque
+    /// provider compaction items are not text the model reads, so they are
+    /// not counted.
+    pub(crate) fn measure(
+        rendered_static_prompt: &str,
+        tool_catalog: &str,
+        residents: &ResidentDeltas,
+        boundaries: &PromptBoundarySpec,
+        can_read: bool,
+        deltas: &[PromptDelta],
+    ) -> Self {
+        // `system` is what remains of the static prompt once the catalog is
+        // taken out; a catalog that was not substituted (empty or absent)
+        // leaves the whole static prompt in `system`.
+        let system = CharCounts::of(&remove_first(rendered_static_prompt, tool_catalog));
+        // Render each resident slot through the same wrapper the prompt
+        // uses, so the slot counts add up to exactly what the prompt carries.
+        let slot = |id: &str, text: &str| {
+            let mut out = String::new();
+            append_runtime_delta(&mut out, boundaries, id, text);
+            CharCounts::of(&out)
+        };
+        let resident_slots = [
+            residents
+                .work_instructions
+                .as_deref()
+                .map(|t| slot("resident_work", t))
+                .unwrap_or_default(),
+            residents
+                .session_skills
+                .as_deref()
+                .filter(|_| can_read)
+                .map(|t| slot("resident_skills", t))
+                .unwrap_or_default(),
+            residents
+                .work_file
+                .as_deref()
+                .map(|t| slot("resident_work_file", t))
+                .unwrap_or_default(),
+            residents
+                .team
+                .as_deref()
+                .map(|t| slot("resident_team", t))
+                .unwrap_or_default(),
+            if residents.checkpoint.roles.is_empty() {
+                CharCounts::default()
+            } else {
+                slot("resident_roles", &residents.checkpoint.roles.join("\n\n"))
+            },
+            residents
+                .checkpoint
+                .tool_repo
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|t| slot("resident_tool_repo", t))
+                .unwrap_or_default(),
+            residents
+                .checkpoint
+                .scopes
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|t| slot("resident_scopes", t))
+                .unwrap_or_default(),
+            residents
+                .checkpoint
+                .restart
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|t| slot("resident_restart", t))
+                .unwrap_or_default(),
+            slot("resident_runtime", &residents.checkpoint.runtime),
+        ];
+        let mut composition = Self {
+            system,
+            tool_catalog: CharCounts::of(tool_catalog),
+            resident_slots,
+            ..Self::default()
+        };
+        for delta in deltas {
+            for slice in &delta.slices {
+                if delta.hidden_slice_ids.contains(&slice.slice_id) {
+                    continue;
+                }
+                // The opaque provider compaction item is protocol payload,
+                // never text the model reads.
+                if slice.prompt_type == crate::native_compaction::NATIVE_COMPACTION_ITEM_PROMPT_TYPE
+                {
+                    continue;
+                }
+                // A provider compaction record is rendered as one marker line;
+                // its continuation chunks add nothing beyond the first.
+                let is_compaction_record = slice.prompt_type
+                    == crate::native_compaction::NATIVE_COMPACTION_RECORD_PROMPT_TYPE;
+                if is_compaction_record && slice.slice_index > 0 {
+                    continue;
+                }
+                let text = if is_compaction_record {
+                    crate::native_compaction::NATIVE_COMPACTION_MARKER
+                } else {
+                    slice.text.as_str()
+                };
+                let counts = CharCounts::of(text);
+                if slice.prompt_type == THINKING_PROMPT_TYPE {
+                    composition.thinking.add(counts);
+                } else {
+                    composition.interaction.add(counts);
+                }
+            }
+        }
+        composition
+    }
+}
+
+/// Removes the first occurrence of `needle` from `haystack`. An empty
+/// needle removes nothing.
+fn remove_first(haystack: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    match haystack.find(needle) {
+        Some(at) => {
+            let mut out = String::with_capacity(haystack.len() - needle.len());
+            out.push_str(&haystack[..at]);
+            out.push_str(&haystack[at + needle.len()..]);
+            out
+        }
+        None => haystack.to_string(),
+    }
+}
 
 impl ResidentDeltas {
     fn append(&self, out: &mut String, boundaries: &PromptBoundarySpec, can_read: bool) {

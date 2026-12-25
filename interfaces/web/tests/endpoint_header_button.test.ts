@@ -42,7 +42,7 @@ describe("header endpoint selector", () => {
       'className={`header-model header-model-control${open ? " selected" : ""}`}',
     );
     expect(source).toContain('className="header-model-control-name"');
-    expect(source).toContain("<ContextDonut ratio={ratio} size={15} />");
+    expect(source).toContain("<ContextDonut ratio={ratio} size={15} composition={contextComposition} />");
     expect(source).toContain('className="header-model-control-reasoning"');
     expect(source).toContain('className="header-model-popover"');
     expect(source).toContain('className="header-model-popover-context"');

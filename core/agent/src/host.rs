@@ -2217,6 +2217,10 @@ pub trait TurnUi {
         self.on_model_interaction_request(round, request);
     }
 
+    /// Character composition of the prompt that is about to be sent, split
+    /// by part. Measurement for the UI only; it never influences compaction.
+    fn on_prompt_composition(&mut self, _composition: &crate::PromptCompositionBreakdown) {}
+
     fn on_reasoning_upgrade(
         &mut self,
         _upgrade: Option<crate::model_requirements::ReasoningUpgrade>,

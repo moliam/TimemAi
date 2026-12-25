@@ -1814,9 +1814,10 @@ export function sessionContextCompressPending(session: Session): boolean {
   return pending;
 }
 
-export function sessionContextUsage(
-  session: Session,
-): import("./protocol").UsageStats | undefined {
+export function sessionContextReading(session: Session): {
+  usage: import("./protocol").UsageStats;
+  composition?: import("./protocol").ContextComposition;
+} | undefined {
   const floorMs = sessionContextUsageFloorMs(session);
 
   for (let turnIndex = session.turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
@@ -1831,8 +1832,13 @@ export function sessionContextUsage(
       if (floorMs !== undefined && event.created_at_ms < floorMs) continue;
       if (event.source === "worker_activity" && event.payload.kind === "model_response") {
         const usage = event.payload.usage;
-        if (usage && typeof usage === "object")
-          return usage as import("./protocol").UsageStats;
+        if (usage && typeof usage === "object") {
+          const stats = usage as import("./protocol").UsageStats;
+          const split = event.payload.context_composition;
+          return isContextComposition(split) && split.prompt_tokens === stats.prompt_tokens
+            ? { usage: stats, composition: split }
+            : { usage: stats };
+        }
       }
       if (event.source !== "core_topic") continue;
       const topic = event.payload as {
@@ -1847,7 +1853,7 @@ export function sessionContextUsage(
         Number.isFinite(after) &&
         after >= 0
       ) {
-        return { prompt_tokens: after };
+        return { usage: { prompt_tokens: after } };
       }
     }
 
@@ -1856,11 +1862,29 @@ export function sessionContextUsage(
     // to the live runtime context.
     if (floorMs !== undefined && turn.created_at_ms < floorMs) continue;
     const latest = turn.completion?.latest_usage;
-    if (latest) return latest;
+    if (latest) return { usage: latest };
   }
   const restored = session.restored_context_prompt_tokens;
-  if (restored && restored > 0) return { prompt_tokens: restored };
+  if (restored && restored > 0) return { usage: { prompt_tokens: restored } };
   return undefined;
+}
+
+export function sessionContextUsage(session: Session) {
+  return sessionContextReading(session)?.usage;
+}
+
+function isContextComposition(value: unknown): value is import("./protocol").ContextComposition {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as { prompt_tokens?: unknown; parts?: unknown };
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (!count(candidate.prompt_tokens) || !Array.isArray(candidate.parts)) return false;
+  const validParts = new Set(["system_prompt", "tool_descriptions", "resident_guidance", "skill_descriptions", "mcp", "thinking", "interaction"]);
+  let total = 0;
+  for (const item of candidate.parts) {
+    if (!item || !validParts.delete(item.part) || !count(item.tokens) || !count(item.permille) || item.permille > 1000) return false;
+    total += item.tokens;
+  }
+  return total === candidate.prompt_tokens;
 }
 
 export function sessionRuntimeUsage(

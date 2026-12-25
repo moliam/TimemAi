@@ -567,6 +567,22 @@ async function main() {
       assert(moves()[moves().length - 1].session_id === "session-a" && moves()[moves().length - 1].group_id === otherId, JSON.stringify(moves()));
       await waitFor(async () => await browser.evaluate(`(() => { const row = document.querySelector('${rowFor("session-a")}'); return Boolean(row && row.closest('.session-group')?.textContent?.includes(${JSON.stringify(otherTeam)})); })()`), `session-a must move to ${otherTeam} on the Host event (${theme})`);
       await waitFor(async () => !(await exists(`${rowFor("session-a")} .session-team-menu`)), `menu must close after a choice (${theme})`);
+
+      // Composer placeholder tells the user an Agent inside a team can direct
+      // the whole team; a teamless Agent keeps the ordinary hint. Both the
+      // collapsed textarea and the expanded editor follow the same rule.
+      const placeholderOf = (selector) => browser.evaluate(`document.querySelector(${JSON.stringify(selector)})?.getAttribute('placeholder') ?? ''`);
+      await browser.click(`${rowFor("session-a")} .session`);
+      await waitFor(async () => (await placeholderOf(".composer textarea")).includes("也可以指挥整个团队做事情"), `team member placeholder (${theme}): ${await placeholderOf(".composer textarea")}`);
+      await browser.click(".composer .text-field-expand");
+      await waitFor(async () => (await placeholderOf(".expanded-text-editor textarea")).includes("也可以指挥整个团队做事情"), `team member expanded placeholder (${theme}): ${await placeholderOf(".expanded-text-editor textarea")}`);
+      await browser.evaluate(`document.querySelector(".expanded-text-collapse")?.click()`);
+      // Earlier steps move Carol into a team, so pick whichever Agent the Host
+      // currently reports as teamless (the row hover hint says so).
+      const teamless = await browser.evaluate(`["session-a","session-b","session-c"].find((id) => document.querySelector('[data-session-id="' + id + '"] .session')?.getAttribute('title')?.includes("未加入团队")) ?? null`);
+      assert(teamless, `the scenario must keep a teamless Agent (${theme})`);
+      await browser.click(`${rowFor(teamless)} .session`);
+      await waitFor(async () => (await placeholderOf(".composer textarea")) === "输入问题，或按发送直接继续...", `teamless placeholder (${theme}): ${await placeholderOf(".composer textarea")}`);
       console.log(`team/mail acceptance: ${theme} passed`);
     }
     const { pageErrors } = browser.diagnostics();

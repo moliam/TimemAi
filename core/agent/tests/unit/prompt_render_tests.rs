@@ -575,6 +575,19 @@ fn reason_effort_guidance_tracks_tool_availability_in_every_mode() {
             let (system, user) = prompt.split_once("## User-defined system prompt").unwrap();
             assert_eq!(system.matches(guidance).count(), usize::from(enabled));
             assert!(!user.contains(guidance));
+            assert!(!prompt.contains("{{REASONING_ADJUST_GUIDANCE}}"));
+            // It is a Guide bullet, not a trailing paragraph after the catalog.
+            let guide = system.find("## Guide").unwrap();
+            let guide_end = guide + system[guide..].find("\n## ").unwrap();
+            if enabled {
+                assert!(
+                    guide < system.find(guidance).unwrap()
+                        && system.find(guidance).unwrap() < guide_end,
+                    "{system}"
+                );
+            } else {
+                assert!(!system[guide..guide_end].contains("reasoning effort"));
+            }
         }
     }
 }

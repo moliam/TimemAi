@@ -38,11 +38,26 @@ import type { ResourceCapsProjection, Session } from "./protocol";
 import { formatTokensCoarse } from "./token_format";
 import {
   sessionCacheHitPercent,
-  sessionContextUsage,
+  sessionContextReading,
   sessionModelPulse,
   sessionModelTelemetry,
   sessionRuntimeUsage,
 } from "./view_model";
+
+/** i18n keys are flat leaf strings, so map each wire part id explicitly. */
+const COMPOSITION_PART_LABEL_KEYS = {
+  system_prompt: "insights.compositionPart_system_prompt",
+  tool_descriptions: "insights.compositionPart_tool_descriptions",
+  resident_guidance: "insights.compositionPart_resident_guidance",
+  skill_descriptions: "insights.compositionPart_skill_descriptions",
+  mcp: "insights.compositionPart_mcp",
+  thinking: "insights.compositionPart_thinking",
+  interaction: "insights.compositionPart_interaction",
+} as const;
+
+function compositionPartLabelKey(part: import("./protocol").ContextPart) {
+  return COMPOSITION_PART_LABEL_KEYS[part];
+}
 
 export const INSIGHT_ORDER_STORAGE_KEY = "timem.sessionInsights.order.v1";
 export const INSIGHT_POSITION_STORAGE_KEY = "timem.sessionInsights.position.v1";
@@ -53,6 +68,7 @@ export const INSIGHT_ITEM_IDS = [
   "ttft",
   "cache",
   "context",
+  "composition",
   "flow",
   "calls",
   "cpu",
@@ -67,6 +83,7 @@ export const DEFAULT_INSIGHT_ORDER: InsightItemId[] = [
   "ttft",
   "cache",
   "context",
+  "composition",
   "flow",
   "calls",
   "cpu",
@@ -468,12 +485,14 @@ export function SessionInsights({
   // not re-walk every turn just to repaint the same numbers.
   const metrics = useMemo(() => {
     if (!session) return undefined;
+    const context = sessionContextReading(session);
     return {
       runtimeTotals: sessionRuntimeUsage(session),
       telemetry: sessionModelTelemetry(session),
       pulse: sessionModelPulse(session),
       cacheHitPercent: sessionCacheHitPercent(session),
-      contextUsage: sessionContextUsage(session),
+      contextUsage: context?.usage,
+      contextComposition: context?.composition,
     };
   }, [session]);
   const runtimeTotals = metrics?.runtimeTotals;
@@ -686,6 +705,60 @@ export function SessionInsights({
     </div>
   );
 
+  // Context composition: one segmented bar over the exact prompt tokens, then
+  // a row per part with its share and absolute estimate. The parts come from
+  // the Host already anchored to the exact total, so widths sum to 100%.
+  const contextComposition = metrics?.contextComposition;
+  const renderCompositionBlock = () => {
+    if (!contextComposition) {
+      return (
+        <div className="session-insight-composition-pending">
+          {t("insights.compositionPending")}
+        </div>
+      );
+    }
+    const total = contextComposition.prompt_tokens;
+    const parts = contextComposition.parts.filter((part) => part.tokens > 0 || part.permille > 0);
+    return (
+      <div className="session-insight-composition" data-total-tokens={total}>
+        <div
+          className="session-insight-composition-bar"
+          role="img"
+          aria-label={t("insights.compositionBarAria", { total: formatTokensCoarse(total) ?? "0" })}
+        >
+          {parts.map((part) => (
+            <span
+              key={part.part}
+              className={`session-insight-composition-segment ${part.part}`}
+              style={{ width: `${(part.permille / 10).toFixed(1)}%` }}
+              title={t(compositionPartLabelKey(part.part))}
+            />
+          ))}
+        </div>
+        <div className="session-insight-composition-list">
+          {contextComposition.parts.map((part) => {
+            const percent = (part.permille / 10).toFixed(1);
+            return (
+              <div className="session-insight-composition-row" key={part.part} data-part={part.part}>
+                <span className={`session-insight-composition-swatch ${part.part}`} aria-hidden="true" />
+                <span className="session-insight-composition-label">{t(compositionPartLabelKey(part.part))}</span>
+                <span className="session-insight-composition-percent">{percent}%</span>
+                <span className="session-insight-composition-tokens">{formatTokensCoarse(part.tokens) ?? "0"}</span>
+              </div>
+            );
+          })}
+          <div className="session-insight-composition-row total">
+            <span className="session-insight-composition-swatch" aria-hidden="true" />
+            <span className="session-insight-composition-label">{t("insights.compositionTotal")}</span>
+            <span className="session-insight-composition-percent">100%</span>
+            <span className="session-insight-composition-tokens">{formatTokensCoarse(total) ?? "0"}</span>
+          </div>
+        </div>
+        <span className="session-insight-composition-note">{t("insights.compositionNote")}</span>
+      </div>
+    );
+  };
+
   const renderItem = (id: InsightItemId) => {
     let label = "";
     let value: ReactNode = "";
@@ -720,6 +793,15 @@ export function SessionInsights({
         value = contextLabel;
         tone = "amber";
         hint = t("insights.contextHint");
+        break;
+      case "composition":
+        label = t("insights.composition");
+        value = contextComposition
+          ? t("insights.compositionValue", { count: contextComposition.parts.filter((part) => part.tokens > 0).length })
+          : t("insights.unavailable");
+        detail = renderCompositionBlock();
+        tone = "amber";
+        hint = t("insights.compositionHint");
         break;
       case "flow":
         label = t("insights.flow");
@@ -888,6 +970,13 @@ export function SessionInsights({
         return {
           label: t("insights.systemMem"),
           value: systemMemoryNow === undefined ? "\u2014" : `${Math.round(systemMemoryNow)}%`,
+        };
+      case "composition":
+        return {
+          label: t("insights.composition"),
+          value: contextComposition
+            ? `${contextComposition.parts.filter((part) => part.tokens > 0).length}`
+            : "\u2014",
         };
     }
   };

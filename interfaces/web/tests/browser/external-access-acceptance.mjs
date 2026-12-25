@@ -177,6 +177,12 @@ async function startHost({ supportsExternalAccess = true, settings = { general_e
       const frame = { type: "semantic_event", event_seq: ++eventSeq, event };
       for (const peer of peers) peer.send(frame);
     },
+    working(id, on) {
+      const base = makeSnapshot(true).sessions.find((item) => item.session_id === id);
+      const event = { type: "session_updated", session: { ...base, state: on ? "working" : "ready" } };
+      const frame = { type: "semantic_event", event_seq: ++eventSeq, event };
+      for (const peer of peers) peer.send(frame);
+    },
     close() { return new Promise((resolve) => server.close(resolve)); },
   };
 }
@@ -311,13 +317,35 @@ async function main() {
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     })()`);
     assert(await browser.evaluate(`(${externalRow}).querySelector('button.session').getAttribute('aria-description').includes('${hint}')`), "accessible external-input hint");
+    // The mark alone identifies the row: no tinted ::before layer, ever.
     const enabledTint = await browser.evaluate(tint);
+    assert(/rgba\(0, 0, 0, 0\)|transparent/.test(enabledTint), `external row has no background tint: ${enabledTint}`);
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
     await waitFor(() => browser.evaluate(`document.querySelector('.global-title-tip')?.innerText === '${hint}'`), "globe hover explains external input");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 600, y: 400 });
     host.externalInput(SESSION_2, false);
     await waitFor(() => browser.evaluate(`!(${globe})`), "remote disable clears globe");
-    assert(enabledTint !== await browser.evaluate(tint), "remote disable clears the row tint");
+    assert(enabledTint === await browser.evaluate(tint), "disabling external input leaves the row surface untouched");
+
+    // A working external-input Agent keeps its globe and breathes colour; an
+    // ordinary working Agent shows the amber dot and never this animation.
+    host.externalInput(SESSION_2, true);
+    await waitFor(() => browser.evaluate(`!!(${globe})`), "re-enabled shows globe again");
+    const animation = (row) => `getComputedStyle((${row}).querySelector('.session-external-icon')).animationName`;
+    assert(await browser.evaluate(animation(externalRow)) === "none", "idle external mark is static");
+    host.working(SESSION_2, true);
+    await waitFor(() => browser.evaluate(`${animation(externalRow)} === 'external-mark-breathe'`), "working external mark breathes");
+    assert(await browser.evaluate(`!!(${globe})`), "working external Agent keeps its globe, not the amber dot");
+    host.working(SESSION_2, false);
+    await waitFor(() => browser.evaluate(`${animation(externalRow)} === 'none'`), "idle again stops breathing");
+    host.working(SESSION, true);
+    const ordinaryRow = rowFor("External access");
+    await waitFor(() => browser.evaluate(`!!(${ordinaryRow}).querySelector('.session-working-icon')`), "ordinary working Agent shows the amber dot");
+    assert(await browser.evaluate(`getComputedStyle((${ordinaryRow}).querySelector('.session-working-icon')).animationName`) !== "external-mark-breathe", "ordinary working mark uses its own animation");
+    host.working(SESSION, false);
+    // Restore the projection the later steps assume: still disabled by the Host.
+    host.externalInput(SESSION_2, false);
+    await waitFor(() => browser.evaluate(`!(${globe})`), "projection restored to disabled for the remaining steps");
     assert(host.state.gets === 0, "sidebar never requests individual settings");
     const before = await openPanel(browser, host);
 
@@ -335,7 +363,7 @@ async function main() {
     assert(!await browser.evaluate(`!!document.querySelector(".external-access-connection")`), "unsaved Allow does not show connection details");
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 1 && current.save.disabled && current.save.text === "保存" && current; }, "save completed");
-    assert(!await browser.evaluate(`!!document.querySelector('.lucide-globe-check')`), "PUT alone is not a sidebar projection");
+    assert(!await browser.evaluate(`!!(${ordinaryRow}).querySelector('.lucide-globe-check')`), "PUT alone is not a sidebar projection");
     host.externalInput(SESSION, true);
     await waitFor(() => browser.evaluate(`!!(${rowFor("External access")}).querySelector('.lucide-globe-check')`), "Host enables the correct Agent");
     const firstPut = host.state.puts[0];
@@ -505,7 +533,7 @@ async function main() {
     // "let the AI help me connect" click does, exactly once.
     const prompts = promptCommands(host, before);
     assert(prompts.length === 1 && prompts[0].text.startsWith("使用 timem-aboutme skill 帮我连接到我的飞书机器人"), `exactly one prompt, the explicit guidance request: ${JSON.stringify(prompts)}`);
-    console.log("PASS external-access acceptance: globe-check hover, row tint, live updates, flag-gated menu, no prompt except explicit ask, GET/PUT with previous+mem_epoch, inherit label, explicit allow without flag, App ID unique/ambiguous/unknown, no user names, unsaved-close confirm, 409 keeps conflict notice, reconnect same-value PUT, discovered-bots intro, probe unauthenticated/not_found/ready (no auto-save), ask-the-Agent prompt with bot list, zh/en, 390px, Escape");
+    console.log("PASS external-access acceptance: globe-check hover, no row tint, working globe breathes colour (ordinary dot does not), live updates, flag-gated menu, no prompt except explicit ask, GET/PUT with previous+mem_epoch, inherit label, explicit allow without flag, App ID unique/ambiguous/unknown, no user names, unsaved-close confirm, 409 keeps conflict notice, reconnect same-value PUT, discovered-bots intro, probe unauthenticated/not_found/ready (no auto-save), ask-the-Agent prompt with bot list, zh/en, 390px, Escape");
   } finally {
     await browser.close();
     await host.close();

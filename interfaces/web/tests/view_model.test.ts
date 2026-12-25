@@ -80,6 +80,7 @@ import {
   sessionModelPulse,
   sessionModelTelemetry,
   turnLatestModelTelemetry,
+  sessionContextReading,
   sessionContextUsage,
   sessionContextCompressPending,
   sessionCreateDecision,
@@ -6186,5 +6187,101 @@ describe("new session workspace suggestions", () => {
     const result = suggestSessionWorkspaces([], ["/x", "/y"], null);
     expect(result.map((item) => item.path)).toEqual(["/x", "/y"]);
     expect(result.every((item) => item.inUse === 0)).toBe(true);
+  });
+});
+
+describe("sessionContextReading", () => {
+  const composition = (tokens: Record<string, number>) => ({
+    prompt_tokens: Object.values(tokens).reduce((sum, value) => sum + value, 0),
+    parts: Object.entries(tokens).map(([part, value]) => ({ part, tokens: value, permille: 0 })),
+  });
+  const responseEvent = (created_at_ms: number, compositionValue: unknown, promptTokens = 5_000) => ({
+    event_id: `e${created_at_ms}`,
+    source: "worker_activity",
+    payload: { kind: "model_response", round: 1, usage: { prompt_tokens: promptTokens }, context_composition: compositionValue },
+    created_at_ms,
+  });
+
+  it("returns the split carried by the same model_response the usage comes from", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [responseEvent(10, composition({ thinking: 500, interaction: 4_500 }))];
+    current.turns = [active];
+    expect(sessionContextUsage(current)?.prompt_tokens).toBe(5_000);
+    expect(sessionContextReading(current)?.composition?.parts.map((part) => part.part)).toEqual(["thinking", "interaction"]);
+    expect(sessionContextReading(current)?.composition?.prompt_tokens).toBe(5_000);
+  });
+
+  it("is undefined when the newest model_response carries no split (older Host or empty measurement)", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [responseEvent(10, null)];
+    current.turns = [active];
+    expect(sessionContextUsage(current)?.prompt_tokens).toBe(5_000);
+    expect(sessionContextReading(current)?.composition).toBeUndefined();
+  });
+
+  it("is undefined when a completed compression estimate is the displayed usage", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [
+      responseEvent(10, composition({ thinking: 500 })),
+      {
+        event_id: "e11",
+        source: "core_topic",
+        payload: { topic: { name: "core.context.compress" }, payload: { phase: "completed", estimated_after_tokens: 3_000 } },
+        created_at_ms: 11,
+      },
+    ];
+    current.turns = [active];
+    expect(sessionContextUsage(current)?.prompt_tokens).toBe(3_000);
+    expect(sessionContextReading(current)?.composition).toBeUndefined();
+  });
+
+  it("is undefined when a restored token count is the displayed usage", () => {
+    const current = session("session_1");
+    current.restored_context_prompt_tokens = 2_000;
+    expect(sessionContextUsage(current)?.prompt_tokens).toBe(2_000);
+    expect(sessionContextReading(current)?.composition).toBeUndefined();
+  });
+
+  it("prefers the newest model_response over an older one", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [
+      responseEvent(10, composition({ thinking: 1 })),
+      responseEvent(12, composition({ interaction: 5_000 })),
+    ];
+    current.turns = [active];
+    expect(sessionContextReading(current)?.composition?.parts.map((part) => part.part)).toEqual(["interaction"]);
+  });
+
+  it("ignores compression without a usable estimate and keeps the matching split", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [
+      responseEvent(10, composition({ thinking: 500, interaction: 4_500 })),
+      { event_id: "e11", source: "core_topic", payload: { topic: { name: "core.context.compress" }, payload: { phase: "completed" } }, created_at_ms: 11 },
+    ];
+    current.turns = [active];
+    expect(sessionContextReading(current)?.composition?.prompt_tokens).toBe(5_000);
+  });
+
+  it("keeps usage but rejects a split anchored to a different total or containing invalid parts", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    current.turns = [active];
+    for (const invalid of [composition({ interaction: 4_999 }), { prompt_tokens: 5_000, parts: [null] }]) {
+      active.events = [responseEvent(10, invalid)];
+      expect(sessionContextReading(current)).toEqual({ usage: { prompt_tokens: 5_000 } });
+    }
+  });
+
+  it("ignores malformed composition payloads", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [responseEvent(10, { prompt_tokens: "x" }), responseEvent(11, { prompt_tokens: 1, parts: "no" })];
+    current.turns = [active];
+    expect(sessionContextReading(current)?.composition).toBeUndefined();
   });
 });
