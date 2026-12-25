@@ -327,20 +327,55 @@ export function isImageFileName(name: string | undefined): boolean {
   return !!name && /\.(png|jpe?g|webp|gif)$/i.test(name);
 }
 
+// Mirrors the Core's `model_requirements::provider`: an explicit provider in
+// the requirements wins for every version; only a legacy (v0) endpoint
+// without one derives its provider from the preset id.
+export function endpointProvider(
+  endpoint: Pick<ModelEndpoint, "catalog_id" | "requirements">,
+  catalog: readonly CatalogModel[],
+): string | undefined {
+  const requirements = endpoint.requirements;
+  const explicit = requirements?.provider;
+  if (explicit !== undefined && explicit !== null) return explicit;
+  if (requirements && requirements.version > 0) return undefined;
+  if (endpoint.catalog_id) {
+    return catalog.find((model) => model.id === endpoint.catalog_id)?.provider;
+  }
+  return undefined;
+}
+
+// The catalog entry the Core will resolve for this endpoint, following the
+// same provider source of truth. A miss is no catalog model — never a
+// fallback to the preset id, which may name another model.
 export function endpointCatalogModel(
-  endpoint: ModelEndpoint | undefined,
+  endpoint: Pick<ModelEndpoint, "catalog_id" | "model" | "requirements"> | undefined,
   catalog: readonly CatalogModel[],
 ): CatalogModel | undefined {
   if (!endpoint) return undefined;
-  if (endpoint.catalog_id) {
-    return catalog.find((model) => model.id === endpoint.catalog_id);
-  }
-  const provider = endpoint.requirements?.provider;
-  if (!provider) return undefined;
+  const provider = endpointProvider(endpoint, catalog);
+  if (provider === undefined) return undefined;
   return catalog.find(
     (model) => model.provider === provider && model.model === endpoint.model,
   );
 }
+
+// The preset id names one model under one provider. When the model id or the
+// provider changes (requirements v1), the id is dropped with the edit, exactly
+// as the Host drops it on save. A legacy (v0) endpoint keeps its id: there it
+// is the only identity and the Host validates the pair strictly. An explicit
+// `catalog_id` in the same patch (template selection) is applied by the caller.
+function dropStaleCatalogId(
+  draft: Pick<ModelEndpointDraft, "catalog_id" | "model" | "requirements">,
+  requirements: EndpointRequirements,
+  model: string,
+): string | null | undefined {
+  if ((requirements.version ?? 0) <= 0) return draft.catalog_id;
+  const before = endpointProvider({ ...draft, catalog_id: undefined }, []);
+  const after = requirements.provider ?? undefined;
+  if (before !== after || model !== draft.model) return null;
+  return draft.catalog_id;
+}
+
 
 export function endpointReasoningCandidates(catalogLevels?: readonly string[], declared?: readonly string[] | null): readonly string[] {
   return catalogLevels ?? [...new Set(["none", ...REASONING_EFFORT_OPTIONS, ...(declared ?? [])])];
@@ -648,14 +683,16 @@ export function initialEndpointRequirements(endpoint?: ModelEndpoint, catalog: r
 }
 
 export function editEndpoint(draft: ModelEndpointDraft, patch: Partial<ModelEndpointDraft>): ModelEndpointDraft {
-  const requirements = draft.requirements ?? initialEndpointRequirements();
-  return { ...draft, ...patch, requirements: { ...requirements,
+  const requirements = patch.requirements ?? draft.requirements ?? initialEndpointRequirements();
+  const catalog_id = patch.catalog_id ?? dropStaleCatalogId(draft, requirements, patch.model ?? draft.model);
+  return { ...draft, catalog_id, ...patch, requirements: { ...requirements,
     field_sources: { ...requirements.field_sources, ...Object.fromEntries(Object.keys(patch).filter(k => suggestionFields.includes(k)).map(k => [k, "user" as const])) } } };
 }
 
 export function editEndpointRequirements(draft: ModelEndpointDraft, patch: Partial<EndpointRequirements>): ModelEndpointDraft {
-  const requirements = draft.requirements ?? initialEndpointRequirements();
-  return { ...draft, requirements: { ...requirements, ...patch, field_sources: {
+  const requirements = { ...(draft.requirements ?? initialEndpointRequirements()), ...patch };
+  const catalog_id = dropStaleCatalogId(draft, requirements, draft.model);
+  return { ...draft, catalog_id, requirements: { ...requirements, field_sources: {
     ...requirements.field_sources, ...Object.fromEntries(Object.keys(patch).map(k => [k, "user" as const])),
   } } };
 }
@@ -711,14 +748,12 @@ export function restoreEndpointTemplateUrl(draft: ModelEndpointDraft, model?: Ca
 }
 
 export function capabilityModelForDraft(
-  draft: ModelEndpointDraft,
+  draft: Pick<ModelEndpointDraft, "catalog_id" | "model" | "requirements"> | undefined,
   catalog: readonly CatalogModel[],
 ): CatalogModel | undefined {
-  const selectedTemplate = catalog.find((model) => model.id === draft.catalog_id);
-  if (selectedTemplate?.model === draft.model) return selectedTemplate;
-  return catalog.find((model) =>
-    model.provider === draft.requirements?.provider && model.model === draft.model,
-  );
+  // Same resolution as a saved endpoint (and as the Core): the editor preview
+  // must show the facts the request will get, not the template's.
+  return draft && endpointCatalogModel(draft, catalog);
 }
 
 export function restoreEndpointTemplateReasoning(

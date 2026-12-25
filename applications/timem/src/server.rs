@@ -598,10 +598,16 @@ fn load_model_endpoints_resilient(memory_dir: &Path) -> Result<Vec<ModelEndpoint
     match serde_json::from_str::<Vec<ModelEndpointConfig>>(&raw) {
         Ok(mut endpoints) => {
             for endpoint in &mut endpoints {
-                endpoint.catalog_id = endpoint
-                    .catalog_id
-                    .as_deref()
-                    .and_then(agent_core::model_catalog::known_id);
+                // Read-time normalization only (the file is not rewritten):
+                // an unknown id, or one naming a different model than this
+                // endpoint sends, is treated as absent so the Core and the UI
+                // read this endpoint's own facts.
+                endpoint.catalog_id = agent_core::model_catalog::consistent_id(
+                    endpoint.catalog_id.as_deref(),
+                    endpoint.requirements.version,
+                    endpoint.requirements.provider.as_deref(),
+                    &endpoint.model,
+                );
             }
             Ok(endpoints)
         }
@@ -16719,12 +16725,16 @@ fn normalize_model_endpoint_input(
     existing: Option<&ModelEndpointConfig>,
     mut input: ModelEndpointInput,
 ) -> Result<ModelEndpointConfig, String> {
-    input.catalog_id = input
-        .catalog_id
-        .as_deref()
-        .and_then(agent_core::model_catalog::known_id);
-    let name = nonempty_text(input.name, "model endpoint name")?;
     let model = nonempty_text(input.model, "model endpoint model")?;
+    // A preset id survives only while it still names the model being saved;
+    // the editor keeps the id when the user types another model name.
+    input.catalog_id = agent_core::model_catalog::consistent_id(
+        input.catalog_id.as_deref(),
+        input.requirements.version,
+        input.requirements.provider.as_deref(),
+        &model,
+    );
+    let name = nonempty_text(input.name, "model endpoint name")?;
     let api_protocol = nonempty_text(input.api_protocol, "model endpoint api protocol")?;
     let response_protocol =
         nonempty_text(input.response_protocol, "model endpoint response protocol")?;

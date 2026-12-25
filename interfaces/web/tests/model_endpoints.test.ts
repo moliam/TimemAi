@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyContextWindowChoice, capabilityModelForDraft, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
+import { applyContextWindowChoice, capabilityModelForDraft, editEndpoint, endpointCatalogModel, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
 import { setLocale } from "../src/i18n";
 
 const endpoint = { id: "one", name: "Production", model: "gpt-4.1", api_protocol: "openai-compatible", response_protocol: "xml", base_url: "https://api.example/v1", max_llm_input_tokens: 100_000, max_llm_output_tokens: 10_000, stream: false, function_calling: true, api_key_configured: true };
@@ -303,17 +303,19 @@ describe("editable endpoint templates", () => {
     expect(applied.requirements?.field_sources.reasoning_effort).toBe("user");
   });
 
-  it("uses the explicitly selected template capability while a legacy endpoint is being migrated", () => {
+  it("previews the template capability once the migration carries the template provider, like the Core resolves it", () => {
     const legacyDraft = {
       ...blank(),
       catalog_id: template.id,
       model: template.model,
       requirements: { version: 1, field_sources: { model: "user" as const } },
     };
-    expect(capabilityModelForDraft(legacyDraft, [template])).toBe(template);
+    // v1 with no provider: the Core resolves no catalog model, so neither
+    // does the preview — a stale preset id is not a substitute for identity.
+    expect(capabilityModelForDraft(legacyDraft, [template])).toBeUndefined();
     expect(capabilityModelForDraft({
       ...legacyDraft,
-      requirements: { ...legacyDraft.requirements, provider: "other" },
+      requirements: { ...legacyDraft.requirements, provider: template.provider },
     }, [template])).toBe(template);
     expect(capabilityModelForDraft({ ...legacyDraft, model: "manual-model" }, [template])).toBeUndefined();
   });
@@ -761,17 +763,76 @@ describe("documented image input modalities", () => {
     expect(catalogAcceptsImages(undefined)).toBeUndefined();
   });
 
-  it("resolves the catalog entry by catalog id or template provider plus model", () => {
-    expect(endpointCatalogModel({ ...endpoint, catalog_id: "z-glm5.3" } as never, catalog)?.id).toBe("z-glm5.3");
-    const templateCopy = editEndpoint(blank(), { model: "glm-5.3-flash", requirements: undefined } as never);
-    expect(
-      endpointCatalogModel(
-        { ...templateCopy, catalog_id: null, requirements: { version: 1, provider: "zhipu", allowed_reasoning: null, adaptive_reasoning: null, field_sources: {} } } as never,
-        catalog,
-      )?.id,
-    ).toBe("z-glm5.3-flash");
+  it("resolves the catalog entry the way the Core does: v1 by provider plus model only, v0 by preset id", () => {
+    const v1 = (patch: Record<string, unknown>) => ({ ...endpoint, requirements: { version: 1, provider: "zhipu", allowed_reasoning: null, adaptive_reasoning: null, field_sources: {}, ...patch } }) as never;
+    // v1: exact provider + model keeps the preset's facts.
+    expect(endpointCatalogModel({ ...v1({}), model: "glm-5.3", catalog_id: "z-glm5.3" } as never, catalog)?.id).toBe("z-glm5.3");
+    // v1: a stale preset id never wins when the model is not in the catalog
+    // (the Core resolves no catalog model here either).
+    expect(endpointCatalogModel({ ...v1({}), model: "not-in-catalog", catalog_id: "z-glm5.3-flash" } as never, catalog)).toBeUndefined();
+    // v1: switching the provider with the model unchanged is a miss, not the old template.
+    expect(endpointCatalogModel({ ...v1({ provider: "openai" }), model: "glm-5.3", catalog_id: "z-glm5.3" } as never, catalog)).toBeUndefined();
+    // v1 with the provider cleared ("generic") has no catalog model at all.
+    expect(endpointCatalogModel({ ...v1({ provider: null }), model: "glm-5.3", catalog_id: "z-glm5.3" } as never, catalog)).toBeUndefined();
+    // v0: the preset id is the provider's only derivation and still resolves.
+    expect(endpointCatalogModel({ ...endpoint, model: "glm-5.3", catalog_id: "z-glm5.3", requirements: { version: 0 } } as never, catalog)?.id).toBe("z-glm5.3");
     expect(endpointCatalogModel({ ...endpoint, catalog_id: "unknown-id" } as never, catalog)).toBeUndefined();
     expect(endpointCatalogModel(undefined, catalog)).toBeUndefined();
+    // The editor preview follows the same rule as a saved endpoint.
+    expect(capabilityModelForDraft({ ...blank(), model: "glm-5.3", catalog_id: "z-glm5.3", requirements: { ...initialEndpointRequirements(), version: 1, provider: "zhipu" } } as never, catalog)?.id).toBe("z-glm5.3");
+    expect(capabilityModelForDraft({ ...blank(), model: "glm-5.3", catalog_id: "z-glm5.3", requirements: { ...initialEndpointRequirements(), version: 1, provider: "openai" } } as never, catalog)).toBeUndefined();
+  });
+
+  it("drops the preset id when the model id or the provider is edited, like the Host does on save", () => {
+    const v1 = { ...initialEndpointRequirements(), version: 1 as const, provider: template.provider };
+    const fromTemplate = editEndpoint(blank(), { catalog_id: template.id, model: template.model, requirements: v1 } as never);
+    expect(fromTemplate.catalog_id).toBe(template.id);
+    // Same model typed again: nothing changes.
+    expect(editEndpoint(fromTemplate, { model: template.model }).catalog_id).toBe(template.id);
+    // Another model: the stale id goes with the edit.
+    const retyped = editEndpoint(fromTemplate, { model: "custom-model" });
+    expect(retyped.model).toBe("custom-model");
+    expect(retyped.catalog_id).toBeNull();
+    // Switching or clearing the provider with the model unchanged also drops it.
+    expect(editEndpoint(fromTemplate, { requirements: { ...v1, provider: "another-provider" } }).catalog_id).toBeNull();
+    expect(editEndpoint(fromTemplate, { requirements: { ...v1, provider: null } }).catalog_id).toBeNull();
+    // Re-applying the same provider keeps it.
+    expect(editEndpoint(fromTemplate, { requirements: { ...v1, provider: template.provider } }).catalog_id).toBe(template.id);
+    // An explicit catalog_id in the patch still wins (template selection).
+    expect(editEndpoint(retyped, { model: "another", catalog_id: template.id } as never).catalog_id).toBe(template.id);
+    // Legacy (version 0) endpoints keep the id: the Host validates the pair.
+    const legacy = editEndpoint(blank(), { catalog_id: template.id, model: template.model, requirements: { ...initialEndpointRequirements(), version: 0 } } as never);
+    expect(editEndpoint(legacy, { model: "custom-model" }).catalog_id).toBe(template.id);
+  });
+
+  it("drops the preset id through editEndpointRequirements, the path the editor uses to switch to generic", () => {
+    const v1 = { ...initialEndpointRequirements(), version: 1 as const, provider: template.provider };
+    const fromTemplate = editEndpoint(blank(), { catalog_id: template.id, model: template.model, requirements: v1 } as never);
+    expect(fromTemplate.catalog_id).toBe(template.id);
+    // Editing an unrelated requirement keeps the id.
+    expect(editEndpointRequirements(fromTemplate, { allowed_reasoning: ["low"] }).catalog_id).toBe(template.id);
+    // Clearing the provider (the "generic" switch) drops it, like the Host does on save.
+    const generic = editEndpointRequirements(fromTemplate, { provider: null });
+    expect(generic.catalog_id).toBeNull();
+    expect(generic.requirements.provider).toBeNull();
+    // Switching to another provider drops it too; re-applying the same provider keeps it.
+    expect(editEndpointRequirements(fromTemplate, { provider: "zhipu" }).catalog_id).toBeNull();
+    expect(editEndpointRequirements(fromTemplate, { provider: template.provider }).catalog_id).toBe(template.id);
+    // Legacy (version 0) endpoints keep the id; the Host validates the pair.
+    const legacy = editEndpoint(blank(), { catalog_id: template.id, model: template.model, requirements: { ...initialEndpointRequirements(), version: 0 } } as never);
+    expect(editEndpointRequirements(legacy, { provider: null }).catalog_id).toBe(template.id);
+    // The preview no longer resolves a catalog model once the provider is cleared.
+    expect(capabilityModelForDraft(generic, [template])).toBeUndefined();
+  });
+
+  it("resolves a legacy endpoint with an explicit provider and no preset id by provider plus model", () => {
+    const v0Explicit = { ...endpoint, catalog_id: null, model: "glm-5.3", requirements: { version: 0, provider: "zhipu" } } as never;
+    expect(endpointCatalogModel(v0Explicit, catalog)?.id).toBe("z-glm5.3");
+    // The explicit provider wins over the preset id: the same v0 endpoint with
+    // an id naming an OpenAI model still resolves the zhipu entry, and a model
+    // the explicit provider does not list is a miss rather than the id's model.
+    expect(endpointCatalogModel({ ...v0Explicit, catalog_id: template.id }, catalog)?.id).toBe("z-glm5.3");
+    expect(endpointCatalogModel({ ...v0Explicit, catalog_id: template.id, model: "not-in-catalog" }, catalog)).toBeUndefined();
   });
 
   it("mirrors the host image extension admission", () => {

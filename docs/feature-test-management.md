@@ -1640,6 +1640,16 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 测试看护：`session_navigation.test.ts`（空团队末尾块；孤儿会话断言随之更新）；`session_groups_ui.test.ts` 重写为单视图断言（无 `byTime`/切换、预览 3、裸数字、分裂按钮、首个 Agent 引导只走 Host 列表、导航拖拽不再发 `session_groups_reorder`/不再有 `group:` 分支）；`team-mail-acceptance.mjs` 迁移：无切换按钮、团队块与裸计数、无团队行的 hover 提示、分裂按钮 → 新建团队表单 → Host 确认 → 引导 → 对话框预选新团队、跨队拖拽、同队内拖拽不发命令、空团队末尾且仍可新建、标题拖拽不发命令、「移出团队」走行菜单。
 - 验证：`tsc --noEmit`、`pnpm test`（1299）、`pnpm build`、`team-mail-acceptance.mjs`（dark/light 全 PASS）、`session-insights-acceptance.mjs` PASS、`stream-preview-product.mjs` PASS（内嵌 dist，已重编 Host）、`web_ui_matrix_check.py` ok、`git diff --check`。
 
+## 2026-12-25 接入点预设 id 与模型不一致：保存/读取时清洗，Web 查目录与 Core 同源
+
+- 现象排查：「运行中 chip 显示 high、结束后显示 medium」——用真实数据核实为设计行为（接入点保存 `reasoning_effort: medium`，运行中是 `reason_effort` 自动调档后的实际请求档，chip 以琥珀临时态标识；三个 Agent 对同一接入点各自覆盖 high/xhigh/medium）。
+- 同时确认一个潜伏缺陷：编辑器套用模板后用户再改模型名，`catalog_id` 仍指向模板模型（如 `openai/gpt-6.1-sol` 配 `gpt-6.3-astra`）。Core 按 `provider+model` 解析目录项，Web 的 `endpointCatalogModel` 却优先按 `catalog_id` 查，两边读到的是不同模型的事实（efforts / default_effort / 上下文窗口）。
+- Core：`model_catalog::consistent_id(id, version, provider, model)`，规则跟随 `model_requirements::provider`（Core 自己的「这是哪个模型」）：显式 `requirements.provider` 对所有 version 优先，id 只有在 `provider+model` 精确命中目录项时保留；仅无 provider 的旧 v0 接入点从 id 推导 provider，已知 id 保留、错配交给 Host 既有的严格模板校验；v1 无 provider（套模板后切「通用」）视为无目录模型、id 清空。
+- Host：`normalize_model_endpoint_input` 保存时与 `load_model_endpoints_resilient` 读取时都改用 `consistent_id`；读取只归一内存表示、不重写文件（沿用既有「未知 id 视为无」的约定）。对要求目录描述的 provider（如 zhipu），清空后模型不在目录 → `model_capabilities_not_declared` fail closed，而不是留下悬空 id。
+- Web：`endpointCatalogModel` 与 `capabilityModelForDraft`（编辑器预览）共用同一规则——v1 只按 provider+model 精确解析、未命中或 provider 为空不再回退 stale id；v0 按 `catalog_id`。`editEndpoint` 与 `editEndpointRequirements`（模板切「通用」等实际编辑路径）在 v1 下模型名被改或 provider 被切换/清空时同步清空 `catalog_id`（显式 patch 带 `catalog_id` 仍优先，v0 不清）。迁移中的旧接入点（v1、无 provider）在套模板前预览不显示模板能力——与 Core 一致，套模板会把 provider 写进 requirements。
+- 测试：Host `stale_catalog_id_naming_another_model_is_dropped_on_save_and_load`（精确匹配保留 / 同 provider 换模型清空仍可保存 / **v1 切通用（无 provider）清空** / v0 无 provider 错配交既有严格校验拒绝 / **v0 带显式 provider 错配清空、精确匹配保留** / requires_catalog provider fail closed / 读取：v1 有/无 provider 的 stale id 清空、**v0 保留**、**v0 显式 provider 错配清空、无 id 保持 None 且 provider 不动**、文件字节不变）；Web `model_endpoints.test.ts`「resolves the catalog entry the way the Core does: v1 by provider plus model only, v0 by preset id」（含切 provider 不改型号、未命中、provider 为空、预览同规则）「drops the preset id when the model id or the provider is edited」（含显式 patch 优先、同 provider 重放保留、v0 不清）「drops the preset id through editEndpointRequirements, the path the editor uses to switch to generic」（无关字段不动 id / 切通用清空 / 换 provider 清空 / 同值保留 / v0 不清 / 清空后预览无目录模型）「resolves a legacy endpoint with an explicit provider and no preset id by provider plus model」（显式 provider 优先于他人 id）。
+- 验证：vitest 1336、tsc 0、timem `--lib stale_catalog_id` 1、`--lib endpoint` 45、agent_core `core_tests catalog` 3、rustfmt（仅改动文件）、architecture/module_boundary/test_contract/web_ui_matrix/diff-check 过。未跑全仓 CI。
+
 ## 2026-12-25 接入点 chip 推理强度临时态 + 上下文组成（旁路估算）
 
 - 诉求：① 首页接入点 chip 的「推理强度」小按钮，当模型临时 boost/decrease（非用户默认档）时琥珀变色，回到默认档恢复；② Session Insights 新增「上下文组成」一栏（顶部多色分段长条 + 逐项占比/绝对 token 列表），首页上下文圆环细分为常驻 / thinking / 交互三段。

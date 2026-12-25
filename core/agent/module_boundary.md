@@ -531,6 +531,18 @@ or unsupported tools are hidden and fail closed. Only the resolved request
 level is projected on the active Turn. The model never writes Host preferences.
 `reasoning_change` compares consecutive requests within the Turn. The trailer asks the model to use the stronger pass for direction, methodology, and corrective reflection while preserving the active response/compaction protocol.
 
+The catalog entry behind an endpoint is resolved by `provider` + `model`
+(`model_requirements::capabilities`), never by the persisted preset id alone.
+`model_catalog::consistent_id(id, version, provider, model)` follows the same
+`provider` source of truth: an explicit `requirements.provider` wins for every
+version and the id is kept only on an exact `provider + model` match; only a
+legacy (v0) endpoint without a provider derives its provider from the id, so
+a known id is kept there and the Host's strict template validation rejects a
+mismatch; a v1 endpoint without a provider has no catalog model, hence no id.
+The Host applies this on save and on read. `catalog_id` still carries meaning
+of its own — "from catalog" reasoning demand — so it is dropped, never
+rewritten to another model's id.
+
 ### 模型白名单接入
 `model_catalog` 负责内置/启动目录 JSON 描述、UI 无关投影、默认值、native-safe 约束及预算准入。`model_requirements` 以显式供应商+模型匹配能力并解析本次需求，模板 ID 仅为建议来源（v0 保留绑定兼容）。`model_payload` 选择描述中已注册的适配器并做最终字段一致性校验。配置不能执行脚本或任意 JSON path；自定义 Chat 的 `endpoint_wire` 负责有界、无凭据的每档字面字段与传输开关；未覆盖的新 wire 行为必须实现并测试处理器。详见 `docs/model-endpoint-architecture.md`。
 

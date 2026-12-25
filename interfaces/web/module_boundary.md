@@ -33,6 +33,17 @@ It may contain:
   checkboxes, reasoning-level chips, chain membership, share options) and the
   header popover checkboxes uses the single `--selection-*` palette (blue in
   dark and light themes); do not reintroduce per-control accent literals.
+- `endpointProvider` mirrors the Core's `model_requirements::provider`: an
+  explicit `requirements.provider` wins for every version and only a legacy
+  (v0) endpoint without one derives its provider from the preset id.
+  `endpointCatalogModel` and the editor preview `capabilityModelForDraft`
+  resolve an endpoint's catalog entry by that provider + `model` only (a miss
+  is no catalog model, never a fallback to the persisted `catalog_id`). So the
+  header and editor never show another model's efforts, default effort or
+  context window. `editEndpoint` and `editEndpointRequirements` drop the preset
+  id together with an edited model id or a switched/cleared provider
+  (requirements v1); legacy v0 endpoints keep it because the Host validates
+  that pair strictly.
 - The Session toolbar System prompt dialog keeps a local draft and reads and saves through correlated Host replies. An ACK is not a save receipt; a conflicting or unconfirmed save requires a fresh read.
 
 - React/assistant-ui components, Markdown and syntax highlighting, responsive

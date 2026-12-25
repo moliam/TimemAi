@@ -624,6 +624,34 @@ pub fn known_id(id: &str) -> Option<String> {
     models().iter().find(|m| m.id == id).map(|m| m.id.clone())
 }
 
+/// A preset id is kept only while it still names the model the endpoint
+/// sends. The editor writes both when a template is applied, but the model
+/// field can be edited afterwards (and the provider can be switched or
+/// cleared); a stale id would then make the UI read another model's
+/// documented facts (efforts, default effort, context window) and mark the
+/// route as "from catalog" for reasoning.
+///
+/// The rule mirrors `model_requirements::provider`, the Core's own source of
+/// truth for "which model is this": an explicit `requirements.provider` wins
+/// for every version and the id must match that `provider + model`; only a
+/// legacy (v0) endpoint without a provider derives its provider from the id,
+/// so a known id is kept there and the Host's strict template validation
+/// decides on a mismatch. A v1 endpoint without a provider has no catalog
+/// model at all, hence no id.
+pub fn consistent_id(
+    id: Option<&str>,
+    version: u32,
+    provider: Option<&str>,
+    model: &str,
+) -> Option<String> {
+    let id = known_id(id?)?;
+    let Some(provider) = provider else {
+        return (version == 0).then_some(id);
+    };
+    let entry = models().iter().find(|m| m.id == id)?;
+    (entry.provider == provider && entry.model == model).then_some(id)
+}
+
 /// Adapter identity comes from a known descriptor, never from a proxy URL or model-name heuristic.
 pub fn uses_zhipu_chat(config: &crate::ModelServiceConfig) -> bool {
     crate::model_requirements::provider(config) == Some("zhipu")

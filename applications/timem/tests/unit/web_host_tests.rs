@@ -23280,6 +23280,163 @@ fn kimi_catalog_endpoints_roundtrip_and_reject_forbidden_efforts() {
 }
 
 #[test]
+fn stale_catalog_id_naming_another_model_is_dropped_on_save_and_load() {
+    // The editor applies a template (catalog_id + model + provider together),
+    // then the user may type another model name, switch to "generic" (v1 with
+    // no provider) or edit a legacy (v0) endpoint. A stale id must not make
+    // the Core and the UI read the template model's facts for this endpoint.
+    let entry = agent_core::model_catalog::models()
+        .iter()
+        .find(|m| m.provider == "openai")
+        .expect("openai catalog entry")
+        .clone();
+    let make = |model: &str, provider: Option<&str>, catalog_id: &str| {
+        let mut requirements = json!({"version":1,"allowed_reasoning":["low","medium","high"],
+            "adaptive_reasoning":null,"field_sources":{}});
+        if let Some(provider) = provider {
+            requirements["provider"] = json!(provider);
+        }
+        json!({"name":"stale","catalog_id":catalog_id,"model":model,
+            "api_protocol":"openai-compatible","response_protocol":"xml",
+            "base_url":"https://api.openai.com/v1","max_llm_input_tokens":100000,
+            "max_llm_output_tokens":8192,"stream":true,"requirements":requirements})
+    };
+    let save = |value: serde_json::Value| {
+        let input: ModelEndpointInput = serde_json::from_value(value).unwrap();
+        normalize_model_endpoint_input(None, input).map(|endpoint| endpoint.catalog_id)
+    };
+    // Exact provider + model keeps the preset id.
+    assert_eq!(
+        save(make(&entry.model, Some("openai"), &entry.id)).unwrap(),
+        Some(entry.id.clone())
+    );
+    // Another model under the same provider: dropped, and the endpoint still
+    // saves (OpenAI does not require a catalog descriptor; levels are declared).
+    assert_eq!(
+        save(make("gpt-not-in-catalog", Some("openai"), &entry.id)).unwrap(),
+        None
+    );
+    // v1 with the provider cleared ("generic" after a template): the Core
+    // resolves no catalog model here, so no preset id may survive either.
+    assert_eq!(save(make(&entry.model, None, &entry.id)).unwrap(), None);
+    // Legacy (version 0) carries no provider in requirements; the id is kept
+    // and the existing strict template validation rejects the mismatch.
+    let mut legacy = make("gpt-not-in-catalog", None, &entry.id);
+    legacy.as_object_mut().unwrap().remove("requirements");
+    let legacy: ModelEndpointInput = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        normalize_model_endpoint_input(None, legacy).unwrap_err(),
+        "catalog_model_mismatch"
+    );
+    // An explicit provider wins for a legacy endpoint too (the Core's
+    // `provider` rule): the id is checked against that provider + model, and
+    // a mismatch is dropped instead of being left for the strict validation.
+    let mut legacy_explicit = make("gpt-not-in-catalog", Some("openai"), &entry.id);
+    legacy_explicit["requirements"]["version"] = json!(0);
+    let legacy_explicit: ModelEndpointInput = serde_json::from_value(legacy_explicit).unwrap();
+    assert_eq!(
+        normalize_model_endpoint_input(None, legacy_explicit)
+            .unwrap()
+            .catalog_id,
+        None
+    );
+    let mut legacy_exact = make(&entry.model, Some("openai"), &entry.id);
+    legacy_exact["requirements"]["version"] = json!(0);
+    let legacy_exact: ModelEndpointInput = serde_json::from_value(legacy_exact).unwrap();
+    assert_eq!(
+        normalize_model_endpoint_input(None, legacy_exact)
+            .unwrap()
+            .catalog_id,
+        Some(entry.id.clone())
+    );
+    // A provider that requires a catalog descriptor fails closed instead of
+    // silently keeping a stale id for a model it does not describe.
+    let zhipu = agent_core::model_catalog::models()
+        .iter()
+        .find(|m| m.provider == "zhipu")
+        .expect("zhipu catalog entry");
+    let mut undeclared = make("glm-not-in-catalog", Some("zhipu"), &zhipu.id);
+    undeclared["base_url"] = json!("https://open.bigmodel.cn/api/paas/v4");
+    let undeclared: ModelEndpointInput = serde_json::from_value(undeclared).unwrap();
+    assert_eq!(
+        normalize_model_endpoint_input(None, undeclared).unwrap_err(),
+        "model_capabilities_not_declared"
+    );
+    // Files written before this rule are normalized on read, not rewritten:
+    // a stale id under v1 (with or without provider) is dropped, a legacy
+    // v0 id is kept for the strict validation on its next save.
+    let root = std::env::temp_dir().join(unique_web_id("stale_catalog_id"));
+    std::fs::create_dir_all(&root).unwrap();
+    let endpoint_json = |id: &str, model: &str, requirements: serde_json::Value| {
+        json!({"id":id,"name":"stale","catalog_id":entry.id,"model":model,
+            "api_protocol":"openai-compatible","response_protocol":"xml",
+            "base_url":"https://api.openai.com/v1","max_llm_input_tokens":100000,
+            "max_llm_output_tokens":8192,"stream":true,"api_key":"",
+            "requirements":requirements})
+    };
+    let v1 = |provider: Option<&str>| {
+        let mut requirements = json!({"version":1,"allowed_reasoning":["low","medium","high"],
+            "adaptive_reasoning":null,"field_sources":{}});
+        if let Some(provider) = provider {
+            requirements["provider"] = json!(provider);
+        }
+        requirements
+    };
+    let mut v0_explicit_no_id = endpoint_json(
+        "v0-explicit-no-id",
+        &entry.model,
+        json!({"version":0,"provider":"openai"}),
+    );
+    v0_explicit_no_id
+        .as_object_mut()
+        .unwrap()
+        .remove("catalog_id");
+    let persisted = json!([
+        endpoint_json("v1-provider", "gpt-not-in-catalog", v1(Some("openai"))),
+        endpoint_json("v1-generic", &entry.model, v1(None)),
+        endpoint_json("v0-legacy", &entry.model, json!({"version":0})),
+        endpoint_json(
+            "v0-explicit",
+            "gpt-not-in-catalog",
+            json!({"version":0,"provider":"openai"}),
+        ),
+        v0_explicit_no_id,
+    ]);
+    let path = model_endpoints_path(&root);
+    std::fs::write(&path, persisted.to_string()).unwrap();
+    let loaded = load_model_endpoints_resilient(&root).unwrap();
+    assert_eq!(loaded[0].catalog_id, None, "v1 stale id dropped on read");
+    assert_eq!(
+        loaded[1].catalog_id, None,
+        "v1 without provider drops the id on read"
+    );
+    assert_eq!(
+        loaded[2].catalog_id.as_deref(),
+        Some(entry.id.as_str()),
+        "v0 keeps its id on read"
+    );
+    assert_eq!(
+        loaded[3].catalog_id, None,
+        "v0 with an explicit provider drops a mismatching id on read"
+    );
+    assert_eq!(
+        loaded[4].catalog_id, None,
+        "v0 with an explicit provider and no id stays without one"
+    );
+    assert_eq!(
+        loaded[4].requirements.provider.as_deref(),
+        Some("openai"),
+        "read-time normalization leaves the explicit provider alone"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        persisted.to_string(),
+        "read-time normalization must not rewrite the file"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn kimi_code_catalog_endpoints_roundtrip_and_protocol_defaults() {
     let root = std::env::temp_dir().join(unique_web_id("kimi_code_catalog"));
     std::fs::create_dir_all(&root).unwrap();
