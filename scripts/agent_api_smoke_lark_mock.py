@@ -92,6 +92,14 @@ if args[:2] == ["event", "consume"]:
                 if limit and sent >= limit:
                     sys.exit(0)
     sys.exit(0)
+if args[:3] == ["im", "reactions", "create"]:
+    assert args[args.index("--as") + 1] == "bot"
+    rec = {"message_id": args[args.index("--message-id") + 1], "profile": profile,
+           "emoji": json.loads(args[args.index("--data") + 1])["reaction_type"]["emoji_type"]}
+    with open(os.environ["LARK_MOCK_REPLIES"] + ".reactions", "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(json.dumps({"ok": True}))
+    sys.exit(0)
 if args[:2] == ["im", "+messages-reply"]:
     message_id = args[args.index("--message-id") + 1]
     flag = "--text" if message_id in {"om_status", "om_group_outputs", "om_managed_outputs"} else "--markdown"

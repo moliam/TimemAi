@@ -246,6 +246,9 @@ try {
       ].map((event) => JSON.stringify(event)).join("\n") + "\n");
       const env = { PATH: `${larkBin}:${process.env.PATH}`, HOME: mem, LARK_MOCK_EVENTS: events, LARK_MOCK_REPLIES: replies };
       await exec(binary, ["feishu", "--base", localBase, "--session", sessionId, "--allow", "ou_owner", "--allowed-only", "--sender-name", "ou_owner=测试发送者", "--wait", "30"], { cwd: mem, env: { ...env, FEISHU_ALLOW: "ou_stranger" }, timeout: 45000 });
+      const reactionsFor = (path) => readFileSync(`${path}.reactions`, "utf8").trim().split("\n").map(JSON.parse);
+      assert(reactionsFor(replies).map((r) => r.message_id).sort().join(",") === "om_owner_1,om_owner_2",
+        "only authorized private requests receive one reaction each, even on redelivery");
       const received = existsSync(replies) ? readFileSync(replies, "utf8").trim().split("\n").map(JSON.parse) : [];
       assert(received.map((r) => r.message_id).join(",") === [statusMessage, owner, followup, outputsMessage].map((e) => e.message_id).join(","),
         `expected replies only for authorized status, question and outputs; got ${JSON.stringify(received)}`);
@@ -277,8 +280,11 @@ try {
         { ...group, message_id: "om_group_outputs", content: "@_user_1 /outputs" },
       ].map((event) => JSON.stringify(event)).join("\n") + "\n");
       writeFileSync(replies, "");
+      writeFileSync(`${replies}.reactions`, "");
       await exec("python3", [gatewaySrc, "--base", localBase, "--session", groupSession, "--allow", "ou_owner",
         "--sender-name", "ou_owner=测试发送者", "--group", "oc_allowed", "--group-name", "测试群", "--bot-open-id", "ou_bot", "--wait", "30"], { env, timeout: 45000 });
+      assert(reactionsFor(replies).map((r) => r.message_id).join(",") === group.message_id,
+        "only the authorized group mention gets a reaction on the original message");
       const groupReplies = readFileSync(replies, "utf8").trim().split("\n").map(JSON.parse);
       assert(groupReplies.length === 2 && groupReplies[0].message_id === group.message_id && groupReplies[0].in_thread &&
         groupReplies[0].text === finished && groupReplies[1].message_id === "om_group_outputs" && groupReplies[1].in_thread &&
@@ -468,6 +474,13 @@ try {
         return rows.length >= 2 && rows;
       }, "managed Feishu replies");
       assert(replies.length === 2 && replies.some((r) => r.message_id === "om_managed_owner" && r.text === finished && r.key.endsWith(":seq1")) && replies.some((r) => r.message_id === "om_managed_outputs" && r.text.includes("不提供")) && replies.every((r) => r.profile === "smoke-profile"), `owner-only managed Feishu replies without shared outputs: ${JSON.stringify(replies)}`);
+      const reactions = await waitFor(() => {
+        if (!existsSync(`${managedReplies}.reactions`)) return;
+        const contents = readFileSync(`${managedReplies}.reactions`, "utf8").trim();
+        return contents && contents.split("\n").map(JSON.parse);
+      }, "managed Feishu reaction");
+      assert(reactions.length === 1 && reactions[0].message_id === "om_managed_owner" && reactions[0].profile === "smoke-profile",
+        "managed Feishu reacts only to the owner request with the bound bot profile");
       assert(scopedPrompts.some((p) => ["hello from managed feishu", "format Feishu renders well", "Mock Bot", "ou_bot", "cli_smoke", "Mock Owner", "ou_owner", "oc_managed", "om_managed_owner"].every((value) => p.includes(value))), "managed Feishu model input contains guidance, bot, peer, conversation and message identity");
       assert(scopedPrompts.some((p) => p.includes("first-scoped-marker") && !p.includes("format Feishu renders well")), "API-only guidance does not include Feishu formatting");
       assert(scopedPrompts.some((p) => p.includes("first-scoped-marker") && p.includes("whose own input keeps its user role")), "runtime system guidance distinguishes external traffic from local user input");

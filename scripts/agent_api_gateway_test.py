@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
 import runpy
+import subprocess
 import threading
 import unittest
 from unittest.mock import patch
@@ -75,6 +76,46 @@ def recording(gateway, replies, keys):
         replies.append((message_id, body))
         keys.append(key)
     return patch.dict(Gateway.handle.__globals__, {"reply": reply})
+
+
+class ReceiptReactionTest(unittest.TestCase):
+    def test_uses_bot_identity_original_message_and_weighted_native_emoji(self):
+        with patch.dict(Gateway.handle.__globals__, {"lark": unittest.mock.Mock()}) as env, \
+                patch.object(module["random"], "choices", return_value=["Typing"]) as choose:
+            module["acknowledge"]("om_1", "demo")
+            args, = env["lark"].call_args.args
+            self.assertEqual(args[:7], ["im", "reactions", "create", "--as", "bot", "--message-id", "om_1"])
+            self.assertEqual(json.loads(args[args.index("--data") + 1]), {"reaction_type": {"emoji_type": "Typing"}})
+            self.assertEqual(env["lark"].call_args.kwargs, {"timeout": 3.0, "profile": "demo"})
+            pool, = choose.call_args.args
+            weights = choose.call_args.kwargs["weights"]
+            self.assertEqual(len(set(pool)), 15)
+            self.assertEqual({emoji for emoji, weight in zip(pool, weights) if weight > 1}, {"Get", "Typing"})
+
+    def test_blocked_reactions_do_not_delay_admission_or_queue_more_work(self):
+        api = FakeApi(False)
+        api.status = lambda _: {"busy": False}
+        gateway = Gateway(api, "agent", ["ou_owner"], {}, 5, 4000)
+        release = threading.Event()
+        replies, keys, reactions = [], [], []
+
+        def lark(args, **kwargs):
+            reactions.append(args[args.index("--message-id") + 1])
+            release.wait(timeout=5)
+            raise subprocess.TimeoutExpired("lark-cli", 3)
+
+        with recording(gateway, replies, keys), patch.dict(Gateway.handle.__globals__, {"lark": lark}), \
+                ThreadPoolExecutor() as pool, ThreadPoolExecutor(max_workers=2) as receipts:
+            try:
+                for event in [dict(question(7), sender_id="ou_stranger"), dict(question(8), content="/status"),
+                              question(1), question(1), question(2), question(3)]:
+                    gateway.handle(event, pool, receipts)
+                self.assertEqual(api.submissions, ["feishu_1", "feishu_2", "feishu_3"])
+                self.assertEqual(len(replies), 4)
+                self.assertFalse(any(future.done() for future in gateway.pending_reactions))
+            finally:
+                release.set()
+        self.assertCountEqual(reactions, ["om_1", "om_2"])
 
 
 class ReplyFormatTest(unittest.TestCase):

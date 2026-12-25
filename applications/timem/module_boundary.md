@@ -25,7 +25,7 @@ The product Web host is split by internal responsibility under `src/server/`:
   local graphical-session auto-open check. It does not own Web or Agent lifecycle decisions.
 - `websocket_delivery.rs` owns authenticated browser command delivery after generic WebSocket
   framing.
-- `feishu_cli.rs` starts the bundled Feishu gateway with local Python; it is a separate CLI mode, not a Host or an owner of Turn state.
+- `feishu_cli.rs` starts the bundled Feishu gateway with local Python; it is a separate CLI mode, not a Host or an owner of Turn state. The bundled gateway may acknowledge a validated Feishu question with a bounded best-effort reaction on the original message; this is not Host admission and never gates request delivery.
 - `agent_api.rs` owns the opt-in HTTP adapter for external conversations: Web
   Host access policy, bounded submissions and waits, and narrow Session/Turn
   views. It reuses Host admission and Core execution. The private, bounded in-memory reply projection binds opaque keys to authorized source, MEM, Agent, primary Worker and Turn; it is not a durable ledger.

@@ -22,6 +22,7 @@ import hashlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -34,6 +35,14 @@ import urllib.request
 MAX_SEEN = 4096
 SEEN_TTL = 600
 MAX_PENDING_REPLIES = 4
+MAX_PENDING_REACTIONS = 2
+REACTION_TIMEOUT = 3.0
+REACTION_EMOJIS = (
+    "Get", "Typing", "WAVE", "SMILE", "EatingFood", "Coffee", "BubbleTea",
+    "Lemon", "CANDIEDHAWS", "StickyRiceBalls", "BEAR", "MoonRabbit", "Snowman",
+    "HEADSET", "Music",
+)
+REACTION_WEIGHTS = (4, 4) + (1,) * (len(REACTION_EMOJIS) - 2)
 
 
 class TimemApiError(Exception):
@@ -190,6 +199,17 @@ def reply(message_id, text, idempotency_key, in_thread=False, profile=None, *, m
     lark(args + (["--reply-in-thread"] if in_thread else []), stdin=text, profile=profile)
 
 
+def acknowledge(message_id, profile):
+    """Best-effort receipt on the original message, not a text reply."""
+    emoji, = random.choices(REACTION_EMOJIS, weights=REACTION_WEIGHTS)
+    try:
+        lark(["im", "reactions", "create", "--as", "bot", "--message-id", message_id,
+              "--data", json.dumps({"reaction_type": {"emoji_type": emoji}})],
+             timeout=REACTION_TIMEOUT, profile=profile)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"[gateway] receipt reaction failed: {type(error).__name__}", file=sys.stderr, flush=True)
+
+
 def clip(text, limit):
     text = text.strip()
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -215,6 +235,8 @@ class Gateway:
         self.reply_cap = reply_cap
         self.seen = OrderedDict()
         self.pending = {}
+        self.reacted = OrderedDict()
+        self.pending_reactions = set()
 
     def collect_replies(self, block=False):
         if not self.pending:
@@ -225,7 +247,17 @@ class Gateway:
             if future.result():
                 self.seen[message_id] = time.monotonic()
 
-    def handle(self, event, executor):
+    def schedule_reaction(self, message_id, now, executor):
+        self.pending_reactions = {future for future in self.pending_reactions if not future.done()}
+        while self.reacted and next(iter(self.reacted.values())) + SEEN_TTL <= now:
+            self.reacted.popitem(last=False)
+        if (message_id in self.reacted or len(self.reacted) >= MAX_SEEN
+                or len(self.pending_reactions) >= MAX_PENDING_REACTIONS):
+            return
+        self.pending_reactions.add(executor.submit(acknowledge, message_id, self.profile))
+        self.reacted[message_id] = now
+
+    def handle(self, event, executor, reaction_executor=None):
         if not isinstance(event, dict) or (
             event.get("type"), event.get("message_type")
         ) != ("im.message.receive_v1", "text"):
@@ -286,6 +318,8 @@ class Gateway:
         if len(self.seen) + len(self.pending) >= MAX_SEEN:
             print("[gateway] dedup capacity reached; skipping message", file=sys.stderr, flush=True)
             return
+        if reaction_executor is not None and text not in ("/status", "/outputs"):
+            self.schedule_reaction(message_id, now, reaction_executor)
         # Backpressure: no unbounded executor queue, and submit in input order.
         if len(self.pending) >= MAX_PENDING_REPLIES:
             self.collect_replies(block=True)
@@ -511,7 +545,8 @@ def main(argv=None):
     try:
         if a.managed and (not ready.wait(timeout=11.0) or not wait_for_binding(gateway.api, a.session)):
             return 1
-        with ThreadPoolExecutor(max_workers=MAX_PENDING_REPLIES) as executor:
+        with ThreadPoolExecutor(max_workers=MAX_PENDING_REPLIES) as executor, \
+                ThreadPoolExecutor(max_workers=MAX_PENDING_REACTIONS) as reaction_executor:
             while line := proc.stdout.readline(262145):
                 if len(line) > 262144 or not line.endswith(b"\n"):
                     return 1
@@ -522,7 +557,7 @@ def main(argv=None):
                     event = json.loads(line)
                 except (ValueError, UnicodeError):
                     continue
-                gateway.handle(event, executor)
+                gateway.handle(event, executor, reaction_executor)
         return proc.wait()
     except KeyboardInterrupt:
         return 130

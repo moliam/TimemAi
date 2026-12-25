@@ -110,6 +110,15 @@ Use a `lark-cli` version that supports `im +messages-reply --markdown -`.
 The gateway sends Agent progress, answers and permitted `/outputs` content as
 Markdown posts. Gateway notices and `/status` use plain text.
 
+After validating and deduplicating a question, the gateway attempts one native
+emoji reaction on the original message, before waiting for an Agent reply.
+`Get` and `Typing` are weighted more heavily than the other 13 reactions. The
+reaction acknowledges receipt only, not Host admission or completion. `/status`
+and `/outputs` do not get a reaction. The gateway skips the reaction if its two
+independent reaction slots are occupied; errors or timeouts do not affect the
+Agent request or its replies. Grant `im:message.reactions:write_only` if the bot
+should send reactions; an app without reaction permission can still reply.
+
 In the target Agent's **⋯ → Accept external requests** panel:
 
 - **General:** inherit the launch default, explicitly turn ordinary Agent API access on, or turn it off for this Agent. This does not open a public listener or change public WebUI authentication.

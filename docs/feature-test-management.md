@@ -1756,7 +1756,7 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 ## External Agent conversations and Feishu gateway
 
-- `python3 -B scripts/agent_api_gateway_test.py`: explicit parallel-wait negotiation, ordered submission, in-flight redelivery suppression, and correct reply correlation while another result is blocked.
+- `python3 -B scripts/agent_api_gateway_test.py`: explicit parallel-wait negotiation, ordered submission, in-flight redelivery suppression, and correct reply correlation while another result is blocked. Receipt reaction tests cover bot identity, the 15 weighted emoji, authorized routing, redelivery, bounded async dispatch, skipped commands, and failure isolation. The real Host smoke with a mock CLI verifies that private, group-mention and managed paths react to the original message.
 
 - Browser acceptance `interfaces/web/tests/browser/external-access-acceptance.mjs`: the selected Agent opens General/Feishu configuration without sending a chat command. Covers explicit enable without the flag, local profile/application ID selection, stale save, and reconnect feedback. The real Host smoke also checks per-Agent isolation, saving/readback/disabling and managed gateway replies with a mock CLI. The manual `timem feishu` smoke preserves explicit sender allow-listing despite an inherited environment entry.
 
