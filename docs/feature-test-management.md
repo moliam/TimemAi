@@ -1640,6 +1640,14 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 测试看护：`session_navigation.test.ts`（空团队末尾块；孤儿会话断言随之更新）；`session_groups_ui.test.ts` 重写为单视图断言（无 `byTime`/切换、预览 3、裸数字、分裂按钮、首个 Agent 引导只走 Host 列表、导航拖拽不再发 `session_groups_reorder`/不再有 `group:` 分支）；`team-mail-acceptance.mjs` 迁移：无切换按钮、团队块与裸计数、无团队行的 hover 提示、分裂按钮 → 新建团队表单 → Host 确认 → 引导 → 对话框预选新团队、跨队拖拽、同队内拖拽不发命令、空团队末尾且仍可新建、标题拖拽不发命令、「移出团队」走行菜单。
 - 验证：`tsc --noEmit`、`pnpm test`（1299）、`pnpm build`、`team-mail-acceptance.mjs`（dark/light 全 PASS）、`session-insights-acceptance.mjs` PASS、`stream-preview-product.mjs` PASS（内嵌 dist，已重编 Host）、`web_ui_matrix_check.py` ok、`git diff --check`。
 
+## 2026-12-26 接入点 chip「推理强度」在模型未调档时误亮琥珀
+
+- 现象：用户反馈「模型明明没有 boost/decrease，接入点小图标也变色」。真实 MEM 核实：9 个接入点里 8 个保存了自己的 `reasoning_effort`（medium/high/max），而多数 Agent 没有单独覆盖——「接入点保存档生效」是默认路径，不是边角。
+- 根因：Web 判定临时态用的「保存档」`headerSavedReasoningValue` 回退链只算到 `Agent 接入点覆盖 → Agent 全局 reasoning_effort → ""`，**漏了接入点自身保存档与目录默认档**。Agent 无覆盖时它为 `""`，而 Host 实际请求档是接入点保存档（`session_endpoint_reasoning_override` → `project_endpoint_onto_config` 的 `endpoint.reasoning_effort` → Core `resolve_reasoning` 的目录 `default_effort`），于是 `live.effort !== ""` 恒真 → chip 误亮。
+- 修法：把保存档优先级与临时态判定抽成 `model_endpoints.ts` 纯函数 `savedReasoningLevel(profile, endpointId, endpoint, catalog)`（四级回退，与 Host/Core 同源）和 `reasoningLevelIsTransient(live, saved, shown)`；`main.tsx` 的 `headerReasoningTransient` 改为调用它们。chip 显示值 `selectedReasoning` 的目录默认兜底未动。
+- 测试：`model_endpoints.test.ts`「header reasoning chip: saved level and transient tint」——四级优先级各一例（Agent 覆盖 xhigh / Agent 全局 low / 接入点保存 medium / 接入点无档位→目录 high / 无接入点→""）；临时态四例（未调档不亮 / 真调档亮 / 旧 revision 投影不亮 / 无 live 不亮）。
+- 验证：tsc 0、vitest 1339。真实 session 数据三种情形（5997m5 覆盖 xhigh、dl2mn5 接入点 None+覆盖 high、新 Agent 用 astra 无覆盖）推演与之一致。
+
 ## 2026-12-25 接入点编辑器：「原生压缩」开关移到模板行并标明作用域
 
 - 诉求：用户在一个 Agent 里关闭原生压缩后发现对所有 Agent 生效，而开关放在「请求方式」区（与流式、函数调用这些按请求的开关并列），让人误以为是 per-Agent 设置。

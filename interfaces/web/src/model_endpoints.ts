@@ -424,6 +424,44 @@ export function sessionReasoningOptions(
   return [...new Set(endpoint.requirements?.allowed_reasoning ?? model?.efforts ?? [])];
 }
 
+// The reasoning level the next request will use without a model-side
+// boost/decrease. This mirrors the Host: `session_endpoint_reasoning_override`
+// (the Agent's per-endpoint choice, then its session-wide choice) falls back to
+// the endpoint's own saved level (`project_endpoint_onto_config`), and Core's
+// `resolve_reasoning` falls back to the catalog model's default. Every level
+// must be present here, or a request running on an inherited level looks like a
+// transient one.
+export function savedReasoningLevel(
+  profile:
+    | {
+        endpoint_reasoning_efforts?: Record<string, string>;
+        reasoning_effort?: string | null;
+      }
+    | undefined,
+  endpointId: string | null | undefined,
+  endpoint: Pick<ModelEndpoint, "reasoning_effort" | "catalog_id" | "model" | "requirements"> | undefined,
+  catalog: readonly CatalogModel[],
+): string {
+  return (
+    (endpointId ? profile?.endpoint_reasoning_efforts?.[endpointId] : undefined) ??
+    profile?.reasoning_effort ??
+    endpoint?.reasoning_effort ??
+    endpointCatalogModel(endpoint, catalog)?.default_effort ??
+    ""
+  );
+}
+
+// The chip is tinted only while the live projection carries a level other than
+// the saved one AND the header is actually showing that live level (a stale
+// projection for another selection revision must not tint anything).
+export function reasoningLevelIsTransient(
+  live: { effort: string } | undefined,
+  saved: string,
+  shown: string,
+): boolean {
+  return !!live && live.effort !== saved && shown === live.effort;
+}
+
 const CUSTOM_REASONING_LEVEL_ORDER = ["none", ...REASONING_EFFORT_OPTIONS] as const;
 
 function orderReasoningLevels(

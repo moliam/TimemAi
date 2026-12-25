@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyContextWindowChoice, capabilityModelForDraft, editEndpoint, endpointCatalogModel, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
+import { applyContextWindowChoice, savedReasoningLevel, reasoningLevelIsTransient, capabilityModelForDraft, editEndpoint, endpointCatalogModel, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
 import { setLocale } from "../src/i18n";
 
 const endpoint = { id: "one", name: "Production", model: "gpt-4.1", api_protocol: "openai-compatible", response_protocol: "xml", base_url: "https://api.example/v1", max_llm_input_tokens: 100_000, max_llm_output_tokens: 10_000, stream: false, function_calling: true, api_key_configured: true };
@@ -746,6 +746,43 @@ describe("endpoint capability feedback", () => {
     setLocale("en");
     expect(endpointSaveErrorMessage("catalog_token_budget_out_of_range")).toContain("token budget");
     setLocale("zh");
+  });
+});
+
+describe("header reasoning chip: saved level and transient tint", () => {
+  // Mirrors the Host: Agent per-endpoint → Agent session-wide → endpoint's own
+  // saved level → catalog default. Real MEM data: most endpoints carry their own
+  // saved level and most Agents carry no override, so the last two fallbacks are
+  // the common path, not an edge case.
+  const chipModel = { id:"fixture/model", revision:1, provider:"openai", model:"fixture-model", label:"Fixture", base_url:"", efforts:["low","medium","high"], default_effort:"high", middle_default:false, min_input:3000, max_input:200000, min_output:512, max_output:30000, context_window:230000, protocols:[] };
+  const chipCatalog = [chipModel];
+  const chipEndpoint = { id:"one", name:"Chip", api_protocol:"openai-responses", response_protocol:"xml", base_url:"https://example.test/v1", catalog_id: chipModel.id, model: chipModel.model, requirements: { version: 1, provider: "openai" }, reasoning_effort: "medium" };
+
+  it("follows the Host precedence for the saved level", () => {
+    // Agent override on this endpoint wins.
+    expect(savedReasoningLevel({ endpoint_reasoning_efforts: { one: "xhigh" }, reasoning_effort: null }, "one", chipEndpoint, chipCatalog)).toBe("xhigh");
+    // No per-endpoint override: the Agent's session-wide choice wins.
+    expect(savedReasoningLevel({ endpoint_reasoning_efforts: {}, reasoning_effort: "low" }, "one", chipEndpoint, chipCatalog)).toBe("low");
+    // Nothing chosen by the Agent: the endpoint's own saved level is what the request uses.
+    expect(savedReasoningLevel({ endpoint_reasoning_efforts: {}, reasoning_effort: null }, "one", chipEndpoint, chipCatalog)).toBe("medium");
+    // The endpoint saved none either: Core falls back to the catalog default.
+    expect(savedReasoningLevel(undefined, "one", { ...chipEndpoint, reasoning_effort: undefined }, chipCatalog)).toBe("high");
+    // No endpoint at all (deleted / unbound): nothing to compare against.
+    expect(savedReasoningLevel(undefined, null, undefined, chipCatalog)).toBe("");
+  });
+
+  it("tints only a live level that differs from the saved one and is what the chip shows", () => {
+    // The reported bug: Agent without override on an endpoint whose saved level is medium;
+    // the model did not adjust anything, so the request runs at medium.
+    const saved = savedReasoningLevel({ endpoint_reasoning_efforts: {}, reasoning_effort: null }, "one", chipEndpoint, chipCatalog);
+    expect(saved).toBe("medium");
+    expect(reasoningLevelIsTransient({ effort: "medium" }, saved, "medium")).toBe(false);
+    // A real boost: the request went to high while the saved level is medium.
+    expect(reasoningLevelIsTransient({ effort: "high" }, saved, "high")).toBe(true);
+    // A live projection for another selection revision (chip shows the saved level): no tint.
+    expect(reasoningLevelIsTransient({ effort: "high" }, saved, "medium")).toBe(false);
+    // No live request: no tint.
+    expect(reasoningLevelIsTransient(undefined, saved, "medium")).toBe(false);
   });
 });
 

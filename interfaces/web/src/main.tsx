@@ -345,20 +345,22 @@ import {
   modelServiceIssue,
 } from "./model_service_ui";
 import {
+  apiProtocolShort,
   endpointDraftValid,
-  MAX_LLM_INPUT_TOKENS_CEILING,
-  REASONING_EFFORT_DISABLED,
-  REASONING_EFFORT_OPTIONS,
+  endpointLabelForProfile,
   endpointMatchesProfile,
   endpointMatchesProfileShape,
-  endpointLabelForProfile,
-  apiProtocolShort,
   formatContextWindowTokens,
+  MAX_ENDPOINT_CHAIN_LENGTH,
+  MAX_LLM_INPUT_TOKENS_CEILING,
   MODEL_CONTEXT_WINDOW_OPTIONS,
   MODEL_OUTPUT_TOKEN_OPTIONS,
-  MAX_ENDPOINT_CHAIN_LENGTH,
   ModelEndpointDraft,
   moveEndpointInChain,
+  REASONING_EFFORT_DISABLED,
+  REASONING_EFFORT_OPTIONS,
+  reasoningLevelIsTransient,
+  savedReasoningLevel,
   toggleEndpointInChain,
 } from "./model_endpoints";
 import { createFrameEventQueue } from "./frame_event_queue";
@@ -2372,7 +2374,7 @@ function TimemApp() {
         );
         return;
       }
-      if (event.type === "session_system_prompt_result") {
+      if (event.type === "session_system_prompt_result" || event.type === "session_group_system_prompt_result") {
         if (!fromSemantic) {
           sentCommandsRef.current.delete(event.request_id);
           systemPromptReply.current?.(event);
@@ -4520,18 +4522,23 @@ function TimemApp() {
   // The chip shows that live level; while it differs from the user's saved
   // selection the chip is tinted, and it returns to normal on the next request
   // that uses the saved level again. Only the Host projection decides this.
-  const headerSavedReasoningValue =
-    (headerActiveEndpointId
-      ? activeSession?.runtime_profile?.endpoint_reasoning_efforts?.[
-          headerActiveEndpointId
-        ]
-      : undefined) ??
-    activeSession?.runtime_profile?.reasoning_effort ??
-    "";
-  const headerReasoningTransient =
-    !!liveReasoning &&
-    liveReasoning.effort !== headerSavedReasoningValue &&
-    headerReasoningValue === liveReasoning.effort;
+  // "Saved" must follow the same precedence the Host applies when building the
+  // request (`session_endpoint_reasoning_override` → `project_endpoint_onto_config`
+  // → the catalog default): the Agent's per-endpoint choice, then the Agent's
+  // session-wide choice, then the endpoint's own saved level, then the catalog
+  // model's default. Stopping at the session-wide choice made every request on
+  // an endpoint whose own saved level is in effect look like a transient boost.
+  const headerSavedReasoningValue = savedReasoningLevel(
+    activeSession?.runtime_profile,
+    headerActiveEndpointId,
+    headerModelEndpoint,
+    server?.model_catalog ?? [],
+  );
+  const headerReasoningTransient = reasoningLevelIsTransient(
+    liveReasoning,
+    headerSavedReasoningValue,
+    headerReasoningValue,
+  );
   // Per-endpoint switch; absent means on (default). Read from the Host's
   // runtime profile only (never a local shadow).
   const headerReasoningAutoAdjust =
@@ -6103,6 +6110,11 @@ function TimemApp() {
                   key={`${skillBaseline}:${activeSession.session_id}:${connected}`}
                   sessionId={activeSession.session_id}
                   sessionName={activeSession.display_name}
+                  team={(() => {
+                    const id = activeSession.group_id;
+                    const group = id ? sessionGroups.find((candidate) => candidate.id === id) : undefined;
+                    return group ? { id: group.id, name: group.name } : undefined;
+                  })()}
                   disabled={!connected || !snapshotReady || runtimeLocked}
                   send={sendCommand}
                   forget={(id) => sentCommandsRef.current.delete(id)}
