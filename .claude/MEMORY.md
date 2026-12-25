@@ -31,7 +31,7 @@
 
 ## §CURRENT WORK CONTEXT
 <!-- Max 3 entries. Prepend new, delete oldest. -->
-- 2026-12-25：整体 review 收口并首次过远端 CI——README 两张架构图（纯 SVG）已在首页原生渲染；三路功能 + 6 项缺陷修复合入；远端 CI 暴露并修复 rustc/clippy 1.101 新 lint、MSRV 1.89 `try_update` unstable、Kivy 示例私有域名、Windows wire 路径分隔符与 macOS `/var` 符号链接导致的测试断言失败。见 [troubleshooting.md §跨平台测试编译] 症状 10–13。
+- 2026-12-25：整体 review 收口并首次过远端 CI——旧版 README 架构图曾在分支页原生渲染；当前合并图位于 `3.0`，仓库首页以默认分支 `main` 为准；三路功能 + 6 项缺陷修复合入；远端 CI 暴露并修复 rustc/clippy 1.101 新 lint、MSRV 1.89 `try_update` unstable、Kivy 示例私有域名、Windows wire 路径分隔符与 macOS `/var` 符号链接导致的测试断言失败。见 [troubleshooting.md §跨平台测试编译] 症状 10–14。
 - 2026-12-24：模型临时调档与手选默认分离，英文系统指令跟随工具可用性，见 [architecture.md §Turn 与输入]；尚未部署。
 - 2026-12-25：self skill 路径（`self skills` / `self skill toggle`，内置不列出不可开关，确认后保存、下一 Turn 生效，Host TOCTOU 校验）完成未提交；交叉 review 抓到 `ChoiceProjection` 缺 `answer`（已由队友修复）；我的 Host 回归 guard 先存后切的 cwd 隔离缺陷已修复。见 [troubleshooting.md §测试改进程 cwd…]。
 - 2026-12-24：「上下文」块新增 Agent 独立思考链覆盖（默认跟随，待确认部署）；self-modify→timem-aboutme 全量改名（旧 URI 别名、载入时重键、SKILL「快速定位」、提示语）+ 思维链开关被会话缓存 env 压过的修复（`DERIVED_INTERACTION_ENV_KEYS`）；门禁绿、主实例已重装重启，未提交。见 [troubleshooting.md §思维链开关已关…]。

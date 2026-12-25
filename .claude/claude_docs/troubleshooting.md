@@ -1,6 +1,6 @@
 # 排错记录：症状、证据与回归边界
 <!-- Topic: troubleshooting | Created: 2026-12-21 | Updated: 2026-12-25 -->
-<!-- Size: ~214 lines | Archive at: 600 lines -->
+<!-- Size: ~217 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 先记录失败目标、实际命中数、二进制来源及复现条件；只保留脱敏证据。历史案例按提交定位，不预设当前仍有同一缺陷。
@@ -97,6 +97,9 @@ Related: [api_overview.md §有序事件] [testing.md §Web 验收]
 - **根因 13**：`sensitive_scan` 用 `git ls-files` 只扫**已跟踪**文件；本地在提交前跑时新文件未入索引，扫描范围不含它们，形成假阴性。
 - **修复边界 13**：示例改中性占位域名（`llm-gateway.internal.example.com`），校验脚本与 Rust 断言同步。案例 13：`c00426e5`。
 - **预防 13**：`sensitive_scan --current` 必须在**提交后**复跑才算数；提交前的「ok」不可信。历史提交中的私有域名需另行决定是否清理。
+
+- **症状 14**：旧 Skill allowlist 迁移回归仅在 Windows 报 `skill_settings_read`；测试 JSON 把 `/home/...` 当绝对路径，Windows `Path::is_absolute()` 需要盘符或 UNC 根。用临时夹具生成原生绝对路径，由 JSON 序列化处理反斜杠；保留生产校验和原回归断言。
+- 浏览器验收在 macOS 找不到 Chrome 时，先核对该脚本自己的候选列表（`CHROME_BIN` 以及 macOS App bundle），而不是假设 runner 没装 Chrome。相邻脚本通过并不能证明本脚本查过同一路径。
 
 ## §Web 布局溢出
 - **症状**：工作流里（`.turn-stream-tools`）系统注入条目（mailbox/timer 的 `[x] 发来 mail:` 卡片）正文一长就横向撑出页面，省略号不出现；手输 supplement 正常。
@@ -211,4 +214,4 @@ Related: [能力契约](../../docs/capability-system.md)
 - 修法：回退自己的改动只用两种方式——① 先 `git diff -- <file> > /tmp/x.patch` 备份，再 checkout，然后把队友的 hunk 从 patch 手工套回；② `git checkout -p` 逐 hunk 只回退自己的。发现误删立刻通知原作者，**先让他另存编辑器缓冲，再跑任何 cargo**。
 
 ---
-*Updated: 2026-12-25 | Reason: 新增共享工作树下文件级 checkout 抹掉队友未提交改动的根因与两种安全回退方式；新增测试改进程 cwd 后 guard 先存后切的隔离缺陷（单跑不复现、串行全跑才现）；新增飞书回复 Markdown 不渲染（网关固定 `--text`，`text` 类型不解析 Markdown，需 `--markdown`→`post`）；增补飞书冷启动状态缺计数的根因与回归；新增思维链开关被会话缓存 env 压过的根因与修法；增补群邮部分失败与补投回归；团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*
+*Updated: 2026-12-25 | Reason: 补充 Windows Skill 旧格式夹具和 macOS Chrome 路径定位；新增共享工作树下文件级 checkout 抹掉队友未提交改动的根因与两种安全回退方式；新增测试改进程 cwd 后 guard 先存后切的隔离缺陷（单跑不复现、串行全跑才现）；新增飞书回复 Markdown 不渲染（网关固定 `--text`，`text` 类型不解析 Markdown，需 `--markdown`→`post`）；增补飞书冷启动状态缺计数的根因与回归；新增思维链开关被会话缓存 env 压过的根因与修法；增补群邮部分失败与补投回归；团队树几何、紧凑行留白、点击高度与菜单命中回归；新增会话栏团队控件排版（弹出层 16px 默认字号、折叠按钮换行与 count 语义）；新增 OpenAI 原生 compaction（能力探测、200≠支持、`prompt_type_hint` 落盘类型丢失、二次压缩继承 covered、E0063 定位批量补字段）；新增 Web 审批卡折叠态不可见（门控嵌套、半实现 state、脚本化 host 验收与 event_seq 连续性）；新增 Web 半像素与对比度审计（四类根因、双前缀死选择器、固有类别、测量手法）；此前补充跨平台 cfg 遮蔽、Windows verbatim 路径夹具、PowerShell 管道多 BOM、macOS 后台 job 收敛预算、Web 帧队列 O(n²)、macOS runner 容量 cancelled、浏览器验收 CDP/帧时序、工作流长正文溢出与发布前远端 CI 核对*
