@@ -1274,6 +1274,10 @@ fn a_saved_selection_under_the_former_self_modify_name_keeps_the_renamed_guide()
         .flat_map(|dir| dir.entries.iter())
         .find(|e| e.path == current)
         .unwrap();
+    assert!(
+        guide.enabled,
+        "the legacy guide follows the enabled product default"
+    );
     // The stale row stays unreviewed and the file is not rewritten. The guide
     // now follows the system default (on, since this legacy file never opted
     // out); to prove the stale row did not itself turn it on, opt out in the
