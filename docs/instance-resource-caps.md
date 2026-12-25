@@ -193,14 +193,14 @@ root 修复，动作只有两类白名单操作：
   处理顺序为「内核先热应用、成功才保存」：
   1. `agent_core::resource_caps::update_system_resource_caps` 校验并调用平台后端重写
      cgroup `cpu.max` / `memory.max` / `memory.high`（运行时热生效）；
-  2. 应用成功才写 `mem_settings.json`（`save_web_mem_settings`）并更新 `state.mem`；
+  2. 应用成功才写 `mem_settings.json`（`FixedSettings::commit`）并更新 `state.mem`；
   3. 广播 `WireEvent::MemSettingsUpdated`（携带两个新字段）刷新所有客户端。
   内核应用失败（权限不足、平台不支持、数值非法）时**不保存、不静默**，命令返回
   `invalid_system_resource_caps:<原因>`，UI 报错保留原值——存储值与内核实际执行值永不漂移。
-- **持久化与启动**：设置保存在当前 MEM 空间的 `mem_settings.json`（含 serde 默认值：
+- **持久化与启动**：设置保存在当前 MEM 空间的 `mem_settings.json`（默认来源由 `_meta` 标记：
   缺字段时用环境变量/85 种子）。host 启动加载 MEM 设置后、以及 MEM 空间切换后，都会
   以当前设置重新应用一次 caps（`apply_instance_resource_caps_from_mem`），因此重启后
-  保存值继续生效；环境变量仅作为首次种子。
+  显式保存值继续生效；未显式设置的限额跟随环境变量或 85% 默认值。
 - **可观测性联动**：`## RUNTIME` 的 `resource` 段在 caps 值变化后会再次呈现一次新状态。
 - **UI 细节**：每个维度一行 = 开关（`role="switch"`，on=内核管控）+ 档位下拉
   （10/25/50/70/85/100），不再渲染内核状态徽标或技术文案，只按能力四态呈现

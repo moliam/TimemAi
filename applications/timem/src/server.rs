@@ -88,6 +88,14 @@ use command_lane::TicketCommandLane;
 use desktop_launch::{browser_auto_open_allowed_for, browser_command};
 use desktop_launch::{open_browser, open_directory_in_terminal, should_auto_open_browser};
 use mem_maintenance::*;
+
+// Bind the persisted key to the typed field, including same-value updates.
+macro_rules! set_explicit {
+    ($settings:ident, $field:ident, $value:expr) => {{
+        $settings.$field = $value;
+        $settings.mark_explicit(stringify!($field));
+    }};
+}
 use model_endpoint_import::{
     scan_model_endpoint_imports, ModelEndpointImportCandidate, ModelEndpointImportCandidateReport,
     MAX_MODEL_ENDPOINT_IMPORT_CANDIDATES,
@@ -349,7 +357,7 @@ struct WebMemState {
     model_endpoints: Vec<ModelEndpointConfig>,
     role_library: WorkerRoleLibrary,
     session_groups: Vec<SessionGroup>,
-    settings: WebMemSettings,
+    settings: ManagedMemSettings,
     temporary_maintenance: TemporaryMaintenanceRuntimeState,
 }
 
@@ -2813,20 +2821,11 @@ pub async fn run(
     let manager = Arc::new(Mutex::new(CoreSessionWorkerManager::new()));
     let sessions = Arc::new(Mutex::new(BTreeMap::new()));
     let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-    let initial_mem = WebMemState::new_with_debug_defaults(
+    let mut initial_mem = WebMemState::new_with_debug_defaults(
         template.data_dir.clone(),
         template.initial_space.clone(),
         launch.debug,
     )?;
-    // Offer a one-shot root repair before the caps apply, so the web URL is
-    // only served after the instance's caps are as enforced as the user
-    // allowed. Unattended starts skip the prompt and keep degrading loudly.
-    crate::resource_caps_prompt::prompt_escalation_and_apply_if_needed();
-    apply_instance_resource_caps_from_mem(&initial_mem);
-    // Always state the full cap picture at startup, whether or not any
-    // dimension needed root; operators should not have to open the WebUI to
-    // learn which limits are actually enforced.
-    print_instance_resource_caps_summary(&initial_mem);
     let instance_path = web_instance_path(&initial_mem);
     let web_instance = match open_web_instance_after_handoff(
         &instance_path,
@@ -2848,6 +2847,16 @@ pub async fn run(
             ));
         }
     };
+    align_owned_settings(&mut initial_mem, launch.debug)?;
+    // Offer a one-shot root repair before the caps apply, so the web URL is
+    // only served after the instance's caps are as enforced as the user
+    // allowed. Unattended starts skip the prompt and keep degrading loudly.
+    crate::resource_caps_prompt::prompt_escalation_and_apply_if_needed();
+    apply_instance_resource_caps_from_mem(&initial_mem);
+    // Always state the full cap picture at startup, whether or not any
+    // dimension needed root; operators should not have to open the WebUI to
+    // learn which limits are actually enforced.
+    print_instance_resource_caps_summary(&initial_mem);
     // A persisted MEM setting outranks the launch-time default, so a system
     // toggle survives restarts and new Sessions inherit it.
     if let Ok(mut template_settings) = template.settings.lock() {
@@ -7233,25 +7242,21 @@ fn handle_command_with_external_access(
         ClientCommand::MemTemporaryRetentionUpdate { days, max_bytes } => {
             validate_mem_temporary_retention_days(days)?;
             validate_mem_temporary_capacity_bytes(max_bytes)?;
-            let (memory_dir, layout, store, settings) = {
+            let (layout, store, mut settings) = {
                 let mem = state
                     .mem
                     .lock()
                     .map_err(|_| "mem_state_poisoned".to_string())?;
                 let mut settings = mem.settings.clone();
-                settings.temporary_retention_days = days;
-                settings.temporary_capacity_bytes = max_bytes;
-                (
-                    mem.layout.memory_dir(),
-                    mem.layout.clone(),
-                    mem.session_store.clone(),
-                    settings,
-                )
+                set_explicit!(settings, temporary_retention_days, days);
+                set_explicit!(settings, temporary_capacity_bytes, max_bytes);
+                (mem.layout.clone(), mem.session_store.clone(), settings)
             };
+            settings.check_current().map_err(mem_settings_error)?;
             // Apply first: a failed cleanup must not persist a setting that the
             // running process did not successfully enforce.
             apply_temporary_retention(&layout, &store, days, max_bytes, now_ms_i64())?;
-            save_web_mem_settings(&memory_dir, &settings)?;
+            settings.commit().map_err(mem_settings_error)?;
             state
                 .mem
                 .lock()
@@ -7295,17 +7300,18 @@ fn handle_command_with_external_access(
                     return Err("mem_conversation_capacity_below_mailbox_usage".to_string());
                 }
             }
-            let (memory_dir, store, settings) = {
+            let (store, mut settings) = {
                 let mem = state
                     .mem
                     .lock()
                     .map_err(|_| "mem_state_poisoned".to_string())?;
                 let mut settings = mem.settings.clone();
-                settings.conversation_capacity_bytes = max_bytes;
-                (mem.layout.memory_dir(), mem.session_store.clone(), settings)
+                set_explicit!(settings, conversation_capacity_bytes, max_bytes);
+                (mem.session_store.clone(), settings)
             };
+            settings.check_current().map_err(mem_settings_error)?;
             apply_conversation_capacity(state, &store, max_bytes)?;
-            save_web_mem_settings(&memory_dir, &settings)?;
+            settings.commit().map_err(mem_settings_error)?;
             state
                 .mem
                 .lock()
@@ -7331,14 +7337,14 @@ fn handle_command_with_external_access(
         }
         ClientCommand::MemMailboxCapacityUpdate { max_bytes } => {
             validate_mem_mailbox_capacity_bytes(max_bytes)?;
-            let (memory_dir, settings) = {
+            let mut settings = {
                 let mem = state
                     .mem
                     .lock()
                     .map_err(|_| "mem_state_poisoned".to_string())?;
                 let mut settings = mem.settings.clone();
-                settings.mailbox_capacity_bytes = max_bytes;
-                (mem.layout.memory_dir(), settings)
+                set_explicit!(settings, mailbox_capacity_bytes, max_bytes);
+                settings
             };
             let _guard = state
                 .mem_mail_runtime
@@ -7349,7 +7355,7 @@ fn handle_command_with_external_access(
             if max_bytes.is_some_and(|limit| usage_bytes > limit) {
                 return Err("mem_mailbox_capacity_below_usage".to_string());
             }
-            save_web_mem_settings(&memory_dir, &settings)?;
+            settings.commit().map_err(mem_settings_error)?;
             state
                 .mem
                 .lock()
@@ -7400,16 +7406,16 @@ fn handle_command_with_external_access(
         }
         ClientCommand::SystemModelToolResultBytesUpdate { max_bytes } => {
             validate_model_tool_result_bytes(max_bytes)?;
-            let (memory_dir, settings) = {
+            let mut settings = {
                 let mem = state
                     .mem
                     .lock()
                     .map_err(|_| "mem_state_poisoned".to_string())?;
                 let mut settings = mem.settings.clone();
-                settings.model_tool_result_bytes = max_bytes;
-                (mem.layout.memory_dir(), settings)
+                set_explicit!(settings, model_tool_result_bytes, max_bytes);
+                settings
             };
-            save_web_mem_settings(&memory_dir, &settings)?;
+            settings.commit().map_err(mem_settings_error)?;
             state
                 .mem
                 .lock()
@@ -7436,16 +7442,16 @@ fn handle_command_with_external_access(
         }
         ClientCommand::SystemContextCompressThresholdUpdate { percent } => {
             validate_context_compress_threshold_percent(percent)?;
-            let (memory_dir, settings) = {
+            let mut settings = {
                 let mem = state
                     .mem
                     .lock()
                     .map_err(|_| "mem_state_poisoned".to_string())?;
                 let mut settings = mem.settings.clone();
-                settings.context_compress_threshold_percent = percent;
-                (mem.layout.memory_dir(), settings)
+                set_explicit!(settings, context_compress_threshold_percent, percent);
+                settings
             };
-            save_web_mem_settings(&memory_dir, &settings)?;
+            settings.commit().map_err(mem_settings_error)?;
             state
                 .mem
                 .lock()
@@ -7471,16 +7477,16 @@ fn handle_command_with_external_access(
             return Ok(Some(event));
         }
         ClientCommand::SystemIncludeReasoningInContextUpdate { enabled } => {
-            let (memory_dir, settings) = {
+            let mut settings = {
                 let mem = state
                     .mem
                     .lock()
                     .map_err(|_| "mem_state_poisoned".to_string())?;
                 let mut settings = mem.settings.clone();
-                settings.include_reasoning_in_context = enabled;
-                (mem.layout.memory_dir(), settings)
+                set_explicit!(settings, include_reasoning_in_context, enabled);
+                settings
             };
-            save_web_mem_settings(&memory_dir, &settings)?;
+            settings.commit().map_err(mem_settings_error)?;
             state
                 .mem
                 .lock()
@@ -7514,16 +7520,16 @@ fn handle_command_with_external_access(
             return Ok(Some(event));
         }
         ClientCommand::SystemRestorePromptContextOnStartupUpdate { enabled } => {
-            let (memory_dir, settings) = {
+            let mut settings = {
                 let mem = state
                     .mem
                     .lock()
                     .map_err(|_| "mem_state_poisoned".to_string())?;
                 let mut settings = mem.settings.clone();
-                settings.restore_prompt_context_on_startup = enabled;
-                (mem.layout.memory_dir(), settings)
+                set_explicit!(settings, restore_prompt_context_on_startup, enabled);
+                settings
             };
-            save_web_mem_settings(&memory_dir, &settings)?;
+            settings.commit().map_err(mem_settings_error)?;
             state
                 .mem
                 .lock()
@@ -7553,6 +7559,10 @@ fn handle_command_with_external_access(
             mem_enabled,
             mem_percent,
         } => {
+            current_mem_state(state)?
+                .settings
+                .check_current()
+                .map_err(mem_settings_error)?;
             // Kernel first: if the bound cannot be applied, nothing is saved
             // and the UI reports the error, so the stored setting is always
             // what the kernel enforces.
@@ -7563,19 +7573,19 @@ fn handle_command_with_external_access(
                 mem_percent,
             )
             .map_err(|error| format!("invalid_system_resource_caps:{error}"))?;
-            let (memory_dir, settings) = {
+            let mut settings = {
                 let mem = state
                     .mem
                     .lock()
                     .map_err(|_| "mem_state_poisoned".to_string())?;
                 let mut settings = mem.settings.clone();
-                settings.system_cpu_cap_enabled = cpu_enabled;
-                settings.system_cpu_cap_percent = cpu_percent;
-                settings.system_mem_cap_enabled = mem_enabled;
-                settings.system_mem_cap_percent = mem_percent;
-                (mem.layout.memory_dir(), settings)
+                set_explicit!(settings, system_cpu_cap_enabled, cpu_enabled);
+                set_explicit!(settings, system_cpu_cap_percent, cpu_percent);
+                set_explicit!(settings, system_mem_cap_enabled, mem_enabled);
+                set_explicit!(settings, system_mem_cap_percent, mem_percent);
+                settings
             };
-            save_web_mem_settings(&memory_dir, &settings)?;
+            settings.commit().map_err(mem_settings_error)?;
             state
                 .mem
                 .lock()
@@ -7611,6 +7621,10 @@ fn handle_command_with_external_access(
             // always be what the kernel enforces. The password is zeroized
             // on drop and never logged, echoed, or persisted.
             let password = ZeroizingPassword(password);
+            current_mem_state(state)?
+                .settings
+                .check_current()
+                .map_err(mem_settings_error)?;
             let readiness = agent_core::resource_caps::probe_instance_resource_caps();
             let mut actions: Vec<agent_core::resource_caps::ResourceCapEscalationAction> =
                 Vec::new();
@@ -7640,19 +7654,19 @@ fn handle_command_with_external_access(
                 mem_percent,
             )
             .map_err(|error| format!("invalid_system_resource_caps:{error}"))?;
-            let (memory_dir, settings) = {
+            let mut settings = {
                 let mem = state
                     .mem
                     .lock()
                     .map_err(|_| "mem_state_poisoned".to_string())?;
                 let mut settings = mem.settings.clone();
-                settings.system_cpu_cap_enabled = cpu_enabled;
-                settings.system_cpu_cap_percent = cpu_percent;
-                settings.system_mem_cap_enabled = mem_enabled;
-                settings.system_mem_cap_percent = mem_percent;
-                (mem.layout.memory_dir(), settings)
+                set_explicit!(settings, system_cpu_cap_enabled, cpu_enabled);
+                set_explicit!(settings, system_cpu_cap_percent, cpu_percent);
+                set_explicit!(settings, system_mem_cap_enabled, mem_enabled);
+                set_explicit!(settings, system_mem_cap_percent, mem_percent);
+                settings
             };
-            save_web_mem_settings(&memory_dir, &settings)?;
+            settings.commit().map_err(mem_settings_error)?;
             state
                 .mem
                 .lock()
@@ -7859,7 +7873,6 @@ fn switch_mem_space(
         let data_root = current_mem_state(state)?.layout.data_root().to_path_buf();
         WebMemState::new_with_debug_defaults(data_root, path.to_string(), state.debug.is_some())?
     };
-    apply_instance_resource_caps_from_mem(&next_mem);
     let current_path = absolute_path(current_mem_state(state)?.layout.space_dir());
     let next_path = absolute_path(next_mem.layout.space_dir());
     if current_path == next_path {
@@ -7879,7 +7892,9 @@ fn switch_mem_space(
         WebInstanceLease::acquire(&web_instance_path(&next_mem)).map_err(|error| {
             friendly_web_instance_error(error, next_mem.layout.data_root(), &next_mem.space)
         })?;
+    align_owned_settings(&mut next_mem, state.debug.is_some())?;
     next_web_instance.publish(&running_instance_info)?;
+    apply_instance_resource_caps_from_mem(&next_mem);
     let old_manager = {
         let mut manager = state
             .manager

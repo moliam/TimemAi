@@ -1,3 +1,4 @@
+use crate::fixed_settings::{FixedSchema, FixedSettings};
 use crate::rolling_file_store::{
     read_segmented_records, rewrite_segmented_records, segmented_directory, RollingCapacity,
     DEFAULT_ROLLING_SLICE_BYTES,
@@ -102,10 +103,19 @@ impl ChatLibrary {
         self.root.join("settings.json")
     }
 
+    /// Align settings only, never rewrite favorites on startup.
+    pub fn align_settings(&self) -> Result<bool, String> {
+        self.guard.with_write(|| {
+            load_settings(&self.settings_path())?
+                .commit()
+                .map_err(|e| format!("favorite_{e}"))
+        })?
+    }
+
     pub fn capacity(&self) -> Result<ChatLibraryCapacity, String> {
         capacity_for(
             &self.favorites_path(),
-            &load_settings(&self.settings_path())?,
+            &*load_settings(&self.settings_path())?,
         )
     }
 
@@ -115,7 +125,9 @@ impl ChatLibrary {
     ) -> Result<ChatLibraryCapacity, String> {
         validate_capacity_limit(max_bytes)?;
         self.guard.with_write(|| {
-            let settings = ChatLibrarySettings { max_bytes };
+            let mut settings = load_settings(&self.settings_path())?;
+            settings.max_bytes = max_bytes;
+            settings.mark_explicit("max_bytes");
             if max_bytes.is_some() {
                 let current = latest_favorites(&self.favorites_path())?;
                 rewrite_active_favorites(
@@ -124,7 +136,7 @@ impl ChatLibrary {
                     &settings,
                 )?;
             }
-            save_settings(&self.settings_path(), &settings)?;
+            settings.commit().map_err(|e| format!("favorite_{e}"))?;
             capacity_for(&self.favorites_path(), &settings)
         })?
     }
@@ -174,7 +186,7 @@ impl ChatLibrary {
             {
                 let capacity = capacity_for(
                     &self.favorites_path(),
-                    &load_settings(&self.settings_path())?,
+                    &*load_settings(&self.settings_path())?,
                 )?;
                 return Ok(CreateFavoriteOutcome::Created {
                     favorite: Box::new(existing.clone()),
@@ -424,24 +436,21 @@ fn validate_capacity_limit(max_bytes: Option<u64>) -> Result<(), String> {
     }
 }
 
-fn load_settings(path: &Path) -> Result<ChatLibrarySettings, String> {
-    if !path.exists() {
-        return Ok(ChatLibrarySettings::default());
+impl FixedSchema for ChatLibrarySettings {
+    const VERSION: u32 = 1;
+    fn validate(&self) -> Result<(), String> {
+        validate_capacity_limit(self.max_bytes)
     }
-    let raw = fs::read(path).map_err(|_| "favorite_settings_read_failed".to_string())?;
-    let settings = serde_json::from_slice::<ChatLibrarySettings>(&raw)
-        .map_err(|_| "favorite_settings_invalid".to_string())?;
-    validate_capacity_limit(settings.max_bytes)?;
-    Ok(settings)
 }
 
-fn save_settings(path: &Path, settings: &ChatLibrarySettings) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|_| "favorite_store_dir_failed".to_string())?;
-    }
-    let payload = serde_json::to_vec_pretty(settings)
-        .map_err(|_| "favorite_settings_serialize_failed".to_string())?;
-    atomic_write_file(path, &payload).map_err(|_| "favorite_settings_write_failed".to_string())
+fn load_settings(path: &Path) -> Result<FixedSettings<ChatLibrarySettings>, String> {
+    FixedSettings::load(path.to_owned(), ChatLibrarySettings::default()).map_err(|e| {
+        match e.as_str() {
+            "settings_parse_failed" => "favorite_settings_invalid".into(),
+            _ if e.starts_with("settings_") => format!("favorite_{e}"),
+            _ => e,
+        }
+    })
 }
 
 fn rewrite_favorites(path: &Path, favorites: &[ChatFavorite]) -> Result<(), String> {

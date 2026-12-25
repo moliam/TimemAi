@@ -189,3 +189,100 @@ fn capacity_settings_are_mem_scoped_and_delete_compacts_log() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn fixed_settings_favorites_align_without_touching_content_or_downgrading() {
+    let root = temp_dir("schema");
+    let library = ChatLibrary::new(&root);
+    let path = library.settings_path();
+    assert!(library.align_settings().unwrap());
+    assert!(!library.align_settings().unwrap());
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        data["_meta"]["defaults"]["max_bytes"],
+        FAVORITES_LIMIT_256_MB
+    );
+    library
+        .update_capacity_limit(Some(FAVORITES_LIMIT_256_MB))
+        .unwrap();
+    data = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(data["_meta"]["defaults"].get("max_bytes").is_none());
+    fs::write(&path, br#"{"max_bytes":null,"obsolete":false}"#).unwrap();
+    fs::write(library.favorites_path(), b"untouched").unwrap();
+    assert!(library.align_settings().unwrap());
+    assert_eq!(library.capacity().unwrap().limit_bytes, None);
+    data["_meta"]["schema_version"] = 999.into();
+    let future = serde_json::to_vec(&data).unwrap();
+    fs::write(&path, &future).unwrap();
+    assert!(library.align_settings().is_err());
+    assert!(library
+        .update_capacity_limit(Some(FAVORITES_LIMIT_256_MB))
+        .is_err());
+    assert_eq!(fs::read(path).unwrap(), future);
+    assert_eq!(fs::read(library.favorites_path()).unwrap(), b"untouched");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fixed_settings_schema_upgrade_is_driven_by_typed_defaults() {
+    use agent_core::fixed_settings::{FixedSchema, FixedSettings};
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct First {
+        removed: bool,
+        count: u32,
+        pinned: u32,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Second {
+        added: Option<u32>,
+        count: u32,
+        pinned: u32,
+    }
+    impl FixedSchema for First {
+        const VERSION: u32 = 1;
+        fn validate(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    impl FixedSchema for Second {
+        const VERSION: u32 = 2;
+        fn validate(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let root = temp_dir("versions");
+    let path = root.join("settings.json");
+    let first = || {
+        FixedSettings::load(
+            path.clone(),
+            First {
+                removed: true,
+                count: 0,
+                pinned: 0,
+            },
+        )
+    };
+    let second = || {
+        FixedSettings::load(
+            path.clone(),
+            Second {
+                added: None,
+                count: 2,
+                pinned: 2,
+            },
+        )
+    };
+    let mut old = first().unwrap();
+    old.mark_explicit("pinned");
+    old.commit().unwrap();
+    let mut upgraded = second().unwrap();
+    assert_eq!((upgraded.count, upgraded.pinned), (2, 0));
+    assert!(upgraded.commit().unwrap());
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(json.get("removed").is_none());
+    assert_eq!(json.get("added"), Some(&serde_json::Value::Null));
+    assert!(matches!(first(),Err(e) if e=="settings_newer_schema"));
+    assert!(old.commit().is_err());
+    assert!(!second().unwrap().commit().unwrap());
+    fs::remove_dir_all(root).unwrap();
+}

@@ -36,6 +36,7 @@ pub mod capmgr;
 pub mod chat_library;
 mod command_output;
 mod compaction_recovery;
+pub mod fixed_settings;
 pub mod mcp;
 pub mod native_compaction;
 pub use capability::CapabilityHostProfile;

@@ -1,6 +1,6 @@
 # 产品 MEM、会话与图件存储
-<!-- Topic: data_model | Created: 2026-12-21 | Updated: 2026-12-21 -->
-<!-- Size: ~62 lines | Archive at: 600 lines -->
+<!-- Topic: data_model | Created: 2026-12-21 | Updated: 2026-12-25 -->
+<!-- Size: ~63 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - `.claude/MEMORY.md` 是开发知识索引；产品运行时 MEM 是独立私有工作空间。二者不互相导入。
@@ -15,6 +15,7 @@ Related files: [hardware_ops.md §启动与访问] [architecture.md §Turn 与�
 ## §空间与配置
 - `resolve_memory_dir` 拒绝空值和相对路径；看 `layout_for_space` 的直接目录模式，不套用旧构造器的嵌套路径。
 - Unix 启动时将选中目录收紧到 `0700`，不修改父目录。不要把项目根目录或共享目录直接作为测试 MEM。
+- Web Host 构造 `WebMemState` 可能早于实例交接，不能在构造时迁移。持有目标租约后用 `align_owned_settings` 重读并对齐 MEM 与收藏固定设置。`FixedSchema` 由完整默认值决定键集合，显式同值也要标记；动态注册表不可套用。回归过滤 `fixed_settings`。
 - `workspace.json` 对应工作区配置，`mem_settings.json` 保存本空间保留设置；`web_instance.json` 用于实例发现和所有权协作。
 - `model_endpoints.json` 属于当前 MEM 的私有接入点配置，可能有凭据；它不是 `resources/` 下可提交的模型目录。
 - `session_groups.json`、`worker_roles.json` 独立于 Session 元数据；`default_skills.json` 是新建模板，详见 [prompt_skills.md §Skill 与 MCP]。
@@ -59,4 +60,4 @@ Related: [architecture.md §Turn 与输入] [hardware_ops.md §升级与诊断] 
 Related: [prompt_skills.md §绘图] [api_overview.md §HTTP 路由] [troubleshooting.md §图件路径]
 
 ---
-*Updated: 2026-12-21 | Reason: Created by /init1*
+*Updated: 2026-12-25 | Reason: 固定配置迁移的租约与来源边界*

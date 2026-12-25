@@ -814,6 +814,15 @@ remove MEM workspaces, Sessions, credentials, user configuration, Rust, Visual
 C++ Build Tools, or user reminder overrides. If Rust was installed only for
 Timem, remove it separately with `rustup self uninstall`.
 
+## MEM 固定配置升级
+
+Web Host 启动或切换 MEM、取得目标空间独占权后，对齐 `mem_settings.json` 和 `chat_library/settings.json`。这两个文件的顶层键由 Timem 独占，不要添加自定义键。收藏内容、历史、接入点、Skill、MCP、机器人绑定等不在清理范围内。
+
+- 缺键按当前默认值补齐，废弃键移除。旧文件没有 `_meta` 时，已有合法值一律视为用户选择，包括 `false` 和允许的 `null`。`history_retention_days` 会迁移到 `temporary_retention_days`，新旧键并存则拒绝写入。
+- `_meta.schema_version` 是各文件独立的格式版本，`_meta.defaults` 只记录程序补出的键和上次默认值。未改动的默认项跟随当前默认值（包括调试模式、资源限额环境变量）；通过设置操作主动保存的项即使与默认值相同也固定。手工编辑请先停止 Host；改成不同的值会被识别为显式值，要恢复跟随默认值可删除对应顶层键。
+- 两份文件分别校验、原子替换，不是跨文件事务。迁移已有文件时先将原文保存到同名 `.bak`（仅一份，下一次迁移覆盖），无变化不重写。文件超过 256 KiB、内容非法、版本过新或备份失败时拒绝对该文件写回。修正文件或停机恢复备份后再启动。运行中检测到外部改写会拒绝旧快照保存，需重新加载。
+- 不理解 `_meta` 的历史二进制无法执行降级保护，回退到这类版本前应另行备份整个 MEM。
+
 ## MEM 历史记录保留
 
 Timem Web 左下角的 **Memory** 卡片用于打开当前 MEM 的设置；卡片右侧的独立切换按钮仅用于切换 MEM 目录。

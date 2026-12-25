@@ -10074,6 +10074,10 @@ fn mem_switch_swaps_out_sessions_and_loads_the_selected_space() {
     .unwrap()
     .is_none());
 
+    let switched = current_mem_state(&state).unwrap().layout.memory_dir();
+    assert!(web_mem_settings_path(&switched).is_file());
+    assert!(ChatLibrary::new(switched).settings_path().is_file());
+
     // The mem switch restores beta sessions, which publish progressive
     // session_created events before the Hello baseline; skip those.
     let snapshot = loop {
@@ -27936,7 +27940,7 @@ fn mailbox_capacity_settings_are_legacy_compatible_validated_and_persistent() {
 
     let mut settings = legacy;
     settings.mailbox_capacity_bytes = Some(MEM_CAPACITY_64_MB);
-    save_web_mem_settings(&root, &settings).unwrap();
+    settings.commit().unwrap();
     assert_eq!(
         load_web_mem_settings(&root, false)
             .unwrap()
@@ -33173,4 +33177,78 @@ fn timem_aboutme_skill_toggle_saves_only_a_fresh_preview_of_this_session() {
     assert_eq!(run(&one, true, expected_one).unwrap_err(), "skill_stale");
     shutdown_timer_workers(&state);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn fixed_settings_upgrade_tracks_origin_and_preserves_explicit_values() {
+    let root = std::env::temp_dir().join(unique_web_id("settings_upgrade"));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = web_mem_settings_path(&root);
+    let old = br#"{"history_retention_days":10,"conversation_capacity_bytes":null,"include_reasoning_in_context":false,"obsolete":1}"#;
+    std::fs::write(&path, old).unwrap();
+    let mut settings = load_web_mem_settings(&root, false).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    assert!(settings.commit().unwrap());
+    assert_eq!(
+        std::fs::read(root.join("mem_settings.json.bak")).unwrap(),
+        old
+    );
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(data["temporary_retention_days"], 10);
+    assert!(data.get("history_retention_days").is_none() && data.get("obsolete").is_none());
+    assert_eq!(data.get("conversation_capacity_bytes"), Some(&Value::Null));
+    assert_eq!(data["include_reasoning_in_context"], false);
+    assert!(!load_web_mem_settings(&root, false)
+        .unwrap()
+        .commit()
+        .unwrap());
+    data["mailbox_capacity_bytes"] = MEM_CAPACITY_64_MB.into();
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let mut debug = load_web_mem_settings(&root, true).unwrap();
+    assert_eq!(debug.temporary_capacity_bytes, Some(MEM_CAPACITY_512_MB));
+    assert_eq!(debug.mailbox_capacity_bytes, Some(MEM_CAPACITY_64_MB));
+    set_explicit!(debug, temporary_capacity_bytes, Some(MEM_CAPACITY_512_MB));
+    debug.commit().unwrap();
+    assert_eq!(
+        load_web_mem_settings(&root, false)
+            .unwrap()
+            .temporary_capacity_bytes,
+        Some(MEM_CAPACITY_512_MB)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fixed_settings_reject_invalid_future_conflicting_and_failed_backup() {
+    let root = std::env::temp_dir().join(unique_web_id("settings_reject"));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = web_mem_settings_path(&root);
+    let mut stale = load_web_mem_settings(&root, false).unwrap();
+    assert!(!path.exists());
+    for raw in [
+        "{",
+        "[]",
+        r#"{"_meta":{"schema_version":999}}"#,
+        r#"{"_meta":null}"#,
+        r#"{"temporary_capacity_bytes":0}"#,
+        r#"{"temporary_capacity_bytes":"bad"}"#,
+        r#"{"history_retention_days":5,"temporary_retention_days":10}"#,
+        r#"{"temporary_retention_days":5,"temporary_retention_days":10}"#,
+    ] {
+        std::fs::write(&path, raw).unwrap();
+        assert!(load_web_mem_settings(&root, false).is_err(), "{raw}");
+        assert!(stale.commit().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+    std::fs::write(&path, "{}").unwrap();
+    std::fs::create_dir(root.join("mem_settings.json.bak")).unwrap();
+    assert_eq!(
+        load_web_mem_settings(&root, false)
+            .unwrap()
+            .commit()
+            .unwrap_err(),
+        "settings_backup_failed"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "{}");
+    std::fs::remove_dir_all(root).unwrap();
 }

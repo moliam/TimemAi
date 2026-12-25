@@ -96,34 +96,20 @@ fn temporary_maintenance_hint_exists(mem: &WebMemState) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(super) struct WebMemSettings {
-    #[serde(
-        default = "default_mem_temporary_retention_days",
-        alias = "history_retention_days"
-    )]
     pub(super) temporary_retention_days: Option<u16>,
-    #[serde(default)]
     pub(super) temporary_capacity_bytes: Option<u64>,
-    #[serde(default)]
     pub(super) conversation_capacity_bytes: Option<u64>,
-    #[serde(default = "default_mem_mailbox_capacity_bytes")]
     pub(super) mailbox_capacity_bytes: Option<u64>,
     #[serde(default = "default_model_tool_result_bytes")]
     pub(super) model_tool_result_bytes: usize,
-    #[serde(default = "default_context_compress_threshold_percent")]
     pub(super) context_compress_threshold_percent: u8,
-    #[serde(default = "default_restore_prompt_context_on_startup")]
     pub(super) restore_prompt_context_on_startup: bool,
     /// Replay the model reasoning into the next prompt context. Default on:
     /// the reasoning strengthens the task, at the cost of extra tokens.
-    #[serde(default = "default_include_reasoning_in_context")]
     pub(super) include_reasoning_in_context: bool,
-    #[serde(default = "default_system_cpu_cap_percent")]
     pub(super) system_cpu_cap_percent: f64,
-    #[serde(default = "default_system_mem_cap_percent")]
     pub(super) system_mem_cap_percent: f64,
-    #[serde(default = "default_system_cap_enabled")]
     pub(super) system_cpu_cap_enabled: bool,
-    #[serde(default = "default_system_cap_enabled")]
     pub(super) system_mem_cap_enabled: bool,
 }
 
@@ -286,53 +272,44 @@ pub(super) fn web_mem_settings_path(memory_dir: &Path) -> PathBuf {
     memory_dir.join("mem_settings.json")
 }
 
+pub(super) type ManagedMemSettings = agent_core::fixed_settings::FixedSettings<WebMemSettings>;
+
+impl agent_core::fixed_settings::FixedSchema for WebMemSettings {
+    const VERSION: u32 = 1;
+    const ALIASES: &'static [(&'static str, &'static str)] =
+        &[("history_retention_days", "temporary_retention_days")];
+    fn validate(&self) -> Result<(), String> {
+        validate_web_mem_settings(self)
+    }
+}
+
+pub(super) fn mem_settings_error(error: String) -> String {
+    if error.starts_with("settings_") {
+        format!("mem_{error}")
+    } else {
+        error
+    }
+}
+
 pub(super) fn load_web_mem_settings(
     memory_dir: &Path,
     debug: bool,
-) -> Result<WebMemSettings, String> {
-    let path = web_mem_settings_path(memory_dir);
-    let settings = match std::fs::read(&path) {
-        Ok(bytes) => {
-            let value = serde_json::from_slice::<Value>(&bytes)
-                .map_err(|_| "mem_settings_parse_failed".to_string())?;
-            let has_temporary_capacity = value
-                .as_object()
-                .ok_or_else(|| "mem_settings_parse_failed".to_string())?
-                .contains_key("temporary_capacity_bytes");
-            let has_conversation_capacity = value
-                .as_object()
-                .expect("object checked above")
-                .contains_key("conversation_capacity_bytes");
-            let mut settings = serde_json::from_value::<WebMemSettings>(value)
-                .map_err(|_| "mem_settings_parse_failed".to_string())?;
-            let defaults = WebMemSettings::for_debug(debug);
-            if !has_temporary_capacity {
-                settings.temporary_capacity_bytes = defaults.temporary_capacity_bytes;
-            }
-            if !has_conversation_capacity {
-                settings.conversation_capacity_bytes = defaults.conversation_capacity_bytes;
-            }
-            settings
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            WebMemSettings::for_debug(debug)
-        }
-        Err(_) => return Err("mem_settings_read_failed".to_string()),
-    };
-    validate_web_mem_settings(&settings)?;
-    Ok(settings)
+) -> Result<ManagedMemSettings, String> {
+    ManagedMemSettings::load(
+        web_mem_settings_path(memory_dir),
+        WebMemSettings::for_debug(debug),
+    )
+    .map_err(mem_settings_error)
 }
 
-pub(super) fn save_web_mem_settings(
-    memory_dir: &Path,
-    settings: &WebMemSettings,
-) -> Result<(), String> {
-    validate_web_mem_settings(settings)?;
-    let mut payload = serde_json::to_vec_pretty(settings)
-        .map_err(|_| "mem_settings_serialize_failed".to_string())?;
-    payload.push(b'\n');
-    agent_core::atomic_write_file(&web_mem_settings_path(memory_dir), &payload)
-        .map_err(|_| "mem_settings_write_failed".to_string())
+/// Re-read after lease handoff: the previous owner could have saved while we waited.
+pub(super) fn align_owned_settings(mem: &mut WebMemState, debug: bool) -> Result<(), String> {
+    let dir = mem.layout.memory_dir();
+    let mut settings = load_web_mem_settings(&dir, debug)?;
+    ChatLibrary::new(&dir).align_settings()?;
+    settings.commit().map_err(mem_settings_error)?;
+    mem.settings = settings;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

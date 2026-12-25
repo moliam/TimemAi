@@ -35,7 +35,7 @@ The product Web host is split by internal responsibility under `src/server/`:
   publication. Separate Web Hosts share it only under a common HOME and use
   separate MEMs. The owning Host serializes mailbox index updates and does not
   hold that guard while waiting for a read receipt.
-- `mem_maintenance.rs` owns bounded memory-space maintenance.
+- `mem_maintenance.rs` owns bounded memory-space maintenance. `align_owned_settings` is the registration point for fixed MEM settings on Web Host startup and space switch. Only re-read and commit after acquiring the target lease; read-only construction must not migrate. Use Core `FixedSettings`, not per-field missing-key branches.
 - `server.rs` remains the parent composition module while further behavior-preserving extraction is
   performed incrementally. New code should enter the narrowest existing submodule rather than
   rebuilding these responsibilities in the parent.
