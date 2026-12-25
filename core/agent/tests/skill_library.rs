@@ -1068,8 +1068,19 @@ fn a_legacy_allowlist_without_the_guide_keeps_it_on_and_never_rewrites_the_file(
     let file = store.root().join("default_skills.json");
     // A real pre-upgrade file: the user only ever added ordinary skills, so the
     // allowlist carries no built-in row at all (the guide did not exist yet).
-    let legacy = r#"{"custom":[],"choices":{"codex-web-search":{"root":"/home/u/.claude/skills","path":"/home/u/.claude/skills/codex-web-search/SKILL.md","id":"91cb5d79c91e49dc5c50329e5ab4645a67f5d3beb85b4b231a0bf1f1cde3017d","enabled":true}}}"#;
-    fs::write(&file, legacy).unwrap();
+    let root = f.0.join(".claude").join("skills");
+    let path = root.join("codex-web-search").join("SKILL.md");
+    let legacy = serde_json::json!({
+        "custom": [],
+        "choices": {"codex-web-search": {
+            "root": root,
+            "path": path,
+            "id": "91cb5d79c91e49dc5c50329e5ab4645a67f5d3beb85b4b231a0bf1f1cde3017d",
+            "enabled": true
+        }}
+    })
+    .to_string();
+    fs::write(&file, &legacy).unwrap();
     assert_eq!(enabled(&lib, &f.0), ["timem-aboutme"]);
     let fresh = store.skill_library("fresh", locations.clone()).unwrap();
     fresh.initialize().unwrap();
