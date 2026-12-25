@@ -6,6 +6,14 @@ export type ScrollMetrics = {
   clientHeight?: number;
 };
 
+// A fold can clamp the viewport before its scroll event is dispatched. Capture
+// the actual position immediately, not the geometry after the next preview.
+export function pinFoldBottom(viewport: Pick<HTMLElement, "scrollTop" | "scrollHeight" | "clientHeight">, gap: number) {
+  const { scrollHeight, clientHeight } = viewport;
+  viewport.scrollTop = Math.max(0, scrollHeight - clientHeight - gap);
+  return { scrollTop: viewport.scrollTop, scrollHeight, clientHeight };
+}
+
 export type SessionScrollPosition = {
   scrollTop: number;
   followLatest: boolean;

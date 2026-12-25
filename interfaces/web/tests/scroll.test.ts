@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { adjacentUserMessageIndex, anchorScrollDelta, canScrollInDirection, classifyPinnedScrollChange, isNearScrollBottom, pickViewportTurnAnchor, preservePrependScrollTop, resolveFollowLatest, resolveTurnJumpState, restoreSessionScrollTop, scrollEdgeFades, turnJumpTargetScrollTop, wheelDeltaPixels } from "../src/scroll";
+import { adjacentUserMessageIndex, anchorScrollDelta, canScrollInDirection, classifyPinnedScrollChange, isNearScrollBottom, pickViewportTurnAnchor, pinFoldBottom, preservePrependScrollTop, resolveFollowLatest, resolveTurnJumpState, restoreSessionScrollTop, scrollEdgeFades, turnJumpTargetScrollTop, wheelDeltaPixels } from "../src/scroll";
 
 describe("progressive history scroll anchoring", () => {
   it("keeps the same content under the viewport after older content is prepended", () => {
@@ -386,4 +386,18 @@ describe("chat library turn jump", () => {
       }),
     ).toBe(100);
   });
+});
+
+it("uses the fold pin rather than the prior event when a preview grows before scroll delivery", () => {
+  const previous = { scrollTop: 1655, scrollHeight: 2374, clientHeight: 719 };
+  const viewport = { ...previous, scrollHeight: 2441 };
+  const pin = pinFoldBottom(viewport, 82);
+  expect(viewport.scrollTop).toBe(1640);
+  viewport.scrollHeight = 2551;
+  expect(classifyPinnedScrollChange(previous, viewport)).toBe("user-scroll-up");
+  expect(classifyPinnedScrollChange(pin, viewport)).toBe("none");
+  const growth = viewport.scrollHeight - pin.scrollHeight;
+  expect(isNearScrollBottom({ ...viewport, scrollHeight: viewport.scrollHeight - 82 - growth })).toBe(true);
+  viewport.scrollTop -= 3;
+  expect(classifyPinnedScrollChange(pin, viewport)).toBe("user-scroll-up");
 });

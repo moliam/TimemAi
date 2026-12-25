@@ -205,6 +205,7 @@ import {
   adjacentUserMessageIndex,
   anchorScrollDelta,
   classifyPinnedScrollChange,
+  pinFoldBottom,
   canScrollInDirection,
   isNearScrollBottom,
   pickViewportTurnAnchor,
@@ -11201,6 +11202,22 @@ function TimemThread({
   const lastScrollGapRef = useRef(0);
   // 用户主动上滚后置位：回到底部或点“跳到最新”之前，不再自动贴底。
   const followHoldOffRef = useRef(false);
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    foldPinListeners.set(viewport, (metrics) => {
+      if (!followThreadLatest.current || followHoldOffRef.current || previousScrollMetrics.current) return;
+      // Both the commit and scroll handlers must compare against the fold pin.
+      // The next preview can grow before the queued scroll event arrives.
+      lastScrollMetricsRef.current = metrics;
+      lastScrollGapRef.current = streamScrollGap;
+      lastFollowPinRef.current = metrics.scrollTop;
+      pinnedScrollTopRef.current = metrics.scrollTop;
+      pinnedScrollHeightRef.current = metrics.scrollHeight;
+      pinnedScrollClientHeightRef.current = metrics.clientHeight;
+    });
+    return () => { foldPinListeners.delete(viewport); };
+  }, []);
   const turns = activeSession?.turns ?? [];
   // 空槽清零会把内容底边下移恰好一个空槽高度：贴底跟随者必须在同一任务里
   // 重新钉住，否则视口停在差 gap 像素处，而 UI 已显示“当前已是最新内容”
@@ -14944,6 +14961,12 @@ function subscribeStreamInteraction(update: () => void) {
 let streamScrollGap = 0;
 let streamScrollGapHost: HTMLElement | null = null;
 let streamScrollGapContent = 0;
+const foldPinListeners = new WeakMap<HTMLElement, (metrics: ReturnType<typeof pinFoldBottom>) => void>();
+
+function pinStreamFold(viewport: HTMLElement) {
+  const metrics = pinFoldBottom(viewport, streamScrollGap);
+  foldPinListeners.get(viewport)?.(metrics);
+}
 
 // 用户反馈：工作时空槽能被滚成整屏空白，把聊天区顶出屏幕。空槽只是布局锚、不是
 // 可读内容，因此两层约束：预留仍按整块高度（收拢期间不跳动），但
@@ -15002,7 +15025,7 @@ function consumeStreamScrollGap(viewport: HTMLElement) {
   // 底边，不留给空白任何可见窗口；用户正在阅读上方时不动。
   const pinned = viewport.scrollTop >= streamContentScrollTop(viewport) - 1;
   applyStreamScrollGap(streamScrollGap - growth);
-  if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
+  if (pinned) pinStreamFold(viewport);
 }
 
 // 收纳前先在底部预留同样高度的空槽。收拢期间整段变矮时，浏览器不会再因为新
@@ -15019,7 +15042,7 @@ function reserveStreamScrollGap(height: number, viewport: HTMLElement) {
   // 只有明显停在内容底边之上才是用户在阅读上方。
   const pinned = viewport.scrollTop >= streamContentScrollTop(viewport) - 1;
   applyStreamScrollGap(streamScrollGap + reserved);
-  if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
+  if (pinned) pinStreamFold(viewport);
   streamScrollGapContent = viewport.scrollHeight - streamScrollGap;
 }
 
