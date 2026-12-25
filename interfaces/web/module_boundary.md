@@ -112,7 +112,11 @@ It may contain:
   background for selected servers; the failure marker is independent.
 - Bounded client history and revision-aware projection storage for WebSocket
   data, plus progressive DOM mounting and UI-owned scroll anchoring for long
-  conversations. Agent lifecycle state is rendered from the authoritative Host
+  conversations. `turn_history_page_failed` discards only the matching partial
+  page chain; retain the Host preview and suppress repeated size failures.
+  Re-negotiate on Hello; serialize detail queries on legacy Hosts whose size
+  error has no request coordinates.
+  Agent lifecycle state is rendered from the authoritative Host
   projection supplied by the Web Pod assembled in `applications/timem`, whose lifecycle fields come directly
   from Core. Browser reducers must not infer Session/Turn working,
   input-admission, cancellation, or terminal state from core topics, worker

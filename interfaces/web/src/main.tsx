@@ -1051,7 +1051,7 @@ function TimemApp() {
   const pendingMcpKeysRef = useRef<Set<string>>(new Set());
   const pendingEndpointDeleteIdsRef = useRef<Set<string>>(new Set());
   const pendingEndpointDeleteCommandRef = useRef("");
-  const turnHistoryPagesRef = useRef(new Map<string, { records: ChatHistoryRecord[]; offset: number }>());
+  const turnHistoryPagesRef = useRef(new Map<string, { sessionId: string; turnId: string; records: ChatHistoryRecord[]; offset: number }>());
   const sessionTurnsLoadInFlightRef = useRef(new Set<string>());
   const turnHydrationQueueRef = useRef(createTurnHistoryHydrationQueue());
   const turnHydrationMissingRef = useRef(new Set<string>());
@@ -1509,8 +1509,9 @@ function TimemApp() {
   // restored-timeline hydration from flooding the Host command channel.
   const startTurnHistoryChain = useCallback((sessionId: string, turnId: string) => {
     const key = sessionTurnKey(sessionId, turnId);
-    turnHistoryPagesRef.current.set(key, { records: [], offset: 0 });
-    if (!sendCommandRef.current({ type: "turn_history_page", session_id: sessionId, turn_id: turnId, offset: 0 })) {
+    turnHistoryPagesRef.current.set(key, { sessionId, turnId, records: [], offset: 0 });
+    if (!sendCommandRef.current({ type: "turn_history_page", session_id: sessionId, turn_id: turnId,
+      offset: 0, scoped_failure: turnHydrationQueueRef.current.scopedFailures || undefined })) {
       turnHistoryPagesRef.current.delete(key);
       return false;
     }
@@ -2341,8 +2342,6 @@ function TimemApp() {
     function receiveWireEvent(event: WireEvent, fromSemantic = false) {
       if (!fromSemantic) {
         if (event.type === "hello") {
-          turnHistoryPagesRef.current.clear();
-          turnHydrationQueueRef.current = createTurnHistoryHydrationQueue();
           // A reconnect may intentionally target an older Host, so Hello resets
           // rather than only ever enabling this connection-level capability.
           semanticDeliveryRef.current = enablesSemanticDelivery(event);
@@ -2717,7 +2716,12 @@ function TimemApp() {
       }
       if (event.type === "hello") {
         turnHistoryPagesRef.current.clear();
-        turnHydrationQueueRef.current = createTurnHistoryHydrationQueue();
+        // A new baseline may point at another MEM or a newer Host that can
+        // now read the same IDs. Do not inherit a previous permanent miss.
+        turnHydrationMissingRef.current.clear();
+        turnHydrationQueueRef.current = createTurnHistoryHydrationQueue(
+          event.snapshot.server.supports_turn_history_page_failure === true,
+        );
         // 重连即新基线：在途的按需拉取作废清空，否则断线时丢失的
         // session_turns 响应会让该会话永远不再重拉（选中后空白）。
         sessionTurnsLoadInFlightRef.current.clear();
@@ -3280,8 +3284,19 @@ function TimemApp() {
         return;
       }
       if (event.type === "host_error") {
+        const queue = turnHydrationQueueRef.current;
+        if (!queue.scopedFailures && event.message === "turn_history_record_too_large") {
+          // Old Hosts return only the stable code. The legacy scheduler
+          // serializes detail requests, so the sole in-flight page is known.
+          const page = turnHistoryPagesRef.current.values().next().value;
+          if (page && turnHistoryPagesRef.current.size === 1) {
+            receiveWireEvent({ type: "turn_history_page_failed", code: event.message,
+              session_id: page.sessionId, turn_id: page.turnId, offset: page.offset });
+            return;
+          }
+        }
         turnHistoryPagesRef.current.clear();
-        turnHydrationQueueRef.current = createTurnHistoryHydrationQueue();
+        turnHydrationQueueRef.current = createTurnHistoryHydrationQueue(queue.scopedFailures);
         clearAllPendingCommands();
         pushActivity({
           id: clientId(),
@@ -3505,15 +3520,33 @@ function TimemApp() {
         );
         return;
       }
-      if (event.type === "turn_history_page") {
+      if (event.type === "turn_history_page" || event.type === "turn_history_page_failed") {
         const key = sessionTurnKey(event.session_id, event.turn_id);
         const pending = turnHistoryPagesRef.current.get(key);
         if (!pending || pending.offset !== event.offset) return;
+        if (event.type === "turn_history_page_failed") {
+          // Never install a partial chain over the authoritative preview. A
+          // permanent size failure must not reset other commands or retry on render.
+          turnHistoryPagesRef.current.delete(key);
+          markTurnHistoryMissing(turnHydrationMissingRef.current, key);
+          finishTurnHistoryHydrationChain(turnHydrationQueueRef.current, key, startTurnHistoryChain);
+          // The user may be expanding an older turn while another is active.
+          const activity: Activity = {
+            id: clientId(), sessionId: event.session_id, tone: "error",
+            title: t("timeline.detailTooLarge"), detail: t("timeline.detailPreviewKept"), createdAt: Date.now(),
+          };
+          setSessions((current) => current.map((session) => session.session_id !== event.session_id ? session
+            : appendTurnEvent(session, event.turn_id, {
+              event_id: activity.id, source: "ui_activity", payload: { ...activity }, created_at_ms: activity.createdAt,
+            })));
+          return;
+        }
         pending.records.push(...event.records);
         if (event.next_offset !== null) {
           pending.offset = event.next_offset;
           if (!sendCommandRef.current({ type: "turn_history_page", session_id: event.session_id,
-            turn_id: event.turn_id, offset: event.next_offset })) {
+            turn_id: event.turn_id, offset: event.next_offset,
+            scoped_failure: turnHydrationQueueRef.current.scopedFailures || undefined })) {
             turnHistoryPagesRef.current.delete(key);
             finishTurnHistoryHydrationChain(turnHydrationQueueRef.current, key, startTurnHistoryChain);
           }

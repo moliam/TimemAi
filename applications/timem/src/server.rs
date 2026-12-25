@@ -1741,6 +1741,12 @@ enum WireEvent {
         session_id: String,
         attachment_id: String,
     },
+    TurnHistoryPageFailed {
+        session_id: String,
+        turn_id: String,
+        offset: usize,
+        code: &'static str,
+    },
     TurnHistoryPage {
         session_id: String,
         turn_id: String,
@@ -1890,6 +1896,7 @@ struct ServerInfo {
     supports_default_skills: bool,
     supports_session_create_endpoint: bool,
     supports_external_access: bool,
+    supports_turn_history_page_failure: bool,
     port: u16,
     bind_host: String,
     public_access: bool,
@@ -2304,6 +2311,10 @@ enum ClientCommand {
         turn_id: String,
         #[serde(default)]
         offset: usize,
+        // Older pages do not understand a new direct event. Preserve their
+        // existing host_error path unless the caller explicitly opts in.
+        #[serde(default)]
+        scoped_failure: bool,
     },
     HistoryPage {
         session_id: String,
@@ -6438,12 +6449,23 @@ fn handle_command_with_external_access(
             session_id,
             turn_id,
             offset,
+            scoped_failure,
         } => {
-            let (records, next_offset) = current_session_store(state)?.read_turn_history_page(
-                &session_id,
-                &turn_id,
-                offset,
-            )?;
+            use agent_core::session_store::TURN_HISTORY_RECORD_TOO_LARGE;
+            let page =
+                current_session_store(state)?.read_turn_history_page(&session_id, &turn_id, offset);
+            // A permanent size failure belongs only to this request. It must
+            // neither reset unrelated commands nor look like a final empty page.
+            if scoped_failure && matches!(&page, Err(code) if code == TURN_HISTORY_RECORD_TOO_LARGE)
+            {
+                return Ok(Some(WireEvent::TurnHistoryPageFailed {
+                    session_id,
+                    turn_id,
+                    offset,
+                    code: TURN_HISTORY_RECORD_TOO_LARGE,
+                }));
+            }
+            let (records, next_offset) = page?;
             return Ok(Some(WireEvent::TurnHistoryPage {
                 session_id,
                 turn_id,
@@ -23324,6 +23346,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             supports_default_skills: true,
             supports_session_create_endpoint: true,
             supports_external_access: true,
+            supports_turn_history_page_failure: true,
             port,
             bind_host: web_bind_host(state.public_access).to_string(),
             public_access: state.public_access,

@@ -59,6 +59,26 @@ Manual expansion is still immediate. A tool group mounting already folded
 must not reserve a scroll gap or measure its height for collapse. An actual
 open-to-folded transition still preserves the scroll anchor.
 
+A single edit event can exceed a detail page even when each file fits its
+own diff budget. Core reads at most one such row (two 17 MiB edit arrays
+plus 2 MiB overhead), returns it alone within the 2 MiB records budget and
+advances the original offset by one. It keeps paths, operations and counts;
+only non-fitting diff bodies become `null` with `truncated: true` and
+`skip_reason: "budget_exhausted"`. Disk history remains intact. If the
+record still cannot fit, the direct `turn_history_page_failed` reply matches
+Session, Turn and offset. The client drops only that partial chain, keeps the
+snapshot preview and final answer, and remembers the failure in its bounded
+miss cache instead of retrying on every timeline update. The records budget
+includes JSON escapes, brackets and separators, not the WebSocket envelope.
+
+Each Hello resets in-flight pages and cached failures. Only when the Host
+advertises `server.supports_turn_history_page_failure` does Web send
+`scoped_failure: true` on each page request. Old clients retain the original
+`host_error` response. Against an old Host, Web serializes these detail reads
+so the exact `turn_history_record_too_large` error code can be attributed to
+the sole pending page. Other errors keep their normal handling. The 512-entry
+cache evicts the oldest miss, never all entries on overflow.
+
 Sibling hydration and history prepends move portaled outlines without resizing
 their owners, so the timeline broadcasts `markdown-outline-layout-change` from
 layout effects (before the committing paint, keyed by `timelineOutlineShapeKey`).

@@ -114,7 +114,9 @@ The product Web host is split by internal responsibility under `src/server/`:
   handlers subscribe before taking a snapshot; every `hello` establishes a new
   snapshot baseline. A sequence gap or broadcast lag reloads a full snapshot
   instead of replaying disk history. Request-scoped queries, acknowledgements,
-  validation errors, and secret reveals remain direct. Memory-space switching
+  validation errors, and secret reveals remain direct. A permanently oversized
+  history record returns `turn_history_page_failed` with the request coordinates
+  for opted-in clients; older callers retain their original error contract. Memory-space switching
   changes Session state and the per-MEM Web instance lease under one epoch
   barrier, resets the bounded process-local dedup cache, and prevents old
   accepted work from executing in the new space.

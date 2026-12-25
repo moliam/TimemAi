@@ -34,7 +34,8 @@ static SNAPSHOT_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_DIFF_FILE_BYTES: usize = 1024 * 1024;
 /// Serialized total payload budget across all entries. Sized to carry one
 /// full per-file diff for every entry before falling back to slim rows.
-const MAX_EDITS_PAYLOAD_BYTES: usize = MAX_EDIT_FILES * MAX_DIFF_FILE_BYTES + 1024 * 1024;
+pub(crate) const MAX_EDITS_PAYLOAD_BYTES: usize =
+    MAX_EDIT_FILES * MAX_DIFF_FILE_BYTES + 1024 * 1024;
 /// Unified-diff context lines around each change region.
 const DIFF_CONTEXT_LINES: usize = 3;
 /// Anchor-less middle-section line cap before falling back to a whole-file
@@ -54,7 +55,7 @@ const SKIP_BINARY: &str = "binary";
 const SKIP_TOO_LARGE: &str = "too_large";
 const SKIP_UNREADABLE: &str = "unreadable";
 const SKIP_NOT_CAPTURED: &str = "not_captured";
-const SKIP_BUDGET: &str = "budget_exhausted";
+pub(crate) const SKIP_BUDGET: &str = "budget_exhausted";
 const SKIP_MISSING: &str = "missing";
 const SKIP_DIRECTORY: &str = "directory";
 /// How many leading bytes are inspected before an oversized file is called
@@ -321,7 +322,7 @@ pub(crate) struct TurnFileEditsLedger {
 
 /// Hard ledger entry cap per turn. Past the cap, first mentions stay
 /// untracked so the ledger can never grow without bound.
-const TURN_LEDGER_MAX_ENTRIES: usize = 128;
+pub(crate) const TURN_LEDGER_MAX_ENTRIES: usize = 128;
 
 #[derive(Debug, Clone)]
 struct LedgerEntry {

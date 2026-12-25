@@ -47,6 +47,7 @@ describe("production wire delivery contract", () => {
     { type: "model_endpoint_share_imported", request_id: "share", name: "mygpt1" },
     { type: "command_ack", command_id: "cmd-a", status: "committed" },
     { type: "host_error", message: "query_failed" },
+    { type: "turn_history_page_failed", session_id: "session-a", turn_id: "turn-a", offset: 16, code: "turn_history_record_too_large" },
     { type: "runtime_notice", session_id: "session-a", level: "warning", title: "Runtime warning", message: "persist_failed" },
     { type: "history_page", session_id: "session-a", records: [], has_more: false },
     { type: "session_turn_located", session_id: "session-a", turn_id: "turn-a", found: false, records: [], has_more: false },

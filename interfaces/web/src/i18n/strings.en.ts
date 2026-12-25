@@ -796,6 +796,8 @@ export const en: Strings = {
   },
   timeline: {
     turnsLoading: "Loading chat history…",
+    detailTooLarge: "A record is too large to load full turn details",
+    detailPreviewKept: "The preview is still available. Stored history is unchanged.",
     historyLoading: "Loading earlier records…",
     turnsLoadFailed: "Chat history did not load. Retry",
   },

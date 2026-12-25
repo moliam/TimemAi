@@ -775,6 +775,7 @@ export type Snapshot = {
     supports_default_skills?: boolean;
     supports_session_create_endpoint?: boolean;
     supports_external_access?: boolean;
+    supports_turn_history_page_failure?: boolean;
     port: number;
     bind_host: string;
     public_access: boolean;
@@ -1082,6 +1083,13 @@ export type WireEvent =
   | { type: "file_uploaded"; session_id: string; file: Attachment }
   | { type: "attachment_removed"; session_id: string; attachment_id: string }
   | {
+      type: "turn_history_page_failed";
+      session_id: string;
+      turn_id: string;
+      offset: number;
+      code: "turn_history_record_too_large";
+    }
+  | {
       type: "turn_history_page";
       session_id: string;
       turn_id: string;
@@ -1284,6 +1292,7 @@ export type ClientCommand =
       session_id: string;
       turn_id: string;
       offset: number;
+      scoped_failure?: boolean;
     }
   | { type: "session_focus"; session_id: string }
   | { type: "session_turns_load"; session_id: string }

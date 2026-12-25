@@ -14,9 +14,9 @@ import { sessionTurnKey } from "./view_model";
 export const TURN_HISTORY_HYDRATION_CONCURRENCY = 4;
 
 /**
- * Negative cache cap for turns whose records retention already rotated away.
- * A capped clear-all is deliberate: re-requesting a missing turn once is a
- * cheap empty page, so the cache self-heals after a reset.
+ * Retention misses and permanently oversized rows share a bounded cache.
+ * Evict only the oldest entry: clearing it all would immediately retry the
+ * oversized row that triggered eviction.
  */
 export const TURN_HISTORY_MISSING_CACHE_LIMIT = 512;
 
@@ -25,10 +25,11 @@ export type TurnHistoryHydrationRequest = { sessionId: string; turnId: string; k
 export type TurnHistoryHydrationQueue = {
   waiting: TurnHistoryHydrationRequest[];
   activeKeys: Set<string>;
+  scopedFailures: boolean;
 };
 
-export function createTurnHistoryHydrationQueue(): TurnHistoryHydrationQueue {
-  return { waiting: [], activeKeys: new Set() };
+export function createTurnHistoryHydrationQueue(scopedFailures = true): TurnHistoryHydrationQueue {
+  return { waiting: [], activeKeys: new Set(), scopedFailures };
 }
 
 /**
@@ -62,7 +63,8 @@ export function pumpTurnHistoryHydration(
 ): void {
   while (
     queue.waiting.length > 0
-    && queue.activeKeys.size < TURN_HISTORY_HYDRATION_CONCURRENCY
+    // Legacy host_error has no coordinates: only one page can be outstanding.
+    && queue.activeKeys.size < (queue.scopedFailures ? TURN_HISTORY_HYDRATION_CONCURRENCY : 1)
   ) {
     const request = queue.waiting.shift()!;
     if (queue.activeKeys.has(request.key)) continue;
@@ -84,10 +86,12 @@ export function finishTurnHistoryHydrationChain(
 }
 
 /**
- * Remember a turn whose stored records are gone (full or leading-record
- * retention rotation): it can never hydrate, so never request it again.
+ * Remember a turn that cannot hydrate (retention or a permanent size error).
  */
 export function markTurnHistoryMissing(missing: Set<string>, key: string): void {
   missing.add(key);
-  if (missing.size > TURN_HISTORY_MISSING_CACHE_LIMIT) missing.clear();
+  if (missing.size > TURN_HISTORY_MISSING_CACHE_LIMIT) {
+    const oldest = missing.values().next();
+    if (!oldest.done) missing.delete(oldest.value);
+  }
 }

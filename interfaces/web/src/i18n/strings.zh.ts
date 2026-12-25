@@ -793,6 +793,8 @@ export const zh = {
   },
   timeline: {
     turnsLoading: "正在加载聊天内容…",
+    detailTooLarge: "本轮有一条记录过大，无法加载完整详情",
+    detailPreviewKept: "已保留本轮预览，原始历史未改动。",
     historyLoading: "正在加载更早的记录…",
     turnsLoadFailed: "聊天内容未加载，点击重试",
   },

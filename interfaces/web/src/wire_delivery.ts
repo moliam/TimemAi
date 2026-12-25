@@ -14,6 +14,7 @@ const DIRECT_EVENT_TYPES: ReadonlySet<WireEvent["type"]> = new Set([
   "runtime_notice",
   "history_page",
   "turn_history_page",
+  "turn_history_page_failed",
   "session_turns",
   "session_turn_located",
   "mem_temporary_items",

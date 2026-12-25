@@ -458,6 +458,207 @@ fn chat_history_user_entry_kind_is_optional_and_round_trips() {
     );
 }
 
+fn edit_history_record(topic: &str, key: &str, diff: &str) -> ChatHistoryRecord {
+    let mut edits: Vec<_> = (0..4)
+        .map(|i| {
+            serde_json::json!({
+                "path": format!("asset-{i}.js"), "op": "created", "diff": diff,
+                "added_lines": 4, "removed_lines": 0, "truncated": false,
+                "skip_reason": null, "size_bytes": diff.len()
+            })
+        })
+        .collect();
+    edits.push(serde_json::json!({
+        "path": "small.rs", "op": "modified", "diff": "+small\n", "added_lines": 1,
+        "removed_lines": 0, "truncated": false, "skip_reason": null, "size_bytes": 6
+    }));
+    ChatHistoryRecord::Event {
+        role: ChatHistoryRole::System,
+        turn_id: "turn_1".into(),
+        created_at_ms: 2,
+        kind: if topic == "core.action" {
+            ChatHistoryEventKind::Action
+        } else {
+            ChatHistoryEventKind::Progress
+        },
+        content: "detail".into(),
+        extra: BTreeMap::from([
+            ("source".into(), Value::from("core_topic")),
+            (
+                "payload".into(),
+                serde_json::json!({
+                    "topic": {"name": topic},
+                    "payload": {"status": "completed", "action_id": "keep", (key): edits}
+                }),
+            ),
+        ]),
+    }
+}
+
+#[test]
+fn turn_detail_pages_bound_edit_diffs_without_losing_records_or_raw_evidence() {
+    let root = tmp_dir("large_edit_detail");
+    let store = SessionStore::new(&root);
+    // Only two complete diffs fit once JSON escapes are counted.
+    let large = "文\n\"".repeat(110_000);
+    let ordinary = edit_history_record("core.action", "edits", &"a".repeat(32_768));
+    let action = edit_history_record("core.action", "edits", &large);
+    let response = edit_history_record("core.model.response", "turn_edits", &large);
+    let records = [ordinary, action, response, message(1)];
+    for record in &records {
+        store.append_history_record("session_a", record).unwrap();
+    }
+    let path = store.history_path_for_session("session_a");
+    let raw = fs::read(&path).unwrap();
+    for reader in [store, SessionStore::new(&root)] {
+        for (offset, expected) in records.iter().enumerate() {
+            let (page, next) = reader
+                .read_turn_history_page("session_a", "turn_1", offset)
+                .unwrap();
+            assert_eq!(next, (offset + 1 < records.len()).then_some(offset + 1));
+            assert_eq!(page.len(), 1);
+            assert!(serde_json::to_vec(&page).unwrap().len() <= 2 * 1024 * 1024);
+            if offset == 0 || offset == 3 {
+                assert_eq!(&page[0], expected);
+                continue;
+            }
+            let ChatHistoryRecord::Event { extra, .. } = &page[0] else {
+                panic!("missing event")
+            };
+            let payload = &extra["payload"]["payload"];
+            assert_eq!(payload["action_id"], "keep");
+            let edits = payload[if offset == 1 { "edits" } else { "turn_edits" }]
+                .as_array()
+                .unwrap();
+            assert_eq!(edits.len(), 5);
+            for (i, row) in edits[..4].iter().enumerate() {
+                assert_eq!(row["path"], format!("asset-{i}.js"));
+                assert_eq!(row["added_lines"], 4);
+                assert_eq!(row["op"], "created");
+                assert_eq!(row["truncated"], i >= 2);
+                if i < 2 {
+                    assert!(row["diff"] == large);
+                    assert!(row["skip_reason"].is_null());
+                } else {
+                    assert!(row["diff"].is_null());
+                    assert_eq!(row["skip_reason"], "budget_exhausted");
+                }
+            }
+            assert_eq!(edits[4]["diff"], "+small\n");
+            assert_eq!(edits[4]["truncated"], false);
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    assert_eq!(read_all_history_records(&path).unwrap(), records);
+}
+
+#[test]
+fn turn_detail_counts_array_framing_and_keeps_the_next_record_whole() {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let root = tmp_dir("detail_framing");
+    let store = SessionStore::new(&root);
+    let mut first = message(1);
+    let second = message(1);
+    // Two JSONL lines fit exactly, but the JSON array needs one more byte.
+    let padding = LIMIT - 2 - 2 * serde_json::to_vec(&first).unwrap().len();
+    if let ChatHistoryRecord::Message { content, .. } = &mut first {
+        content.push_str(&"x".repeat(padding));
+    }
+    for row in [&first, &second] {
+        store.append_history_record("session_a", row).unwrap();
+    }
+    let (page, next) = store
+        .read_turn_history_page("session_a", "turn_1", 0)
+        .unwrap();
+    assert_eq!(next, Some(1));
+    assert!(page == [first]);
+    let (tail, end) = store
+        .read_turn_history_page("session_a", "turn_1", 1)
+        .unwrap();
+    assert_eq!(tail, [second]);
+    assert_eq!(end, None);
+}
+
+#[test]
+fn turn_detail_handles_legacy_combined_evidence_and_exact_wire_limit() {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let root = tmp_dir("detail_legacy");
+    let store = SessionStore::new(&root);
+    let mut action = edit_history_record("core.action", "edits", &"x".repeat(300_000));
+    if let ChatHistoryRecord::Event { extra, .. } = &mut action {
+        let payload = &mut extra.get_mut("payload").unwrap()["payload"];
+        payload["turn_edits"] = payload["edits"].clone();
+        payload["turn_edits"][0]["diff"] = Value::from("y".repeat(400_000));
+        payload["turn_edits"][4]["diff"] = Value::Null;
+        payload["turn_edits"][4]["skip_reason"] = Value::from("binary");
+    }
+    store.append_history_record("session_a", &action).unwrap();
+    let (page, end) = store
+        .read_turn_history_page("session_a", "turn_1", 0)
+        .unwrap();
+    assert_eq!(end, None);
+    assert!(serde_json::to_vec(&page).unwrap().len() <= LIMIT);
+    let ChatHistoryRecord::Event { extra, .. } = &page[0] else {
+        panic!()
+    };
+    let payload = &extra["payload"]["payload"];
+    assert_eq!(payload["turn_edits"][0]["skip_reason"], "budget_exhausted");
+    assert_eq!(payload["turn_edits"][4]["skip_reason"], "binary");
+    assert_eq!(payload["edits"][4]["diff"], "+small\n");
+    assert!(payload["edits"][0]["diff"].is_string());
+
+    let mut exact = edit_history_record("core.action", "edits", &"x".repeat(500_000));
+    let pad = LIMIT - 2 - serde_json::to_vec(&exact).unwrap().len();
+    for overflow in 0..=1 {
+        if let ChatHistoryRecord::Event { content, .. } = &mut exact {
+            content.push_str(&"x".repeat(if overflow == 0 { pad } else { 1 }));
+        }
+        let id = format!("edge_{overflow}");
+        store.append_history_record(&id, &exact).unwrap();
+        let (page, _) = store.read_turn_history_page(&id, "turn_1", 0).unwrap();
+        assert!(serde_json::to_vec(&page).unwrap().len() <= LIMIT);
+        assert_eq!(page[0] == exact, overflow == 0);
+    }
+}
+
+#[test]
+fn turn_detail_does_not_reinterpret_unrelated_payloads_as_file_edits() {
+    let root = tmp_dir("detail_unrelated");
+    let store = SessionStore::new(&root);
+    for topic in ["core.action", "core.model.response"] {
+        let mut event = edit_history_record(topic, "edits", &"x".repeat(550_000));
+        if topic == "core.action" {
+            let ChatHistoryRecord::Event { extra, .. } = &mut event else {
+                panic!()
+            };
+            extra.insert("source".into(), Value::from("other"));
+        }
+        let id = topic.replace('.', "_");
+        store.append_history_record(&id, &event).unwrap();
+        assert_eq!(
+            store.read_turn_history_page(&id, "turn_1", 0).unwrap_err(),
+            "turn_history_record_too_large"
+        );
+    }
+}
+
+#[test]
+fn turn_detail_rejects_oversize_when_edit_previews_cannot_bound_the_record() {
+    let root = tmp_dir("oversize_non_diff");
+    let store = SessionStore::new(&root);
+    let mut action = edit_history_record("core.action", "edits", "small");
+    if let ChatHistoryRecord::Event { content, .. } = &mut action {
+        *content = "x".repeat(2 * 1024 * 1024);
+    }
+    store.append_history_record("session_a", &action).unwrap();
+    assert_eq!(
+        store
+            .read_turn_history_page("session_a", "turn_1", 0)
+            .unwrap_err(),
+        "turn_history_record_too_large"
+    );
+}
+
 #[test]
 fn history_page_loads_latest_then_older_without_overlap() {
     let root = tmp_dir("paging");

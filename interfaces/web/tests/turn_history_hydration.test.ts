@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { sessionTurnKey } from "../src/view_model";
 import {
   TURN_HISTORY_HYDRATION_CONCURRENCY,
+  TURN_HISTORY_MISSING_CACHE_LIMIT,
   createTurnHistoryHydrationQueue,
   enqueueTurnHistoryHydration,
   finishTurnHistoryHydrationChain,
@@ -20,6 +21,19 @@ describe("turn history hydration scheduler", () => {
     expect(started).toHaveLength(TURN_HISTORY_HYDRATION_CONCURRENCY);
     expect(TURN_HISTORY_HYDRATION_CONCURRENCY).toBeLessThanOrEqual(8);
     expect(queue.waiting).toHaveLength(40 - TURN_HISTORY_HYDRATION_CONCURRENCY);
+  });
+
+  it("serializes legacy detail reads until their unscoped reply releases the slot", () => {
+    const queue = createTurnHistoryHydrationQueue(false);
+    const started: string[] = [];
+    const start = (_session: string, turn: string) => { started.push(turn); return true; };
+    for (const id of ["one", "two"]) {
+      enqueueTurnHistoryHydration(queue, noGuards(), "s", id);
+      pumpTurnHistoryHydration(queue, start);
+    }
+    expect(started).toEqual(["one"]);
+    finishTurnHistoryHydrationChain(queue, sessionTurnKey("s", "one"), start);
+    expect(started).toEqual(["one", "two"]);
   });
 
   it("backfills a slot only after the chain finishes", () => {
@@ -68,6 +82,14 @@ describe("turn history hydration scheduler", () => {
     enqueueTurnHistoryHydration(queue, noGuards(), "s", "old-2");
     enqueueTurnHistoryHydration(queue, noGuards(), "s", "user-clicked", true);
     expect(queue.waiting.map(({ turnId }) => turnId)).toEqual(["user-clicked", "old-1", "old-2"]);
+  });
+
+  it("retains the newest permanent failure when the miss cache fills", () => {
+    const missing = new Set<string>();
+    for (let i = 0; i <= TURN_HISTORY_MISSING_CACHE_LIMIT; i++) markTurnHistoryMissing(missing, String(i));
+    expect(missing.has(String(TURN_HISTORY_MISSING_CACHE_LIMIT))).toBe(true);
+    expect(missing.has("0")).toBe(false);
+    expect(missing.size).toBe(TURN_HISTORY_MISSING_CACHE_LIMIT);
   });
 
   it("bounds the missing-turn cache", () => {

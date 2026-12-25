@@ -10,6 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_HISTORY_PAGE_LIMIT: usize = 200;
+pub const TURN_HISTORY_RECORD_TOO_LARGE: &str = "turn_history_record_too_large";
+const TURN_PAGE_BYTES: usize = 2 * 1024 * 1024;
+// A historical action can carry both per-call and net evidence. Only one
+// such record is decoded on a slow-path page, never a whole turn.
+const MAX_EDIT_RECORD_BYTES: usize =
+    2 * crate::file_edits::MAX_EDITS_PAYLOAD_BYTES + TURN_PAGE_BYTES;
 const MAX_SESSION_INDEX_RECORD_BYTES: usize = 1024 * 1024;
 
 /// Old stored files have no `mcp_selection_customized`; such Sessions never
@@ -1472,24 +1478,47 @@ impl SessionStore {
         let mut file = fs::File::open(path).map_err(|_| "chat_history_open_failed")?;
         let mut records = Vec::new();
         let mut bytes_read = 0usize;
+        let mut wire_bytes = 2usize; // [] replaces the JSONL framing
         let mut next = offset;
         for entry in entries.iter().skip(offset).take(64) {
-            let len = entry.byte_len as usize;
-            if bytes_read + len > 2 * 1024 * 1024 {
-                if records.is_empty() {
-                    return Err("turn_history_record_too_large".to_string());
-                }
+            if entry.byte_len > (TURN_PAGE_BYTES - bytes_read) as u64 && !records.is_empty() {
+                // A normal row that fits a fresh page must never lose detail.
                 break;
             }
+            if entry.byte_len > MAX_EDIT_RECORD_BYTES as u64 {
+                return Err(TURN_HISTORY_RECORD_TOO_LARGE.into());
+            }
+            let len = entry.byte_len as usize;
             file.seek(SeekFrom::Start(entry.byte_offset))
                 .map_err(|_| "chat_history_read_failed")?;
             let mut bytes = vec![0; len];
             file.read_exact(&mut bytes)
                 .map_err(|_| "chat_history_read_failed")?;
             let line = String::from_utf8(bytes).map_err(|_| "chat_history_read_failed")?;
-            if let Some(record) = parse_chat_history_record_line(&line) {
+            let mut record = parse_chat_history_record_line(&line)
+                .filter(|record| record.turn_id() == turn_id)
+                .ok_or("chat_history_read_failed")?;
+            drop(line);
+            // Legacy lines can have different escaping, aliases or no trailing
+            // newline. The index bounds reads, not the serialized records array.
+            let encoded = json_byte_len(&record)? + usize::from(!records.is_empty());
+            if wire_bytes + encoded > TURN_PAGE_BYTES {
+                if !records.is_empty() {
+                    break;
+                }
+                preview_oversized_edit_record(&mut record, wire_bytes + encoded)?;
                 records.push(record);
+                next += 1;
+                break;
             }
+            if len > TURN_PAGE_BYTES {
+                // A noncanonical line can already fit after normalization.
+                records.push(record);
+                next += 1;
+                break;
+            }
+            wire_bytes += encoded;
+            records.push(record);
             bytes_read += len;
             next += 1;
         }
@@ -1529,6 +1558,86 @@ impl SessionStore {
             .insert(path.to_path_buf(), index.clone());
         Ok(index)
     }
+}
+
+/// Measure escaped wire bytes without allocating another copy of a large diff.
+fn json_byte_len(value: &impl Serialize) -> Result<usize, String> {
+    #[derive(Default)]
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter::default();
+    serde_json::to_writer(&mut counter, value).map_err(|_| "chat_history_read_failed")?;
+    Ok(counter.0)
+}
+
+/// Preserve the original record and row order. Like the file-edit producer,
+/// prefer complete small diffs over fragments the UI cannot display.
+fn preview_oversized_edit_record(
+    record: &mut ChatHistoryRecord,
+    mut used: usize,
+) -> Result<(), String> {
+    use crate::file_edits::{SKIP_BUDGET, TURN_LEDGER_MAX_ENTRIES};
+    use TURN_HISTORY_RECORD_TOO_LARGE as TOO_LARGE;
+    let ChatHistoryRecord::Event { extra, .. } = record else {
+        return Err(TOO_LARGE.into());
+    };
+    if extra
+        .get("source")
+        .is_some_and(|source| source != "core_topic")
+    {
+        return Err(TOO_LARGE.into());
+    }
+    let topic = extra.get_mut("payload").ok_or(TOO_LARGE)?;
+    let is_action = match topic["topic"]["name"].as_str() {
+        Some(crate::CORE_TOPIC_ACTION) => true,
+        Some(crate::CORE_TOPIC_MODEL_RESPONSE) => false,
+        _ => return Err(TOO_LARGE.into()),
+    };
+    let payload = topic
+        .get_mut("payload")
+        .and_then(Value::as_object_mut)
+        .ok_or(TOO_LARGE)?;
+    let mut candidates = Vec::new();
+    for (key, value) in payload {
+        if key != "turn_edits" && !(is_action && key == "edits") {
+            continue;
+        }
+        let Some(rows) = value.as_array_mut() else {
+            continue;
+        };
+        if rows.len() > TURN_LEDGER_MAX_ENTRIES {
+            return Err(TOO_LARGE.into());
+        }
+        for row in rows {
+            if let Some(diff) = row["diff"].as_str() {
+                candidates.push((json_byte_len(&diff)?, row));
+            }
+        }
+    }
+    candidates.sort_by_key(|(size, _)| *size);
+    for (diff_bytes, row) in candidates.into_iter().rev() {
+        if used <= TURN_PAGE_BYTES {
+            break;
+        }
+        row["diff"] = Value::Null;
+        // Account for the original row without serializing the large diff again.
+        used -= json_byte_len(row)? - b"null".len() + diff_bytes;
+        row["truncated"] = Value::Bool(true);
+        row["skip_reason"] = Value::from(SKIP_BUDGET);
+        used += json_byte_len(row)?;
+    }
+    if used > TURN_PAGE_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(())
 }
 
 fn temporary_event_summary_path(history_path: &Path) -> PathBuf {

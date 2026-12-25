@@ -244,6 +244,9 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   iOS, and future hosts share one JSONL history contract. The first resume
   layer stores session metadata and raw chat/event records, not live
   Worker/Context execution state.
+  `read_turn_history_page` owns the 64-record / 2 MiB detail projection.
+  Only an oversized edit event may trade diff bodies for marked metadata;
+  it keeps its original offset and must not modify raw evidence.
   The metadata includes the effective allowlisted TIMEM runtime environment so
   hosts can resume model service configuration. The local Session index may contain
   an API key and must be owner-only; secrets must never be copied into history,

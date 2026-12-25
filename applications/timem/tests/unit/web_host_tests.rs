@@ -22489,6 +22489,76 @@ fn restored_history_keeps_sequence_across_trimmed_events_and_supplements() {
 }
 
 #[test]
+fn turn_history_detail_legacy_and_scoped_clients_read_past_large_edits() {
+    let state = routing_test_state();
+    let id = "session_a";
+    let turn = start_web_turn(&state, id, "large edit").unwrap();
+    let edits: Vec<_> = (0..4)
+        .map(|i| {
+            json!({
+                "path": format!("file-{i}"), "op": "created", "diff": "x".repeat(700_000),
+                "truncated": false, "skip_reason": null, "added_lines": 1, "removed_lines": 0
+            })
+        })
+        .collect();
+    append_turn_event(
+        &state,
+        id,
+        Some(&turn.turn_id),
+        "core_topic",
+        json!({
+            "topic": {"name": "core.action"}, "payload": {"action": "run_bash", "edits": edits}
+        }),
+    )
+    .unwrap();
+    append_turn_event(
+        &state,
+        id,
+        Some(&turn.turn_id),
+        "core_topic",
+        json!({
+            "topic": {"name": "core.model.response"}, "payload": {"free_talk": "after large edit"}
+        }),
+    )
+    .unwrap();
+    for scoped in [false, true] {
+        let mut request =
+            json!({"type":"turn_history_page", "session_id":id, "turn_id":turn.turn_id});
+        if scoped {
+            request["scoped_failure"] = json!(true);
+        }
+        for offset in 0..3 {
+            let cmd = serde_json::from_value(request.clone()).unwrap();
+            let Some(WireEvent::TurnHistoryPage {
+                records,
+                next_offset,
+                offset: actual,
+                ..
+            }) = handle_command(&state, 0, cmd).unwrap()
+            else {
+                panic!("expected detail page")
+            };
+            assert_eq!(offset, actual);
+            assert_eq!(records.len(), 1);
+            assert_eq!(next_offset, (offset < 2).then_some(offset + 1));
+            assert!(serde_json::to_vec(&records).unwrap().len() <= 2 * 1024 * 1024);
+            if offset != 0 {
+                let ChatHistoryRecord::Event { extra, .. } = &records[0] else {
+                    panic!()
+                };
+                let payload = &extra["payload"]["payload"];
+                if offset == 1 {
+                    assert_eq!(payload["edits"][3]["skip_reason"], "budget_exhausted");
+                } else {
+                    assert_eq!(payload["free_talk"], "after large edit");
+                }
+            }
+            request["offset"] = json!(next_offset);
+        }
+    }
+}
+
+#[test]
 fn turn_history_detail_rejects_unsafe_session_and_oversized_record() {
     let state = routing_test_state();
     let store = current_session_store(&state).unwrap();
@@ -22513,6 +22583,23 @@ fn turn_history_detail_rejects_unsafe_session_and_oversized_record() {
         .read_turn_history_page("session_a", &turn.turn_id, next.unwrap())
         .unwrap_err();
     assert_eq!(error, "turn_history_record_too_large");
+    let mut request = json!({
+        "type": "turn_history_page", "session_id": "session_a",
+        "turn_id": turn.turn_id, "offset": next.unwrap()
+    });
+    let legacy = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(handle_command(&state, 0, legacy).unwrap_err(), error);
+    request["scoped_failure"] = json!(true);
+    let event = handle_command(&state, 0, serde_json::from_value(request).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(event).unwrap(),
+        json!({
+            "type": "turn_history_page_failed", "session_id": "session_a",
+            "turn_id": turn.turn_id, "offset": next.unwrap(), "code": error
+        })
+    );
 }
 
 #[test]

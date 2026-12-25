@@ -1,6 +1,6 @@
 # Host HTTP、WebSocket 与客户端协议
-<!-- Topic: api_overview | Created: 2026-12-21 | Updated: 2026-12-24 -->
-<!-- Size: ~71 lines | Archive at: 600 lines -->
+<!-- Topic: api_overview | Created: 2026-12-21 | Updated: 2026-12-25 -->
+<!-- Size: ~74 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 路径查 `bridges/http_websocket/src/routes.rs` 的 `build_browser_router`，HTTP 方法查 `applications/timem/src/server.rs` 的 `build_router`。
@@ -25,6 +25,7 @@ Related files: [architecture.md §客户端状态] [hardware_ops.md §启动与�
 | POST | `/api/debug/reset`、`/api/performance-trace` | 重置调试统计、提交性能追踪 |
 | GET | `/api/upgrade/status` | 查询升级状态 |
 | POST | `/api/upgrade/check`、`/api/upgrade/apply`、`/api/upgrade/restart` | 检查、应用、重启是不同操作 |
+| POST | `/api/external-access-recovery` | 领取重启恢复清单，按票据和 MEM 代次恢复选中绑定 |
 | GET | `/ws`、`/`、`/*path` | WS 升级、静态资源与兜底 |
 
 预览票据不等于文件路径授权；修改此处须同时读 `docs/file-preview-architecture.md`，不要用静态资源兜底提供任意本地文件。
@@ -46,6 +47,7 @@ Related: [architecture.md §Turn 与输入] [architecture.md §客户端状态]
 3. `interfaces/web/src/event_cursor.ts` 区分 `duplicate`、`next`、`gap`；`main.tsx` 忽略重复，顺序处理后推进游标，缺口报错并重连。
 4. Host 广播落后时可重新下发 `hello` 快照。当前没有永久事件重放日志，别把 `event_replay_floor` 当成任意历史可回读保证。
 5. 旧 Host 无游标时兼容裸事件；连接直回类型看 `wire_delivery.ts` 的 `DIRECT_EVENT_TYPES`，例如 `skill_result`、`history_page`、`session_resource_usage`。
+6. `turn_history_page` 的定向失败需 Hello 能力 `supports_turn_history_page_failure` 和请求 `scoped_failure` 双向确认；旧 Host 无请求坐标，Web 串行查询，避免影响其他轮次。
 
 增加消息先判断是共享状态还是单连接响应。更新 Rust 生产者、TS 类型、消费端和重连测试，不能只加枚举。
 
@@ -63,10 +65,10 @@ Related: [hardware_ops.md §启动与访问] [data_model.md §空间与配置]
 - 日常配置首选 Agent 菜单「接受外部请求」；`--agent-api` 保留给兼容、脚本及无 UI 部署，只决定普通 `/api/agent/v1` 的继承默认，Agent 可单独覆盖。普通调用复用 WebUI 授权，Session ID 只是路径选择器；面板不改变监听范围。
 - HTTP 复用 Host 命令准入。仅继承 CLI 开关时仍忙时拒绝；WebUI 显式开启后，忙时请求使用既有补充输入超时和交接路径，回复只走 Host 作用域键与 `after_reply_seq`，不回退到整轮输出。Host 收录回复不等于飞书已送达；HTTP 断开不改变已受理工作的归属。
 - 侧栏 `globe-check` 取自 Host `accepts_external_input` 和 `session_external_input_changed`：通用 API 实际允许或托管飞书在监听；保存配置不代表监听，网关退出须撤掉标记。验收见 `scripts/agent_api_smoke.mjs`。
-- 托管飞书从本机 `lark-cli` profile 或唯一 App ID 绑定，不开启普通 API。仅允许 CLI 已验证用户的私聊，响应只关联该绑定提交的请求。绑定设置持久化，但 Host 重启后需在面板手动重连；监听中不代表实收，先用 `/status` 再发问验证租户。
+- 托管飞书从本机 `lark-cli` profile 或唯一 App ID 绑定，不开启普通 API。仅允许 CLI 已验证用户的私聊，响应只关联该绑定提交的请求。绑定设置持久化，重启恢复完成后首个领取清单的 Web 客户端可选恢复（默认不选，最多 16 个）；跳过后仍可在面板手动重连；监听中不代表实收，先用 `/status` 再发问验证租户。
 - `lark-cli api GET /open-apis/bot/v3/info --as bot` 实测返回 `data.app_name` 和 `data.open_id`；`whoami --as bot` 只提供 profile/App ID 等，不提供机器人名称和 open ID。飞书转发把已验证机器人、发送者、会话及消息位置作为 JSON 前缀，回复定位仍使用原始事件。
 
 Related: [External Agent API](../../docs/agent-api.md) [architecture.md §Turn 与输入]
 
 ---
-*Updated: 2026-12-24 | Reason: 记录飞书机器人身份、来源透传和外部输入标记的投影边界*
+*Updated: 2026-12-25 | Reason: 同步飞书重启恢复和历史详情定向失败的兼容边界*

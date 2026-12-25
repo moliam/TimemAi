@@ -182,6 +182,13 @@ async function startHost() {
     peer = makePeer(socket, (command) => {
       commands.push(command);
       if (command.type === "turn_history_page") {
+        if (command.turn_id === "too-large" && command.offset === 16) {
+          peer.send(command.scoped_failure
+            ? { type: "turn_history_page_failed", session_id: command.session_id,
+              turn_id: command.turn_id, offset: command.offset, code: "turn_history_record_too_large" }
+            : { type: "host_error", message: "turn_history_record_too_large" });
+          return;
+        }
         const records = authoritativeSession.historyRecords ?? [];
         const end = Math.min(command.offset + 16, records.length);
         peer.send({ type: "turn_history_page", session_id: command.session_id, turn_id: command.turn_id,
@@ -608,6 +615,35 @@ async function main() {
     })()`);
     assert(layout.groups >= 40 && layout.reads === 0, "already folded history measured per group: " + JSON.stringify(layout));
     console.log("PASS Chrome progressive restart: one history chain, no per-group collapse measurements");
+
+    const oversized = { ...restored, turns: [{ ...restored.turns[0], turn_id: "too-large",
+      final_answer: "KEEP_FINAL", events: [thoughtEvent("tail", "KEEP_PREVIEW", 97)] }] };
+    // Reuse the same IDs after reconnect to an older Host: neither the
+    // capability nor the previous failure may leak into the new baseline.
+    for (const scoped of [true, false]) {
+      const attempt = host.commands.length;
+      host.setSession({ ...oversized, historyRecords: historyRecords.map(r => ({ ...r, turn_id: "too-large" })) });
+      const failedOffsets = () => host.commands.slice(attempt).filter(c => c.type === "turn_history_page"
+        && c.turn_id === "too-large").map(c => c.offset);
+      const baseline = makeSnapshot(oversized);
+      if (scoped) baseline.server.supports_turn_history_page_failure = true;
+      host.send({ type: "hello", snapshot: baseline });
+      await waitFor(() => failedOffsets().length >= 2, "missing second detail page request");
+      await waitFor(async () => await contains(".session-timeline-pane", "本轮有一条记录过大")
+        || await contains(".session-timeline-pane", "A record is too large"), "permanent size error missing");
+      assert(await contains("body", "KEEP_PREVIEW") && await contains("body", "KEEP_FINAL")
+        && !await contains("body", "RESTORE_STEP_0"), "partial page replaced the authoritative preview");
+      host.send({ type: "session_updated", session: { ...oversized,
+        turns: [{ ...oversized.turns[0], final_answer: "UPDATED_FINAL" }] } });
+      await waitFor(() => contains("body", "UPDATED_FINAL"), "session update missing after failed page");
+      host.setSession({ ...restored, historyRecords });
+      host.send({ type: "session_updated", session: restored });
+      await waitFor(() => contains("body", "RESTORE_STEP_0"), "other turn did not hydrate after failed page");
+      assert(host.commands.slice(attempt).filter(c => c.type === "turn_history_page")
+        .every(c => c.scoped_failure === (scoped ? true : undefined)), "wrong history capability after Hello");
+      assert(failedOffsets().join() === "0,16", "permanent page failure retried: " + failedOffsets());
+    }
+    console.log("PASS Chrome oversized page: preview kept, no retry, other turn hydrated");
   };
   const publish = (revision, response, chat = [], interruption = null) => {
     const preview = { attempt: 1, revision, response: response ? { attempt: 1, revision, text: response, status: "streaming" } : null, chat, interruption };
