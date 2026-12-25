@@ -115,11 +115,11 @@ async function readBody(request) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function startHost({ supportsExternalAccess = true, settings = { general_enabled: null, feishu_profile: null } } = {}) {
+async function startHost({ recovery = [], supportsExternalAccess = true, settings = { general_enabled: null, feishu_profile: null } } = {}) {
   const commands = [];
   const peers = new Set();
   let eventSeq = 0;
-  const state = { settings, puts: [], gets: 0, nextConflict: false, memEpoch: 7, teamBStarts: false, probes: [], probeOutcomes: [] };
+  const state = { recoveryStarts: [], claims: 0, settings, puts: [], gets: 0, nextConflict: false, memEpoch: 7, teamBStarts: false, probes: [], probeOutcomes: [] };
   const mime = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2",
@@ -131,6 +131,15 @@ async function startHost({ supportsExternalAccess = true, settings = { general_e
   const server = createServer(async (request, response) => {
     try {
       const pathname = new URL(request.url, "http://localhost").pathname;
+      if (pathname === "/api/external-access-recovery" && request.method === "POST") {
+        const body = JSON.parse(await readBody(request));
+        if (!body.session_id) return json(response, 200, { mem_epoch: 7, ticket: "startup", limit: 16, items: state.claims++ ? [] : recovery });
+        state.recoveryStarts.push(body);
+        if (body.session_id === "slow") await new Promise(resolve => { state.release = resolve; });
+        if (body.session_id === "unknown") return json(response, 200, {});
+        if (body.session_id === "a") return json(response, 503, { error: "feishu_profile_mismatch" });
+        return json(response, 200, { feishu_running: true });
+      }
       const probeMatch = probeRoute.exec(pathname);
       if (probeMatch && probeMatch[1] === SESSION && request.method === "POST") {
         const body = JSON.parse(await readBody(request));
@@ -299,6 +308,83 @@ async function openPanel(browser, host) {
 const promptCommands = (host, from) => host.commands.slice(from).filter((command) => ["turn", "prompt", "submit", "send_text", "user_input"].includes(command.type) || (typeof command.text === "string" && command.text));
 
 async function main() {
+  {
+    const host = await startHost({ recovery: [{ session_id: "d", display_name: "API only", general: true, feishu: false }] });
+    const browser = await startBrowser(host.url);
+    try {
+      const dialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
+      await waitFor(() => browser.evaluate(`!!${dialog}`), "API-only overview");
+      assert(await browser.evaluate(`!${dialog}.querySelector('input, button.primary') && ${dialog}.textContent.includes('API only')`), "no Feishu action on API-only list");
+      await browser.evaluate(`${dialog}.querySelector('button.secondary').click()`);
+      assert(host.state.recoveryStarts.length === 0, "no API changes");
+    } finally { await browser.close(); await host.close(); }
+  }
+  {
+    const recovery = ["unknown", "slow", "never"].map(session_id => ({ session_id, display_name: session_id, general: false, feishu: true }));
+    const host = await startHost({ recovery });
+    const browser = await startBrowser(host.url);
+    const dialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
+    try {
+      await waitFor(() => browser.evaluate(`!!${dialog}`), "slow recovery");
+      await browser.evaluate(`${dialog}.querySelectorAll('input').forEach(b => b.click())`);
+      await browser.evaluate(`${dialog}.querySelector('.primary').click()`);
+      await waitFor(() => host.state.release && browser.evaluate(`!!${dialog}.querySelector('[data-result=unknown]')`), "unconfirmed result remains unknown");
+      await browser.evaluate(`${dialog}.querySelector('.secondary').click()`);
+      await waitFor(() => browser.evaluate(`!${dialog}`), "can leave during a slow request");
+      host.state.release();
+      await browser.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
+      assert(host.state.recoveryStarts.map(b => b.session_id).join() === "unknown,slow", "no retry or later submissions after stop");
+    } finally { host.state.release?.(); await browser.close(); await host.close(); }
+  }
+  {
+    const recovery = Array.from({ length: 17 }, (_, i) => ({ session_id: `id-${i}`, display_name: `Agent ${i}`, general: false, feishu: true }));
+    const host = await startHost({ recovery });
+    const browser = await startBrowser(host.url);
+    const dialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
+    try {
+      await waitFor(() => browser.evaluate(`!!${dialog}`), "recovery selection limit");
+      await browser.evaluate(`${dialog}.querySelectorAll('input').forEach(b => b.click())`);
+      await waitFor(() => browser.evaluate(`${dialog}.querySelector('.primary').disabled && !!${dialog}.querySelector('[role=alert]')`), "17 selections exceed Host limit");
+      await browser.evaluate(`${dialog}.querySelector('input').click()`);
+      await waitFor(() => browser.evaluate(`!${dialog}.querySelector('.primary').disabled && !${dialog}.querySelector('[role=alert]')`), "16 selections allowed");
+      assert(!host.state.recoveryStarts.length, "changing the selection never starts listeners");
+    } finally { await browser.close(); await host.close(); }
+  }
+  for (const skip of [true, false]) {
+    const recovery = ["a", "b", "c", "d"].map(id => ({ session_id: id, display_name: `Agent ${id}`, general: id === "d" || id === "a", feishu: id !== "d" }));
+    const host = await startHost({ recovery });
+    const browser = await startBrowser(host.url);
+    try {
+      const dialog = `document.querySelector('.external-access-recovery-dialog')`;
+      await waitFor(() => browser.evaluate(`!!${dialog}`), "startup recovery dialog");
+      assert(await browser.evaluate(`(() => {
+        const boxes = [...${dialog}.querySelectorAll('input[type=checkbox]')];
+        return boxes.filter(b => !b.disabled).length === 3 && boxes.every(b => !b.checked)
+          && ${dialog}.textContent.includes('Agent d');
+      })()`), "only saved Feishu bindings selectable, all opt-in");
+      if (!skip) {
+        await browser.evaluate(`(() => {
+          const boxes = ${dialog}.querySelectorAll('input[type=checkbox]');
+          boxes[0].click(); boxes[2].click();
+        })()`);
+        await browser.evaluate(`${dialog}.querySelector('button.primary').click()`);
+        await waitFor(() => browser.evaluate(`!!${dialog}?.querySelector('[data-result=failed]') && !!${dialog}?.querySelector('[data-result=restored]')`), "per-Agent failure and success");
+        await browser.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+        assert(await browser.evaluate(`(() => {
+          const dialog = ${dialog};
+          const row = dialog.querySelector('[data-result=failed]');
+          const error = row.querySelector('.error');
+          return getComputedStyle(dialog).paddingTop === '18px' && getComputedStyle(dialog.querySelector('h2')).fontSize === '16px'
+            && row.querySelector('.external-access-recovery-name').clientWidth > 0 && error.scrollWidth <= error.clientWidth + 1
+            && row.scrollWidth <= row.clientWidth + 1 && error.innerText.includes('App ID');
+        })()`), "mobile double-label name and localized reason remain readable");
+        assert(host.state.recoveryStarts.map(b => b.session_id).join() === "a,c" && host.state.recoveryStarts.every(b => b.mem_epoch === 7 && b.ticket === "startup"), "only selected Agent IDs sent once with claim");
+      }
+      await browser.evaluate(`${dialog}.querySelector('button.secondary').click()`);
+      await waitFor(() => browser.evaluate(`!${dialog}`), "recovery closed");
+      assert(!host.state.puts.length && (!skip || !host.state.recoveryStarts.length), "never rewrite settings or start skipped listeners");
+    } finally { await browser.close(); await host.close(); }
+  }
   // 1. Without the capability flag the menu keeps its other items and offers no entry.
   {
     const host = await startHost({ supportsExternalAccess: false });
@@ -343,6 +429,10 @@ async function main() {
     host.working(SESSION_2, true);
     await waitFor(() => browser.evaluate(`${animation(externalRow)} === 'external-mark-breathe'`), "working external mark breathes");
     assert(await browser.evaluate(`!!(${globe})`), "working external Agent keeps its globe, not the amber dot");
+    await browser.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await waitFor(() => browser.evaluate(`${animation(externalRow)} === 'none'`), "reduce stops the working globe");
+    await browser.call("Emulation.setEmulatedMedia", { features: [] });
+    await waitFor(() => browser.evaluate(`${animation(externalRow)} === 'external-mark-breathe'`), "working globe resumes without reduced motion");
     host.working(SESSION_2, false);
     await waitFor(() => browser.evaluate(`${animation(externalRow)} === 'none'`), "idle again stops breathing");
     host.working(SESSION, true);

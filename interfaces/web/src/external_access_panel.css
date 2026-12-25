@@ -76,3 +76,44 @@
 .external-access-connection h3, .external-access-connection p, .external-access-connection pre { margin: 0; }
 .external-access-connection pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .external-access-connection > button { justify-self: start; }
+
+/* Host-restart recovery dialog. Same density and palette as the external
+   access panel: 13px text, 30px rows, management tokens, no extra whitespace. */
+.decision-modal.external-access-recovery-dialog { width: min(520px, 100%); padding: 18px 18px 14px; font-size: 13px; line-height: 1.5; }
+.decision-modal.external-access-recovery-dialog h2 { margin: 6px 0 8px; font-size: 16px; font-weight: 680; }
+.external-access-recovery-body { margin: 0 0 10px; color: var(--management-muted); font-size: 12.5px; }
+.external-access-recovery-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; list-style: none; overflow-y: auto; border: 1px solid var(--management-border); border-radius: 9px; }
+.external-access-recovery-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 92px; align-items: center; gap: 8px; min-height: 30px; padding: 3px 10px; border-top: 1px solid var(--management-border); }
+.external-access-recovery-row:first-child { border-top: 0; }
+.external-access-recovery-row[data-result="restored"] { background: #4ba89112; }
+.external-access-recovery-row[data-result="failed"] { background: #f28b8514; }
+.external-access-recovery-agent { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; }
+.external-access-recovery-agent input { flex: none; margin: 0; accent-color: var(--management-accent); }
+.external-access-recovery-agent input:disabled { cursor: default; }
+.external-access-recovery-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.external-access-recovery-flags { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+.external-access-recovery-flag { font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 4px; border: 1px solid var(--management-border); color: var(--management-muted); white-space: nowrap; }
+.external-access-recovery-flag.general { color: var(--management-accent); border-color: var(--management-accent); }
+.external-access-recovery-flag.feishu { color: #f1c56f; border-color: #4a3f22; }
+.external-access-recovery-result { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; font-size: 12px; color: var(--management-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.external-access-recovery-result .error { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--danger-text, #f28b85); }
+.external-access-recovery-result .spin { animation: spin 1.2s linear infinite; }
+.external-access-recovery-status { margin: 8px 0 0; font-size: 12px; color: var(--management-muted); }
+.external-access-recovery-dialog .decision-actions { margin-top: 12px; }
+:root[data-theme="light"] .external-access-recovery-row[data-result="restored"] { background: #327d6c12; }
+:root[data-theme="light"] .external-access-recovery-row[data-result="failed"] { background: #c0392b12; }
+:root[data-theme="light"] .external-access-recovery-flag.feishu { color: #8a6416; border-color: #e0cfa0; }
+@media (prefers-reduced-motion: reduce) { .external-access-recovery-result .spin { animation: none; } }
+
+.external-access-recovery-dialog::backdrop { background: #02060999; backdrop-filter: blur(3px); }
+.external-access-recovery-dialog { margin: auto; max-width: calc(100vw - 24px); color: var(--management-text); }
+.external-access-recovery-result:empty { display: none; }
+.external-access-recovery-row:has(.external-access-recovery-result:empty) { grid-template-columns: minmax(0, 1fr) auto; }
+@media (max-width: 540px) {
+  .external-access-recovery-dialog .external-access-recovery-row { grid-template-columns: minmax(0, 1fr) auto; padding: 8px; }
+  .external-access-recovery-flags { grid-row: 2; grid-column: 1 / -1; justify-content: start; }
+}
+
+.external-access-recovery-row:is([data-result="failed"], [data-result="unknown"]) { grid-template-columns: minmax(0, 1fr) auto; }
+.external-access-recovery-row:is([data-result="failed"], [data-result="unknown"]) .external-access-recovery-result,
+.external-access-recovery-result .error { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; justify-content: start; }

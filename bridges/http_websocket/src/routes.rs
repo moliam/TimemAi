@@ -34,6 +34,8 @@ pub struct BrowserRouteHandlers<S> {
     /// Optional external Agent surface. The product host decides whether it
     /// is enabled; the Bridge only owns paths, methods and body bounds.
     pub external_access: MethodRouter<S>,
+    /// Claim a startup offer or restore one selected binding.
+    pub external_access_recovery: MethodRouter<S>,
     /// Probe one Feishu bot App ID through the local lark-cli; changes nothing.
     pub external_access_probe: MethodRouter<S>,
     pub agent_status: MethodRouter<S>,
@@ -78,6 +80,12 @@ where
             handlers
                 .performance_trace
                 .layer(DefaultBodyLimit::max(max_performance_trace_bytes)),
+        )
+        .route(
+            "/api/external-access-recovery",
+            handlers
+                .external_access_recovery
+                .layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/external-access/:session_id",
@@ -150,6 +158,7 @@ mod tests {
             upgrade_restart: post(|| async { "upgrade_restart" }),
             external_access: get(|| async { "external_access" })
                 .put(|| async { "external_access" }),
+            external_access_recovery: post(|_: Bytes| async { "external_access_recovery" }),
             external_access_probe: post(|_: Bytes| async { "external_access_probe" }),
             agent_status: get(|| async { "agent_status" }),
             agent_submit: post(|_: Bytes| async { "agent_submit" }),
@@ -243,6 +252,7 @@ mod tests {
 
         // Upgrade control endpoints are POST-only besides the status probe.
         for (path, expected) in [
+            ("/api/external-access-recovery", "external_access_recovery"),
             ("/api/upgrade/check", "upgrade_check"),
             ("/api/upgrade/apply", "upgrade_apply"),
             ("/api/upgrade/restart", "upgrade_restart"),

@@ -4159,6 +4159,7 @@ fn build_router(state: AppState, port: u16) -> Router {
             external_access: get(external_access::get)
                 .put(external_access::put)
                 .post(external_access::export_connection),
+            external_access_recovery: post(external_access::recover),
             external_access_probe: post(external_access::feishu_probe),
             agent_status: get(agent_api::status),
             agent_submit: post(agent_api::submit),
@@ -8830,6 +8831,9 @@ fn spawn_background_session_restore(state: AppState) {
                 );
                 return;
             }
+        }
+        if restored_sessions > 0 {
+            external_access::prepare_recovery(&state);
         }
         state
             .session_restore_in_progress

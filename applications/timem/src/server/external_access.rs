@@ -60,18 +60,27 @@ impl Binding {
 #[derive(Default)]
 pub(super) struct Runtime {
     bindings: Mutex<HashMap<String, Binding>>,
+    recovery: Mutex<Option<Recovery>>,
     update: Arc<tokio::sync::Mutex<()>>,
     discovery: tokio::sync::Mutex<()>,
 }
 
 impl Runtime {
     pub(super) fn clear(&self) {
+        if let Ok(mut recovery) = self.recovery.lock() {
+            *recovery = None;
+        }
         if let Ok(mut bindings) = self.bindings.lock() {
             bindings.clear();
         }
     }
 
     pub(super) fn remove(&self, id: &str) {
+        if let Ok(mut recovery) = self.recovery.lock() {
+            if let Some(plan) = recovery.as_mut() {
+                plan.pending.remove(id);
+            }
+        }
         if let Ok(mut bindings) = self.bindings.lock() {
             bindings.remove(id);
         }
@@ -541,13 +550,13 @@ fn persist(
     Ok(old)
 }
 
-fn token() -> Result<String, &'static str> {
+fn token(prefix: &str) -> Result<String, &'static str> {
     use std::fmt::Write;
     let mut bytes = [0u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| "feishu_token_unavailable")?;
-    let mut token = TOKEN_PREFIX.to_string();
+    let mut token = prefix.to_string();
     for byte in bytes {
         write!(token, "{byte:02x}").expect("write to String");
     }
@@ -600,7 +609,7 @@ async fn activate(
     {
         return Err("feishu_app_in_use");
     }
-    let token = token()?;
+    let token = token(TOKEN_PREFIX)?;
     let gateway = feishu_process::start(&identity, port, id, &token).await?;
     let live_epoch = state
         .mem_epoch
@@ -611,7 +620,10 @@ async fn activate(
         .lock()
         .map_err(|_| "external_access_unavailable")?;
     let session = sessions.get_mut(id).ok_or("external_access_conflict")?;
-    if *live_epoch != epoch || session.external_access.feishu_profile.as_deref() != Some(profile) {
+    if *live_epoch != epoch
+        || session.external_access.feishu_profile.as_deref() != Some(profile)
+        || session.external_access.feishu_app_id.as_deref() != Some(app_id)
+    {
         return Err("external_access_conflict");
     }
     state
@@ -740,4 +752,168 @@ pub(super) async fn put(
         profiles,
         activation_error.or(discovery_error),
     )
+}
+
+// The initial restored MEM only. Refreshes, other tabs and later MEM switches
+// must not produce another prompt or authorize a different saved binding.
+struct Recovery {
+    overflow: bool,
+    pending: HashMap<String, ExternalAccessSettings>,
+    ticket: Option<String>,
+}
+
+pub(super) fn prepare_recovery(state: &AppState) {
+    let Ok(sessions) = state.sessions.lock() else {
+        return;
+    };
+    let mut overflow = false;
+    let mut pending = HashMap::new();
+    for (id, session) in sessions.iter() {
+        let settings = &session.external_access;
+        if settings.feishu_profile.is_none()
+            && !general_enabled(settings, state.agent_api.enabled())
+        {
+            continue;
+        }
+        if pending.len() >= 4096 {
+            overflow = true;
+            break;
+        }
+        pending.insert(id.clone(), settings.clone());
+    }
+    if let Ok(mut recovery) = state.external_access.recovery.lock() {
+        *recovery = Some(Recovery {
+            overflow,
+            pending,
+            ticket: None,
+        });
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum RecoveryRequest {
+    Claim {},
+    Start {
+        ticket: String,
+        mem_epoch: u64,
+        session_id: String,
+    },
+}
+
+fn claim_recovery(state: &AppState) -> Result<serde_json::Value, Failure> {
+    let epoch = state.mem_epoch.read().map_err(|_| UNAVAILABLE)?;
+    let sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
+    let mut recovery = state
+        .external_access
+        .recovery
+        .lock()
+        .map_err(|_| UNAVAILABLE)?;
+    let Some(plan) = recovery.as_mut().filter(|p| p.ticket.is_none()) else {
+        return Ok(json!({"items":[]}));
+    };
+    if plan.overflow {
+        *recovery = None;
+        return Ok(json!({"items":[], "overflow":true}));
+    }
+    let bindings = state
+        .external_access
+        .bindings
+        .lock()
+        .map_err(|_| UNAVAILABLE)?;
+    let mut items = Vec::new();
+    let ticket = token("recovery-").map_err(|_| UNAVAILABLE)?;
+    plan.pending.retain(|id, settings| {
+        let Some(session) = sessions.get(id).filter(|s| &s.external_access == settings) else {
+            return false;
+        };
+        let general = general_enabled(settings, state.agent_api.enabled());
+        let feishu = settings.feishu_profile.is_some()
+            && settings.feishu_app_id.is_some()
+            && !bindings.contains_key(id);
+        if feishu || general {
+            items.push(json!({
+                "session_id": id, "display_name": session.display_name,
+                "general": general, "feishu": feishu,
+            }));
+        }
+        feishu
+    });
+    drop(bindings);
+    drop(sessions);
+    items.sort_by(|a, b| a["display_name"].as_str().cmp(&b["display_name"].as_str()));
+    plan.ticket = Some(ticket.clone());
+    Ok(json!({"items":items,"ticket":ticket,"mem_epoch":*epoch,"limit":MAX_GATEWAYS}))
+}
+
+fn take_recovery(
+    state: &AppState,
+    id: &str,
+    epoch: u64,
+    ticket: &str,
+) -> Result<(String, String), Failure> {
+    let live = state.mem_epoch.read().map_err(|_| UNAVAILABLE)?;
+    if *live != epoch {
+        return Err(CONFLICT);
+    }
+    let sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
+    let session = sessions.get(id).ok_or(NOT_FOUND)?;
+    let mut recovery = state
+        .external_access
+        .recovery
+        .lock()
+        .map_err(|_| UNAVAILABLE)?;
+    let settings = recovery
+        .as_mut()
+        .filter(|p| p.ticket.as_deref() == Some(ticket))
+        .and_then(|p| p.pending.remove(id))
+        .ok_or(CONFLICT)?;
+    if session.external_access != settings {
+        return Err(CONFLICT);
+    }
+    settings
+        .feishu_profile
+        .zip(settings.feishu_app_id)
+        .ok_or(CONFLICT)
+}
+
+pub(super) async fn recover(
+    State((state, port)): State<(AppState, u16)>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<RecoveryRequest>,
+) -> Response {
+    if !headers.contains_key(axum::http::header::ORIGIN)
+        || !authorized(&state, &AuthQuery { token: None }, &headers, peer)
+    {
+        return error((StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    if state
+        .session_restore_in_progress
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return error(CONFLICT);
+    }
+    let RecoveryRequest::Start {
+        ticket,
+        mem_epoch,
+        session_id,
+    } = request
+    else {
+        return match claim_recovery(&state) {
+            Ok(body) => ([("cache-control", "no-store")], Json(body)).into_response(),
+            Err(e) => error(e),
+        };
+    };
+    let Ok(_update) = state.external_access.update.try_lock() else {
+        return error((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
+    };
+    let (profile, app_id) = match take_recovery(&state, &session_id, mem_epoch, &ticket) {
+        Ok(pair) => pair,
+        Err(e) => return error(e),
+    };
+    match activate(&state, &session_id, port, mem_epoch, &profile, &app_id).await {
+        Ok(()) => Json(json!({"feishu_running":true})).into_response(),
+        Err(reason) => error((StatusCode::SERVICE_UNAVAILABLE, reason)),
+    }
 }

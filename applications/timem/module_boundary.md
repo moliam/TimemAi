@@ -30,6 +30,7 @@ The product Web host is split by internal responsibility under `src/server/`:
   Host access policy, bounded submissions and waits, and narrow Session/Turn
   views. It reuses Host admission and Core execution. The private, bounded in-memory reply projection binds opaque keys to authorized source, MEM, Agent, primary Worker and Turn; it is not a durable ledger.
 - `external_access.rs` owns the authenticated, per-Agent settings projection and bounded managed Feishu bindings; `feishu_process.rs` verifies the selected bot identity and owns the local child process. The gateway supplies the verified bot and event location as request context, never as reply-routing authority. Neither owns Turn semantics or changes Host exposure. The sidebar gets only `accepts_external_input` (effective General API or running managed listener). Changes publish `session_external_input_changed`; the existing Host tick checks at most 16 gateway children for exits without polling profiles.
+- After startup restore, `external_access.rs` offers the first authorized Web client a one-time list (up to 4096 Agents). A same-origin POST revalidates the claim, MEM epoch and unchanged saved binding for each selected Agent before activation. No automatic listener startup or settings rewrite.
 - `src/mailbox.rs` owns the shared local spool format and atomic no-overwrite
   publication. Separate Web Hosts share it only under a common HOME and use
   separate MEMs. The owning Host serializes mailbox index updates and does not

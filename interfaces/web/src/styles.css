@@ -729,7 +729,7 @@ button:disabled { cursor: not-allowed; }
   .user-message-navigation { gap: 5px; }
   .user-message-navigation button { border-radius: 6px; }
 }
-@media (prefers-reduced-motion: reduce) { .chat-scroll { scroll-behavior: auto; }.live-turn-usage, .pulse, .connection.offline, .session-row.working, .session-row.accepts-external-input.working .session-external-icon, .session-working-icon, .load-history.loading svg, .send-button.sending svg, .stop-button.sending svg, .decision-actions .primary.sending svg, .inline-decision-pending, .completion-toolgen.sending svg, .turn-assistant-frame.working, .working-chip.toolgen-working svg, .turn-work-item, .toolrepo-header-button.count-pulse .toolrepo-header-count, .attach-button.uploading:disabled, .attach-button.uploading svg, .toolrepo-search-pending, .toolrepo-empty.searching svg, .upload-dot { animation: none; }.session-toggle-thumb { transition: none; }.user-message-navigation, .user-message-navigation button, .session-row .session { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .chat-scroll { scroll-behavior: auto; }.live-turn-usage, .pulse, .connection.offline, .session-row.working, .session-working-icon, .load-history.loading svg, .send-button.sending svg, .stop-button.sending svg, .decision-actions .primary.sending svg, .inline-decision-pending, .completion-toolgen.sending svg, .turn-assistant-frame.working, .working-chip.toolgen-working svg, .turn-work-item, .toolrepo-header-button.count-pulse .toolrepo-header-count, .attach-button.uploading:disabled, .attach-button.uploading svg, .toolrepo-search-pending, .toolrepo-empty.searching svg, .upload-dot { animation: none; }.session-toggle-thumb { transition: none; }.user-message-navigation, .user-message-navigation button, .session-row .session { transition: none; } }
 @media (width < 1051px) { .app-shell, .app-shell:has(.toolrepo-side-panel) { grid-template-columns: 214px minmax(0, 1fr); }.side-panel-backdrop { display: block; position: fixed; z-index: 3; inset: 0; width: 100%; border: 0; background: #02060973; }.toolrepo-side-panel { position: fixed; z-index: 4; right: 0; top: 0; bottom: 0; width: min(360px, 88vw); } }
 @media (max-width: 720px) { .app-shell, .app-shell:has(.toolrepo-side-panel) { grid-template-columns: 1fr; } }
 @media (max-width: 720px) { .live-turn-usage { padding-left: 10px; } }
@@ -4674,8 +4674,10 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 }
 /* A working external-input Agent keeps its globe mark and breathes through a
    slow colour cycle instead of the amber working dot every other Agent shows. */
-.session-row.accepts-external-input.working .session-external-icon {
-  animation: external-mark-breathe 2.4s ease-in-out infinite;
+@media (prefers-reduced-motion: no-preference) {
+  .session-row.accepts-external-input.working .session-external-icon {
+    animation: external-mark-breathe 2.4s ease-in-out infinite;
+  }
 }
 @keyframes external-mark-breathe {
   0%, 100% { color: var(--external-ink); }

@@ -108,13 +108,13 @@ const run = async (args, base = localBase, token) => {
 };
 const endpoint = (id) => ({ id, name: id, model: "agent-api-smoke", api_protocol: "openai-compatible", response_protocol: "xml", base_url: `http://127.0.0.1:${model.address().port}/v1`, api_key: "dummy", max_llm_input_tokens: 100000, max_llm_output_tokens: 2000, stream: true });
 
-async function startHost({ publicMode = false, enabled = true, sessionCount = 1, managed = false, advertisedHost = publicHost } = {}) {
-  const mem = await mkdtemp(join(tmpdir(), "timem-agent-api-"));
+async function startHost({ reuseMem, publicMode = false, enabled = true, sessionCount = 1, managed = false, advertisedHost = publicHost } = {}) {
+  const mem = reuseMem ?? await mkdtemp(join(tmpdir(), "timem-agent-api-"));
   const args = ["--no-open", "--space", mem, "--port", String(PORT)];
   if (enabled) args.push("--agent-api");
   if (publicMode) args.push("--public", "--public-host", advertisedHost);
   const managedReplies = join(mem, "managed-replies.ndjson");
-  if (managed) {
+  if (managed && !reuseMem) {
     mkdirSync(join(mem, "bin"));
     writeFileSync(join(mem, "bin", "lark-cli"), readFileSync(larkMock), { mode: 0o700 });
   }
@@ -131,12 +131,12 @@ async function startHost({ publicMode = false, enabled = true, sessionCount = 1,
   const waitFor = async (check, what, ms = 30000) => { const end = Date.now() + ms; let last; while (Date.now() < end) { try { const v = await check(); if (v) return v; } catch (e) { last = e; } await sleep(100); } throw new Error(`timeout: ${what}\n${redact(logs).split("\n").filter((l) => !/resource_caps|config_error|scope_isolation/.test(l)).slice(-8).join("\n")}\n${last ?? ""}`); };
   const closed = new Promise((resolve) => host.once("close", resolve));
   host.on("error", (error) => { logs += String(error); });
-  const stop = async () => {
+  const stop = async (keepMem = false) => {
     ws?.close();
     host.kill("SIGTERM");
     const killer = setTimeout(() => host.kill("SIGKILL"), 5000);
     try { await closed; } finally { clearTimeout(killer); }
-    await rm(mem, { recursive: true, force: true });
+    if (!keepMem) await rm(mem, { recursive: true, force: true });
   };
   let ws;
   try {
@@ -515,6 +515,41 @@ try {
       assert(inputEvents(a).at(-1)?.accepts_external_input === false && !(await settings(a)).body.feishu_running, "explicit disable does not resurrect listener");
       summary.externalAccess = ["sidebar-events", "listener-auto-restart", "disable-cancels-restart", "default-off", "general-per-Agent", "cross-origin", "stale-conflict", "app-id-resolution", "Feishu-only", "duplicate-app-refused", "owner-only", "no-shared-output", "readback", "disable"];
     } finally { await stop(); }
+  }
+  // A fresh Host must not start saved listeners until a Web client opts in.
+  {
+    let host = await startHost({ enabled: false, managed: true, sessionCount: 2 });
+    const [a, b] = host.sessionIds;
+    const claim = (body = {}, origin = localBase) => fetch(`${localBase}/api/external-access-recovery`, {
+      method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(25000),
+    });
+    const settings = id => `${localBase}/api/external-access/${id}`;
+    try {
+      for (const id of [a, b]) {
+        const previous = await (await fetch(settings(id))).json();
+        const saved = await fetch(settings(id), { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({
+          mem_epoch: previous.mem_epoch, previous: { general_enabled: null, feishu_profile: null },
+          general_enabled: id === b, feishu_profile: id === a ? "smoke-profile" : null,
+        }) });
+        assert(saved.ok, "persist startup fixture");
+      }
+      await host.stop(true);
+      host = await startHost({ reuseMem: host.mem, enabled: false, managed: true, sessionCount: 0 });
+      assert((await claim({}, "https://other.test")).status === 401, "cross-origin cannot consume prompt");
+      const offers = await Promise.all([claim(), claim()].map(async r => (await r).json()));
+      const { items, ticket, mem_epoch } = offers.find(o => o.items.length);
+      assert(offers.filter(o => !o.items.length).length === 1 && items.length === 2, "only one browser receives recovery");
+      assert(items.some(i => i.session_id === a && i.feishu && !i.general) && items.some(i => i.session_id === b && i.general && !i.feishu), "distinguish saved listener and live API");
+      assert(!(await (await fetch(settings(a))).json()).feishu_running, "claim does not connect");
+      const start = { session_id: a, ticket, mem_epoch };
+      for (const invalid of [{ ticket: "invalid" }, { mem_epoch: mem_epoch + 1 }, { session_id: b }]) {
+        assert((await claim({ ...start, ...invalid })).status === 409, "only listed, current Feishu bindings can start");
+      }
+      assert((await (await claim(start)).json()).feishu_running, "selected gateway starts");
+      assert((await claim(start)).status === 409, "replay rejected");
+      assert((await (await fetch(settings(a))).json()).feishu_running, "Host reports listener");
+      summary.startupRecovery = "passed";
+    } finally { await host.stop(); }
   }
   console.log("agent-api smoke ok:", JSON.stringify(summary));
 } finally {

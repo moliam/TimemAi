@@ -159,6 +159,7 @@ import {
   MemSwitchCandidate,
   MemSwitchConfirmDialog,
 } from "./mem_switch_confirm_dialog";
+import ExternalAccessRecoveryDialog from "./external_access_recovery_dialog";
 import { loadToolGenEnabled, saveToolGenEnabled } from "./beta_features";
 import {
   Activity,
@@ -987,6 +988,7 @@ function TimemApp() {
   const [pendingMemSwitch, setPendingMemSwitch] = useState(false);
   const [memSwitchCandidate, setMemSwitchCandidate] =
     useState<MemSwitchCandidate | null>(null);
+
   const [pendingMemRetention, setPendingMemRetention] = useState(false);
   const [pendingMemConversationCapacity, setPendingMemConversationCapacity] =
     useState(false);
@@ -6888,6 +6890,10 @@ function TimemApp() {
               }
             }}
           />
+        )}
+
+        {runtimeReady && server?.supports_external_access && !server.restoring && (
+          <ExternalAccessRecoveryDialog key={server.mem.space_dir} />
         )}
         {deleteEndpointCandidates.length > 0 && (
           <ModelEndpointDeleteDialog
