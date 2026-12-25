@@ -90,7 +90,9 @@ checks. If a dimension is not applicable, record that residual decision in
   and prove a child finishing cannot mark a still-running primary worker ready.
 - Web frontend: Vitest protects session-aware reducers and behavior-level rendering decisions;
   Vite production build is regenerated in CI and must match the tracked bundle.
-  Linux CI runs real Chrome against that built bundle, and release review also includes broader browser smoke for scrolling, composer
+  Linux and macOS CI run real Chrome against that built bundle. Browser launchers
+  respect `CHROME_BIN` and recognize the standard Chrome App bundle on macOS.
+  Release review also includes broader browser smoke for scrolling, composer
   docking, session creation/rename, persistent theme/font/text-size choices,
   GFM tables/task lists, syntax-highlighted copyable code blocks, responsive
   overflow, working-turn input, and concurrent activity. Turn-flow
