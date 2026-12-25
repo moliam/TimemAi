@@ -25,11 +25,11 @@ const roles = [
 ];
 const answer = `# Timem 是什么？
 
-Timem 是一个 **local-first AI agent**：它把对话、记忆、工具与工作现场保存在本地 MEM 中，并通过 Web 与 Shell 提供一致的执行体验。
+Timem 的定位是 **Interoperable, Collaborative, and Highly Efficient AI Agents**。Web 和 Shell 共用同一个运行时，对话、记忆、工具与工作现场保存在本地 MEM 中。
 
 ## 一、核心定位
 
-### 1. 本地优先
+### 1. 本地数据与工作现场
 
 数据默认保存在本地 MEM。Session、历史、模型配置和工具状态都由用户掌控，工作现场可以持续积累而不依赖浏览器页面。
 
@@ -245,8 +245,13 @@ try {
   };
   await call("Runtime.enable"); await call("Page.enable");
   await call("Emulation.setDeviceMetricsOverride", {
-    width: 1680, height: 1000, deviceScaleFactor: 2, mobile: false,
+    width: 1840, height: 1000, deviceScaleFactor: 2, mobile: false,
   });
+  await until(() => evaluate(`!!document.querySelector("#worker-role-panel")`), "Demo role panel missing");
+  await evaluate(`document.querySelector("#worker-role-panel .worker-role-restore")?.click()`);
+  const groupToggle = '#worker-role-panel .worker-role-group-toggle[aria-controls="worker-role-group-list-role-group-product"]';
+  await until(() => evaluate(`!!document.querySelector(${JSON.stringify(groupToggle)})`), "Demo role group missing");
+  await evaluate(`document.querySelector(${JSON.stringify(groupToggle + '[aria-expanded="false"]')})?.click()`);
   await until(() => evaluate(`document.querySelectorAll('.session').length >= 4 && document.querySelectorAll('.worker-role-item').length >= 3 && Boolean(document.querySelector('.turn-final-delivery')) && Boolean(document.querySelector('.final-answer-outline'))`), "Demo content did not render");
   await evaluate(`(async () => {
     await document.fonts.ready;
@@ -283,7 +288,7 @@ try {
     const secondarySections = [...document.querySelectorAll('.final-answer-outline-card nav > button.level-3')];
     const expectedPrimary = ['核心定位', '工作如何组织', '可靠执行', '长期价值'];
     const expectedSecondary = [
-      '本地优先', '持续工作的智能体', 'Session、Context 与 Turn', '多角色协作',
+      '本地数据与工作现场', '持续工作的智能体', 'Session、Context 与 Turn', '多角色协作',
       '统一 Core，多种界面', '工具与验证闭环', '适合哪些工作', '从一个问题开始',
     ];
     if (primarySections.length !== expectedPrimary.length || expectedPrimary.some((title, index) => !primarySections[index]?.textContent?.includes(title))) {
@@ -323,8 +328,8 @@ try {
     if (document.documentElement.scrollWidth > document.documentElement.clientWidth) {
       throw new Error('demo page has horizontal overflow');
     }
-    const contextLabel = document.querySelector('.header-context')?.getAttribute('aria-label') ?? '';
-    if (!contextLabel.includes('Context usage 30%') || !contextLabel.includes('cache: 95.0%')) {
+    const contextLabel = document.querySelector('.header-model-control')?.getAttribute('aria-label') ?? '';
+    if (!contextLabel.includes('Context usage 30%') || !contextLabel.includes('60K/200K input tokens')) {
       throw new Error('unexpected demo context label: ' + contextLabel);
     }
     const stableStyle = document.createElement('style');

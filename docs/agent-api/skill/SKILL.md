@@ -5,8 +5,8 @@ description: Converse with a running Timem Session through its HTTP API (`timem 
 
 # Timem Agent API Skill
 
-Timem is a local-first Agent host. Each Session is an independent agent with its
-own context, tools and memory. This Skill talks to one Session over HTTP.
+Timem hosts independent Agents, each with its own context, tools, and memory.
+This Skill talks to one Session over HTTP.
 
 ## What you need
 

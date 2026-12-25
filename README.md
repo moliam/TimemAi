@@ -1,8 +1,13 @@
 # TimemAi
 
-TimemAi is a local-first AI agent delivered as one `timem` executable. It keeps
-Sessions, model configuration, memory, tools, and work history in a local MEM
-workspace while offering two interfaces:
+## Architecture
+
+[![TimemAi architecture: deployment on the left, software stack on the right](docs/assets/timem-architecture.svg)](docs/assets/timem-architecture.svg)
+
+**Interoperable, Collaborative, and Highly Efficient AI Agents**
+
+TimemAi ships as one `timem` executable with two interfaces. Sessions, model
+configuration, memory, tools, and work history are stored in a local MEM workspace:
 
 - **Web (default):** `timem` starts the browser UI.
 - **Shell:** `timem --shell` starts the terminal UI.
@@ -163,15 +168,7 @@ Configuration precedence and provider examples are documented in
 - Bounded retention, audit storage, diagnostics, and command/event queues.
 - A terminal interface for keyboard-oriented workflows and automation.
 
-## Architecture
-
-### Deployment architecture
-
-![TimemAi deployment architecture: clients, Host, and Agent access](docs/assets/timem-deployment.svg)
-
-### Software stack
-
-![TimemAi software stack: interfaces, Bridges, Core, and model endpoints](docs/assets/timem-software-stack.svg)
+## Architecture details
 
 Timem follows one dependency direction:
 
