@@ -253,8 +253,17 @@ fn check_no_consumer(status: &Value, app_id: &str) -> Result<(), &'static str> {
                 Some(_) => return Err("feishu_consumer_conflict"),
                 None => return Err("feishu_cli_incompatible"),
             },
-            // Lark CLI omits the count when no daemon is running for this app.
-            None if app["status"] == "not_running" && app["running"] == false => (),
+            // `active_consumers` is `omitempty` in Lark CLI: the key is absent
+            // both when no daemon runs for this app and when a daemon runs
+            // with no consumer attached. The latter is the normal state for
+            // up to 30 s after a Host exits (`Bus shutting down (idle 30s)`),
+            // and `event consume` reuses such a bus (`start_or_reuse_local_bus`),
+            // so a running daemon without consumers is not a conflict either.
+            None if app["running"] == true
+                || (app["status"] == "not_running" && app["running"] == false) =>
+            {
+                continue;
+            }
             None => return Err("feishu_cli_incompatible"),
         }
     }

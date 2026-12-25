@@ -1640,6 +1640,15 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 测试看护：`session_navigation.test.ts`（空团队末尾块；孤儿会话断言随之更新）；`session_groups_ui.test.ts` 重写为单视图断言（无 `byTime`/切换、预览 3、裸数字、分裂按钮、首个 Agent 引导只走 Host 列表、导航拖拽不再发 `session_groups_reorder`/不再有 `group:` 分支）；`team-mail-acceptance.mjs` 迁移：无切换按钮、团队块与裸计数、无团队行的 hover 提示、分裂按钮 → 新建团队表单 → Host 确认 → 引导 → 对话框预选新团队、跨队拖拽、同队内拖拽不发命令、空团队末尾且仍可新建、标题拖拽不发命令、「移出团队」走行菜单。
 - 验证：`tsc --noEmit`、`pnpm test`（1299）、`pnpm build`、`team-mail-acceptance.mjs`（dark/light 全 PASS）、`session-insights-acceptance.mjs` PASS、`stream-preview-product.mjs` PASS（内嵌 dist，已重编 Host）、`web_ui_matrix_check.py` ok、`git diff --check`。
 
+## 2026-12-25 重启后恢复飞书监听报 `feishu_cli_incompatible`：空闲 bus 无消费者是合法状态
+
+- 现象：Host 重启后，首个 Web 客户端弹出的「恢复接受外部连接」对话框对飞书行提示「失败：feishu_cli_incompatible」；稍后手动「保存并重连」又正常。
+- 根因（lark-cli `~/.lark-cli/events/<app>/bus.log` 还原时间线）：Host 退出后其 gateway 消费者断开，但 lark-cli event bus **空闲 30 秒后才退出**（`Consumer disconnected (remaining=0)` → `Bus shutting down (idle 30s)`）。这 30 秒内 `event status --current` 报 `running: true` 且**没有 `active_consumers` 字段**（lark-cli 该字段是 `omitempty`，0 即省略）。Host 的 `check_no_consumer` 只接受「`not_running` + `running:false` 无计数」与「显式 0」，把「运行中但无计数」判为未知 → `feishu_cli_incompatible`。而 lark-cli 的 `event consume` 本身是 `start_or_reuse_local_bus`，复用该 bus 正是预期路径。
+- 修法：`check_no_consumer` 对 `active_consumers` 缺失的情况，`running == true` 也视为无冲突（冷 bus 分支不变）；`null`、既非 running 也非 not_running 仍 fail closed。
+- 测试：`consumer_gate_accepts_cold_bus_but_rejects_conflict_and_unknown_state` 改为：`running:true` 带.pid 无计数 → Ok；新增 `active_consumers:null` 的运行中 bus → `incompatible`、`status:"starting"` → `incompatible`。
+- 文档：`docs/agent-api.md` 监听启动语义补「`running: true` 无计数也正常（空闲 30 秒窗口、`event consume` 复用）」。
+- 验证：`cargo test -p timem --lib feishu_process` 4/4、rustfmt（仅改动文件）、diff-check。Host 侧无恢复请求日志（audit 只记模型请求）；lark-cli bus.log 是本类问题的权威证据。
+
 ## 2026-12-25 接入点预设 id 与模型不一致：保存/读取时清洗，Web 查目录与 Core 同源
 
 - 现象排查：「运行中 chip 显示 high、结束后显示 medium」——用真实数据核实为设计行为（接入点保存 `reasoning_effort: medium`，运行中是 `reason_effort` 自动调档后的实际请求档，chip 以琥珀临时态标识；三个 Agent 对同一接入点各自覆盖 high/xhigh/medium）。

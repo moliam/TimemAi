@@ -134,13 +134,34 @@ fn consumer_gate_accepts_cold_bus_but_rejects_conflict_and_unknown_state() {
             json!({"running":true, "active_consumers":1}),
             Err("feishu_consumer_conflict"),
         ),
-        (json!({"running":true}), Err("feishu_cli_incompatible")),
+        // `active_consumers` is omitempty: a daemon that is still up without
+        // consumers (idle up to 30 s after the previous Host exited) reports
+        // `running: true` and no count; `event consume` reuses that bus.
+        (
+            json!({"status":"running", "running":true, "pid":42, "uptime_sec":7}),
+            Ok(()),
+        ),
         (
             json!({"status":"orphan", "running":false}),
             Err("feishu_cli_incompatible"),
         ),
         (
             json!({"status":"not_running", "running":false, "active_consumers":null}),
+            Err("feishu_cli_incompatible"),
+        ),
+        // A running daemon whose count is `null` (not omitted) is still unknown.
+        (
+            json!({"status":"running", "running":true, "active_consumers":null}),
+            Err("feishu_cli_incompatible"),
+        ),
+        // Neither running nor an explicit cold bus: still unknown.
+        (
+            json!({"status":"starting", "running":false}),
+            Err("feishu_cli_incompatible"),
+        ),
+        // `not_running` without an explicit `running: false` is not a cold bus.
+        (
+            json!({"status":"not_running"}),
             Err("feishu_cli_incompatible"),
         ),
     ] {
