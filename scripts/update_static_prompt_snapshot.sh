@@ -32,6 +32,13 @@ validate_one() {
     "**Description**"
     "**Options**"
   )
+  # Keep unattended-task guidance in the Guide, not just the tool catalog.
+  if ! awk '/^## Guide$/ { guide=1; next } /^## / { guide=0 }
+    guide && /unattended/ && /mailbox/ && /timer/ { found=1 }
+    END { exit !found }' "$out"; then
+    echo "missing unattended-task guidance in $protocol" >&2
+    return 1
+  fi
   local forbidden=(
     '#### `draw`'
     '#### `publish`'
