@@ -830,7 +830,8 @@ export const zh = {
 
     useTemplate: "使用模板",
     noTemplate: "无",
-    templateHint: "模板仅填充建议值，保留你已修改的字段；移除模板不会清空配置。",
+    nativeCompactionScope: "跟随此模型，全体 Agent",
+    useTemplateHint: "按目录中的模型预填接入点；切换模板会更新模型、地址和供应商，用户已改过的字段保留。",    templateHint: "模板仅填充建议值，保留你已修改的字段；移除模板不会清空配置。",
     provider: "模型厂商",
     genericProvider: "通用 / 未声明",
     zhipu: "智谱",
@@ -912,7 +913,7 @@ export const zh = {
     functionCallingHint: "启用原生函数调用。未知的自定义或修改后接入点会在使用前探测。",
     nativeCompactionLabel: "原生压缩",
     nativeCompactionHint:
-      "优先使用提供商的原生 compaction 压缩上下文，不可用时自动回退到模型压缩。接入点保存后会探测该能力，仅探测支持时显示此选项。",
+      "跟随此模型：优先使用提供商的原生 compaction 压缩上下文，不可用时自动回退到模型压缩。这是接入点（模型）级设置，对所有选用该接入点的 Agent 生效，不是单个 Agent 的设置。接入点保存后会探测该能力，仅探测支持时显示此选项。",
     functionCallingResponsesHint: "Responses 是 Agent 原生协议，始终启用函数调用。",
     maxOutput: "最大输出",
     redirectLabel: "允许跨 Origin / 跨协议重定向",

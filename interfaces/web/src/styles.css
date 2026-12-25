@@ -6572,9 +6572,14 @@ body.workspace-modal-open .app-shell { user-select: none; }
 .endpoint-source-options button:hover { border-color: #a899d5; background: #352d4d; }
 .endpoint-source-options button[aria-pressed="true"] { border-color: #b6a0f0; background: #49376b; color: #fff; box-shadow: 0 0 0 1px #b6a0f033; }
 .endpoint-source-options button:focus-visible { outline: 2px solid #b6a0f0; outline-offset: 3px; }
-.endpoint-catalog-picker { display: grid; grid-template-columns: max-content minmax(0, 280px); align-items: center; gap: 5px 10px; padding: 0; margin-top: 10px; border: 0; color: #b6c9d1; font-size: 12px; }
+.endpoint-catalog-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 0; margin-top: 10px; border: 0; color: #b6c9d1; font-size: 12px; }
+.endpoint-catalog-picker-field { display: grid; grid-template-columns: max-content minmax(0, 280px); align-items: center; gap: 5px 10px; }
 .endpoint-catalog-picker select { width: 100%; min-width: 0; min-height: 32px; padding: 5px 8px; border: 1px solid #405c69; border-radius: 8px; background: #0b1820; color: #e4eff2; }
-.endpoint-catalog-picker small { grid-column: 1 / -1; font-weight: 400; line-height: 1.4; color: #94a9b4; }
+.endpoint-catalog-picker small { font-weight: 400; line-height: 1.4; color: #94a9b4; }
+/* Native compaction follows the model: it sits beside the template picker, not among the per-request toggles. */
+.endpoint-catalog-picker .endpoint-model-follow { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 8px; border: 1px solid #2a4451; border-radius: 8px; white-space: nowrap; cursor: pointer; }
+.endpoint-catalog-picker .endpoint-model-follow input { width: 13px; height: 13px; margin: 0; padding: 0; accent-color: var(--selection-accent); }
+.endpoint-catalog-picker .endpoint-model-follow small { font-size: 11px; }
 .endpoint-section-title { margin: 14px 0 4px; padding-bottom: 9px; border-bottom: 1px solid #344d5955; color: #c9dce4; font-size: 12px; letter-spacing: .03em; }
 .endpoint-editor-grid { column-gap: 18px; row-gap: 14px; }
 .endpoint-editor-grid input:not([type="checkbox"]), .endpoint-editor-grid select { min-height: 36px; border-radius: 7px; }
@@ -6601,7 +6606,7 @@ body.workspace-modal-open .app-shell { user-select: none; }
 :root[data-theme="light"] .endpoint-catalog-picker small { color: #637d89; }
 :root[data-theme="light"] .endpoint-catalog-picker,
 :root[data-theme="light"] .endpoint-advanced { border-color: #cedce1; color: #425e6b; }
-:root[data-theme="light"] .endpoint-catalog-picker select { background: white; color: #263f4c; border-color: #c0d1d9; }
+:root[data-theme="light"] .endpoint-catalog-picker select, :root[data-theme="light"] .endpoint-model-follow { background: white; color: #263f4c; border-color: #c0d1d9; }
 :root[data-theme="light"] .endpoint-section-title { color: #345260; }
 :root[data-theme="light"] .endpoint-base-reset button { color: #267a64; }
 :root[data-theme="light"] .endpoint-editor-grid .endpoint-constraint-note { color: #876223; }

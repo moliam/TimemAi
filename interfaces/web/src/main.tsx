@@ -22121,13 +22121,28 @@ function ModelEndpointEditor({
           </div>
         </div>
       </div>
-      <label className="endpoint-catalog-picker">
-        <span>{t("endpoints.useTemplate")}</span>
-        <select aria-label={t("endpoints.useTemplate")} value={draft.catalog_id ?? ""} onChange={(e) => selectModel(e.target.value)}>
-          <option value="">{t("endpoints.noTemplate")}</option>
-          {catalog.map((m) => <option key={m.id} value={m.id}>{providerLabels[m.provider] ?? m.provider}: {m.label}</option>)}
-        </select>
-      </label>
+      <div className="endpoint-catalog-picker">
+        <label className="endpoint-catalog-picker-field" title={t("endpoints.useTemplateHint")}>
+          <span>{t("endpoints.useTemplate")}</span>
+          <select aria-label={t("endpoints.useTemplate")} value={draft.catalog_id ?? ""} onChange={(e) => selectModel(e.target.value)}>
+            <option value="">{t("endpoints.noTemplate")}</option>
+            {catalog.map((m) => <option key={m.id} value={m.id}>{providerLabels[m.provider] ?? m.provider}: {m.label}</option>)}
+          </select>
+        </label>
+        {nativeCompactionSupported(endpoint) && <label
+          className="endpoint-stream-toggle endpoint-model-follow"
+          title={t("endpoints.nativeCompactionHint")}
+        >
+          <input
+            type="checkbox"
+            checked={draft.native_compaction !== false}
+            aria-label={t("endpoints.nativeCompactionLabel")}
+            onChange={(event) => edit({ native_compaction: event.target.checked })}
+          />
+          <span>{t("endpoints.nativeCompactionLabel")}</span>
+          <small>{t("endpoints.nativeCompactionScope")}</small>
+        </label>}
+      </div>
       <div className="endpoint-editor-grid">
         <h4 className="wide endpoint-section-title">{t("endpoints.connectionSection")}</h4>
         <label>
@@ -22253,17 +22268,6 @@ function ModelEndpointEditor({
               onChange={(event) => edit({ function_calling: event.target.checked })}
             />
             <span>{t("endpoints.functionCallingLabel")}</span>
-          </label>}
-          {nativeCompactionSupported(endpoint) && <label
-            className="endpoint-stream-toggle"
-            title={t("endpoints.nativeCompactionHint")}
-          >
-            <input
-              type="checkbox"
-              checked={draft.native_compaction !== false}
-              onChange={(event) => edit({ native_compaction: event.target.checked })}
-            />
-            <span>{t("endpoints.nativeCompactionLabel")}</span>
           </label>}
         </div>
         <label>

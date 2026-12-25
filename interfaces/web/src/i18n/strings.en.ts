@@ -833,7 +833,8 @@ export const en: Strings = {
 
     useTemplate: "Use template",
     noTemplate: "None",
-    templateHint: "Templates suggest values without replacing your edits. Removing a template keeps the configuration.",
+    nativeCompactionScope: "Follows this model, all Agents",
+    useTemplateHint: "Prefills the endpoint from a catalog model; switching updates model, base URL and provider while keeping fields you edited.",    templateHint: "Templates suggest values without replacing your edits. Removing a template keeps the configuration.",
     provider: "Model provider",
     genericProvider: "Generic / unspecified",
     zhipu: "Zhipu",
@@ -915,7 +916,7 @@ export const en: Strings = {
     functionCallingHint: "Enable native function calls. Unknown custom or modified endpoints are probed before use.",
     nativeCompactionLabel: "Native compaction",
     nativeCompactionHint:
-      "Prefer the provider's native compaction when compressing context; falls back to model-driven compression when unavailable. The endpoint is probed when saved; this option only appears once the probe confirmed support.",
+      "Follows this model: prefer the provider's native compaction when compressing context; falls back to model-driven compression when unavailable. This is an endpoint (model) level setting that applies to every Agent using this endpoint, not to a single Agent. The endpoint is probed when saved; this option only appears once the probe confirmed support.",
     functionCallingResponsesHint: "Responses is agent-native and always uses function calling.",
     maxOutput: "Max output",
     redirectLabel: "Allow cross-origin / cross-protocol redirects",

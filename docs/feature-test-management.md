@@ -1640,6 +1640,15 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 测试看护：`session_navigation.test.ts`（空团队末尾块；孤儿会话断言随之更新）；`session_groups_ui.test.ts` 重写为单视图断言（无 `byTime`/切换、预览 3、裸数字、分裂按钮、首个 Agent 引导只走 Host 列表、导航拖拽不再发 `session_groups_reorder`/不再有 `group:` 分支）；`team-mail-acceptance.mjs` 迁移：无切换按钮、团队块与裸计数、无团队行的 hover 提示、分裂按钮 → 新建团队表单 → Host 确认 → 引导 → 对话框预选新团队、跨队拖拽、同队内拖拽不发命令、空团队末尾且仍可新建、标题拖拽不发命令、「移出团队」走行菜单。
 - 验证：`tsc --noEmit`、`pnpm test`（1299）、`pnpm build`、`team-mail-acceptance.mjs`（dark/light 全 PASS）、`session-insights-acceptance.mjs` PASS、`stream-preview-product.mjs` PASS（内嵌 dist，已重编 Host）、`web_ui_matrix_check.py` ok、`git diff --check`。
 
+## 2026-12-25 接入点编辑器：「原生压缩」开关移到模板行并标明作用域
+
+- 诉求：用户在一个 Agent 里关闭原生压缩后发现对所有 Agent 生效，而开关放在「请求方式」区（与流式、函数调用这些按请求的开关并列），让人误以为是 per-Agent 设置。
+- 事实：`native_compaction` 是 `ModelEndpointConfig` 字段（MEM 根 `model_endpoints.json`），Core `native_compaction_enabled` 只读接入点配置，`ui_contract`/Bridge 无 Session 级覆盖——它本来就是接入点级、对选用该接入点的全体 Agent 生效。
+- Web：开关从 `.endpoint-api-protocol` 区移到 `.endpoint-catalog-picker`（模板选择行，`div` 包 `label.endpoint-catalog-picker-field` + `label.endpoint-model-follow`，flex-wrap），紧贴模板下拉以表达「跟着模型走」；标签下加小字「跟随此模型，全体 Agent」；`nativeCompactionHint` 改为以「跟随此模型」开头并说明作用域；新增 `useTemplateHint` 挂在模板字段上。首页标题栏模型弹层的同名开关不动（它作用于当前接入点，另有上下文）。
+- 样式：`.endpoint-model-follow` 32px 高、8px 圆角、12px 标签 / 11px 小字，与同一行的 select 等高；浅色主题同 `endpoint-catalog-picker select` 规则。
+- 验证（隔离 Host + 真实 Chrome，含 `supported: true` 的夹具接入点）：深/浅 × 1280/390 四组合——1280 下开关与模板下拉同行等高、picker 高 32px；390 下换行到下一行、picker 高 72px（既有 `compactPicker(80)` 上限内）、无横向溢出。tsc 0、vitest 1336。`catalog-endpoint-e2e.mjs` 的「Kimi Code endpoint saved」在未改动基线上同样超时（既有问题，与本改动无关）。
+- 教训：`git stash` 默认不含 untracked，`stash` + `checkout -- dist` 会丢掉新构建的 dist 资产而留下指向幽灵文件的 `index.html`；共享主树上不要 stash，改用干净 worktree 构建提交用 dist。
+
 ## 2026-12-25 重启后恢复飞书监听报 `feishu_cli_incompatible`：空闲 bus 无消费者是合法状态
 
 - 现象：Host 重启后，首个 Web 客户端弹出的「恢复接受外部连接」对话框对飞书行提示「失败：feishu_cli_incompatible」；稍后手动「保存并重连」又正常。
