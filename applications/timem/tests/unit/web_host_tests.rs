@@ -3594,10 +3594,10 @@ fn parses_basic_web_launch_options() {
     let advertised = WebLaunchOptions::parse(&[
         "--public".to_string(),
         "--public-host".to_string(),
-        "10.125.112.83".to_string(),
+        "192.0.2.10".to_string(),
     ])
     .unwrap();
-    assert_eq!(advertised.public_host.as_deref(), Some("10.125.112.83"));
+    assert_eq!(advertised.public_host.as_deref(), Some("192.0.2.10"));
 
     let debug = WebLaunchOptions::parse(&["--debug".to_string(), "--no-open".to_string()]).unwrap();
     assert!(debug.debug);
@@ -3656,8 +3656,8 @@ fn preflight_rejects_usage_errors_before_memory_side_effects() {
 #[test]
 fn public_url_uses_explicit_host_without_placeholder() {
     assert_eq!(
-        public_access_url(Some("10.125.112.83"), 14983, "token"),
-        Some("http://10.125.112.83:14983/?token=token".to_string())
+        public_access_url(Some("192.0.2.10"), 14983, "token"),
+        Some("http://192.0.2.10:14983/?token=token".to_string())
     );
     assert_eq!(
         public_access_url(Some("2001:db8::10"), 14983, "token"),

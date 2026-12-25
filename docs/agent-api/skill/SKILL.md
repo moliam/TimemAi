@@ -39,7 +39,7 @@ Exit code 0 on success, 2 on `session_busy` (ask again later), 3 on other API er
 ## Example
 
 ```bash
-export TIMEM_BASE=http://10.0.0.5:13764 TIMEM_TOKEN=<public token>
+export TIMEM_BASE=http://192.0.2.10:13764 TIMEM_TOKEN=<public token>
 rid=$(python3 timem_agent_api.py ask 6f3a "Which test is failing in core/agent?" | jq -r .request_id)
 python3 timem_agent_api.py wait 6f3a "$rid" --timeout 180
 ```
