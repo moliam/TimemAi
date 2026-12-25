@@ -33,7 +33,7 @@ pub(crate) const MANUAL_CONTEXT_COMPRESS_TRAILER: &str = concat!(
 );
 /// One Guide bullet. It is rendered only while the `reason_effort` tool is
 /// actually offered, and the tool's own description carries the usage detail.
-pub(crate) const REASON_EFFORT_GUIDANCE: &str = "You are passed a super-parameter that out of your prompt ctx controlling reasoning effort. You can 'boost' it when avoidable failures keep occurring, or the task itself is hard; or 'decrease' when progress goes very smoothly and efficiently, achieving best cost-time efficiency. Refer to the tool for usage.";
+pub(crate) const REASON_EFFORT_GUIDANCE: &str = "You are passed a super-parameter that out of your prompt ctx controlling reasoning effort. You can 'boost' it when avoidable failures keep occurring, or the task itself is hard / extreme high-quality required; or 'decrease' when progress goes very smoothly and efficiently, achieving cost-time-quality balance. Refer to the tool for usage.";
 const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nBatch independent calls when useful. Text alongside calls is visible progress; text alone cannot finish the turn.";
 const NATIVE_RESPONSE_MODE_INSTRUCTION: &str =
     "Use the API tool-call channel for runtime capabilities; ordinary response text is user-visible progress or answers.";
