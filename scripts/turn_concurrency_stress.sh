@@ -25,4 +25,9 @@ cargo test -p timem_session --lib --locked \
   tests::prompt_cut_terminal_ownership_stress_is_seeded_and_bounded -- \
   --exact --ignored --nocapture --test-threads=1
 
-echo "turn_concurrency_stress: implemented=prompt_cut_core_worker pending=host_attachment_fifo,stop_start,websocket_fifo,chrome_latency"
+echo "== Worker protocol pressure: 6 workers / 1,002 turns =="
+cargo test -p timem_session --lib --locked \
+  tests::session_workers_protocol_payload_stress_exceeds_1000_turns -- \
+  --exact --ignored --nocapture --test-threads=1
+
+echo "turn_concurrency_stress: implemented=prompt_cut_core_worker,worker_protocol pending=host_attachment_fifo,stop_start,websocket_fifo,chrome_latency"

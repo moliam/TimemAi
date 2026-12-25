@@ -218,6 +218,11 @@ blocked so it cannot reveal the latest answer from an unrelated message.
 
 - `cargo test -p timem --lib agent_api` — flag gating, WebUI auth reuse, idempotency keys, outcome mapping.
 - `cargo test -p timem_http_websocket` — fixed paths, methods, body bound.
+- `TIMEM_API_SOAK_ROUNDS=60 node scripts/agent_api_smoke.mjs target/debug/timem`
+  — 16 concurrent clients, 1,600 status/output/result/retry calls per round
+  (2–10,000 rounds). Linux logs per-round elapsed time, Host RSS, open FDs,
+  and regular file count/bytes in the isolated MEM. Compare after warm-up;
+  this checks retry idempotency, not growth from distinct new conversations.
 - `node scripts/agent_api_smoke.mjs target/debug/timem` — real binary: status,
   submit, duplicate, busy 409, outputs, bounded wait, final answer and Feishu
   private-text filtering/redelivery, sender names, follow-up context, group mention

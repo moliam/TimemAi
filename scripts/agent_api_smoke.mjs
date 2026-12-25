@@ -9,7 +9,7 @@
 // Usage: node scripts/agent_api_smoke.mjs <path-to-timem> (see docs/agent-api.md)
 import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { readdirSync, statSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -171,7 +171,7 @@ async function startHost({ reuseMem, publicMode = false, enabled = true, session
       assert(created.accepts_external_input === enabled, "new Agent inherits the Host's external access policy");
     }
     const inputEvents = id => inbox.filter(e => e.type === "session_external_input_changed" && e.session_id === id);
-    return { mem, sessionId: sessionIds[0], sessionIds, token, waitFor, stop, managedReplies, send, inputEvents, topics: () => inbox.filter((e) => e.type === "core_topic") };
+    return { pid: host.pid, mem, sessionId: sessionIds[0], sessionIds, token, waitFor, stop, managedReplies, send, inputEvents, topics: () => inbox.filter((e) => e.type === "core_topic") };
   } catch (error) {
     await stop();
     throw error;
@@ -182,7 +182,7 @@ const summary = {};
 try {
   // ======================= Agent API + Skill CLI ==========================
   {
-    const { sessionId, waitFor, stop } = await startHost();
+    const { sessionId, waitFor, stop, pid, mem } = await startHost();
     try {
       const health = await api(`/sessions/${sessionId}/status`);
       assert(health.status === 200 && health.body.busy === false, `status ${JSON.stringify(health)}`);
@@ -196,6 +196,22 @@ try {
       const outputs = await api(`/sessions/${sessionId}/outputs`); assert(outputs.status === 200 && outputs.body.busy === true && outputs.body.turn?.request_id === "req_smoke_1", `outputs ${JSON.stringify(outputs)}`);
       const waited = await api(`/sessions/${sessionId}/requests/req_smoke_1?wait_ms=300`); assert(waited.status === 200 && waited.body.outcome === null, `bounded wait must return while busy ${JSON.stringify(waited)}`);
 
+      // Keep all waiters live until the excess request is refused. Abort the
+      // connections, then verify a new wait can enter before the Turn finishes.
+      const cancel = new AbortController();
+      const route = `/sessions/${sessionId}/requests/req_smoke_1`;
+      const waiting = Array.from({ length: 65 }, () => api(`${route}?wait_ms=15000`, {
+        signal: AbortSignal.any([cancel.signal, AbortSignal.timeout(5000)]),
+      }));
+      try {
+        const excess = await Promise.race(waiting);
+        assert(excess.status === 429 && excess.body.error === "api_busy", "waiters must reject overload");
+      } finally {
+        cancel.abort();
+        await Promise.allSettled(waiting);
+      }
+      await waitFor(async () => (await api(route)).status === 200, "aborted waits leaked slots", 3000);
+
       // Skill CLI against the same host: busy exit code, bounded wait while busy.
       assert((await run(["status", sessionId])).busy === true, "skill status busy");
       const skillOutputsBusy = await run(["outputs", sessionId]); assert(skillOutputsBusy.busy === true && skillOutputsBusy.turn?.request_id === "req_smoke_1", `skill outputs busy ${JSON.stringify(skillOutputsBusy)}`);
@@ -208,6 +224,32 @@ try {
       const done = await waitFor(async () => { const r = await api(`/sessions/${sessionId}/requests/req_smoke_1?wait_ms=1000`); return r.body.outcome ? r : null; }, "turn did not finish");
       assert(done.body.outcome === "completed" && done.body.state === "finished", `outcome ${JSON.stringify(done.body)}`);
       assert(done.body.final_answer === finished, `final_answer ${JSON.stringify(done.body)}`);
+      // Retry storms must return the original terminal Turn, never spawn work.
+      const rounds = Number(process.env.TIMEM_API_SOAK_ROUNDS ?? 1);
+      assert(Number.isInteger(rounds) && rounds >= 1 && rounds <= 10000, "invalid soak rounds");
+      for (let round = 0; round < rounds; round++) {
+        const start = performance.now();
+        for (let wave = 0; wave < (rounds === 1 ? 2 : 100); wave++) {
+          await Promise.all(Array.from({ length: 16 }, async (_, i) => {
+            const route = ["status", "outputs", "requests/req_smoke_1", "requests"][i % 4];
+            const result = await api(`/sessions/${sessionId}/${route}`, route === "requests" ? {
+              method: "POST", body: JSON.stringify({ request_id: "req_smoke_1", text: "hello from api" }),
+            } : {});
+            assert(result.status === 200, `retry burst ${route}: ${result.status}`);
+            if (route === "requests") assert(result.body.duplicate && result.body.turn_id === first.body.turn_id,
+              "terminal retry must resolve to the same Turn");
+            if (route === "requests/req_smoke_1") assert(result.body.outcome === "completed", "stable terminal state");
+          }));
+        }
+        if (rounds > 1 && process.platform === "linux") {
+          const status = readFileSync(`/proc/${pid}/status`, "utf8");
+          const files = readdirSync(mem, { recursive: true }).map(name =>
+            statSync(join(mem, name), { throwIfNoEntry: false })).filter(file => file?.isFile());
+          console.log(JSON.stringify({ round, ms: Math.round(performance.now() - start),
+            rssKiB: Number(status.match(/VmRSS:\s+(\d+)/)[1]), fds: readdirSync(`/proc/${pid}/fd`).length,
+            files: files.length, bytes: files.reduce((sum, file) => sum + file.size, 0) }));
+        }
+      }
       const legacyBody = legacyHttpMessages?.map((m) => m.content).find((text) => typeof text === "string" && text.includes("hello from api"));
       assert(/(?:^|\n)EXTERNAL_REQUEST_NO_KEY\nAn external request[\s\S]*?Request body follows on the next line, verbatim:\nhello from api(?:\s|$)/.test(legacyBody ?? "") && !legacyBody.includes("EXTERNAL_REQUEST_WHILE_WORKING request_id="), "legacy HTTP body has the runtime source header with no scoped key");
       const after = await api(`/sessions/${sessionId}/status`); assert(after.body.busy === false, "session must be idle again");

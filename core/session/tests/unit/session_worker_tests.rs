@@ -5279,12 +5279,21 @@ fn session_workers_protocol_payload_stress_exceeds_1000_turns() {
                         "PROTO_SUPP_MARKER_{worker_idx}_{turn}: supplement for turn {turn}"
                     ));
                 }
+                let mut started = false;
                 loop {
                     match worker
                         .events()
                         .recv_timeout(Duration::from_secs(5))
                         .expect("protocol stress turn should finish")
                     {
+                        CoreSessionWorkerEvent::TurnStarted { command_id: None } => {
+                            assert!(
+                                !started,
+                                "duplicate start for worker {worker_idx} turn {turn}"
+                            );
+                            started = true;
+                        }
+                        CoreSessionWorkerEvent::TurnProjection(_) => {}
                         CoreSessionWorkerEvent::Topics(events) => {
                             for event in events {
                                 if let Some(response) = event.as_model_response() {
@@ -5296,6 +5305,10 @@ fn session_workers_protocol_payload_stress_exceeds_1000_turns() {
                             }
                         }
                         CoreSessionWorkerEvent::TurnFinished { outcome } => {
+                            assert!(
+                                started,
+                                "worker {worker_idx} finished turn {turn} before start"
+                            );
                             let expected = if turn % 10 == 0 {
                                 format!("PROTO_WORKER_{worker_idx}_TURN_{turn}_SUPPLEMENTED")
                             } else {
