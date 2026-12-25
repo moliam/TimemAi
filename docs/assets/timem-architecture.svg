@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2296 924" font-family="system-ui, Noto Sans CJK SC, sans-serif" role="img" aria-labelledby="title description">
+<title id="title">TimemAi Architecture</title>
+<desc id="description">左：外部请求与用户界面通过两条路径连接 Agent 与团队。右：从界面、Bridge 和 Core 到模型接入的软件栈。</desc>
+<rect width="2296" height="924" rx="29" fill="#223454"/>
+<path d="M28 105 H2268" stroke="#39517C" stroke-width="2"/>
+<rect x="32" y="38" width="9" height="43" rx="4" fill="#59E3C1"/>
+<text x="61" y="75" font-size="44" font-weight="750" fill="#FFFFFF">TimemAi Architecture</text>
+<text x="2264" y="73" text-anchor="end" font-size="23" font-weight="600" fill="#C2D5FC">Interoperable, Collaborative, and Highly Efficient AI Agents</text>
+<g transform="translate(28 126)">
+<rect width="1100" height="770" rx="23" fill="#F4F7FE" stroke="#334B72" stroke-width="2"/>
+<rect x="38" y="31" width="5" height="45" rx="2" fill="#2459DF"/>
+<text x="58" y="56" font-size="28" fill="#152846" font-weight="700" text-anchor="start">部署架构</text>
+<text x="58" y="78" font-size="14" fill="#425674" font-weight="400" text-anchor="start">外部接入 · 用户直连 · 团队协作</text>
+<circle cx="805" cy="143" r="31" fill="#EDE9FF" stroke="#BDA0EC"/>
+<circle cx="805" cy="135" r="6" fill="none" stroke="#612BAC" stroke-width="2.5"/>
+<path d="M792 155 C792 143 818 143 818 155" fill="none" stroke="#612BAC" stroke-width="2.5"/>
+<text x="805" y="197" font-size="17" fill="#612BAC" font-weight="700" text-anchor="middle">用户</text>
+<path d="M805 207 V230 M800 212 L805 207 L810 212 M800 225 L805 230 L810 225" fill="none" stroke="#612BAC" stroke-width="2.5"/>
+<rect x="61" y="236" width="468" height="110" rx="16" fill="#E2EDFF" stroke="#8FAFF3"/>
+<text x="295" y="269" font-size="19" fill="#174DD1" font-weight="700" text-anchor="middle">外部接入</text>
+<rect x="81" y="287" width="207" height="39" rx="8" fill="#FFFFFF" stroke="#97B7F6"/>
+<text x="184.5" y="312" font-size="16" fill="#163D94" font-weight="700" text-anchor="middle">飞书用户 / 机器人</text>
+<rect x="302" y="287" width="207" height="39" rx="8" fill="#FFFFFF" stroke="#97B7F6"/>
+<text x="405.5" y="312" font-size="16" fill="#163D94" font-weight="700" text-anchor="middle">脚本 / API 客户端</text>
+<rect x="571" y="236" width="468" height="110" rx="16" fill="#EDE9FF" stroke="#BDA0EC"/>
+<text x="805" y="269" font-size="19" fill="#612BAC" font-weight="700" text-anchor="middle">用户直连</text>
+<rect x="591" y="287" width="207" height="39" rx="8" fill="#FFFFFF" stroke="#BDA0EC"/>
+<text x="694.5" y="312" font-size="16" fill="#612BAC" font-weight="700" text-anchor="middle">Web UI（可远程）</text>
+<rect x="812" y="287" width="207" height="39" rx="8" fill="#FFFFFF" stroke="#BDA0EC"/>
+<text x="915.5" y="312" font-size="16" fill="#612BAC" font-weight="700" text-anchor="middle">Shell</text>
+<path d="M295 352 V398 M290 358 L295 352 L300 358 M290 392 L295 398 L300 392" fill="none" stroke="#174DD1" stroke-width="2.5"/>
+<path d="M805 352 V398 M800 358 L805 352 L810 358 M800 392 L805 398 L810 392" fill="none" stroke="#612BAC" stroke-width="2.5"/>
+<rect x="61" y="404" width="978" height="283" rx="16" fill="#DCF7F0" stroke="#86CCBB"/>
+<text x="82" y="436" font-size="19" fill="#07594D" font-weight="700" text-anchor="start">Agent 与团队</text>
+<rect x="82" y="456" width="362" height="207" rx="13" fill="#FFFFFF" stroke="#86CCBB"/>
+<rect x="656" y="456" width="362" height="207" rx="13" fill="#FFFFFF" stroke="#86CCBB"/>
+<text x="102" y="487" font-size="18" fill="#07594D" font-weight="700" text-anchor="start">独立 Agent</text>
+<rect x="102" y="503" width="322" height="33" rx="7" fill="#087363" stroke="none"/>
+<text x="116" y="525" font-size="16" fill="#FFFFFF" font-weight="700" text-anchor="start">Agent Core</text>
+<text x="116" y="562" font-size="15" fill="#244D49" font-weight="400" text-anchor="start">Skills / MCP · Agent 的手脚</text>
+<text x="116" y="594" font-size="15" fill="#244D49" font-weight="400" text-anchor="start">本地记忆 · 模型接入点配置</text>
+<text x="116" y="626" font-size="15" fill="#244D49" font-weight="400" text-anchor="start">邮箱 · 定时器</text>
+<text x="676" y="487" font-size="18" fill="#07594D" font-weight="700" text-anchor="start">Agent 团队</text>
+<text x="676" y="510" font-size="14" fill="#244D49" font-weight="400" text-anchor="start">各成员保有自己的状态</text>
+<rect x="676" y="559" width="101" height="35" rx="7" fill="#BFF0E2" stroke="none"/>
+<text x="726" y="582" font-size="15" fill="#07594D" font-weight="400" text-anchor="middle">Agent A</text>
+<rect x="895" y="529" width="101" height="35" rx="7" fill="#BFF0E2" stroke="none"/>
+<text x="945" y="552" font-size="15" fill="#07594D" font-weight="400" text-anchor="middle">Agent B</text>
+<rect x="895" y="601" width="101" height="35" rx="7" fill="#BFF0E2" stroke="none"/>
+<text x="945" y="624" font-size="15" fill="#07594D" font-weight="400" text-anchor="middle">Agent C</text>
+<path d="M782 568 H814 V546 H889 M788 564 L782 568 L788 572 M883 542 L889 546 L883 550 M782 585 H814 V618 H889 M788 581 L782 585 L788 589 M883 614 L889 618 L883 622" fill="none" stroke="#087767" stroke-width="2.5"/>
+<text x="857" y="535" font-size="13" fill="#087767" font-weight="400" text-anchor="middle">邮件</text>
+<text x="857" y="607" font-size="13" fill="#087767" font-weight="400" text-anchor="middle">邮件</text>
+<path d="M450 561 H650 M458 556 L450 561 L458 566 M642 556 L650 561 L642 566" fill="none" stroke="#087767" stroke-width="2.5"/>
+<text x="550" y="545" font-size="14" fill="#087767" font-weight="400" text-anchor="middle">与团队成员互发邮件</text>
+</g>
+<g transform="translate(1168 126)">
+<rect width="1100" height="770" rx="23" fill="#F4F7FE" stroke="#334B72" stroke-width="2"/>
+<rect x="38" y="31" width="5" height="45" rx="2" fill="#087363"/>
+<text x="58" y="56" font-size="28" fill="#152846" font-weight="700" text-anchor="start">软件栈</text>
+<text x="58" y="78" font-size="14" fill="#425674" font-weight="400" text-anchor="start">界面负责交互，Bridge 负责通信，Core 决定 Agent 的执行与状态。</text>
+<rect x="38" y="104" width="1024" height="115" rx="16" fill="#EEF0FF" stroke="#A7B6EE"/>
+<text x="60" y="136" font-size="18" fill="#172645" font-weight="700" text-anchor="start">交互与接入</text>
+<rect x="66" y="159" width="210" height="42" rx="8" fill="#DDE3FF" stroke="none"/>
+<text x="171" y="186" font-size="16" fill="#172645" font-weight="400" text-anchor="middle">Shell / 终端</text>
+<rect x="320" y="159" width="210" height="42" rx="8" fill="#DDE3FF" stroke="none"/>
+<text x="425" y="186" font-size="16" fill="#172645" font-weight="400" text-anchor="middle">Web UI</text>
+<rect x="570" y="159" width="210" height="42" rx="8" fill="#DDE3FF" stroke="none"/>
+<text x="675" y="186" font-size="16" fill="#172645" font-weight="400" text-anchor="middle">外部 UI</text>
+<rect x="824" y="159" width="210" height="42" rx="8" fill="#DDE3FF" stroke="none"/>
+<text x="929" y="186" font-size="16" fill="#172645" font-weight="400" text-anchor="middle">外部应用 / API 客户端</text>
+<rect x="38" y="273" width="1024" height="119" rx="16" fill="#E2EDFF" stroke="#8FAFF3"/>
+<text x="60" y="305" font-size="18" fill="#174DD1" font-weight="700" text-anchor="start">Bridge</text>
+<text x="1039" y="305" font-size="14" fill="#174DD1" font-weight="400" text-anchor="end">投递 · 排序 · 重放 · 重连</text>
+<rect x="66" y="328" width="210" height="45" rx="8" fill="#FFFFFF" stroke="#A9C1F6"/>
+<text x="171" y="356" font-size="16" fill="#163D94" font-weight="700" text-anchor="middle">同进程 Bridge</text>
+<rect x="330" y="328" width="440" height="45" rx="8" fill="#FFFFFF" stroke="#A9C1F6"/>
+<text x="550" y="356" font-size="16" fill="#163D94" font-weight="700" text-anchor="middle">HTTP / WebSocket Bridge</text>
+<rect x="824" y="328" width="210" height="45" rx="8" fill="#FFFFFF" stroke="#A9C1F6"/>
+<text x="929" y="356" font-size="16" fill="#163D94" font-weight="700" text-anchor="middle">Agent HTTP API</text>
+<path d="M171 206 V323 M166 213 L171 206 L176 213 M166 316 L171 323 L176 316" fill="none" stroke="#174DD1" stroke-width="2.5"/>
+<path d="M425 206 V323 M420 213 L425 206 L430 213 M420 316 L425 323 L430 316" fill="none" stroke="#174DD1" stroke-width="2.5"/>
+<path d="M675 206 V323 M670 213 L675 206 L680 213 M670 316 L675 323 L680 316" fill="none" stroke="#174DD1" stroke-width="2.5"/>
+<path d="M929 206 V323 M924 213 L929 206 L934 213 M924 316 L929 323 L934 316" fill="none" stroke="#174DD1" stroke-width="2.5"/>
+<rect x="38" y="448" width="1024" height="185" rx="16" fill="#DCF7F0" stroke="#86CCBB"/>
+<text x="60" y="481" font-size="18" fill="#07594D" font-weight="700" text-anchor="start">Core</text>
+<text x="1039" y="481" font-size="14" fill="#07594D" font-weight="400" text-anchor="end">Session 生命周期 · 请求准入 · 取消与终态</text>
+<rect x="66" y="495" width="968" height="40" rx="8" fill="#087363" stroke="#087363"/>
+<text x="550" y="521" font-size="17" fill="#FFFFFF" font-weight="700" text-anchor="middle">Agent Core Loop · 模型交互与能力执行</text>
+<path d="M171 378 V490 M166 385 L171 378 L176 385 M166 483 L171 490 L176 483" fill="none" stroke="#174DD1" stroke-width="2.5"/>
+<path d="M550 378 V490 M545 385 L550 378 L555 385 M545 483 L550 490 L555 483" fill="none" stroke="#174DD1" stroke-width="2.5"/>
+<path d="M929 378 V490 M924 385 L929 378 L934 385 M924 483 L929 490 L934 483" fill="none" stroke="#174DD1" stroke-width="2.5"/>
+<rect x="66" y="555" width="474" height="57" rx="8" fill="#FFFFFF" stroke="#86CCBB"/>
+<text x="82" y="578" font-size="14" fill="#07594D" font-weight="700" text-anchor="start">能力</text>
+<text x="82" y="599" font-size="15" fill="#172645" font-weight="400" text-anchor="start">Skills · MCP · 定时器 · 邮箱</text>
+<path d="M303 535 V555" fill="none" stroke="#07594D" stroke-width="2.5"/>
+<rect x="560" y="555" width="474" height="57" rx="8" fill="#FFFFFF" stroke="#86CCBB"/>
+<text x="576" y="578" font-size="14" fill="#07594D" font-weight="700" text-anchor="start">上下文与记忆</text>
+<text x="576" y="599" font-size="15" fill="#172645" font-weight="400" text-anchor="start">上下文压缩 · 本地记忆</text>
+<path d="M797 535 V555" fill="none" stroke="#07594D" stroke-width="2.5"/>
+<path d="M550 638 V680 M545 645 L550 638 L555 645 M545 673 L550 680 L555 673" fill="none" stroke="#612BAC" stroke-width="2.5"/>
+<text x="568" y="666" font-size="14" fill="#612BAC" font-weight="400" text-anchor="start">模型请求与响应</text>
+<rect x="38" y="685" width="1024" height="72" rx="16" fill="#EDE2FC" stroke="#BDA0EC"/>
+<text x="60" y="728" font-size="17" fill="#612BAC" font-weight="700" text-anchor="start">模型接入</text>
+<rect x="238" y="701" width="312" height="40" rx="8" fill="#FFFFFF" stroke="#BDA0EC"/>
+<text x="394" y="727" font-size="16" fill="#612BAC" font-weight="700" text-anchor="middle">模型协议适配器</text>
+<rect x="630" y="701" width="404" height="40" rx="8" fill="#FFFFFF" stroke="#BDA0EC"/>
+<text x="832" y="727" font-size="16" fill="#612BAC" font-weight="700" text-anchor="middle">已配置的模型接入点</text>
+<path d="M557 721 H623 M564 716 L557 721 L564 726 M616 716 L623 721 L616 726" fill="none" stroke="#612BAC" stroke-width="2.5"/>
+</g>
+</svg>

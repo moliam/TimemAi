@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { isMemorySearch, mailboxPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation, timerDelayParts, formatTimerAt } from "../src/tool_presentation";
+import { builtInToolBanner, isMemorySearch, mailboxPresentation, memoPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation, timerDelayParts, formatTimerAt } from "../src/tool_presentation";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, readFileRangeLabel, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerToolIcon, TimerInvocation } from "../src/tool_invocation";
 import { activityFromTopic } from "../src/view_model";
 import type { CoreTopicEvent } from "../src/protocol";
-import { t } from "../src/i18n";
+import { getLocale, setLocale, t } from "../src/i18n";
+import { ToolBanner, ToolBannerDetails } from "../src/tool_banner";
 
 const input = { ender: { line_nr: 15244 }, path: "applications/timem/tests/unit/web_host_tests.rs", starter: { line_nr: 15190 } };
 describe("mailbox tool presentation", () => {
@@ -380,7 +381,7 @@ describe("readable timer lifecycle presentation", () => {
       prompt: "空闲跟进", event: "session_idle",
     })!;
     const idleHtml = renderToStaticMarkup(<TimerInvocation timer={idle} />);
-    expect(idleHtml).toContain("会话空闲时");
+    expect(idleHtml).toContain("Agent 空闲时");
   });
 
   it("renders timer_cancel as a delete row naming the timer", () => {
@@ -432,5 +433,157 @@ describe("readable timer lifecycle presentation", () => {
     const text = formatTimerAt("2026-10-16T01:02:03Z");
     expect(text).toMatch(/^2026-10-1[56] \d{2}:\d{2}:\d{2}$/);
     expect(formatTimerAt("garbage")).toBe("garbage");
+  });
+});
+
+describe("built-in tool banners", () => {
+  it("maps validated inputs to an operation and selected readable content", () => {
+    expect(builtInToolBanner("timer_after", { prompt: "重绑接入点", delay_ms: 60000, name: "gpt63-rebind-check" }))
+      .toEqual({ kind: "timer_new", titleKey: "tools.bannerTimerNew", label: "gpt63-rebind-check" });
+    expect(builtInToolBanner("timer_cancel", { name: "old" })).toMatchObject({ kind: "timer_delete", label: "old" });
+    expect(builtInToolBanner("memo", { op: "create", text: "秘密计划" })).toEqual({ kind: "memo_create", titleKey: "tools.bannerMemoCreate", label: "秘密计划" });
+    expect(builtInToolBanner("memo", { op: "delete" })).toMatchObject({ kind: "memo_delete" });
+    expect(builtInToolBanner("mailbox", { to: "id_abc", msg: "正文不得出现在标题" })).toEqual({ kind: "mail_send", titleKey: "tools.bannerMailSend", label: "id_abc" });
+    expect(builtInToolBanner("mailbox", { action: "list" })).toMatchObject({ kind: "mail_list" });
+    // memmgr SQL is a memory search by the existing DatabaseSearch identity.
+    expect(builtInToolBanner("memmgr", { type: "durable", op: "sql", sql: "SELECT 1" })).toMatchObject({ kind: "memory_search", titleKey: "tools.bannerMemorySearch" });
+    expect(builtInToolBanner("memmgr", { type: "raw_chat", op: "search", search_text: "kw" })).toMatchObject({ kind: "memory_search", titleKey: "tools.bannerMemorySearch" });
+    expect(builtInToolBanner("memmgr", { type: "scratch", op: "write", content: "x", kind: "notes", label: "l" })).toMatchObject({ kind: "memory_write" });
+    expect(builtInToolBanner("context_compress", { summary: "s" })).toEqual({ kind: "compress", titleKey: "tools.bannerCompress" });
+    expect(builtInToolBanner("self_tool", { type: "params" })).toMatchObject({ kind: "self_tool" });
+    expect(builtInToolBanner("task_finished", { summary: "done" })).toMatchObject({ kind: "task_finished" });
+  });
+
+  it("yields no banner for malformed, vendor or ordinary work tools", () => {
+    // Malformed structured inputs keep the generic redacted argument string.
+    expect(builtInToolBanner("timer_after", { prompt: "x", delay_ms: -1 })).toBeUndefined();
+    expect(builtInToolBanner("mailbox", { to: "a", msg: "" })).toBeUndefined();
+    expect(builtInToolBanner("mailbox", { action: "send", to: "a", msg: "b", extra: 1 })).toBeUndefined();
+    expect(builtInToolBanner("memo", { op: "create" })).toBeUndefined();
+    expect(builtInToolBanner("memo", { op: "create", text: "x", other: 1 })).toBeUndefined();
+    // Vendor-qualified names never borrow a built-in identity.
+    expect(builtInToolBanner("vendor.timer_after", { prompt: "x", delay_ms: 1 })).toBeUndefined();
+    // Ordinary work tools are not system banners.
+    expect(builtInToolBanner("readfile", { path: "/x" })).toBeUndefined();
+    expect(builtInToolBanner("run_bash", { cmd: "ls" })).toBeUndefined();
+    expect(builtInToolBanner("memmgr", { type: "unknown", op: "search" })).toBeUndefined();
+  });
+
+  it("shows search words, never the SQL or a secret in banner labels", () => {
+    const label = (input: Record<string, unknown>) => activityFromTopic({
+      session_id: "s", topic: { name: "core.action" },
+      payload: { action: "memmgr", status: "completed", input },
+    } as CoreTopicEvent)?.banner?.label;
+    expect(label({ type: "raw_chat", op: "search", search_text: "部署步骤" })).toBe("部署步骤");
+    expect(label({ type: "scratch", op: "search", search_text: "note password=private-value" })).toBe("note password=****");
+    expect(label({ type: "durable", op: "sql", sql: "SELECT 1" })).toBeUndefined();
+    expect(label({ type: "scratch", op: "search", search_text: "" })).toBeFalsy();
+  });
+
+  it("renders memo presentation from validated input", () => {
+    expect(memoPresentation("memo", { op: "update", text: "新目标" })).toEqual({ kind: "update", text: "新目标" });
+    expect(memoPresentation("memo", { op: "create", text: "" })).toBeUndefined();
+    expect(memoPresentation("memo", { op: "delete", text: "x" })).toBeUndefined();
+  });
+
+  it("shows readable memo text, keeping result size and raw parameters in details", () => {
+    const banner = builtInToolBanner("memo", { op: "create", text: "核对收件箱" })!;
+    const face = renderToStaticMarkup(<ToolBanner banner={banner} />);
+    expect(face).toContain("tool-banner-logo");
+    expect(face).toContain("tool-banner-title");
+    expect(face).toContain("lucide-clipboard-check");
+    expect(face).toContain("核对收件箱");
+    expect(face).not.toContain("172B");
+    expect(face).not.toContain("op=");
+    const activity = activityFromTopic({
+      session_id: "s",
+      topic: { name: "core.action" },
+      payload: { action: "memo", status: "completed", input: { op: "create", text: "核对收件箱" } },
+    } as CoreTopicEvent)!;
+    expect(activity.banner).toMatchObject({ kind: "memo_create" });
+    expect(activity.tool_input).toEqual({ op: "create", text: "核对收件箱" });
+    const details = renderToStaticMarkup(<ToolBannerDetails activity={activity} size="172B" />);
+    expect(details).toContain("172B");
+    expect(details).toContain("tool-banner-params-json");
+    expect(details).toContain("核对收件箱");
+    expect(details).not.toContain("op=&quot;");
+  });
+
+  it("projects the redacted input only for banner tools and falls back otherwise", () => {
+    // Unknown keys fail the validated shape: no banner, no structured input;
+    // the generic redacted argument string remains the only description.
+    const malformed = activityFromTopic({
+      session_id: "s",
+      topic: { name: "core.action" },
+      payload: { action: "memo", status: "completed", input: { op: "create", text: "x", api_key: "sk-leak" } },
+    } as CoreTopicEvent)!;
+    expect(malformed.banner).toBeUndefined();
+    expect(malformed.tool_input).toBeUndefined();
+    expect(malformed.detail).toContain('api_key="****"');
+    expect(malformed.detail).not.toContain("sk-leak");
+    // Ordinary work tools never grow a structured parameter copy.
+    const bash = activityFromTopic({
+      session_id: "s",
+      topic: { name: "core.action" },
+      payload: { action: "run_bash", status: "completed", input: { cmd: "ls" } },
+    } as CoreTopicEvent)!;
+    expect(bash.banner).toBeUndefined();
+    expect(bash.tool_input).toBeUndefined();
+  });
+
+  it("distinguishes a directory change from each runtime query on the collapsed face", () => {
+    const previous = getLocale();
+    const face = (input: Record<string, string>) => renderToStaticMarkup(
+      <ToolBanner banner={builtInToolBanner("self_tool", input)!} />,
+    );
+    try {
+      for (const locale of ["zh", "en"] as const) {
+        setLocale(locale);
+        const path = "/workspace/demo";
+        const changed = face({ type: "cwd", new_path: path });
+        expect(changed).toContain(t("tools.bannerChangeDirectory"));
+        expect(changed).toContain(`${t("tools.changeDirectoryTo")} ${path}`);
+        expect(changed).not.toContain(t("tools.bannerSelfTool"));
+        expect(changed).not.toContain("new_path");
+        for (const [type, key] of [["cwd", "tools.inspectCurrentDirectory"], ["path", "tools.inspectRuntimePaths"], ["params", "tools.inspectRuntimeSettings"]] as const) {
+          const inspected = face({ type });
+          expect(inspected).toContain(t("tools.bannerSelfTool"));
+          expect(inspected).toContain(t(key));
+          expect(inspected).not.toContain(t("tools.bannerChangeDirectory"));
+        }
+      }
+    } finally { setLocale(previous); }
+    expect(builtInToolBanner("self_tool", { type: "cwd", new_path: "   " })).toBeUndefined();
+    expect(builtInToolBanner("vendor.self_tool", { type: "cwd", new_path: "lib" })).toBeUndefined();
+  });
+
+  it("keeps readable, escaped and redacted banner text separate from raw arguments", () => {
+    const face = (action: string, input: unknown) => {
+      const activity = activityFromTopic({ session_id: "s", topic: { name: "core.action" },
+        payload: { action, status: "completed", input } } as CoreTopicEvent)!;
+      return renderToStaticMarkup(<ToolBanner banner={activity.banner!} />);
+    };
+    const change = face("self_tool", { type: "cwd", new_path: "dir/<b>/password=private-value" });
+    expect(change).toContain("dir/&lt;b&gt;/password=****");
+    expect(change).not.toContain("private-value");
+    const compressed = face("context_compress", { summary: "private checkpoint" });
+    expect(compressed).toContain(t("tools.bannerKeepSummary"));
+    expect(compressed).not.toContain("private checkpoint");
+    expect(face("memo", { op: "delete" })).toContain(t("tools.bannerCurrentSession"));
+    expect(face("timer_after", { delay_ms: 1000, prompt: "check build" })).toContain("check build");
+    expect(face("mailbox", { action: "read", mail_id: "id_ab" })).toContain("id_ab");
+    const query = face("memmgr", { type: "durable", op: "sql", sql: "SELECT 1" });
+    expect(query).toContain(t("tools.bannerDurableMemory"));
+    expect(query).not.toContain("SELECT");
+    const remove = face("memmgr", { type: "scratch", op: "delete", id: "x" });
+    expect(remove).toContain(t("tools.bannerMemoryDelete"));
+    expect(remove).toContain(t("tools.bannerScratchMemory"));
+  });
+
+  it("labels a mail send banner with the recipient only", () => {
+    const banner = builtInToolBanner("mailbox", { to: "id_rxtjar", msg: "正文" })!;
+    const html = renderToStaticMarkup(<ToolBanner banner={banner} />);
+    expect(html).toContain("id_rxtjar");
+    expect(html).not.toContain("正文");
   });
 });

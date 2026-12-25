@@ -1,4 +1,4 @@
-//! RuntimeInfo: the model's observation aggregator. Modules register
+//! RuntimeInfo: model-facing observations. For request-only state, modules register
 //! reporters (callbacks); before each model request the registry collects
 //! their important state and, only when some reporter has something to say,
 //! renders a single `## RUNTIME` section that rides along with the
@@ -19,9 +19,6 @@ pub struct RuntimeInfoInputs {
     pub updates: Vec<JobExitSnapshot>,
     /// Previous Runtime scopes for this Session that still contain live work.
     pub stale_process_scopes: Vec<StaleProcessScopeSnapshot>,
-    /// Live descendants watched by the Runtime fallback chain after their
-    /// original supervision chain ended.
-    pub fallback_processes: Vec<FallbackProcessSnapshot>,
     /// Delta-based disk pressure notice produced by DiskPressureTracker at
     /// its latest sampled observation point, if it triggered.
     pub disk_pressure_notice: Option<String>,
@@ -41,14 +38,6 @@ pub struct RunningJobSnapshot {
     pub elapsed_ms: i64,
     /// Concise platform-native observation location, if one is available.
     pub notes: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FallbackProcessSnapshot {
-    pub notes: String,
-    pub pid: u32,
-    pub process_name: String,
-    pub zombie: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,10 +83,6 @@ pub fn default_registry() -> RuntimeInfoRegistry {
     registry.register(RuntimeInfoReporter {
         name: "sysstat",
         report: sysstat_report,
-    });
-    registry.register(RuntimeInfoReporter {
-        name: "resource",
-        report: resource_report,
     });
     registry
 }
@@ -150,10 +135,8 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// jobmanager reporter: STILL RUNNING table, job exits with orphan hints,
-/// and escaped processes. Returns None when all jobs finished cleanly and
-/// nothing escaped (normal results already reach the model via action
-/// results).
+/// Report running Jobs and stale scopes for this Session. Process adoption
+/// by the Runtime is not evidence of Job or Session ownership.
 pub fn jobmanager_report(inputs: &RuntimeInfoInputs) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
 
@@ -187,34 +170,6 @@ pub fn jobmanager_report(inputs: &RuntimeInfoInputs) -> Option<String> {
         parts.push(table);
     }
 
-    if !inputs.fallback_processes.is_empty() {
-        let mut table = String::from(
-            "unowned child processes:\n\n| pid | process | state | model decision | notes |\n|---:|---|---|---|---|",
-        );
-        for process in &inputs.fallback_processes {
-            let name = process.process_name.replace('|', "\\|").replace('\n', " ");
-            let state = if process.zombie { "zombie" } else { "active" };
-            let decision = if process.zombie {
-                "inspect parent/reaper health; do not signal an already-dead process"
-            } else {
-                "inspect purpose/progress, then keep observing or terminate"
-            };
-            let _ = writeln!(
-                table,
-                "\n| {} | `{}` | `{}` | {} | {} |",
-                process.pid,
-                name,
-                state,
-                decision,
-                process.notes.replace('|', "\\|").replace('\n', " ")
-            );
-        }
-        table.push_str(
-            "\n\nThese child processes are still running, but no task ownership record is available. Inspect their purpose and progress, then keep observing or terminate them. Do not infer ownership from timing alone.",
-        );
-        parts.push(table);
-    }
-
     if !inputs.stale_process_scopes.is_empty() {
         let mut table = String::from(
             "stale process scopes from previous Runtime owners still contain live work:
@@ -243,40 +198,29 @@ pub fn jobmanager_report(inputs: &RuntimeInfoInputs) -> Option<String> {
     }
 }
 
-/// Identity of the last rendered caps outcome, so a runtime update (WebUI
-/// system settings) is reported again while an unchanged healthy outcome is
-/// not repeated on every request.
-static RESOURCE_CAPS_LAST_RENDERED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-fn resource_caps_identity(application: &crate::os::ResourceCapsApplication) -> String {
-    format!(
-        "{:?}|{:?}|{:?}",
-        application.caps, application.cpu, application.mem
-    )
-}
-
-/// resource reporter: instance resource caps visibility. Reports the caps the
-/// host applied plus their kernel-side scope. A healthy outcome is reported
-/// once per distinct value; a degraded, unsupported, or invalid outcome
-/// stays visible on every request, because the kernel-side bound is then
-/// missing and lighter shell-job usage is the only soft compensation.
-pub fn resource_report(_inputs: &RuntimeInfoInputs) -> Option<String> {
-    let application = crate::os::instance_resource_caps_application()?;
-    let identity = resource_caps_identity(&application);
-    let already_rendered = match RESOURCE_CAPS_LAST_RENDERED.lock() {
-        Ok(guard) => guard.as_deref() == Some(identity.as_str()),
-        Err(_) => false,
+/// Report caps through the ordinary prompt timeline, not the request-only
+/// job/disk snapshot. A healthy outcome is announced once per host setting,
+/// but every context with an older warning must see its own recovery.
+pub(super) fn resource_report(
+    application: &std::sync::Arc<crate::os::ResourceCapsApplication>,
+    previous: Option<&str>,
+) -> Option<String> {
+    static LAST: std::sync::Mutex<Option<std::sync::Arc<crate::os::ResourceCapsApplication>>> =
+        std::sync::Mutex::new(None);
+    let already_reported = {
+        let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+        let same = last.as_ref() == Some(application);
+        *last = Some(application.clone());
+        same && previous.is_none()
     };
-    let rendered = render_resource_caps_report(
-        &application,
+    let text = render_resource_caps_report(
+        application,
         crate::os::system_cpu_cores(),
         crate::os::system_mem_total_bytes(),
-        already_rendered,
+        already_reported,
     )?;
-    if let Ok(mut guard) = RESOURCE_CAPS_LAST_RENDERED.lock() {
-        *guard = Some(identity);
-    }
-    Some(rendered)
+    let report = format!("#### resource\n{text}");
+    (previous != Some(report.as_str())).then_some(report)
 }
 
 fn describe_cap_status(status: &crate::os::ResourceCapStatus) -> String {
@@ -489,20 +433,6 @@ mod tests {
                 notes: String::new(),
             }],
             stale_process_scopes: vec![StaleProcessScopeSnapshot { owner_pid: 7, notes: "cgroup: /sys/fs/cgroup/test-stale".into() }],
-            fallback_processes: vec![
-                FallbackProcessSnapshot {
-                    notes: "cgroup membership: /proc/77/cgroup".into(),
-                    pid: 77,
-                    process_name: "worker-helper".into(),
-                    zombie: false,
-                },
-                FallbackProcessSnapshot {
-                    notes: "cgroup membership: /proc/78/cgroup".into(),
-                    pid: 78,
-                    process_name: "dead-helper".into(),
-                    zombie: true,
-                },
-            ],
             disk_pressure_notice: Some(
                 "DISK_PRESSURE: total free space across the working disks dropped within the last 15 observation points".into(),
             ),
@@ -523,11 +453,8 @@ mod tests {
             out.contains("| 42 | `1m10s` | `call_1` | `sleep 100` |"),
             "{out}"
         );
-        assert!(out.contains("unowned child processes"), "{out}");
-        assert!(out.contains("`active`"), "{out}");
-        assert!(out.contains("worker-helper"), "{out}");
-        assert!(out.contains("`zombie`"), "{out}");
-        assert!(out.contains("dead-helper"), "{out}");
+        assert!(!out.contains("unowned child processes"), "{out}");
+        assert!(out.contains("/sys/fs/cgroup/test-stale"), "{out}");
         assert!(
             out.contains("stale process scopes from previous Runtime owners"),
             "{out}"

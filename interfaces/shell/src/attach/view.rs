@@ -33,15 +33,15 @@ pub(super) fn attach_error_card(error: &AttachError) -> String {
 
 pub(super) fn no_sessions_card() -> String {
     guidance_card(
-        "No sessions available",
-        "The Web Host is running, but it has no session to attach to.",
-        "Create or open a session in Timem Web, then run `timem attach` again.",
+        "No Agents available",
+        "The Web Host is running, but it has no Agent to attach to.",
+        "Create or open an Agent in Timem Web, then run `timem attach` again.",
     )
 }
 
 pub(super) fn disconnected_card(detail: Option<&str>) -> String {
     guidance_card(
-        "Detached from session",
+        "Detached from Agent",
         detail.unwrap_or("The connection to the Web Host closed."),
         "Run `timem attach` to reconnect. Work already accepted by the Host continues there.",
     )
@@ -50,7 +50,7 @@ pub(super) fn disconnected_card(detail: Option<&str>) -> String {
 pub(super) fn rejected_command_card(error: &str) -> String {
     let detail = match error {
         "session_restart_cwd_decision_required" => {
-            "This session needs a working-directory choice before it can continue."
+            "This Agent needs a working-directory choice before it can continue."
         }
         "unknown" | "" => "The Host rejected the command without additional detail.",
         other => other,
@@ -58,7 +58,7 @@ pub(super) fn rejected_command_card(error: &str) -> String {
     guidance_card(
         "Command not accepted",
         detail,
-        "Review the current session prompt and try one of the displayed choices.",
+        "Review the current Agent prompt and try one of the displayed choices.",
     )
 }
 
@@ -66,14 +66,14 @@ pub(super) fn host_error_card(error: &str) -> String {
     if error == "session_restart_cwd_decision_required" {
         return guidance_card(
             "Working-directory choice required",
-            "The Host needs a directory choice before this session can continue.",
+            "The Host needs a directory choice before this Agent can continue.",
             "Use the interactive recovery menu below to reload the available choices.",
         );
     }
     guidance_card(
         "Host reported a problem",
         error,
-        "Check the session state in Timem Web, then retry or reconnect.",
+        "Check the Agent state in Timem Web, then retry or reconnect.",
     )
 }
 
@@ -81,15 +81,15 @@ pub(super) fn invalid_command_card(command: &str) -> String {
     guidance_card(
         "Unknown attach command",
         command,
-        "Use `!c` to cancel the active turn, `!s` to stop the session, or answer a visible choice with its number.",
+        "Use `!c` to cancel the active turn, `!s` to stop the Agent, or answer a visible choice with its number.",
     )
 }
 
 pub(super) fn invalid_restart_choice_card(choice: &str, session_cwd_available: bool) -> String {
     let choices = if session_cwd_available {
-        "Choose `1` to keep the session directory or `2` to use the Host directory."
+        "Choose `1` to keep the Agent directory or `2` to use the Host directory."
     } else {
-        "The session directory is unavailable; choose `2` to use the Host directory."
+        "The Agent directory is unavailable; choose `2` to use the Host directory."
     };
     guidance_card(
         "Choose one of the displayed directories",
@@ -108,7 +108,7 @@ pub(super) fn invalid_restart_recovery_input_card(input: &str) -> String {
 
 pub(super) fn restart_cwd_recovery_prompt() -> String {
     format!(
-        "\n{ANSI_WARN}{ANSI_BOLD}Directory choices unavailable{ANSI_RESET}\n  Timem could not reload the Host's current directory choices.\n  No message or directory choice will be sent until they are reloaded.\n\n  {ANSI_BOLD}1{ANSI_RESET}  Retry loading choices  {ANSI_DIM}(Enter){ANSI_RESET}\n  {ANSI_BOLD}2{ANSI_RESET}  Detach for now       {ANSI_DIM}(session keeps running){ANSI_RESET}\n  {ANSI_DIM}Aliases: !retry / !q{ANSI_RESET}\n\n{ANSI_BRIGHT_TIMEM}{ANSI_BOLD}recovery ❯❯{ANSI_RESET} "
+        "\n{ANSI_WARN}{ANSI_BOLD}Directory choices unavailable{ANSI_RESET}\n  Timem could not reload the Host's current directory choices.\n  No message or directory choice will be sent until they are reloaded.\n\n  {ANSI_BOLD}1{ANSI_RESET}  Retry loading choices  {ANSI_DIM}(Enter){ANSI_RESET}\n  {ANSI_BOLD}2{ANSI_RESET}  Detach for now       {ANSI_DIM}(Agent keeps running){ANSI_RESET}\n  {ANSI_DIM}Aliases: !retry / !q{ANSI_RESET}\n\n{ANSI_BRIGHT_TIMEM}{ANSI_BOLD}recovery ❯❯{ANSI_RESET} "
     )
 }
 
@@ -166,7 +166,7 @@ pub(super) fn session_selector(sessions: &[AttachSession], selected: usize) -> S
         .unwrap_or(1);
 
     let mut out = format!(
-        "{ANSI_BOLD}Select a session{ANSI_RESET} {ANSI_DIM}(↑/↓ move · Enter attach · Esc exit){ANSI_RESET}\r\n"
+        "{ANSI_BOLD}Select an Agent{ANSI_RESET} {ANSI_DIM}(↑/↓ move · Enter attach · Esc exit){ANSI_RESET}\r\n"
     );
     for (index, session) in sessions.iter().enumerate() {
         let marker = if index == selected {
@@ -194,7 +194,7 @@ pub(super) fn session_selector(sessions: &[AttachSession], selected: usize) -> S
 pub(super) fn connected_intro(session: &AttachSession, working: bool) -> String {
     let state = if working { "Working" } else { "Idle" };
     format!(
-        "{ANSI_BRIGHT_TIMEM}{TIMEM_LOGO}{ANSI_RESET} {ANSI_BOLD}attach{ANSI_RESET}\n  {ANSI_BOLD}{}{ANSI_RESET}  {ANSI_DIM}{}{ANSI_RESET}\n  State: {state} · Workers: {}\n  Directory: {}\n\n{ANSI_DIM}Input while idle starts a new turn; input while working adds a supplement.\nChoices use 1/2(/3).  !c cancels the active turn · !s stops the session · Ctrl+C detaches only.{ANSI_RESET}",
+        "{ANSI_BRIGHT_TIMEM}{TIMEM_LOGO}{ANSI_RESET} {ANSI_BOLD}attach{ANSI_RESET}\n  {ANSI_BOLD}{}{ANSI_RESET}  {ANSI_DIM}{}{ANSI_RESET}\n  State: {state} · Workers: {}\n  Directory: {}\n\n{ANSI_DIM}Input while idle starts a new turn; input while working adds a supplement.\nChoices use 1/2(/3).  !c cancels the active turn · !s stops the Agent · Ctrl+C detaches only.{ANSI_RESET}",
         session.display_name, session.session_id, session.worker_count, session.current_dir,
     )
 }
@@ -304,7 +304,7 @@ pub(super) fn restart_cwd_prompt(decision: &Value) -> Option<String> {
     let keep_note = if available { "" } else { "  (unavailable)" };
     let aliases = if available { "!k / !r" } else { "!r" };
     Some(format!(
-        "\n{ANSI_WARN}{ANSI_BOLD}Action required{ANSI_RESET}\n  Choose the working directory for this restored session.\n\n  Session: {session_cwd}\n  Host:    {runtime_cwd}\n\n  {ANSI_BOLD}1{ANSI_RESET}  Keep session directory{keep_note}\n  {ANSI_BOLD}2{ANSI_RESET}  Use host directory\n  {ANSI_DIM}Aliases: {aliases}{ANSI_RESET}\n\n{ANSI_BRIGHT_TIMEM}{ANSI_BOLD}choice ❯❯{ANSI_RESET} "
+        "\n{ANSI_WARN}{ANSI_BOLD}Action required{ANSI_RESET}\n  Choose the working directory for this restored Agent.\n\n  Agent: {session_cwd}\n  Host:    {runtime_cwd}\n\n  {ANSI_BOLD}1{ANSI_RESET}  Keep Agent directory{keep_note}\n  {ANSI_BOLD}2{ANSI_RESET}  Use host directory\n  {ANSI_DIM}Aliases: {aliases}{ANSI_RESET}\n\n{ANSI_BRIGHT_TIMEM}{ANSI_BOLD}choice ❯❯{ANSI_RESET} "
     ))
 }
 
@@ -558,7 +558,7 @@ pub(super) fn worker_event_summary(payload: &Value) -> Option<String> {
                 .and_then(Value::as_str)
                 .unwrap_or("enhanced");
             Some(format!(
-                "{ANSI_INFO}Reasoning upgraded{ANSI_RESET} · {from} → {to}"
+                "{ANSI_INFO}Reasoning level{ANSI_RESET} · {from} → {to}"
             ))
         }
         "subworker_turn_finished" => {
@@ -676,7 +676,7 @@ mod tests {
         let lines = plain.lines().collect::<Vec<_>>();
         assert_eq!(
             lines[0],
-            "Select a session (↑/↓ move · Enter attach · Esc exit)"
+            "Select an Agent (↑/↓ move · Enter attach · Esc exit)"
         );
         assert!(lines[1].contains(" 1  Alpha"));
         assert!(lines[1].contains("idle"));
@@ -814,7 +814,7 @@ mod tests {
             }))
             .expect("restart prompt"),
         );
-        assert!(restart.contains("1  Keep session directory  (unavailable)"));
+        assert!(restart.contains("1  Keep Agent directory  (unavailable)"));
         assert!(restart.contains("2  Use host directory"));
         assert!(restart.contains("Aliases: !r"));
         assert!(!restart.contains("!k / !r"));
@@ -826,7 +826,7 @@ mod tests {
         assert!(recovery.contains("Directory choices unavailable"));
         assert!(recovery.contains("No message or directory choice will be sent"));
         assert!(recovery.contains("1  Retry loading choices  (Enter)"));
-        assert!(recovery.contains("2  Detach for now       (session keeps running)"));
+        assert!(recovery.contains("2  Detach for now       (Agent keeps running)"));
         assert!(recovery.contains("Aliases: !retry / !q"));
         assert!(recovery.contains("recovery ❯❯"));
 

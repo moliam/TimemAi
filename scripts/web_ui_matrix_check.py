@@ -108,6 +108,7 @@ def evidence_exists(token: str) -> bool:
 HOST_RUNTIME_ROWS = {
     "Authenticated local host",
     "Session creation and naming",
+    "Session Skills",
     "Per-session runtime profile",
     "Multi-session topic isolation",
     "Worker hierarchy and state",

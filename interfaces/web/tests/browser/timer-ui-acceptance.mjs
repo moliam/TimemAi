@@ -57,8 +57,24 @@ const timerFiredTurn = () => ({
 });
 const plainTaskTurn = () => ({
   turn_id: "turn-plain-task", state: "finished", created_at_ms: now,
-  user_entries: [{ kind: "task", text: "手动输入的任务", created_at_ms: now }],
+  user_entries: [
+    { kind: "task", text: "手动输入的任务", created_at_ms: now },
+    { kind: "approval", text: "internal approval", created_at_ms: now },
+    { kind: "supplement", text: "[timer:示例] 这是用户原文", created_at_ms: now + 1 },
+    // Mail that lands while a human-requested Turn is running belongs to the
+    // work stream, like the supplement above; the bubble keeps only the task.
+    // The body is deliberately longer than the card: a nowrap system entry must
+    // never widen the work-stream column (it used to break into side-by-side
+    // columns because the supplement line was a wrapping column flex box).
+    { kind: "mailbox", text: "id_peer 发来 mail:\n请顺便检查 README。" + "无空格长正文用于验证系统注入条目不会撑破工作流卡片".repeat(12), created_at_ms: now + 2 },
+    { kind: "mailbox_status", text: "[mailbox] 已读通知", created_at_ms: now + 2 },
+    { kind: "resource_observation", text: "资源使用提醒", created_at_ms: now + 3 },
+  ],
   events: [], final_answer: "完成。", completion: { stop_reason: "TurnComplete" },
+});
+const resumeTurn = () => ({
+  ...plainTaskTurn(), turn_id: "turn-direct-resume", created_at_ms: now + 4,
+  user_entries: [{ kind: "resume_directly", text: "internal resume", created_at_ms: now + 4 }],
 });
 const worker = (state) => ({
   worker_id: "worker-1", context_id: "context-1", display_name: "Primary",
@@ -71,7 +87,7 @@ const session = () => ({
   timers: authoritativeTimers,
   contexts: [{ context_id: "context-1", current_dir: "/work", worker_ids: ["worker-1"] }],
   workers: [worker("ready")], active_context_id: "context-1", primary_worker_id: "worker-1",
-  attachments: [], roles: [], messages: [], turns: [plainTaskTurn(), timerFiredTurn()],
+  attachments: [], roles: [], messages: [], turns: [plainTaskTurn(), timerFiredTurn(), resumeTurn()],
   history_before_cursor: null, history_has_more: false,
   active_turn_id: null, cancelling_turn_id: null, pending_turn_id: null,
   message_queue: {
@@ -334,6 +350,72 @@ async function main() {
   try {
     await waitFor(() => exists(".timer-header-button"), "timer header button missing");
 
+    // The user frame and work stream share a renderer. A literal timer
+    // prefix is still user text; neither surface may infer a scheduled turn.
+    await waitFor(() => exists('.turn-user-entry.task'), "manual task missing");
+    const resume = '[data-turn-id="turn-direct-resume"]';
+    await waitFor(() => exists(resume), "direct resume turn missing");
+    assert(!await exists(`${resume} .turn-user-frame`), "internal resume created a user bubble");
+    assert(!await exists(".turn-user-entry.approval"), "internal approval leaked into a mixed bubble");
+    await click(`document.querySelector('[data-turn-id="turn-plain-task"] .work-collapse-toggle[aria-expanded="false"]')?.click()`);
+    await waitFor(() => exists('.user-supplement-line'), "work stream supplement missing");
+    for (const [selector, text] of [
+      [".turn-user-entry.task", "手动输入的任务"],
+      [".turn-user-entry.supplement", "[timer:示例] 这是用户原文"],
+      [".user-supplement-line", "[timer:示例] 这是用户原文"],
+    ]) {
+      assert(!await exists(`${selector} .timer-entry-head`), `${selector} mislabelled as a timer`);
+      const body = await browser.evaluate(`document.querySelector('${selector} .user-plain-text')?.textContent`);
+      assert(body === text, `${selector} changed user text: ${JSON.stringify(body)}`);
+    }
+    assert(!await exists(".turn-user-entry:not(.timer) .timer-entry-badge"), "alarm on non-timer entry");
+    // Mid-turn mail and its receipt sit in the work stream only; the user
+    // bubble of a human-started Turn no longer carries them.
+    const plain = '[data-turn-id="turn-plain-task"]';
+    assert(!await exists(`${plain} .turn-user-entry.mailbox`), "mid-turn mail leaked into the user bubble");
+    assert(await exists(`${plain} .user-supplement-line .mailbox-entry-head`), "mid-turn mail missing from the work stream");
+    const streamMail = await browser.evaluate(`Array.from(document.querySelectorAll('${plain} .user-supplement-line')).filter(line => line.querySelector('.mailbox-entry-head')).map(line => line.textContent)`);
+    assert(streamMail.length === 2, `expected the mail and its receipt in the stream: ${JSON.stringify(streamMail)}`);
+    assert(streamMail.some(text => text.includes("id_peer") && text.includes("请顺便检查 README。")), `mail sender/body missing: ${JSON.stringify(streamMail)}`);
+    assert(streamMail.includes("已读通知"), `mailbox receipt missing or duplicated: ${JSON.stringify(streamMail)}`);
+    const streamMailBounds = async (expanded) => {
+      const line = `${plain} .user-supplement-line:has(.mailbox-entry-head)`;
+      if (expanded) await browser.evaluate(`document.querySelector('${line} .system-entry-toggle')?.click()`);
+      await browser.evaluate(`new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame)))`);
+      const toggle = await browser.evaluate(`Boolean(document.querySelector('${line} .system-entry-toggle'))`);
+      return { toggle, geometry: await browser.evaluate(
+        `(() => { const line = document.querySelector('${line}'); const item = line.closest('.turn-work-item'); const body = line.querySelector('.system-entry-text-body');
+           const rect = item.getBoundingClientRect();
+           return { expanded: line.querySelector('.system-entry-text').classList.contains('expanded') === ${expanded},
+                    itemOverflow: item.scrollWidth - item.clientWidth, lineOverflow: line.scrollWidth - line.clientWidth,
+                    bodyWhiteSpace: getComputedStyle(body).whiteSpace, withinViewport: rect.right <= innerWidth + 1,
+                    bodyClipped: ${expanded} || body.scrollWidth > body.clientWidth }; })()`),
+      };
+    };
+    const collapsedMail = await streamMailBounds(false);
+    assert(collapsedMail.toggle, "long mail body must offer an expand toggle");
+    assert(collapsedMail.geometry.expanded && collapsedMail.geometry.itemOverflow <= 1 && collapsedMail.geometry.lineOverflow <= 1
+      && collapsedMail.geometry.withinViewport && collapsedMail.geometry.bodyClipped && collapsedMail.geometry.bodyWhiteSpace === "nowrap",
+      `collapsed long mail must stay inside its card: ${JSON.stringify(collapsedMail.geometry)}`);
+    const expandedMail = await streamMailBounds(true);
+    assert(expandedMail.geometry.expanded && expandedMail.geometry.itemOverflow <= 1 && expandedMail.geometry.lineOverflow <= 1
+      && expandedMail.geometry.withinViewport && expandedMail.geometry.bodyWhiteSpace === "pre-wrap",
+      `expanded long mail must wrap inside its card: ${JSON.stringify(expandedMail.geometry)}`);
+    await streamMailBounds(false);
+    assert(await exists('[data-turn-id="turn-timer-fired"] .turn-user-entry.timer'), "timer-only turn must keep its bubble entry");
+    const observation = await browser.evaluate(`document.querySelector('.turn-user-entry.resource_observation .system-entry-text-body')?.textContent`);
+    assert(observation === "资源使用提醒", "resource notification body missing");
+
+    const checkQueueAlignment = async () => {
+      const edges = await browser.evaluate(`(() => {
+        const queue = document.querySelector('.queued-message-list').getBoundingClientRect();
+        const composer = document.querySelector('.composer').getBoundingClientRect();
+        return { viewport: innerWidth, left: queue.left - composer.left, right: queue.right - composer.right };
+      })()`);
+      assert(Math.abs(edges.left) <= 1 && Math.abs(edges.right) <= 1,
+        `queued panel must align with the input box, not the navigation buttons: ${JSON.stringify(edges)}`);
+    };
+
     // A queued timer row keeps the host's alarm identity, shows the timer
     // name, strips the raw wire prefix from its body, and keeps a live
     // countdown to the queue-wait deadline.
@@ -362,6 +444,7 @@ async function main() {
     // The collapsed one-line queue summary keeps the same timer identity.
     await click(`document.querySelector('.queued-message-panel-toggle')?.click()`);
     await waitFor(() => exists(".queued-message-summary .queued-message-timer"), "collapsed queued timer badge missing");
+    await checkQueueAlignment();
     assert(
       await browser.evaluate(`document.querySelector('.queued-message-summary .queued-message-timer-name')?.textContent === '每日提醒'`),
       "collapsed queued timer name missing",
@@ -777,6 +860,7 @@ async function main() {
           };
         })()`);
         assert(queueBounds, `queued timer row missing at ${theme}/${width}`);
+        await checkQueueAlignment();
         assert(
           queueBounds.listLeft >= -1 && queueBounds.listRight <= queueBounds.viewport + 1,
           `queued message panel overflow at ${theme}/${width}: ${JSON.stringify(queueBounds)}`,

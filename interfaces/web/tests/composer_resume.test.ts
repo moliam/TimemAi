@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { zh } from "../src/i18n/strings.zh";
+import { isVisibleUserEntry } from "../src/user_message_history";
 
 const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
 
@@ -24,6 +25,11 @@ describe("composer direct resume", () => {
   });
 
   it("keeps the internal resume instruction out of user message bubbles", () => {
-    expect(source.match(/entry\.kind !== "resume_directly"/g)?.length).toBeGreaterThanOrEqual(2);
+    const entries = ["resume_directly", "task", "approval", "supplement"].map((kind) => ({
+      kind, text: "same text", created_at_ms: 1,
+    }));
+    expect(entries.filter(isVisibleUserEntry).map((entry) => entry.kind)).toEqual([
+      "task", "supplement",
+    ]);
   });
 });

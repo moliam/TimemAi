@@ -221,21 +221,10 @@ fn enqueue_reserved_browser_command(
     command_tx: &tokio_mpsc::Sender<BrowserCommand>,
     mut command: BrowserCommand,
 ) -> BrowserCommandEnqueueOutcome {
-    if let Some((key, lane)) = command_lane(state, &command.command) {
-        match lane.issue() {
-            Ok(ticket) => {
-                command.accepted_lane = Some(AcceptedCommandLane {
-                    key,
-                    lane,
-                    lanes: Arc::clone(&state.command_lanes),
-                    ticket,
-                })
-            }
-            Err(error) => {
-                return reject_reserved_enqueue(state, command, error);
-            }
-        }
-    }
+    command.accepted_lane = match issue_command_lane(state, &command.command) {
+        Ok(lane) => lane,
+        Err(error) => return reject_reserved_enqueue(state, command, error),
+    };
     let command_id = command.command_id.clone();
     match command_tx.try_send(command) {
         Ok(()) => BrowserCommandEnqueueOutcome::Accepted(command_id),
@@ -289,6 +278,16 @@ pub(super) fn execute_browser_command(
     port: u16,
     browser_command: BrowserCommand,
 ) -> BrowserCommandCompletion {
+    execute_browser_command_checked(state, port, browser_command, None, || true)
+}
+
+pub(super) fn execute_browser_command_checked(
+    state: &AppState,
+    port: u16,
+    browser_command: BrowserCommand,
+    external: Option<&agent_api::Access>,
+    authorized: impl FnOnce() -> bool,
+) -> BrowserCommandCompletion {
     let BrowserCommand {
         command_id,
         command,
@@ -315,6 +314,17 @@ pub(super) fn execute_browser_command(
     let direct_result = command.result_is_direct();
     let waits_for_core_acceptance = command.waits_for_core_acceptance();
     let mutation_lane = command.mutation_lane();
+    // Across sockets, a later ticket may reach the worker first. Never
+    // hold the global barrier while waiting for the command ahead of us:
+    // it may need that very barrier to advance this lane.
+    let _lane_guard = match accepted_lane
+        .as_ref()
+        .map(|accepted| accepted.lane.enter(accepted.ticket))
+        .transpose()
+    {
+        Ok(guard) => guard,
+        Err(error) => return rejected_browser_command(state, command_id.as_deref(), error),
+    };
     let _global_write_guard;
     let _global_read_guard;
     if mutation_lane.is_some() && command.uses_global_mutation_barrier() {
@@ -345,14 +355,6 @@ pub(super) fn execute_browser_command(
         _global_write_guard = None;
         _global_read_guard = None;
     }
-    let _lane_guard = match accepted_lane
-        .as_ref()
-        .map(|accepted| accepted.lane.enter(accepted.ticket))
-        .transpose()
-    {
-        Ok(guard) => guard,
-        Err(error) => return rejected_browser_command(state, command_id.as_deref(), error),
-    };
     let is_mem_switch = matches!(command, ClientCommand::MemSwitch { .. });
     let mem_epoch_guard = if is_mem_switch {
         None
@@ -370,7 +372,16 @@ pub(super) fn execute_browser_command(
             "command_mem_epoch_stale".to_string(),
         );
     }
-    let handled = handle_command_with_id(state, port, command_id.as_deref(), command);
+    if !authorized() {
+        return rejected_browser_command(
+            state,
+            command_id.as_deref(),
+            "external_access_disabled".into(),
+        );
+    }
+    let handler_started_ms = now_ms();
+    let handled =
+        handle_command_with_external_access(state, port, command_id.as_deref(), command, external);
     if trace_kind != "other" {
         state.runtime_log.record(
             "server_execute_handled",
@@ -379,6 +390,7 @@ pub(super) fn execute_browser_command(
                 "session_id": trace_session_id,
                 "command_id": command_id,
                 "execute_ms": now_ms().saturating_sub(execute_started_ms),
+                "wait_ms": handler_started_ms.saturating_sub(execute_started_ms),
                 "ok": handled.is_ok(),
             }),
         );
@@ -513,10 +525,31 @@ pub(super) fn command_lane(
     })
 }
 
+pub(super) fn issue_command_lane(
+    state: &AppState,
+    command: &ClientCommand,
+) -> Result<Option<AcceptedCommandLane>, String> {
+    if command.mutation_lane().is_none() {
+        return Ok(None);
+    }
+    let (key, lane) =
+        command_lane(state, command).ok_or_else(|| "command_lane_store_poisoned".to_string())?;
+    let ticket = lane.issue()?;
+    Ok(Some(AcceptedCommandLane {
+        key,
+        lane,
+        lanes: Arc::clone(&state.command_lanes),
+        ticket,
+    }))
+}
+
 fn durable_command_result(event: &WireEvent) -> Option<Value> {
     if matches!(
         event,
-        WireEvent::SessionApiKeyRevealed { .. }
+        WireEvent::SessionSystemPromptResult { .. }
+            | WireEvent::SkillResult { .. }
+            | WireEvent::DefaultSkillResult { .. }
+            | WireEvent::SessionApiKeyRevealed { .. }
             | WireEvent::McpServerSecretsRevealed { .. }
             | WireEvent::ModelEndpointSecretRevealed { .. }
             | WireEvent::ModelEndpointShareExported { .. }
@@ -584,6 +617,9 @@ pub(super) fn command_ack(
 }
 
 fn validate_command_id(command_id: &str) -> Result<(), String> {
+    if command_id.starts_with(agent_api::COMMAND_PREFIX) {
+        return Err("command_id_reserved".to_string());
+    }
     if command_id.is_empty() {
         return Err("command_id_empty".to_string());
     }

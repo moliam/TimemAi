@@ -7,7 +7,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $RootDir = $PSScriptRoot
-$MinRustVersion = [Version]'1.83.0'
+$MinRustVersion = [Version]'1.89.0'
+$RustHost = 'x86_64-pc-windows-msvc'
 
 function Get-CommandPath([string]$Name) {
     $command = Get-Command $Name -ErrorAction SilentlyContinue
@@ -15,21 +16,56 @@ function Get-CommandPath([string]$Name) {
     $command.Source
 }
 
+# Use exactly the same launcher for the version probes and both build steps.
+function Select-RustToolchain([string]$Cargo, [string]$Rustc, [string]$Toolchain) {
+    if (-not $Cargo -or -not $Rustc) { return $false }
+    $cargoPrefix = @()
+    $rustcPrefix = @()
+    if ($Toolchain) {
+        $cargoPrefix = @('run', $Toolchain, 'cargo')
+        $rustcPrefix = @('run', $Toolchain, 'rustc')
+    }
+    $cargoInfo = & $Cargo @cargoPrefix --version 2>$null
+    if ($LASTEXITCODE -ne 0 -or "$cargoInfo" -notmatch '^cargo (\d+\.\d+\.\d+)\b') { return $false }
+    if ([Version]$Matches[1] -lt $MinRustVersion) { return $false }
+    $rustInfo = (& $Rustc @rustcPrefix -vV 2>$null) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $rustInfo -notmatch '(?m)^release: (\d+\.\d+\.\d+)\b') { return $false }
+    if ([Version]$Matches[1] -lt $MinRustVersion -or ($rustInfo -split "`n") -notcontains "host: $RustHost") { return $false }
+    $script:CargoPath = $Cargo
+    $script:CargoPrefix = $cargoPrefix
+    Write-Host "Using $cargoInfo ($RustHost)."
+    return $true
+}
+
+function Initialize-RustToolchain {
+    if (Select-RustToolchain (Get-CommandPath 'cargo.exe') (Get-CommandPath 'rustc.exe')) { return }
+    $rustup = Get-CommandPath 'rustup.exe'
+    if (-not $rustup) {
+        throw "Install Rust and Cargo >= $MinRustVersion for $RustHost from https://rustup.rs/ or use the prebuilt Windows archive."
+    }
+    foreach ($line in (& $rustup toolchain list)) {
+        if ($line -match '^(stable|\d+\.\d+\.\d+)-x86_64-pc-windows-msvc(?:\s|$)') {
+            if (Select-RustToolchain $rustup $rustup "$($Matches[1])-$RustHost") { return }
+        }
+    }
+    if ($env:TIMEM_SHELL_SKIP_RUST_INSTALL -eq '1') {
+        throw "Rust and Cargo >= $MinRustVersion for $RustHost are required; automatic installation is disabled."
+    }
+    $toolchain = "$MinRustVersion-$RustHost"
+    Write-Host "Installing Rust $toolchain for this build..."
+    & $rustup toolchain install $toolchain --profile minimal --no-self-update
+    if ($LASTEXITCODE -ne 0 -or -not (Select-RustToolchain $rustup $rustup $toolchain)) {
+        throw "Could not prepare Rust $toolchain. Check the rustup output above."
+    }
+}
+
 function Assert-WindowsPrerequisites {
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'Timem requires 64-bit Windows.' }
-    $script:CargoPath = Get-CommandPath 'cargo.exe'
-    $rustc = Get-CommandPath 'rustc.exe'
-    if (-not $script:CargoPath -or -not $rustc) {
-        throw 'Install stable Rust for x86_64-pc-windows-msvc from https://rustup.rs/, reopen PowerShell, and rerun .\install.ps1.'
-    }
-    $versionText = (& $rustc --version).Split(' ', [StringSplitOptions]::RemoveEmptyEntries)[1].Split('-')[0]
-    if ([Version]$versionText -lt $MinRustVersion) {
-        throw "Rust $MinRustVersion or newer is required. Run 'rustup update stable'."
-    }
-    $hostTriple = (& $rustc -vV | Select-String '^host:').Line.Split(':', 2)[1].Trim()
-    if ($hostTriple -ne 'x86_64-pc-windows-msvc') {
-        throw "The x86_64-pc-windows-msvc Rust host is required; found $hostTriple."
-    }
+    $previousAutoInstall = $env:RUSTUP_AUTO_INSTALL
+    try {
+        $env:RUSTUP_AUTO_INSTALL = '0'
+        Initialize-RustToolchain
+    } finally { $env:RUSTUP_AUTO_INSTALL = $previousAutoInstall }
 
     $script:VsDevCmdPath = $null
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -46,6 +82,7 @@ function Assert-WindowsPrerequisites {
 }
 
 function Invoke-Cargo([string[]]$Arguments) {
+    $Arguments = $script:CargoPrefix + $Arguments
     if ($script:VsDevCmdPath) {
         $quotedCargo = '"' + $script:CargoPath + '"'
         $argumentLine = ($Arguments | ForEach-Object {
@@ -109,23 +146,25 @@ function Add-UserPathEntry([string]$Directory) {
 }
 
 function Invoke-TimemInstall {
-    Assert-WindowsPrerequisites
     if (-not (Test-Path (Join-Path $RootDir 'interfaces\web\dist\index.html'))) {
         throw 'Embedded Timem Web assets are missing from this source package.'
     }
     Push-Location $RootDir
     try {
+        Assert-WindowsPrerequisites
         Write-Host 'Fetching locked Rust dependencies...'
-        Invoke-Cargo @('fetch', '--locked')
+        Invoke-Cargo @('fetch', '--locked', '--target', $RustHost)
         Write-Host 'Building the unified Timem CLI for Windows...'
         Invoke-Cargo @('build', '--locked', '--release', '--bin', 'timem')
     } finally { Pop-Location }
 
     $timem = Join-Path $RootDir 'target\release\timem.exe'
     $tips = Join-Path $RootDir 'resources\reminder_tips.json'
-    foreach ($path in @($timem, $tips)) { if (-not (Test-Path $path)) { throw "Missing output: $path" } }
+    $diagram = Join-Path $RootDir 'resources\capabilities\skills\timem_diagram\SKILL.md'
+    foreach ($path in @($timem, $tips, $diagram)) { if (-not (Test-Path $path)) { throw "Missing output: $path" } }
     Install-CommandArtifacts $timem $InstallDir
     Copy-FileAtomically $tips (Join-Path $ResourceDir 'reminder_tips.json')
+    Copy-FileAtomically $diagram (Join-Path $ResourceDir 'skills\timem_diagram\SKILL.md')
     $pathAdded = -not $SkipPathUpdate -and (Add-UserPathEntry $InstallDir)
 
     Write-Host ''

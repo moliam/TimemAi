@@ -5,6 +5,9 @@ the full setup reference.
 
 ## Install
 
+To run Timem without installing Rust or a compiler, use a
+[prebuilt release archive](#prebuilt-release-archives).
+
 ### One-line install from the latest Release
 
 macOS/Linux:
@@ -69,7 +72,7 @@ each with a `.sha256` sidecar.
 
 Extract the archive, add the extracted directory to PATH, and run `timem`. The
 archive contains only the executable, the `timem-web` compatibility alias, the
-shipped `reminder_tips.json`, and a package README; Rust, build tools, and
+shipped `reminder_tips.json`, `skills/timem_diagram/SKILL.md`, and a package README; Rust, build tools, and
 Node.js are not required. Updates replace the executable only: exit Timem first
 on Windows, extract the newer archive over the same directory, and MEM
 workspaces, Sessions, credentials, and user configuration stay untouched.
@@ -122,7 +125,7 @@ Compatibility contract of both upgraders:
 
 Both online and checkout flows are source builds. They require:
 
-- Windows: stable Rust with the `x86_64-pc-windows-msvc` host and Microsoft
+- Windows: rustup or compatible Rust with the `x86_64-pc-windows-msvc` host and Microsoft
   Visual C++ Build Tools with the x64 C++ workload. `install.ps1` locates and
   initializes `VsDevCmd.bat`; it does not require an administrator shell.
 - macOS: Xcode Command Line Tools and `curl`.
@@ -130,17 +133,27 @@ Both online and checkout flows are source builds. They require:
   possible `install.sh` installs missing packages through the system package
   manager.
 
-On macOS/Linux, if Rust/cargo is missing, `install.sh` installs the Rust toolchain
-with rustup. Cargo 1.83+ is required. To disable automatic Rust install/update:
+Source builds require **Rust and Cargo 1.89.0 or newer**. Just run the installer;
+no toolchain prefix or directory override is needed. Before fetching dependencies,
+the installer checks both tools, reuses a compatible active toolchain or looks for
+an installed native stable or numbered release. If necessary, rustup installs the
+minimum toolchain with the minimal profile alongside existing versions. Selection
+is local to the build; it does not switch an existing rustup default.
+
+On macOS/Linux, `install.sh` can also bootstrap rustup. Windows users without
+rustup or a compatible MSVC toolchain can install rustup or use the prebuilt
+archive. Set `TIMEM_SHELL_SKIP_RUST_INSTALL=1` to allow only installed toolchains;
+if none qualifies, the installer stops before fetching crates. For example:
 
 ```bash
 TIMEM_SHELL_SKIP_RUST_INSTALL=1 ./install.sh
 ```
 
-Both platform installers run:
+Both installers use the same selected toolchain for these steps. Prefetching is
+limited to the native host so a download for an unrelated platform cannot block it:
 
 ```bash
-cargo fetch --locked
+cargo fetch --locked --target "$(rustc -vV | awk '/^host: / {print $2}')"
 cargo build --locked --release --bin timem
 ```
 
@@ -148,6 +161,7 @@ They install:
 
 - `timem`: the single executable; Web is the default mode and `--shell` selects the terminal UI
 - `timem-web`: a compatibility symlink on macOS/Linux or forwarding `.cmd` shim on Windows, not a second executable
+- `resources/skills/timem_diagram/SKILL.md`: built-in [diagram Skill](session-skills.md) under the same installed product resource root. It is on by default unless the MEM has a saved default list or the session has its own selection. The catalog verifies the document against the executable; a standalone or binary-only update can use the embedded copy. No user or third-party Skill directory is modified. `timem diagram --help` verifies the CLI compiled into the same executable. Draw and publish use the current Timem Session through the foreground shell; no extra package, daemon, or PATH setup is needed.
 - `resources/reminder_tips.json`: runtime-loaded default reminder schedules, normally under `~/.local/share/timem/resources` on macOS/Linux or `%LOCALAPPDATA%\TimemAi\share\timem\resources` on Windows
 
 The completion message leads with `timem`. No env file is required to open the
@@ -289,6 +303,12 @@ Use environment variables below when supplying defaults for new Sessions,
 running the terminal UI, or automating startup. They are optional for opening
 and configuring Timem Web.
 
+### External Agent access
+
+Start with `timem --agent-api` to let other Agents talk to an existing Session.
+They use the same Host address and (for remote access with `--public`) the same
+WebUI token. See [Agent API, Skill and Feishu setup](agent-api.md).
+
 ## Env Files
 
 Timem reads process environment variables. It does not load env files
@@ -337,6 +357,8 @@ export TIMEM_API_KEY=...
 export TIMEM_API_PROTOCOL=openai-responses
 export TIMEM_BASE_URL=https://api.openai.com/v1
 export TIMEM_MODEL=...
+# 可选：上下文压缩优先使用 OpenAI 原生 compaction（默认关闭；网关不支持时自动回退到模型驱动压缩）
+export TIMEM_NATIVE_COMPACTION=1
 ```
 
 Anthropic:
@@ -398,6 +420,10 @@ export TIMEM_BASH_APPROVAL=approve
 export TIMEM_WORK_INSTRUCTIONS=silent
 ```
 
+`TIMEM_FEISHU_CLI_PATH` names the `lark-cli` executable the Host probes for the
+Feishu panel (default: `lark-cli` on `PATH`). Set it when the Host is started
+from a desktop launcher whose `PATH` lacks the package manager's bin directory.
+
 `TIMEM_WORK_INSTRUCTIONS` controls Claude/Codex-compatible instruction loading:
 
 - `silent`: auto-load and notify
@@ -412,7 +438,7 @@ walk stops at the instruction home or the filesystem root and is bounded to 16
 levels); global scope covers `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`.
 `TIMEM_WORK_INSTRUCTION_HOME` relocates the global instruction home for
 sandboxes and containers. In the Web header popover
-(model button → 上下文管理), every discovered file gets a checkbox that decides
+(model button → 模型与上下文 popover), every discovered file gets a checkbox that decides
 whether it stays resident in context; the `Timem.md` session work file is
 always resident. Selections are per-session, validated against the current
 candidate set (unknown paths fail closed), persisted with the session, and each
@@ -443,6 +469,16 @@ without approval) still clears the block for the rest of the turn.
 
 - `ask`: prompt before risky/local command execution
 - `approve`: approve by policy for the current host; this is the default when unset
+
+`TIMEM_INCLUDE_REASONING_IN_CONTEXT` mirrors the system switch "思维链加入上下文"
+(`on`/`off`): `on` replays the provider reasoning of each model response into the
+next prompt as `model_reasoning` slices. New and restored Sessions inherit the
+current system switch (off for new installations). Turning it off does not delete existing slices. The header "模型与上下文" popover's 「上下文」 block has a
+per-Agent "加入思考链" checkbox: ticking or clearing it pins an explicit choice for
+that Agent (shown as 已单独设置, with a 默认 button that drops the pin again); the
+pinned choice survives a restore, and a system switch change only moves Agents that
+follow the default. Setting this key in the per-Session runtime options editor is
+recorded as the same explicit override.
 
 ## Reminder tips
 
@@ -708,16 +744,20 @@ Web:
   long local action still holds the turn, Timem interrupts that local action and sends a
   state-aware follow-up containing current running work plus the supplement instead of
   waiting for the action to finish.
-- The sidebar supports persistent Session groups. Groups can be created,
-  renamed, collapsed, and deleted only while empty. Group order is fixed by
-  creation order and cannot be dragged or otherwise reordered. A Group that
-  contains Sessions cannot be deleted. **Unsorted** is a permanent built-in
-  group: it can be collapsed and used to create Sessions, but cannot be renamed,
-  reordered, or deleted. Each group heading has its own New Session button; the
-  selected group is fixed when
-  the Session is created and Sessions cannot later be moved between groups.
-  Sessions restored from older metadata without a `group_id` appear in
-  **Unsorted** without any migration prompt.
+- The folded icon in the Session sidebar shows the current view: a folder for
+  **Grouped** or a clock for **Timeline** (default). Click it to switch views.
+  The browser remembers the choice. Timeline lists all Sessions under **Recent**,
+  newest activity first. The order updates immediately using 45-minute time
+  slots starting at local midnight. Sessions in the same slot keep their
+  relative order. For example, 12:00 and 12:44 share a slot, but activity at
+  12:45 moves ahead of both. Viewing a Session and restarting Timem do not
+  count as activity.
+- In Grouped, create, rename, collapse or reorder groups, reorder Sessions
+  within a group, and delete empty groups. **Unsorted** is permanent and
+  fixed at the end. A group's + preselects that group; the timeline + starts
+  at **Unsorted**. Select a different group in New Session if needed. Group
+  membership is fixed on creation. Older Sessions without a `group_id` appear
+  in **Unsorted** without a migration prompt.
 - Attachments are stored under the active MEM and passed to the active
   turn.
 - Stop cancels all workers in the active Session; the next send starts from the

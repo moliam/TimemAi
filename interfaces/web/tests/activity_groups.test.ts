@@ -161,6 +161,22 @@ describe("tool activity grouping", () => {
  expect(runs[0].startIndex).toBe(0);
  expect(runs[0].summary.label).toBe("bash 1 | self tool 1");
  });
+ it("keeps built-in tool banners out of collapsed tool runs", () => {
+ // Timer rows were the first standalone system lines; memo, mail, memory and
+ // compression banners follow the same rule so "tools xN" never hides them.
+ const banner = (tool_name: string, kind: string): Activity => ({
+ ...activity(tool_name, "completed"),
+ banner: { kind, titleKey: "tools.bannerTimerNew" },
+ });
+ const runs = summarizeConsecutiveToolActivities([
+ activity("run_bash", "completed"),
+ banner("timer_after", "timer_new"),
+ banner("memo", "memo_create"),
+ banner("mailbox", "mail_send"),
+ activity("readfile", "completed"),
+ ]);
+ expect(runs.map(run => run.summary.label)).toEqual(["bash 1", "readfile 1"]);
+ });
  it("ignores non-action activity", () => {
     const thought: Activity = {
       id: "thought",

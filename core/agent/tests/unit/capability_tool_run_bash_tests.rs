@@ -255,6 +255,8 @@ fn synthetic_managed_job(delivery: ShellJobDelivery) -> ManagedShellJob {
         created_at_ms: now_ms(),
         stdout: Arc::new(Mutex::new(BoundedShellOutput::new(false))),
         stderr: Arc::new(Mutex::new(BoundedShellOutput::new(false))),
+        cli: Mutex::new(None),
+        parallel: false,
         state: Mutex::new(ShellJobState {
             delivery,
             lifecycle: ShellJobLifecycle::Running,
@@ -415,14 +417,20 @@ fn one_refresh_orders_multiple_exits_by_completion_publication() {
         "ordered-turn",
     );
     let _ = store.spawn_background(
-        "sleep 0.2; printf second-finished",
+        // Far apart: completion publication is sequenced after each job's
+        // output drains join, and a loaded runner (macOS) can delay that by
+        // hundreds of milliseconds. The ordering under test is by completion,
+        // so the completions themselves must not be within scheduling jitter
+        // of each other.
+        "sleep 1.2; printf second-finished",
         &dir,
         "ordered-session",
         "ordered-turn",
     );
 
-    // Delay observation until both terminal states can be collected together.
-    thread::sleep(Duration::from_millis(500));
+    // Delay observation until both terminal states can be collected together
+    // (consuming is destructive, so this must not poll).
+    thread::sleep(Duration::from_millis(2000));
     let (running, updates) = store.consume_completed_for_session("ordered-session");
 
     assert!(running.is_empty());
@@ -549,6 +557,16 @@ fn concurrent_session_refreshes_never_cross_deliver_updates() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Wall-clock allowance for `count` short background jobs to be spawned,
+/// supervised and consumed. Every job costs one shell fork/exec plus a
+/// supervisor and two drain threads, and the supervisor only publishes the
+/// exit after the kernel reports the job's process group empty; on a loaded
+/// macOS runner that dwarfs the command's own runtime. The budget scales with
+/// the job count so the test still fails fast on a real leak.
+fn convergence_budget(count: usize) -> Duration {
+    Duration::from_secs(5) + Duration::from_millis(250 * count as u64)
+}
+
 #[test]
 fn repeated_refresh_across_completion_windows_loses_no_jobs() {
     let dir = tmp_memory_dir("refresh_completion_windows");
@@ -564,7 +582,7 @@ fn repeated_refresh_across_completion_windows_loses_no_jobs() {
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + convergence_budget(job_count);
     let mut delivered = Vec::new();
     loop {
         let (running, updates) = store.consume_completed_for_session("window-session");
@@ -605,7 +623,7 @@ fn many_consumed_background_jobs_leave_no_index_growth() {
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + convergence_budget(job_count);
     let mut completed = 0;
     while completed < job_count {
         let (_, updates) = store.consume_completed_for_session("many-session");

@@ -1,0 +1,140 @@
+{
+  "$schema": "provider_model_catalog.schema.json",
+  "schema_version": 2,
+  "kind": "timem.provider_model_catalog",
+  "revision": 1,
+  "activation": "runtime_supported",
+  "coverage": "specified_model_pages_only",
+  "models": [
+    {
+      "id": "kivy-deepseek-v4-1-flash-1214",
+      "revision": 1,
+      "provider_id": "openai",
+      "model_id": "kivy-deepseek-v4_1-flash-1214",
+      "label": "kivy-deepseek-v4-1-flash-1214",
+      "connection": {
+        "default_base_url": "http://llm-gateway.internal.example.com/llm-gateway/v1",
+        "allow_base_url_override": true,
+        "auth_handler": "bearer_api_key"
+      },
+      "dimensions": [
+        {
+          "id": "api.protocol",
+          "label": "API 协议",
+          "type": "enum",
+          "ordered": false,
+          "allow_unset": false,
+          "options": [
+            {
+              "id": "openai-compatible",
+              "label": "Chat Completions"
+            }
+          ],
+          "default_policy": {
+            "type": "explicit",
+            "value": "openai-compatible",
+            "source": "product"
+          },
+          "handler": "api_protocol",
+          "ui": {
+            "group": "connection",
+            "order": 10
+          },
+          "source_refs": [
+            "kivy-gateway-kivy-deepseek-v4_1-flash-1214-doc"
+          ]
+        },
+        {
+          "id": "reasoning.effort",
+          "label": "推理强度",
+          "type": "enum",
+          "ordered": true,
+          "allow_unset": true,
+          "options": [
+            {
+              "id": "none",
+              "label": "none"
+            },
+            {
+              "id": "low",
+              "label": "low"
+            },
+            {
+              "id": "high",
+              "label": "high"
+            },
+            {
+              "id": "max",
+              "label": "max"
+            }
+          ],
+          "default_policy": {
+            "official_value": "high",
+            "fallback": {
+              "type": "middle_option",
+              "candidates": [
+                "low",
+                "high",
+                "max"
+              ],
+              "even_count": "lower"
+            }
+          },
+          "handler": "reasoning_effort",
+          "ui": {
+            "group": "reasoning",
+            "order": 20
+          },
+          "source_refs": [
+            "kivy-gateway-kivy-deepseek-v4_1-flash-1214-doc"
+          ]
+        }
+      ],
+      "profiles": [
+        {
+          "protocol": "openai-compatible",
+          "route": "/chat/completions",
+          "dimension_ids": [
+            "reasoning.effort"
+          ],
+          "function_calling": "supported",
+          "required_tool_choice": false,
+          "source_refs": [
+            "kivy-gateway-kivy-deepseek-v4_1-flash-1214-doc"
+          ],
+          "binding_status": "api_reference_reviewed",
+          "bindings": [
+            {
+              "dimension": "reasoning.effort",
+              "handler": "enum_body_field",
+              "path": "/reasoning_effort"
+            }
+          ]
+        }
+      ],
+      "documented_facts": {
+        "source_refs": [
+          "kivy-gateway-kivy-deepseek-v4_1-flash-1214-doc"
+        ],
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "streaming": "supported",
+        "default_snapshot": "kivy-deepseek-v4-1-flash-1214"
+      },
+      "constraints": [],
+      "limits": {
+        "context_window_tokens": 1048576,
+        "max_input_tokens": 28000,
+        "max_output_tokens": 384000,
+        "source_refs": [
+          "kivy-gateway-kivy-deepseek-v4_1-flash-1214-doc"
+        ]
+      }
+    }
+  ]
+}

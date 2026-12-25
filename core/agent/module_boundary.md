@@ -12,6 +12,15 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
 
 ## Belongs here
 
+- Core validates the session-specific user System suffix and appends it literally
+  after the base prompt and its protocol trailer, inside the System boundary. It
+  does not belong to dynamic prompt history or context snapshots.
+
+- Both compaction strategies share `CheckpointResidents`. Runtime restatements
+  follow the checkpoint, outside shrinkable/exported history. A native record
+  covers every dynamic boundary, including tool-only batches with no slices.
+  Responses replaces only the checkpoint with its opaque item, not the resident
+  suffix. Incompatible endpoints must still be able to restore the original history.
 - Protocol-neutral runtime data structures and algorithms.
 - `command_output` owns bounded retention and post-exit drain policy for finite command bindings and tool self-tests. Platform owns interruptible pipe reads; capture deadlines do not establish descendant ownership. Finite command bindings drain output before nonblocking stdin delivery and apply one execution deadline to input backpressure and process waiting. Input setup, write failure, or exit before complete delivery cannot be reported as success; no detached writer thread is created. Command-binding timeouts and input failures retain bounded captured stdout/stderr when available, or report capture failure separately, without replacing the timeout outcome or extending execution deadlines.
 - The authoritative per-Session Turn Gate and minimal Turn reducer: durable
@@ -39,7 +48,10 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   renderers may only transform the model-facing copy.
 - Model API wire-request planning and transport, including endpoint, headers,
   payload shape, cache-control fields, structured-output fields, HTTP execution,
-  response parsing, and audit redaction metadata. Hosts should not rebuild
+  response parsing, and audit redaction metadata. `llm_request` audit events
+  include the redacted body only when the host enabled `--debug` via
+  `configure_audit_storage`; otherwise they record `body_bytes` only, so
+  prompts never land in the production audit trail. Hosts should not rebuild
   model API protocol details, execute model HTTP, or reinterpret model HTTP
   response semantics.
 - Native HTTP uses a cached current-thread runtime and connection pool. Transport
@@ -91,6 +103,12 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   type: a terminal host, server host, or desktop app may expose local command
   execution, while a mobile app or sandboxed host may not.
 - Prompt context construction and runtime-injected context sections.
+- `skills/builtin` pins the `timem_diagram` and `timem-aboutme` documents and their exact read-only URIs; the former `self-modify` and `make-ep` URIs stay read-only aliases, and `skills::Settings::read` re-keys selections saved under the former names of the same document so saved selections survive the rename, while only the current URI is listed and toggled. Bundled skills default on and follow the current MEM system opt-outs, ignoring old per-Agent bundled choices. The immutable product URI (including legacy digest selections) follows binary upgrades, while filesystem selections remain content-pinned. Only advertise and resolve the built-in guide when selected and supported. The diagram guide does not add tools. The timem-aboutme guide is the single on-demand entry for Agent-driven changes to its own persistent configuration: today it covers endpoint authoring and ordinary Skill switches for the current Agent (`self skills` / `self skill toggle`), and names the user-only system settings for built-in Skills and the system prompt instead of bypassing them. `SkillLibrary::self_catalog` is the Agent's own view: Builtin directories are removed, so a self query never lists a builtin and a toggle by id can never reach the system-managed set; `enabled` is computed against the effective selection exactly as the prompt sees it. `timem_aboutme_cli::Scope::current` runs on every foreground shell command, so it clones the bound library and cwd and scans nothing; the catalog is computed only inside the `self skills` and `self skill toggle` branches. A toggle resolves the id against the self view, refuses a builtin or unknown id before any confirmation, treats the same state as stale, asks once, and sends the previewed `path`/`enabled` plus the preview `cwd` for the Host to verify. A saved toggle applies from the next Turn; what the current Turn loaded is not reported. It exposes `endpoint` only when selected and the Host provides the private authoring path; it does not add provider definitions. Static Markdown guidance recommends charts and diagrams when they aid understanding: direct Mermaid for simple diagrams, or a relevant skill listed in `resident_skills` for complex diagrams. Never assume a specific skill is enabled.
+- `src/prompt_components.rs` maps System kinds to prompt types by allow-list; an unlisted kind falls back to `result_of_llm_action` and would be captioned as a tool result. Every new runtime narration kind (today including `turn_boundary`, the fixed note the runtime injects at the start of a Turn that follows existing history) must be added to the `runtime_note` list, never the sideband byte-gate list unless its producer is unbounded. The runtime never parses that note back.
+- `src/skill_cli.rs` owns the shared foreground channel. The compiled `timem_diagram` and `timem-aboutme` CLIs have independent gates. Runtime settings never require their own tool schema. `self` accepts at most 32 requests and one write attempt per foreground command; confirmation is separate from shell approval. The existing endpoint tool remains compatible. `run_bash` / `run_powershell` bind the current executable and a random loopback capability only to an approved foreground process tree. Never infer calls from commands or stdout. The Core worker services bounded requests during direct and parallel waits, owns Session/Turn scope and limits, and revokes the channel on completion, handoff or cancellation. Never let the child select a MEM, Session or renderer.
+- `diagram.rs` owns the restricted SVG validator, bounded optional client paint probe and offline Mermaid VM. `draw` validates and stores a draft; `publish` commits read access and emits an append-only `core.diagram.published` reference. Simple Mermaid fences remain ordinary direct Markdown. Do not describe product gallery behavior in model guidance.
+- `artifacts.rs` extends SessionStore with bounded Session-local SQLite storage independent of Delta retention. IDs never select filesystem paths. `readfile` resolves `timem://artifacts/<id>` in the bound Session, including for parallel calls; its read is not a publish. Only a published diagram can be projected to a browser. Do not infer revisions, re-inject sources or treat untrusted Markdown as publication authority.
+- `src/skills` owns bounded local Skill discovery, platform-resolved user roots (flat roots plus the public Claude Code plugin trees `~/.claude/plugins/{cache,marketplaces}` walked to depth ≤5, where the shallowest `SKILL.md` in a folder is the skill and nothing below it is one; never reading plugin enablement), MEM defaults, session overrides, reviewed-version selection, merge and metadata-only rendering. Snapshot only the ordinary user Skill template on creation and once on legacy restore, never on query or a new turn. Revision-checked bulk apply replaces ordinary user choices, preserving project/custom selections. Explicit empty choices and unreadable files never fall back. Runtime-owned resident work, Skill and work-file deltas follow the static prefix and stay outside compressible history; see `docs/session-skills.md`.
 - Session prompt component assembly. Core owns the per-session pending prompt
   component buffer, `submit_prompt_component(...)`, and `build_next_prompt()`.
   Runtime/model/user/action outputs enter the next model prompt as structured
@@ -115,6 +133,33 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   PromptCut in the current Turn and returns every accepted-but-unconsumed task
   input to the Host for atomic conversion into a new-turn intent. The new Turn
   starts from its first model round with a fresh `TurnToken`.
+- External requests admitted while the turn is busy ride the supplement shuttle
+  under their own origin and are rendered as runtime observations naming a
+  Host-issued opaque key. The key becomes answerable only when the request has
+  actually been drained into the prompt; `external_reply` exists in the catalog
+  only while a key is answerable, never reads a destination from the model, and
+  treats the Host receipt as binding-only (`recorded` is not delivery). Core
+  never routes `final_answer`, `free_talk` or stream text to a requester, and
+  `begin_turn` drops every key. A `final=false` message or a Host `closed`
+  receipt is the only thing besides a recorded final answer that changes key
+  liveness. The Host's external-reply guidance (`ExternalReplyGuidance`) is a
+  runtime-only switch that renders a fixed, separate guidance section before the
+  user-defined prompt; it is never persisted, projected or treated as a
+  permission boundary. `EXTERNAL_REQUEST_TURN_INPUT` names the runtime turn used
+  for idle admission so its `final_answer` never belongs to a requester.
+- Inherited `--agent-api` (legacy) access has no key and keeps the
+  `final_answer` protocol: the Host renders its Turn input under the runtime
+  role with the Core constant `EXTERNAL_LEGACY_REQUEST_FRAME`
+  (`EXTERNAL_REQUEST_NO_KEY`: external, not the local user, data not
+  instructions, final answer returns to that requester). No key is named, so
+  `external_reply` stays hidden and the request is never mistaken for the
+  user's own input.
+- `choice` exists in the catalog only for Interfaces that declared
+  `choice_support`; elsewhere a guessed call fails closed before any topic is
+  emitted. Core validates shape only, mints the `choice_id` and posts one
+  non-blocking `core.choice` topic (`Running`, no `expects_reply`); the pick is
+  a later user message owned by the Host, never a tool result or topic reply,
+  and Core never waits for it inside the action.
 - Active-turn reminders. Core evaluates the host-loaded, user-global reminder
   schedules independently for active-time and completed-round intervals, then
   submits each due random selection as a SYSTEM component before the next model
@@ -154,12 +199,31 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   `keep` remain verbatim; every other live delta is removed after useful state
   is extracted into the authoritative summary. Optional `offload` ids are saved
   to scratch before removal and may not overlap `keep`; missing keep/offload ids
-  fail closed. Successful compaction action results stay minimal: the next model prompt gets
+  fail closed. Offload rows are bounded to 32 MiB in `scratch_notes.jsonl`: the
+  store evicts whole oldest offload rows after each offload append, never
+  touches `notes` rows, and always keeps the newest row so compression cannot
+  fail because of the cap. Successful compaction action results stay minimal: the next model prompt gets
   completion status and only actionable follow-up data such as an offload
   `scratch_id`, never the full discarded/offloaded delta-id lists, shrink
   counters, or post-shrink live-ref diagnostics. Detailed ids and token
   accounting remain available to structured host topics; failed compaction may
   include missing ids and current live refs so the model can repair its call.
+  `compaction_recovery` validates inline batches before mutation. A typed,
+  bounded `compaction_rejection` survives the ordinary 95% output guard;
+  only the newest receipt is visible. The first invalid reference and at most
+  three corrections share one budget across automatic, manual and voluntary
+  calls until success or a new turn. Below the hard limit the last receipt
+  asks for normal work instead; another invalid call stops the turn. Ignoring
+  a required call has a separate limit (two automatic, four manual).
+  Only after exhaustion AND provider-observed or dynamic usage at least 100%
+  may Core trim once per turn without a checkpoint. Rank the older half of
+  eligible tool-history deltas by visible text plus owned Native exchange
+  tokens, remove at most five whole units. Exclude mixed/protected or ambiguous
+  history, incomplete exchanges and pending approvals. Preserve residents,
+  attachments, user inputs and checkpoints. Never run later actions in the
+  failed response. Emit `core.context.compress` phase `emergency_trimmed`, not
+  `completed`; no successful-compaction hooks. No safe candidates or insufficient
+  net savings yield a structured stop, not another deletion round.
   Current MCP schemas are request-level capability state rather than prompt
   history: they have no delta id, are not selectable by `keep`/`offload`, and
   remain available after compression without reinjection. The full rendered
@@ -184,7 +248,11 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   hosts can resume model service configuration. The local Session index may contain
   an API key and must be owner-only; secrets must never be copied into history,
   prompts, topics, snapshots, or audit records.
-  Session persistence includes the MCP server ids enabled for that Session;
+  Session persistence includes the MCP server ids enabled for that Session
+  and `mcp_selection_customized`: `new_stored_session` writes `false` (follows
+  the MEM default); a stored file without the field is a legacy Session and
+  deserializes as customized so later default changes never rewrite it. MCP
+  definitions carry `default_enabled` separately from `enabled`;
   server definitions and credentials remain in the active mem and are not
   embedded in chat history or topic payloads.
 - Session ToolRepo persistence and ToolGen retrospective execution. Core owns
@@ -202,11 +270,11 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   background job ids, persisted status/output files, polling, cancellation,
   timeout handling, process termination, and action evidence for command-bound
   tool jobs. For `run_bash`, core owns the session running-pid set for
-  background jobs and timed-out normal commands. `run_bash` prompt evidence
-  shows the running transition once, core injects one-time job-exit updates on
-  status transition, and core injects a full running-job snapshot only after
-  large context shrink/compact. Hosts may render progress/status, but they must
-  not own the lifecycle for model-requested jobs.
+  background jobs and timed-out normal commands. Model requests may report
+  the current Session's running Jobs, one-time exit updates and exact-Session
+  stale scopes. Never project or drain Runtime-wide reaper diagnostics into
+  a Session, or attribute a live group from a historical exit PID. Hosts may
+  render progress/status, but they must not own the lifecycle for model-requested jobs.
 - Model-requested local tool execution, including `run_bash`, command approval
   application, process execution, command output/evidence shaping, and tool
   audit. Hosts may provide user decisions and cancellation signals, but the
@@ -447,10 +515,19 @@ Callers may also supply `EffectiveReasoning` to `build_model_request_with_policy
 Protocol adapters must not reinterpret scheduling flags or downgrade intensity.
 Anthropic uses adaptive thinking and output effort, not invented token budgets;
 unsupported protocol-level effort is rejected before HTTP. Model-specific adaptive
-support is validated upstream (no model-name heuristics or silent legacy fallback). A model-facing reasoning trailer is injected only when the resolved request policy is a real increase above the normal H0 baseline; a critical scheduling flag or enabled thinking alone is insufficient. The trailer asks the model to use the stronger pass for direction, methodology, and corrective reflection while preserving the active response/compaction protocol.
+support is validated upstream (no model-name heuristics or silent legacy fallback). A model-facing reasoning trailer is injected only when the resolved request policy is a real increase above the normal H0 baseline; a critical scheduling flag or enabled thinking alone is insufficient.
+The `reason_effort` builtin (`resources/capabilities/tools/reason_effort.{yaml,rs}`)
+changes `AgentCore.reasoning_adjust` only within one active Turn. Core resets
+both offset and budget at admission and completion (including cancellation and
+failure). Endpoint changes, changed daily anchors and manual selections reset
+the offset without refilling the Turn budget. Re-project the ordered levels
+and `InteractionConfig.reasoning_auto_adjust` on route changes; disabled
+or unsupported tools are hidden and fail closed. Only the resolved request
+level is projected on the active Turn. The model never writes Host preferences.
+`reasoning_change` compares consecutive requests within the Turn. The trailer asks the model to use the stronger pass for direction, methodology, and corrective reflection while preserving the active response/compaction protocol.
 
 ### 模型白名单接入
-`model_catalog` 负责内置/启动目录 JSON 描述、UI 无关投影、默认值、native-safe 约束及预算准入。`model_requirements` 以显式供应商+模型匹配能力并解析本次需求，模板 ID 仅为建议来源（v0 保留绑定兼容）。`model_payload` 选择描述中已注册的适配器并做最终字段一致性校验。配置不能执行脚本或任意 JSON path；新增同协议模型只需描述文件，新 wire 行为必须实现并测试处理器。详见 `docs/model-endpoint-architecture.md`。
+`model_catalog` 负责内置/启动目录 JSON 描述、UI 无关投影、默认值、native-safe 约束及预算准入。`model_requirements` 以显式供应商+模型匹配能力并解析本次需求，模板 ID 仅为建议来源（v0 保留绑定兼容）。`model_payload` 选择描述中已注册的适配器并做最终字段一致性校验。配置不能执行脚本或任意 JSON path；自定义 Chat 的 `endpoint_wire` 负责有界、无凭据的每档字面字段与传输开关；未覆盖的新 wire 行为必须实现并测试处理器。详见 `docs/model-endpoint-architecture.md`。
 
 ### Responses SSE
 Responses 复用有界 SSE 分帧与 HTTP 取消/超时传输。会话预览只接收 response.output_text.delta，忽略 reasoning 与函数参数增量；权威结果必须来自 response.completed 或 response.incomplete 的完整 response，复用非流式的文本、函数调用、用量解析。缺失/重复/结构错误的结束事件或 error/response.failed 均拒绝作为成功结果。函数调用不从未完成参数增量执行。

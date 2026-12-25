@@ -1,0 +1,253 @@
+# External Agent access
+
+For day-to-day setup, open the target Agent’s **⋯ → Accept external requests**
+panel in WebUI. Use **General** for ordinary API access and **Feishu** for the
+managed chat gateway. No launch flag is needed for per-Agent setup.
+
+The `--agent-api` launch flag remains supported for existing scripts and manual
+or headless deployments. It sets the inherited default for ordinary access; it
+is not the recommended setup path for interactive users. The versioned HTTP API
+under `/api/agent/v1` remains available for integrations to submit requests,
+wait for matching answers, and read status or recent output.
+
+Access rules are the WebUI's rules, unchanged:
+
+| Launch | Who can call | Credential |
+|---|---|---|
+| `timem --agent-api` | loopback only | none, like the local WebUI |
+| `timem --agent-api --public` | remote or loopback | remote callers use the same WebUI token (`Authorization: Bearer`, `?token=` or cookie); loopback needs none |
+
+Ordinary callers use no separate credential, grant file, or request ledger. The
+Session path (`:session_id`) only selects the target; it is never an
+authorization. The token provides WebUI-level access, not access to only one Session.
+Use a trusted encrypted network or HTTPS for remote connections; prefer the
+Authorization header over a query parameter. `--agent-api` sets the inherited default; without it ordinary access is off unless explicitly enabled for the Agent. The Agent setting can explicitly disable ordinary access even with the flag. Neither setting changes the bind address or WebUI authentication.
+
+The sidebar marks Agents that accept external input with a globe and check mark and a subtle blue tint. Hover for the explanation. This reflects effective General access or a running managed Feishu listener, not a saved but disconnected profile. It does not guarantee that a particular request will pass authentication or admission.
+
+## Protocol
+
+All bodies are JSON. Errors are `{"error": "<code>", "detail": "..."?}`.
+
+| Method & path | Purpose |
+|---|---|
+| `GET /api/agent/v1/sessions/:session_id/status` | Session state, busy flag, queue length, current Turn summary and Core activity |
+| `POST /api/agent/v1/sessions/:session_id/requests` | Submit one question. Body `{"request_id"?: "req_…", "text": "…"}` (≤16 KiB). Returns `202` with `turn_id` |
+| `GET /api/agent/v1/sessions/:session_id/requests/:request_id?wait_ms=N` | Result of that request. Waits up to `N` ms (cap 300000) for a terminal Turn, then returns the current projection |
+| `GET /api/agent/v1/sessions/:session_id/outputs` | Recent visible output of the current/latest Turn: activity, streamed text, final answer |
+
+Result fields: `state` (`pending|working|finished|completed|interrupted`),
+`outcome` (`completed|cancelled|error|stopped|round_limit|interrupted`, only
+when terminal), `stop_reason` (Core `TurnStopReason` when present),
+`final_answer` (authoritative `task_finished` summary or final assistant text),
+`partial_output` + `partial_output_truncated` (streamed text while no final
+answer exists yet), `session_busy`.
+
+### Semantics an integration must respect
+
+- **202 is admission, not completion.** Poll `GET …/requests/:id` or use `wait_ms`.
+- **WebUI-enabled access uses request-scoped replies.** When the Agent is idle, a request starts a Turn. While it works, the request uses the existing supplemental-input queue and dispatch timeout. If the current Turn closes first, the accepted request can be handed to a new Turn. A legacy externally started Turn, an unresolved work-instruction decision, cancellation, or queue contention can still return `409 session_busy`. Inherited `--agent-api` access remains idle-only.
+- **Input origin is explicit.** Direct WebUI messages remain local user input. The runtime labels external HTTP messages separately and tells the model to keep sources apart. Inherited `--agent-api` calls still use their legacy `final_answer` result, but their input is tagged `EXTERNAL_REQUEST_NO_KEY` rather than treated as local input.
+- **Model-chosen replies.** A scoped POST advertises `scoped: true` and `parallel_waits: true`. Poll its result with `after_reply_seq=N` (initially `0`); `replies` contains only newer `{seq, text, final}` items, up to four total per request. A new reply or a terminal outcome ends the long wait early. `outcome` is `completed` after a final reply, `unanswered` if the request closes without one, and `null` while pending. There is no automatic acknowledgement or final-answer fallback. Reply text is retained in bounded Host memory for up to ten minutes after closure and is not replayed on restart.
+- **Registration is visible, not delivery.** Every reply the Host registers (`recorded`) is announced to the WebUI timeline as a sanitized `core.external.reply.recorded` notice carrying only `{channel, phase}` (`channel` is `http` or `feishu`). The request key and reply body never reach the WebUI, and the raw `external_reply` tool row is suppressed there. The notice means "registered by the Host for the requester to collect", not "received by the external side"; failed, closed, unknown or invalid replies produce no notice.
+- **Routing is not model isolation.** The Host binds replies to the authorized source and never returns the whole output of a scoped Turn. The hidden runtime guidance asks the model to keep sources separate and to use Feishu-friendly formatting when Feishu is configured. The model can still see its working context; use dedicated Agents for different trust boundaries.
+- **Idempotent within retained history.** Re-posting the same `request_id`
+  returns `200` with `duplicate: true` and the same `turn_id` instead of
+  starting a second Turn. Concurrent submissions with the same key may both
+  observe `202`, but identify the same Turn. The window is the Host's bounded
+  Turn history; after a
+  Host restart restored Turns are history-only and are never re-executed.
+- **Approvals stay in the WebUI.** A Session in `work-instructions: ask` mode
+  parks the Turn in `waiting_user`; the API reports it but cannot resolve it.
+- **Narrow projection.** Status/outputs never include tool payloads, topics,
+  reasoning, paths, model configuration or credentials.
+- **Bounds.** 64 KiB request body, 32 concurrent submits, 64 concurrent waits,
+  `429 api_busy` beyond that.
+
+## Using it from another Agent
+
+A ready-to-copy Skill (standard-library CLI + instructions) lives in
+[`docs/agent-api/skill/`](agent-api/skill/). Point the other Agent at that
+directory, give it the Host base URL (and the `--public` token when remote), and
+the Session id shown in the WebUI.
+
+```bash
+python3 timem_agent_api.py --base http://127.0.0.1:13764 ask --wait 120 <session_id> "summarize the current build failure"
+python3 timem_agent_api.py --base http://127.0.0.1:13764 wait <session_id> req_… --timeout 120
+python3 timem_agent_api.py --base http://127.0.0.1:13764 status <session_id>
+python3 timem_agent_api.py --base http://127.0.0.1:13764 outputs <session_id>
+```
+
+## Chat-gateway pattern (Feishu and similar)
+
+Feishu is one client of this API, not a second Agent runtime. The gateway is a
+separate small process that owns **only** chat transport and identity:
+
+```mermaid
+flowchart LR
+  U[Feishu app / phone] <-->|official long connection| G[gateway process]
+  G <-->|HTTP /api/agent/v1| T[timem --agent-api]
+  T <--> S[(running Session)]
+```
+
+Gateway responsibilities: receive messages (Feishu supports an outbound
+WebSocket long connection, so the Host needs no public port), allow-list the
+owner's `open_id`, map one chat to one Session id, generate a stable
+`request_id` per inbound message id (so Feishu redelivery is idempotent),
+`POST` + `wait`, relay scoped replies to the original message (or `final_answer` for legacy requests), and surface `session_busy` as
+"busy, try later" instead of queueing on its own. The bundled gateway submits in
+event order. A Host that explicitly returns `parallel_waits: true` on admission
+can have up to four independent reply waits in that gateway; responses can arrive
+out of order and go to their original messages. Without that marker the gateway
+keeps the legacy sequential behavior. The marker by itself does not authorize
+publication of a reply. Everything else — Session
+ownership, tools, approvals, memory — stays in Timem. The same mapping works for
+any other channel (Slack, Telegram, a cron job, another Timem).
+
+### Feishu setup
+
+Use a `lark-cli` version that supports `im +messages-reply --markdown -`.
+The gateway sends Agent progress, answers and permitted `/outputs` content as
+Markdown posts. Gateway notices and `/status` use plain text.
+
+After validating and deduplicating a question, the gateway attempts one native
+emoji reaction on the original message, before waiting for an Agent reply.
+`Get` and `Typing` are weighted more heavily than the other 13 reactions. The
+reaction acknowledges receipt only, not Host admission or completion. `/status`
+and `/outputs` do not get a reaction. The gateway skips the reaction if its two
+independent reaction slots are occupied; errors or timeouts do not affect the
+Agent request or its replies. Grant `im:message.reactions:write_only` if the bot
+should send reactions; an app without reaction permission can still reply.
+
+In the target Agent's **⋯ → Accept external requests** panel:
+
+- **General:** inherit the launch default, explicitly turn ordinary Agent API access on, or turn it off for this Agent. This does not open a public listener or change public WebUI authentication.
+- **Feishu:** choose a local `lark-cli` profile or enter a `cli_…` Feishu application ID that identifies exactly one local profile. An application ID is not a sender `open_id` and is not a credential. No app secret or token belongs in this panel. The profile must already have a verified user sign-in and available bot identity, and the Feishu app must have the published event and permissions below. A sign-in that merely lapsed is refreshed by the Host once every time the panel lists profiles, so the profile becomes selectable without a terminal; a profile that stays unselectable says whether the sign-in is missing or its refresh did not succeed — run `lark-cli auth login` in a terminal and reopen the panel.
+
+After General access is enabled and saved, the panel shows copyable connection details for the current Agent: API base URL, Agent ID, authentication requirements, and a submit/poll example matching the reply mode. A local-only Host cannot be reached from another machine. The on-screen example never displays a real token. In public mode, the explicit **Copy connection details with token** action includes the current WebUI token for a trusted recipient. This token grants WebUI access to the Host, not just the current Agent.
+
+The App ID check verifies the local configuration; it does not start an event listener. Saving attempts to start the listener and can report a separate startup error. A Lark CLI status of `not_running` with `running: false` and no consumer count is normal before startup. Timem still refuses to start when another consumer exists or the status cannot be verified.
+
+Saving does not start a chat Turn. A configured binding can be saved even if the listener cannot start; the panel reports its actual state. Settings survive refresh and Host restart; while the Host is running it retries an unexpectedly exited managed listener up to three times with backoff (1, 3, then 10 seconds). Sixty seconds of stable uptime resets the retry budget. After the budget is exhausted or after a Host restart, reopen the panel and select **Save and reconnect**. Disabling the binding cancels pending retries. Disable the binding to stop admitting new Feishu requests; already accepted work keeps running in the Agent. To replace a profile that has been reassigned to another application, disable the saved binding before choosing the new one.
+
+The managed listener uses the same Agent API via a private loopback-only credential scoped to the target Agent. It accepts only text in a private chat from the verified CLI user, and does not enable General access, accept groups, or expose the Agent's recent output. Replies go to the message that initiated the request; `/status` reports availability. Prefer a dedicated Agent and dedicated app. Timem does not install software, publish Feishu settings, or stop an existing listener. A running listener is not proof of delivery: send `/status` and a new question in the bot's private chat to verify.
+
+### Feishu application prerequisites and manual gateway
+
+The Feishu app prerequisites in step 1 also apply to the panel. Steps 2 onward are for the separate manual gateway, useful when you need an explicit allow-list or group handling.
+
+1. Reuse an existing bot if you administer its configuration. In the Feishu
+   developer console enable the bot, grant `im:message.p2p_msg:readonly` and
+   permission to reply as the bot (`im:message:send_as_bot`), and subscribe to
+   `im.message.receive_v1` using a long connection. Publish the configuration and
+   make sure the test user can open a private chat with the bot. Check
+   `lark-cli auth status` and `lark-cli event schema im.message.receive_v1` locally.
+2. Enable General access for a dedicated test Agent in its WebUI panel.
+   For a headless or existing scripted launch, `timem --agent-api` is still supported. Use the local startup URL without a token in `--base` and copy the Agent ID from WebUI. Do not run the manual and managed listeners for the same app, or start a second Host on the same MEM.
+3. On the Timem machine, run the example in a separate terminal:
+
+   ```bash
+   timem feishu \
+     --base http://127.0.0.1:13764 --session "$SESSION_ID" --allow "$FEISHU_OPEN_ID"
+   ```
+
+   The App ID and App Secret are managed by `lark-cli`, not by the gateway. The
+   `--allow` value is the **sender's** app-scoped `open_id`, not the bot's ID.
+   Each forwarded question starts with a `飞书请求来源` JSON header generated
+   by the gateway, separate from the message body. It includes the verified
+   bot display name, bot `open_id` and app ID; the sender's `open_id` and
+   available display name; chat type and ID; group ID and optional group
+   name; and the original message ID plus thread, root and parent IDs when
+   supplied by Feishu. Missing optional values are `null`. The managed gateway
+   uses the signed-in user's display name when available. For manual mode,
+   set `--sender-name "$FEISHU_OPEN_ID=Display Name"` for each desired sender
+   label; this never grants access. The selected `lark-cli` profile must be
+   able to fetch the bot's name and ID before the gateway starts. The header
+   is visible to the Agent and stored with the forwarded question; `/status`
+   and `/outputs` remain read-only.
+   Neither `--public` nor an inbound public port is needed when both processes
+   run on the same machine. By default the gateway accepts only allow-listed
+   private text messages; `/status` and `/outputs` are explicit commands. Start with a
+   dedicated Session containing no sensitive data. The bot relays visible answers
+   to Feishu, so keep the allow-list narrow and review Session tool permissions.
+4. In Feishu, find the bot by name and open a private chat with it. Send
+   `/status` to check connectivity without starting a Turn. Then send a plain-text
+   question without an `@` mention. The bot replies to that message when the
+   Agent finishes. Send `/outputs` to read the latest output; use it if the bot
+   says the Agent is still working.
+
+If you do not know your sender `open_id`, find it from one test message before
+starting the gateway. Replace `timem-setup-demo-7319` below with a unique,
+non-sensitive test phrase. Run the command locally, wait for the ready message,
+and send exactly that phrase to the bot in a private chat. Use the resulting
+`ou_…` as `--allow`. This probe reads events without submitting to Timem:
+
+```bash
+lark-cli event consume im.message.receive_v1 --as bot --timeout 60s \
+  --jq 'select(.chat_type == "p2p" and .content == "timem-setup-demo-7319") | .sender_id'
+```
+
+### One group or topic via @mention (opt-in)
+
+Use a separate, dedicated Timem Agent whose history and tools are safe to share
+with the group. Do not point the group gateway at your private Agent. The Feishu
+app must be able to receive group @mention events, and the bot must be in that
+group. In a separate gateway command, add:
+
+```bash
+--group "$FEISHU_CHAT_ID" --group-name "$FEISHU_GROUP_NAME" \
+--bot-open-id "$FEISHU_BOT_OPEN_ID"
+```
+
+`--group` is the `oc_…` chat ID, `--group-name` is an optional display label,
+and `--bot-open-id` is the app bot’s `ou_…` (distinct from the **human** ID in
+`--allow`). Read the bot ID locally with
+`lark-cli api GET /open-apis/bot/v3/info --as bot --jq '.open_id // .data.open_id'`.
+A group-mode gateway does not accept private messages. It forwards only text
+from allowed people in that group with a structured mention of that specific bot.
+Typing the bot’s name is not a mention. The configured mention ID must match
+the selected bot’s verified `open_id`. Sender and group names are optional labels;
+the corresponding IDs are transmitted independently.
+
+Replies target the originating message and stay in its thread when present. Previously forwarded messages remain in the assigned Agent’s context;
+the gateway does not fetch older Feishu history or automatically isolate
+individual threads from one another within that Agent. Group `/outputs` is
+blocked so it cannot reveal the latest answer from an unrelated message.
+
+## Verification
+
+- `cargo test -p timem --lib agent_api` — flag gating, WebUI auth reuse, idempotency keys, outcome mapping.
+- `cargo test -p timem_http_websocket` — fixed paths, methods, body bound.
+- `node scripts/agent_api_smoke.mjs target/debug/timem` — real binary: status,
+  submit, duplicate, busy 409, outputs, bounded wait, final answer and Feishu
+  private-text filtering/redelivery, sender names, follow-up context, group mention
+  filtering, thread replies, `/status` and `/outputs` with a mock `lark-cli`.
+
+### Non-loopback TCP and concurrent submissions (Linux)
+
+Use a private network namespace so the test Host never listens on the real LAN.
+This requires Node.js 22+, Python 3, `unshare`, `ip`, and enabled unprivileged
+user/network namespaces. From the repository root, build the binary, then run:
+
+```bash
+cargo build --locked -p timem --bin timem
+unshare --user --map-root-user --net bash -c '
+  set -e
+  ip link set lo up
+  ip link add test0 type dummy
+  ip addr add 192.0.2.2/24 dev test0
+  ip link set test0 up
+  export TIMEM_SMOKE_PUBLIC_HOST=192.0.2.2
+  exec node scripts/agent_api_smoke.mjs target/debug/timem
+'
+```
+
+This runs the loopback smoke and adds real non-loopback HTTP connections with
+`--public`: missing or invalid tokens, rejected origins, oversized requests,
+eight concurrent retries sharing one request ID, and four different requests
+racing for one idle Session. A gated local model double counts actual model
+requests and supplies distinct answers for two Sessions using the same request
+ID. A separate Python CLI reconnects after submission to read the matched result.
+It also verifies the API stays disabled without the flag. This exercises the
+remote-access branch without requiring a second machine; it does not test routing
+across a physical LAN, TLS termination, or live Feishu delivery.

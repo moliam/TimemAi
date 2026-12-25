@@ -387,19 +387,44 @@ async function main() {
  try {
   await waitFor(()=>browser.evaluate(`document.body.textContent.includes('Long task')`),'initial snapshot');
   for(const stream of [false,true]) {
-   await browser.evaluate(`localStorage.setItem('timem-web-stream-ui-mode-v1',${JSON.stringify(String(stream))})`);
-   const action={event_id:'file-read',source:'core_topic',created_at_ms:Date.now(),payload:{session_id:'session-1',state:{name:'running'},topic:{name:'core.action',attributes:{}},payload:{action:'readfile',action_id:'file-read',status:'completed',input:{ender:{line_nr:15244},path,starter:{line_nr:15190}},elapsed_ms:1200,tool_output_bytes:4096}}};
-   const timerAction={...action,event_id:'timer-new',payload:{...action.payload,payload:{action:'timer',action_id:'timer-new',status:'completed',input:{op:'new',name:'build-check',prompt:'检查 CI 构建结果并汇报',mode:'once',after_ms:600000},elapsed_ms:15}}};
-   const timerDelete={...action,event_id:'timer-del',payload:{...action.payload,payload:{action:'timer',action_id:'timer-del',status:'completed',input:{op:'del',name:'build-check'},elapsed_ms:8}}};
-   host.setSession(makeSession({turns:[{...turn('turn-1'),events:[timerAction,timerDelete,action,{...action,event_id:'memory-search',payload:{...action.payload,payload:{action:'memmgr',action_id:'memory-search',status:'completed',input:{type:'raw_chat',op:'search',search_text:'project'},elapsed_ms:300,tool_output_bytes:512}}},{...action,event_id:'memory-delete',payload:{...action.payload,payload:{action:'memmgr',action_id:'memory-delete',status:'completed',input:{type:'scratch',op:'delete',id:'scratch-id'}}}},{...action,event_id:'self-inspect',payload:{...action.payload,payload:{action:'self_tool',action_id:'self-inspect',status:'completed',input:{type:'params'}}}},{...action,event_id:'file-failed',payload:{...action.payload,payload:{action:'readfile',action_id:'file-failed',status:'failed',input:{path:'missing.txt'}}}}]}]}));
+   await browser.evaluate(`localStorage.setItem('timem-web-locale-v1','zh'); localStorage.setItem('timem-web-stream-ui-mode-v1',${JSON.stringify(String(stream))})`);
+   const action={event_id:'file-read',source:'core_topic',created_at_ms:Date.now(),payload:{session_id:'session-1',state:{name:'running'},topic:{name:'core.action',attributes:{}},payload:{action:'readfile',action_id:'file-read',status:'completed',input:{ender:{line_nr:15244},path,starter:{line_nr:15190}},elapsed_ms:1200,tool_output_bytes:4096,tool_output_preview:"file tail"}}};
+   const event=(id,name,payload)=>({...action,event_id:id,payload:{...action.payload,topic:{name},payload}});
+   const tool=(id,action,input,meta={})=>event(id,'core.action',{action,action_id:id,status:'completed',input,...meta});
+   const memoText='检查默认设置，确认保留每个会话的选择。'.repeat(5);
+   const memoInput={op:'update',text:memoText};
+   host.setSession(makeSession({turns:[{...turn('turn-1'),events:[
+    tool('timer-new','timer_after',{name:'build-check',prompt:'检查 CI 构建结果并汇报',delay_ms:600000},{elapsed_ms:15}),
+    tool('timer-del','timer_cancel',{name:'build-check'},{elapsed_ms:8}),
+    tool('memo-start','memo',memoInput,{action_id:'memo1',event:'execution_start',status:'running'}),
+    event('memo-changed','core.memo',{op:'updated',active:true,text:memoText}),
+    tool('memo-finish','memo',memoInput,{action_id:'memo1',event:'finish',elapsed_ms:0,tool_output_bytes:172}),
+    action,
+    tool('memory-search','memmgr',{type:'raw_chat',op:'search',search_text:'project'},{elapsed_ms:100,tool_output_bytes:512,tool_output_preview:'search tail'}),
+    tool('memory-delete','memmgr',{type:'scratch',op:'delete',id:'scratch-id'}),
+    tool('self-inspect','self_tool',{type:'params'}),
+    tool('self-change','self_tool',{type:'cwd',new_path:'/work/project with spaces/frontend'},{elapsed_ms:0,tool_output_bytes:128,tool_output_preview:'cwd tail'}),
+    tool('script','run_bash',{cmd:"python3 - <<'PY'\nprint(1)\nPY"},{elapsed_ms:100,tool_output_bytes:8192,tool_output_preview:'script tail'}),
+    tool('result-only','run_bash',undefined,{tool_output_preview:'result without arguments'}),
+    tool('edit','run_bash',{cmd:'touch sample.txt'},{elapsed_ms:1400,edits:[{path:'sample.txt',op:'modified',diff:null,added_lines:0,removed_lines:0,truncated:false,skip_reason:'binary',size_bytes:512}]}),
+    tool('file-failed','readfile',{path:'missing.txt'},{status:'failed'}),
+   ]}]}));
    await browser.call('Page.reload');
    try { await waitFor(()=>browser.evaluate(`!!document.querySelector('.file-tool-preview')`),'file preview mode '+stream); } catch(error) { console.log(await browser.evaluate(`document.body.innerText`)); throw error; }
    assert(await browser.evaluate(`document.querySelectorAll('.memory-search-icon .lucide-database-search').length===1`),'memory search icon only for search');
    assert(await browser.evaluate(`document.querySelectorAll('.memory-tool-icon .lucide-database').length===1`),'other memory operations use Database');
    assert(await browser.evaluate(`document.querySelectorAll('.self-tool-icon .lucide-eye').length===1 && !document.querySelector('.self-tool-icon .lucide-info')`),'self_tool uses Eye');
+   assert(await browser.evaluate(`(() => {
+     const query=document.querySelector('[data-banner-kind=self_tool]');
+     const change=document.querySelector('[data-banner-kind=change_cwd]');
+     return query?.querySelector('.tool-banner-label')?.textContent==='查看运行设置' &&
+       change?.querySelector('.tool-banner-title')?.textContent==='切换工作目录' &&
+       change.querySelector('.tool-banner-label')?.title==='切换目录到 /work/project with spaces/frontend' &&
+       !change.textContent.includes('查看') && !change.textContent.includes('new_path');
+   })()`),'a directory change is an action, not runtime inspection');
    assert(await browser.evaluate(`document.querySelectorAll('.tool-failure-icon .lucide-circle-x').length===1 && !document.querySelector('.stream-tool-status,.tool-activity-status')`),'failed tool replaces its native icon with one CircleX and no extra verdict');
    assert(await browser.evaluate(`(() => {
-     const rows=[...document.querySelectorAll(${stream ? "'.stream-tool-head'" : "'.tool-activity > summary, .tool-activity-static'"})];
+     const rows=[...document.querySelectorAll('.stream-tool-head, .tool-activity > summary, .tool-activity-static')];
      const success=rows.find(row=>row.querySelector('.file-tool-icon'));
      const failure=rows.find(row=>row.querySelector('.tool-failure-icon'));
      if(!success||!failure) return false;
@@ -412,19 +437,53 @@ async function main() {
        Math.abs(successIcon.left-failureIcon.left)<1 && Math.abs(successContent.left-failureContent.left)<1;
    })()`),'successful and failed tools share the same icon/content columns');
    assert(await browser.evaluate(`!document.querySelector('.stream-tool-toggle > svg, .tool-activity > summary > .tool-activity-chevron')`),'no persistent disclosure glyph');
-   const bytesSel=stream?'.stream-tool-bytes':'.tool-activity-bytes';
-   const badges=await browser.evaluate(`(()=>[...document.querySelectorAll(${JSON.stringify('BYTESSEL')})].map(e=>({text:e.textContent.trim(),label:e.getAttribute('aria-label')||e.getAttribute('title')||'',meta:e.closest('.stream-tool-meta,.tool-activity-meta')?.textContent??''})) )()`.replace('BYTESSEL',bytesSel));
-   assert(badges.length===2,'exactly two result-size badges in mode '+stream+': '+JSON.stringify(badges));
-   assert(badges[0].text==='4KB'&&badges[0].label.includes('4KB')&&badges[1].text==='512B'&&badges[1].label.includes('512B'),'compact badge text and localized label '+JSON.stringify(badges));
-   assert(badges.every(b=>/^\|[0-9.]+[BKMG]?B\|/.test(b.meta)),'meta reads "| size |" with size first '+JSON.stringify(badges));
-   const wantElapsed=stream?['1.2s','0.3s']:['1s','0s'];
-   const metas=await browser.evaluate(`[...document.querySelectorAll('.stream-tool-meta,.tool-activity-meta')].map(e=>e.textContent)`);
-   assert(metas.includes('|4KB|'+wantElapsed[0])&&metas.includes('|512B|'+wantElapsed[1]),'pipe-delimited meta order/elapsed format in mode '+stream+': '+JSON.stringify(metas));
-   if(!stream) await browser.evaluate(`document.querySelectorAll('.tool-activity-group').forEach(e=>e.open=true)`);
+   // Both the working panel and the continuous process use the shared tool renderer.
+   await waitFor(()=>browser.evaluate(`!!document.querySelector('${stream?'.stream-continuous-process':'.turn-work-panel'} .file-tool-preview')`),'active layout '+stream);
+   const bytesSel='.stream-tool-bytes,.tool-activity-bytes';
+   const badges=await browser.evaluate(`[...document.querySelectorAll('${bytesSel}')].map(e=>({text:e.textContent.trim(),label:e.getAttribute('aria-label')||e.title,meta:e.closest('.stream-tool-meta,.tool-activity-meta')?.textContent}))`);
+   assert(badges.length===2 && badges[0].text==='4KB' && badges[0].label.includes('4KB') && badges[0].meta==='|4KB|1.2s' && badges[1].meta==='|8KB|0.1s', 'ordinary tool keeps size and elapsed '+JSON.stringify(badges));
+   assert(await browser.evaluate(`document.querySelectorAll('[data-banner-kind=memo_update]').length===1 && !document.querySelector('.memo-notice')`),'memo action and matching Host notice share a single row');
+   assert(await browser.evaluate(`!document.querySelector('.stream-tool-result-preview')`),'no automatic results by default');
+   for (const [kind,content,elapsed,size,tail] of [['memo_update',memoText,'0s','172B'],['memory_search','project','0.1s','512B','search tail'],['change_cwd','切换目录到 /work/project with spaces/frontend','0s','128B','cwd tail']]) {
+    const head=`document.querySelector('[data-banner-kind=${kind}]').closest('.stream-tool-head,summary')`;
+    const body=`(${head}).parentElement.querySelector('.tool-banner-details')`;
+    const summary=await browser.evaluate(`(()=>{const h=${head};return {label:h.querySelector('.tool-banner-label')?.textContent,meta:h.querySelector('.stream-tool-meta,.tool-activity-meta')?.textContent,bytes:h.textContent.includes('${size}'),details:!!(${body})}})()`);
+    assert(summary.label===content && summary.meta===elapsed && !summary.bytes && !summary.details,'compact '+kind+' '+JSON.stringify(summary));
+    await browser.evaluate(`(${head}).click()`);
+    await waitFor(()=>browser.evaluate(`(${body})?.innerText.includes('${size}') && (${body}).innerText.includes(${JSON.stringify(content)}) && !!(${body}).querySelector('.tool-banner-params-json')`),'expand size and full content '+kind);
+    const preview=`(${head}).parentElement.querySelector('.stream-tool-result-preview-body')`;
+    assert(await browser.evaluate(`(${preview})?.textContent`)===tail,'banner discloses its own result '+kind);
+    await browser.evaluate(`(${head}).click()`);
+    await waitFor(()=>browser.evaluate(`!(${body}) && !(${preview})`),'collapse details and result '+kind);
+   }
    for(const width of [1280,390]) {
     await browser.call('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:false});
     for(const theme of ['dark','light']) {
      await browser.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
+     const alignment=await browser.evaluate(`(() => {
+       const times=[...document.querySelectorAll('.stream-tool-elapsed,.tool-activity-duration')];
+       const edges=times.map(t=>t.getBoundingClientRect().right);
+       const column=document.querySelector('.file-tool-preview').closest('.stream-tool-run,.tool-activity').getBoundingClientRect();
+       const card=document.querySelector('.stream-tool-row:has(.file-edits-panel)').getBoundingClientRect();
+       const right=document.querySelector('.file-tool-preview').parentElement.querySelector('.stream-tool-elapsed,.tool-activity-duration').getBoundingClientRect().right;
+       const fullWidth=document.querySelector('.turn-stream-tools').getBoundingClientRect().right;
+       const eyes=[...document.querySelectorAll('.turn-stream-tools .lucide-eye,.tool-activity .lucide-eye')];
+       return {right,edges,inset:column.right-right,cardGap:fullWidth-card.right,extraEyes:eyes.filter(e=>!e.closest('.self-tool-icon')).length};
+     })()`);
+     assert(alignment.edges.length===8 && alignment.edges.every(x=>Math.abs(x-alignment.right)<1) &&
+       alignment.inset>=0 && alignment.inset<16 && Math.abs(alignment.cardGap)<1 && alignment.extraEyes===0,
+       'elapsed times end at the same edge without trailing eyes '+stream+' '+width+' '+theme+' '+JSON.stringify(alignment));
+     const visual=await browser.evaluate(`(()=>{
+       const logos=[...document.querySelectorAll('.tool-banner-logo')];
+       const colors=new Set(logos.map(e=>[getComputedStyle(e.querySelector('svg')).color,getComputedStyle(e).backgroundColor].join('/')));
+       const labels=[...document.querySelectorAll('.tool-banner-label')];
+       return {icons:logos.length,colors:colors.size,aligned:labels.every(e=>{
+         const title=e.previousElementSibling,a=title.getBoundingClientRect(),b=e.getBoundingClientRect(),head=e.closest('.stream-tool-head,summary');
+         return b.width>0 && b.left>=a.right && Math.abs((a.top+a.bottom-b.top-b.bottom)/2)<2 && head.scrollWidth<=head.clientWidth+1 &&
+           Number(getComputedStyle(title).fontWeight)>=600 && getComputedStyle(e).fontWeight==='400' && parseFloat(getComputedStyle(e).fontSize)<parseFloat(getComputedStyle(title).fontSize);
+       })};
+     })()`);
+     assert(visual.icons>=6 && visual.colors===1 && visual.aligned,'one palette and one line '+stream+' '+width+' '+theme+' '+JSON.stringify(visual));
      const info=await browser.evaluate(`(()=>{const p=document.querySelector('.file-tool-preview');p.scrollIntoView({block:'center'});const r=p.getBoundingClientRect();const n=p.querySelector('.file-tool-name').getBoundingClientRect();const range=p.querySelector('.file-tool-range');const row=p.closest('.stream-tool-run,.tool-activity-group');const parent=row?.parentElement;const rowWidth=row?.getBoundingClientRect().width??0;const parentWidth=parent?.getBoundingClientRect().width??0;const style=getComputedStyle(p);return {width:r.width,inside:n.left>=r.left&&n.right<=r.right+1,overflow:p.scrollWidth>p.clientWidth+1,range:range.textContent,name:p.querySelector('.file-tool-name').textContent,title:p.title,icon:!!document.querySelector('.file-tool-icon .lucide-square-text'),font:style.fontFamily,fontSize:style.fontSize,rowRatio:parentWidth?rowWidth/parentWidth:0};})()`);
      const expectedRatio=width<=720?1:.9;
      assert(info.width>0 && info.inside && !info.overflow && info.icon && info.font.includes('IBM Plex Mono') && info.fontSize==='11.5px' && Math.abs(info.rowRatio-expectedRatio)<.015,'geometry/font/width '+stream+' '+width+' '+theme+' '+JSON.stringify(info));
@@ -433,8 +492,24 @@ async function main() {
      assert(badgeInfo&&badgeInfo.w>0&&badgeInfo.inside&&badgeInfo.text==='4KB','result-size badge geometry '+stream+' '+width+' '+theme+' '+JSON.stringify(badgeInfo));
     }
    }
+   const script=`document.querySelector('.stream-tool-command-preview[title^=python3]').parentElement`;
+   const scriptEdge=await browser.evaluate(`(${script}).querySelector('.stream-tool-elapsed').getBoundingClientRect().right`);
+   await browser.evaluate(`(${script}).click()`);
+   await waitFor(()=>browser.evaluate(`document.querySelector('.stream-tool-result-preview-body')?.textContent==='script tail'`),'see script output by clicking its row');
+   const expanded=`document.querySelector('.stream-tool-result-preview').closest('.stream-tool-row').querySelector('.stream-tool-head')`;
+   assert(await browser.evaluate(`Math.abs((${expanded}).querySelector('.stream-tool-elapsed').getBoundingClientRect().right-${scriptEdge})<1`),'time stays in place after opening the command');
+   await browser.evaluate(`(${expanded}).click()`);
+   await waitFor(()=>browser.evaluate(`!document.querySelector('.stream-tool-result-preview')`),'restore compact command row');
+   // A Host result can be the only detail; the row itself must still work.
+   const outputOnly=`[...document.querySelectorAll('.stream-tool-head')].find(h=>h.querySelector('.bash-tool-icon') && !h.querySelector('.tool-invocation-preview'))`;
+   await browser.evaluate(`(${outputOnly}).click()`);
+   await waitFor(()=>browser.evaluate(`document.querySelector('.stream-tool-result-preview-body')?.textContent==='result without arguments'`),'result-only row disclosure');
+   await browser.evaluate(`document.querySelector('.stream-tool-result-preview-collapse').click()`);
+   await waitFor(()=>browser.evaluate(`(${outputOnly}).getAttribute('aria-expanded')==='false' && !document.querySelector('.stream-tool-result-preview')`),'collapse result-only row');
    // Timer lifecycle rows stay standalone and user-readable in both modes.
    {
+    await browser.evaluate(`document.querySelectorAll('[data-banner-kind^=timer_]').forEach(e=>e.closest('.stream-tool-head,summary').click())`);
+    await waitFor(()=>browser.evaluate(`document.querySelectorAll('.timer-tool-preview').length===2`),'timer details');
     const rows=await browser.evaluate(`[...document.querySelectorAll('.timer-tool-preview')].map(e=>e.textContent.trim())`);
     assert(rows.length===2,'two timer rows in mode '+stream+': '+JSON.stringify(rows));
     assert(rows[0].includes('新建定时')&&rows[0].includes('build-check')&&rows[0].includes('单次')&&rows[0].includes('10 分钟后')&&rows[0].includes('任务')&&rows[0].includes('检查 CI 构建结果'),'timer new copy '+JSON.stringify(rows));
@@ -443,22 +518,33 @@ async function main() {
     const standalone=await browser.evaluate(`(()=>{const icon=document.querySelector('.lucide-calendar-clock');if(!icon)return null;const row=icon.closest('.stream-tool-head,summary,.tool-activity-static');const group=row?.closest('.tool-activity-group details,.stream-tool-run');return {icon:!!icon,absorbed:!!group,visible:row?row.getBoundingClientRect().height>0:false};})()`);
     assert(standalone&&standalone.icon&&!standalone.absorbed&&standalone.visible,'timer row standalone in mode '+stream+': '+JSON.stringify(standalone));
    }
-   const selector=stream?'.stream-tool-toggle':'.tool-activity > summary';
+   // Let disclosures above the click target finish their layout transition.
+   await browser.evaluate(`Promise.all(document.getAnimations().filter(a=>a.effect?.target?.closest('.stream-tool-fold')).map(a=>a.finished.catch(()=>{})))`);
+   const selector='.stream-tool-toggle,.tool-activity > summary';
    const toolRow=`[...document.querySelectorAll(${JSON.stringify(selector)})].find(r=>r.querySelector('.file-tool-preview'))`;
    assert(await browser.evaluate(`(() => {const row=(${toolRow});if(!row)return false;const children=[...row.children];const tool=children.findIndex(e=>e.tagName==='B');const preview=children.findIndex(e=>e.matches('.file-tool-preview,.stream-tool-command-preview,.tool-activity-command'));const visibleStatus=children.find(e=>e.matches('.stream-tool-status-slot,.tool-activity-running-marker,.stream-tool-status,.tool-activity-status'));return !visibleStatus&&tool===0&&preview>tool&&!row.textContent.includes('✓');})()`),'completed tool removes status marker and shifts left');
-   await browser.evaluate(`(${toolRow}).scrollIntoView({block:'center'})`);
+   await browser.evaluate(`(${toolRow}).scrollIntoView({block:'center',behavior:'instant'})`);
+   await waitFor(()=>browser.evaluate(`(()=>{const e=(${toolRow}),r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})()`),'pointer target in viewport');
    await browser.evaluate(`(${toolRow}).dispatchEvent(new MouseEvent('mouseover',{bubbles:true}))`);
    assert(await browser.evaluate(`getComputedStyle((${toolRow})).cursor==='pointer'`),'whole row has pointer affordance');
    const hit=await browser.evaluate(`(()=>{const e=(${toolRow}),r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
    for(const type of ['mousePressed','mouseReleased']) await browser.call('Input.dispatchMouseEvent',{type,x:hit.x,y:hit.y,button:'left',clickCount:1});
    const detailOf=`((${toolRow}).closest('details,.stream-tool-merged-item')?.querySelector('.stream-tool-detail,.tool-activity-body'))`;
-   await waitFor(()=>browser.evaluate(stream?`(${toolRow}).getAttribute('aria-expanded')==='true'`:`((${toolRow}).closest('details')?.open===true)`),'pointer expands details');
+   await waitFor(()=>browser.evaluate(`(${toolRow}).getAttribute('aria-expanded')==='true'`),'pointer expands details');
    assert(await browser.evaluate(`(${detailOf})?.textContent.includes('line_nr')===true`),'original parameters preserved');
+   const output=`(${toolRow}).parentElement.querySelector('.stream-tool-result-preview-body')`;
+   assert(await browser.evaluate(`(${output})?.textContent==='file tail'`),'pointer opens the read-only result with the parameters');
+   await browser.call('Browser.grantPermissions',{origin:await browser.evaluate('location.origin'),permissions:['clipboardReadWrite','clipboardSanitizedWrite']});
+   await browser.evaluate(`document.querySelector('.stream-tool-result-preview-copy').click()`);
+   await waitFor(()=>browser.evaluate(`!!document.querySelector('.stream-tool-result-preview-copy.copy-success')`),'copy result succeeds');
+   assert(await browser.evaluate('navigator.clipboard.readText()')==='file tail','copied only result text');
    await browser.evaluate(`(${toolRow}).focus()`);
    for(const type of ['keyDown','keyUp']) await browser.call('Input.dispatchKeyEvent',{type,key:' ',code:'Space',windowsVirtualKeyCode:32});
-   await waitFor(()=>browser.evaluate(stream?`(${toolRow}).getAttribute('aria-expanded')==='false'`:`((${toolRow}).closest('details')?.open===false)`),'keyboard collapses details');
+   await waitFor(()=>browser.evaluate(`(${toolRow}).getAttribute('aria-expanded')==='false' && !(${output})`),'keyboard collapses details and output');
+   for(const type of ['keyDown','keyUp']) await browser.call('Input.dispatchKeyEvent',{type,key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+   await waitFor(()=>browser.evaluate(`(${output})?.textContent==='file tail'`),'keyboard reopens result');
   }
-  console.log('PASS tool presentation: ordinary/stream alignment, Eye self_tool, single CircleX failure icon, result-size badges, semantic summaries, standalone user-readable timer lifecycle rows, pointer/keyboard, light/dark, 390px');
+  console.log('PASS tool presentation: ordinary/stream elapsed alignment, no trailing eyes, copy/reopen results, Eye self_tool, single CircleX failure icon, inline memo/search, single palette, size on disclosure, semantic summaries, standalone user-readable timer lifecycle rows, pointer/keyboard, light/dark, 390px');
  } finally {await browser.close();await host.close();}
 }
 await main();

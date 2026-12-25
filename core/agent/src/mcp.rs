@@ -21,10 +21,25 @@ pub struct McpServerConfig {
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// MEM-level default: new Sessions start with this server enabled. Independent
+    /// of `enabled`, which decides whether the definition can be used at all.
+    #[serde(default)]
+    pub default_enabled: bool,
     #[serde(default)]
     pub transport: McpTransportConfig,
     #[serde(default = "default_request_timeout_ms")]
     pub request_timeout_ms: u64,
+}
+
+impl McpServerConfig {
+    /// Default selection is not part of the live connection or discovery cache key.
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.enabled == other.enabled
+            && self.transport == other.transport
+            && self.request_timeout_ms == other.request_timeout_ms
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -256,7 +271,7 @@ impl McpRuntime {
                 .lock()
                 .map_err(|_| "mcp_connection_poisoned".to_string())?
                 .config()
-                == config;
+                .same_connection(config);
             if matches_config {
                 return Ok(connection);
             }

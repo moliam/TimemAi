@@ -3,7 +3,7 @@ use crate::{
     model_response_audit_event, prepare_model_http_request, prepare_model_interaction_http_request,
     without_openai_compatible_cache_control, ApiProtocol, LlmResponse, ModelClient,
     ModelHttpResponseInterpretation, ModelInteractionRequest, ModelServiceConfig,
-    OpenAiCompatibleCacheMode, PreparedModelHttpRequest,
+    NativeCompactionFailure, OpenAiCompatibleCacheMode, PreparedModelHttpRequest,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, LOCATION};
 use reqwest::{Certificate, StatusCode, Url};
@@ -682,6 +682,7 @@ impl HttpModelClient {
             config,
             &http_request.model_request.body,
             http_request.model_request.critical_reasoning,
+            http_request.model_request.reasoning_adjust,
         )?;
         let first = self.execute_model_http_request(
             config,
@@ -815,6 +816,24 @@ impl ModelClient for HttpModelClient {
             audit_file,
             should_cancel,
             None,
+        )
+    }
+
+    fn native_compact(
+        &mut self,
+        config: &ModelServiceConfig,
+        http_request: &PreparedModelHttpRequest,
+        audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<(serde_json::Value, u32), NativeCompactionFailure> {
+        // Same transport, headers, private CA, redirect policy, timeout scaling
+        // and audit trail as every other request to this endpoint.
+        let interpretation = self
+            .execute_model_http_request(config, http_request, audit_file, should_cancel, &mut None)
+            .map_err(NativeCompactionFailure::Transient)?;
+        crate::native_compaction::interpret_native_compaction_response(
+            interpretation.status,
+            &interpretation.raw_json,
         )
     }
 

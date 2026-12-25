@@ -2,6 +2,7 @@
 name = "timem"
 build = "build.rs"
 edition.workspace = true
+rust-version = "1.89.0"
 version.workspace = true
 license.workspace = true
 
@@ -27,8 +28,13 @@ flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 serde_json = "1"
+syntect = { version = "=5.2.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
 toml = "0.8"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+two-face = "=0.4.3"
+comrak = { version = "=1.4.0", default-features = false, features = ["syntect-onig"] }
+ammonia = "=4.2.6"
+csv = "=1.4.0"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "net", "process", "signal", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

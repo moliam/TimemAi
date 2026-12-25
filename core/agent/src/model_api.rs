@@ -205,6 +205,9 @@ pub fn request_uses_reasoning(body: &Value) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedModelRequest {
     pub critical_reasoning: bool,
+    /// Model-requested offset relative to H0 that produced `body`; kept so the
+    /// transport can re-validate the wire against the same demand.
+    pub reasoning_adjust: i32,
     pub body: Value,
     pub prompt_cache_plan: Value,
     pub structured_output: StructuredOutputHint,
@@ -259,7 +262,26 @@ pub fn build_model_request_with_reasoning(
     structured_output: StructuredOutputHint,
     critical_reasoning: bool,
 ) -> Value {
-    let reasoning = crate::model_requirements::resolve_reasoning(config, critical_reasoning);
+    build_model_request_with_reasoning_adjusted(
+        config,
+        blocks,
+        structured_output,
+        critical_reasoning,
+        0,
+    )
+}
+
+/// `reasoning_adjust` is the model-requested offset relative to H0; see
+/// `model_requirements::resolve_reasoning`.
+pub fn build_model_request_with_reasoning_adjusted(
+    config: &ModelServiceConfig,
+    blocks: &[ModelPromptBlock],
+    structured_output: StructuredOutputHint,
+    critical_reasoning: bool,
+    reasoning_adjust: i32,
+) -> Value {
+    let reasoning =
+        crate::model_requirements::resolve_reasoning(config, critical_reasoning, reasoning_adjust);
     build_model_request_with_policy(config, blocks, structured_output, &reasoning)
 }
 
@@ -297,14 +319,26 @@ pub fn prepare_model_request_with_reasoning(
     rendered_prompt: &str,
     critical_reasoning: bool,
 ) -> PreparedModelRequest {
+    prepare_model_request_with_reasoning_adjusted(config, rendered_prompt, critical_reasoning, 0)
+}
+
+/// The transport-level entry point for one interaction; `reasoning_adjust` is
+/// the model-requested offset carried by `ModelInteractionRequest`.
+pub fn prepare_model_request_with_reasoning_adjusted(
+    config: &ModelServiceConfig,
+    rendered_prompt: &str,
+    critical_reasoning: bool,
+    reasoning_adjust: i32,
+) -> PreparedModelRequest {
     let prompt_blocks = plan_prompt_cache(rendered_prompt);
     let structured_output = plan_structured_output(config);
     let model_blocks = model_prompt_blocks(&prompt_blocks);
-    let mut body = build_model_request_with_reasoning(
+    let mut body = build_model_request_with_reasoning_adjusted(
         config,
         &model_blocks,
         structured_output,
         critical_reasoning,
+        reasoning_adjust,
     );
     if config.api_protocol == ApiProtocol::Anthropic {
         enforce_anthropic_cache_control_limit(&mut body);
@@ -312,6 +346,7 @@ pub fn prepare_model_request_with_reasoning(
     let cache_mark_count = count_cache_control_marks(&body);
     PreparedModelRequest {
         critical_reasoning,
+        reasoning_adjust,
         body,
         prompt_cache_plan: prompt_cache_plan_audit(&prompt_blocks),
         structured_output,
@@ -339,10 +374,11 @@ pub fn prepare_model_interaction_http_request(
     let mut request = PreparedModelHttpRequest {
         endpoint: config.endpoint(),
         headers: model_http_headers(config),
-        model_request: prepare_model_request_with_reasoning(
+        model_request: prepare_model_request_with_reasoning_adjusted(
             config,
             &interaction.rendered_prompt,
             interaction.critical_reasoning,
+            interaction.reasoning_adjust,
         ),
     };
     if interaction.is_native() {
@@ -578,13 +614,20 @@ fn reattached_image_insert_index(body: &Value, protocol: ApiProtocol) -> usize {
                 .unwrap_or_default(),
         }
     };
+    // Runtime slots are not user-history anchors, even when an instruction
+    // file quotes the compaction summary syntax.
+    let is_history = |text: &str| {
+        prompt_delta_id(text).is_some_and(|id| {
+            !id.starts_with(crate::prompt_render::RESIDENT_PREFIX) && !id.starts_with("temp_")
+        })
+    };
     let is_summary_delta = |item: &Value| -> bool {
         let role = item.get("role").and_then(Value::as_str);
         if role != Some("user") {
             return false;
         }
         let text = item_text(item);
-        prompt_delta_id(&text).is_some()
+        is_history(&text)
             && (text.contains("(context compression summary)")
                 || text.contains("kind=\"context_compression_summary\""))
     };
@@ -596,10 +639,11 @@ fn reattached_image_insert_index(body: &Value, protocol: ApiProtocol) -> usize {
         item.get("role").and_then(Value::as_str) == Some("user")
             && item_text(item).trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER
     };
-    let anchor = items
-        .iter()
-        .rposition(is_summary_delta)
-        .or_else(|| items.iter().position(is_user_delta));
+    let anchor = items.iter().rposition(is_summary_delta).or_else(|| {
+        items
+            .iter()
+            .position(|item| is_user_delta(item) && is_history(&item_text(item)))
+    });
     let Some(anchor) = anchor else {
         return items.len();
     };
@@ -847,7 +891,7 @@ fn apply_native_interaction(
                 })],
                 _ => Vec::new(),
             };
-            append_openai_responses_exchanges(&mut input, interaction);
+            append_openai_responses_exchanges(config, &mut input, interaction);
             body["input"] = Value::Array(input);
         }
         ApiProtocol::Anthropic => {
@@ -985,7 +1029,7 @@ fn openai_chat_exchange_messages(
             .first()
             .and_then(|call| call.assistant_continuation.as_ref())
         {
-            if crate::model_requirements::capabilities(config).map(|m| m.id.as_str())
+            if crate::endpoint_wire::continuation_identity(config).as_deref()
                 == Some(metadata.catalog_id.as_str())
                 && config.model == metadata.model
             {
@@ -1039,10 +1083,18 @@ fn openai_responses_exchange_items(exchange: &crate::NativeExchange) -> Vec<Valu
 }
 
 fn append_openai_responses_exchanges(
+    config: &ModelServiceConfig,
     input: &mut Vec<Value>,
     interaction: &ModelInteractionRequest,
 ) {
     let blocks = plan_prompt_cache(&interaction.rendered_prompt);
+    // An opaque compaction item is readable only by the endpoint identity
+    // that produced it; for any other identity the marker stays a message.
+    let request_identity = crate::native_compaction::native_compaction_identity(config);
+    let replay = interaction
+        .native_compaction_replays
+        .iter()
+        .find(|replay| replay.identity == request_identity);
     let mut ordered = Vec::new();
     let mut tail = Vec::new();
     for block in blocks
@@ -1050,6 +1102,35 @@ fn append_openai_responses_exchanges(
         .filter(|block| block.role == PromptBlockRole::User)
     {
         let delta_id = prompt_delta_id(&block.text);
+        if let Some(replay) = replay {
+            if delta_id.as_deref() == Some(replay.record_delta_id.as_str()) {
+                ordered.push(replay.item.clone());
+                // Cache planning deliberately keeps resident markers quoted in
+                // history inside their parent block. Only this Core-owned record
+                // has a trusted suffix: replace the marker, not its residents.
+                if let Some(start) = block
+                    .text
+                    .match_indices('\n')
+                    .map(|(i, _)| i + 1)
+                    .find(|&i| {
+                        let line = block.text[i..].lines().next().unwrap_or_default();
+                        prompt_delta_id(line)
+                            .is_some_and(|id| id.starts_with(crate::prompt_render::RESIDENT_PREFIX))
+                    })
+                {
+                    ordered.push(json!({"role":"user","content":[{"type":"input_text","text":&block.text[start..]}]}));
+                }
+                continue;
+            }
+            if delta_id
+                .as_deref()
+                .is_some_and(|id| replay.covered_delta_ids.contains(id))
+            {
+                // Covered history is folded into the item; neither its empty
+                // boundary nor its native exchanges may be replayed.
+                continue;
+            }
+        }
         let is_tail = block.text.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER;
         let item = json!({"role":"user","content":[{"type":"input_text","text":block.text}]});
         if is_tail {
@@ -1211,10 +1292,21 @@ fn model_http_headers(config: &ModelServiceConfig) -> Vec<(String, String)> {
     let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
     match config.api_protocol {
         ApiProtocol::OpenAiCompatible | ApiProtocol::OpenAiResponses => {
-            headers.push((
-                "Authorization".to_string(),
-                format!("Bearer {}", config.api_key),
-            ));
+            use crate::endpoint_wire::Auth;
+            headers.push(
+                match config
+                    .openai_compatible
+                    .requirements
+                    .wire
+                    .as_ref()
+                    .map(|w| w.auth)
+                    .unwrap_or_default()
+                {
+                    Auth::Bearer => ("Authorization".into(), format!("Bearer {}", config.api_key)),
+                    Auth::ApiKey => ("api-key".into(), config.api_key.clone()),
+                    Auth::XApiKey => ("x-api-key".into(), config.api_key.clone()),
+                },
+            );
         }
         ApiProtocol::Anthropic => {
             headers.push(("x-api-key".to_string(), config.api_key.clone()));
@@ -1239,7 +1331,7 @@ pub fn model_request_audit_event(
     prepared_request: &PreparedModelRequest,
 ) -> Value {
     let body = redact_image_payloads_for_audit(&prepared_request.body);
-    json!({
+    let mut event = json!({
         "type": "llm_request",
         "model": config.model,
         "api_protocol": config.api_protocol.label(),
@@ -1251,8 +1343,15 @@ pub fn model_request_audit_event(
             "mark_count": prepared_request.cache_mark_count,
             "fallback": prepared_request.cache_fallback,
         },
-        "body": redact_value(&body),
-    })
+    });
+    if crate::audit::audit_request_bodies_enabled() {
+        event["body"] = redact_value(&body);
+    } else {
+        event["body_bytes"] = json!(serde_json::to_vec(&body)
+            .map(|bytes| bytes.len() as u64)
+            .unwrap_or(0));
+    }
+    event
 }
 
 pub fn model_response_audit_event(status: u16, raw_body: &Value) -> Value {
@@ -1736,9 +1835,7 @@ pub fn parse_model_response(
                 return Err("model_reasoning_continuation_too_large".into());
             }
             call.assistant_continuation = Some(crate::interaction::AssistantContinuation {
-                catalog_id: crate::model_requirements::capabilities(config)
-                    .map(|m| m.id.clone())
-                    .unwrap_or_default(),
+                catalog_id: crate::endpoint_wire::continuation_identity(config).unwrap_or_default(),
                 model: config.model.clone(),
                 reasoning_content: reasoning.to_owned(),
             });

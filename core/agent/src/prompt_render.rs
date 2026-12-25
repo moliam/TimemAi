@@ -31,16 +31,21 @@ pub(crate) const MANUAL_CONTEXT_COMPRESS_TRAILER: &str = concat!(
     context_compress_caution!(),
     "Your tool calls must start with context_compress:"
 );
-const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nYou can respond with tool calls to collect supporting information for your work. You can issue multiple tools if possible. Text accompanying calls is a user-visible progress note. A response without tool calls does not finish the turn; explicitly call the task_finished tool with the final answer to end it.";
+/// One Guide bullet. It is rendered only while the `reason_effort` tool is
+/// actually offered, and the tool's own description carries the usage detail.
+pub(crate) const REASON_EFFORT_GUIDANCE: &str = "You are passed a super-parameter that out of your prompt ctx controlling reasoning effort. You can 'boost' it when avoidable failures keep occurring, or the task itself is hard / extreme high-quality required; or 'decrease' when progress goes very smoothly and efficiently, achieving cost-time-quality balance. Refer to the tool for usage.";
+const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nBatch independent calls when useful. Text alongside calls is visible progress; text alone cannot finish the turn.";
 const NATIVE_RESPONSE_MODE_INSTRUCTION: &str =
     "Use the API tool-call channel for runtime capabilities; ordinary response text is user-visible progress or answers.";
 const INLINE_RESPONSE_MODE_INSTRUCTION: &str =
     "Your response MUST be exactly protocol-compliant in the response protocol below.";
 const INLINE_TOOL_CATALOG_SECTION_HEADING: &str = "## Actions\n\nGenerate actions to drive the runtime to do things for you. There are several builtin actions:\n\n### Available capabilities";
-const NATIVE_BUILTIN_TOOLS_HEADING: &str = "## Built-in Tools\n\nEach built-in tool is listed with a one-line summary. Its full description and parameter schema are delivered with the API tool definitions.";
+const NATIVE_BUILTIN_TOOLS_HEADING: &str =
+    "## Built-in Tools\n\nSee API definitions for parameters.";
 pub(crate) const MAX_ACTION_RESULT_PROMPT_BYTES: usize =
     tool_result_gate::MAX_MODEL_TOOL_RESULT_BYTES;
 pub(crate) const REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Please continue the work and respond as protocol requires in user's language:";
+const REASONING_UPGRADE_NOTE: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection.";
 pub(crate) const NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Continue the work and express thought in the user's language. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary:";
 pub(crate) const REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER: &str = concat!(
     "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. ",
@@ -96,8 +101,12 @@ pub(crate) fn apply_reasoning_intensity_upgrade_trailer(
     let upgraded_trailer = match trailer.as_deref() {
         Some(CONTEXT_COMPRESS_REQUIRED_TRAILER) => REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER,
         Some(MANUAL_CONTEXT_COMPRESS_TRAILER) => REASONING_UPGRADED_MANUAL_CONTEXT_COMPRESS_TRAILER,
+        Some(
+            REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER
+            | REASONING_UPGRADED_MANUAL_CONTEXT_COMPRESS_TRAILER,
+        ) => return rendered_prompt.to_string(),
         Some(NATIVE_RESPONSE_TRAILER) => NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER,
-        _ if tool_call_mode == ToolCallMode::Native => NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER,
+        _ if tool_call_mode == ToolCallMode::Native => REASONING_UPGRADE_NOTE,
         _ => REASONING_INTENSITY_UPGRADE_TRAILER,
     };
     format!("{}\n\n{}", body.trim_end(), upgraded_trailer)
@@ -111,6 +120,7 @@ pub(crate) fn split_formatted_response_trailer(rendered_prompt: &str) -> (&str, 
         CONTEXT_COMPRESS_REQUIRED_TRAILER,
         MANUAL_CONTEXT_COMPRESS_TRAILER,
         REASONING_INTENSITY_UPGRADE_TRAILER,
+        REASONING_UPGRADE_NOTE,
         NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER,
         REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER,
         REASONING_UPGRADED_MANUAL_CONTEXT_COMPRESS_TRAILER,
@@ -190,6 +200,9 @@ fn visible_role(prompt_type: &str) -> VisiblePromptRole {
         "llm_response" | "llm_response_raw_xml" | "llm_free_talk" => VisiblePromptRole::You,
         "model_reasoning" => VisiblePromptRole::Thinking,
         "context_compression_summary" => VisiblePromptRole::ContextCompressionSummary,
+        crate::native_compaction::NATIVE_COMPACTION_RECORD_PROMPT_TYPE => {
+            VisiblePromptRole::Runtime
+        }
         "result_of_llm_action" | "response_repair" | "context_compressed" => {
             VisiblePromptRole::Runtime
         }
@@ -198,7 +211,7 @@ fn visible_role(prompt_type: &str) -> VisiblePromptRole {
 }
 
 fn is_action_result_prompt_type(prompt_type: &str) -> bool {
-    prompt_type == "result_of_llm_action"
+    matches!(prompt_type, "result_of_llm_action" | "compaction_rejection")
 }
 
 fn is_raw_xml_assistant_response(prompt_type: &str, boundaries: &PromptBoundarySpec) -> bool {
@@ -214,29 +227,29 @@ fn escape_xml_text(text: &str) -> String {
 fn render_prompt_context_structure(
     boundaries: crate::response_protocol::PromptBoundarySpec,
 ) -> String {
-    if boundaries.uses_xml_role_elements() {
-        "Each `<prompt_delta>` is an outer dynamic transport container that may wrap `<USER>`, \
-`<ASSISTANT>`, and `<RUNTIME>` entries in chronological order. Initial \
-user input uses `<USER>` and later input in the same turn uses \
-`<USER kind=\"supplement\">`. Explicit direct resume uses `<USER kind=\"user resume directly\">` with an empty body. Assistant entries may carry a `kind` attribute such as `thinking` or `context_compression_summary`. User-kind attributes describe structured behavior, not user-authored text. `<RUNTIME>` entries are notes the runtime system injects for you (feedback, tips, reminders, disk or job status); keep them in mind and act on them when relevant, but do not visibly respond to them in user-facing output unless the user asks. Readable UTC input timestamps annotate non-empty user questions and supplements only, never synthetic transport messages. Restart/supporting context and admission-time runtime notes precede the user entry, which closes its delta; later runtime observations follow in subsequent deltas. Static system content is separate in `<Timem System Prompt>`."
-            .to_string()
+    let structure = if boundaries.uses_xml_role_elements() {
+        "Each `<prompt_delta>` is an outer dynamic transport container that may wrap `<USER>`, `<ASSISTANT>` and `<RUNTIME>` entries. \
+`<USER kind=\"supplement\">` adds input to the same turn; empty `<USER kind=\"user resume directly\">` resumes it. \
+Assistant entries may have a `kind` attribute such as `thinking` or `context_compression_summary`. \
+`<RUNTIME>` entries are notes the runtime system injects".to_string()
     } else {
         format!(
-            "A dynamic delta starts with `[BEGIN DELTA delta_id: <id>]` and extends through every following provider-native message until the next BEGIN DELTA marker or the end of the current model input. Deltas are transport batches, not user turns. Initial user input uses `## {user_role}`; later input in the same turn uses `## {user_role} (supplement)`. Explicit direct resume uses the header `## {user_role} (user resume directly)` with an empty body. Assistant entries use the heading `## {assistant_role}`; its thinking and context compression checkpoints use `## {assistant_role} (thinking)` and `## {assistant_role} (context compression summary)`. Runtime entries use `## {runtime_role}`. These annotations describe structured behavior, not user-authored text. RUNTIME entries are notes the runtime system injects for you (feedback, tips, reminders, disk or job status); keep them in mind and act on them when relevant, but do not visibly respond to them in user-facing output unless the user asks. Readable UTC input timestamps annotate non-empty user questions and supplements only, never synthetic transport messages. Restart/supporting context and admission-time runtime notes precede the user entry, which closes its delta; later runtime observations follow in subsequent deltas. There is no END DELTA marker. Static system content is enclosed separately by the system-prompt boundaries.",
+            "A dynamic delta starts with `[BEGIN DELTA delta_id: <id>]` and includes all messages up to the next marker or end of input. It is a batch, not a turn. \
+`## {user_role}` is user input; `## {user_role} (supplement)` adds to this turn; empty `## {user_role} (user resume directly)` resumes it. \
+Assistant entries use the heading `## {assistant_role}`; variants: `## {assistant_role} (thinking)` and `## {assistant_role} (context compression summary)`. \
+`## {runtime_role}` entries are runtime notes",
             user_role = boundaries.user_role,
             assistant_role = boundaries.assistant_role,
             runtime_role = boundaries.runtime_role,
         )
-    }
+    };
+    format!("{structure}: act on relevant notes, but do not visibly respond to them in user-facing output unless asked. Labels and UTC timestamps are not user text.")
 }
 
 fn render_prompt_delta_example(boundaries: crate::response_protocol::PromptBoundarySpec) -> String {
     let mut example = boundaries.render_delta_open("pd_1", 123);
     let roles = [
-        (
-            VisiblePromptRole::User,
-            "new user input, or user supplement entered while the current turn was already in\nprogress.",
-        ),
+        (VisiblePromptRole::User, "user request"),
         (
             VisiblePromptRole::You,
             match boundaries.role_boundary {
@@ -250,11 +263,10 @@ fn render_prompt_delta_example(boundaries: crate::response_protocol::PromptBound
         ),
         (
             VisiblePromptRole::Runtime,
-            "Timem Runtime's feedback, tips, etc.\nRUNTIME's 'TIPS' will occasionally show up. They are the philosophy you should really seriously respect.",
+            "Follow RUNTIME's 'TIPS' when relevant.",
         ),
     ];
 
-    example.push_str("\nUse the delta `id` for context maintenance when needed.\n");
     for (role, body) in roles {
         example.push('\n');
         example.push_str(&boundaries.render_role_open(role.label(&boundaries)));
@@ -266,7 +278,6 @@ fn render_prompt_delta_example(boundaries: crate::response_protocol::PromptBound
         }
         example.push('\n');
     }
-    example.push('\n');
     example.push_str(boundaries.delta_close());
     example
 }
@@ -301,6 +312,8 @@ pub(crate) fn render_static_prompt_for_mode(
         assistant_heading,
         tool_call_mode,
         InterfacePreferences::default(),
+        "",
+        crate::ExternalReplyGuidance::default(),
     )
 }
 
@@ -311,6 +324,8 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     assistant_heading: &str,
     tool_call_mode: ToolCallMode,
     interface_preferences: InterfacePreferences,
+    user_system_prompt: &str,
+    external_reply_guidance: crate::ExternalReplyGuidance,
 ) -> String {
     // 1. Fill {{RESPONSE_PROTOCOL_SECTION}} from protocol suite
     let protocol_section = if tool_call_mode == ToolCallMode::Native {
@@ -323,7 +338,38 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
         AssistantResponseFormat::Markdown => "Markdown",
         AssistantResponseFormat::PlainText => "plain-text",
     };
-    let with_protocol = static_prompt.replace("{{UI_PREFERENCE}}", ui_preference);
+    let diagram_guidance = match interface_preferences.assistant_response_format {
+        AssistantResponseFormat::Markdown => {
+            "\n- Use charts and diagrams thoughtfully and appropriately when needed to make information much faster and easier to understand. Use a `mermaid` fence directly for simple diagrams, or use a relevant skill if one is listed in `resident_skills` for complex expression."
+        }
+        _ => "",
+    };
+    // Same fact that exposes the `reason_effort` tool (the Host's "allow
+    // automatic adjustment" switch plus the endpoint's declared levels): the
+    // Guide never advertises an adjustment the model cannot actually make.
+    let reasoning_effort_guidance = if capabilities.contains_tool("reason_effort") {
+        REASON_EFFORT_GUIDANCE
+    } else {
+        ""
+    };
+    // The Guide placeholder carries it as a bullet. A caller supplying its
+    // own static text without the placeholder still gets the guidance (as a
+    // trailing paragraph) rather than silently losing it.
+    let has_guide_placeholder = static_prompt.contains("{{REASONING_ADJUST_GUIDANCE}}");
+    let guide_bullet = if reasoning_effort_guidance.is_empty() {
+        String::new()
+    } else {
+        format!("- {reasoning_effort_guidance}\n")
+    };
+    let with_protocol = static_prompt
+        .replace("{{UI_PREFERENCE}}", ui_preference)
+        .replace("{{MARKDOWN_DIAGRAM_GUIDANCE}}", diagram_guidance)
+        .replace("{{REASONING_ADJUST_GUIDANCE}}", &guide_bullet);
+    let with_protocol = if guide_bullet.is_empty() || has_guide_placeholder {
+        with_protocol
+    } else {
+        format!("{with_protocol}\n\n{reasoning_effort_guidance}")
+    };
     let tool_discovery_instruction = if interface_preferences.claude_codex_tool_discovery {
         r#"If a task appears to involve some specific skill out of your scope, maybe in third-party agent's reusable skill or tool, search:
 1. Infer the required capability from intent, not a named skill.
@@ -402,6 +448,27 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
         static_prompt
     };
 
+    // Runtime guidance is a Core constant and stays a separate section so it is
+    // never merged with, edited through, or confused for user text.
+    let static_prompt = if external_reply_guidance.any() {
+        let mut guidance = crate::EXTERNAL_REPLY_GUIDANCE.to_string();
+        if external_reply_guidance.feishu {
+            guidance.push(' ');
+            guidance.push_str(crate::EXTERNAL_REPLY_FEISHU_GUIDANCE);
+        }
+        format!(
+            "{static_prompt}\n\n{}\n\n{guidance}",
+            crate::EXTERNAL_REPLY_GUIDANCE_HEADING
+        )
+    } else {
+        static_prompt
+    };
+    // This is literal user text, not another input to template substitution.
+    let static_prompt = if user_system_prompt.is_empty() {
+        static_prompt
+    } else {
+        format!("{static_prompt}\n\n## User-defined system prompt\n\n{user_system_prompt}")
+    };
     protocol_suite
         .prompt_boundaries()
         .wrap_static_prompt(&static_prompt)
@@ -421,14 +488,357 @@ pub(crate) fn render_prompt_with_rendered_static(
     )
 }
 
+/// Runtime-owned slots, not history. Their fixed ids are protocol boundaries for
+/// native exchange ordering and cache planning, never compression handles.
+#[derive(Debug, Default)]
+pub(crate) struct ResidentDeltas {
+    pub work_instructions: Option<String>,
+    pub session_skills: Option<String>,
+    pub work_file: Option<String>,
+    /// Host-projected team roster (name, peers with mailbox ids). Unlike the
+    /// mailbox address this is re-sent on every request: peers join and leave
+    /// while a Session lives, and the model must address the current roster.
+    pub team: Option<String>,
+    pub checkpoint: CheckpointResidents,
+}
+
+/// Runtime-owned restatements, independent of the checkpoint's wire format.
+#[derive(Debug, Default)]
+pub(crate) struct CheckpointResidents {
+    pub roles: Vec<String>,
+    pub tool_repo: Option<String>,
+    pub scopes: Option<String>,
+    pub restart: Option<String>,
+    pub runtime: String,
+}
+
+impl CheckpointResidents {
+    fn append(&self, out: &mut String, boundaries: &PromptBoundarySpec) {
+        if !self.roles.is_empty() {
+            append_runtime_delta(out, boundaries, "resident_roles", &self.roles.join("\n\n"));
+        }
+        for (id, text) in [
+            ("resident_tool_repo", self.tool_repo.as_deref()),
+            ("resident_scopes", self.scopes.as_deref()),
+            ("resident_restart", self.restart.as_deref()),
+            ("resident_runtime", Some(self.runtime.as_str())),
+        ] {
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                append_runtime_delta(out, boundaries, id, text);
+            }
+        }
+    }
+}
+
+pub(crate) const RESIDENT_PREFIX: &str = "resident_";
+
+/// Resident slot ids in the order `PromptComposition::resident_slots` lists
+/// them. Mirrors the append order of `ResidentDeltas::append` followed by
+/// `CheckpointResidents::append`, so a slot is measured exactly where the
+/// prompt carries it.
+pub(crate) const RESIDENT_SLOTS: [&str; 9] = [
+    "resident_work",
+    "resident_skills",
+    "resident_work_file",
+    "resident_team",
+    "resident_roles",
+    "resident_tool_repo",
+    "resident_scopes",
+    "resident_restart",
+    "resident_runtime",
+];
+
+/// The prompt type of a retained model reasoning block; `visible_role`
+/// maps it to Thinking. Every other dynamic type counts as interaction.
+pub(crate) const THINKING_PROMPT_TYPE: &str = "model_reasoning";
+
+/// Character counts of one prompt part, split by how the tokenizer prices
+/// them: ASCII runs at roughly four characters per token, non-ASCII (CJK,
+/// full-width punctuation, emoji) at roughly one. Display-only; the Host
+/// anchors these counts to the provider's exact `prompt_tokens`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CharCounts {
+    pub ascii: usize,
+    pub non_ascii: usize,
+}
+
+impl CharCounts {
+    pub(crate) fn of(text: &str) -> Self {
+        let mut counts = Self::default();
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                counts.ascii += 1;
+            } else {
+                counts.non_ascii += 1;
+            }
+        }
+        counts
+    }
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.ascii += other.ascii;
+        self.non_ascii += other.non_ascii;
+    }
+}
+
+/// Prompt composition by part, for the UI's context composition panel only.
+/// Every part is rendered through the same wrapper the prompt uses, so the
+/// parts add up to the text the request actually carries. Nothing here feeds
+/// the compaction threshold; that decision keeps reading the provider's
+/// exact `prompt_tokens`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PromptComposition {
+    /// The static prompt with the tool catalog substituted in.
+    pub system: CharCounts,
+    /// The tool catalog text that was substituted into the static prompt.
+    pub tool_catalog: CharCounts,
+    /// One entry per `RESIDENT_SLOTS`, in that order; empty slots are zero.
+    pub resident_slots: [CharCounts; RESIDENT_SLOTS.len()],
+    /// The request-scoped MCP section appended in native mode (Inline mode
+    /// carries MCP tools inside the catalog, counted in `tool_catalog`).
+    pub mcp: CharCounts,
+    /// Model reasoning blocks retained in the context.
+    pub thinking: CharCounts,
+    /// Everything else in the dynamic history: user input, tool results,
+    /// runtime notes, turn boundaries.
+    pub interaction: CharCounts,
+}
+
+impl PromptComposition {
+    /// Measures the prompt parts the way `render_prompt_with_residents`
+    /// renders them: `system` is the static prompt with the catalog removed,
+    /// residents are each rendered through `append_runtime_delta`, and the
+    /// dynamic deltas are split by prompt type. Hidden slices and opaque
+    /// provider compaction items are not text the model reads, so they are
+    /// not counted.
+    pub(crate) fn measure(
+        rendered_static_prompt: &str,
+        tool_catalog: &str,
+        residents: &ResidentDeltas,
+        boundaries: &PromptBoundarySpec,
+        can_read: bool,
+        deltas: &[PromptDelta],
+    ) -> Self {
+        // `system` is what remains of the static prompt once the catalog is
+        // taken out; a catalog that was not substituted (empty or absent)
+        // leaves the whole static prompt in `system`.
+        let system = CharCounts::of(&remove_first(rendered_static_prompt, tool_catalog));
+        // Render each resident slot through the same wrapper the prompt
+        // uses, so the slot counts add up to exactly what the prompt carries.
+        let slot = |id: &str, text: &str| {
+            let mut out = String::new();
+            append_runtime_delta(&mut out, boundaries, id, text);
+            CharCounts::of(&out)
+        };
+        let resident_slots = [
+            residents
+                .work_instructions
+                .as_deref()
+                .map(|t| slot("resident_work", t))
+                .unwrap_or_default(),
+            residents
+                .session_skills
+                .as_deref()
+                .filter(|_| can_read)
+                .map(|t| slot("resident_skills", t))
+                .unwrap_or_default(),
+            residents
+                .work_file
+                .as_deref()
+                .map(|t| slot("resident_work_file", t))
+                .unwrap_or_default(),
+            residents
+                .team
+                .as_deref()
+                .map(|t| slot("resident_team", t))
+                .unwrap_or_default(),
+            if residents.checkpoint.roles.is_empty() {
+                CharCounts::default()
+            } else {
+                slot("resident_roles", &residents.checkpoint.roles.join("\n\n"))
+            },
+            residents
+                .checkpoint
+                .tool_repo
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|t| slot("resident_tool_repo", t))
+                .unwrap_or_default(),
+            residents
+                .checkpoint
+                .scopes
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|t| slot("resident_scopes", t))
+                .unwrap_or_default(),
+            residents
+                .checkpoint
+                .restart
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|t| slot("resident_restart", t))
+                .unwrap_or_default(),
+            slot("resident_runtime", &residents.checkpoint.runtime),
+        ];
+        let mut composition = Self {
+            system,
+            tool_catalog: CharCounts::of(tool_catalog),
+            resident_slots,
+            ..Self::default()
+        };
+        for delta in deltas {
+            for slice in &delta.slices {
+                if delta.hidden_slice_ids.contains(&slice.slice_id) {
+                    continue;
+                }
+                // The opaque provider compaction item is protocol payload,
+                // never text the model reads.
+                if slice.prompt_type == crate::native_compaction::NATIVE_COMPACTION_ITEM_PROMPT_TYPE
+                {
+                    continue;
+                }
+                // A provider compaction record is rendered as one marker line;
+                // its continuation chunks add nothing beyond the first.
+                let is_compaction_record = slice.prompt_type
+                    == crate::native_compaction::NATIVE_COMPACTION_RECORD_PROMPT_TYPE;
+                if is_compaction_record && slice.slice_index > 0 {
+                    continue;
+                }
+                let text = if is_compaction_record {
+                    crate::native_compaction::NATIVE_COMPACTION_MARKER
+                } else {
+                    slice.text.as_str()
+                };
+                let counts = CharCounts::of(text);
+                if slice.prompt_type == THINKING_PROMPT_TYPE {
+                    composition.thinking.add(counts);
+                } else {
+                    composition.interaction.add(counts);
+                }
+            }
+        }
+        composition
+    }
+}
+
+/// Removes the first occurrence of `needle` from `haystack`. An empty
+/// needle removes nothing.
+fn remove_first(haystack: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    match haystack.find(needle) {
+        Some(at) => {
+            let mut out = String::with_capacity(haystack.len() - needle.len());
+            out.push_str(&haystack[..at]);
+            out.push_str(&haystack[at + needle.len()..]);
+            out
+        }
+        None => haystack.to_string(),
+    }
+}
+
+impl ResidentDeltas {
+    fn append(&self, out: &mut String, boundaries: &PromptBoundarySpec, can_read: bool) {
+        // Stable order: keep the most frequently updated work file last. Unlike
+        // PromptDelta, slots have no time, history sequence, or shrinkable slices.
+        for (id, text) in [
+            ("resident_work", self.work_instructions.as_deref()),
+            (
+                "resident_skills",
+                self.session_skills.as_deref().filter(|_| can_read),
+            ),
+            ("resident_work_file", self.work_file.as_deref()),
+            ("resident_team", self.team.as_deref()),
+        ] {
+            let Some(text) = text else { continue };
+            append_runtime_delta(out, boundaries, id, text);
+        }
+    }
+}
+
+/// A new boundary prevents request-local state from mutating the previous
+/// user message and, for native calls, puts it after the owned tool results.
+pub(crate) fn append_runtime_delta(
+    out: &mut String,
+    boundaries: &PromptBoundarySpec,
+    id: &str,
+    text: &str,
+) {
+    out.push('\n');
+    out.push_str(&boundaries.render_delta_open(id, 0));
+    out.push_str(&boundaries.render_role_open(boundaries.runtime_role));
+    out.push('\n');
+    if boundaries.uses_xml_role_elements() {
+        out.push_str(&escape_xml_text(text));
+    } else {
+        // A file may contain a literal delta example; keep it inside its slot.
+        for line in text.split_inclusive('\n') {
+            if line.starts_with("[BEGIN DELTA") || line.starts_with("<prompt_delta ") {
+                out.push(' ');
+            }
+            out.push_str(line);
+        }
+    }
+    out.push('\n');
+    if let Some(close) = boundaries.render_role_close(boundaries.runtime_role) {
+        out.push_str(&close);
+        out.push('\n');
+    }
+    out.push_str(boundaries.delta_close());
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_prompt_with_rendered_static_for_mode(
     rendered_static_prompt: &str,
     deltas: &[PromptDelta],
     protocol_suite: &dyn ResponseProtocolSuite,
     tool_call_mode: ToolCallMode,
 ) -> String {
+    render_prompt_with_residents(
+        rendered_static_prompt,
+        &ResidentDeltas::default(),
+        false,
+        deltas,
+        protocol_suite,
+        tool_call_mode,
+    )
+}
+
+pub(crate) fn render_prompt_with_residents(
+    rendered_static_prompt: &str,
+    residents: &ResidentDeltas,
+    can_read: bool,
+    deltas: &[PromptDelta],
+    protocol_suite: &dyn ResponseProtocolSuite,
+    tool_call_mode: ToolCallMode,
+) -> String {
     let mut out = rendered_static_prompt.to_string();
-    append_rendered_deltas_for_mode(&mut out, deltas, protocol_suite, tool_call_mode);
+    residents.append(&mut out, protocol_suite.prompt_boundaries(), can_read);
+    // Keep the stable prefix unchanged and the runtime snapshot immediately
+    // after its checkpoint, not after newer work that supersedes the snapshot.
+    let split = if residents.checkpoint.runtime.is_empty() {
+        0
+    } else {
+        deltas
+            .iter()
+            .rposition(|delta| {
+                delta.slices.iter().any(|slice| {
+                    matches!(
+                        slice.prompt_type.as_str(),
+                        "context_compression_summary"
+                            | crate::native_compaction::NATIVE_COMPACTION_RECORD_PROMPT_TYPE
+                    ) && !delta.hidden_slice_ids.contains(&slice.slice_id)
+                })
+            })
+            .map_or(0, |i| i + 1)
+    };
+    let (history, continuation) = deltas.split_at(split);
+    append_rendered_deltas_for_mode(&mut out, history, protocol_suite, tool_call_mode);
+    residents
+        .checkpoint
+        .append(&mut out, protocol_suite.prompt_boundaries());
+    append_rendered_deltas_for_mode(&mut out, continuation, protocol_suite, tool_call_mode);
     if tool_call_mode != ToolCallMode::Native {
         out.push_str("\n\n");
         out.push_str(&formatted_response_trailer());
@@ -473,6 +883,18 @@ pub(crate) fn append_rendered_deltas_for_mode(
                 && last_slice_index + 1 == slice.slice_index;
             last_component_id = slice.component_id.clone();
             last_slice_index = slice.slice_index;
+            // A provider compaction record header is metadata: one marker line
+            // stands in for the opaque item and continuation chunks add nothing.
+            let is_compaction_record =
+                slice.prompt_type == crate::native_compaction::NATIVE_COMPACTION_RECORD_PROMPT_TYPE;
+            if is_compaction_record && is_continuation {
+                continue;
+            }
+            let visible_text = if is_compaction_record {
+                crate::native_compaction::NATIVE_COMPACTION_MARKER
+            } else {
+                slice.text.as_str()
+            };
             if is_raw_xml_assistant_response(&slice.prompt_type, boundaries) {
                 if let Some(previous_role) = last_role.take() {
                     if let Some(close) =
@@ -512,9 +934,9 @@ pub(crate) fn append_rendered_deltas_for_mode(
             }
             if is_continuation {
                 if boundaries.uses_xml_role_elements() {
-                    out.push_str(&escape_xml_text(&slice.text));
+                    out.push_str(&escape_xml_text(visible_text));
                 } else {
-                    out.push_str(&slice.text);
+                    out.push_str(visible_text);
                 }
                 last_was_action_result = is_action_result_prompt_type(&slice.prompt_type);
                 continue;
@@ -558,15 +980,15 @@ pub(crate) fn append_rendered_deltas_for_mode(
                 });
             } else if boundaries.uses_xml_role_elements() {
                 out.push_str(&escape_xml_text(if next_joins {
-                    slice.text.as_str()
+                    visible_text
                 } else {
-                    slice.text.trim()
+                    visible_text.trim()
                 }));
             } else {
                 out.push_str(if next_joins {
-                    slice.text.as_str()
+                    visible_text
                 } else {
-                    slice.text.trim()
+                    visible_text.trim()
                 });
             }
             // A following same-component chunk reattaches verbatim, so this
@@ -617,6 +1039,10 @@ pub(crate) fn render_delta_slices(delta: &PromptDelta) -> Vec<PromptSlice> {
         .slices
         .iter()
         .filter(|slice| !delta.hidden_slice_ids.contains(&slice.slice_id))
+        // The opaque provider compaction item is protocol payload, never text.
+        .filter(|slice| {
+            slice.prompt_type != crate::native_compaction::NATIVE_COMPACTION_ITEM_PROMPT_TYPE
+        })
         .cloned()
         .collect()
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyContextWindowChoice, capabilityModelForDraft, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain } from "../src/model_endpoints";
+import { applyContextWindowChoice, capabilityModelForDraft, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
 import { setLocale } from "../src/i18n";
 
 const endpoint = { id: "one", name: "Production", model: "gpt-4.1", api_protocol: "openai-compatible", response_protocol: "xml", base_url: "https://api.example/v1", max_llm_input_tokens: 100_000, max_llm_output_tokens: 10_000, stream: false, function_calling: true, api_key_configured: true };
@@ -845,5 +845,65 @@ describe("unified context window", () => {
     const oversized = editEndpoint(windowDraft, { max_llm_input_tokens: 120_000 });
     expect(oversized.max_llm_input_tokens + oversized.max_llm_output_tokens).toBeGreaterThan(windowModel.context_window);
     expect(endpointCapabilityIssue(oversized, windowModel, providerSpecs)).toBeNull();
+  });
+});
+
+describe("native compaction option", () => {
+  const responses = () => ({ ...blank(), id: "one", api_protocol: "openai-responses" as const, api_key_configured: true });
+  const observed = (supported: boolean): ModelEndpoint => ({
+    ...responses(),
+    native_compaction_observation: { identity: "openai-responses|gw|model", supported, reason: supported ? "compaction_item_observed" : "http_404" },
+  });
+
+  it("offers the option only after the endpoint demonstrated the capability", () => {
+    expect(nativeCompactionSupported(undefined)).toBe(false);
+    // Unknown (never probed) and remembered-unsupported endpoints show nothing.
+    expect(nativeCompactionSupported({ ...responses() })).toBe(false);
+    expect(nativeCompactionSupported(observed(false))).toBe(false);
+    expect(nativeCompactionSupported(observed(true))).toBe(true);
+    // The Host drops stale records; the protocol guard still holds on its own.
+    expect(nativeCompactionSupported({ ...observed(true), api_protocol: "openai-compatible" })).toBe(false);
+  });
+
+  it("toggles only the preference and carries every other route field unchanged", () => {
+    const current: ModelEndpoint = {
+      ...observed(true),
+      native_compaction: true,
+      http_headers: { "X-Tenant": "****" },
+      request_fields: { reasoning: "****" },
+      allow_cross_origin_redirects: true,
+    };
+    const off = toggleEndpointNativeCompaction(current, false);
+    expect(off.native_compaction).toBe(false);
+    expect("api_key" in off).toBe(false);
+    const { native_compaction: _preference, ...payload } = off;
+    const { native_compaction: _current, native_compaction_observation: _observation, api_key_configured: _key, ...route } = current;
+    expect(payload).toEqual(route);
+    expect(toggleEndpointNativeCompaction(current, true).native_compaction).toBe(true);
+  });
+
+  it("prefers native compaction for a fresh Responses template", () => {
+    expect(applyEndpointTemplate(blank(), template).native_compaction).toBe(true);
+  });
+});
+
+
+describe("endpoint request mapping drafts", () => {
+  it("retains gateway-specific levels as candidates without duplicating built-in ones", () => {
+    const custom = endpointReasoningCandidates(undefined, ["none", "high", "deliberate"]);
+    expect(custom.filter(level => level === "none")).toHaveLength(1);
+    expect(custom).toContain("deliberate");
+    expect(endpointReasoningCandidates(["low", "high"], ["deliberate"])).toEqual(["low", "high"]);
+  });
+  it("accepts a literal object or a blank field without swallowing malformed edits", () => {
+    const mapping = { reasoning_by_effort: { none: {}, high: { thinking: { type: "enabled" } } } };
+    expect(parseEndpointWire(JSON.stringify(mapping))).toEqual({ value: mapping, valid: true });
+    expect(parseEndpointWire("  ")).toEqual({ value: null, valid: true });
+    for (const invalid of ["[1]", "null", "{", JSON.stringify({ long: "x".repeat(8192) })]) {
+      expect(parseEndpointWire(invalid)).toEqual({ value: null, valid: false });
+    }
+    const draft = { ...endpoint, requirements: { version: 1, field_sources: {}, wire: mapping } };
+    expect(endpointDraftChanged(draft, structuredClone(draft))).toBe(false);
+    expect(endpointDraftChanged(draft, { ...draft, requirements: { ...draft.requirements, wire: null } })).toBe(true);
   });
 });

@@ -1,4 +1,4 @@
-// Real-browser acceptance for Session Insights: compact header chip, click to
+// Real-browser acceptance for Agent Insights: compact header chip, click to
 // open the floating panel, drag the panel, reorder rows, pin/collapse, and
 // local preference persistence. Pure source assertions cannot see pointer or
 // layout defects, so this drives a real Chromium target against a mock Host.
@@ -43,7 +43,17 @@ const modelEvents = () => {
   for (let round = 1; round <= 16; round += 1) {
     events.push({
       event_id: `response-${round}`, source: "worker_activity", created_at_ms: 1000 + round,
-      payload: { kind: "model_response", round, usage: { completion_tokens: 40 + round * 10, prompt_tokens: 1000 + round, cached_tokens: 600, reasoning_tokens: 20, llm_calls: 1, tool_calls: 2 } },
+      payload: { kind: "model_response", round, usage: { completion_tokens: 40 + round * 10, prompt_tokens: 1000 + round, cached_tokens: 600, reasoning_tokens: 20, llm_calls: 1, tool_calls: 2 },
+        // Host-anchored split: parts add up to the exact prompt_tokens above.
+        context_composition: (() => { const total = 1000 + round; return { prompt_tokens: total, parts: [
+          { part: "system_prompt", tokens: Math.round(total * 0.20), permille: 200 },
+          { part: "tool_descriptions", tokens: Math.round(total * 0.30), permille: 300 },
+          { part: "resident_guidance", tokens: Math.round(total * 0.10), permille: 100 },
+          { part: "skill_descriptions", tokens: Math.round(total * 0.05), permille: 50 },
+          { part: "mcp", tokens: 0, permille: 0 },
+          { part: "thinking", tokens: Math.round(total * 0.15), permille: 150 },
+          { part: "interaction", tokens: 0, permille: 200 },
+        ].map((part, index, all) => index === all.length - 1 ? { ...part, tokens: total - all.slice(0, -1).reduce((sum, p) => sum + p.tokens, 0) } : part) }; })() },
     });
     events.push({
       event_id: `completed-${round}`, source: "worker_activity", created_at_ms: 1001 + round,
@@ -70,14 +80,14 @@ const makeSession = () => ({
   state: "working", current_dir: "/work", max_llm_input_tokens: 16000,
   runtime_profile: {
     model_endpoint_id: "ep-header", active_model_endpoint_id: "ep-header",
-    model_endpoint_ids: ["ep-header"], reasoning_effort: "high",
+    model_endpoint_ids: ["ep-header"], reasoning_effort: "high", reasoning_selection_revision: 0,
     model: "header-model-1", api_protocol: "openai_chat",
     response_protocol: "openai_chat", base_url: "http://127.0.0.1:1/v1",
     timeout_secs: 600, max_llm_input_tokens: 16000, max_llm_output_tokens: 4096,
     stream: true, max_rounds: "64", bash_approval: "ask",
-    work_instructions: "", api_key_configured: true,
+    work_instructions: "", api_key_configured: true, include_reasoning_in_context: false,
   },
-  tools: [], mcp_server_ids: [],
+  tools: [], mcp_server_ids: ["active"],
   contexts: [{ context_id: "context-1", current_dir: "/work", worker_ids: ["worker-1"] }],
   workers: [worker()], active_context_id: "context-1", primary_worker_id: "worker-1",
   attachments: [], roles: [], messages: [],
@@ -109,6 +119,7 @@ const makeSnapshot = (session, resourceCaps = fullResourceCaps) => ({
   server: {
     version: "ui-acceptance", protocol_version: 1, port: 0,
     bind_host: "127.0.0.1", public_access: false, debug_mode: false,
+    supports_skill_count: true,
     performance_trace: false,
     mem: {
       space: "ui-test", data_dir: "/tmp", space_dir: "/tmp/timem-ui-test",
@@ -123,7 +134,12 @@ const makeSnapshot = (session, resourceCaps = fullResourceCaps) => ({
       resource_caps: resourceCaps,
     },
     runtime_options: [], session_env_defaults: {}, workspace_dirs: ["/work"],
-    mcp_servers: [], model_endpoints: [headerEndpoint],
+    mcp_servers: ["active", "inactive"].map(id => ({
+      config: { id, name: id, enabled: true, request_timeout_ms: 1000,
+        transport: { type: "stdio", command: "fixture", args: [], env: {} } },
+      state: id === "active" ? "connected" : "disabled", tools: [],
+    })),
+    model_endpoints: [headerEndpoint],
   },
   sessions: [session], role_library: { roles: [], groups: [] }, session_groups: [],
 });
@@ -198,6 +214,7 @@ function withEndpointReasoningEffort(session, endpointId, effort) {
     runtime_profile: {
       ...profile,
       endpoint_reasoning_efforts: overrides,
+      reasoning_selection_revision: (profile.reasoning_selection_revision ?? 0) + 1,
       reasoning_effort: activeReasoningEndpoint(profile) === endpointId ? effort : profile.reasoning_effort,
     },
   };
@@ -231,6 +248,8 @@ function withChain(session, ids) {
 async function startHost(session) {
   let authoritative = session;
   let authoritativeCaps = fullResourceCaps;
+  let enabledSkills = 1;
+  const firstScan = Promise.withResolvers();
   const commands = [];
   const peers = new Set();
   const mime = {
@@ -265,7 +284,18 @@ async function startHost(session) {
         peer.send({ type: "command_ack", command_id: command.command_id, status: "accepted" });
         peer.send({ type: "command_ack", command_id: command.command_id, status: "committed" });
       }
-      if (command.type === "session_endpoint_max_input_tokens_update") {
+      if (command.type === "skills" && command.action.op === "enabled_count") {
+        peer.send({ type: "skill_result", session_id: command.session_id, request_id: command.command_id,
+          result: { kind: "enabled_count", count: enabledSkills } });
+      } else if (command.type === "skills" && command.action.op === "scan") {
+        const entries = ["first", "second"].map(name => ({
+          name, id: name, description: "Fixture", path: `/work/${name}/SKILL.md`, enabled: name === "first",
+        }));
+        firstScan.promise.then(() => peer.send({ type: "skill_result", session_id: command.session_id, request_id: command.command_id,
+          result: { kind: "catalog", catalog: { inactive: [], disabled: [], directories: [
+            { scope: "project", path: "/work", entries, skipped: 0, limited: false, unavailable: false },
+          ] } } }));
+      } else if (command.type === "session_endpoint_max_input_tokens_update") {
         authoritative = withEndpointMaxInput(authoritative, command.endpoint_id, command.max_input_tokens);
         broadcastHello();
       } else if (command.type === "session_reasoning_effort_update") {
@@ -343,6 +373,8 @@ async function startHost(session) {
     url: `http://127.0.0.1:${server.address().port}/`,
     commands,
     setSession(next) { authoritative = next; broadcastHello(); },
+    finishSkillScan: firstScan.resolve,
+    setEnabledSkills(count) { enabledSkills = count; broadcastHello(); },
     setResourceCaps(next) { authoritativeCaps = next; broadcastHello(); },
     close() { return new Promise((settle) => server.close(settle)); },
   };
@@ -464,7 +496,8 @@ async function click(browser, point) {
 }
 
 async function main() {
-  const host = await startHost(makeSession());
+  const initialSession = makeSession();
+  const host = await startHost(initialSession);
   const resourceCaps = (cpuKernel, memKernel) => ({
     cpu: { enabled: cpuKernel === "applied", percent: 85, kernel: cpuKernel, limit: null, reason: null, escalation_required: false },
     mem: { enabled: memKernel === "applied", percent: 85, kernel: memKernel, limit: null, reason: null, escalation_required: false },
@@ -583,8 +616,9 @@ async function main() {
       const tip = document.querySelector('.global-title-tip');
       return tip ? { text: tip.textContent, visibility: getComputedStyle(tip).visibility } : null;
     })()`);
+    const unsorted = await browser.evaluate(`document.documentElement.lang === 'zh-CN' ? '未加入团队' : 'No team'`);
     assert(
-      hitTestAfter && hitTestAfter.visibility === 'visible' && hitTestAfter.text === 'Insights acceptance',
+      hitTestAfter && hitTestAfter.visibility === 'visible' && hitTestAfter.text === `Insights acceptance\n${unsorted}\nID: session-insights`,
       `session tooltip ignores unstable hit testing during scroll: ${JSON.stringify(hitTestAfter)}`,
     );
     await browser.evaluate(`(() => {
@@ -659,6 +693,14 @@ async function main() {
     // Header elements must share one vertical center line at every responsive
     // width and in both themes: the endpoint/model pill, the insights chip,
     // the context-actions divider band, and the right-side icon actions.
+    const waitForBadge = count => waitFor(() => browser.evaluate(
+      `document.querySelector('.skills-button .header-count-badge')?.textContent === '${count}'`), `Skill count ${count}`);
+    await waitForBadge(1);
+    const single = await browser.evaluate(`document.querySelector('.skills-button .header-count-badge').getBoundingClientRect().toJSON()`);
+    assert(Math.abs(single.width - single.height) <= 1, "single-digit badge stays round");
+    host.setEnabledSkills(12);
+    await waitForBadge(12);
+    assert(!host.commands.some(c => c.type === 'skills' && c.action.op === 'scan'), "header does not open or scan the catalog");
     const headerCenterSnapshot = () => browser.evaluate(`(() => {
       const rect = (element) => {
         if (!element) return null;
@@ -671,6 +713,9 @@ async function main() {
       const contextVisible = !!contextActions && contextActions.getBoundingClientRect().height > 0;
       return {
         header: rect(document.querySelector('.chat-header')),
+        badge: document.querySelector('.skills-button .header-count-badge').getBoundingClientRect().toJSON(),
+        mcpBadge: document.querySelector('.mcp-button .header-count-badge').getBoundingClientRect().toJSON(),
+        nextIcon: document.querySelector('.mcp-button').getBoundingClientRect().left,
         cluster: rect(document.querySelector('.header-session-cluster')),
         pill: rect(document.querySelector('.header-model-control')),
         contextActions: contextVisible ? rect(contextActions) : null,
@@ -682,12 +727,16 @@ async function main() {
     const headerCentersFor = (snapshot) => ['cluster', 'pill', 'contextActions', 'insightsChip', 'actions', 'actionButton']
       .map((key) => snapshot[key]?.center)
       .filter((center) => typeof center === 'number');
-    for (const [width, theme] of [[1440, 'dark'], [1200, 'dark'], [1051, 'dark'], [1050, 'dark'], [900, 'dark'], [720, 'dark'], [390, 'dark'], [1440, 'light']]) {
+    for (const [width, theme] of [[1440, 'dark'], [1200, 'dark'], [1051, 'dark'], [1050, 'dark'], [900, 'dark'], [720, 'dark'], [390, 'dark'], [320, 'light'], [1440, 'light']]) {
       await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
       await browser.evaluate(`document.documentElement.dataset.theme = '${theme}'`);
       await browser.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
       await sleep(80);
       const snapshot = await headerCenterSnapshot();
+      const { badge, mcpBadge, nextIcon } = snapshot;
+      assert(badge.top >= 0 && badge.right <= nextIcon && badge.width > single.width &&
+        Math.abs(badge.top - mcpBadge.top) <= 1 && badge.height === mcpBadge.height,
+        `two-digit badge aligns with MCP and fits at ${width}px/${theme}: ${JSON.stringify(snapshot)}`);
       const centers = headerCentersFor(snapshot);
       assert(centers.length >= 4, `header alignment targets present at ${width}px/${theme}: ${JSON.stringify(snapshot)}`);
       assert(
@@ -701,6 +750,9 @@ async function main() {
     }
     await browser.call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await browser.evaluate(`document.documentElement.dataset.theme = 'dark'`);
+
+    host.setEnabledSkills(1);
+    await waitForBadge(1);
 
     // Header model/context cluster: collapsed it shows the current model name,
     // reasoning strength and the context donut in that fixed order; expanding it
@@ -718,6 +770,26 @@ async function main() {
     })()`), "collapsed order is model name, reasoning, donut");
     assert(await browser.evaluate(`!document.querySelector('.header-model-control .lucide-sparkles')`), "collapsed control has no decorative sparkles");
     assert(await browser.evaluate(`document.querySelector('.header-model-control').title.includes('Context usage 7%')`), "collapsed control exposes context usage on hover");
+    // Model-side transient reasoning level: chip shows the live level, is tinted amber, and recovers.
+    host.setSession({ ...makeSession(), turn_projection: { revision: 1, projection: { state: "active",
+      token: { session_id: "session-insights", turn_id: "turn_1", epoch: 1 },
+      stop_requested: false, input_admission: "open", activity: { kind: "waiting_model", round: 1 },
+      reasoning: { endpoint_id: "ep-header", effort: "low", selection_revision: 0 } } } });
+    await waitFor(() => browser.evaluate(`document.querySelector('.header-model-control-reasoning')?.textContent === 'low'`), "chip follows the live low level");
+    const reasoningChipBefore = await browser.evaluate(`(() => { const chip = document.querySelector('.header-model-control-reasoning'); const cs = getComputedStyle(chip); return { text: chip.textContent, transient: chip.dataset.transient, border: cs.borderTopColor, bg: cs.backgroundColor, color: cs.color, hint: chip.title }; })()`);
+    assert(reasoningChipBefore.text === 'low', `chip shows the live level: ${JSON.stringify(reasoningChipBefore)}`);
+    assert(reasoningChipBefore.transient === 'true', `chip is flagged transient: ${JSON.stringify(reasoningChipBefore)}`);
+    assert(reasoningChipBefore.hint && reasoningChipBefore.hint.length > 0, `transient chip explains itself on hover: ${JSON.stringify(reasoningChipBefore)}`);
+    assert(/rgb\(2\d\d, 1\d\d, 1\d\d\)|rgb\(228, 189, 118\)/.test(reasoningChipBefore.border) || reasoningChipBefore.border !== 'rgba(0, 0, 0, 0)', `transient chip has a visible border: ${JSON.stringify(reasoningChipBefore)}`);
+    await browser.evaluate(`(() => { const chip = document.querySelector('.header-model-control-reasoning'); chip.dataset.reasoningBaseline = JSON.stringify({ border: getComputedStyle(chip).borderTopColor, bg: getComputedStyle(chip).backgroundColor, color: getComputedStyle(chip).color }); })()`);
+    const reasoningBaseline = await browser.evaluate(`JSON.parse(document.querySelector('.header-model-control-reasoning').dataset.reasoningBaseline)`);
+    assert(reasoningBaseline.bg !== 'rgba(0, 0, 0, 0)', `transient chip has a tinted fill: ${JSON.stringify(reasoningBaseline)}`);
+    // Back to the saved level on the next request: the chip returns to normal.
+    // The Host re-projects on the next request; a fresh hello carries the new authoritative projection.
+    host.setSession({ ...initialSession, turn_projection: { revision: 2, projection: { state: "active", token: { session_id: "session-insights", turn_id: "turn_1", epoch: 1 }, stop_requested: false, input_admission: "open", activity: { kind: "waiting_model", round: 2 }, reasoning: { endpoint_id: "ep-header", effort: "high", selection_revision: 0 } } } });
+    await waitFor(() => browser.evaluate(`document.querySelector('.header-model-control-reasoning')?.textContent === 'high' && document.querySelector('.header-model-control-reasoning')?.dataset.transient !== 'true'`), "chip returns to the saved level and drops the transient flag");
+    const reasoningChipAfter = await browser.evaluate(`(() => { const chip = document.querySelector('.header-model-control-reasoning'); const cs = getComputedStyle(chip); return { border: cs.borderTopColor, bg: cs.backgroundColor }; })()`);
+    assert(reasoningChipAfter.border !== reasoningBaseline.border && reasoningChipAfter.bg !== reasoningBaseline.bg, `normal chip styling differs from transient: ${JSON.stringify({ reasoningBaseline, reasoningChipAfter })}`);
     const headerAlignment = await browser.evaluate(`(() => {
       const rect = (element) => {
         if (!element) return null;
@@ -876,7 +948,7 @@ async function main() {
         reasoningSelectWidth: Math.round(document.querySelector('#header-model-popover .header-model-popover-select').getBoundingClientRect().width),
       };
     })()`);
-    assert(headerPopoverLayout.labels.length === 5 && headerPopoverLayout.labels.every((label) => label.h <= 16 && label.ws === 'nowrap'), `popover labels stay on one line: ${JSON.stringify(headerPopoverLayout)}`);
+    assert(headerPopoverLayout.labels.length === 4 && headerPopoverLayout.labels.every((label) => label.h <= 16 && label.ws === 'nowrap'), `popover labels stay on one line: ${JSON.stringify(headerPopoverLayout)}`);
     assert(headerPopoverLayout.labels.map((label) => label.text).includes('Resident instruction files'), `popover carries the resident instruction files row: ${JSON.stringify(headerPopoverLayout)}`);
     // Resident rows carry the file size and the 4-bytes-per-token estimate,
     // for both the always-resident work file and the discovered candidates.
@@ -894,7 +966,21 @@ async function main() {
     assert(headerPopoverLayout.controlHeight === 30 && headerPopoverLayout.controlBorder === '1px' && headerPopoverLayout.controlBackground.includes('linear-gradient'), `header control surface: ${JSON.stringify(headerPopoverLayout)}`);
     assert(headerPopoverLayout.pillSize === '8.5px', `reasoning pill size: ${JSON.stringify(headerPopoverLayout)}`);
     assert(headerPopoverLayout.reasoningSelectWidth <= 120, `reasoning select hugs its content: ${JSON.stringify(headerPopoverLayout)}`);
-    assert(await browser.evaluate(`document.querySelector('#header-model-popover').textContent.includes('Context management')`), "popover carries the context management row");
+    const block = '#header-model-popover .header-model-popover-context-block';
+    const thinking = `${block} input[type="checkbox"]`;
+    const resetThinking = `${block} .header-model-popover-reasoning-actions button`;
+    assert(await browser.evaluate(`document.querySelector('${block} .header-model-popover-label').textContent === 'Context' && !!document.querySelector('${block} input[type="number"]') && !!document.querySelector('${block} .context-donut')`), 'context groups length and usage');
+    assert(await browser.evaluate(`!document.querySelector('${thinking}').checked && document.querySelector('${resetThinking}').disabled`), 'inherited off cannot be reset');
+    await browser.evaluate(`document.querySelector('${thinking}').click()`);
+    const sentChoice = enabled => host.commands.some(c => c.type === 'session_include_reasoning_in_context_update' && c.session_id === 'session-insights' && c.enabled === enabled);
+    await waitFor(() => sentChoice(true), 'explicit Agent choice');
+    assert(await browser.evaluate(`!document.querySelector('${thinking}').checked`), 'waits for Host projection');
+    host.setSession({ ...makeSession(), runtime_profile: { ...makeSession().runtime_profile, include_reasoning_in_context: true, include_reasoning_in_context_overridden: true } });
+    await waitFor(() => browser.evaluate(`document.querySelector('${thinking}').checked && !document.querySelector('${resetThinking}').disabled`), 'override projected');
+    await browser.evaluate(`document.querySelector('${resetThinking}').click()`);
+    await waitFor(() => sentChoice(null), 'return to system default');
+    host.setSession(makeSession());
+    await waitFor(() => browser.evaluate(`!document.querySelector('${thinking}').checked && document.querySelector('${resetThinking}').disabled`), 'default projected');
     assert(await browser.evaluate(`document.querySelector('#header-model-popover .header-model-popover-length input').value === '16000'`), "popover shows the current context length");
     assert(await browser.evaluate(`document.querySelector('#header-model-popover .header-model-popover-context').textContent.includes('1.0K/16K')`), "context row shows used and limit tokens");
     assert(await browser.evaluate(`!!document.querySelector('#header-model-popover .header-model-popover-context .context-donut')`), "context row renders the donut");
@@ -939,6 +1025,28 @@ async function main() {
     })()`);
     await waitFor(() => host.commands.some((command) => command.type === 'session_endpoint_reasoning_effort_update' && command.endpoint_id === 'ep-header' && command.reasoning_effort === 'medium'), "reasoning update targets the active endpoint");
     await waitFor(() => browser.evaluate(`document.querySelector('.header-model-control-reasoning').textContent === 'medium'`), "collapsed reasoning follows the host projection");
+    // A reconnect gets the active request and the saved preference separately.
+    const temporary = withEndpointReasoningEffort(makeSession(), "ep-header", "medium");
+    const token = { session_id: temporary.session_id, turn_id: "core-turn", epoch: 1 };
+    const active = { state: "active", token, input_admission: "open", stop_requested: false,
+      activity: { kind: "waiting_model", round: 2 },
+      reasoning: { endpoint_id: "ep-header", effort: "high", selection_revision: 1 } };
+    const expectEffort = (value, why) => waitFor(() => browser.evaluate(`document.querySelector('.header-model-popover-select').value === '${value}' && document.querySelector('.header-model-control-reasoning').textContent === '${value}'`), why);
+    host.setSession({ ...temporary, turn_projection: { revision: 2, projection: active } });
+    await expectEffort("high", "active model step overrides the saved default in the header");
+    const finished = { revision: 3, projection: { state: "finished", token, outcome: { kind: "completed" } } };
+    host.setSession({ ...temporary, turn_projection: finished });
+    await expectEffort("medium", "finished projection restores the saved default");
+    host.setSession({ ...temporary, turn_projection: { revision: 4, projection: active } });
+    await expectEffort("high", "boost is visible before the manual pick");
+    await browser.evaluate(`(() => {
+      const select = document.querySelector('.header-model-popover-select');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'low');
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await expectEffort("low", "manual selection beats the previous request still in flight");
+    host.setSession({ ...withEndpointReasoningEffort(temporary, "ep-header", "low"), turn_projection: finished });
+    await expectEffort("low", "manual selection survives the end of the turn");
     // Regression: an existing per-endpoint selection must not shadow the header.
     host.setSession({ ...makeSession(), runtime_profile: { ...makeSession().runtime_profile, reasoning_effort: 'low', endpoint_reasoning_efforts: { 'ep-header': 'low' } } });
     await waitFor(() => browser.evaluate(`document.querySelector('.header-model-popover-select').value === 'low'`), "header shows the endpoint override");
@@ -1115,9 +1223,53 @@ async function main() {
     })()`);
     assert(Math.abs(mcpPanelLayout.panel.right - mcpPanelLayout.button.right) <= 1, `MCP panel anchors to its trigger: ${JSON.stringify(mcpPanelLayout)}`);
     assert(mcpPanelLayout.panel.left > mcpPanelLayout.viewport / 2, `MCP panel opens on the right half: ${JSON.stringify(mcpPanelLayout)}`);
-    const closeMcpPanelPoint = await center(browser, ".mcp-panel-header-actions .icon-button");
+    // Compare the rendered controls, including panel-specific style overrides, not CSS tokens.
+    const switchColors = panel => browser.evaluate(`(() => {
+      const root = document.documentElement;
+      const original = root.dataset.theme;
+      const colors = ['dark', 'light'].map(theme => {
+        root.dataset.theme = theme;
+        return [false, true].map(on => {
+          const button = document.querySelector('${panel} [role=switch][aria-checked="' + on + '"]');
+          button.getAnimations({ subtree: true }).forEach(animation => animation.finish());
+          const track = getComputedStyle(button);
+          return [track.backgroundColor, track.borderColor, getComputedStyle(button.firstElementChild).backgroundColor];
+        });
+      });
+      root.dataset.theme = original;
+      return colors;
+    })()`);
+    const mcpColors = await switchColors('.mcp-panel');
+    assert(mcpColors.every(([off, on]) => off[0] !== on[0]), "switch tracks distinguish on and off in both themes");
+    const closeMcpPanelPoint = await center(browser, '.mcp-panel-header-actions button[aria-label="Close MCP panel"]');
     await click(browser, closeMcpPanelPoint);
     await waitFor(() => browser.evaluate(`!document.querySelector('.mcp-panel')`), "MCP panel closes");
+
+    // Hold the scan until Chrome has painted the loading state, regardless of Host speed.
+    const skillFrame = () => browser.evaluate(`(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const panel = document.querySelector('.skill-panel[open]');
+      const { x, y, width, height } = panel.getBoundingClientRect();
+      const close = panel.querySelector('header button:last-child').getBoundingClientRect();
+      return { x, y, width, height, closeX: close.x, closeY: close.y };
+    })()`);
+    await click(browser, await center(browser, ".skills-button"));
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.skill-panel[open] [aria-busy=true]')`), "Skill scan in progress");
+    const loading = await skillFrame();
+    host.finishSkillScan();
+    await waitFor(() => browser.evaluate(`document.querySelectorAll('.skill-panel [role=switch]').length === 2`), "Skill catalog opens");
+    const loaded = await skillFrame();
+    assert(Object.keys(loading).every(key => Math.abs(loading[key] - loaded[key]) <= 1),
+      `Skill panel and close button stay put when the scan finishes: ${JSON.stringify({ loading, loaded })}`);
+    assert(await browser.evaluate(`!document.querySelector('.skill-panel .skill-explain')`), "Skill catalog omits internal loading instructions");
+    const skillHeader = await browser.evaluate(`document.querySelector('.skill-panel header').innerText`);
+    assert(!skillHeader.includes(initialSession.display_name) && !skillHeader.includes(initialSession.session_id),
+      "Skill header must not repeat the current session name or ID");
+    const skillColors = await switchColors('.skill-panel');
+    assert(JSON.stringify(skillColors) === JSON.stringify(mcpColors),
+      `Skill and MCP switches match in both themes: ${JSON.stringify({ skillColors, mcpColors })}`);
+    await click(browser, await center(browser, ".skill-panel header button:last-child"));
+    await waitFor(() => browser.evaluate(`!document.querySelector('.skill-panel')`), "Skill panel closes");
     // Timers and session info are anchored cards too. They must not replace
     // the worker-role sidebar or open inside the grid as a third column.
     for (const [buttonSelector, panelSelector] of [
@@ -1355,12 +1507,12 @@ async function main() {
     assert(await browser.evaluate(`document.querySelector('.session-insights-chip-label').textContent === 'tokens/s'`), "default top item is the token speed label");
     const chipValueTracking = await browser.evaluate(`getComputedStyle(document.querySelector('.session-insights-chip-value')).letterSpacing`);
     assert(parseFloat(chipValueTracking) <= -0.1, `chip value tracking tightened: ${chipValueTracking}`);
-    assert(await browser.evaluate(`!document.querySelector('.chat-header').textContent.includes('Session Insights')`), "collapsed header does not render the Session Insights title");
+    assert(await browser.evaluate(`!document.querySelector('.chat-header').textContent.includes('Agent Insights')`), "collapsed header does not render the Agent Insights title");
 
     const chip = await center(browser, ".session-insights-chip");
     await click(browser, chip);
     await waitFor(() => browser.evaluate(`!!document.querySelector('.session-insights-panel')`), "panel opens on chip click");
-    assert(await browser.evaluate(`document.querySelectorAll('.session-insight-row').length === 10`), "panel lists all ten items");
+    assert(await browser.evaluate(`document.querySelectorAll('.session-insight-row').length === 11`), "panel lists all eleven items (incl. context composition)");
     assert(await browser.evaluate(`!document.querySelector('.session-insights-shield')`), "shield leaves the header while the panel is open");
     // Typography: compact and refined; values keep the bold tabular scale,
     // labels stay sentence-case at a small size, especially for CJK text.
@@ -1403,6 +1555,24 @@ async function main() {
     assert(parseFloat(typography.valueLetterSpacing) <= -0.15, `insight value tracking tightened: ${JSON.stringify(typography)}`);
     assert(await browser.evaluate(`document.querySelector('.session-insights-panel').getBoundingClientRect().width > 300`), "panel renders as a floating card");
     assert(await browser.evaluate(`[...document.querySelectorAll('.session-insight-flow-number')].map(e => e.textContent).every(t => t && t !== '0')`), "token flow shows numeric values");
+    // Context composition: segmented bar + per-part rows with share AND absolute tokens,
+    // resident items folded into work guidance / Skill descriptions (no internal slot names).
+    assert(await browser.evaluate(`!!document.querySelector('.session-insight-composition-bar')`), "composition bar renders");
+    assert(await browser.evaluate(`document.querySelectorAll('.session-insight-composition-segment').length === 6`), "composition bar has one segment per non-empty part");
+    const widths = await browser.evaluate(`[...document.querySelectorAll('.session-insight-composition-segment')].map(e => parseFloat(e.style.width))`);
+    assert(Math.abs(widths.reduce((a, b) => a + b, 0) - 100) < 0.6, `composition segments fill the bar: ${JSON.stringify(widths)}`);
+    const rows = await browser.evaluate(`[...document.querySelectorAll('.session-insight-composition-row[data-part]')].map(e => ({ part: e.dataset.part, percent: e.querySelector('.session-insight-composition-percent').textContent, tokens: e.querySelector('.session-insight-composition-tokens').textContent }))`);
+    assert(rows.length === 7, `seven user-facing parts listed: ${JSON.stringify(rows)}`);
+    assert(rows.every(r => /^\d+\.\d%$/.test(r.percent)), `each row shows a percentage: ${JSON.stringify(rows)}`);
+    assert(rows.every(r => r.tokens && r.tokens !== '0' || r.part === 'mcp'), `non-empty parts show absolute tokens: ${JSON.stringify(rows)}`);
+    assert(rows.find(r => r.part === 'thinking').percent === '15.0%', `thinking share: ${JSON.stringify(rows)}`);
+    assert(await browser.evaluate(`document.querySelector('.session-insight-composition-row.total .session-insight-composition-tokens').textContent === '1.0K'`), `total row equals the exact prompt: ${await browser.evaluate(`document.querySelector('.session-insight-composition-row.total .session-insight-composition-tokens')?.textContent`)}`);
+    const panelText = await browser.evaluate(`document.querySelector('.session-insights-panel').textContent`);
+    assert(!/resident_work|resident_skills|resident_team/.test(panelText), "internal slot ids never reach the UI");
+    assert((panelText.includes('工作指导') && panelText.includes('Skill 说明')) || (panelText.includes('Work guidance') && panelText.includes('Skill descriptions')), "resident items fold into the two user-facing groups");
+    // Home ring splits the same usage into resident / thinking / interaction.
+    assert(await browser.evaluate(`document.querySelectorAll('.header-model-control .context-donut.split .context-donut-value').length === 3`), "home ring renders three arcs");
+    assert(await browser.evaluate(`(() => { const arcs = [...document.querySelectorAll('.header-model-control .context-donut.split .context-donut-value')]; return arcs.some(a => a.classList.contains('thinking') && parseFloat(a.getAttribute('stroke-dasharray')) > 0); })()`), "home ring shows a thinking arc");
     assert(await browser.evaluate(`(() => {
       const row = [...document.querySelectorAll('.session-insight-row')].find(r => r.textContent.includes('LLM'));
       return !!row && !row.textContent.includes('0 0');
@@ -1426,7 +1596,7 @@ async function main() {
     assert(await browser.evaluate(`(() => {
       const row = [...document.querySelectorAll('.session-insight-row')].find(r => r.textContent.includes('TTFT'));
       return !!row && row.textContent.includes('avg 0.27s')
-        && row.textContent.includes('std dev ±0.09s')
+        && row.textContent.includes('std dev σ ±0.09s')
         && row.textContent.includes('current 0.42s')
         && row.title.includes('all historical requests');
     })()`), "TTFT average/stddev cover all history while current is the latest request");
@@ -1511,7 +1681,7 @@ async function main() {
     await click(browser, collapsePoint);
     await waitFor(() => browser.evaluate(`!document.querySelector('.session-insights-panel')`), "collapse hides the floating panel");
     assert(await browser.evaluate(`document.querySelector('.session-insights-chip').getAttribute('aria-expanded') === 'false'`), "chip is collapsed after the action");
-    assert(await browser.evaluate(`!document.querySelector('.chat-header').textContent.includes('Session Insights')`), "collapsed header still omits the title bar");
+    assert(await browser.evaluate(`!document.querySelector('.chat-header').textContent.includes('Agent Insights')`), "collapsed header still omits the title bar");
 
     // Reload: order and panel position persist; panel is collapsed by default.
     await browser.call("Page.reload");
@@ -1534,11 +1704,11 @@ async function main() {
     assert(await browser.evaluate(`document.querySelector('.worker-role-panel')?.getAttribute('aria-label') === '角色'`), "right sidebar accessible name must read 角色 in Chinese");
     assert(await browser.evaluate(`document.querySelector('.worker-role-restore')?.getAttribute('aria-label') === '显示角色面板'`), "collapsed right sidebar control must be localized in Chinese");
     assert(await browser.evaluate(`document.querySelector('.mobile-role-button')?.getAttribute('aria-label') === '打开角色面板'`), "mobile role entry must be localized in Chinese");
-    assert(await browser.evaluate(`document.querySelector('.mailbox-header-button')?.getAttribute('title') === '跨会话信息，在 AI 提示词中提供会话ID 可进行跨会话 AI 交流合作。'`), "mailbox header hover must explain cross-session collaboration");
+    assert(await browser.evaluate(`document.querySelector('.mailbox-header-button')?.getAttribute('title') === '在 AI 提示词中提供 Agent ID，即可与其他 Agent 协作。'`), "mailbox header hover must explain cross-session collaboration");
     await browser.evaluate(`document.querySelector('.mailbox-header-button')?.click()`);
     await waitFor(() => browser.evaluate(`!!document.querySelector('#mailbox-panel')`), "mailbox panel opens in Chinese");
-    assert(await browser.evaluate(`document.querySelector('#mailbox-panel .side-panel-title strong')?.textContent === '跨会话信息'`), "mailbox panel title must read 跨会话信息");
-    assert(await browser.evaluate(`[...document.querySelectorAll('#mailbox-panel .mailbox-address-label')].some((node) => node.textContent === '本会话 ID')`), "mailbox session label must read 本会话 ID");
+    assert(await browser.evaluate(`document.querySelector('#mailbox-panel .side-panel-title strong')?.textContent === '跨 Agent 信息'`), "mailbox panel title must read 跨 Agent 信息");
+    assert(await browser.evaluate(`[...document.querySelectorAll('#mailbox-panel .mailbox-address-label')].some((node) => node.textContent === '本 Agent ID')`), "mailbox session label must read 本 Agent ID");
     await browser.evaluate(`document.querySelector('#mailbox-panel .side-panel-header .icon-button')?.click()`);
     await waitFor(() => browser.evaluate(`!document.querySelector('#mailbox-panel')`), "mailbox panel closes after Chinese copy check");
     const chipZh = await center(browser, ".session-insights-chip");
@@ -1566,7 +1736,7 @@ async function main() {
       const ttft = rows.find(r => r.textContent.includes('TTFT'));
       const cache = rows.find(r => r.textContent.includes('Cache hit'));
       return !!speed && speed.textContent.includes('平均') && speed.textContent.includes('本次')
-        && !!ttft && ttft.textContent.includes('平均 0.27s') && ttft.textContent.includes('标准差 ±0.09s') && ttft.textContent.includes('当前 0.42s')
+        && !!ttft && ttft.textContent.includes('平均 0.27s') && ttft.textContent.includes('标准差σ ±0.09s') && ttft.textContent.includes('当前 0.42s')
         && !!cache && cache.textContent.includes('平均 59.5%') && cache.textContent.includes('本次 59.1%')
         && speed.title.includes('生成速度') && speed.title.includes('全部历史')
         && ttft.title.includes('首 token 延迟') && ttft.title.includes('全部历史请求')
@@ -1578,11 +1748,11 @@ async function main() {
     await browser.evaluate(`document.querySelector('.worker-role-restore')?.click()`);
     await waitFor(() => browser.evaluate(`document.querySelector('.worker-role-panel > header > span')?.textContent?.trim() === '角色'`), "right sidebar title must read 角色 in Chinese");
 
-    console.log("PASS Session Insights: compact chip, draggable panel, persisted order/position, pin and collapse all verified in a real browser.");
+    console.log("PASS Agent Insights: compact chip, draggable panel, persisted order/position, pin and collapse all verified in a real browser.");
   } finally {
     await browser.close();
     await host.close();
   }
 }
 
-main().catch((error) => { console.error("FAIL Session Insights:", error); process.exitCode = 1; });
+main().catch((error) => { console.error("FAIL Agent Insights:", error); process.exitCode = 1; });

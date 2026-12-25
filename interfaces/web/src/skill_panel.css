@@ -1,0 +1,166 @@
+.header-actions .skills-button { position: relative; flex: none; width: 30px; height: 30px; padding: 0; overflow: visible; }
+.skill-panel {
+  --sk-bg: #202225; --sk-card: #292c30; --sk-ink: #f0f2f3;
+  --sk-muted: #acb4bf; --sk-line: #3c4148; --sk-accent: #89dbc5;
+  --sk-hover: #333940; --sk-error: #ffa993;
+  color-scheme: dark;
+  color: var(--sk-ink); background: var(--sk-bg); border: 1px solid var(--sk-line);
+  border-radius: 16px; width: min(860px, calc(100vw - 24px)); max-width: none;
+  padding: 0; margin: auto; box-shadow: 0 24px 90px #0005;
+  font-size: 13px; line-height: 1.5; overflow: hidden;
+}
+:root[data-theme="light"] .skill-panel {
+  --sk-bg: #fff; --sk-card: #f6f7f8; --sk-ink: #182429;
+  --sk-muted: #59676f; --sk-line: #dce2e6; --sk-accent: #096c5b;
+  --sk-hover: #e6eeef; --sk-error: #9a3523; color-scheme: light;
+}
+.skill-panel::backdrop { background: #050b145e; }
+.skill-layout { display: flex; flex-direction: column; max-height: min(900px, 92dvh); padding: 14px 16px; gap: 8px; }
+/* Use the responsive max-height from the first catalog frame, even before the scan returns. */
+.skill-layout:has(> .skill-tools) { height: 100dvh; }
+.skill-panel :is(header, footer, form, .skill-tools, .skill-report, .skill-inactive, .skill-folder, .skill-row, .skill-target) { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.skill-panel svg { flex: none; }
+.skill-panel header > svg { color: var(--sk-accent); }
+.skill-panel h2 { min-width: 0; flex: 1; font-size: 16px; font-weight: 650; margin: 0; }
+.skill-panel :is(p, footer span, .skill-tools, small, code) { color: var(--sk-muted); font-size: 12px; }
+.skill-panel p { margin: 0; }
+.skill-panel button:where(:not(.session-toggle)), .skill-panel input:not([type=radio]) {
+  border: 1px solid var(--sk-line); border-radius: 8px; padding: 7px 11px;
+  background: var(--sk-card); color: var(--sk-ink); font: inherit; min-width: 0;
+}
+.skill-panel button { cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex: none; font-weight: 550; }
+.skill-panel button.skill-icon { padding: 7px; color: var(--sk-muted); background: none; border-color: transparent; }
+.skill-panel button.skill-primary { background: #126d5f; color: #fff; border-color: transparent; }
+.skill-panel button:not(:disabled, .session-toggle):hover, .skill-target:hover { background: var(--sk-hover); color: var(--sk-ink); }
+.skill-panel button:disabled:not(.session-toggle) { cursor: default; opacity: .55; }
+.skill-panel :focus-visible:not(.session-toggle) { outline: 2px solid var(--sk-accent); outline-offset: -2px; }
+.skill-panel input:not([type=radio]) { flex: 1; }
+.skill-tools { padding: 0 3px; flex-wrap: wrap; row-gap: 6px; }
+.skill-tools .skill-search { flex: 1 1 160px; }
+/* Scope radios: two compact options that replace the bare enabled count. */
+.skill-panel .skill-scope { display: inline-flex; flex: none; gap: 2px; margin: 0; padding: 2px; border: 1px solid var(--sk-line); border-radius: 8px; background: var(--sk-card); }
+.skill-scope-option { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px; cursor: pointer; color: var(--sk-muted); font-size: 12px; line-height: 16px; white-space: nowrap; }
+.skill-scope-option input { margin: 0; width: 12px; height: 12px; flex: none; accent-color: var(--sk-accent); }
+.skill-scope-option:has(input:checked) { background: var(--sk-hover); color: var(--sk-ink); }
+.skill-scope-option:has(input:focus-visible) { outline: 2px solid var(--sk-accent); outline-offset: -2px; }
+.skill-search { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+.skill-tools input[type=search] { background: transparent; padding: 5px 0; border-color: transparent; }
+.skill-tools span, .skill-folder span, .skill-panel .skill-report { color: var(--sk-accent); }
+.skill-panel .skill-error, .skill-inactive { color: var(--sk-error); }
+.skill-inactive { justify-content: space-between; padding-bottom: 8px; }
+.skill-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; overflow-wrap: anywhere; }
+.skill-scroll > p { padding: 26px; text-align: center; }
+.skill-group { border: 1px solid var(--sk-line); border-radius: 8px; margin-bottom: 6px; overflow: hidden; }
+.skill-group:last-child { margin-bottom: 0; }
+.skill-group > p { padding: 5px 10px; }
+.skill-folder { background: var(--sk-card); padding-right: 5px; gap: 0; }
+.skill-folder button:first-child, .skill-panel .skill-open { background: none; flex: 1; text-align: left; padding: 10px; border: 0; }
+.skill-folder button:first-child { padding: 5px 8px; }
+.skill-folder button:first-child[aria-expanded=false] svg:first-child { transform: rotate(-90deg); }
+.skill-folder strong { flex: none; font-size: 11px; color: var(--sk-accent); }
+.skill-folder code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* Dense catalog rows: one line per skill (name, inline one-line description,
+   switch) so a public plugin tree of ~180 skills fits on one screen; the full
+   description stays in the tooltip and in the preview behind the name. */
+.skill-row { padding: 0 10px 0 4px; border-top: 1px solid var(--sk-line); min-height: 26px; }
+.skill-panel .skill-open { display: flex; align-items: baseline; gap: 8px; padding: 3px 6px; min-width: 0; }
+/* The name is never truncated (it is the thing being enabled); only the
+   description yields to one ellipsised line and wraps only on narrow screens. */
+.skill-open strong { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.skill-open span { color: var(--sk-muted); font-weight: 400; font-size: 12px; flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 480px) { .skill-open span { white-space: normal; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; } }
+.skill-panel .skill-switch { width: 30px; height: 18px; }
+.skill-switch .session-toggle-thumb { width: 12px; height: 12px; }
+.skill-path, .skill-report { overflow-wrap: anywhere; }
+.skill-panel .skill-source { margin: 0; background: var(--sk-card); border-radius: 10px; padding: 14px; white-space: pre-wrap; font: 12px/1.7 ui-monospace, monospace; }
+.skill-target { padding: 12px 8px; cursor: pointer; border-bottom: 1px solid var(--sk-line); }
+.skill-target input { accent-color: #128470; flex: none; }
+.skill-target code { color: var(--sk-accent); }
+.skill-target small { display: block; margin-top: 3px; }
+.skill-panel footer { flex-wrap: wrap; }
+.skill-panel footer .skill-primary { margin-left: auto; }
+@media (max-width: 540px) {
+  .skill-layout { padding: 13px; gap: 9px; max-height: 92dvh; }
+  .skill-panel header { gap: 4px; }
+  .skill-panel form button { padding-inline: 8px; }
+  .skill-folder button:first-child { padding-inline: 5px; }
+  .skill-folder code { font-size: 11px; }
+  .skill-panel .skill-switch { width: 36px; height: 22px; }
+  .skill-switch .session-toggle-thumb { top: 3px; left: 3px; }
+}
+.skill-off summary { cursor: pointer; padding: 8px; font-size: 13px; }
+
+.default-skills-pane { container-type: inline-size; }
+.defaults-settings .skill-panel.default-skills-list {
+  --sk-ink: var(--defaults-ink); --sk-muted: var(--defaults-muted); --sk-accent: var(--defaults-accent);
+  --sk-card: var(--defaults-card); --sk-line: var(--defaults-rule); --sk-hover: var(--defaults-hover);
+  --sk-tint: var(--defaults-tint); --sk-keyline: var(--defaults-keyline);
+  display: flex; flex-direction: column; gap: 16px; width: 100%; min-width: 0;
+  margin: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent; overflow: visible;
+}
+.default-skills-list :is(p, .skill-tools, .skill-inactive) { font-size: var(--defaults-meta); line-height: 18px; }
+.default-skills-list button.skill-apply {
+  padding: 9px 13px; font-weight: 600; color: var(--sk-accent);
+  background: var(--sk-tint); border-color: var(--sk-keyline); border-radius: 9px;
+}
+.default-skills-list button.skill-apply:is(:hover:not(:disabled), [aria-expanded=true]) {
+  border-color: var(--sk-accent); background: var(--sk-tint); color: var(--sk-accent);
+}
+.skill-review, .default-skills-list :is(.skill-error, .skill-report) {
+  border-radius: 11px; padding: 12px 14px; line-height: 1.6; background: var(--sk-card);
+  border: 1px solid var(--sk-line);
+}
+.default-skills-list .skill-review { border-color: var(--sk-keyline); }
+.skill-review > strong { font-size: var(--defaults-name); line-height: 20px; font-weight: 600; }
+.skill-review ul {
+  display: flex; flex-wrap: wrap; gap: 6px; max-height: 90px; overflow-y: auto;
+  margin: 10px 0; padding: 0; list-style: none; scrollbar-width: thin;
+}
+.skill-review li { color: var(--sk-accent); background: var(--sk-tint); font-size: var(--defaults-meta); overflow-wrap: anywhere; padding: 2px 7px; border-radius: 5px; }
+.skill-review p { margin-top: 5px; }
+.skill-review footer { justify-content: flex-end; margin-top: 12px; }
+.skill-panel .skill-review button.skill-primary { margin-left: 0; }
+.skill-review button.skill-primary:hover:not(:disabled) { color: white; background: #0d5d51; }
+.default-skills-list .skill-tools { padding: 0; gap: 8px; }
+.default-skills-list .skill-search {
+  background: var(--sk-card); border: 1px solid var(--sk-line); padding: 0 11px;
+  border-radius: 8px; min-height: 30px;
+}
+.default-skills-list .skill-search:focus-within { border-color: var(--sk-accent); }
+.default-skills-list .skill-search input:focus-visible { outline: 0; }
+.default-skills-list .skill-search input::placeholder { color: var(--sk-muted); }
+.default-skills-list .skill-tools .skill-icon { min-height: 30px; }
+.default-skills-list .skill-scroll { overflow: visible; }
+.default-skills-list .skill-group { background: var(--sk-card); border-radius: 8px; margin: 0; }
+.default-skills-list .skill-group + .skill-group { margin-top: 6px; }
+.default-skills-list .skill-folder { padding: 0; background: var(--defaults-head); }
+.default-skills-list .skill-folder h4 { width: 100%; min-width: 0; }
+.default-skills-list .skill-folder button { width: 100%; padding: 5px 8px; gap: 6px; }
+.default-skills-list .skill-folder strong { font: inherit; font-size: 11px; font-weight: 650; color: var(--sk-accent); }
+.default-skills-list .skill-folder svg { color: var(--sk-accent); }
+.default-skills-list .skill-folder :is(code, svg:first-child) { color: var(--sk-muted); }
+.default-skills-list .skill-folder code {
+  direction: rtl; text-align: left; text-overflow: ellipsis; overflow: hidden;
+  white-space: nowrap; font-size: var(--defaults-meta); font-weight: 400; line-height: 18px;
+}
+/* Same density as the session dialog: one line per skill, 26px rows. */
+.default-skills-list .skill-row { padding: 0 12px 0 4px; min-height: 26px; }
+.default-skills-list .skill-open { padding: 3px 6px; gap: 8px; overflow-wrap: anywhere; }
+.default-skills-list .skill-open span { white-space: nowrap; }
+.default-skills-list .skill-source { overflow-wrap: anywhere; }
+.default-skills-list .skill-inactive span { min-width: 0; }
+.default-skills-list :is(.skill-folder button, .skill-open):focus-visible { outline-offset: -3px; }
+@container (max-width: 465px) {
+  .defaults-settings .default-skills-list .defaults-heading { align-items: stretch; flex-direction: column; gap: 12px; }
+  .default-skills-list button.skill-apply { min-height: 40px; }
+  .default-skills-list .skill-search { gap: 6px; padding: 0 8px; }
+  .default-skills-list .skill-folder button {
+    display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; gap: 3px 7px; padding: 10px 12px;
+  }
+  .default-skills-list .skill-folder code { grid-column: 2 / -1; grid-row: 2; }
+}
+.skill-defaults-link { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+.skill-defaults-link p { min-width: 0; overflow-wrap: anywhere; }
+.skill-defaults-link button { font-size: 12px; }
+
+.skill-managed { flex: none; font-size: 11px; color: var(--sk-muted); }

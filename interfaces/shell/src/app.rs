@@ -245,6 +245,9 @@ pub fn run(args: Vec<String>) {
             }
         }
     }
+    if let Err(error) = core.set_user_system_prompt(stored_session.user_system_prompt.clone()) {
+        eprintln!("[session_config_warning] {error}");
+    }
     core.configure_runtime_from_host(&config, bash_approval_mode, include_reasoning_in_context);
     let _ = core.change_prompt_cwd(session_work_dir.to_string_lossy());
     let (mut work_instruction_context, work_instruction_notice) = match work_instruction_mode {
@@ -654,7 +657,7 @@ fn load_resumable_shell_session(session_store: &SessionStore) -> Option<StoredSe
         Ok(recovery) => {
             if let Some(backup) = recovery.backup_path.as_ref() {
                 eprintln!(
-                    "[session_recovery_warning] repaired session index by removing {} invalid record(s); original preserved at {}",
+                    "[session_recovery_warning] repaired Agent index by removing {} invalid record(s); original preserved at {}",
                     recovery.invalid_records,
                     backup.display()
                 );
@@ -666,7 +669,7 @@ fn load_resumable_shell_session(session_store: &SessionStore) -> Option<StoredSe
         }
         Err(error) => {
             eprintln!(
-                "[session_recovery_error] could not load or repair the session index: {error}. Timem will start a new session without deleting the existing session data. Inspect {} and its sibling backup files, fix permissions/free disk space, then restart to recover old sessions.",
+                "[session_recovery_error] could not load or repair the Agent index: {error}. Timem will start a new Agent without deleting the existing Agent data. Inspect {} and its sibling backup files, fix permissions/free disk space, then restart to recover old Agents.",
                 session_store.index_path().display()
             );
             None
@@ -684,10 +687,13 @@ fn new_shell_session(
 ) -> StoredSession {
     let session_id = "shell_default".to_string();
     StoredSession {
+        user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
         endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
         endpoint_max_input_tokens: BTreeMap::new(),
         telemetry_reset_at_ms: None,
         session_id: session_id.clone(),
@@ -707,6 +713,8 @@ fn new_shell_session(
         ),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        // The shell keeps its explicit empty selection; it has no MCP panel.
+        mcp_selection_customized: true,
         state: StoredSessionState::Ready,
         last_turn_id: None,
         raw_chat_history_path: session_store
@@ -4062,7 +4070,7 @@ fn print_help() {
 }
 
 fn cli_help_text() -> &'static str {
-    "Usage:\n  timem                     start Web Host\n  timem --shell [options]   start interactive shell\n  timem attach [--space <absolute-path>] [--ui-mode ordinary|stream]   attach a terminal to a running Web Host session\n\n\x1b[1mPrecedence:\n  command line options override non-empty process env values; non-empty process env values override the restored Session cache.\x1b[0m\n\nConfigure each Session in Timem Web, or set process environment variables for terminal use.\n  macOS/Linux env file: source /path/to/your/env\n  Windows PowerShell: $env:TIMEM_API_KEY = '...'\n\nShell run:\n  timem --shell\n\nSession UI:\n  ordinary keeps the integrated Thought / Action presentation; stream shows provisional response and live tools.\n  Attach selects the Host and Session before prompting for the UI mode.\n  Non-interactive terminals default to ordinary; --once-json always uses ordinary.\n\nUseful env values to put in your env file:\n  export TIMEM_API_KEY=your_api_key_here\n  export TIMEM_MODEL=qwen-plus\n  export TIMEM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1\n  TIMEM_SPACE=/absolute/path/to/mem (Windows example: C:\\Users\\you\\timem-mem)\n\nCommand line override example:\n  timem --shell --space /absolute/path/to/mem --model qwen-plus\n\nOptions:\n  --space <absolute-path>        env TIMEM_SPACE; MEM directory, default under the user home\n  --ui-mode <mode>               env TIMEM_UI_MODE; ordinary|stream, prompt on interactive TTY\n  --api-protocol <protocol>      env TIMEM_API_PROTOCOL; model API format: openai-compatible|openai-responses|anthropic\n  --response-protocol <protocol> env TIMEM_RESPONSE_PROTOCOL; inline parser: json|xml, default xml\n  --tool-call-mode <mode>        env TIMEM_TOOL_CALL_MODE; auto|native|inline, default auto\n  --parallel-tool-calls <mode>   env TIMEM_PARALLEL_TOOL_CALLS; auto|true|false, default auto\n  --base-url <url>               env TIMEM_BASE_URL; model API base URL\n  --model <name>                 env TIMEM_MODEL; model name\n  --api-key <key>                env TIMEM_API_KEY; API key, env is safer than shell history\n  --timeout <seconds>            env TIMEM_TIMEOUT; inactivity base, +10s per 20K input tokens, cap 300; default 120\n  --max-llm-input <n|100K>       env TIMEM_MAX_LLM_INPUT; max input context, default 100K\n  --max-llm-output <n|20K>       env TIMEM_MAX_LLM_OUTPUT; max output tokens, default 20K\n  --capabilities-dir <path>      env TIMEM_CAPABILITIES_DIR; runtime capability manifest overlay\n  --bash-approval <mode>         env TIMEM_BASH_APPROVAL; ask|approve, default ask\n  --work-instructions <mode>     env TIMEM_WORK_INSTRUCTIONS; silent|ask|off, default silent\n  --once-json <text>             run one non-interactive turn and print JSON\n  --supporting-context <text>    append extra runtime context for --once-json/debug\n  -h, --help                     show this help\n\nInteractive commands:\n  /help                          show these control commands\n  /config                        edit runtime model and token settings\n  /workspace                     manage workspace directories shown to the model as reference context\n  /prof                          show runtime profiling for tokens, model wait/local time, and storage size\n\nInteractive keys:\n  Ctrl+C or Esc cancels the current input, menu, or confirmation prompt.\n  While Timem is thinking, type another question and press Enter to queue a separate next turn.\n  Ctrl+C also cancels an active model turn; one Ctrl+C never exits Timem by itself.\n  Use Ctrl+D or /exit to leave the shell intentionally.\n\nProtocol defaults:\n  API protocol: openai-compatible\n  Tool calling: auto (native when detected, otherwise inline)\n  Response protocol: xml (inline mode only)\n\nAPI key fallback env vars:\n  DASHSCOPE_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN\n"
+    "Usage:\n  timem                     start Web Host\n  timem --shell [options]   start interactive shell\n  timem attach [--space <absolute-path>] [--ui-mode ordinary|stream]   attach a terminal to a running Web Host Agent\n\n\x1b[1mPrecedence:\n  command line options override non-empty process env values; non-empty process env values override the restored Agent cache.\x1b[0m\n\nConfigure each Agent in Timem Web, or set process environment variables for terminal use.\n  macOS/Linux env file: source /path/to/your/env\n  Windows PowerShell: $env:TIMEM_API_KEY = '...'\n\nShell run:\n  timem --shell\n\nSession UI:\n  ordinary keeps the integrated Thought / Action presentation; stream shows provisional response and live tools.\n  Attach selects the Host and Agent before prompting for the UI mode.\n  Non-interactive terminals default to ordinary; --once-json always uses ordinary.\n\nUseful env values to put in your env file:\n  export TIMEM_API_KEY=your_api_key_here\n  export TIMEM_MODEL=qwen-plus\n  export TIMEM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1\n  TIMEM_SPACE=/absolute/path/to/mem (Windows example: C:\\Users\\you\\timem-mem)\n\nCommand line override example:\n  timem --shell --space /absolute/path/to/mem --model qwen-plus\n\nOptions:\n  --space <absolute-path>        env TIMEM_SPACE; MEM directory, default under the user home\n  --ui-mode <mode>               env TIMEM_UI_MODE; ordinary|stream, prompt on interactive TTY\n  --api-protocol <protocol>      env TIMEM_API_PROTOCOL; model API format: openai-compatible|openai-responses|anthropic\n  --response-protocol <protocol> env TIMEM_RESPONSE_PROTOCOL; inline parser: json|xml, default xml\n  --tool-call-mode <mode>        env TIMEM_TOOL_CALL_MODE; auto|native|inline, default auto\n  --parallel-tool-calls <mode>   env TIMEM_PARALLEL_TOOL_CALLS; auto|true|false, default auto\n  --base-url <url>               env TIMEM_BASE_URL; model API base URL\n  --model <name>                 env TIMEM_MODEL; model name\n  --api-key <key>                env TIMEM_API_KEY; API key, env is safer than shell history\n  --timeout <seconds>            env TIMEM_TIMEOUT; inactivity base, +10s per 20K input tokens, cap 300; default 120\n  --max-llm-input <n|100K>       env TIMEM_MAX_LLM_INPUT; max input context, default 100K\n  --max-llm-output <n|20K>       env TIMEM_MAX_LLM_OUTPUT; max output tokens, default 20K\n  --capabilities-dir <path>      env TIMEM_CAPABILITIES_DIR; runtime capability manifest overlay\n  --bash-approval <mode>         env TIMEM_BASH_APPROVAL; ask|approve, default ask\n  --work-instructions <mode>     env TIMEM_WORK_INSTRUCTIONS; silent|ask|off, default silent\n  --once-json <text>             run one non-interactive turn and print JSON\n  --supporting-context <text>    append extra runtime context for --once-json/debug\n  -h, --help                     show this help\n\nInteractive commands:\n  /help                          show these control commands\n  /config                        edit runtime model and token settings\n  /workspace                     manage workspace directories shown to the model as reference context\n  /prof                          show runtime profiling for tokens, model wait/local time, and storage size\n\nInteractive keys:\n  Ctrl+C or Esc cancels the current input, menu, or confirmation prompt.\n  While Timem is thinking, type another question and press Enter to queue a separate next turn.\n  Ctrl+C also cancels an active model turn; one Ctrl+C never exits Timem by itself.\n  Use Ctrl+D or /exit to leave the shell intentionally.\n\nProtocol defaults:\n  API protocol: openai-compatible\n  Tool calling: auto (native when detected, otherwise inline)\n  Response protocol: xml (inline mode only)\n\nAPI key fallback env vars:\n  DASHSCOPE_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN\n"
 }
 
 fn runtime_help_text() -> &'static str {

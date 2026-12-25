@@ -290,8 +290,8 @@ async function main() {
     const bodyText = () => browser.evaluate("document.body.innerText");
     let eventSeq = 0;
     const semantic = (event) => ({ type: "semantic_event", event_seq: ++eventSeq, event });
-    await waitFor(async () => (await bodyText()).includes("正在加载会话内容"), "omitted session should show the loading placeholder");
-    assert(!(await bodyText()).includes("Ready when you are"), "omitted session must not fall back to the welcome page");
+    await waitFor(async () => (await bodyText()).includes("正在加载聊天内容"), "omitted session should show the loading placeholder");
+    assert(await browser.evaluate(`!document.querySelector('.welcome')`), "omitted session must not fall back to the welcome page");
     await waitFor(() => commands.some((c) => c.type === "session_turns_load"), "client should request omitted turns on selection");
     peer.send(semantic({ type: "turn_started", session_id: "session-1", context_id: "context-1", worker_id: "worker-1", turn: liveTurn("first chunk") }));
     await waitFor(async () => (await bodyText()).includes("first chunk"), "live output should render while turns are still omitted");
@@ -306,7 +306,7 @@ async function main() {
     await waitFor(async () => (await bodyText()).includes("old answer"), "loaded history should render");
     await waitFor(async () => (await browser.evaluate("document.querySelectorAll('.timeline-history-loading').length")) === 0, "banner should clear once turns are loaded");
     assert((await bodyText()).includes("second chunk"), "stream text must not regress to the stale snapshot copy");
-    assert(!(await bodyText()).includes("正在加载会话内容"), "placeholder must not come back");
+    assert(!(await bodyText()).includes("正在加载聊天内容"), "placeholder must not come back");
     assert(browser.exceptions.length === 0, `page threw: ${browser.exceptions.join(" | ")}`);
     console.log("omitted-turns-acceptance: passed");
   } finally {

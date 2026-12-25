@@ -52,17 +52,32 @@ describe("i18n catalogs", () => {
     setLocale("zh");
   });
 
-  it("names the mailbox as cross-session info with the current session ID", () => {
+  it("calls product Sessions Agents in localized UI copy", () => {
+    for (const catalog of [zh, en]) {
+      const legacyLabels = Object.entries(catalog).flatMap(([domain, entries]) =>
+        Object.entries(entries).filter(([name, value]) => {
+          // This diagnostic refers to the OS login session, not a Timem Agent.
+          if (domain === "system" && name === "resourceMemSharedRootHint") return false;
+          return /会话|\bsessions?\b/i.test(value);
+        }).map(([name]) => `${domain}.${name}`),
+      );
+      expect(legacyLabels).toEqual([]);
+    }
+    expect(zh.sessions.copyId).toBe("复制 Agent ID");
+    expect(en.sessions.copyId).toBe("Copy Agent ID");
+  });
+
+  it("names the mailbox as Cross-Agent info and labels the Agent ID", () => {
     setLocale("zh");
-    expect(t("mailbox.title")).toBe("跨会话信息");
-    expect(t("mailbox.sessionIdLabel")).toBe("本会话 ID");
-    expect(t("mailbox.copyAddress")).toBe("复制本会话 ID");
+    expect(t("mailbox.title")).toBe("跨 Agent 信息");
+    expect(t("mailbox.sessionIdLabel")).toBe("本 Agent ID");
+    expect(t("mailbox.copyAddress")).toBe("复制 Agent ID");
     expect(t("mailbox.headerHint")).toBe(
-      "跨会话信息，在 AI 提示词中提供会话ID 可进行跨会话 AI 交流合作。",
+      "在 AI 提示词中提供 Agent ID，即可与其他 Agent 协作。",
     );
     setLocale("en");
-    expect(t("mailbox.title")).toBe("Cross-session info");
-    expect(t("mailbox.sessionIdLabel")).toBe("This session ID");
+    expect(t("mailbox.title")).toBe("Cross-Agent info");
+    expect(t("mailbox.sessionIdLabel")).toBe("This Agent’s ID");
     setLocale("zh");
   });
 

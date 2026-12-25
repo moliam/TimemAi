@@ -17,6 +17,7 @@ echo "== shell scripts syntax =="
 bash -n install.sh upgrade.sh uninstall.sh scripts/bootstrap_assistant_ui.sh scripts/clippy_check.sh scripts/install_logic_test.sh scripts/online_install_logic_test.sh scripts/sensitive_scan.sh scripts/test_contract_check.sh scripts/edge_regression.sh scripts/update_static_prompt_snapshot.sh scripts/kvc_replay_test.sh scripts/performance_guard.sh scripts/module_boundary_check.sh scripts/cross_host_resume_smoke.sh scripts/web_runtime_lifecycle_smoke.sh scripts/web_public_runtime_smoke.sh scripts/linux_web_platform_smoke.sh scripts/macos_web_platform_smoke.sh scripts/web_license_check.sh scripts/version_consistency_check.sh scripts/self_capability_check.sh scripts/turn_concurrency_stress.sh scripts/package_release_assets.sh scripts/upgrade_logic_test.sh scripts/self_upgrade_smoke.sh scripts/ci.sh
 python3 -m py_compile scripts/architecture_guard.py scripts/fake_openai_server.py scripts/web_ui_matrix_check.py scripts/runtime_io_guard.py
 python3 scripts/fake_openai_server.py --self-test
+python3 -B scripts/agent_api_gateway_test.py
 
 echo "== release version consistency =="
 scripts/version_consistency_check.sh
@@ -94,6 +95,16 @@ if [[ "$(uname -s)" == "Linux" ]]; then
       "$exact_test_name" -- --exact --test-threads=1
   done
 
+  echo "== Linux subreaper and Session prompt isolation =="
+  isolation_test=model_requests_isolate_runtime_adoptions_from_session_jobs
+  isolation_tests="$(cargo test -p agent_core --test process_prompt_isolation --locked -- --list)"
+  grep -Fxq "$isolation_test: test" <<<"$isolation_tests" || {
+    echo "error: missing Linux process isolation test: $isolation_test" >&2
+    exit 1
+  }
+  cargo test -p agent_core --test process_prompt_isolation --locked \
+    "$isolation_test" -- --exact --test-threads=1
+
   echo "== Linux run_bash supervision tests =="
   agent_test_list="$(cargo test -p agent_core --lib --locked -- --list)"
   for test_name in \
@@ -110,6 +121,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     read_only_running_query_never_consumes_a_terminal_update \
     concurrent_refresh_delivers_each_terminal_update_exactly_once \
     concurrent_session_refreshes_never_cross_deliver_updates \
+    model_prompt_does_not_attribute_a_live_group_to_a_historical_pid \
     repeated_refresh_across_completion_windows_loses_no_jobs
   do
     exact_test_name="$(sed -n 's/: test$//p' <<<"$agent_test_list" | grep -E "(^|::)${test_name}$" || true)"
@@ -156,6 +168,9 @@ cargo build --locked --release --bin timem
 
 echo "== cross-host resume smoke =="
 scripts/cross_host_resume_smoke.sh
+
+echo "== cross-host mailbox smoke =="
+node scripts/mailbox_cross_host_smoke.mjs target/release/timem
 
 echo "== Web runtime lifecycle smoke =="
 scripts/web_runtime_lifecycle_smoke.sh

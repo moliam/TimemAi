@@ -1,5 +1,13 @@
 use super::*;
 use crate::reasoning::{ReasoningDemand, ReasoningPreference};
+use std::sync::{Mutex, OnceLock};
+
+/// `configure_audit_storage` flips process-global atomics, so every test that
+/// depends on the request-body switch must hold this lock while asserting.
+fn audit_body_switch_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 use crate::{ModelImagePart, NativeExchange, NativeToolChoice, NativeToolResult, ToolCallMode};
 
 fn config(api_protocol: ApiProtocol) -> ModelServiceConfig {
@@ -668,6 +676,10 @@ fn malformed_openai_compatible_sse_is_a_transport_error_not_model_content() {
 
 #[test]
 fn model_request_audit_event_is_redacted_and_ui_neutral() {
+    let _guard = audit_body_switch_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::configure_audit_storage(true);
     let mut config = config(ApiProtocol::OpenAiCompatible);
     config.api_key = "sk-sensitive-token".to_string();
     config.response_protocol = ResponseProtocolKind::Json;
@@ -675,6 +687,7 @@ fn model_request_audit_event_is_redacted_and_ui_neutral() {
     prepared.body["metadata"] = json!({"api_key":"sk-sensitive-token"});
 
     let audit = model_request_audit_event(&config, &prepared);
+    crate::configure_audit_storage(false);
 
     assert_eq!(audit["type"], "llm_request");
     assert_eq!(audit["model"], config.model);
@@ -688,6 +701,29 @@ fn model_request_audit_event_is_redacted_and_ui_neutral() {
     let audit_text = audit.to_string();
     assert!(audit_text.contains("***REDACTED***"));
     assert!(!audit_text.contains("sk-sensitive-token"));
+    assert!(audit.get("body_bytes").is_none(), "{audit}");
+}
+
+#[test]
+fn model_request_audit_event_omits_body_unless_debug() {
+    let mut config = config(ApiProtocol::OpenAiCompatible);
+    config.api_key = "sk-sensitive-token".to_string();
+    let mut prepared = prepare_model_request(&config, "Return JSON\nhello");
+    prepared.body["metadata"] = json!({"api_key":"sk-sensitive-token"});
+
+    let _guard = audit_body_switch_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::configure_audit_storage(false);
+    let audit = model_request_audit_event(&config, &prepared);
+
+    assert_eq!(audit["type"], "llm_request");
+    assert!(audit.get("body").is_none(), "{audit}");
+    assert!(!audit.to_string().contains("Return JSON"));
+    assert!(!audit.to_string().contains("sk-sensitive-token"));
+    let body_bytes = audit["body_bytes"].as_u64().unwrap();
+    let expected = serde_json::to_vec(&prepared.body).unwrap().len() as u64;
+    assert_eq!(body_bytes, expected, "{audit}");
 }
 
 #[test]
@@ -1101,6 +1137,8 @@ fn native_request() -> ModelInteractionRequest {
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     }
 }
 
@@ -1122,6 +1160,8 @@ What is in this screenshot?"
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     }
 }
 
@@ -1891,6 +1931,8 @@ fn a_compacted_anchor_without_any_summary_degrades_to_after_the_first_user_delta
     // never as the newest message.
     let prompt = concat!(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
+        "[BEGIN DELTA delta_id: resident_work]\n## RUNTIME\nQuotes: (context compression summary)\n",
+        "[BEGIN DELTA delta_id: resident_skills]\n## RUNTIME\nindex\n",
         "[BEGIN DELTA delta_id: pd_30, time_ms: 1]\n\n## USER\nlater text\n\n",
     );
     let mut request = image_interaction_request(ToolCallMode::Native);
@@ -1927,11 +1969,16 @@ fn a_compacted_anchor_without_any_summary_degrades_to_after_the_first_user_delta
 
 #[test]
 fn multimodal_audit_events_redact_image_payloads() {
+    let _guard = audit_body_switch_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::configure_audit_storage(true);
     let request = image_interaction_request(ToolCallMode::Inline);
     let prepared =
         prepare_model_interaction_http_request(&config(ApiProtocol::OpenAiCompatible), &request)
             .model_request;
     let audit = model_request_audit_event(&config(ApiProtocol::OpenAiCompatible), &prepared);
+    crate::configure_audit_storage(false);
     let body = audit["body"].to_string();
     assert!(!body.contains("QUJD"), "base64 payload leaked into audit");
     assert!(
@@ -2064,6 +2111,8 @@ fn builtin_tool_schemas_render_per_protocol_without_weakening_registry_validatio
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     };
 
     let anthropic =
@@ -2350,6 +2399,8 @@ fn native_exchange_can_be_owned_by_a_visible_delta_without_text_slices() {
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     };
 
     for protocol in [
@@ -2423,6 +2474,8 @@ fn native_exchanges_follow_owning_delta_order_for_all_providers() {
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     };
     for protocol in [
         ApiProtocol::OpenAiCompatible,
@@ -3345,7 +3398,7 @@ fn demand_v1_daily_adaptive_mapping_and_final_wire_validation() {
                     StructuredOutputHint::None,
                     critical,
                 );
-                crate::model_payload::validate_request(&cfg, &body, critical).unwrap();
+                crate::model_payload::validate_request(&cfg, &body, critical, 0).unwrap();
                 let path = if protocol == ApiProtocol::OpenAiResponses {
                     "/reasoning/effort"
                 } else {
@@ -3361,7 +3414,7 @@ fn demand_v1_daily_adaptive_mapping_and_final_wire_validation() {
                 }
                 let mut wrong = body.clone();
                 *wrong.pointer_mut(path).unwrap() = json!("max"); // valid enum, wrong demand
-                assert!(crate::model_payload::validate_request(&cfg, &wrong, critical).is_err());
+                assert!(crate::model_payload::validate_request(&cfg, &wrong, critical, 0).is_err());
             }
             let upgrade = reasoning_upgrade(&cfg, true).unwrap();
             assert_eq!(

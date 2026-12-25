@@ -30,6 +30,7 @@ import {
   clearDecisionsForSession,
   clearDecisionsForWorker,
   coalesceActionLifecycle,
+  isMemoBannerEcho,
   completedModelEventsByRound,
   compareTurnTimelineItems,
   isTimerEntryText,
@@ -41,6 +42,7 @@ import {
   composerSendDecision,
   decisionKey,
   decisionsFromSessions,
+  resolveEndpointDecision,
   draftForSession,
   enqueueDecision,
   finishDraftSubmission,
@@ -78,12 +80,12 @@ import {
   sessionModelPulse,
   sessionModelTelemetry,
   turnLatestModelTelemetry,
+  sessionContextReading,
   sessionContextUsage,
   sessionContextCompressPending,
   sessionCreateDecision,
   sessionInteractionLockReason,
   sessionRenameDecision,
-  sessionWorkerTreeRows,
   sessionTurnKey,
   setSessionDraft,
   tailPath,
@@ -97,7 +99,8 @@ import {
   updateSessionWorkerState,
   upsertSession,
   upsertTurn,
-  workspacePathLabel,
+  sameWorkspaceSessions,
+  suggestSessionWorkspaces,
 } from "../src/view_model";
 
 const activeProjection = (
@@ -375,6 +378,22 @@ describe("web topic view model", () => {
     expect(decisions[0].event.payload.request_id).toBe("req-1");
   });
 
+  it("uses the worker resolution to retire a timem-aboutme confirmation across reconnect", () => {
+    const waiting = { ...topic("core.user.endpoint.request", { request_id: "ep-1" }, "waiting_user_with_timeout"), worker_id: "primary" };
+    const resolved = { ...topic("core.user.endpoint.resolved", { request_id: "ep-1", accepted: false }), worker_id: "primary" };
+    const active = session("session_1");
+    const asEvent = (value: CoreTopicEvent, event_id: string): WebTurnEvent => ({
+      source: "core_topic", event_id, created_at_ms: 2, payload: value as unknown as Record<string, unknown>,
+    });
+    active.turns = [{ ...turn("turn_1"), state: "working", events: [asEvent(waiting, "pending")] }];
+    const decisions = decisionsFromSessions([active]);
+    expect(decisions).toHaveLength(1);
+    expect(resolveEndpointDecision(decisions, { ...resolved, worker_id: "other" })).toEqual(decisions);
+    expect(resolveEndpointDecision(decisions, resolved)).toEqual([]);
+    active.turns[0].events.push(asEvent(resolved, "expired"));
+    expect(decisionsFromSessions([active])).toEqual([]);
+  });
+
   it("does not resurrect decisions from completed turns", () => {
     const waiting = topic(
       "core.request",
@@ -418,6 +437,30 @@ describe("web topic view model", () => {
       source: "ui_activity",
       created_at_ms: 2,
     });
+  });
+
+  it("external reply registration renders as a notice without the reply body and hides raw action rows", () => {
+    for (const [channel, phase] of [["feishu", "progress"], ["feishu", "final"], ["http", "progress"], ["http", "final"]]) {
+      const notice = activityFromTopic(topic("core.external.reply.recorded", { channel, phase }));
+      expect(notice).toMatchObject({
+        kind: "external_reply_notice",
+        tone: "notice",
+        title: "",
+        externalReply: { channel, phase },
+      });
+      expect(JSON.stringify(notice)).not.toMatch(/request_id|text|body/);
+    }
+    expect(activityFromTopic(topic("core.external.reply.recorded", { channel: "email", phase: "final" }))).toBeNull();
+    expect(activityFromTopic(topic("core.external.reply.recorded", { channel: "feishu", phase: "draft" }))).toBeNull();
+    expect(
+      activityFromTopic(
+        topic("core.action", {
+          action: "external_reply",
+          status: "completed",
+          input: { request_id: "req_secret", reply: "secret body", final: true },
+        }),
+      ),
+    ).toBeNull();
   });
 
   it("defaults completed work to collapsed only when its process contains free talk alone", () => {
@@ -488,6 +531,29 @@ describe("web topic view model", () => {
     expect(
       activityFromTopic(restored.payload as unknown as CoreTopicEvent),
     ).toBeNull();
+  });
+
+  it("folds only a matching memo echo; never hides guards, failures or standalone notices", () => {
+    const row = (event: CoreTopicEvent) => ({
+      event: { event_id: event.topic.name, source: "core_topic", created_at_ms: 1, payload: { ...event } },
+      activity: activityFromTopic(event),
+    });
+    const action = (op: string, status = "completed") => row(topic("core.action", {
+      action: "memo", status, input: op === "delete" ? { op } : { op, text: "  检查配置  " },
+    }));
+    const notice = (op: string, text: string | null, worker_id?: string) =>
+      row({ ...topic("core.memo", { op, text }), worker_id });
+    const updated = notice("updated", "检查配置");
+    const change = action("update");
+    expect(isMemoBannerEcho(change, updated)).toBe(true);
+    expect(isMemoBannerEcho(action("create", "running"), notice("created", "检查配置"))).toBe(true);
+    expect(isMemoBannerEcho(action("delete"), notice("deleted", null))).toBe(true);
+    expect(isMemoBannerEcho(undefined, updated)).toBe(false);
+    expect(isMemoBannerEcho(action("update", "failed"), updated)).toBe(false);
+    expect(isMemoBannerEcho(change, notice("updated", "不同的内容"))).toBe(false);
+    expect(isMemoBannerEcho(change, notice("updated", "检查配置", "other"))).toBe(false);
+    expect(isMemoBannerEcho(change, notice("stops_finish", "检查配置"))).toBe(false);
+    expect(isMemoBannerEcho(action("delete"), notice("force_deleted", null))).toBe(false);
   });
 
   it("maps core.memo lifecycle ops to memo notice activities", () => {
@@ -1456,54 +1522,42 @@ describe("web topic view model", () => {
   });
 
   it("builds a session create command from cleaned form input", () => {
-    expect(
-      sessionCreateDecision(
-        "  Research  ",
-        "  /work/project  ",
-        {
-          TIMEM_MODEL: " qwen-plus ",
-          TIMEM_API_KEY: "   ",
-          TIMEM_STREAM: " true ",
-        },
-        "group-research",
-        false,
-      ),
-    ).toEqual({
+    expect(sessionCreateDecision(
+      "  Research  ", "  /work/project  ", "ep-research", "group-research", false,
+    )).toEqual({
       kind: "send",
       displayName: "Research",
       workspaceDir: "/work/project",
-      env: { TIMEM_MODEL: "qwen-plus", TIMEM_STREAM: "true" },
       command: {
         type: "session_create",
         display_name: "Research",
         workspace_dir: "/work/project",
         group_id: "group-research",
-        env: { TIMEM_MODEL: "qwen-plus", TIMEM_STREAM: "true" },
-      },
-    });
-    expect(
-      sessionCreateDecision("   ", "/work/project", {}, null, false),
-    ).toMatchObject({
-      kind: "send",
-      command: {
-        type: "session_create",
-        workspace_dir: "/work/project",
-        env: {},
+        model_endpoint_id: "ep-research",
       },
     });
   });
 
+  it("leaves naming and runtime defaults to the Host when nothing is selected", () => {
+    expect(sessionCreateDecision("   ", "/work/project", "", null, false)).toEqual({
+      kind: "send",
+      displayName: "",
+      workspaceDir: "/work/project",
+      command: { type: "session_create", workspace_dir: "/work/project", group_id: null },
+    });
+  });
+
   it("blocks session creation while creating, mem switching, or missing a workspace", () => {
-    expect(sessionCreateDecision("name", "   ", {}, null, false)).toEqual({
+    expect(sessionCreateDecision("name", "   ", "", null, false)).toEqual({
       kind: "skip",
       reason: "empty_workspace",
     });
-    expect(sessionCreateDecision("name", "/work", {}, null, true)).toEqual({
+    expect(sessionCreateDecision("name", "/work", "", null, true)).toEqual({
       kind: "skip",
       reason: "creating",
     });
     expect(
-      sessionCreateDecision("name", "/work", {}, null, false, true),
+      sessionCreateDecision("name", "/work", "", null, false, true),
     ).toEqual({
       kind: "skip",
       reason: "mem_switching",
@@ -1578,16 +1632,6 @@ describe("web topic view model", () => {
     expect(rendered.startsWith("…")).toBe(true);
     expect(rendered.endsWith("project/packages/web-ui")).toBe(true);
     expect(rendered).toHaveLength(24);
-  });
-
-  it("keeps the complete workspace directory name in compact session labels", () => {
-    expect(workspacePathLabel("/Users/dev/my_code/timem_shell")).toBe(
-      "…/timem_shell",
-    );
-    expect(workspacePathLabel("/Users/dev/my_code/timem_shell/")).toBe(
-      "…/timem_shell",
-    );
-    expect(workspacePathLabel("timem_shell")).toBe("timem_shell");
   });
 
   it("orders live Turn stream items by authoritative sequence and legacy items stably", () => {
@@ -4883,6 +4927,20 @@ describe("web topic view model", () => {
     expect(kept.turns[0]?.final_answer).toBe("streamed answer");
   });
 
+  it("uses terminal file changes for the matching turn, including an empty net result", () => {
+    const active = upsertTurn(upsertTurn(session("session_1"), turn("first")), turn("second"));
+    const changes = { edits: [{ path: "src/one.rs", op: "modified", added_lines: 1 }] };
+    const finished = finishTurn(active, "second", {}, "done", { file_changes: changes });
+    expect(finished.turns.find(t => t.turn_id === "second")?.file_changes).toEqual(changes);
+    expect(finished.turns.find(t => t.turn_id === "first")?.file_changes).toBeUndefined();
+
+    // An older Host omits the field; a revert explicitly replaces the snapshot.
+    const snapshot = upsertTurn(session("session_1"), { ...turn("second"), file_changes: changes });
+    expect(finishTurn(snapshot, "second", {}).turns[0].file_changes).toEqual(changes);
+    const reverted = finishTurn(snapshot, "second", {}, "done", { file_changes: { edits: [] } });
+    expect(reverted.turns[0].file_changes?.edits).toEqual([]);
+  });
+
   it("never lets a ToolGen child response replace the primary final answer", () => {
     const primary = topic("core.model.response", {
       status: "finished",
@@ -5149,89 +5207,6 @@ describe("web topic view model", () => {
     );
     expect(withoutAnswer.turns[0].final_answer).toBeNull();
     expect(withoutAnswer.messages.map((message) => message.id)).toEqual(["u1"]);
-  });
-});
-
-describe("session worker tree", () => {
-  it("keeps parent and child workers in a stable visual hierarchy", () => {
-    const workers = [
-      {
-        worker_id: "child_b",
-        context_id: "ctx_b",
-        display_name: "Child B",
-        ordinal: 3,
-        state: "ready",
-        parent_worker_id: "root",
-      },
-      {
-        worker_id: "root",
-        context_id: "ctx_root",
-        display_name: "Primary",
-        ordinal: 0,
-        state: "working",
-        parent_worker_id: null,
-      },
-      {
-        worker_id: "child_a",
-        context_id: "ctx_a",
-        display_name: "Child A",
-        ordinal: 2,
-        state: "working",
-        parent_worker_id: "root",
-      },
-      {
-        worker_id: "grandchild",
-        context_id: "ctx_g",
-        display_name: "Grandchild",
-        ordinal: 4,
-        state: "ready",
-        parent_worker_id: "child_a",
-      },
-    ];
-    expect(
-      sessionWorkerTreeRows(workers).map(({ worker, depth, isLast }) => [
-        worker.worker_id,
-        depth,
-        isLast,
-      ]),
-    ).toEqual([
-      ["root", 0, true],
-      ["child_a", 1, false],
-      ["grandchild", 2, true],
-      ["child_b", 1, true],
-    ]);
-  });
-
-  it("keeps orphaned and cyclic workers visible", () => {
-    const workers = [
-      {
-        worker_id: "orphan",
-        context_id: "ctx_o",
-        display_name: "Orphan",
-        ordinal: 0,
-        state: "ready",
-        parent_worker_id: "missing",
-      },
-      {
-        worker_id: "cycle_a",
-        context_id: "ctx_a",
-        display_name: "A",
-        ordinal: 1,
-        state: "ready",
-        parent_worker_id: "cycle_b",
-      },
-      {
-        worker_id: "cycle_b",
-        context_id: "ctx_b",
-        display_name: "B",
-        ordinal: 2,
-        state: "ready",
-        parent_worker_id: "cycle_a",
-      },
-    ];
-    expect(
-      sessionWorkerTreeRows(workers).map(({ worker }) => worker.worker_id),
-    ).toEqual(["orphan", "cycle_a", "cycle_b"]);
   });
 });
 
@@ -5804,6 +5779,55 @@ describe("model response telemetry", () => {
     expect(sessionModelPulse(sessionValue).ttftSeconds).toEqual([0, 1]);
   });
 
+  it("prefers Host-projected whole-history telemetry over bounded turn events", () => {
+    const value = session("telemetry-host-projection");
+    value.turns = [modelTurn()];
+    value.model_telemetry = {
+      tokens_per_second: 123.5,
+      ttft_mean_seconds: 0.25,
+      ttft_std_dev_seconds: 0.05,
+      samples: 973,
+      pulse: {
+        tokens_per_second: [100, 120],
+        ttft_seconds: [0.3, 0.2],
+        cache_hit_percent: [40, 50],
+      },
+    };
+    expect(sessionModelTelemetry(value)).toEqual({
+      tokensPerSecond: 123.5,
+      ttftMeanSeconds: 0.25,
+      ttftStdDevSeconds: 0.05,
+      samples: 973,
+    });
+    expect(sessionModelPulse(value)).toEqual({
+      tokensPerSecond: [100, 120],
+      ttftSeconds: [0.3, 0.2],
+      cacheHitPercent: [40, 50],
+    });
+  });
+
+  it("maps absent projected metrics without inventing values and falls back when projection is null", () => {
+    const value = session("telemetry-host-projection-empty");
+    value.turns = [modelTurn()];
+    value.model_telemetry = {
+      samples: 0,
+      pulse: { tokens_per_second: [], ttft_seconds: [], cache_hit_percent: [] },
+    };
+    expect(sessionModelTelemetry(value)).toEqual({ samples: 0 });
+    expect(sessionModelPulse(value)).toEqual({
+      tokensPerSecond: [],
+      ttftSeconds: [],
+      cacheHitPercent: [],
+    });
+    value.model_telemetry = null;
+    expect(sessionModelTelemetry(value)).toEqual({
+      tokensPerSecond: 50,
+      ttftMeanSeconds: 0.5,
+      ttftStdDevSeconds: 0.5,
+      samples: 2,
+    });
+  });
+
   it("degrades safely when provider usage or timing is absent", () => {
     const value = modelTurn();
     value.events = value.events.filter(event => event.event_id !== "complete-1" && event.event_id !== "complete-2");
@@ -6091,5 +6115,173 @@ describe("mergeLoadedSessionTurns", () => {
     const merged = mergeLoadedSessionTurns(omitted("s", [cancelling], null, "t5"), loaded);
     expect(merged.turns.map((item) => item.turn_id)).toEqual(["t1", "t2", "t5"]);
     expect(merged.cancelling_turn_id).toBe("t5");
+  });
+});
+
+describe("new session workspace suggestions", () => {
+  const at = (sessionId: string, dir: string, state: Session["state"] = "ready"): Session => {
+    const base = session(sessionId);
+    return { ...base, current_dir: dir, state };
+  };
+
+  it("ignores streamed history but refreshes directory choices, order, counts and busy indicators", () => {
+    const a = at("a", "/one");
+    const b = at("b", "/two");
+    const before = [a, b];
+    const refreshed = { ...b, turns: [...b.turns] };
+    expect(sameWorkspaceSessions(before, [a, refreshed])).toBe(true);
+    for (const next of [
+      [b, a],
+      [a],
+      [a, b, at("c", "/one")],
+      [a, at("replacement", "/two")],
+      [a, { ...b, current_dir: "/three" }],
+      [a, { ...b, state: "working" }],
+      [a, { ...b, active_turn_id: "running" }],
+      [a, { ...b, workers: [{ ...b.workers[0], state: "working" }] }],
+    ]) {
+      expect(sameWorkspaceSessions(before, next)).toBe(false);
+    }
+  });
+
+  it("lists directories already in use before configured workspaces and merges duplicates", () => {
+    const sessions = [
+      { ...at("a", "/repo/one"), ordinal: 3 },
+      { ...at("b", "/repo/two", "working"), ordinal: 1 },
+      at("c", "/repo/one"),
+      at("d", "   "),
+    ];
+    const result = suggestSessionWorkspaces(sessions, ["/repo/three", "/repo/one"], "a");
+    expect(result.map((item) => item.path)).toEqual([
+      "/repo/one",
+      "/repo/two",
+      "/repo/three",
+    ]);
+    expect(result[0]).toEqual({ path: "/repo/one", inUse: 2, working: false, current: true });
+    expect(result[1]).toEqual({ path: "/repo/two", inUse: 1, working: true, current: false });
+    expect(result[2]).toEqual({ path: "/repo/three", inUse: 0, working: false, current: false });
+  });
+
+  it("preserves roots, separators and distinct parents for workspaces with the same leaf", () => {
+    const paths = ["/", "/projects/alpha/src", "/projects/beta/src/", "C:\\", "C:\\projects\\src", "src"];
+    const suggestions = suggestSessionWorkspaces([], paths, null);
+    expect(suggestions.map(({ path }) => path)).toEqual(paths);
+  });
+
+  it("puts the open session's directory first even when another one is working", () => {
+    const sessions = [at("open", "/me"), at("busy", "/other", "working")];
+    const result = suggestSessionWorkspaces(sessions, [], "open");
+    expect(result.map((item) => item.path)).toEqual(["/me", "/other"]);
+    expect(result[0].current).toBe(true);
+    expect(result[1].working).toBe(true);
+  });
+
+  it("marks a directory working from a busy worker even when the session itself is idle", () => {
+    const base = at("w", "/ws");
+    const busyWorker = { ...base.workers[0], state: "working" as const };
+    const result = suggestSessionWorkspaces([{ ...base, workers: [busyWorker] }], [], null);
+    expect(result).toEqual([{ path: "/ws", inUse: 1, working: true, current: false }]);
+  });
+
+  it("falls back to configured directories in their given order with no sessions", () => {
+    const result = suggestSessionWorkspaces([], ["/x", "/y"], null);
+    expect(result.map((item) => item.path)).toEqual(["/x", "/y"]);
+    expect(result.every((item) => item.inUse === 0)).toBe(true);
+  });
+});
+
+describe("sessionContextReading", () => {
+  const composition = (tokens: Record<string, number>) => ({
+    prompt_tokens: Object.values(tokens).reduce((sum, value) => sum + value, 0),
+    parts: Object.entries(tokens).map(([part, value]) => ({ part, tokens: value, permille: 0 })),
+  });
+  const responseEvent = (created_at_ms: number, compositionValue: unknown, promptTokens = 5_000) => ({
+    event_id: `e${created_at_ms}`,
+    source: "worker_activity",
+    payload: { kind: "model_response", round: 1, usage: { prompt_tokens: promptTokens }, context_composition: compositionValue },
+    created_at_ms,
+  });
+
+  it("returns the split carried by the same model_response the usage comes from", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [responseEvent(10, composition({ thinking: 500, interaction: 4_500 }))];
+    current.turns = [active];
+    expect(sessionContextUsage(current)?.prompt_tokens).toBe(5_000);
+    expect(sessionContextReading(current)?.composition?.parts.map((part) => part.part)).toEqual(["thinking", "interaction"]);
+    expect(sessionContextReading(current)?.composition?.prompt_tokens).toBe(5_000);
+  });
+
+  it("is undefined when the newest model_response carries no split (older Host or empty measurement)", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [responseEvent(10, null)];
+    current.turns = [active];
+    expect(sessionContextUsage(current)?.prompt_tokens).toBe(5_000);
+    expect(sessionContextReading(current)?.composition).toBeUndefined();
+  });
+
+  it("is undefined when a completed compression estimate is the displayed usage", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [
+      responseEvent(10, composition({ thinking: 500 })),
+      {
+        event_id: "e11",
+        source: "core_topic",
+        payload: { topic: { name: "core.context.compress" }, payload: { phase: "completed", estimated_after_tokens: 3_000 } },
+        created_at_ms: 11,
+      },
+    ];
+    current.turns = [active];
+    expect(sessionContextUsage(current)?.prompt_tokens).toBe(3_000);
+    expect(sessionContextReading(current)?.composition).toBeUndefined();
+  });
+
+  it("is undefined when a restored token count is the displayed usage", () => {
+    const current = session("session_1");
+    current.restored_context_prompt_tokens = 2_000;
+    expect(sessionContextUsage(current)?.prompt_tokens).toBe(2_000);
+    expect(sessionContextReading(current)?.composition).toBeUndefined();
+  });
+
+  it("prefers the newest model_response over an older one", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [
+      responseEvent(10, composition({ thinking: 1 })),
+      responseEvent(12, composition({ interaction: 5_000 })),
+    ];
+    current.turns = [active];
+    expect(sessionContextReading(current)?.composition?.parts.map((part) => part.part)).toEqual(["interaction"]);
+  });
+
+  it("ignores compression without a usable estimate and keeps the matching split", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [
+      responseEvent(10, composition({ thinking: 500, interaction: 4_500 })),
+      { event_id: "e11", source: "core_topic", payload: { topic: { name: "core.context.compress" }, payload: { phase: "completed" } }, created_at_ms: 11 },
+    ];
+    current.turns = [active];
+    expect(sessionContextReading(current)?.composition?.prompt_tokens).toBe(5_000);
+  });
+
+  it("keeps usage but rejects a split anchored to a different total or containing invalid parts", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    current.turns = [active];
+    for (const invalid of [composition({ interaction: 4_999 }), { prompt_tokens: 5_000, parts: [null] }]) {
+      active.events = [responseEvent(10, invalid)];
+      expect(sessionContextReading(current)).toEqual({ usage: { prompt_tokens: 5_000 } });
+    }
+  });
+
+  it("ignores malformed composition payloads", () => {
+    const current = session("session_1");
+    const active = turn("active");
+    active.events = [responseEvent(10, { prompt_tokens: "x" }), responseEvent(11, { prompt_tokens: 1, parts: "no" })];
+    current.turns = [active];
+    expect(sessionContextReading(current)?.composition).toBeUndefined();
   });
 });

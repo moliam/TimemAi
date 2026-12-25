@@ -32,6 +32,18 @@ describe("session create failure mapping", () => {
     );
   });
 
+  it("asks for a new choice if a group or endpoint disappears during submission", () => {
+    for (const locale of ["en", "zh"] as const) {
+      setLocale(locale);
+      expect(sessionCreateFailure("session_group_not_found").detail).toBe(
+        (locale === "en" ? en : zh).newSession.groupMissing,
+      );
+      expect(sessionCreateFailure("model_endpoint_not_found").detail).toBe(
+        (locale === "en" ? en : zh).newSession.endpointMissing,
+      );
+    }
+  });
+
   it("surfaces unknown rejection codes verbatim", () => {
     setLocale("zh");
     expect(sessionCreateFailure("weird_failure").detail).toContain("weird_failure");

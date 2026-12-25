@@ -19,9 +19,10 @@ const stylesSource = readFileSync(
 
 describe("System settings UI contract", () => {
   it("uses System as the first-level category and keeps Beta features below it", () => {
-    expect(mainSource).toMatch(/type SettingsSection =\s*\n\s*\| "appearance"\s*\| "endpoints"\s*\| "memory"\s*\| "context"\s*\| "chat"\s*\| "governance"\s*\| "about";/);
+    expect(mainSource).toMatch(/type SettingsSection =\s*\n\s*\| "appearance"\s*\| "endpoints"\s*\| "memory"\s*\| "context"\s*\| "skills"\s*\| "defaults-mcp"\s*\| "chat"\s*\| "governance"\s*\| "about";/);
     const navSections: Array<[string, string]> = [
       ["context", "settings.context"],
+      ["skills", "skills.defaultsSection"],
       ["chat", "settings.chatUi"],
       ["governance", "settings.governance"],
       ["about", "settings.about"],

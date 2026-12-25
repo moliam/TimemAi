@@ -13,6 +13,8 @@ use std::{
 pub(super) struct TicketCommandLane {
     state: Mutex<TicketCommandLaneState>,
     ready: Condvar,
+    #[cfg(test)]
+    pub(super) on_wait: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +45,10 @@ impl TicketCommandLane {
             .lock()
             .map_err(|_| "command_lane_poisoned".to_string())?;
         while state.serving_ticket != ticket {
+            #[cfg(test)]
+            if let Some(observer) = self.on_wait.get() {
+                let _ = observer.try_send(());
+            }
             state = self
                 .ready
                 .wait(state)
@@ -50,6 +56,21 @@ impl TicketCommandLane {
         }
         state.active = true;
         Ok(TicketCommandLaneGuard { lane: self })
+    }
+
+    pub(super) fn try_issue_idle(&self) -> Result<Option<u64>, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "command_lane_poisoned".to_string())?;
+        if state.active || state.serving_ticket != state.next_ticket {
+            return Ok(None);
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = ticket
+            .checked_add(1)
+            .ok_or_else(|| "command_lane_ticket_exhausted".to_string())?;
+        Ok(Some(ticket))
     }
 
     pub(super) fn skip(&self, ticket: u64) -> Result<(), String> {

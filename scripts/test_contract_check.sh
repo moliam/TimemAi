@@ -131,6 +131,9 @@ for pattern in "${turn_stress_required[@]}"; do
 done
 
 platform_matrix_required=(
+  'install-msrv:'
+  'export RUSTUP_HOME="$RUNNER_TEMP/timem-msrv-rustup"'
+  '"$TIMEM_SHELL_INSTALL_DIR/timem" --help'
   "ubuntu-latest"
   "-p Delegate=yes"
   '--uid="$(id -u)"'

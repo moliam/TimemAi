@@ -1,5 +1,82 @@
 # Changelog
 
+## [3.1.1] - 2026-12-21
+
+### Added
+
+- Web: edit a custom system prompt from the session toolbar. It applies only to
+  that session and can be cleared by saving an empty value.
+
+- Session-level Skills: discovery, review-before-enable, on-demand `readfile`
+  loading, same-group sharing, and a resident index that survives compaction
+  without injecting bodies into the system prompt.
+- Unified default Skill/MCP settings. New Sessions snapshot the Skill template
+  at creation; MCP selection follows the MEM default until customized.
+  `apply_all` is a confirmed, revision-checked one-shot.
+- Mermaid click-to-zoom, drag, and fit; per-turn diagram and file-change
+  summaries delivered without a snapshot refresh; `readfile` reads Session
+  artifacts by ID (`timem://artifacts/<id>`).
+- Session sidebar sorts by recent activity in 45-minute buckets, shows group
+  and Session ID on hover, and new Sessions pick a group and a recently used
+  directory.
+- Source installers select a compatible Rust toolchain automatically; source
+  builds require Rust and Cargo 1.89.0 or newer and prefetch only the native
+  target.
+- OpenAI catalog adds GPT-6.2 Sol and GPT-6.3 Astra templates.
+
+### Changed
+
+- Markdown guidance recommends diagrams when they aid understanding: simple
+  `mermaid` fences directly, or a relevant skill from `resident_skills` for
+  complex expression; nothing is assumed about a specific skill being enabled.
+- Session Insights telemetry is projected by the Host from the complete
+  retained history rather than the visible event window.
+- Builtin tool calls render as compact banners; tool rows expand in place with
+  one duration column; user supplements match the user message style.
+- Fixed system guidance and the Skill index are smaller; prompt resource
+  warnings join the ordinary RUNTIME history.
+
+### Fixed
+
+- Diagram store opens through a symlinked MEM root instead of failing with
+  `artifact_store_failure`.
+- Diagram loading and release no longer shift chat layout while scrolling.
+- New Sessions bind the model endpoint before the first Worker starts; file
+  preview waits for a free slot instead of returning 503.
+- Context compaction stops retrying invalid requests and shrinks history safely
+  when the window is exhausted; scratch offload is bounded and non-debug audit
+  omits request bodies.
+- Installer, packaging, and uninstall flows manage the built-in diagram guide
+  consistently.
+- Windows test build: the diagram symlink test no longer declares an unused
+  variable on non-Unix targets; the Session Insights browser acceptance
+  matches the `σ` in the TTFT summary; the Skill fixture canonicalizes its
+  temp directory without the Windows `\\?\` prefix.
+- A long mailbox or timer body delivered mid-Turn no longer widens the
+  work-stream card past the page: the supplement line keeps a single column
+  and the body clamps to one line with the expand toggle.
+- `timem diagram draw` strips leading UTF-8 BOMs from stdin, so a Windows
+  PowerShell whose `$OutputEncoding` emits one (or several, when a profile
+  setting stacks on a command-level one) no longer leaks them into the
+  published Mermaid/SVG source; the CLI test pipes a double-BOM source on
+  Unix and pins `$OutputEncoding` on Windows.
+- The Web frame event queue drains bursts through a read cursor instead of
+  `shift()`, so a 50k-event burst no longer moves ~n²/2 items on the main
+  thread (performance guard: 160 ms → 8 ms locally; 2.6 s on a slow CI
+  runner exceeded the 1.5 s budget).
+- A diagram whose visibility debounce fires after the block was already
+  scrolled past the viewport no longer spins up a Mermaid worker; the
+  debounce now confirms the block still has a visible pixel before
+  activating (a slow frame loop can deliver the observer's `false` after
+  the 80 ms).
+
+### Tests
+
+- Browser acceptance: Session Skills (`skills-product.mjs`), stream preview
+  diagram scenario, Session Insights Host telemetry, file-change summary.
+- Install logic: toolchain selection with an outdated default, an installed
+  compatible release, and an empty rustup home (`install-msrv` CI job).
+
 ## [3.1.0] - 2026-12-14
 
 ### Added
@@ -485,8 +562,38 @@
 
 ## [Unreleased]
 
+- Built-in `self-modify` (formerly `make-ep`; saved selections keep working) is the on-demand entry for Agent-driven changes to its own configuration and lets Web Sessions create or edit live model endpoints from deployment docs, with one-time confirmation and declarative custom Chat reasoning and continuation settings.
+
+### Fixed
+
+- A user stop issued while provider-native context compaction was in flight no
+  longer gets swallowed: the transport's cancel poll only observes the flag,
+  the compaction attempt ends the turn as `CancelledByUser` instead of falling
+  back to the model-driven path, and no further model request is made.
+- Ctrl+C shutdown no longer fails with `prompt_context_export_failed:<session>:
+  prompt_context_export_timeout` when a session is still mid-model-call. The
+  bounded export wait is reported as an expected skip instead of failing the
+  shutdown (the single-use snapshot rule is unchanged: a context that cannot be
+  exported is not resurrected), and post-serve errors are reported as
+  `Timem Web shut down with errors.` rather than `could not start`.
+- The Session sidebar's "move to team" dropdown no longer has its clicks
+  swallowed by the next Session row: the sortable row wrapper is always
+  transformed (one stacking context per row), so the row with an open menu is
+  now lifted above its sibling rows.
+- Source installers now check both Rust and Cargo before fetching dependencies.
+  They reuse a compatible toolchain or provision Rust 1.89.0 with rustup without
+  switching an existing default. Fetch only requests native dependencies.
+
 ### Added
 
+- Shipped example template for the Kivy llm-gateway (example host) model
+  `kivy-deepseek-v4_1-flash-1214` under `docs/examples/catalog/`, loaded via
+  `TIMEM_MODEL_CATALOG_DIR` with no Rust change: its Chat Completions wire is
+  the plain top-level `reasoning_effort` enum, so it rides the generic `openai`
+  provider with the existing `enum_body_field` handler (the same binding the
+  bundled GPT Chat templates use). `required` tool_choice stays unsupported,
+  limits are live-probed (1,048,576 context; 384,000 max output), and the
+  endpoint defaults to a 28K context length via `max_input_tokens`.
 - Prebuilt release assets: publishing a Release now builds and uploads
   `timem-vX.Y.Z-<target>` archives (Windows x64 zip; macOS Apple Silicon/Intel
   and Linux x64 tar.gz) with `.sha256` sidecars through the new

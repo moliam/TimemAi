@@ -7,21 +7,55 @@ import type { WebTurn, WebTurnUserEntry } from "./protocol";
 export const USER_MESSAGE_HISTORY_PREVIEW_CHARS = 96;
 
 const HIDDEN_USER_ENTRY_KINDS = new Set(["approval", "resume_directly"]);
-const SYSTEM_USER_ENTRY_KINDS = new Set([
-  "mailbox",
-  "mailbox_status",
-  "timer",
-  "resource_observation",
-]);
 
 export function isVisibleUserEntry(entry: WebTurnUserEntry): boolean {
   return !HIDDEN_USER_ENTRY_KINDS.has(entry.kind);
 }
 
-/** 系统触发（mailbox/timer/资源观察）的用户气泡不是用户本人输入。 */
+/** The bubble, work-stream echo and history must agree on the source.
+ * A text parser can format a known timer but cannot identify one. */
+export function systemEntryKind(
+  entry: WebTurnUserEntry,
+): "timer" | "resource_observation" | "choice_timeout" | "external_request" | "mailbox" | null {
+  if (
+    entry.kind === "timer" ||
+    entry.kind === "resource_observation" ||
+    // The Host records an unanswered Agent question (and an external request it
+    // admitted) as a system-triggered entry; the text is the Host's, not the user's.
+    entry.kind === "choice_timeout" ||
+    entry.kind === "external_request"
+  ) {
+    return entry.kind;
+  }
+  // Legacy mail history has only the [mailbox] marker.
+  if (
+    entry.kind === "mailbox" ||
+    entry.kind === "mailbox_status" ||
+    entry.text.startsWith("[mailbox] ")
+  ) {
+    return "mailbox";
+  }
+  return null;
+}
+
 export function isSystemTriggeredUserEntry(entry: WebTurnUserEntry): boolean {
-  return (
-    SYSTEM_USER_ENTRY_KINDS.has(entry.kind) || entry.text.startsWith("[mailbox] ")
+  return systemEntryKind(entry) !== null;
+}
+
+/** Mail that arrives while a human-requested Turn is running belongs to the
+ * work stream (next to the supplements it answers with), not to the user
+ * bubble. A Turn started by the mail itself has no stream position before the
+ * work, so there it stays the opening entry of the bubble. */
+export function isStreamMailEntry(
+  entry: WebTurnUserEntry,
+  turn: Pick<WebTurn, "user_entries">,
+): boolean {
+  if (systemEntryKind(entry) !== "mailbox") return false;
+  return turn.user_entries.some(
+    (other) =>
+      other !== entry &&
+      !isSystemTriggeredUserEntry(other) &&
+      isVisibleUserEntry(other),
   );
 }
 

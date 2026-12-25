@@ -548,6 +548,117 @@ fn prompt_renderer_replaces_current_protocol_language() {
 }
 
 #[test]
+fn reason_effort_guidance_tracks_tool_availability_in_every_mode() {
+    let guidance = REASON_EFFORT_GUIDANCE;
+    assert!(guidance.is_ascii());
+    let mut capabilities = CapabilityRegistry::builtin();
+    for (suite, mode) in [
+        (
+            &JsonSuiteV1 as &dyn ResponseProtocolSuite,
+            ToolCallMode::Native,
+        ),
+        (&JsonSuiteV1, ToolCallMode::Inline),
+        (&XmlSuiteV1, ToolCallMode::Inline),
+    ] {
+        for enabled in [false, true, false] {
+            capabilities.set_reason_effort_tool(enabled);
+            let prompt = render_static_prompt_for_mode_with_preferences(
+                include_str!("../../../../resources/system_prompt/system_prompt.md"),
+                &capabilities,
+                suite,
+                "ASSISTANT",
+                mode,
+                InterfacePreferences::default(),
+                "custom instructions",
+                crate::ExternalReplyGuidance::default(),
+            );
+            let (system, user) = prompt.split_once("## User-defined system prompt").unwrap();
+            assert_eq!(system.matches(guidance).count(), usize::from(enabled));
+            assert!(!user.contains(guidance));
+            assert!(!prompt.contains("{{REASONING_ADJUST_GUIDANCE}}"));
+            // It is a Guide bullet, not a trailing paragraph after the catalog.
+            let guide = system.find("## Guide").unwrap();
+            let guide_end = guide + system[guide..].find("\n## ").unwrap();
+            if enabled {
+                assert!(
+                    guide < system.find(guidance).unwrap()
+                        && system.find(guidance).unwrap() < guide_end,
+                    "{system}"
+                );
+            } else {
+                assert!(!system[guide..guide_end].contains("reasoning effort"));
+            }
+        }
+    }
+}
+
+#[test]
+fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
+    // Guard the always-paid prose and example, not the variable tool catalog,
+    // provider schema or session data. Byte budget, not a tokenizer estimate.
+    let (guide, _) = include_str!("../../../../resources/system_prompt/system_prompt.md")
+        .split_once("{{TOOL_CATALOG_SECTION_HEADING}}")
+        .unwrap();
+    let capabilities = CapabilityRegistry::builtin();
+    for (suite, mode) in [
+        (
+            &JsonSuiteV1 as &dyn ResponseProtocolSuite,
+            ToolCallMode::Native,
+        ),
+        (&JsonSuiteV1, ToolCallMode::Inline),
+        (&XmlSuiteV1, ToolCallMode::Inline),
+    ] {
+        let prompt = render_static_prompt_for_mode_with_preferences(
+            guide,
+            &capabilities,
+            suite,
+            "ASSISTANT",
+            mode,
+            InterfacePreferences::markdown().with_claude_codex_tool_discovery(true),
+            "",
+            crate::ExternalReplyGuidance::default(),
+        );
+        assert!(
+            prompt.len() <= 4096,
+            "fixed guidance grew to {} bytes",
+            prompt.len()
+        );
+        assert!(prompt.contains("charts and diagrams"));
+        assert!(prompt.contains("`mermaid`"));
+        assert!(prompt.contains("`resident_skills`"));
+        assert!(!prompt.contains("timem_diagram"));
+        assert!(!prompt.contains("TIMEM_CLI") && !prompt.contains("timem-artifact"));
+        for marker in ["pd_*", "resident_*", "temp_*", "keep", "offload"] {
+            assert!(prompt.contains(marker), "missing context rule for {marker}");
+        }
+    }
+}
+
+#[test]
+fn non_markdown_answers_never_advertise_mermaid_rendering() {
+    let capabilities = CapabilityRegistry::builtin();
+    for preferences in [
+        InterfacePreferences::plain_text(),
+        InterfacePreferences::default(),
+    ] {
+        let prompt = render_static_prompt_for_mode_with_preferences(
+            include_str!("../../../../resources/system_prompt/system_prompt.md"),
+            &capabilities,
+            &JsonSuiteV1,
+            "ASSISTANT",
+            ToolCallMode::Native,
+            preferences,
+            "",
+            crate::ExternalReplyGuidance::default(),
+        );
+        assert!(!prompt.contains("charts and diagrams"));
+        assert!(!prompt.contains("`mermaid`"));
+        assert!(!prompt.contains("`timem-artifact`"));
+        assert!(!prompt.contains("{{MARKDOWN_DIAGRAM_GUIDANCE}}"));
+    }
+}
+
+#[test]
 fn prompt_renderer_injects_only_the_active_protocol_context_structure() {
     let template = "{{PROMPT_CONTEXT_STRUCTURE}}";
     let json = render_static_prompt(
@@ -1196,5 +1307,18 @@ fn native_static_prompt_owns_the_completion_trailer_and_rounds_stay_append_only(
     assert!(
         appended.starts_with(&first),
         "native rounds must extend the previous request byte-for-byte so prefix caches hit"
+    );
+}
+
+#[test]
+fn native_reasoning_upgrade_never_repeats_static_finish_instruction() {
+    let prompt = format!("[BEGIN SYSTEM PROMPT]\n{NATIVE_RESPONSE_TRAILER}\n[END SYSTEM PROMPT]\n[BEGIN DELTA delta_id: pd_1]\n## USER\nquestion");
+    let upgraded = apply_reasoning_intensity_upgrade_trailer(&prompt, ToolCallMode::Native);
+    assert!(upgraded.starts_with(&prompt));
+    assert_eq!(upgraded.matches("call the task_finished tool").count(), 1);
+    assert_eq!(upgraded.matches("stronger reasoning").count(), 1);
+    assert_eq!(
+        upgraded,
+        apply_reasoning_intensity_upgrade_trailer(&upgraded, ToolCallMode::Native)
     );
 }

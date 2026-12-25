@@ -64,7 +64,7 @@ fn invalid_explicit_or_environment_value_is_not_silently_defaulted() {
 #[test]
 fn selector_describes_both_modes_and_marks_the_selection() {
     let ordinary = strip_ansi(&ui_mode_selector(ShellUiMode::Ordinary));
-    assert!(ordinary.contains("Select session UI"));
+    assert!(ordinary.contains("Select Agent UI"));
     assert!(ordinary.contains("❯ Ordinary integrated"));
     assert!(ordinary.contains("Streaming response"));
     let stream = strip_ansi(&ui_mode_selector(ShellUiMode::Stream));

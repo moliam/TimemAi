@@ -23,10 +23,17 @@ fn main() {
     let mut compressed = String::from(
         "pub fn embedded_web_asset_gzip(path: &str) -> Option<&'static [u8]> {\n    match path {\n",
     );
+    let mut diagram_program = None;
     for asset in assets {
         let relative = asset.strip_prefix(dist_dir).expect("asset under dist");
         let url_path = format!("/{}", relative.to_string_lossy().replace('\\', "/"));
         let source_path = format!("/../../interfaces/web/dist{}", url_path);
+        if url_path.starts_with("/assets/mermaid.worker-") && url_path.ends_with(".js") {
+            assert!(
+                diagram_program.replace(source_path.clone()).is_none(),
+                "ambiguous diagram program"
+            );
+        }
         generated.push_str(&format!(
             "        {url_path:?} => Some(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {source_path:?}))),\n"
         ));
@@ -47,6 +54,8 @@ fn main() {
     }
     generated.push_str("        _ => None,\n    }\n}\n");
     compressed.push_str("        _ => None,\n    }\n}\n");
+    let program = diagram_program.expect("missing bundled diagram program; rebuild Web assets");
+    generated.push_str(&format!("pub const DIAGRAM_PROGRAM: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {program:?}));\n"));
     generated.push('\n');
     generated.push_str(&compressed);
     fs::write(output, generated).expect("write generated embedded asset table");

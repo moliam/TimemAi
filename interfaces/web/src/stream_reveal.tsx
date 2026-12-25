@@ -30,8 +30,8 @@ const prefersReducedMotion = () =>
   !!window.matchMedia &&
   window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-const FENCE_OPEN = /^ {0,3}(```|~~~)/;
-const FENCE_CLOSE = /^ {0,3}(```|~~~)[ \t]*$/;
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const MATH_FENCE = /^ {0,3}\$\$[ \t]*$/;
 const ATX_HEADING = /^ {0,3}#{1,6}(?:\s|$)/;
 const HTML_OPEN = /^ {0,3}<([a-zA-Z][\w-]*)/;
@@ -67,7 +67,7 @@ export function splitMarkdownBlocks(text: string): string[] {
     if (fence) {
       current.push(line);
       const close = line.match(FENCE_CLOSE);
-      if (close && close[1].trim() === fence) fence = null;
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
       continue;
     }
     if (mathFence) {

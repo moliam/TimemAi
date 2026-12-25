@@ -13,6 +13,11 @@ const mainSource = readFileSync(new URL("../src/main.tsx", import.meta.url), "ut
 const revealSource = readFileSync(new URL("../src/stream_reveal.tsx", import.meta.url), "utf8");
 
 describe("stream reveal pacing", () => {
+  it("does not treat a pasted SVG as a publication", () => {
+    const text = "```timem-svg\n<svg/>\n```";
+    expect(renderToStaticMarkup(createElement(StreamText, { text }))).toContain("&lt;svg");
+  });
+
   it("emits nothing without elapsed time or backlog", () => {
     expect(streamRevealDelta(10, 10, 100)).toBe(0);
     expect(streamRevealDelta(15, 10, 100)).toBe(0);
@@ -178,7 +183,7 @@ describe("splitMarkdownBlocks incremental stability", () => {
     expect(css).toContain(':root[data-theme="light"] .stream-working-trailer.tool-active { color: #b07f2e; }');
     expect(css).toContain(':root[data-theme="light"] .stream-working-trailer.model-waiting { color: #286a9b; }');
     expect(css).toMatch(/\.stream-working-trailer \{[^}]*justify-content: space-between/);
-    expect(css).toContain('.stream-working-total { gap: 6px; margin-left: auto; color: #77857e; }');
+    expect(css).toContain('.stream-working-total { gap: 6px; margin-left: auto; color: #8a9a92; }');
     expect(mainSource).toContain('const ThinkingPreviewWindow = memo(function ThinkingPreviewWindow(');
     expect(mainSource).toContain('className="stream-thinking-window"');
     expect(mainSource).toContain('const thinkingTailShown = preview?.thinking_tail ?? "";');

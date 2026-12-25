@@ -19,7 +19,7 @@ pub(crate) fn execute_action(
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
     match action.input_lower("action").as_str() {
-        "" | "send" => execute_send(core, action, runtime),
+        "" | "send" | "send_team" | "send_multi" | "reply" => execute_send(core, action, runtime),
         "list" => ActionExecution::Completed(execute_list(core, action)),
         "search" => ActionExecution::Completed(execute_search(core, action)),
         "read" => ActionExecution::Completed(execute_read(core, action)),
@@ -32,14 +32,12 @@ fn execute_send(
     action: &ParsedAction,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
-    let to = str_field(action, "to");
-    if to.is_empty() {
-        return failed(
-            "Cannot send mail: the recipient mailbox id in `to` is required (detail: \
-             to_required). Provide the destination mailbox id, for example id_1a2b3c4d, \
-             and retry.",
-        );
-    }
+    let kind = action.input_lower("action");
+    let kind = if kind.is_empty() {
+        "send"
+    } else {
+        kind.as_str()
+    };
     let msg = str_field(action, "msg");
     if msg.is_empty() {
         return failed(
@@ -61,13 +59,97 @@ fn execute_send(
     .unwrap_or(crate::host::MAILBOX_DEFAULT_QUEUE_TIMEOUT_SECS);
     let resp_timeout = parse_secs(&str_field(action, "resp_timeout"))
         .unwrap_or(crate::host::MAILBOX_DEFAULT_RESP_TIMEOUT_SECS);
+    // Addressing modes. `send` keeps the one-recipient contract; the others
+    // are additive and all resolve to a deduplicated recipient list so the
+    // Host performs one delivery with one mail id every participant shares.
+    let (recipients, audience) = match kind {
+        "send" => {
+            let to = str_field(action, "to");
+            if to.is_empty() {
+                return failed(
+                    "Cannot send mail: the recipient mailbox id in `to` is required (detail: \
+             to_required). Provide the destination mailbox id, for example id_1a2b3c4d, \
+             and retry.",
+                );
+            }
+            (vec![to], "direct")
+        }
+        // The Host owns team membership, so the recipient list is expanded
+        // there from the sender's current team; the model never enumerates.
+        "send_team" => (Vec::new(), "team"),
+        "send_multi" => {
+            let mut tos = action.input_list("to");
+            tos.extend(action.input_list("tos"));
+            let tos = dedupe_nonempty(tos);
+            if tos.is_empty() {
+                return failed(
+                    "Cannot send mail: `to` must list at least one mailbox id (detail: \
+             to_required). Pass an array of ids, for example [\"id_1a2b3c4d\", \"id_9f8e7d6c\"].",
+                );
+            }
+            (tos, "multi")
+        }
+        // Reply keeps a conversation among exactly the participants of the
+        // mail being answered: sender plus every other recipient, minus self.
+        "reply" => {
+            let mail_id = str_field(action, "mail_id");
+            if mail_id.is_empty() {
+                return failed(
+                    "Cannot reply: `mail_id` of the mail you answer is required (detail: \
+             mail_id_required). Use the id from `list` or a prior send result.",
+                );
+            }
+            let Some(participants) = mail_participants(core, &mail_id) else {
+                return failed(&format!(
+                    "Cannot reply: no mail with id {mail_id} in this mailbox (detail: \
+             mail_not_found)."
+                ));
+            };
+            let own = mailbox_own_name(core).unwrap_or_default();
+            // Addresses may be written `id_x` (Host canonical) or bare `x`
+            // (own mailbox file); compare without the prefix so a reply never
+            // sends back to the sender.
+            let tos = dedupe_nonempty(
+                participants
+                    .into_iter()
+                    .filter(|peer| bare_mailbox_id(peer) != bare_mailbox_id(&own))
+                    .collect(),
+            );
+            if tos.is_empty() {
+                return failed(
+                    "Cannot reply: that mail has no other participant to answer (detail: \
+             no_recipients).",
+                );
+            }
+            (tos, "reply")
+        }
+        _ => (Vec::new(), ""),
+    };
+    // Group audience (team/multi/reply) is delivered silently by default: it
+    // lands in every inbox and is injected into the recipient's next request,
+    // but only a mentioned member (`@id_x` matching a recipient, or `@all`) is
+    // woken with a fresh turn. A direct `send` keeps the wake-on-delivery
+    // contract. `wakeup: "all"` forces the wake for a group audience.
+    let wakeup = match str_field(action, "wakeup").to_ascii_lowercase().as_str() {
+        "mention" => "mention",
+        "all" => "all",
+        _ => {
+            if audience == "direct" {
+                "all"
+            } else {
+                "mention"
+            }
+        }
+    };
     let session_id = core.current_session_id();
     // The runtime owns mail-id assignment: the Host persists the envelope and
     // answers with the id it assigned, so the action result and every later
     // receipt name the same id. The tool only correlates the request.
-    let reply = match runtime.request_mail_send(&crate::host::mailbox_send_topic_event(
+    let reply = match runtime.request_mail_send(&crate::host::mailbox_audience_send_topic_event(
         session_id,
-        &to,
+        &recipients,
+        audience,
+        wakeup,
         &msg,
         queue_timeout,
         resp_timeout,
@@ -76,19 +158,55 @@ fn execute_send(
         Some(reply) => reply,
         None => {
             return failed(
-                "The mail was not sent: the mailbox runtime is unavailable right now \
-                 (detail: mailbox_runtime_unavailable). Retry; if it keeps failing, tell \
-                 the user.",
+                "The Host did not confirm this send (detail: mailbox_runtime_unavailable). \
+             Delivery is unknown; check your sent mail before retrying.",
             )
         }
     };
     let mail_id = reply.mail_id;
+    // The Host refuses some sends before anything is addressed (no team, body
+    // over capacity, id taken). The ledger entry is `failed` and a notice
+    // follows; the result must say so instead of claiming a delivery.
+    if let Some(error) = reply.error {
+        return failed(&format!(
+            "Mail not sent (mail id {mail_id}): {error}. Nothing was delivered; a [mailbox] failure notice will name this id."
+        ));
+    }
+    let target = match audience {
+        "team" => "the team".to_string(),
+        "multi" | "reply" => format!("{} recipients", recipients.len()),
+        _ => format!(
+            "mailbox {}",
+            recipients.first().map(String::as_str).unwrap_or("")
+        ),
+    };
     // The Host waits briefly after sending; when the receiver consumed the
     // mail within that window the read receipt folds into this result and
     // no separate [mailbox] notice follows.
+    // A direct send keeps its historical result text verbatim; only a group
+    // audience adds the delivery-mode and reply guidance.
+    let group = audience != "direct";
+    let head = if group {
+        format!("Mail sent to {target} (mail id {mail_id}, {audience})")
+    } else {
+        format!("Mail sent to {target} (mail id {mail_id})")
+    };
+    if group && (!reply.failed_recipients.is_empty() || reply.unresolved_team_members > 0) {
+        return ActionExecution::Completed(ActionOutcome::completed(format!(
+            "Mail partially sent (mail id {mail_id}): {} recipient(s) accepted for delivery; failed addresses: {}; team members whose mailbox could not be opened: {}. Do not resend to recipients already accepted.",
+            reply.accepted_count.unwrap_or_default(),
+            if reply.failed_recipients.is_empty() { "none".to_string() } else { reply.failed_recipients.join(", ") },
+            reply.unresolved_team_members,
+        )));
+    }
+    if group && reply.initially_read {
+        return ActionExecution::Completed(ActionOutcome::completed(format!(
+            "{head}: at least one recipient accepted the hand-off; this does not confirm delivery to every recipient. Reply with action `reply` and this mail id to answer the thread."
+        )));
+    }
     if reply.initially_read {
         return ActionExecution::Completed(ActionOutcome::completed(format!(
-            "Mail sent to mailbox {to} (mail id {mail_id}) and already consumed by receiver."
+            "{head} and already consumed by receiver."
         )));
     }
     let resp_text = if resp_timeout < 0 {
@@ -96,9 +214,75 @@ fn execute_send(
     } else {
         format!("you will be notified if it is not read within {resp_timeout}s")
     };
+    let wake_note = if group && wakeup == "mention" {
+        " Silent delivery: wake-up requested for members mentioned in the body (@id or @all); other members are not woken."
+    } else if group {
+        " Wake-up requested for every recipient; queued recipients may be reached later."
+    } else {
+        ""
+    };
+    let reply_note = if group {
+        " Reply with action `reply` and this mail id to answer everyone."
+    } else {
+        ""
+    };
     ActionExecution::Completed(ActionOutcome::completed(format!(
-        "Mail sent to mailbox {to} (mail id {mail_id}): {resp_text}. A read receipt, timeout, or failure notice will arrive as a [mailbox] message naming this id."
+        "{head}: {resp_text}.{wake_note}{reply_note} A read receipt, timeout, or failure notice will arrive as a [mailbox] message naming this id."
     )))
+}
+
+/// Non-empty, trimmed, order-preserving deduplication of mailbox ids; two
+/// spellings of one address (`id_x` / `x`) collapse to the first one seen.
+fn dedupe_nonempty(values: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    values
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && seen.insert(bare_mailbox_id(value)))
+        .collect()
+}
+
+/// The address without its `id_` prefix; mirrors the Host's
+/// `normalize_mailbox_id` so both sides recognise the same spelling.
+fn bare_mailbox_id(value: &str) -> String {
+    value
+        .trim()
+        .strip_prefix("id_")
+        .unwrap_or(value.trim())
+        .to_string()
+}
+
+/// Participants of one mail in this mailbox: `from` plus every `recipients`
+/// entry recorded by the Host on the body, falling back to the peer when the
+/// body predates group mail. `None` when no such mail is indexed.
+fn mail_participants(core: &AgentCore, mail_id: &str) -> Option<Vec<String>> {
+    let rows = load_mail_rows(core, Some(mail_id), Some(1));
+    let row = rows.into_iter().next()?;
+    let mut participants = if row.direction == "in" {
+        vec![row.peer.clone()]
+    } else {
+        Vec::new()
+    };
+    let body = std::fs::read(
+        core.memory_file()
+            .parent()?
+            .join("mail")
+            .join(format!("mail_{mail_id}.json")),
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())?;
+    participants.extend(
+        body.get("recipients")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string),
+    );
+    if participants.is_empty() {
+        participants.push(row.peer);
+    }
+    Some(dedupe_nonempty(participants))
 }
 
 /// Correlation id for one mailbox send round-trip. This is not a mail id: the

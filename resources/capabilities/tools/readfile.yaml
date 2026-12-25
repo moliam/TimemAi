@@ -2,7 +2,7 @@ kind: tool
 id: readfile
 binding_type: builtin
 binding_name: readfile
-summary: Read a bounded range from a normal text file.
+summary: Read a bounded range from a normal text file. Also reads diagram sources by ID.
 description: |
   Please use `readfile` instead of shell commands when reading text files; the Runtime can
   better monitor and serve you through this tool. Relative
@@ -11,6 +11,10 @@ description: |
   returned content. Set `tail_out=true` to retain the end of an oversized
   selected range instead of its beginning. Each read has a default execution
   timeout of 10 seconds.
+  To read a diagram from this session, set `path` to `timem://artifacts/<id>`
+  using the full `art_` ID. Returns Mermaid or SVG source, not pixels.
+  `runtime_metadata.artifact` includes `id`, `format`, `status` (draft or
+  published), and `reference` only if published. Reading never publishes.
   Returns the selected text plus canonical path, encoding, byte and line
   range, and whether the selected content was limited; invalid selectors or
   unsafe, binary, oversized, missing, or undecodable files return structured errors.
@@ -20,7 +24,7 @@ input_schema: |
     "required": ["path"],
     "additionalProperties": false,
     "properties": {
-      "path": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Non-empty absolute path or path relative to the current session cwd."},
+      "path": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Absolute or session-relative file path, listed built-in Skill URI, or current-session artifact URI."},
       "encoding": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "WHATWG encoding label such as utf-8, utf-16le, utf-16be, gbk, big5, shift_jis, or windows-1252. Default: utf-8 with BOM detection."},
       "starter": {
         "type": "object",

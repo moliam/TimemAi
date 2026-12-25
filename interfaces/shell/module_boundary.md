@@ -13,6 +13,7 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
 ## Belongs here
 
 - Terminal UI rendering, ANSI styling, prompt lines, status panels, and menus.
+  Product Sessions are called Agents in user-facing terminal copy.
 - Direct consumption of the authoritative Core Turn projection for the current
   synchronous Session. Shell may render Active, stopping, waiting activity, and
   immutable outcomes as terminal text, but must not infer lifecycle from the

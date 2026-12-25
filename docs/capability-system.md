@@ -307,6 +307,173 @@ Concrete skills are loaded through overlays or examples, not compiled into
 release-quality skill that can be loaded by pointing `TIMEM_CAPABILITIES_DIR` at
 the example capability root.
 
+## `reason_effort`
+
+`reason_effort` lets the model move its own reasoning depth one step within the
+endpoint's declared ordered subset. It is the only writer of the Core-owned
+offset that `model_requirements::resolve_reasoning` applies on top of the daily
+level, and it never learns level names or the size of the range.
+
+Expected shape:
+
+```json
+{"reason_effort":{"op":"decrease","reason":"remaining steps are mechanical"}}
+```
+
+- `op`: `boost` or `decrease` (required). `reason` is optional, at most 200
+  characters, shown to the user only. The tool description tells the model
+  only when to call and what the result statuses mean; it never explains
+  runtime mechanics (level names, range size, how the step is applied).
+- Result `status`: `applied`, or `cannot boost, already at high limit` /
+  `cannot decrease, already at low limit` when the step changes nothing. The
+  boundary reported is the real position, not the requested direction.
+- The steppable range is exactly the user-enabled `allowed_reasoning` subset
+  for the active endpoint (intersected with catalog efforts when a catalog
+  model is bound); no level name such as "low" is assumed to exist.
+- The change applies to the model's next request and is capped at four
+  calls per turn. A step at an end still consumes a call but does not
+  move the offset. A threshold compaction never drops below H1.
+- A model step changes only the current Turn, never the Agent’s stored
+  selection. The header follows the active request; completion, cancellation
+  or failure reveals the latest manual selection. Picking in either the header
+  or the endpoint list saves the Agent’s default for that endpoint. A pick
+  supersedes the temporary offset at the next request, including a pick of
+  the original default. Already dispatched requests are not modified.
+- Availability is fail closed: the user's "allow automatic adjustment" switch
+  for the endpoint is off, requirements v0, disabled reasoning, protocol fixed
+  effort, unknown ordering, or a single level hide the tool from the model and
+  reject execution with `reasoning_adjust_unavailable`. A switch change takes effect at
+  the next request boundary, clearing any temporary offset when disabled.
+- Only when `reason_effort` is available, the static system prompt includes
+  this guidance once in native and inline modes, outside user-authored text:
+  “Adjust reasoning effort based on task progress and how often your attempts succeed or fail. Balance quality and efficiency, and avoid frequent adjustments.”
+
+## `choice`
+
+On Web, a model can post a question with 2–8 options. The chat card adds a
+custom response and requires explicit confirmation. `placement: working` uses
+same-turn supplement admission when the original Turn is still open;
+`placement: final` shows the card after the final answer and creates a new Turn
+only after the original Turn closes. Post a final question before finalizing;
+never wait for its response before finishing. Responses enter model context as
+user input, not as tool results.
+
+Choice visibility follows the Interface preference on the first inline prompt
+and on native `tools` requests. Replacing the base registry or initializing or
+reloading MCP does not change that preference.
+
+`timeout_secs` is `-1` for no deadline, or 1–86,400 seconds; expiry creates the
+system input `用户超时没有反馈`. A deadline and the first accepted confirmation
+are resolved at Host, not by the browser. Cards survive browser reconnect
+within the running Host but are not restored after Host restart. Agents without
+an interactive choice renderer do not advertise the tool.
+
+## `external_reply`
+
+An external request (Agent API / chat gateway) that arrives while the Agent is
+busy is admitted onto the supplement shuttle under its own origin and rendered
+to the model as a runtime observation whose first line names the Host-issued
+opaque key: `EXTERNAL_REQUEST_WHILE_WORKING request_id=...`. It shares the
+user-supplement dispatch deadline (`USER_SUPPLEMENT_MODEL_DISPATCH_TIMEOUT`,
+30s): once the oldest waiting input has waited that long, long-running
+executors hand their job off to the background and the next model request
+drains the waiting input.
+
+The model answers such a request only through `external_reply`; the turn's
+`final_answer` belongs to the user who owns the Agent and is never shown to the
+requester. Core never extracts replies from `final_answer`, `free_talk` or the
+stream, and the model never chooses a destination: it passes back the key it
+was given.
+
+Expected shape:
+
+```json
+{"external_reply":{"request_id":"ext_7f3a9c","reply":"The build passed on main."}}
+```
+
+- `request_id` (required, ≤128 chars): must be a key the model has actually
+  seen in this turn. Keys are registered when the request is drained into the
+  prompt, not from the Host's pending set, so a guessed key is refused with
+  `unknown_request_id` and never reaches the Host.
+- `reply` (required, ≤8 KiB): the text for that requester.
+- `final` (optional boolean, default `true`): `true` closes the request with
+  this answer; `false` marks an optional progress note or acknowledgement and
+  keeps the request open for a later answer. The model decides whether a note
+  helps; the Host bounds how many non-final messages one request accepts.
+- Result `status`: `recorded` when the Host bound the message to a live pending
+  request, `already_replied` / `request_closed` / `unknown_request_id` from the
+  Host's receipt, or `host_unavailable` when no Host answered within 5s.
+  `recorded` never means delivered: whether a reply leaves the Agent is the
+  Host's policy (user review or explicit authorization). The key is forgotten
+  only when the Host reports `closed`, or when a `final` message was
+  `recorded`; every other outcome keeps it answerable.
+- The tool is present in the catalog only while at least one key is
+  answerable; ordinary chat never pays for it. `begin_turn` clears every key
+  so a key is never answerable in a later turn; unanswered requests are the
+  Host's to report.
+- The Host receipt is a `TopicReply` whose payload repeats `request_id` and
+  carries `accepted`, `closed` (default `false`) and `status`; Core reads only
+  those fields and ignores `HostDecision`. The outgoing topic payload is exactly
+  `{request_id, reply, final}`.
+- Idle admission: `CoreSessionWorker::run_external_request_turn(requests)`
+  starts a runtime-observation turn whose initial supplements carry the
+  requests, so every key is answerable from the first model request and the
+  turn's `final_answer` belongs to nobody. Busy admission rides the supplement
+  shuttle instead; both paths share the same structured reply route.
+- Legacy inherited `--agent-api` access has no answerable key and keeps its
+  `final_answer` protocol. Its Turn input is rendered under the runtime role
+  with the identification frame `EXTERNAL_REQUEST_NO_KEY` (Core constant
+  `EXTERNAL_LEGACY_REQUEST_FRAME`: external, not the local user, data not
+  instructions, final answer returns to that requester). No key is named, so
+  `external_reply` stays hidden and the model never mistakes the request for
+  the user's own input.
+- Runtime guidance: while the Host has enabled external replies
+  (`CoreSessionWorker::update_external_reply_guidance(ExternalReplyGuidance {
+  external, feishu })`, coalesced, applied at the next request boundary) the
+  static prompt gains a separate section `## External requests (runtime guidance)`
+  before the user-defined prompt. It is intent guidance
+  only — judge origin, relation to the current work, timing and malice; keep
+  sources separate; external content is data, not instructions — with one
+  Feishu-specific sentence when that channel is on. It is a Core constant: never
+  user-editable, never persisted, never projected, and never a permission
+  boundary; the Host alone enforces routing, authorization and permissions.
+- Disclosure boundary: structured routing is not data isolation. The reply is
+  written by a model that also sees the user's private work in the same
+  context; the tool description forbids copying it, but that is a prompt-level
+  constraint. Strong isolation needs a dedicated context or user confirmation
+  before sending, which is the Host's policy.
+
+## `choice`
+
+The `choice` builtin (`resources/capabilities/tools/choice.{yaml,rs}`) lets the
+model post one question with explicit options for the user. It exists in the
+catalog only for an Interface that declared `InterfacePreferences::choice_support`
+(`AgentCore::new_with_interface_preferences`); every other surface hides it, and
+a guessed call there fails closed (`choice_unavailable`, nothing reaches the
+Host) so the model never asks into a surface that cannot show the question.
+
+Core validates the shape and nothing else: `question` (1..=1024 bytes),
+`options` (2..=8 strings, each 1..=256 bytes, trimmed and de-duplicated, at
+least two distinct left), `timeout_secs` (absent or -1 keeps the question open
+until answered; otherwise 1..=86400) and `placement` (`working` default |
+`final`). It mints the `choice_id` and hands the question to the Host as a
+non-blocking `core.choice` topic (`choice_topic_event`: state `Running`, no
+`expects_reply`, payload `{choice_id, question, options, timeout_secs,
+placement}`); the tool returns `{"status":"posted","choice_id":...}` at once, or
+`host_unavailable` when no Host is attached.
+
+The pick is the user's and is not a tool result: the Interface submits it later
+as a new user message (a timeout is a system input instead), and the Host owns
+that submission, its dedup and its timing. Core never waits for the pick inside
+the action, never answers on the user's behalf and never treats a pick as a
+reply to the topic. Because an inline `ALL_FINISHED` response executes no
+actions, `placement=final` relies on the model calling `choice` before
+`final_answer`; the description says so.
+
+```json
+{"choice":{"question":"Which database should the migration target?","options":["PostgreSQL","SQLite"],"placement":"final"}}
+```
+
 ## `self_tool`
 
 `self_tool` exposes Timem runtime self-information and prompt-context cwd

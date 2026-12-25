@@ -58,6 +58,13 @@ Core 对 Session、Context、Worker、Turn、输入准入、取消和终态拥�
 不得发明领域状态机；Interface 不得根据字符串、事件时序、Worker 数量或可见输出反推生命周期。
 保留语义类型，不要把最终答案、进度、意图、证据、诊断和状态压成通用 `text`。
 
+### 产品命名：一个 Session 对用户就是一个 Agent
+
+所有 Interface 的用户可见产品文案（含导航、操作、提示、错误与无障碍标签）统一称 **Agent**；
+不要把同一个产品实体显示为「会话」、`Session` 或 `session`。内部类型、命令、路由、协议字段和持久化格式
+继续使用既有 `Session` / `session_id` 等命名，不因产品文案改动而迁移。聊天历史仍叫聊天历史；
+OS 登录会话等非产品实体、用户内容以及外部数据不做术语替换。
+
 ### 客户端权威状态边界
 
 WebUI、Shell、Desktop App 等 Interface 都只是 Host 的客户端与视图层，必须遵守：

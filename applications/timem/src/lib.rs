@@ -1,4 +1,6 @@
 mod debug_session;
+mod feishu_cli;
+pub use feishu_cli::run as run_feishu;
 mod lifecycle_diagnostics;
 mod mailbox;
 mod os;
@@ -8,6 +10,7 @@ mod scope_isolation;
 mod semantic_delivery;
 mod server;
 mod session_groups;
+mod session_teams;
 mod web_instance;
 mod worker_roles;
 
@@ -18,11 +21,18 @@ pub enum LaunchMode {
     Web(Vec<String>),
     Shell(Vec<String>),
     Attach(Vec<String>),
+    Diagram(Vec<String>),
+    TimemAboutme(Vec<String>),
+    Feishu(Vec<String>),
 }
 
 pub fn dispatch_mode(args: Vec<String>) -> Result<LaunchMode, String> {
-    if args.first().map(String::as_str) == Some("attach") {
-        return Ok(LaunchMode::Attach(args.into_iter().skip(1).collect()));
+    match args.first().map(String::as_str) {
+        Some("attach") => return Ok(LaunchMode::Attach(args.into_iter().skip(1).collect())),
+        Some("feishu") => return Ok(LaunchMode::Feishu(args.into_iter().skip(1).collect())),
+        Some("self") => return Ok(LaunchMode::TimemAboutme(args.into_iter().skip(1).collect())),
+        Some("diagram") => return Ok(LaunchMode::Diagram(args.into_iter().skip(1).collect())),
+        _ => (),
     }
     let shell_count = args.iter().filter(|arg| arg.as_str() == "--shell").count();
     if shell_count > 1 {
@@ -54,6 +64,19 @@ fn acquire_workspace_instance_lock(
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// The user-facing banner for an error returned by `server::run`. The server
+/// only returns after it has served when it did start; an error tagged with
+/// the shutdown-phase prefix therefore belongs to Ctrl+C/restart teardown and
+/// must not be reported as "could not start", which sends the operator down
+/// the wrong diagnostic path.
+fn web_failure_banner(error: &str) -> String {
+    if error.starts_with(server::SHUTDOWN_PHASE_ERROR_PREFIX) {
+        format!("\nTimem Web shut down with errors.\n\n{error}\n")
+    } else {
+        format!("\nTimem Web could not start.\n\n{error}\n")
     }
 }
 
@@ -165,7 +188,7 @@ pub fn run_web(args: Vec<String>) {
         Ok(reason) => diagnostics.finish(reason.label(), true, None),
         Err(error) => {
             diagnostics.finish("startup_or_runtime_error", false, Some(&error));
-            eprintln!("\nTimem Web could not start.\n\n{error}\n");
+            eprintln!("{}", web_failure_banner(&error));
             exit_with_process_cleanup(2);
         }
     }
@@ -189,6 +212,30 @@ mod launch_mode_tests {
             ])
             .unwrap(),
             LaunchMode::Shell(vec!["--once-json".to_string(), "hello".to_string()])
+        );
+    }
+
+    #[test]
+    fn shutdown_phase_errors_are_not_reported_as_startup_failures() {
+        // Production regression: a busy session's context export timed out
+        // during Ctrl+C teardown and the operator saw "could not start".
+        let shutdown = format!(
+            "{}prompt_context_export_failed:s:prompt_context_export_timeout",
+            server::SHUTDOWN_PHASE_ERROR_PREFIX
+        );
+        let banner = web_failure_banner(&shutdown);
+        assert!(banner.contains("shut down with errors"), "{banner}");
+        assert!(!banner.contains("could not start"), "{banner}");
+        assert!(
+            banner.contains(&shutdown),
+            "the underlying error must stay visible"
+        );
+
+        let startup = web_failure_banner("workspace_instance_lock_failed:/x");
+        assert!(startup.contains("could not start"), "{startup}");
+        assert!(
+            startup.contains("workspace_instance_lock_failed"),
+            "{startup}"
         );
     }
 

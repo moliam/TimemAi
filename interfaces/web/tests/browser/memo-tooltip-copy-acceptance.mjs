@@ -285,17 +285,23 @@ const center = (browser, selector) => browser.evaluate(`(() => {
   return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
 })()`);
 
-async function glide(browser, from, to, steps = 4, stepMs = 25) {
+async function glide(browser, from, to, steps = 4, stepMs = 0) {
   // Step along the real path so pointerenter/leave fire exactly as a user
   // moving the mouse would produce them, including the gap crossing. The
   // whole crossing must stay inside the 200ms deferred-hide grace period:
-  // a real pointer clears the 8px gap in a few milliseconds.
+  // a real pointer clears the 8px gap in a few milliseconds, so the moves
+  // are pipelined without waiting for each CDP round trip. Awaiting each
+  // reply in turn added 50–100 ms per step on a loaded CI runner and the
+  // tooltip hid before the pointer arrived. Chrome still processes the
+  // moves in order; `stepMs` only adds a dwell for callers that want it.
+  const moves = [];
   for (let i = 1; i <= steps; i += 1) {
     const x = from.x + ((to.x - from.x) * i) / steps;
     const y = from.y + ((to.y - from.y) * i) / steps;
-    await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", buttons: 0 });
-    await sleep(stepMs);
+    moves.push(browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", buttons: 0 }));
+    if (stepMs > 0) await sleep(stepMs);
   }
+  await Promise.all(moves);
 }
 async function click(browser, point) {
   await browser.call("Input.dispatchMouseEvent", { type: "mousePressed", x: point.x, y: point.y, button: "left", buttons: 1, clickCount: 1 });
@@ -320,6 +326,44 @@ async function main() {
       track("pover", "pointerover"); track("pout", "pointerout");
     })()`);
     const evCounts = () => browser.evaluate(`JSON.stringify(window.__ev)`);
+    // Sample both ends of the pulse deterministically, not by sleeping for
+    // half a cycle. A busy memo never moves or dims the clipboard itself.
+    const motion = async value => {
+      await browser.call("Emulation.setEmulatedMedia", {
+        features: [{ name: "prefers-reduced-motion", value }],
+      });
+      await waitFor(() => browser.evaluate(`matchMedia('(prefers-reduced-motion: ${value})').matches`), "motion media changed");
+      await browser.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
+    };
+    const workingMotion = () => browser.evaluate(`(() => {
+      const button = document.querySelector('.thread-working-away.is-working');
+      const pin = button.querySelector('.thread-working-pin');
+      const arc = button.querySelector('.thread-working-arc');
+      const arcVisible = !!arc?.getClientRects().length;
+      const loops = button.getAnimations({ subtree: true }).filter(a => a.effect.getTiming().iterations === Infinity);
+      const background = loops.find(a => a.effect.pseudoElement === '::before');
+      // Inspect the CSS animation without taking control of playback: calling
+      // play()/pause() here can keep a detached animation alive after a media change.
+      const pulse = background?.playState === 'running'
+        && new Set(background.effect.getKeyframes().map(frame => frame.opacity)).size > 1;
+      return {
+        arcVisible, spinning: arcVisible && loops.some(a => a.effect.target === arc),
+        stillPin: !!pin?.getClientRects().length && !pin.getAnimations({ subtree: true }).length
+          && getComputedStyle(pin).opacity === '1',
+        pulse, loops: loops.length,
+      };
+    })()`);
+    for (const theme of ["light", "dark"]) {
+      await browser.evaluate(`document.documentElement.dataset.theme = '${theme}'`);
+      const working = await workingMotion();
+      assert(working.stillPin && !working.arcVisible && working.pulse && working.loops === 1,
+        `only memo background breathes in ${theme}: ${JSON.stringify(working)}`);
+      await motion("reduce");
+      const quiet = await workingMotion();
+      assert(quiet.stillPin && !quiet.arcVisible && !quiet.loops,
+        `reduced-motion memo stays still in ${theme}: ${JSON.stringify(quiet)}`);
+      await motion("no-preference");
+    }
     // --- Scene A: working state, portal tooltip copy button ---
     const button = await center(browser, ".thread-working-away");
     assert(button, "working button present");
@@ -412,10 +456,19 @@ async function main() {
       throw new Error("dismiss failed; tooltip state: " + JSON.stringify(diag) + " | origin: " + error.message);
     }
 
+    host.setSession(makeSession({ active_memo: null }));
+    await browser.call("Page.reload");
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.thread-working-core')`), "working without a memo");
+    const plain = await workingMotion();
+    assert(plain.spinning && plain.loops === 1 && !plain.pulse, "ordinary work keeps the spinner without a pulse");
+    await motion("reduce");
+    assert(!(await workingMotion()).loops, "reduced motion stops ordinary spinner");
+    await motion("no-preference");
+
     // --- Scene B: ready state, CSS tooltip indicator ---
     host.setSession(makeReadySession());
     await browser.call("Page.reload");
-    await waitFor(() => browser.evaluate(`document.body.textContent.includes('Long task')`), "ready snapshot reloaded");
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.thread-idle-bottom-icon') && !!document.querySelector('.thread-memo-indicator')`), "ready snapshot reloaded with idle navigation and memo");
     const indicator = await center(browser, ".thread-memo-indicator");
     // 用户反馈：导航列要与输入框顶部对齐且比输入框矮，所以 memo 指示器在输入区
     // 操作行里（附件/发送按钮左侧），导航列永远只保留 上下箭头/圆钮 三个控件。

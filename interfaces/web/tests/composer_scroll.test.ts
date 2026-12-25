@@ -48,10 +48,8 @@ describe("fixed composer scroll ownership", () => {
       /\.queued-message-items \{[^}]*max-height: 224px;[^}]*overflow-y: auto;[^}]*overscroll-behavior: contain;/,
     );
     expect(styles).not.toMatch(/\.queued-message-list\.(?:collapsed|expanded)/);
-    // 用户反馈：待发送队列与输入框外框同宽、同左缘（聊天内容列左缘），不再
-    // 右移让出导航按钮列的 gutter；对应变量也已移除。
-    expect(styles).toMatch(/\.queued-message-list \{[^}]*width: 100%;/);
-    expect(styles).not.toMatch(/composer-nav-gutter/);
+    // timer-ui-acceptance.mjs compares the rendered edges of the queue and
+    // input box. The footer's full width also includes the navigation column.
   });
 
   it("widens the chat measure and keeps composer, cwd, and turn widths in step", () => {
@@ -75,7 +73,7 @@ describe("fixed composer scroll ownership", () => {
     // 用户反馈：导航列要与输入框顶部对齐，且整体比输入框矮（3×24 + 2×6 = 84px
     // 对输入框约 94px），所以从底部对齐改成顶部对齐并统一缩小一档。
     expect(styles).toMatch(/\.user-message-navigation \{[^}]*order: 1;[^}]*align-self: start;/);
-    expect(styles).toMatch(/\.user-message-navigation button \{[^}]*width: 24px;[^}]*height: 24px;/);
+    expect(styles).toMatch(/\.composer-wrap \{[^}]*--composer-nav-size: 24px;/);
     expect(styles).not.toMatch(/\.user-message-navigation \{[^}]*position: absolute;/);
     // 输入框左右内边距一致；正文左内边距让出按钮列（+22px）后与输入框左边缘对齐。
     expect(styles).toMatch(/\.composer-wrap \{[^}]*padding: 16px max\(26px, calc\(\(100% - 980px\)\/2 - 22px\)\) 20px max\(26px, calc\(\(100% - 980px\)\/2 - 22px\)\);/);

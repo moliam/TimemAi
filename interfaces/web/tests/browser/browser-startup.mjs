@@ -107,3 +107,9 @@ export function createStartupDiagnostics(child, executable, {
     },
   };
 }
+
+// Match the visible name, not the multi-line tooltip (which can also contain
+// the group and Session ID, and disappears while the tooltip is open).
+export function sessionButton(name) {
+  return `[...document.querySelectorAll('button.session')].find(b => b.querySelector('.session-name')?.textContent === ${JSON.stringify(name)})`;
+}

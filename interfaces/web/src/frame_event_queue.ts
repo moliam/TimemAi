@@ -24,7 +24,12 @@ export function createFrameEventQueue<T>({
   maxBatch = 24,
   budgetMs = 6,
 }: FrameEventQueueOptions<T>): FrameEventQueue<T> {
+  // Items are consumed in FIFO order with a read cursor instead of `shift()`:
+  // draining a 50k burst in 24-item batches with `shift()` moves ~n²/2
+  // elements and monopolizes the main thread. The consumed prefix is released
+  // in one amortized step once it outgrows the live tail.
   const queue: T[] = [];
+  let head = 0;
   let scheduled: number | null = null;
   let disposed = false;
   let fallback: ReturnType<typeof setTimeout> | null = null;
@@ -47,15 +52,20 @@ export function createFrameEventQueue<T>({
 
   const flush = () => {
     cancelFlush();
-    if (disposed || queue.length === 0) return;
+    if (disposed || head >= queue.length) return;
     const started = now();
     const batch: T[] = [];
-    while (queue.length > 0 && batch.length < maxBatch) {
-      batch.push(queue.shift()!);
+    while (head < queue.length && batch.length < maxBatch) {
+      batch.push(queue[head]);
+      head += 1;
       if (batch.length > 0 && now() - started >= budgetMs) break;
     }
+    if (head > queue.length - head) {
+      queue.splice(0, head);
+      head = 0;
+    }
     consume(batch);
-    if (queue.length > 0) requestFlush();
+    if (head < queue.length) requestFlush();
   };
 
   return {
@@ -75,8 +85,9 @@ export function createFrameEventQueue<T>({
     dispose() {
       disposed = true;
       queue.length = 0;
+      head = 0;
       cancelFlush();
     },
-    pending: () => queue.length,
+    pending: () => queue.length - head,
   };
 }

@@ -14,8 +14,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One mail envelope as it travels through the spool directory.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -44,6 +45,15 @@ pub struct MailboxMail {
     /// idempotent ledger transitions instead of parsing display text.
     #[serde(default)]
     pub receipt_status: Option<String>,
+    /// All recipients of a team/multi/reply mail (canonical ids, sender
+    /// excluded). Empty for direct mail and for envelopes written before
+    /// team mail existed, so older hosts keep parsing the same files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<String>,
+    /// Team/multi/reply mail delivered without waking the reader (`mention`
+    /// policy). The receiving host presents it on the reader's next request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
 }
 
 fn default_queue_timeout() -> i64 {
@@ -267,23 +277,95 @@ pub fn mailbox_exists(spool_root: &Path, mailbox_name: &str) -> bool {
     mailbox_spool_dir(spool_root, mailbox_name).is_dir()
 }
 
-/// Atomically drops one mail envelope into the recipient's directory. The
-/// rename is the delivery event: readers only ever observe complete files.
-pub fn write_mail(spool_root: &Path, mail: &MailboxMail) -> Result<(), String> {
-    let dir = mailbox_spool_dir(spool_root, &mail.to);
-    fs::create_dir_all(&dir).map_err(|_| "mailbox_spool_create_failed".to_string())?;
-    let bytes =
-        serde_json::to_vec(mail).map_err(|_| "mailbox_mail_serialize_failed".to_string())?;
-    let temporary = dir.join(format!(".mail_{}.tmp", mail.id));
-    let final_path = mail_envelope_path(spool_root, &mail.to, &mail.id);
-    {
-        let mut file =
-            fs::File::create(&temporary).map_err(|_| "mailbox_mail_write_failed".to_string())?;
-        file.write_all(&bytes)
-            .map_err(|_| "mailbox_mail_write_failed".to_string())?;
-        file.sync_all().ok();
+const MAX_ENVELOPE_BYTES: u64 = 1024 * 1024;
+static NEXT_SPOOL_STAGE: AtomicU64 = AtomicU64::new(0);
+
+fn valid_component(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && value == sanitize_mailbox_component(value)
+}
+
+fn read_envelope(path: &Path) -> io::Result<MailboxMail> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    fs::rename(&temporary, &final_path).map_err(|_| "mailbox_mail_write_failed".to_string())
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_ENVELOPE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ENVELOPE_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mail: MailboxMail = serde_json::from_slice(&bytes)?;
+    if !valid_component(&mail.id)
+        || !valid_component(&mail.to)
+        || !valid_component(&mail.from)
+        || !matches!(mail.kind.as_str(), "mail" | "receipt")
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(mail)
+}
+
+/// Publish only a complete envelope and never replace an occupied letter ID.
+pub fn write_mail(spool_root: &Path, mail: &MailboxMail) -> Result<(), String> {
+    if !valid_component(&mail.id) || !valid_component(&mail.to) || !valid_component(&mail.from) {
+        return Err("mailbox_invalid_envelope_identity".into());
+    }
+    let dir = mailbox_spool_dir(spool_root, &mail.to);
+    fs::create_dir_all(&dir).map_err(|_| "mailbox_spool_create_failed")?;
+    let bytes = serde_json::to_vec(mail).map_err(|_| "mailbox_mail_serialize_failed")?;
+    if bytes.len() as u64 > MAX_ENVELOPE_BYTES {
+        return Err("mailbox_envelope_capacity".into());
+    }
+    let seq = NEXT_SPOOL_STAGE.fetch_add(1, Ordering::Relaxed);
+    let temporary = dir.join(format!(
+        ".mail-stage-{}-{}-{seq}",
+        std::process::id(),
+        generate_mail_id("stage", mail.created_at_ms, &mail.to)
+    ));
+    let final_path = mail_envelope_path(spool_root, &mail.to, &mail.id);
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|_| "mailbox_mail_write_failed")?;
+    let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let published = match written.and_then(|()| fs::hard_link(&temporary, &final_path)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if read_envelope(&final_path).is_ok_and(|existing| existing == *mail) {
+                Ok(())
+            } else {
+                Err("mailbox_envelope_id_conflict")
+            }
+        }
+        Err(_) => Err("mailbox_mail_write_failed"),
+    };
+    if let Err(error) = fs::remove_file(temporary) {
+        eprintln!(
+            "[timem_web_warning] mailbox_stage_cleanup_failed kind={:?}",
+            error.kind()
+        );
+    }
+    published?;
+    #[cfg(unix)]
+    fs::File::open(&dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| "mailbox_spool_sync_failed")?;
+    Ok(())
+}
+
+/// Startup identity migration edits an existing envelope after moving its
+/// mailbox directory. Ordinary cross-instance senders never use this path.
+pub(crate) fn rewrite_migrated_envelope(path: &Path, mail: &MailboxMail) -> Result<(), String> {
+    let bytes = serde_json::to_vec(mail).map_err(|_| "mailbox_mail_serialize_failed")?;
+    agent_core::atomic_write_file(path, &bytes).map_err(|_| "mailbox_mail_migrate_failed".into())
 }
 
 /// Reads every complete envelope currently sitting in one mailbox directory.
@@ -299,10 +381,7 @@ pub fn scan_mails(spool_dir: &Path) -> Vec<(PathBuf, MailboxMail)> {
         if !name.starts_with("mail_") || !name.ends_with(".json") {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        if let Ok(mail) = serde_json::from_slice::<MailboxMail>(&bytes) {
+        if let Ok(mail) = read_envelope(&path) {
             mails.push((path, mail));
         }
     }
@@ -341,6 +420,8 @@ mod tests {
             kind: "mail".to_string(),
             receipt_for: None,
             receipt_status: None,
+            recipients: Vec::new(),
+            silent: false,
         }
     }
 
@@ -380,6 +461,70 @@ mod tests {
         // mailbox is a different envelope and never collides on disk.
         assert!(!spool_contains_mail(&root, "mb-other", "a1"));
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn concurrent_spool_writers_never_replace_a_different_envelope() {
+        let root = temp_root("concurrent_publish");
+        let mut other = sample("same-id", "mb-target");
+        other.msg = "different body".into();
+        let mail = sample("same-id", "mb-target");
+        let barrier = std::sync::Barrier::new(2);
+        let publish = |mail: &MailboxMail| {
+            barrier.wait();
+            write_mail(&root, mail)
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| publish(&mail));
+            let second = scope.spawn(|| publish(&other));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let winner = match (first, second) {
+            (Ok(()), Err(error)) if error == "mailbox_envelope_id_conflict" => mail,
+            (Err(error), Ok(())) if error == "mailbox_envelope_id_conflict" => other,
+            results => panic!("expected one winner and one conflict: {results:?}"),
+        };
+        write_mail(&root, &winner).unwrap();
+        let inbox = mailbox_spool_dir(&root, "mb-target");
+        let envelopes = scan_mails(&inbox);
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(envelopes[0].1, winner);
+        assert_eq!(fs::read_dir(inbox).unwrap().count(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn spool_ignores_invalid_identity_and_oversized_envelopes() {
+        let root = temp_root("invalid_envelopes");
+        let inbox = mailbox_spool_dir(&root, "mb-target");
+        fs::create_dir_all(&inbox).unwrap();
+        let invalid = sample("../bad", "mb-target");
+        assert_eq!(
+            write_mail(&root, &invalid).unwrap_err(),
+            "mailbox_invalid_envelope_identity"
+        );
+        fs::write(
+            inbox.join("mail_invalid.json"),
+            serde_json::to_vec(&invalid).unwrap(),
+        )
+        .unwrap();
+        let mut oversized = sample("oversized", "mb-target");
+        oversized.msg = "x".repeat(MAX_ENVELOPE_BYTES as usize);
+        assert_eq!(
+            write_mail(&root, &oversized).unwrap_err(),
+            "mailbox_envelope_capacity"
+        );
+        fs::write(
+            inbox.join("mail_oversized.json"),
+            serde_json::to_vec(&oversized).unwrap(),
+        )
+        .unwrap();
+        let good = sample("good", "mb-target");
+        write_mail(&root, &good).unwrap();
+        let envelopes = scan_mails(&inbox);
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(envelopes[0].1, good);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

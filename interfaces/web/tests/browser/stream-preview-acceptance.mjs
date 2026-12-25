@@ -395,10 +395,220 @@ async function click(browser, point) {
   await browser.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: point.x, y: point.y, button: "left", buttons: 0, clickCount: 1 });
 }
 
+// Measure the actual image and scrollport. CSS transforms alone can leave a
+// diagram clipped or its edges unreachable even when the label looks right.
+async function verifyDiagramViewer(browser) {
+  const inline = ".response-preview .mermaid-diagram";
+  const full = ".mermaid-fullscreen[open]";
+  const activate = (scope, control) => browser.evaluate(`document.querySelector('${scope} .mermaid-${control}').click()`);
+  const geometry = scope => browser.evaluate(`(() => {
+    const view = document.querySelector('${scope} .mermaid-viewport');
+    if (!view) return null;
+    const rect = view.getBoundingClientRect();
+    const img = view.querySelector('img').getBoundingClientRect();
+    return { width: img.width, left: view.scrollLeft, x: rect.x + rect.width/2, y: rect.y + rect.height/2,
+      fits: img.width > 0 && img.height > 0 && img.left >= rect.left - 1 && img.right <= rect.right + 1 &&
+        img.top >= rect.top - 1 && img.bottom <= rect.bottom + 1 &&
+        view.scrollWidth <= view.clientWidth + 1 && view.scrollHeight <= view.clientHeight + 1 };
+  })()`);
+  const initial = await geometry(inline);
+  assert(initial.fits, `inline Mermaid clipped: ${JSON.stringify(initial)}`);
+  await activate(inline, "canvas");
+  await waitFor(async () => (await geometry(inline)).width > initial.width, "click did not enlarge diagram");
+  await activate(inline, "canvas");
+  await waitFor(async () => (await geometry(inline)).fits, "second click did not restore fit");
+  await activate(inline, "plus");
+  const saved = await geometry(inline);
+  assert(saved.width > initial.width, "inline zoom in failed");
+  const enter = async () => {
+    const result = await browser.call("Runtime.evaluate", { userGesture: true,
+      expression: `document.querySelector('${inline} .mermaid-maximize').click()` });
+    assert(!result.exceptionDetails, "fullscreen control unavailable");
+    await waitFor(async () => {
+      const current = await geometry(full);
+      return current?.fits && current.width > initial.width;
+    }, "fullscreen diagram did not fit or enlarge");
+  };
+  await enter();
+  const native = await browser.evaluate(`document.fullscreenEnabled`);
+  if (native) await waitFor(() => browser.evaluate(`!!document.fullscreenElement`), "native fullscreen did not start");
+  const fitted = await geometry(full);
+  assert(fitted.width > initial.width, `fullscreen did not use available width: ${JSON.stringify(fitted)}`);
+  await activate(full, "plus");
+  const enlarged = await geometry(full);
+  assert(enlarged.width > fitted.width && enlarged.left > 0, `expected centered zoom: ${JSON.stringify(enlarged)}`);
+  const {x, y} = enlarged;
+  await browser.call("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+  await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: x-40, y, button: "left", buttons: 1 });
+  await browser.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: x-40, y, button: "left", clickCount: 1 });
+  const moved = await geometry(full);
+  assert(moved.left > enlarged.left && moved.width === enlarged.width, `drag failed or toggled zoom: ${JSON.stringify(moved)}`);
+  await activate(full, "minus");
+  assert((await geometry(full)).width < moved.width, "fullscreen zoom out failed");
+  await activate(full, "maximize");
+  await waitFor(() => browser.evaluate(`!document.querySelector('${full}') && !document.fullscreenElement`), "fullscreen did not close");
+  const restored = await geometry(inline);
+  assert(Math.abs(restored.width - saved.width) < 1 && Math.abs(restored.left - saved.left) < 2, "full viewer changed inline zoom or pan");
+  await activate(inline, "fit");
+  // Force a rejected native fullscreen request (embedded WebViews, permissions).
+  await browser.evaluate(`(() => {
+    const original = Element.prototype.requestFullscreen;
+    Element.prototype.requestFullscreen = function () {
+      Element.prototype.requestFullscreen = original;
+      return Promise.reject(new TypeError('disabled'));
+    };
+  })()`);
+  await enter();
+  assert(await browser.evaluate(`!document.fullscreenElement`), "expected full-window fallback");
+  await browser.call("Emulation.setDeviceMetricsOverride", {width: 390, height: 720, deviceScaleFactor: 2, mobile: true});
+  await waitFor(async () => {
+    const phone = await geometry(full);
+    return phone?.fits && phone.width > 320 && phone.width < 390;
+  }, "mobile viewer did not refit on resize");
+  await activate(full, "scale");
+  const actual = await geometry(full);
+  assert(actual.width > 390, "100% did not restore original size");
+  await browser.call("Emulation.setTouchEmulationEnabled", {enabled: true});
+  const touch = (type, dx) => browser.call("Input.dispatchTouchEvent", { type,
+    touchPoints: type === "touchEnd" ? [] : [{ x: actual.x - dx, y: actual.y }] });
+  await touch("touchStart", 0);
+  await touch("touchMove", 30);
+  await touch("touchMove", 60);
+  await touch("touchEnd");
+  await waitFor(async () => (await geometry(full)).left > actual.left, "touch did not pan enlarged diagram");
+  await browser.call("Emulation.setTouchEmulationEnabled", {enabled: false});
+  await activate(full, "fit");
+  assert((await geometry(full)).fits, "fit after zoom clipped the diagram");
+  await browser.call("Input.dispatchKeyEvent", {type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27});
+  await browser.call("Input.dispatchKeyEvent", {type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27});
+  await waitFor(() => browser.evaluate(`!document.querySelector('${full}')`), "Escape did not exit the viewer");
+  await browser.call("Emulation.clearDeviceMetricsOverride");
+  console.log(`PASS Chrome Mermaid fit, zoom, drag, exit (native=${native}), denied fullscreen, resize, touch pan and Escape`);
+}
+
+async function verifyTurnSummaries(browser, host) {
+  const base = host.getSession();
+  await browser.evaluate(`localStorage.setItem('timem-web-stream-archive-v1', 'true'); localStorage.setItem('timem-web-stream-ui-mode-v1', 'true')`);
+  const diagram = "flowchart LR\nA[Start] --> B[End]";
+  const content = "A hidden work note\n```mermaid\n" + diagram + "\n```";
+  const topic = { session_id: "session-1", topic: { name: "core.model.response" }, state: { name: "running" }, payload: { free_talk: content } };
+  // An uninterrupted client has no summary in its initial working snapshot.
+  const task = { ...turn("summary", "Summary test"), events: [{ event_id: "d", source: "core_topic", payload: topic, created_at_ms: 1 }] };
+  const file_changes = { edits: [{ path: "src/one.rs", op: "modified", added_lines: 1, removed_lines: 1, truncated: false, skip_reason: null, diff: "@@ -1 +1 @@\n-old\n+new\n" }] };
+  const send = session => { host.setSession(session); host.send({ type: "hello", snapshot: makeSnapshot(session) }); };
+  const evalJs = expr => browser.evaluate(expr);
+  const head = `document.querySelector('.turn-diagrams-summary-head')`;
+  const files = `document.querySelector('.turn-edits-summary-head')`;
+  const work = `document.querySelector('.work-collapse-toggle')`;
+  const open = selector => `${selector}?.getAttribute('aria-expanded')`;
+  // Load the archive preference before the task; no reload between work and completion.
+  host.setSession(makeSession({ turns: [task], active_turn_id: task.turn_id }));
+  await browser.call("Page.reload", {ignoreCache:true});
+  await waitFor(() => evalJs(`document.body.innerText.includes('Summary test')`), "work summary fixture missing");
+  assert(await evalJs(`!${head} && !${files}`), "a summary leaked while working");
+  const work_diagrams = { items: [{ language: "mermaid", source: diagram }], truncated: false };
+  host.send({ type: "turn_finished", session_id: "session-1", turn_id: task.turn_id, outcome: { text: "Short conclusion", work_diagrams, file_changes, completion: {} } });
+  await waitFor(() => evalJs(`${open(head)} === 'false' && ${open(files)} === 'true'`), "default summary states: diagrams closed, files open");
+  await waitFor(() => evalJs(`${open(work)} === 'false' && !document.body.innerText.includes('A hidden work note') && document.querySelector('.turn-edits-summary')?.innerText.includes('one.rs')`), "live file changes missing beside folded work");
+  assert(await evalJs(`!document.querySelector('.turn-diagrams-summary figure') && ${head}.textContent.includes('1')`), "collapsed diagrams mounted a renderer or lost count");
+  await evalJs(`${files}.click()`);
+  await waitFor(() => evalJs(`${open(files)} === 'false' && !document.querySelector('.turn-edits-summary .file-edits-panel') && ${files}.textContent.includes('+1')`), "file fold lost counts or kept heavy rows");
+  await evalJs(`${head}.focus()`);
+  assert(await evalJs(`document.activeElement === ${head}`), "diagram header did not receive focus");
+  for (const type of ["keyDown", "keyUp"]) await browser.call("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: type === "keyDown" ? "\r" : "" });
+  await waitFor(() => evalJs(`${open(head)} === 'true' && !!document.querySelector('.turn-diagrams-summary .mermaid-diagram')`), "keyboard expansion failed");
+  await evalJs(`document.querySelector('.turn-diagrams-summary').scrollIntoView({block:'center',behavior:'instant'})`);
+  await waitFor(() => evalJs(`document.querySelector('.turn-diagrams-summary .mermaid-viewport img')?.naturalWidth > 0`), "summary diagram failed to paint");
+  assert(await evalJs(`${open(files)} === 'false' && !document.querySelector('.turn-diagrams-summary').textContent.includes('hidden work note')`), "diagram disclosure opened files or repeated work prose");
+  await evalJs(`${head}.click(); ${files}.click()`);
+  await waitFor(() => evalJs(`!document.querySelector('.turn-diagrams-summary figure') && !!document.querySelector('.turn-edits-summary .file-edit-section')`), "second toggle did not close diagrams and restore files");
+  const complete = { ...task, state: "finished", completion: {}, final_answer: "Done", work_diagrams, file_changes, history_event_count: 67, events_slimmed: true,
+    events: [{ ...task.events[0], payload: { ...topic, payload: { free_talk: "later work" } } }] };
+  send(makeSession({ state: "ready", workers: [worker("ready")], active_turn_id: null, turns: [complete] }));
+  await evalJs(`localStorage.setItem('timem-web-stream-archive-v1', 'true'); localStorage.setItem('timem-web-stream-ui-mode-v1', 'true')`);
+  await browser.call("Page.reload", {ignoreCache:true});
+  await waitFor(() => evalJs(`${open(work)} === 'false' && ${open(head)} === 'false' && ${open(files)} === 'true' && document.querySelector('.turn-edits-summary').textContent.includes('one.rs')`), "archived reload hid summary or expanded work");
+  await evalJs(`${head}.click()`);
+  await waitFor(() => evalJs(`${open(work)} === 'false' && !!document.querySelector('.turn-diagrams-summary .mermaid-diagram')`), "summary depended on a full history fetch");
+  send(makeSession({ state: "ready", workers: [worker("ready")], active_turn_id: null, turns: [{ ...complete, work_diagrams: undefined, file_changes: undefined, final_answer: content }] }));
+  await waitFor(() => evalJs(`!${head} && !${files} && !!document.querySelector('.mermaid-diagram')`), "final-only diagram created an empty or duplicate work summary");
+  const oldId = 'svg_' + 'a'.repeat(32);
+  const picture = color => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><circle cx="60" cy="40" r="20" fill="${color}"/></svg>`;
+  const legacy = picture('#345678'), source = picture('#6bb172');
+  const confirm = (name, drawing, origin) => ({event_id: name, source: 'core_topic', created_at_ms: 1,
+    payload: {...topic, topic: {name: 'core.diagram.result'}, payload: {request_id: 'svg_' + name.repeat(32), origin, status:'confirmed', diagram:{source:drawing, width:200, height:100}}}});
+  const items = [oldId, source, 'svg_' + 'c'.repeat(32), picture('#651212')].map(source => ({language:'timem-svg',source}));
+  const restored = { ...complete, turn_id: 'output-svg', file_changes: undefined, events: [confirm('a',legacy),confirm('b',source,'answer'),confirm('d',picture('#aa3322'))], work_diagrams:{items,truncated:false} };
+  const restore = t => send(makeSession({state:'ready', workers:[worker('ready')], active_turn_id:null, turns:[t]}));
+  restore(restored);
+  await waitFor(() => evalJs(`${open(head)} === 'false' && ${head}.textContent.includes('2') && !document.querySelector('.turn-diagrams-summary img')`), 'SVG count, scope or lazy rendering failed');
+  await evalJs(`${head}.click()`);
+  await waitFor(() => evalJs(`document.querySelectorAll('.turn-diagrams-summary .svg-diagram').length === 2`), 'expected both old/new SVG');
+  for (const [i, color] of ['#345678','#6bb172'].entries()) {
+    const card = `document.querySelectorAll('.turn-diagrams-summary .svg-diagram')[${i}]`;
+    await evalJs(`${card}.scrollIntoView({block:'center',behavior:'instant'})`);
+    await waitFor(() => evalJs(`!!${card}.querySelector('img')?.naturalWidth && decodeURIComponent(${card}.querySelector('img').src).includes('${color}')`), 'missing matching SVG artwork');
+  }
+  assert(await evalJs(`!document.querySelector('.turn-diagrams-summary svg:not(.lucide)')`), 'inline SVG injection');
+  restore({...restored, turn_id:'another-task', events:[]});
+  await waitFor(() => evalJs(`!${head}`), 'leaked another turn’s SVG approval');
+  console.log('PASS Chrome old/new SVG summaries, no draft, unknown, unconfirmed or cross-turn references');
+  send(base);
+  console.log("PASS Chrome independent turn summaries: live, keyboard, folded process, restored early diagram and final-only exclusion");
+}
+
 async function main() {
   const host = await startHost();
   const browser = await startBrowser(host.url);
   const contains = (selector, text) => browser.evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].some(n => n.textContent.includes(${JSON.stringify(text)}))`);
+  const thoughtEvent = (id, text, time) => ({
+    event_id: id, source: "core_topic", created_at_ms: time,
+    payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.model.response", attributes: {} }, payload: { free_talk: text } },
+  });
+  const toolEvent = (id, time, action = "run_bash", cmd = `echo ${id}`) => ({
+    event_id: id, source: "core_topic", created_at_ms: time,
+    payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: { action, action_id: id, status: "completed", input: { cmd } } },
+  });
+  // A progressive restart publishes the landing timeline before the final
+  // Hello. Opening it must neither fetch the same history twice nor reserve
+  // scroll space for groups which were already folded when mounted.
+  const verifyProgressiveRestore = async () => {
+    const restoredEvents = Array.from({ length: 97 }, (_, i) => i % 2
+      ? toolEvent(`restore-tool-${i}`, i + 1)
+      : thoughtEvent(`restore-${i}`, `RESTORE_STEP_${i}`, i + 1));
+    const historyRecords = restoredEvents.map(event => ({ type: "event", role: "system", turn_id: "turn-1",
+      created_at_ms: event.created_at_ms, kind: "progress", content: "", source: event.source, payload: event.payload }));
+    const restored = makeSession({ state: "ready", active_turn_id: null, workers: [worker("ready")],
+      turns: [{ ...turn("turn-1", "Restored task"), state: "completed", events_slimmed: true,
+        history_event_count: restoredEvents.length, events: restoredEvents.slice(-40), final_answer: "RESTORE_DONE" }] });
+    host.setSession({ ...restored, historyRecords });
+    const snapshot = makeSnapshot(restored);
+    const start = host.commands.length;
+    const offsets = () => host.commands.slice(start).filter(c => c.type === "turn_history_page").map(c => c.offset);
+    await browser.evaluate(`(() => {
+      const rect = Element.prototype.getBoundingClientRect;
+      window.restoreMeasurements = 0;
+      Element.prototype.getBoundingClientRect = function() {
+        if (this.classList.contains('stream-tool-run')) window.restoreMeasurements++;
+        return rect.call(this);
+      };
+      window.restoreRect = () => { Element.prototype.getBoundingClientRect = rect; };
+    })()`);
+    host.send({ type: "hello", snapshot: { ...snapshot, server: { ...snapshot.server, restoring: true }, sessions: [] } });
+    host.send({ type: "session_created", session: restored });
+    await waitFor(() => contains("body", "RESTORE_DONE"), "progressive landing page missing");
+    await browser.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
+    assert(offsets().length === 0, "progressive preview started a redundant history chain");
+    host.send({ type: "hello", snapshot });
+    await waitFor(() => contains("body", "RESTORE_STEP_0"), "final Hello did not hydrate the process");
+    assert(offsets().join() === "0,16,32,48,64,80,96", "expected one complete page chain: " + offsets());
+    const layout = await browser.evaluate(`(() => {
+      window.restoreRect();
+      return { reads: window.restoreMeasurements, groups: document.querySelectorAll('.stream-tool-run.merged').length };
+    })()`);
+    assert(layout.groups >= 40 && layout.reads === 0, "already folded history measured per group: " + JSON.stringify(layout));
+    console.log("PASS Chrome progressive restart: one history chain, no per-group collapse measurements");
+  };
   const publish = (revision, response, chat = [], interruption = null) => {
     const preview = { attempt: 1, revision, response: response ? { attempt: 1, revision, text: response, status: "streaming" } : null, chat, interruption };
     const session = host.getSession();
@@ -432,6 +642,19 @@ async function main() {
   };
   try {
     await waitFor(() => contains("body", "Long task"), "initial snapshot missing");
+    if (process.env.RESTORE_BENCH === "1") {
+      await verifyProgressiveRestore();
+      return;
+    }
+    if (process.env.DIAGRAM_BENCH === "1") {
+      const { verifyDiagramViewport } = await import("./diagram-viewport.mjs");
+      await verifyDiagramViewport({ browser, host, makeSession, makeSnapshot, turn, worker, waitFor, sleep, assert });
+      return;
+    }
+    if (process.env.TURN_SUMMARY_ONLY === "1") {
+      await verifyTurnSummaries(browser, host);
+      return;
+    }
     if (process.env.STREAM_CPU_BENCH === "1") {
       await browser.evaluate(`localStorage.setItem("timem-web-stream-ui-mode-v1", "true")`);
       await browser.call("Page.reload", {ignoreCache:true});
@@ -461,23 +684,24 @@ async function main() {
     await browser.evaluate(`localStorage.setItem("timem-web-tool-result-status-v1", "true"); window.dispatchEvent(new StorageEvent("storage", {key:"timem-web-tool-result-status-v1"}));`);
     await browser.evaluate(`localStorage.setItem("timem-web-stream-ui-mode-v1", "true"); window.dispatchEvent(new StorageEvent("storage", {key:"timem-web-stream-ui-mode-v1"}));`);
     await waitFor(() => contains(".response-preview", "early response"), "midstream enable missing response");
-    publish(2, "early response continued", []);
+    const partial = "early response continued\n\n```mermaid\nflowchart LR\nA[输入] --> B[检查] --> C[处理] --> D[保存] --> E[结果] --> F[完成]";
+    publish(2, partial, []);
     await waitFor(() => contains(".response-preview", "continued"), "chat update missing");
-    publish(3, "early response continued", [], "network_error");
+    await waitFor(() => contains(".response-preview pre", "结果"), "unfinished diagram source missing");
+    assert(await browser.evaluate(`!document.querySelector('.response-preview .mermaid-diagram')`), "open fence started rendering");
+    const complete = partial + "\n```";
+    publish(3, complete, []);
+    const drawn = () => browser.evaluate(`document.querySelector('.response-preview .mermaid-viewport img')?.naturalWidth > 0`);
+    await waitFor(drawn, "closed Mermaid fence did not render");
+    await verifyDiagramViewer(browser);
+    publish(4, complete, [], "network_error");
     await waitFor(() => contains(".response-preview-interruption", "网络错误"), "network interruption missing");
     await browser.call("Page.reload", {ignoreCache:true});
     await waitFor(() => contains(".response-preview", "early response continued"), "reconnect lost partial chat");
     await waitFor(() => contains(".response-preview-interruption", "网络错误"), "reconnect lost interruption");
-    publish(4, null, []);
+    await waitFor(drawn, "reconnect lost the diagram");
+    publish(5, null, []);
     await waitFor(async () => !(await contains(".response-preview", "early response")), "invalid response not retracted");
-    const thoughtEvent = (id, text, time) => ({
-      event_id: id, source: "core_topic", created_at_ms: time,
-      payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.model.response", attributes: {} }, payload: { free_talk: text } },
-    });
-    const toolEvent = (id, time, action = "run_bash", cmd = `echo ${id}`) => ({
-      event_id: id, source: "core_topic", created_at_ms: time,
-      payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: { action, action_id: id, status: "completed", input: { cmd } } },
-    });
     const setRound = async (events, text, working = true) => {
       const base = host.getSession();
       host.setSession({ ...base, turns: base.turns.map(t => ({ ...t,
@@ -489,6 +713,48 @@ async function main() {
       await browser.call("Page.reload", { ignoreCache: true });
       await waitFor(() => contains("body", "Long task"), "round snapshot missing");
     };
+    // A native reply can put the only fenced reference in free_talk, with
+    // just a plain summary in task_finished. Keep the source scoped to its
+    // turn, including when the prose becomes the lead of a folded tool run.
+    {
+      const id = "svg_" + "1".repeat(32);
+      const ref = "```timem-svg\n" + id + "\n```";
+      const source = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160"><polygon points="120,20 20,140 220,140" fill="#118866"/></svg>';
+      const result = { event_id: "drawing", source: "core_topic", created_at_ms: 1, payload: {
+        session_id: "session-1", topic: { name: "core.diagram.result", attributes: {} }, state: { name: "running" },
+        payload: { request_id: id, status: "confirmed", diagram: { source, width: 240, height: 160 } },
+      } };
+      const prose = thoughtEvent("geometry", "## Geometry\n\n" + ref, 2);
+      const events = [result, prose];
+      const verify = async scope => {
+        await waitFor(() => browser.evaluate(`(() => {
+          const root = document.querySelector('[data-turn-id="turn-1"] ' + ${JSON.stringify(scope)});
+          const image = root?.querySelector('.svg-diagram img');
+          return image?.naturalWidth > 0 && decodeURIComponent(image.src.split(',')[1]) === ${JSON.stringify(source)} &&
+            root.querySelectorAll('.svg-diagram').length === 1;
+        })()`), `verified image missing from ${scope}`);
+      };
+      await setRound(events, "");
+      await verify(".stream-continuous-process");
+      events.push(toolEvent("after-geometry", 3));
+      const historyRecords = events.map(event => ({ type: "event", role: "system", turn_id: "turn-1",
+        created_at_ms: event.created_at_ms, kind: "runtime_notice", content: "", source: event.source, payload: event.payload }));
+      host.setSession(makeSession({ state: "ready", active_turn_id: null, historyRecords, turns: [
+        { ...turn("other"), state: "finished", final_answer: ref },
+        { ...turn("turn-1"), state: "finished", events: events.slice(-1), events_slimmed: true, final_answer: "Geometry complete: " + id },
+      ] }));
+      for (const archive of [false, true]) {
+        await browser.evaluate(`localStorage.setItem("timem-web-stream-archive-v1", "${archive}")`);
+        await browser.call("Page.reload", { ignoreCache: true });
+        await waitFor(() => contains("body", "Geometry complete"), "missing geometry turn");
+        if (archive) await browser.evaluate(`document.querySelector('[data-turn-id="turn-1"] .work-title-chip').click()`);
+        await verify(archive ? ".turn-work-content" : ".stream-continuous-process");
+        assert(await browser.evaluate(`!!document.querySelector('[data-turn-id="other"] pre code.language-timem-svg') && !document.querySelector('.turn-final-delivery .svg-diagram')`), "a plain ID or another turn reused the image");
+      }
+      await browser.evaluate(`localStorage.setItem("timem-web-stream-archive-v1", "false")`);
+      host.setSession(makeSession());
+      console.log("PASS Chrome: verified SVG in live prose, retained and expanded history, scoped to one turn");
+    }
     // Real incremental wire metadata must survive a full-turn update in between.
     const oldThought = { ...thoughtEvent("ordered-old", "ORDER_OLD", 1), timeline_seq: 1 };
     const ordered = makeSession({ turns: [{ ...turn("turn-1"), events: [oldThought],
@@ -503,6 +769,7 @@ async function main() {
     await waitFor(() => contains("body", "ORDER_NEW"), "incremental thought missing");
     assert(await browser.evaluate(`(() => { const text = document.querySelector('.turn-stream-tools').textContent;
       return text.indexOf('ORDER_OLD') < text.indexOf('ORDER_SUPPLEMENT') && text.indexOf('ORDER_SUPPLEMENT') < text.indexOf('ORDER_NEW'); })()`), "incremental wire moved new thought before snapshot items");
+    await verifyProgressiveRestore();
     // Paged archive recovery exercises the collapsed-frame path: enable the
     // archive sub-setting so the completed turn folds into Thought/Action.
     await browser.evaluate(`localStorage.setItem("timem-web-stream-archive-v1", "true")`);
@@ -811,9 +1078,11 @@ async function main() {
     assert(afterTick.text.includes("newest tick"), `inline thinking strip follows newest reasoning: ${JSON.stringify(afterTick)}`);
     assert(Math.abs(afterTick.windowWidth - beforeTick.windowWidth) < 1 && Math.abs(afterTick.gap - beforeTick.gap) < 1, `inline thinking strip updates without shifting the row: ${JSON.stringify({ beforeTick, afterTick })}`);
     publishThinking(33, "   \n  ");
-    await sleep(160);
-    assert(
-      await browser.evaluate(`!document.querySelector('.stream-thinking-window')`),
+    // The strip leaves on the next render; a loaded runner may take longer
+    // than a fixed delay to commit it. The requirement is unchanged: once the
+    // whitespace-only revision is applied, no empty strip may remain.
+    await waitFor(
+      () => browser.evaluate(`!document.querySelector('.stream-thinking-window')`),
       "whitespace-only reasoning must not render an empty strip",
     );
     // The thinking chain display is an instance-wide preference in
@@ -1485,10 +1754,43 @@ async function main() {
           editEntry("src/two.rs", "--- a/src/two.rs\n+++ b/src/two.rs\n@@ -0,0 +1,2 @@\n+alpha\n+beta\n", "created"),
         ],
       });
-      const editEvent = (status, time) => ({
-        event_id: "edit-call", source: "core_topic", created_at_ms: time,
-        payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: editAction(status) },
+      const editEvent = (status, time, id = "edit-call") => ({
+        event_id: id, source: "core_topic", created_at_ms: time,
+        payload: { session_id: "session-1", state: { name: "running" }, topic: { name: "core.action", attributes: {} }, payload: { ...editAction(status), action_id: id } },
       });
+      // Direct neighbours and cards separated by folded tools must have the
+      // same breathing room. Measure the visible borders, not the wrappers.
+      const spacedEdits = [
+        editEvent("completed", 3, "first-edit"),
+        toolEvent("read-a", 4), toolEvent("read-b", 5),
+        editEvent("completed", 6, "second-edit"), editEvent("completed", 7, "third-edit"),
+        thoughtEvent("after-edits", "Edits complete", 8),
+      ];
+      const editGaps = () => browser.evaluate(`(() => {
+        const cards = [...document.querySelectorAll('.stream-tool-row:has(.file-edits-panel)')]
+          .map(row => row.getBoundingClientRect());
+        return cards.slice(1).map((rect, i) => rect.top - cards[i].bottom);
+      })()`);
+      const evenlySpaced = gaps => gaps.length === 2 && gaps.every(gap => Math.abs(gap - 12) < 1);
+      for (const [stream, width] of [[false, 390], [true, 1440]]) {
+        await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+        await browser.evaluate(`localStorage.setItem("timem-web-stream-ui-mode-v1", "${stream}")`);
+        await setRound(spacedEdits, "");
+        await waitFor(() => browser.evaluate(`document.querySelectorAll('.stream-tool-merged-item.merged').length === 2 && document.querySelectorAll('.stream-tool-row .file-edits-panel').length === 3`), "mixed edit group missing");
+        const gaps = await editGaps();
+        assert(evenlySpaced(gaps),
+          `inconsistent edit card spacing at ${width}px (folded, direct): ${JSON.stringify(gaps)}`);
+        await browser.evaluate(`document.querySelector('.stream-tool-run-toggle').click()`);
+        await waitFor(() => browser.evaluate(`(() => {
+          const items = [...document.querySelectorAll('.stream-tool-merged-item')];
+          return items.length === 5 && items[1].offsetHeight > 0 && items[2].offsetHeight > 0 &&
+            items.every(item => !item.getAnimations().length) && getComputedStyle(items[3]).marginTop === '0px';
+        })()`), "reopened tools must not leave an extra card gap");
+        await browser.evaluate(`document.querySelector('.stream-tool-run-toggle').click()`);
+        await waitFor(async () => evenlySpaced(await editGaps()), "edit spacing lost on refold");
+      }
+      await browser.call("Emulation.clearDeviceMetricsOverride");
+      console.log("PASS Chrome adjacent edit cards: equal spacing across folded tools, reopen and refold");
       await setRound([thoughtEvent("edit-thought", "Edit thought", 1), editEvent("running", 2)], "Editing files");
       await waitFor(() => browser.evaluate(`!!document.querySelector('.file-edit-section')`), "edit panel missing while running");
       const runningPreview = await browser.evaluate(`({
@@ -1504,16 +1806,26 @@ async function main() {
       assert(await browser.evaluate(`document.querySelectorAll('.file-edit-section').length === 2 && document.querySelectorAll('.file-edit-index').length === 2`), "multi-file panel must number its sections");
       // 用户反馈：工作过程中展开文件修改展示框（默认开）——工具行已折叠，diff 仍打开。
       assert(await browser.evaluate(`document.querySelectorAll('.file-edit-diff').length === 2`), "diff sections must stay expanded while the turn is working");
+      for (const theme of ["dark", "light"]) {
+        assert(await browser.evaluate(`(() => {
+          document.documentElement.dataset.theme = "${theme}";
+          const range = getComputedStyle(document.querySelector('.file-edit-row-hunk'));
+          const meta = getComputedStyle(document.querySelector('.file-edit-row-meta'));
+          return range.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+            range.color === meta.color && range.fontWeight === meta.fontWeight;
+        })()`), `${theme}: diff ranges should look like plain file metadata without a highlight`);
+      }
       await browser.evaluate(`localStorage.setItem("timem-web-file-edits-during-work-v1", "false")`);
       await browser.call("Page.reload", {ignoreCache: true});
       await waitFor(() => browser.evaluate(`document.querySelectorAll('.file-edit-section').length === 2`), "diff sections missing after switching the setting off");
       assert(await browser.evaluate(`document.querySelectorAll('.file-edit-diff').length === 0`), "switching the work expansion off must fold the diff sections");
       await browser.evaluate(`localStorage.removeItem("timem-web-file-edits-during-work-v1")`);
-      assert(await browser.evaluate(`!document.querySelector('.stream-tool-result-preview') && !!document.querySelector('.stream-tool-result-reopen')`), "completed edit row re-opened the result preview instead of offering the eye badge");
+      assert(await browser.evaluate(`!document.querySelector('.stream-tool-result-preview, .stream-tool-head .lucide-eye')`), "completed edit row must initially show only the diff without a result icon");
       await browser.evaluate(`document.querySelector('.stream-tool-head').click()`);
       await waitFor(() => browser.evaluate(`!!document.querySelector('.stream-tool-command-shell')`), "row head must still expand the command view");
+      assert(await browser.evaluate(`document.querySelector('.stream-tool-result-preview-body')?.textContent.includes('2 files changed')`), "manual edit row disclosure should also show the result");
       await browser.evaluate(`document.querySelector('.stream-tool-edits-chip').click()`);
-      await waitFor(() => browser.evaluate(`!document.querySelector('.stream-tool-command-shell')`), "diff chip click must return to the diff view");
+      await waitFor(() => browser.evaluate(`!document.querySelector('.stream-tool-command-shell, .stream-tool-result-preview')`), "diff chip click must return to the diff view");
       assert(await browser.evaluate(`!!document.querySelector('.stream-tool-fold.expanded') && document.querySelectorAll('.file-edit-section').length === 2`), "diff chip click collapsed the fold or hid the diff");
       const singleAction = {...editAction("completed"), action_id: "edit-single", edits: [editEntry("src/solo.rs", "--- a/src/solo.rs\n+++ b/src/solo.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n")]};
       const singleEvent = { event_id: "edit-single", source: "core_topic", created_at_ms: 4,
@@ -1553,16 +1865,20 @@ async function main() {
           rows: document.querySelectorAll('.stream-tool-row').length,
           heads: document.querySelectorAll('.stream-tool-head').length,
           runHeight: Math.round(document.querySelector('.stream-tool-run').getBoundingClientRect().height)})`;
-        // 用户反馈：新增「工作过程中预览工具输出结果」开关，默认关——工作过程中
-        // 多条命令不再一起展开结果框（那是收拢幅度和跳动的大头），行尾只留眼睛徽章。
+        // 自动预览默认关；仍可用同一工具行展开、收起并重开结果。
         await setRound(finishedA, "");
         await sleep(300);
         assert(await browser.evaluate(`!document.querySelector('.stream-tool-result-preview')`),
           "work preview must stay off by default");
-        assert(await browser.evaluate(`!!document.querySelector('.stream-tool-result-reopen')`),
-          "default-off row must still offer the eye badge");
+        assert(await browser.evaluate(`!document.querySelector('.stream-tool-head .lucide-eye')`), "no trailing preview icon");
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await browser.evaluate(`document.querySelector('.stream-tool-head').click()`);
+          await waitFor(() => browser.evaluate(`document.querySelector('.stream-tool-result-preview-body')?.textContent === ${JSON.stringify(preview)}`), "row must show the command result");
+          await browser.evaluate(`document.querySelector('.stream-tool-result-preview-collapse').click()`);
+          await waitFor(() => browser.evaluate(`!document.querySelector('.stream-tool-result-preview') && document.querySelector('.stream-tool-head').getAttribute('aria-expanded') === 'false'`), "result collapse must restore the compact row");
+        }
         await browser.evaluate(`localStorage.setItem("timem-web-tool-preview-during-work-v1", "true"); window.dispatchEvent(new StorageEvent("storage", {key:"timem-web-tool-preview-during-work-v1"}));`);
-        console.log("PASS Chrome work preview setting: default off leaves the eye badge only, switch turns the preview back on");
+        console.log("PASS Chrome work preview setting: manual row disclosure and reopen with automatic previews off");
         const probes = {};
         for (const mode of ["following", "reading"]) {
           await setRound(finishedA, "");
@@ -1773,6 +2089,7 @@ async function main() {
         `far scrollbar scroll-up was pulled down: ${JSON.stringify({ beforeFar, afterFar })}`);
       console.log("PASS Chrome scrollbar-drag scroll-up detaches inside the near-bottom band");
     }
+    await verifyTurnSummaries(browser, host);
     console.log("PASS Chrome visual interaction: stable completed groups, selection protection, failure toggle, 390/768px overflow");
     console.log("PASS Chrome continuous stream: multi-round DOM stability, completed adjacency merge/reopen, terminal animation and interruption archive");
     console.log("PASS Chrome interim continuity: deduplicated deliveries, earlier thought/answers retained, reload and typography");

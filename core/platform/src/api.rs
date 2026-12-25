@@ -451,8 +451,7 @@ pub fn command_output(command: &mut Command) -> std::io::Result<Output> {
     output
 }
 
-/// Periodic, targeted reaper for dead descendants adopted by a Linux
-/// subreaper. It never waits on a registered managed child.
+/// Runtime-wide diagnostic transition, not a Session or Job event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrphanProcessEvent {
     pub pid: u32,
@@ -460,9 +459,8 @@ pub struct OrphanProcessEvent {
     pub state: &'static str,
 }
 
-/// One bounded internal adoption or terminal transition from the Runtime
-/// fallback process supervisor. These transitions support diagnostics and
-/// tests; model-facing RuntimeInfo uses only current fallback snapshots.
+/// Runtime-wide reaping observation. A child without a registered waiter
+/// may still belong to an active Job. Never use this as Session evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FallbackProcessSnapshot {
     pub pid: u32,
@@ -527,6 +525,7 @@ pub fn stale_process_scope_snapshots(session_id: &str) -> Vec<crate::StaleProces
     }
 }
 
+/// Drain bounded Runtime diagnostics, never as part of a Session request.
 pub fn take_orphan_process_events() -> Vec<OrphanProcessEvent> {
     #[cfg(unix)]
     return crate::shared::take_orphan_process_events()
@@ -541,6 +540,8 @@ pub fn take_orphan_process_events() -> Vec<OrphanProcessEvent> {
     Vec::new()
 }
 
+/// Periodic, targeted reaper for dead descendants adopted by a Linux
+/// subreaper. It never waits on a registered managed child.
 pub struct FallbackProcessReaper {
     #[cfg(unix)]
     inner: crate::shared::FallbackProcessReaper,

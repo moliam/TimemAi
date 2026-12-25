@@ -1,4 +1,6 @@
 export type ChatMessage = {
+  /** UI timestamp fallback, not Host activity. */
+  local_timestamp?: true;
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
@@ -25,6 +27,30 @@ export function clientId(prefix = "client") {
   clientIdSequence = (clientIdSequence + 1) >>> 0;
   return `${prefix}-${Date.now().toString(36)}-${random[0].toString(36)}${random[1].toString(36)}-${clientIdSequence.toString(36)}`;
 }
+
+/** User-facing part of the context window (Host-folded; internal slot ids never cross the wire). */
+export type ContextPart =
+  | "system_prompt"
+  | "tool_descriptions"
+  | "resident_guidance"
+  | "skill_descriptions"
+  | "mcp"
+  | "thinking"
+  | "interaction";
+
+export type ContextPartTokens = {
+  part: ContextPart;
+  /** Estimated tokens of this part inside the request's exact prompt. */
+  tokens: number;
+  /** Share of the exact prompt in thousandths (0..=1000), rounded per part. */
+  permille: number;
+};
+
+/** Display-only split of one request's exact `prompt_tokens`; the parts always sum to it. */
+export type ContextComposition = {
+  prompt_tokens: number;
+  parts: ContextPartTokens[];
+};
 
 export type UsageStats = {
   llm_calls?: number;
@@ -104,6 +130,7 @@ export type TurnProjection =
       stop_requested: boolean;
       input_admission: "open" | "closed";
       activity: TurnActivity;
+      reasoning?: { endpoint_id: string; effort: string; selection_revision: number };
     }
   | {
       state: "finished";
@@ -146,8 +173,26 @@ export type MessageQueueProjection = {
   dispatching_command_id?: string | null;
 };
 
+/** Host-computed whole-history model telemetry for Session Insights. */
+export type SessionModelTelemetryProjection = {
+  tokens_per_second?: number;
+  ttft_mean_seconds?: number;
+  ttft_std_dev_seconds?: number;
+  samples: number;
+  pulse: {
+    tokens_per_second: number[];
+    ttft_seconds: number[];
+    cache_hit_percent: number[];
+  };
+};
+
 export type Session = {
   session_id: string;
+  accepts_external_input?: boolean;
+  /** Host creation time; older Hosts may omit it. */
+  created_at_ms?: number;
+  /** Latest turn activity when the hello budget omits turns. Not view focus. */
+  omitted_turn_activity_at_ms?: number;
   display_name: string;
   group_id?: string | null;
   ordinal: number;
@@ -163,13 +208,18 @@ export type Session = {
   restored_context_prompt_tokens?: number | null;
   tools: ToolSummary[];
   mcp_server_ids: string[];
+  /** False while this Session still follows the MEM default MCP selection. */
+  mcp_selection_customized?: boolean;
   runtime_profile?: {
     model_endpoint_id?: string | null;
     /** Host-observed route for the current request; pending snapshots apply before the next model API request. */
     active_model_endpoint_id?: string | null;
     model_endpoint_ids?: string[];
+    reasoning_selection_revision?: number;
     /** Per-endpoint session reasoning selections keyed by endpoint id. */
     endpoint_reasoning_efforts?: Record<string, string>;
+    /** Per-endpoint "allow automatic adjustment" opt-outs; absent means on. */
+    endpoint_reasoning_auto_adjust?: Record<string, boolean>;
     /** Per-endpoint session input-token window overrides keyed by endpoint id. */
     endpoint_max_input_tokens?: Record<string, number>;
     reasoning_effort?: string | null;
@@ -185,6 +235,9 @@ export type Session = {
     bash_approval: string;
     work_instructions: string;
     include_reasoning_in_context: boolean;
+    /** True when the Agent pins its own choice; absent/false means it follows
+     * the system switch. */
+    include_reasoning_in_context_overridden?: boolean;
     api_key_configured: boolean;
   };
   /** Host projection of the resident instruction file picker. */
@@ -211,7 +264,7 @@ export type Session = {
   roles: WorkerRole[];
   messages: ChatMessage[];
   turns: WebTurn[];
-  /** True when the hello turns budget omitted this session's turns. */
+  /** Background restore or the Hello budget deferred the timeline to session_turns_load. */
   turns_omitted?: boolean;
   history_before_cursor?: string | null;
   history_has_more?: boolean;
@@ -231,6 +284,8 @@ export type Session = {
   /** Wall-clock ms of the latest explicit context clear. */
   context_cleared_at_ms?: number | null;
   telemetry_reset_at_ms?: number | null;
+  /** Host-computed whole-history model telemetry; absent on older Hosts. */
+  model_telemetry?: SessionModelTelemetryProjection | null;
 };
 
 /** Flattened host timer projection (Core TimerSpec + host scheduling state). */
@@ -273,6 +328,8 @@ export type MailboxMailInfo = {
   read: boolean;
   /** True once the read receipt reached the sender's spool. */
   receipt_sent?: boolean;
+  /** Other recipients of this thread (team/multi/reply mail); the reader is excluded. */
+  recipients?: string[];
 };
 
 /** One outgoing mail in the session's sent ledger. */
@@ -286,6 +343,8 @@ export type MailboxSentInfo = {
   resp_timeout_secs?: number;
   /** True once the terminal transition was surfaced to the sending AI. */
   notified?: boolean;
+  /** Every recipient of a team/multi/reply mail in send order; `to` is the first. */
+  recipients?: string[];
 };
 
 /** Host-authoritative mailbox snapshot for one session. */
@@ -310,6 +369,8 @@ export type McpServerConfig = {
   id: string;
   name: string;
   enabled: boolean;
+  /** MEM default: new and still-following Sessions enable this server. */
+  default_enabled?: boolean;
   transport: McpTransport;
   request_timeout_ms: number;
 };
@@ -389,8 +450,16 @@ export type WebTurn = {
   /** Host-folded begin-to-end file changes of this turn. Authoritative: the
    * event list is a trimmed transport window and must not be re-aggregated. */
   file_changes?: WebTurnFileChanges | null;
+  /** Published IDs and inline work diagrams in display order before history trimming. */
+  work_diagrams?: WebWorkDiagrams | null;
   final_answer?: string | null;
   completion?: TurnCompletion | null;
+};
+
+export type WebWorkDiagrams = {
+  items: ({ language: "mermaid" | "timem-svg"; source: string; artifact_id?: never }
+    | { artifact_id: string; language?: never; source?: never })[];
+  truncated: boolean;
 };
 
 export type WebTurnFileChange = {
@@ -421,6 +490,8 @@ export type WebTurnUserEntry = {
   timeline_seq?: number;
 };
 export type WebTurnEvent = {
+  /** UI timestamp fallback, not Host activity. */
+  local_timestamp?: true;
   event_id: string;
   source: "core_topic" | "worker_activity" | string;
   payload: Record<string, unknown>;
@@ -472,8 +543,12 @@ export type BashRepeatPresentation = {
 };
 
 export type Activity = {
+  artifactId?: string;
   id: string;
   sessionId: string;
+  /** For `user_supplement`: the full user entry (text, attachments, roles)
+   * so the work stream renders the same header/body as the user frame. */
+  userEntry?: WebTurnUserEntry;
   tone: "thinking" | "action" | "notice" | "warning" | "error";
   title: string;
   detail?: string;
@@ -489,6 +564,11 @@ export type Activity = {
   run_bash_edit?: import("./tool_presentation").RunBashEditPresentation;
   edits?: import("./tool_presentation").FileEditsPresentation;
   timer?: import("./tool_presentation").TimerPresentation;
+  memo?: import("./tool_presentation").MemoPresentation;
+  /** Built-in system-tool banner identity (timer, memo, mail, memory, compression). */
+  banner?: import("./tool_presentation").BuiltInToolBanner;
+  /** Redacted structured input for built-in tool banners (parameter disclosure). */
+  tool_input?: Record<string, unknown>;
   mailbox?: import("./tool_presentation").MailboxPresentation;
   elapsed_ms?: number;
   /** Bytes of the tool's own result output injected into the next prompt (runtime metadata excluded). */
@@ -512,13 +592,18 @@ export type Activity = {
     | "context_compress"
     | "toolgen"
     | "free_talk"
+    | "published_diagram"
+    | "external_reply_notice"
     | "user_supplement"
     | "memo_notice"
     | "work_file_notice"
     | "reasoning_notice"
     | "model_service_issue";
+  externalReply?: { channel: "feishu" | "http"; phase: "progress" | "final" };
   toolgen_phase?: string;
-  compact_phase?: "requested" | "completed";
+  compact_phase?: "requested" | "completed" | "provider_fallback";
+  /** Why the provider-native strategy was skipped (phase provider_fallback). */
+  fallback_reason?: string;
   estimated_prompt_tokens?: number;
   before_tokens?: number;
   after_tokens?: number;
@@ -550,6 +635,10 @@ export type ModelEndpoint = {
   max_llm_output_tokens: number;
   stream: boolean;
   function_calling: boolean;
+  /** User preference; only meaningful once native_compaction_observation.supported. */
+  native_compaction?: boolean;
+  /** Host-filtered to the endpoint's current identity; absent when unknown. */
+  native_compaction_observation?: { identity: string; supported: boolean; reason: string } | null;
   api_key_configured: boolean;
   http_headers: Record<string, string>;
   request_fields: Record<string, unknown>;
@@ -681,6 +770,11 @@ export type Snapshot = {
   server: {
     version: string;
     protocol_version: number;
+    supports_skill_count?: boolean;
+    supports_session_system_prompt?: boolean;
+    supports_default_skills?: boolean;
+    supports_session_create_endpoint?: boolean;
+    supports_external_access?: boolean;
     port: number;
     bind_host: string;
     public_access: boolean;
@@ -722,9 +816,68 @@ export type Snapshot = {
   sessions: Session[];
   role_library: WorkerRoleLibrary;
   session_groups: SessionGroup[];
+  // Open and archived Agent questions awaiting the user's pick (optional: older Hosts omit it).
+  choices?: Choice[];
 };
 
+export type ChoiceState = "pending" | "answered" | "timed_out" | "cancelled";
+export type Choice = {
+  id: string;
+  session_id: string;
+  turn_id: string;
+  question: string;
+  options: string[];
+  deadline_ms: number | null;
+  state: ChoiceState;
+  // Where the card renders: inside the work area (before the final answer) or
+  // after it. Older Hosts omit it; the default is "working".
+  placement?: "working" | "final";
+  // Host projection of the answer once terminal; absent while pending.
+  answer?: { option_index?: number; custom_text?: string };
+};
+
+export type SkillAction =
+  | { op: "enabled_count" }
+  | { op: "scan" }
+  | { op: "content"; id: string }
+  | { op: "add_directory" | "remove_directory"; path: string }
+  | { op: "toggle"; id: string; enabled: boolean }
+  | { op: "forget"; name: string }
+  | { op: "targets"; offset: number }
+  | { op: "share"; target_session_id: string }
+  | { op: "share_group" };
+
+export type DefaultSkillAction =
+  | Extract<SkillAction, { op: "scan" | "content" | "toggle" | "forget" }>
+  | { op: "apply_all"; revision: string };
+
+export type SkillEntry = {
+  name: string; description: string; id: string; path: string; enabled: boolean;
+};
+export type SkillDirectory = {
+  path: string; scope: "project" | "user" | "custom" | "builtin"; entries: SkillEntry[];
+  skipped: number; limited: boolean; unavailable: boolean;
+};
+export type SkillCatalog = { follows_defaults?: boolean; default_revision?: string; directories: SkillDirectory[]; inactive: string[]; disabled: string[] };
+export type SkillResult =
+  | { kind: "applied_all"; report: { updated: number; unchanged: number; failed: number } }
+  | { kind: "enabled_count"; count: number }
+  | { kind: "catalog"; catalog: SkillCatalog }
+  | { kind: "content"; path: string; text: string }
+  | { kind: "targets"; offset: number; total: number;
+      targets: { session_id: string; display_name: string; question: string }[] }
+  | { kind: "shared"; target_session_id: string;
+      report: { directories_added: number; choices_added: number; kept: number; skipped: number } }
+  | { kind: "shared_group"; target_sessions: number;
+      report: { directories_added: number; choices_added: number; kept: number; skipped: number } }
+  | { kind: "changed" };
+
 export type WireEvent =
+  | { type: "session_system_prompt_result"; session_id: string; request_id: string; text: string }
+  | { type: "default_skill_result"; request_id: string; result: SkillResult }
+  | { type: "default_skills_changed"; sessions_changed?: boolean; template_changed?: boolean }
+  | { type: "skill_result"; session_id: string; request_id: string; result: SkillResult }
+  | { type: "skills_changed"; session_id: string }
   | {
       type: "hello";
       snapshot: Snapshot;
@@ -740,6 +893,7 @@ export type WireEvent =
     }
   | { type: "session_created"; session: Session }
   | { type: "session_updated"; session: Session }
+  | { type: "session_external_input_changed"; session_id: string; accepts_external_input: boolean }
   | { type: "session_renamed"; session_id: string; display_name: string }
   | {
       type: "session_memo_updated";
@@ -765,6 +919,11 @@ export type WireEvent =
       type: "session_usage_reset";
       session_id: string;
       reset_at_ms: number;
+    }
+  | {
+      type: "session_model_telemetry_updated";
+      session_id: string;
+      telemetry: SessionModelTelemetryProjection;
     }
   | { type: "session_restart_cwd_resolved"; session: Session }
   | { type: "session_deleted"; session_id: string }
@@ -852,6 +1011,8 @@ export type WireEvent =
         text?: string;
         message_id?: string | null;
         completion?: TurnCompletion;
+        work_diagrams?: WebWorkDiagrams | null;
+        file_changes?: WebTurnFileChanges;
       };
     }
   | {
@@ -872,6 +1033,7 @@ export type WireEvent =
       turn: WebTurn;
     }
   | { type: "turn_updated"; session_id: string; turn: WebTurn }
+  | { type: "choice_updated"; choice: Choice }
   | {
       type: "message_queue_updated";
       session_id: string;
@@ -960,10 +1122,14 @@ export type WireEvent =
   | { type: "tool_repo_detail"; session_id: string; detail: ToolDetail }
   | {
       type: "mcp_updated";
+      mcp_selection_customized?: boolean;
       session_id?: string | null;
       servers: McpServerReport[];
       enabled_server_ids: string[];
     }
+  | { type: "mcp_group_share_result"; request_id: string; session_id: string; added: number }
+  /** MEM default flags changed. Session selections arrive in their own mcp_updated events. */
+  | { type: "mcp_defaults_changed"; servers: McpServerReport[] }
   | {
       type: "mcp_server_secrets_revealed";
       server_id: string;
@@ -987,11 +1153,16 @@ export type WireEvent =
     };
 
 export type ClientCommand =
+  | { type: "session_system_prompt_get"; session_id: string }
+  | { type: "session_system_prompt_update"; session_id: string; text: string; previous: string }
+  | { type: "default_skills"; action: DefaultSkillAction }
+  | { type: "skills"; session_id: string; action: SkillAction }
   | {
       type: "session_create";
       display_name?: string;
       workspace_dir?: string;
       group_id?: string | null;
+      model_endpoint_id?: string;
       env?: Record<string, string>;
     }
   | { type: "session_rename"; session_id: string; display_name: string }
@@ -1051,6 +1222,13 @@ export type ClientCommand =
       session_id: string;
       groups: WorkerRoleGroup[];
       ungrouped_role_ids: string[];
+    }
+  | {
+      type: "choice_confirm";
+      session_id: string;
+      choice_id: string;
+      option_index?: number;
+      custom_text?: string;
     }
   | {
       type: "turn_submit";
@@ -1139,6 +1317,13 @@ export type ClientCommand =
       key: string;
       value: string;
     }
+  | {
+      /** Per-Agent thinking-chain switch: `true`/`false` pins an explicit
+       * choice that survives a restore, `null` follows the system switch. */
+      type: "session_include_reasoning_in_context_update";
+      session_id: string;
+      enabled: boolean | null;
+    }
   | { type: "session_work_instruction_refresh"; session_id: string }
   | {
       type: "session_work_instruction_selection_update";
@@ -1156,6 +1341,12 @@ export type ClientCommand =
       session_id: string;
       endpoint_id: string;
       reasoning_effort: string;
+    }
+  | {
+      type: "session_endpoint_reasoning_auto_adjust_update";
+      session_id: string;
+      endpoint_id: string;
+      enabled: boolean;
     }
   | {
       type: "session_endpoint_max_input_tokens_update";
@@ -1178,6 +1369,7 @@ export type ClientCommand =
         max_llm_output_tokens: number;
         stream: boolean;
         function_calling: boolean;
+        native_compaction?: boolean;
         api_key?: string;
         http_headers: Record<string, string>;
         request_fields: Record<string, unknown>;
@@ -1252,6 +1444,8 @@ export type ClientCommand =
       enabled: boolean;
     }
   | { type: "mcp_server_reconnect"; session_id: string; server_id: string }
+  | { type: "mcp_server_default_toggle"; server_id: string; default_enabled: boolean }
+  | { type: "mcp_session_share_group"; session_id: string }
   | { type: "mcp_server_secrets_reveal"; server_id: string }
   | { type: "mem_switch"; path: string; stop_running: boolean }
   | {

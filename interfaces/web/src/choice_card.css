@@ -1,0 +1,32 @@
+/* Agent question card: one pick (or free text) per question, Host-published outcome. */
+.choice-card { display: grid; box-sizing: border-box; width: 100%; max-width: 22rem; gap: 6px; margin: 8px 0; padding: 8px 10px; font-size: 13px; overflow-wrap: anywhere; border: 1px solid var(--management-border); border-radius: 9px; background: var(--management-panel); color: var(--management-text); }
+.choice-card-heading { display: grid; gap: 2px; }
+.choice-card-heading .eyebrow { display: inline-flex; align-items: center; gap: 4px; color: var(--management-muted); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
+.choice-card-heading h2 { margin: 0; font-size: 14px; font-weight: 650; line-height: 1.45; white-space: pre-wrap; }
+.choice-card-pending { animation: choice-spin 1s linear infinite; }
+@keyframes choice-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .choice-card-pending { animation: none; } }
+.choice-options { display: grid; gap: 2px; min-width: 0; }
+.choice-option { display: flex; align-items: flex-start; gap: 7px; min-height: 32px; box-sizing: border-box; padding: 5px 7px; border: 1px solid transparent; border-radius: 6px; cursor: pointer; line-height: 1.45; }
+.choice-option:hover:has(input:not(:checked):not(:disabled)) { background: var(--management-panel-soft); }
+.choice-option:has(input:checked) { border-color: var(--management-accent-border); background: var(--management-accent-surface); }
+.choice-option:has(input:focus-visible) { outline: 2px solid var(--management-accent); outline-offset: -2px; }
+.choice-option:has(input:disabled) { cursor: default; opacity: .7; }
+.choice-option input { margin: 3px 0 0; width: 13px; height: 13px; flex: none; accent-color: var(--management-accent); }
+.choice-custom { box-sizing: border-box; width: 100%; min-width: 0; min-height: 32px; padding: 5px 7px; border: 1px solid var(--management-border); border-radius: 6px; background: var(--management-card); color: var(--management-text); font: inherit; }
+.choice-custom:disabled { opacity: .7; }
+.choice-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
+.choice-actions .primary { min-height: 32px; padding: 4px 10px; border: 1px solid var(--management-accent-border); border-radius: 7px; background: var(--management-accent-surface); color: var(--management-text); font: inherit; font-weight: 600; cursor: pointer; }
+.choice-actions .primary:hover:not(:disabled) { background: var(--management-accent-surface-hover); border-color: var(--management-accent); }
+.choice-actions .primary:disabled { opacity: .55; cursor: default; }
+.choice-card-status { color: var(--management-muted); font-size: 12px; }
+.choice-card-result { margin: 0; padding: 4px 7px; border-radius: 6px; background: var(--management-panel-soft); color: var(--management-muted); font-size: 13px; }
+.choice-card-result.answered { color: var(--management-text); }
+.choice-card-result.timed_out, .choice-card-result.cancelled { font-style: italic; }
+
+/* Endpoint writes share the compact visual treatment, not the Choice protocol. */
+.endpoint-write-decision pre { min-width: 0; max-height: min(180px, 34vh); overflow: auto; margin: 0; padding: 5px 7px; border-radius: 6px; background: var(--management-panel-soft); color: inherit; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.45 ui-monospace, monospace; }
+.endpoint-write-decision .secondary { min-height: 32px; padding: 4px 10px; border: 1px solid var(--management-border); border-radius: 7px; background: transparent; color: var(--management-text); font: inherit; cursor: pointer; }
+.endpoint-write-decision .secondary:hover:not(:disabled) { background: var(--management-panel-soft); }
+.endpoint-write-decision .secondary:disabled { opacity: .55; cursor: default; }
+.endpoint-write-decision button:focus-visible { outline: 2px solid var(--management-accent); outline-offset: 1px; }

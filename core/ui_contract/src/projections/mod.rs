@@ -171,7 +171,17 @@ pub enum TurnProjectionOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnReasoning {
+    pub endpoint_id: String,
+    pub effort: String,
+    /// Current manual selection generation, not a persisted preference.
+    pub selection_revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActiveTurnProjection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<TurnReasoning>,
     pub token: TurnToken,
     pub stop_requested: bool,
     pub input_admission: TurnInputAdmission,

@@ -4,6 +4,51 @@ $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $root 'install.ps1') -SkipPathUpdate
 . (Join-Path $root 'install-online.ps1') -SkipPathUpdate
 
+# Use command doubles for version probes and install actions. Exercise the
+# native launcher path without downloading toolchains or changing defaults.
+& {
+    $script:VsDevCmdPath = $null
+    $script:ProbeCalls = @()
+    function Get-CommandPath([string]$Name) { 'Test-' + $Name }
+    function Test-cargo.exe { $script:LASTEXITCODE = 0; 'cargo 1.89.0' }
+    function Test-rustc.exe { $script:LASTEXITCODE = 0; "host: $RustHost"; "release: $compiler" }
+    function Test-rustup.exe {
+        $script:LASTEXITCODE = 0
+        $call = $args -join ' '
+        switch ($call) {
+            'toolchain list' { 'stable-x86_64-pc-windows-gnu'; $available; return }
+            "run $candidate cargo --version" { 'cargo 1.100.1'; return }
+            "run $candidate rustc -vV" { "host: $RustHost"; 'release: 1.100.1'; return }
+            default { $script:ProbeCalls += $call }
+        }
+    }
+    $previousSkip = $env:TIMEM_SHELL_SKIP_RUST_INSTALL
+    try {
+        $env:TIMEM_SHELL_SKIP_RUST_INSTALL = '1'
+        $compiler = '1.89.0'
+        Initialize-RustToolchain
+        if ($script:CargoPath -ne 'Test-cargo.exe' -or $script:CargoPrefix.Count) { throw 'compatible default not used' }
+        $compiler = '1.83.0'
+        $candidate = "1.100.1-$RustHost"
+        $available = "$candidate (installed)"
+        Initialize-RustToolchain
+        Invoke-Cargo @('fetch', '--locked', '--target', $RustHost)
+        Invoke-Cargo @('build', '--locked', '--release', '--bin', 'timem')
+        $expected = "run $candidate cargo fetch --locked --target $RustHost;run $candidate cargo build --locked --release --bin timem"
+        if (($script:ProbeCalls -join ';') -ne $expected) { throw 'unexpected Rust launcher or Cargo arguments' }
+        $available = ''
+        try { Initialize-RustToolchain; throw 'skip was ignored' } catch {
+            if ($_.Exception.Message -notlike '*automatic installation is disabled*') { throw }
+        }
+        $env:TIMEM_SHELL_SKIP_RUST_INSTALL = '0'
+        $candidate = "$MinRustVersion-$RustHost"
+        Initialize-RustToolchain
+        if ($script:ProbeCalls.Count -ne 3 -or $script:ProbeCalls[-1] -ne "toolchain install $candidate --profile minimal --no-self-update") {
+            throw 'missing or unexpected Rust installation'
+        }
+    } finally { $env:TIMEM_SHELL_SKIP_RUST_INSTALL = $previousSkip }
+}
+
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('timem-install-test-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp | Out-Null
 try {
@@ -38,7 +83,7 @@ try {
     $installText = [IO.File]::ReadAllText((Join-Path $root 'install.ps1'))
     $uninstallText = [IO.File]::ReadAllText((Join-Path $root 'uninstall.ps1'))
     foreach ($required in @(
-        "Invoke-Cargo @('fetch', '--locked')",
+        "Invoke-Cargo @('fetch', '--locked', '--target', `$RustHost)",
         "Invoke-Cargo @('build', '--locked', '--release', '--bin', 'timem')",
         "target\release\timem.exe",
         'Install-CommandArtifacts $timem $InstallDir',

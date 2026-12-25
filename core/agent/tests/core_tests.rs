@@ -873,6 +873,7 @@ fn mcp_action_runs_through_protocol_registry_and_executor() {
         id: "demo".to_string(),
         name: "Demo MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "/bin/sh".to_string(),
             args: vec![
@@ -954,6 +955,7 @@ fn native_mode_lists_builtin_names_in_static_and_mcp_descriptions_in_api_field()
         id: "demo".to_string(),
         name: "Demo MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "unused".to_string(),
             args: Vec::new(),
@@ -1111,6 +1113,7 @@ fn mcp_server_error_becomes_action_evidence_instead_of_protocol_repair() {
         id: "failing".to_string(),
         name: "Failing MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "/bin/sh".to_string(),
             args: vec![
@@ -1161,6 +1164,7 @@ fn unresponsive_mcp_tool_times_out_as_action_evidence_and_agent_continues() {
         id: "unresponsive".to_string(),
         name: "Unresponsive MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "/bin/sh".to_string(),
             args: vec![
@@ -3486,8 +3490,14 @@ fn prompt_delta_ids_are_simple_global_sequence_and_not_reused_after_compression(
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
-    assert_eq!(field_values(&prompt, "delta_id"), vec!["pd_2", "pd_3"]);
+    assert_eq!(
+        field_values(&prompt, "delta_id"),
+        vec!["pd_2", "pd_3", "resident_runtime"]
+    );
     assert!(!prompt.contains("delta_id: pd_1"));
+    assert!(prompt.find("drop first delta").unwrap() < prompt.find("resident_runtime").unwrap());
+    let snapshot = serde_json::to_string(&core.export_dynamic_context()).unwrap();
+    assert!(!snapshot.contains("context compressed successfully."));
 }
 
 #[test]
@@ -9237,6 +9247,45 @@ fn runtime_system_context_is_part_of_the_api_system_block_and_survives_fork() {
 }
 
 #[test]
+fn user_system_prompt_is_literal_session_scoped_and_clearable() {
+    let mut core = test_core(
+        "Original system text",
+        profile("qwen-plus"),
+        tmp_dir("custom_system"),
+    );
+    let peer = test_core(
+        "Original system text",
+        profile("qwen-plus"),
+        tmp_dir("custom_system_peer"),
+    );
+    let text = "用中文回答。{{CURRENT_PROTOCOL_LANG}}\nKeep this literal.";
+    assert!(core.set_user_system_prompt(text.into()).unwrap());
+    for protocol in [ResponseProtocolKind::Json, ResponseProtocolKind::Xml] {
+        core.set_response_protocol(protocol);
+        let prompt = core.build_next_prompt();
+        let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompt);
+        assert!(system.contains("Original system text"));
+        assert!(system.ends_with(&format!("## User-defined system prompt\n\n{text}")));
+        assert!(!dynamic.contains(text));
+    }
+    assert!(!peer.render_prompt().contains(text));
+    for forbidden in ["</Timem System Prompt>", "[END SYSTEM PROMPT]", "a\0b"] {
+        assert_eq!(
+            core.set_user_system_prompt(forbidden.into()),
+            Err("user_system_prompt_invalid")
+        );
+    }
+    assert_eq!(
+        core.set_user_system_prompt("界".repeat(2731)),
+        Err("user_system_prompt_too_large")
+    );
+    assert!(core.render_prompt().contains(text));
+    assert!(core.set_user_system_prompt(" \n ".into()).unwrap());
+    assert!(!core.render_prompt().contains("User-defined system prompt"));
+    assert!(!core.set_user_system_prompt(String::new()).unwrap());
+}
+
+#[test]
 fn interface_response_format_survives_static_prompt_refresh_and_context_fork() {
     let template = include_str!("../../../resources/system_prompt/system_prompt.md");
     let mut core = AgentCore::new_with_interface_preferences(
@@ -11273,8 +11322,13 @@ fn performance_guard_large_context_prompt_render_is_bounded() {
         profile("qwen-plus"),
         tmp_dir("perf_large_prompt_render"),
     );
+    // The history must stay below the compaction threshold so that every
+    // Turn ends in `Final`: this guard measures render time of a large prompt,
+    // not compaction. Each Turn now also carries the runtime's turn-boundary
+    // note (~50 bytes), so the Turn count leaves headroom under the threshold
+    // while the rendered prompt still exceeds 1 MB across 30 renders.
     let repeated_context = "local evidence ".repeat(120);
-    for idx in 0..160 {
+    for idx in 0..150 {
         let _ = core.begin_turn(&format!("user turn {idx}: {repeated_context}"), None);
         let step = core.apply_model_response(LlmResponse {
             tool_calls: Vec::new(),
@@ -11285,7 +11339,10 @@ fn performance_guard_large_context_prompt_render_is_bounded() {
             usage: usage(),
             truncated: false,
         });
-        assert!(matches!(step, CoreStep::Final(_)));
+        assert!(
+            matches!(step, CoreStep::Final(_)),
+            "turn {idx} must not trigger compaction"
+        );
     }
 
     let started = Instant::now();
@@ -11831,6 +11888,7 @@ fn native_mcp_summaries_stop_repeating_until_the_tool_set_changes() {
         id: "demo".to_string(),
         name: "Demo MCP".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "unused".to_string(),
             args: Vec::new(),

@@ -1,0 +1,549 @@
+// External-access acceptance: the Agent menu opens a settings panel (no prompt is
+// sent), the panel reads GET /api/external-access/:id, edits a draft, and PUTs the
+// whole settings with the previous values and mem_epoch. Runs against the built
+// dist through an in-process scripted host (never the development instance).
+import { createStartupDiagnostics } from "./browser-startup.mjs";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+const dist = resolve(process.env.TIMEM_WEB_DIST || join(root, "dist"));
+const chromeCandidates = [
+  process.env.CHROME_BIN,
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+].filter(Boolean);
+const chrome = chromeCandidates.find((candidate) => existsSync(candidate));
+if (!chrome) throw new Error(`Chrome/Chromium not found; checked: ${chromeCandidates.join(", ")}`);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const assert = (condition, message) => { if (!condition) throw new Error(message); };
+async function waitFor(check, message, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  let last;
+  while (Date.now() < deadline) {
+    try { last = await check(); if (last) return last; } catch (error) { last = error.message; }
+    await sleep(100);
+  }
+  throw new Error(`timed out: ${message} (last ${JSON.stringify(last)})`);
+}
+
+const SESSION = "session-1";
+const SESSION_2 = "session-2";
+const worker = { worker_id: "worker-1", context_id: "context-1", display_name: "Primary", ordinal: 0, state: "ready", parent_worker_id: null };
+const worker2 = { ...worker, worker_id: "worker-2", context_id: "context-2" };
+
+function session(sessionId, name, sessionWorker) {
+  return {
+    session_id: sessionId, display_name: name, ordinal: 0, group_id: null, state: "ready", current_dir: "/work", max_llm_input_tokens: 100000,
+    tools: [], mcp_server_ids: [], timers: [], contexts: [{ context_id: sessionWorker.context_id, current_dir: "/work", worker_ids: [sessionWorker.worker_id] }], workers: [sessionWorker], active_context_id: sessionWorker.context_id, primary_worker_id: sessionWorker.worker_id,
+    attachments: [], roles: [], messages: [], turns: [], history_before_cursor: null, history_has_more: false, active_turn_id: null, cancelling_turn_id: null, pending_turn_id: null,
+    message_queue: { revision: 1, items: [], auto_send_enabled: true, continuation: { state: "idle" }, dispatching_command_id: null },
+  };
+}
+function makeSnapshot(supportsExternalAccess) {
+  return {
+    server: {
+      version: "ui-acceptance", protocol_version: 1, supports_external_access: supportsExternalAccess, port: 0, bind_host: "127.0.0.1", public_access: false, debug_mode: false, performance_trace: false,
+      mem: { space: "ui-test", data_dir: "/tmp", space_dir: "/tmp/timem-ui-test", memory_dir: "/tmp/timem-ui-test/memory", temporary_retention_days: 5, temporary_capacity_bytes: null, conversation_capacity_bytes: null, mailbox_capacity_bytes: null, claude_codex_tool_discovery: false, model_tool_result_bytes: 16384, context_compress_threshold_percent: 90, restore_prompt_context_on_startup: false },
+      runtime_options: [], session_env_defaults: {}, workspace_dirs: ["/work"], mcp_servers: [],
+      model_endpoints: [{ id: "endpoint-1", name: "Acceptance endpoint", model: "test-model", api_protocol: "openai-compatible", response_protocol: "xml", base_url: "http://127.0.0.1/model", max_llm_input_tokens: 100000, max_llm_output_tokens: 4096, stream: true, api_key_configured: true, http_headers: {} }],
+    },
+    sessions: [session(SESSION, "External access", worker), {
+      ...session(SESSION_2, "Other Agent", worker2), accepts_external_input: supportsExternalAccess,
+    }],
+    role_library: { roles: [], groups: [] }, session_groups: [],
+  };
+}
+
+// Host-side settings per session; the PUT applies them like the real Host.
+const profiles = [
+  { name: "team-a", app_id: "cli_aaaa", user_name: "Alice", ready: true },
+  { name: "team-b", app_id: "cli_shared", user_name: "Bob", ready: true },
+  { name: "team-e", app_id: "cli_shared", user_name: "Eve", ready: true },
+  { name: "team-c", app_id: "cli_cccc", ready: false },
+];
+function projectionFor(settings, state, extra = {}) {
+  // team-a always listens once selected; team-b only after the Host managed to start it.
+  const running = settings.feishu_profile === "team-a" || (settings.feishu_profile === "team-b" && state.teamBStarts === true);
+  return { api_available: false, ...settings, feishu_running: running, profiles, mem_epoch: 7,
+    ...(settings.general_enabled === true ? { api_path: "/api/agent/v1", agent_id: SESSION, auth_mode: state.authMode ?? "loopback", scoped: true } : {}), ...extra };
+}
+
+function encodeFrame(event) {
+  const payload = Buffer.from(JSON.stringify(event));
+  if (payload.length < 126) return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  const header = Buffer.alloc(4);
+  header[0] = 0x81; header[1] = 126; header.writeUInt16BE(payload.length, 2);
+  return Buffer.concat([header, payload]);
+}
+function makePeer(socket, onJson) {
+  let buffer = Buffer.alloc(0);
+  socket.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 2) {
+      const opcode = buffer[0] & 0x0f;
+      let length = buffer[1] & 0x7f;
+      let offset = 2;
+      if (length === 126) { if (buffer.length < 4) return; length = buffer.readUInt16BE(2); offset = 4; }
+      else if (length === 127) { if (buffer.length < 10) return; length = Number(buffer.readBigUInt64BE(2)); offset = 10; }
+      const masked = Boolean(buffer[1] & 0x80);
+      const mask = masked ? buffer.subarray(offset, offset + 4) : null;
+      if (masked) offset += 4;
+      if (buffer.length < offset + length) return;
+      const payload = Buffer.from(buffer.subarray(offset, offset + length));
+      buffer = buffer.subarray(offset + length);
+      if (mask) for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
+      if (opcode === 0x8) { socket.end(); return; }
+      if (opcode === 0x1) { try { onJson(JSON.parse(payload.toString("utf8"))); } catch {} }
+    }
+  });
+  return { send: (event) => socket.write(encodeFrame(event)) };
+}
+
+async function readBody(request) {
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function startHost({ supportsExternalAccess = true, settings = { general_enabled: null, feishu_profile: null } } = {}) {
+  const commands = [];
+  const peers = new Set();
+  let eventSeq = 0;
+  const state = { settings, puts: [], gets: 0, nextConflict: false, memEpoch: 7, teamBStarts: false, probes: [], probeOutcomes: [] };
+  const mime = {
+    ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2",
+    ".ttf": "font/ttf", ".svg": "image/svg+xml",
+  };
+  const json = (response, status, body) => { response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" }); response.end(JSON.stringify(body)); };
+  const external = /^\/api\/external-access\/([^/]+)$/;
+  const probeRoute = /^\/api\/external-access\/([^/]+)\/feishu\/probe$/;
+  const server = createServer(async (request, response) => {
+    try {
+      const pathname = new URL(request.url, "http://localhost").pathname;
+      const probeMatch = probeRoute.exec(pathname);
+      if (probeMatch && probeMatch[1] === SESSION && request.method === "POST") {
+        const body = JSON.parse(await readBody(request));
+        state.probes.push(body.app_id);
+        const outcome = state.probeOutcomes.pop() ?? { status: "ready", profile: { name: "team-a", app_id: body.app_id, ready: true } };
+        if (outcome.status === "ready" && !profiles.some((profile) => profile.app_id === body.app_id)) {
+          // A brand-new bot: the Host would have it after the user adds it locally; emulate by adding.
+          profiles.push({ name: outcome.profile.name, app_id: body.app_id, user_name: "New", ready: true });
+        }
+        return json(response, outcome.http ?? 200, outcome.http ? { error: outcome.reason } : outcome);
+      }
+      const match = external.exec(pathname);
+      if (match && match[1] === SESSION) {
+        if (request.method === "GET") { state.gets += 1; return json(response, 200, projectionFor(state.settings, state)); }
+        if (request.method === "POST" && state.authMode === "webui_token") return json(response, 200, { token: "mock_copy_token", advertised_origin: "https://agent.example.test" });
+        if (request.method === "PUT") {
+          const body = JSON.parse(await readBody(request));
+          state.puts.push(body);
+          if (state.nextConflict) {
+            state.nextConflict = false;
+            state.settings = { general_enabled: false, feishu_profile: null };
+            return json(response, 409, { error: "external_access_stale" });
+          }
+          if (body.mem_epoch !== state.memEpoch) return json(response, 409, { error: "mem_epoch_mismatch" });
+          state.settings = { general_enabled: body.general_enabled, feishu_profile: body.feishu_profile };
+          return json(response, 200, projectionFor(state.settings, state));
+        }
+      }
+      if (match) return json(response, 404, { error: "session_not_found" });
+      const file = resolve(dist, pathname === "/" ? "index.html" : pathname.slice(1));
+      assert(file.startsWith(dist + "/"), "unsafe asset path");
+      const body = await readFile(file);
+      response.writeHead(200, { "content-type": mime[extname(file)] ?? "application/octet-stream" });
+      response.end(body);
+    } catch { response.writeHead(404); response.end("not found"); }
+  });
+  server.on("upgrade", (request, socket) => {
+    const accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const peer = makePeer(socket, (command) => commands.push(command));
+    peers.add(peer);
+    socket.on("error", () => peers.delete(peer));
+    socket.on("close", () => peers.delete(peer));
+    peer.send({ type: "hello", snapshot: makeSnapshot(supportsExternalAccess), event_cursor: 0, event_replay_floor: 0 });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}/`, commands, state,
+    externalInput(id, enabled) {
+      const event = { type: "session_external_input_changed", session_id: id, accepts_external_input: enabled };
+      const frame = { type: "semantic_event", event_seq: ++eventSeq, event };
+      for (const peer of peers) peer.send(frame);
+    },
+    working(id, on) {
+      const base = makeSnapshot(true).sessions.find((item) => item.session_id === id);
+      const event = { type: "session_updated", session: { ...base, state: on ? "working" : "ready" } };
+      const frame = { type: "semantic_event", event_seq: ++eventSeq, event };
+      for (const peer of peers) peer.send(frame);
+    },
+    close() { return new Promise((resolve) => server.close(resolve)); },
+  };
+}
+
+async function readDevToolsPort(profile) {
+  try {
+    const [portLine] = (await readFile(join(profile, "DevToolsActivePort"), "utf8")).trim().split("\n");
+    const port = Number(portLine);
+    return Number.isInteger(port) && port > 0 ? port : null;
+  } catch { return null; }
+}
+async function startBrowser(url) {
+  const profile = await mkdtemp(join(tmpdir(), "timem-external-access-"));
+  const child = spawn(chrome, [
+    "--remote-debugging-port=0", `--user-data-dir=${profile}`,
+    "--headless=new", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--no-sandbox", "--disable-dev-shm-usage",
+    "--lang=zh-CN", "--accept-lang=zh-CN",
+    "--no-first-run", "--no-default-browser-check",
+    "--disable-background-networking", "--disable-component-update", "--disable-sync",
+    "--window-size=1280,900", "about:blank",
+  ], { stdio: ["ignore", "ignore", "pipe"] });
+  const startup = createStartupDiagnostics(child, chrome);
+  try {
+    let port = null;
+    await waitFor(async () => {
+      if (startup.stopped()) return false;
+      port = await readDevToolsPort(profile);
+      startup.port(port);
+      if (port === null) return false;
+      return startup.probe(`http://127.0.0.1:${port}/json/version`);
+    }, () => startup.failure(), 30000);
+    const target = await (await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`, { method: "PUT" })).json();
+    const socket = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      socket.addEventListener("open", resolve, { once: true });
+      socket.addEventListener("error", reject, { once: true });
+    });
+    let sequence = 0;
+    const requests = new Map();
+    socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(String(data));
+      if (!message.id || !requests.has(message.id)) return;
+      const { resolve, reject } = requests.get(message.id);
+      requests.delete(message.id);
+      if (message.error) reject(new Error(message.error.message));
+      else resolve(message.result);
+    });
+    const call = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++sequence;
+      requests.set(id, { resolve, reject });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+    await call("Runtime.enable"); await call("Page.enable");
+    const evaluate = async (expression) => {
+      const result = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
+      return result.result.value;
+    };
+    return {
+      call, evaluate,
+      async close() { socket.close(); if (child.exitCode === null) child.kill("SIGKILL"); await rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); },
+    };
+  } catch (error) {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await rm(profile, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+const rowFor = (name) => `Array.from(document.querySelectorAll('[data-session-id] .session-name')).find((el) => el.textContent === ${JSON.stringify(name)})?.closest('[data-session-id]')`;
+const panelState = `(() => {
+  const dialog = document.querySelector('dialog.external-access');
+  if (!dialog) return null;
+  const rect = dialog.getBoundingClientRect();
+  return {
+    open: dialog.open, text: dialog.textContent,
+    tab: dialog.querySelector('[role="tab"][aria-selected="true"]')?.textContent ?? null,
+    tabs: [...dialog.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent),
+    general: [...dialog.querySelectorAll('input[name="external-access-general"]')].map((input) => ({ value: input.value, checked: input.checked, disabled: input.disabled })),
+    feishu: [...dialog.querySelectorAll('input[name="external-access-feishu"]')].map((input) => ({ value: input.value, checked: input.checked, disabled: input.disabled })),
+    appId: dialog.querySelector('.external-access-appid input')?.value ?? null,
+    appIdResult: dialog.querySelector('.external-access-appid [role="status"]')?.textContent ?? null,
+    candidates: [...dialog.querySelectorAll('.external-access-option.candidate .external-access-profile-name')].map((node) => node.textContent),
+    showsUserName: /Alice|Bob/.test(dialog.querySelector('.external-access-panel')?.textContent ?? ''),
+    save: (() => { const button = dialog.querySelector('.external-access-actions .primary'); return button ? { text: button.textContent, disabled: button.disabled } : null; })(),
+    alert: dialog.querySelector('[role="alert"]')?.textContent ?? null,
+    notice: dialog.querySelector('.external-access-notice')?.textContent ?? null,
+    confirm: dialog.querySelector('.external-access-confirm')?.textContent ?? null,
+    status: [...dialog.querySelectorAll('.external-access-status')].map((node) => node.textContent),
+    discovered: dialog.querySelector('.external-access-panel > fieldset > .external-access-hint')?.textContent ?? null,
+    askButton: (() => { const button = dialog.querySelector('.external-access-ask-button'); return button ? { text: button.textContent, disabled: button.disabled } : null; })(),
+    probeButton: (() => { const button = dialog.querySelector('.external-access-probe'); return button ? { text: button.textContent, disabled: button.disabled } : null; })(),
+    visible: rect.width > 0 && rect.height > 0, left: Math.round(rect.left), right: Math.round(rect.right),
+    overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+  };
+})()`;
+const menuState = `(() => { const menu = document.querySelector('.session-actions-menu'); return menu ? [...menu.querySelectorAll('button')].map((button) => button.textContent.trim()) : null; })()`;
+
+async function openPanel(browser, host) {
+  await browser.evaluate(`(${rowFor("External access")}).querySelector('.session-more-button').click()`);
+  await waitFor(async () => (await browser.evaluate(menuState))?.includes("接受外部请求"), "menu shows 接受外部请求");
+  const before = host.commands.length;
+  await browser.evaluate(`(${rowFor("External access")}).querySelector('.session-external-access-action').click()`);
+  await waitFor(async () => { const state = await browser.evaluate(panelState); return state?.open && state.general.length === 3 && state; }, "panel opened with the general tab loaded");
+  return before;
+}
+const promptCommands = (host, from) => host.commands.slice(from).filter((command) => ["turn", "prompt", "submit", "send_text", "user_input"].includes(command.type) || (typeof command.text === "string" && command.text));
+
+async function main() {
+  // 1. Without the capability flag the menu keeps its other items and offers no entry.
+  {
+    const host = await startHost({ supportsExternalAccess: false });
+    const browser = await startBrowser(host.url);
+    try {
+      await waitFor(() => browser.evaluate(`!!(${rowFor("External access")})`), "session list rendered");
+      await browser.evaluate(`(${rowFor("External access")}).querySelector('.session-more-button').click()`);
+      const menu = await waitFor(() => browser.evaluate(menuState), "menu opened");
+      assert(!menu.includes("接受外部请求") && !menu.some((label) => label.includes("飞书")), `no external-access or Feishu entry without the flag: ${JSON.stringify(menu)}`);
+    } finally { await browser.close(); await host.close(); }
+  }
+
+  const host = await startHost();
+  const browser = await startBrowser(host.url);
+  try {
+    await waitFor(() => browser.evaluate(`!!(${rowFor("External access")})`), "session list rendered");
+    const externalRow = rowFor("Other Agent");
+    const globe = `(${externalRow}).querySelector('.lucide-globe-check')`;
+    const tint = `getComputedStyle((${externalRow}), '::before').backgroundColor`;
+    const hint = "可接受外部输入请求";
+    const point = await browser.evaluate(`(() => {
+      const rect = (${globe}).getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`);
+    assert(await browser.evaluate(`(${externalRow}).querySelector('button.session').getAttribute('aria-description').includes('${hint}')`), "accessible external-input hint");
+    // The mark alone identifies the row: no tinted ::before layer, ever.
+    const enabledTint = await browser.evaluate(tint);
+    assert(/rgba\(0, 0, 0, 0\)|transparent/.test(enabledTint), `external row has no background tint: ${enabledTint}`);
+    await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    await waitFor(() => browser.evaluate(`document.querySelector('.global-title-tip')?.innerText === '${hint}'`), "globe hover explains external input");
+    await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 600, y: 400 });
+    host.externalInput(SESSION_2, false);
+    await waitFor(() => browser.evaluate(`!(${globe})`), "remote disable clears globe");
+    assert(enabledTint === await browser.evaluate(tint), "disabling external input leaves the row surface untouched");
+
+    // A working external-input Agent keeps its globe and breathes colour; an
+    // ordinary working Agent shows the amber dot and never this animation.
+    host.externalInput(SESSION_2, true);
+    await waitFor(() => browser.evaluate(`!!(${globe})`), "re-enabled shows globe again");
+    const animation = (row) => `getComputedStyle((${row}).querySelector('.session-external-icon')).animationName`;
+    assert(await browser.evaluate(animation(externalRow)) === "none", "idle external mark is static");
+    host.working(SESSION_2, true);
+    await waitFor(() => browser.evaluate(`${animation(externalRow)} === 'external-mark-breathe'`), "working external mark breathes");
+    assert(await browser.evaluate(`!!(${globe})`), "working external Agent keeps its globe, not the amber dot");
+    host.working(SESSION_2, false);
+    await waitFor(() => browser.evaluate(`${animation(externalRow)} === 'none'`), "idle again stops breathing");
+    host.working(SESSION, true);
+    const ordinaryRow = rowFor("External access");
+    await waitFor(() => browser.evaluate(`!!(${ordinaryRow}).querySelector('.session-working-icon')`), "ordinary working Agent shows the amber dot");
+    assert(await browser.evaluate(`getComputedStyle((${ordinaryRow}).querySelector('.session-working-icon')).animationName`) !== "external-mark-breathe", "ordinary working mark uses its own animation");
+    host.working(SESSION, false);
+    // Restore the projection the later steps assume: still disabled by the Host.
+    host.externalInput(SESSION_2, false);
+    await waitFor(() => browser.evaluate(`!(${globe})`), "projection restored to disabled for the remaining steps");
+    assert(host.state.gets === 0, "sidebar never requests individual settings");
+    const before = await openPanel(browser, host);
+
+    // 2. Opening sends no prompt; the panel reads the Host projection.
+    assert(host.state.gets === 1 && host.commands.slice(before).every((command) => !command.text || command.type !== "submit"), `opening the panel must not submit a prompt: ${JSON.stringify(host.commands.slice(before))}`);
+    let state = await browser.evaluate(panelState);
+    assert(state.tabs.join("|") === "通用|飞书", `two tabs in zh: ${state.tabs}`);
+    assert(state.general[0].checked && /跟随 Host 设置（当前：拒绝）/.test(state.text), `inherit selected with the Host default spelled out: ${state.text}`);
+    assert(state.save.disabled && state.save.text === "保存", `save disabled without edits: ${JSON.stringify(state.save)}`);
+    assert(state.visible && !state.overflow, `panel geometry ${JSON.stringify(state)}`);
+
+    // 3. General: explicit allow is selectable without the Host flag; Save PUTs whole settings with previous + mem_epoch.
+    await browser.evaluate(`document.querySelector('dialog.external-access input[name="external-access-general"][value="on"]').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return !current.save.disabled && current; }, "save enabled after an edit");
+    assert(!await browser.evaluate(`!!document.querySelector(".external-access-connection")`), "unsaved Allow does not show connection details");
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 1 && current.save.disabled && current.save.text === "保存" && current; }, "save completed");
+    assert(!await browser.evaluate(`!!(${ordinaryRow}).querySelector('.lucide-globe-check')`), "PUT alone is not a sidebar projection");
+    host.externalInput(SESSION, true);
+    await waitFor(() => browser.evaluate(`!!(${rowFor("External access")}).querySelector('.lucide-globe-check')`), "Host enables the correct Agent");
+    const firstPut = host.state.puts[0];
+    assert(firstPut.general_enabled === true && firstPut.feishu_profile === null && firstPut.previous.general_enabled === null && firstPut.previous.feishu_profile === null && firstPut.mem_epoch === 7, `PUT payload carries settings, previous and mem_epoch: ${JSON.stringify(firstPut)}`);
+    assert(/已保存。/.test(state.notice) && state.save.disabled, `saved notice and disabled Save: ${JSON.stringify(state)}`);
+
+    assert(state.text.includes("连接信息") && state.text.includes("仅限本机访问") && state.text.includes("after_reply_seq=0"), "saved Allow shows scoped connection details and local access limits");
+    const copied = await browser.evaluate(`(async () => {
+      let value = "";
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text) => { value = text; } } });
+      document.querySelector(".external-access-connection button").click();
+      await Promise.resolve();
+      return value;
+    })()`);
+    assert(copied.includes("/api/agent/v1/sessions/" + SESSION + "/requests") && copied.includes("Agent ID: " + SESSION) && !copied.includes("Authorization:"), "copy contains the endpoint and Agent ID without credentials");
+
+    host.state.authMode = "webui_token";
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
+    await waitFor(() => browser.evaluate(`document.querySelector(".external-access-connection button")?.textContent.includes("含 token")`), "remote copy action");
+    const remoteCopy = await browser.evaluate(`(async () => {
+      let value = "";
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text) => { value = text; } } });
+      document.querySelector(".external-access-connection button").click();
+      for (let n = 0; !value && n < 100; n++) await new Promise(r => setTimeout(r, 20));
+      return { value, visible: document.querySelector(".external-access-connection").textContent };
+    })()`);
+    assert(remoteCopy.value.includes("https://agent.example.test/api/agent/v1") && remoteCopy.value.includes("Authorization: Bearer mock_copy_token") && !remoteCopy.visible.includes("mock_copy_token"), "explicit remote copy includes real export credential and advertised URL without displaying token");
+
+    // 4. Feishu tab: no user names; App ID unique match selects; ambiguous asks to choose; unknown says configure first.
+    await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "飞书" && current; }, "Feishu tab active");
+    assert(!state.showsUserName, `profile rows must not show user names: ${state.text}`);
+    assert(state.feishu.length === 1 + profiles.length, `off row plus one row per profile: ${JSON.stringify(state.feishu)}`);
+    assert(state.feishu.find((row) => row.value === "team-c").disabled, "unready profile cannot be chosen");
+    const type = async (value) => browser.evaluate(`(() => { const input = document.querySelector('dialog.external-access .external-access-appid input'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, ${JSON.stringify(value)}); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await type("cli_aaaa");
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-a")?.checked && current; }, "unique App ID selects its profile");
+    // Typing a unique ready App ID selects it at once; the explicit probe button comes later.
+    assert(state.appIdResult === null && state.candidates.join("|") === "team-a", `unique ready App ID selects silently and highlights it: ${state.appIdResult} ${state.candidates}`);
+    await type("cli_shared");
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.candidates.length === 2 && current; }, "ambiguous App ID highlights both profiles");
+    assert(!state.feishu.find((row) => row.value === "team-b").checked && state.candidates.join("|") === "team-b|team-e", `ambiguous App ID highlights both and leaves the draft: ${state.candidates}`);
+    // An unknown App ID never changes the selection made so far (team-a from the unique hit above).
+    await type("cli_zzzz");
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.appId === "cli_zzzz" && current.candidates.length === 0 && current; }, "unknown App ID typed");
+    assert(state.feishu.find((row) => row.value === "team-a").checked && state.probeButton.disabled === false, `unknown App ID keeps the earlier selection and stays probeable: ${JSON.stringify(state.feishu)}`);
+    await type("cli_");
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return /cli_ 开头/.test(current.text) && current.probeButton.disabled && current; }, "malformed App ID explains the shape and blocks the probe");
+    // A unique hit on an unready profile stays unselected, like its disabled radio.
+    await type("cli_cccc");
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.appId === "cli_cccc" && current; }, "unready unique App ID typed");
+    assert(!state.feishu.find((row) => row.value === "team-c").checked && state.feishu.find((row) => row.value === "team-c").disabled, `an unready unique match is not selected: ${JSON.stringify(state.feishu)}`);
+
+    // 5. Choose the ambiguous profile explicitly; unsaved close asks first; Save persists the profile.
+    await browser.evaluate(`[...document.querySelectorAll('dialog.external-access input[name="external-access-feishu"]')].find((input) => input.value === 'team-b').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-b").checked && current.appId === "cli_shared" && current; }, "explicit choice fills the App ID field");
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:last-child').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.confirm && current; }, "unsaved close asks for confirmation");
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-confirm .secondary').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return !current.confirm && current; }, "keep editing");
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 2 && current.notice && current; }, "profile saved");
+    const secondPut = host.state.puts[1];
+    assert(secondPut.feishu_profile === "team-b" && secondPut.general_enabled === true && secondPut.previous.feishu_profile === null, `second PUT: ${JSON.stringify(secondPut)}`);
+    assert(/已保存，但飞书网关未在运行。/.test(state.notice), `saved-not-running is distinct from listening: ${state.notice}`);
+    // Saved-but-not-running keeps the same settings submittable as an explicit reconnect.
+    assert(!state.save.disabled && state.save.text === "保存并重连", `reconnect offered right after saving a non-running profile: ${JSON.stringify(state.save)}`);
+
+    // 6. Refresh (Host now says the profile is listening) shows the listening status; then a
+    //    stale other-client change yields 409: notice kept and the Host's values shown.
+    host.state.settings = { general_enabled: true, feishu_profile: "team-a" };
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-a")?.checked && current; }, "refresh shows the Host's profile");
+    assert(state.status.some((label) => label === "监听中"), `listening status: ${JSON.stringify(state.status)}`);
+    await browser.evaluate(`document.querySelector('dialog.external-access input[name="external-access-feishu"][value=""]').click()`);
+    await waitFor(async () => !(await browser.evaluate(panelState)).save.disabled, "save enabled after turning Feishu off");
+    host.state.nextConflict = true;
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 3 && /已被其他客户端更改/.test(current.alert ?? "") && current; }, "409 keeps the conflict notice after reloading");
+    assert(state.feishu.find((row) => row.value === "").checked && state.save.disabled, `conflict reload shows the other client's Feishu value (off) and disables Save: ${JSON.stringify(state.feishu)}`);
+    await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:first-child').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "通用" && current; }, "general tab after conflict");
+    assert(state.general.find((row) => row.value === "off").checked && /已被其他客户端更改/.test(state.alert ?? ""), `conflict reload shows the other client's general value and keeps the notice: ${JSON.stringify(state)}`);
+
+    // 7. Saved but not running (Host restarted): unchanged draft offers 保存并重连 and re-PUTs the same settings.
+    host.state.settings = { general_enabled: false, feishu_profile: "team-b" };
+    host.state.teamBStarts = false;
+    await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "飞书" && current.feishu.find((row) => row.value === "team-b")?.checked && current; }, "refresh shows saved team-b");
+    assert(state.save.text === "保存并重连" && !state.save.disabled, `reconnect offered for an unchanged saved profile that is not running: ${JSON.stringify(state.save)}`);
+    // This time the Host manages to start the gateway on the same-value PUT.
+    host.state.teamBStarts = true;
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 4 && current.notice && current; }, "reconnect PUT sent");
+    const thirdPut = host.state.puts[3];
+    assert(thirdPut.general_enabled === false && thirdPut.feishu_profile === "team-b" && thirdPut.previous.feishu_profile === "team-b", `reconnect resends the same settings: ${JSON.stringify(thirdPut)}`);
+    assert(/已保存并重连。/.test(state.notice) && state.status.includes("监听中"), `reconnect notice with listening status: ${state.notice} ${JSON.stringify(state.status)}`);
+    // 7b. A reconnect the Host accepts but cannot start (200 with feishu_running=false)
+    //     must read as "saved, not running" and must never claim a reconnect.
+    host.state.settings = { general_enabled: false, feishu_profile: "team-b" };
+    host.state.teamBStarts = false;
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-b")?.checked && current.save.text === "保存并重连" && current; }, "saved team-b offers reconnect again");
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 5 && current.notice && current; }, "reconnect PUT answered");
+    assert(!/已保存并重连/.test(state.notice) && /已保存，但飞书网关未在运行。/.test(state.notice), `a 200 that is still not running is not reported as a reconnect: ${state.notice}`);
+    assert(state.status.includes("已保存，未运行") && !state.status.includes("监听中"), `status pill stays saved-not-running: ${JSON.stringify(state.status)}`);
+
+    // 7c. Three natural-language paths on the Feishu tab.
+    await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "飞书" && current.discovered && current; }, "discovered-bots intro");
+    assert(/发现 4 个本机飞书机器人，要连接哪一个？/.test(state.discovered), `discovered intro names the count: ${state.discovered}`);
+    const putsBeforeProbes = host.state.puts.length;
+    assert(state.askButton?.text === "让 AI 帮我连接" && !state.askButton.disabled, `ask-the-Agent entry: ${JSON.stringify(state.askButton)}`);
+    // 7c-1: App ID probe says the CLI is not logged in -> plain-language login guidance, draft untouched.
+    host.state.probeOutcomes.push({ status: "unauthenticated", reason: "feishu_profile_not_authenticated", hint: "login", profile: { name: "team-c", app_id: "cli_cccc", ready: false } });
+    await type("cli_cccc");
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return !current.probeButton.disabled && current; }, "probe enabled for a well-formed App ID");
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-probe').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return /Lark CLI 还没有登录/.test(current.text) && !current.feishu.find((row) => row.value === "team-c").checked && current; }, "unauthenticated probe explains login without selecting");
+    assert(/lark-cli auth login/.test(state.text) && /再点「检测并连接」/.test(state.text), `login guidance tells the user exactly what to run and where to return: ${state.text}`);
+    // 7c-2: A bot this machine has never seen -> "add it locally first", nothing selected, nothing PUT.
+    host.state.probeOutcomes.push({ status: "not_found", reason: "feishu_profile_not_found", hint: "create_profile" });
+    await type("cli_newbie");
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-probe').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return /本机还没有这个机器人的配置/.test(current.text) && current; }, "not_found probe explains to add the bot locally");
+    // Probing changes nothing on the Host; whatever was selected before stays selected.
+    assert(host.state.puts.length === putsBeforeProbes && state.feishu.find((row) => row.value === "team-b").checked, `probe never saves and keeps the earlier draft: ${JSON.stringify(state.feishu)}`);
+    // 7c-3: Ready probe selects the bot automatically; Save persists it.
+    host.state.probeOutcomes.push({ status: "ready", profile: { name: "team-new", app_id: "cli_newbie", ready: true } });
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-probe').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-new")?.checked && /配置检测通过：team-new/.test(current.text) && current; }, "ready probe selects the bot");
+    assert(!state.save.disabled && state.save.text === "保存", "ready probe leaves the actual connection to the user's Save");
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === putsBeforeProbes + 1 && current.save.disabled && current; }, "probed bot saved by the user");
+    assert(host.state.puts[putsBeforeProbes].feishu_profile === "team-new", `Save persists the probed bot: ${JSON.stringify(host.state.puts[putsBeforeProbes])}`);
+    assert(host.state.probes.join(",") === "cli_cccc,cli_newbie,cli_newbie", `one probe per click, two for the bot that first needed adding then succeeded: ${host.state.probes}`);
+    // 7c-4: "Let the AI help me connect" closes the panel and sends one natural-language request
+    //       that names the discovered bots; it never saves anything itself.
+    const putsBeforeAsk = host.state.puts.length;
+    const commandsBeforeAsk = host.commands.length;
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-ask-button').click()`);
+    await waitFor(async () => !(await browser.evaluate(panelState)), "asking the Agent closes the panel");
+    const askPrompt = await waitFor(async () => {
+      const sent = host.commands.slice(commandsBeforeAsk).map((command) => JSON.stringify(command)).find((text) => text.includes("使用 timem-aboutme skill 帮我连接到我的飞书机器人"));
+      return sent;
+    }, "the guidance prompt reached the Host as a normal message");
+    assert(/本机已配置的飞书机器人：/.test(askPrompt) && /team-new/.test(askPrompt) && !/App Secret|secret/i.test(askPrompt), `prompt lists discovered bots and asks for no secret: ${askPrompt.slice(0, 200)}`);
+    assert(host.state.puts.length === putsBeforeAsk, "asking the Agent changes no setting");
+
+    // 8. English copy via the runtime locale switch, with no horizontal overflow at 390px.
+    await browser.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    // Reopen for the locale check (asking the Agent closed the panel).
+    await openPanel(browser, host);
+    // Locale switch through the same persisted key the language menu writes.
+    await browser.evaluate(`(() => { const key = 'timem-web-locale-v1'; localStorage.setItem(key, 'en'); window.dispatchEvent(new StorageEvent('storage', { key, oldValue: 'zh', newValue: 'en' })); })()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tabs.join("|") === "General|Feishu" && current; }, "tabs switch to English");
+    assert(!state.overflow && state.right <= 391, `390px geometry ${JSON.stringify(state)}`);
+
+    // 9. Escape closes the panel without changes and sends nothing.
+    const commandsBeforeClose = host.commands.length;
+    await browser.evaluate(`document.querySelector('dialog.external-access').dispatchEvent(new Event('cancel', { cancelable: true }))`);
+    await waitFor(async () => !(await browser.evaluate(panelState)), "Escape closes the panel");
+    assert(host.commands.length === commandsBeforeClose, "closing sends no command");
+    // Opening, probing, saving and closing never talk to the model; only the explicit
+    // "let the AI help me connect" click does, exactly once.
+    const prompts = promptCommands(host, before);
+    assert(prompts.length === 1 && prompts[0].text.startsWith("使用 timem-aboutme skill 帮我连接到我的飞书机器人"), `exactly one prompt, the explicit guidance request: ${JSON.stringify(prompts)}`);
+    console.log("PASS external-access acceptance: globe-check hover, no row tint, working globe breathes colour (ordinary dot does not), live updates, flag-gated menu, no prompt except explicit ask, GET/PUT with previous+mem_epoch, inherit label, explicit allow without flag, App ID unique/ambiguous/unknown, no user names, unsaved-close confirm, 409 keeps conflict notice, reconnect same-value PUT, discovered-bots intro, probe unauthenticated/not_found/ready (no auto-save), ask-the-Agent prompt with bot list, zh/en, 390px, Escape");
+  } finally {
+    await browser.close();
+    await host.close();
+  }
+}
+await main();

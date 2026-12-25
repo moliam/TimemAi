@@ -122,29 +122,18 @@ describe("activityFromTopic result preview mapping", () => {
 describe("result preview surfaces and contracts", () => {
   it("renders the preview in both stream and archived tool rows", () => {
     expect(main.match(/<StreamToolResultPreview/g)).toHaveLength(2);
-    // 归档视图：结束自动收起（瞬时窗口），徽章再展开。
-    expect(main).toContain("resultPreview && (running || previewReopened)");
-    expect(main).toContain("!running && resultPreview && !previewReopened");
-    expect(main).toContain('className="stream-tool-result-reopen"');
-    // 流式行（用户反馈）：自动展开（运行中/未收纳常驻持续刷新 tail）；无标题标签；
-    // 收纳或手动收起后仅在工具行头行尾保留图标徽章（不单独占行）再展开。
-    // 用户反馈：命令带 diff 框时优先显示 diff，结果预览不再默认展开（仅眼睛徽章可开）。
-    // 收纳后预览要在收拢动画结束后才撤掉，否则过渡从更矮的高度起步。
-    expect(main).toContain("const previewVisible = !!resultPreview && !previewDismissed && (previewReopened || (previewDuringWork && previewLead && !hasEdits && (running || !settledAbsorbed)));");
-    // 用户反馈：新增「工作过程中预览工具输出结果」开关（默认关）——关闭时工作过程中
-    // 结果框完全不自动展开，行尾只留眼睛徽章。
-    expect(main).toContain("const previewDuringWork = useToolPreviewDuringWork();");
+    // 打开工具行查看结果，不再为每条记录单独渲染按钮；手动开关、复制、
+    // 无入参结果和 diff 优先级由 Chrome 通过真实行头验证。
+    expect(main).not.toContain("stream-tool-result-reopen");
     expect(main).toContain("<ToolPreviewDuringWorkSetting />");
-    // 用户反馈：多跳命令的结果框同时展开再一起收起，是整页跳动的大头；只让同组
-    // 最下面一条自动展开预览，其余只能靠行尾眼睛徽章手动开。
     expect(main).toContain("previewLead={index === activities.length - 1}");
-    expect(main).toContain("{previewVisible && (");
+    expect(main).toContain("previewDuringWork && previewLead && !hasEdits && (running || !settledAbsorbed)");
+    expect(main.match(/\{previewVisible && \(/g)).toHaveLength(2);
     // 用户反馈：收起带来的位移不能让阅读位置跑掉——收拢前预留底部空槽，
     // 变化期间总高度不缩水，贴底状态的 scrollTop 就不会被夹（旧锚定方案已删除）。
     expect(main).not.toContain("useStreamShrinkAnchor");
     expect(main).toContain("reserveStreamScrollGap(run.getBoundingClientRect().height, viewport);");
-    expect(main).toContain("!running && resultPreview && !previewVisible && (");
-    expect(main).toContain('aria-label={t("tools.resultPreview")}');
+    expect(main).toContain('aria-label={t("tools.resultPreviewAria")}');
     expect(main).not.toContain("stream-tool-result-preview-badge");
     expect(main).not.toContain("resultPreviewLiveHint");
     expect(main).toContain("a.result_preview === b.result_preview");
@@ -182,7 +171,7 @@ describe("result preview surfaces and contracts", () => {
     expect(styles).toContain("@keyframes stream-result-pulse");
     for (const selector of [
       ':root[data-theme="light"] .stream-tool-result-preview {',
-      ':root[data-theme="light"] .stream-tool-result-reopen {',
+      ':root[data-theme="light"] .stream-tool-result-preview-collapse',
       ".stream-tool-result-preview-copy.copy-success",
     ]) {
       expect(styles).toContain(selector);

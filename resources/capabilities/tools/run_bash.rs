@@ -1,4 +1,5 @@
 use crate::response_protocol::ParsedAction;
+use crate::skill_cli;
 use crate::{
     ActionExecution, ActionOutcome, ActionRuntime, ActionStatus, AgentCore, ApprovalRequest,
     BashApprovalMode, BashResultEvidence, LongRunningCommandStatus, PendingApproval,
@@ -20,7 +21,8 @@ pub(crate) fn is_local_shell_action(action: &str) -> bool {
     matches!(action, "run_bash" | "run_powershell")
 }
 
-fn configure_run_bash_environment(command: &mut Command) {
+fn configure_run_bash_environment(command: &mut Command, cli: Option<&skill_cli::Server>) {
+    skill_cli::configure(command, cli);
     command
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
@@ -205,6 +207,8 @@ struct ManagedShellJob {
     stdout: SharedShellOutput,
     stderr: SharedShellOutput,
     state: Mutex<ShellJobState>,
+    cli: Mutex<Option<skill_cli::Server>>,
+    parallel: bool,
     changed: Condvar,
     supervisor: Mutex<Option<thread::JoinHandle<()>>>,
     completion_publication: Arc<Mutex<u64>>,
@@ -214,6 +218,24 @@ struct ManagedShellJob {
 }
 
 impl ManagedShellJob {
+    fn poll_cli(&self, runtime: &mut dyn ActionRuntime) {
+        if let Ok(mut slot) = self.cli.try_lock() {
+            if let Some(server) = slot.as_mut() {
+                // A parallel waiter may already have handed this job off since
+                // the owner took its snapshot. Never accept a new request then.
+                if !self.state.lock().is_ok_and(|state| {
+                    state.delivery == ShellJobDelivery::Direct
+                        && matches!(state.lifecycle, ShellJobLifecycle::Running)
+                }) {
+                    return;
+                }
+                if let Err(error) = server.poll(runtime) {
+                    eprintln!("[timem_skill_channel] {:?}", error.kind());
+                }
+            }
+        }
+    }
+
     fn running(&self) -> RunningShellJob {
         RunningShellJob {
             pid: self.pid,
@@ -353,9 +375,39 @@ pub struct ShellJobManager {
     long_running_prompt_after: Duration,
     force_process_group_fallback: bool,
     max_jobs: usize,
+    cli_scope: Option<skill_cli::Scope>,
+    parallel: bool,
 }
 
 impl ShellJobManager {
+    // The clone shares job supervision, but only this dispatch can mint a
+    // foreground CLI capability. Never put credentials into the command string.
+    pub(crate) fn for_action(core: &AgentCore, parallel: bool) -> Self {
+        Self {
+            cli_scope: skill_cli::Scope::current(core),
+            parallel,
+            ..core.shell_jobs.clone()
+        }
+    }
+
+    // Parallel workers have cancellation-only runtimes. Service their requests
+    // here on the owning worker, without holding the job registry across callbacks.
+    pub(crate) fn poll_parallel_cli(
+        &self,
+        session: Option<&str>,
+        turn: Option<&str>,
+        runtime: &mut dyn ActionRuntime,
+    ) {
+        let (Some(session), Some(turn)) = (session, turn) else {
+            return;
+        };
+        for job in self
+            .selected_jobs(|job| job.parallel && job.session_id == session && job.turn_id == turn)
+        {
+            job.poll_cli(runtime);
+        }
+    }
+
     pub fn new(memory_dir: &Path) -> Self {
         cleanup_legacy_shell_job_artifacts(memory_dir);
         Self {
@@ -367,6 +419,8 @@ impl ShellJobManager {
             long_running_prompt_after: LONG_RUNNING_COMMAND_PROMPT_AFTER,
             force_process_group_fallback: false,
             max_jobs: MAX_SHELL_JOBS,
+            cli_scope: None,
+            parallel: false,
         }
     }
 
@@ -482,10 +536,14 @@ impl ShellJobManager {
         result.ok()
     }
 
-    fn configured_shell_command(clean: &str, cwd: &Path) -> std::io::Result<Command> {
+    fn configured_shell_command(
+        clean: &str,
+        cwd: &Path,
+        cli: Option<&skill_cli::Server>,
+    ) -> std::io::Result<Command> {
         let mut command =
             crate::os::command_for_local_shell(clean).map_err(std::io::Error::other)?;
-        configure_run_bash_environment(&mut command);
+        configure_run_bash_environment(&mut command, cli);
         command
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -513,7 +571,21 @@ impl ShellJobManager {
                 "too many background shell jobs; wait for one to finish or cancel it",
             ));
         }
-        let mut command = Self::configured_shell_command(clean, cwd)?;
+        let cli = self
+            .cli_scope
+            .as_ref()
+            .filter(|scope| {
+                delivery == ShellJobDelivery::Direct && scope.matches(session_id, turn_id)
+            })
+            .and_then(|scope| {
+                skill_cli::Server::open(scope.clone())
+                    .map_err(|error| {
+                        // Deny this optional capability, not an unrelated shell command.
+                        eprintln!("[timem_skill_unavailable] {:?}", error.kind());
+                    })
+                    .ok()
+            });
+        let mut command = Self::configured_shell_command(clean, cwd, cli.as_ref())?;
         let mut process_job = if self.force_process_group_fallback {
             None
         } else {
@@ -524,7 +596,7 @@ impl ShellJobManager {
             .is_some_and(|job| job.configure_command(&mut command).is_err())
         {
             process_job = None;
-            command = Self::configured_shell_command(clean, cwd)?;
+            command = Self::configured_shell_command(clean, cwd, cli.as_ref())?;
         }
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -534,7 +606,7 @@ impl ShellJobManager {
                 // exact containment instead of making the optional mechanism
                 // block command execution.
                 process_job = None;
-                Self::configured_shell_command(clean, cwd)?.spawn()?
+                Self::configured_shell_command(clean, cwd, cli.as_ref())?.spawn()?
             }
             Err(error) => return Err(error),
         };
@@ -578,6 +650,8 @@ impl ShellJobManager {
             created_at_ms: now_ms(),
             stdout,
             stderr,
+            cli: Mutex::new(cli),
+            parallel: self.parallel,
             state: Mutex::new(ShellJobState {
                 delivery,
                 lifecycle: ShellJobLifecycle::Running,
@@ -688,6 +762,14 @@ impl ShellJobManager {
             Ok(job) => job,
             Err(_) => return bash_error(clean, "command_failed"),
         };
+        // Revocation also covers timeout promotion, handoff and early returns.
+        struct Foreground<'a>(&'a ManagedShellJob);
+        impl Drop for Foreground<'_> {
+            fn drop(&mut self) {
+                self.0.cli.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
+        let _foreground = Foreground(&job);
         let started = Instant::now();
         let timeout = Duration::from_millis(timeout_ms as u64);
         // Live preview streaming starts only after the warmup interval, so
@@ -753,6 +835,9 @@ impl ShellJobManager {
                 self.remove_job(job.pid);
                 job.join_supervisor();
                 return finished_output(clean, tail_out, &finished);
+            }
+            if !self.parallel && self.cli_scope.is_some() {
+                job.poll_cli(runtime);
             }
             if preview_streaming && preview_tick.elapsed() >= crate::OUTPUT_PREVIEW_MIN_INTERVAL {
                 preview_tick = Instant::now();
@@ -1989,7 +2074,7 @@ pub(crate) fn execute_run_bash_action(
         timeout_ms,
         edited_files,
         core.bash_approval_mode,
-        &core.shell_jobs,
+        &ShellJobManager::for_action(core, false),
         &session_id,
         &turn_id,
         tool_call_id,
@@ -2541,7 +2626,7 @@ fn execute_one_bash_structured_with_prompt_after(
         Ok(command) => command,
         Err(_) => return bash_error(command, "command_failed"),
     };
-    configure_run_bash_environment(&mut shell);
+    configure_run_bash_environment(&mut shell, None);
     shell
         .current_dir(cwd)
         .stdout(Stdio::piped())

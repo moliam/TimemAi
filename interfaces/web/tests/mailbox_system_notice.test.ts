@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { systemEntryKind } from "../src/user_message_history";
 
 const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
 const styles = readFileSync(
@@ -7,12 +8,39 @@ const styles = readFileSync(
   "utf8",
 );
 
+describe("work stream supplement echo", () => {
+  const protocol = readFileSync(new URL("../src/protocol.ts", import.meta.url), "utf8");
+
+  it("carries the full user entry so attachments, roles and mailbox/timer heads render like the user frame", () => {
+    // The work-stream echo used to receive only `detail: entry.text`, which
+    // rendered a bare one-line version (or nothing for attachments/mail).
+    expect(protocol).toContain("userEntry?: WebTurnUserEntry;");
+    expect(main).toContain("userEntry: entry,");
+    // Both surfaces must share one body renderer so they cannot drift apart.
+    const uses = main.match(/<UserEntryContent entry=\{/g) ?? [];
+    expect(uses.length).toBeGreaterThanOrEqual(2);
+    expect(main).toContain("function UserEntryContent(");
+  });
+
+  it("keeps the user-font treatment on the supplement echo", () => {
+    expect(main).not.toContain('turn-work-item thinking user-supplement');
+    expect(styles).toMatch(
+      /\.turn-work-item\.user-supplement \{[^}]*font-family: var\(--user-other-font\)/,
+    );
+  });
+});
+
 describe("mailbox system notices", () => {
-  it("treats mailbox status entries as machine-injected system entries", () => {
-    expect(main).toContain('entry.kind === "mailbox_status"');
-    expect(main).toContain("const isSystemTriggeredEntry");
-    expect(main).toContain("system-triggered");
-    expect(main).toContain("systemOnlyFrame");
+  it.each([
+    ["task", "ordinary message", null],
+    ["task", "[timer:example] literal text", null],
+    ["supplement", "[timer:example] literal text", null],
+    ["mailbox_status", "receipt", "mailbox"],
+    ["mailbox", "[timer:example] delivery", "mailbox"],
+    ["resource_observation", "[timer:example] observation", "resource_observation"],
+    ["timer", "prompt without a name or prefix", "timer"],
+  ] as const)("classifies %s by source, not by the parsed text (%s)", (kind, text, expected) => {
+    expect(systemEntryKind({ kind, text, created_at_ms: 0 })).toBe(expected);
   });
 
   it("keeps the small mail icon on the system card", () => {

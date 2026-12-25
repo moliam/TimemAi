@@ -1,3 +1,4 @@
+import type { StringKey } from "./i18n";
 // Interface-only summaries derived from structured, already-redacted inputs.
 // Never parse the human-readable argument string or infer execution outcomes.
 export type FileSelector = { line_nr: number } | { byte_nr: number } | { match: string };
@@ -255,6 +256,11 @@ export function formatTimerAt(iso: string): string {
     + `${p2(date.getHours())}:${p2(date.getMinutes())}:${p2(date.getSeconds())}`;
 }
 
+export function selfToolQueryKey(kind: Exclude<SelfToolPresentation["kind"], "change_cwd">): StringKey {
+  return kind === "path" ? "tools.inspectRuntimePaths"
+    : kind === "params" ? "tools.inspectRuntimeSettings" : "tools.inspectCurrentDirectory";
+}
+
 export function selfToolPresentation(
   action: string,
   input: unknown,
@@ -447,4 +453,118 @@ export function parseDiffRows(diff: string): DiffRow[] {
     rows.push({ kind: "meta", text: line });
   }
   return rows;
+}
+
+
+// ---- Built-in tool banners -------------------------------------------------
+// Interface-only identity for system tools (timer, memo, mailbox, memory,
+// compression). The banner headline names the operation in user terms and never
+// embeds argument values; the disclosure keeps the redacted input for inspection.
+// Malformed, unknown or vendor-shaped inputs yield no banner so the generic
+// redacted argument string remains the only description.
+
+export type MemoPresentation =
+  | { kind: "create" | "update"; text: string }
+  | { kind: "delete" };
+
+export function memoPresentation(action: string, input: unknown): MemoPresentation | undefined {
+  if (action !== "memo" || !record(input)) return;
+  const op = input.op;
+  if (op === "delete") {
+    if (Object.keys(input).some(key => key !== "op")) return;
+    return { kind: "delete" };
+  }
+  if (op !== "create" && op !== "update") return;
+  if (Object.keys(input).some(key => key !== "op" && key !== "text")) return;
+  if (typeof input.text !== "string" || !input.text.trim()) return;
+  return { kind: op, text: input.text };
+}
+
+export type BuiltInToolBannerKind =
+  | "timer_new" | "timer_delete"
+  | "memo_create" | "memo_update" | "memo_delete"
+  | "mail_send" | "mail_read" | "mail_search" | "mail_list"
+  | "memory_search" | "memory_read" | "memory_write"
+  | "compress" | "self_tool" | "change_cwd" | "task_finished";
+
+export type BuiltInToolBanner = {
+  kind: BuiltInToolBannerKind;
+  /** Catalog key for the headline; resolved by the component, not here. */
+  titleKey: StringKey;
+  /** User-facing content from validated, redacted input; never a raw argument dump. */
+  label?: string;
+  /** Localize at render time when the summary is a category rather than a value. */
+  labelKey?: StringKey;
+};
+
+type BannerPresentations = {
+  timer?: TimerPresentation;
+  mailbox?: MailboxPresentation;
+  memory_search?: MemorySearchPresentation;
+  self_tool?: SelfToolPresentation;
+  memo?: MemoPresentation;
+};
+
+export function builtInToolBanner(
+  action: string,
+  input: unknown,
+  presentations?: BannerPresentations,
+): BuiltInToolBanner | undefined {
+  // Callers that already computed the structured presentations pass them in so
+  // schema validation runs once; otherwise derive them here.
+  const p: BannerPresentations = presentations ?? {
+    timer: timerPresentation(action, input),
+    mailbox: mailboxPresentation(action, input),
+    memory_search: memorySearchPresentation(action, input),
+    self_tool: selfToolPresentation(action, input),
+    memo: memoPresentation(action, input),
+  };
+  if (p.timer) {
+    return p.timer.kind === "delete"
+      ? { kind: "timer_delete", titleKey: "tools.bannerTimerDelete", label: p.timer.name }
+      : { kind: "timer_new", titleKey: "tools.bannerTimerNew", label: p.timer.name ?? p.timer.prompt.trim() };
+  }
+  if (p.memo) {
+    const titleKey = p.memo.kind === "delete" ? "tools.bannerMemoDelete"
+      : p.memo.kind === "create" ? "tools.bannerMemoCreate" : "tools.bannerMemoUpdate";
+    if (p.memo.kind === "delete") return { kind: "memo_delete", titleKey, labelKey: "tools.bannerCurrentSession" };
+    return { kind: p.memo.kind === "create" ? "memo_create" : "memo_update", titleKey, label: p.memo.text.trim() };
+  }
+  if (p.mailbox) {
+    const mailbox = p.mailbox;
+    if (mailbox.kind === "send") return { kind: "mail_send", titleKey: "tools.bannerMailSend", label: mailbox.to };
+    if (mailbox.kind === "read") return { kind: "mail_read", titleKey: "tools.bannerMailRead", label: mailbox.mailId };
+    if (mailbox.kind === "search") return { kind: "mail_search", titleKey: "tools.bannerMailSearch", label: mailbox.query };
+    return { kind: "mail_list", titleKey: "tools.bannerMailList", labelKey: "tools.bannerRecentMail" };
+  }
+  if (action === "memmgr") {
+    if (!record(input)) return;
+    const labelKey = input.type === "durable" ? "tools.bannerDurableMemory"
+      : input.type === "raw_chat" ? "tools.bannerChatHistory"
+      : input.type === "scratch" ? "tools.bannerScratchMemory" : undefined;
+    if (!labelKey) return;
+    if (p.memory_search) {
+      const label = p.memory_search.kind === "search" ? p.memory_search.query.trim() : undefined;
+      return { kind: "memory_search", titleKey: "tools.bannerMemorySearch", label, labelKey: label ? undefined : labelKey };
+    }
+    const op = input.op;
+    if (op === "read") return { kind: "memory_read", titleKey: "tools.bannerMemoryRead", labelKey };
+    if (op === "schema") return { kind: "memory_read", titleKey: "tools.bannerMemorySchema", labelKey };
+    if (op === "delete") return { kind: "memory_write", titleKey: "tools.bannerMemoryDelete", labelKey };
+    if (op === "insert" || op === "upsert" || op === "update" || op === "write")
+      return { kind: "memory_write", titleKey: "tools.bannerMemoryWrite", labelKey };
+    return;
+  }
+  if (action === "context_compress")
+    return { kind: "compress", titleKey: "tools.bannerCompress" };
+  if (p.self_tool) {
+    if (p.self_tool.kind === "change_cwd") return {
+      kind: "change_cwd", titleKey: "tools.bannerChangeDirectory",
+      label: p.self_tool.path,
+    };
+    return { kind: "self_tool", titleKey: "tools.bannerSelfTool", labelKey: selfToolQueryKey(p.self_tool.kind) };
+  }
+  if (action === "task_finished")
+    return { kind: "task_finished", titleKey: "tools.bannerTaskFinished" };
+  return;
 }

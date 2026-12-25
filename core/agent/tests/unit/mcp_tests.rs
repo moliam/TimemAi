@@ -6,6 +6,7 @@ fn stdio_config(script: &str) -> McpServerConfig {
         id: "demo".to_string(),
         name: "Demo server".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "/bin/sh".to_string(),
             args: vec!["-c".to_string(), script.to_string()],
@@ -31,6 +32,16 @@ while IFS= read -r line; do
   esac
 done
 "#
+}
+
+#[test]
+fn mcp_default_policy_does_not_change_connection_identity() {
+    let config = stdio_config(fake_server_script());
+    let mut updated = config.clone();
+    updated.default_enabled = !config.default_enabled;
+    assert!(config.same_connection(&updated));
+    updated.transport = McpTransportConfig::default();
+    assert!(!config.same_connection(&updated));
 }
 
 #[cfg(unix)]
@@ -114,6 +125,7 @@ fn legacy_sse_client_discovers_and_calls_tool() {
         id: "legacy".to_string(),
         name: "Legacy SSE".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Sse {
             url: format!("http://{address}/sse"),
             headers: BTreeMap::new(),
@@ -501,6 +513,7 @@ fn windows_stdio_config(script: &str) -> McpServerConfig {
         id: "demo".to_string(),
         name: "Demo server".to_string(),
         enabled: true,
+        default_enabled: false,
         transport: McpTransportConfig::Stdio {
             command: "powershell.exe".to_string(),
             args: vec![

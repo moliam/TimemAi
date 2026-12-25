@@ -10,15 +10,81 @@ Before changing this module, read `docs/turn-state-projection-architecture.md` f
 
 It may contain:
 
+- The sidebar shows `globe-check` (tinted, no row background change) and an accessible hover hint only for Host-projected `accepts_external_input: true`; while that Agent is working the globe stays in place and breathes colour (`external-mark-breathe`, theme-paired, off under reduced motion) instead of the amber working dot every other Agent shows (snapshot or `session_external_input_changed`). Keep lifecycle indicators separate; never probe each Agent, infer from panel drafts, or assume a saved Feishu profile is running.
+- Every Agent row carries the robot mark in one icon slot, standalone rows (`--team-icon` is undefined outside a team block, so the slot falls back to 16px) exactly like team rows; a working/interrupted/unread status takes that slot instead of sitting beside it. The `globe-check` of an external-input row outranks every other mark and is shown alone.
+- The Agent menu "Accept external requests" entry (only when `server.supports_external_access`) opens `external_access_panel.tsx`: a settings dialog that reads `GET /api/external-access/:session_id` and saves the whole settings with `PUT` (previous values + `mem_epoch`). It renders only the Host projection (status pill saved-not-running vs listening, `feishu_error`), edits a local draft, never shows profile secrets or `user_name`, sends no prompt, and treats a 200 that still reports not-running as "saved, not running" rather than a reconnect. App ID resolution rules live in `external_access.ts` (unique ready match selects; ambiguous/unknown/unready stay unselected).
+- The header "Model & context" popover renders the per-endpoint "allow
+  automatic adjustment" checkbox from `runtime_profile.endpoint_reasoning_auto_adjust`
+  only (no local shadow; the map holds opt-outs, absent = checked by default) and
+  sends `session_endpoint_reasoning_auto_adjust_update`;
+  the endpoint list always shows saved defaults. Only the header overlays
+  the current `turn_projection` effort when active endpoint and selection
+  revision match. Both manual pickers save the Agent’s per-endpoint default.
+- The Skill catalog (`skill_panel.tsx` → `SkillList`, shared by the session
+  dialog and the system-defaults page) has a two-option radio scope: "All
+  skills" shows every row; "Enabled" shows only enabled rows but keeps each
+  directory header with its path, so the user still sees where a skill comes
+  from. The search box filters inside the chosen scope. The system-defaults
+  page renders the same component at the dialog's one-line density (26px
+  rows, 30px switches); the MCP defaults page keeps the same density so both
+  tabs stay aligned.
+- Every selected state inside the endpoint editor (stream/transport/adaptive
+  checkboxes, reasoning-level chips, chain membership, share options) and the
+  header popover checkboxes uses the single `--selection-*` palette (blue in
+  dark and light themes); do not reintroduce per-control accent literals.
+- The Session toolbar System prompt dialog keeps a local draft and reads and saves through correlated Host replies. An ACK is not a save receipt; a conflicting or unconfirmed save requires a fresh read.
+
 - React/assistant-ui components, Markdown and syntax highlighting, responsive
   layout, accessibility, themes, animation, and browser-local preferences.
+- `mermaid_render.ts` uses bounded, deterministic layout alternatives and crossing indicators without rewriting source. `svg_diagram.tsx` draws Core-confirmed static images as isolated images only and owns the background render probe: on a running `core.diagram.review` it decodes and paints the exact source offscreen, answers once with `confirmed` or `render_failed`, and renders no dialog; the user is never asked to confirm. Legacy `timem-svg` references require the matching confirmed source or ID from the same turn.
+- `published_artifact.tsx` resolves an ID via the authenticated Host only on visibility. The only inline reference syntax is a closed, standalone `timem-artifact` fence in assistant Markdown. Bare IDs, nested examples and user input must not gain artifact rendering. A direct Mermaid fence is not a publication but belongs in the summary when it occurs in intermediate prose.
+- A closed Markdown fence explicitly labeled `mermaid` may render as a diagram.
+  This is presentation, not a model action: the source remains ordinary Markdown
+  for copy, replay, and other clients. Run the local renderer in a bounded,
+  cancellable worker only after a stable intersection with the foreground
+  scrollport. `diagram_visibility.ts` shares the viewport and theme observers;
+  `diagram_render.ts` merges identical active jobs and bounds the queue and
+  page-local URL cache. Cached pixels or URLs never authorize a reference.
+  Do not pre-decode offscreen SVG or insert diagram SVG into the live DOM,
+  fetch an external rendering service, or apply diagram-supplied configuration.
+  Keep source available on failure, unsupported syntax, and budget exhaustion.
+  Reserve the inline diagram slot before visibility checks and artifact fetches.
+  Drawing, source fallback, zoom and offscreen release must stay inside that
+  box and must not move the surrounding transcript. Navigation may skip anchor
+  measurements only for mutations within those boxes, not changes to the
+  surrounding prose, slot insertion/removal or viewport resize.
+  Zoom and pan are local to each viewport. Fullscreen reuses the isolated image,
+  fits it to the available space on entry and resize, and leaves the inline view
+  intact. Denied or unsupported fullscreen falls back to a full-window dialog.
 - Web UI localization in `src/i18n`: browser-local language preference
   (localStorage, cross-tab sync), typed zh/en catalogs with compile-time key
   parity, and the `t()`/`useT()` entry. Catalogs cover Interface chrome text
   only; Host projections, model output, and user data are never translated.
+  A product Session is labeled Agent in both catalogs and all Web chrome.
   User-visible inline strings and CSS `content` literals outside the catalog
   are defects (guarded by `tests/i18n_source_guard.test.ts`); see
   `docs/web-i18n-architecture.md`.
+- `session_navigation.ts` presents new Host projections under one Recent
+  heading. Local 45-minute windows are stable sort keys, not refresh timers.
+  Unchanged Sessions reuse their keys. Runtime restarts are not conversation
+  activity. A team previews its three most recent members. Whole-team disclosure,
+  preview expansion and the decorative branches in `team_branches.tsx` are local
+  presentation, not a separate order or roster. Only visible members participate
+  in sidebar drag and drop; disclosure does not change the selected or working Agent. Creating or dragging a Session can request a team
+  by ID or no team; only a Host projection establishes membership. The row’s
+  compact actions copy the projected Session ID to the clipboard and reveal
+  the team picker or inline rename editor. Opening either action is local UI.
+  The team block is a quiet zone: no border or shadow, a background one step
+  between the sidebar and a card, and the team name at weight 500 so it never
+  competes with the member rows.
+- `turn_summary.tsx` gives each work summary an independent, keyboard-operable
+  disclosure outside the work frame. `turn_diagrams.tsx` consumes the bounded
+  ordered publication IDs and inline diagrams, or, for older history, closed diagram fences in public
+  work Markdown. An SVG reference alone never authorizes an image. The
+  collapsed panel mounts no renderer; the files panel starts expanded.
+  Use the matching Turn's Host-projected `file_changes` from completion or
+  snapshot, never the event tail. An empty list replaces earlier changes;
+  omission by an older Host leaves the snapshot intact.
 - Session selection and rename controls, composer behavior, file-picker UI,
   session-scoped inline decision queues, activity rendering, completion telemetry, and context
   compaction presentation. Destructive MEM-switch confirmation is isolated in
@@ -30,10 +96,17 @@ It may contain:
   rename groups, and use dnd-kit for keyboard/pointer-accessible ordering and
   cross-group movement. The Host remains authoritative for persisted library
   state.
-- System settings presentation. The first-level System category may expose Host-owned, MEM-persisted configuration such as the exact per-tool model-visible result budget, plus stable browser presentation preferences such as showing answers while they are generated. Experimental switches remain grouped in a distinct Beta subsection. The browser sends intent and renders authoritative snapshot/events; it must not independently enforce Core prompt-size policy.
+- System settings presentation. The first-level System category may expose Host-owned, MEM-persisted configuration such as the exact per-tool model-visible result budget, plus stable browser presentation preferences such as showing answers while they are generated. Experimental switches remain grouped in a distinct Beta subsection. The browser sends intent and renders authoritative snapshot/events; it must not independently enforce Core prompt-size policy. The Skills / MCP category has two Host-owned tabs: default Skills and default MCP. The default MCP tab lists the MEM's server definitions with a "default enabled" switch per definition; the switch is the browser's intent only and `mcp_defaults_changed` / snapshots are authoritative.
+- `skill_panel.tsx` renders the current Session’s enabled Skill count, directory, preview and share projections. The closed toolbar control queries only the count. The Open system settings shortcut opens the same built-in and user selection page as Settings. Built-ins are read-only in the Agent panel; the System Settings switch applies to every Agent. Ordinary template edits target new Agents only. The one-shot apply review uses the entire Host catalog, not the search results; the browser sends only its revision after confirmation and renders the private Host report. An accepted ACK can change the wait label only. No success, counts or automatic retries may come from ACKs, invalidation or a timeout. The Session panel refreshes on Agent invalidation, including system built-in changes, not ordinary template edits. The share picker's "share to all Sessions in the same group" button sends one `share_group` action and renders the Host's count-only report; the browser never enumerates group members or merges selections itself. Host replies are authoritative; only transient views and request correlation live in the browser.
 - MCP server management presentation: transport-specific forms, connection and
   tool-count status, per-Session enable switches, reconnect/edit/delete
-  controls, responsive layout, and redacted secret placeholders.
+  controls, responsive layout, and redacted secret placeholders. The panel
+  shows whether the Session still follows the MEM default and offers an
+  "add to all Sessions in the same group" button whose merge runs on the Host;
+  the browser only renders the matching `mcp_group_share_result` count. Ordered
+  `mcp_updated` events carry both selection and default ownership. The header MCP
+  button mirrors the Skill button: a count badge only, never a tinted
+  background for selected servers; the failure marker is independent.
 - Bounded client history and revision-aware projection storage for WebSocket
   data, plus progressive DOM mounting and UI-owned scroll anchoring for long
   conversations. Agent lifecycle state is rendered from the authoritative Host
@@ -46,6 +119,17 @@ It may contain:
   stall Host snapshots or paged replies; memoized turn
   subtrees; and browser layout/paint containment for completed offscreen turns.
   These presentation optimizations must not drop or reorder semantic events.
+  A restoring Hello is a preview: defer automatic process hydration until the
+  stable baseline, never an explicit expansion. Only a transition into the
+  folded state may reserve scroll space, not an already folded initial mount.
+  Follow-latest is UI-owned scroll anchoring: a follower is re-pinned by a
+  bounded Mutation/Resize watch (downward only, one check per frame) that
+  stays armed while the Session works and for a fixed settling window after
+  activation and turn end; an upward scrollTop move counts as the reader
+  only when it exceeds the scroll range that disappeared (content shrink or
+  taller viewport), and a fold reserves its gap whenever the view sits at
+  the content bottom, so no version-less commit can leave the view short or
+  let a fold clamp it to older content.
 - Portaled final-answer outline geometry coalesces resize invalidations by frame
   with a cancellable pending-only timer fallback. A collapsed sibling must not
   leave an old absolute outline position extending the scrollable area when
@@ -55,8 +139,11 @@ It may contain:
 - Session Insights (`src/session_insights.tsx`): the header chip and draggable
   floating dashboard are presentation only. Item order, panel position, and pin
   are bounded browser-local preferences (localStorage) and never affect Session
-  or Turn semantics. Token speed and TTFT series derive from existing
-  `worker_activity` events; CPU/memory arrive as read-only, connection-local
+  or Turn semantics. Token speed, TTFT, and the bounded pulse series render the
+  Host's whole-history `model_telemetry` projection built from durable
+  `worker_activity` records, so slimmed snapshot events or the client turn
+  window cannot bias the aggregates; older Hosts fall back to the visible turn
+  events. CPU/memory arrive as read-only, connection-local
   `session_resource_usage` replies to a bounded 2-second query. Unavailable
   dimensions render as unavailable instead of zero, so non-Linux platforms and
   Hosts without cgroup accounting degrade without inventing facts.
@@ -96,6 +183,12 @@ It must not contain:
 - Direct lifecycle decisions from `turn_started`, `turn_finished`, `core_topic`,
   or `worker_activity`; those events may populate a timeline only after Pod/Core
   has assigned them to an authoritative Turn projection.
+- Placement of Host-authored user entries is presentation only and follows the
+  entry kinds Core sent: supplements, and mail (or mail receipts) that arrived
+  while a human-requested Turn was running, render in the work stream at their
+  `timeline_seq`; a Turn the mail itself started keeps it as the opening bubble
+  entry; timers stay bubble entries. `user_message_history.ts` owns that rule so
+  the bubble, the stream and the message-history anchors agree.
 - Model service/model networking, prompt or response-protocol parsing, memory/tool
   execution, command approval policy, or audit persistence.
 - Reinterpretation of core topic semantics from unstructured strings when a
@@ -106,6 +199,8 @@ It must not contain:
 The browser may understand every public topic field and choose its own visual
 representation. It must not merge events from different session or request ids.
 
+
+Endpoint authoring uses Host endpoint reports and the scoped confirmation/resolution topics. The advanced mapping editor holds only a local JSON draft; the Client neither applies it optimistically nor validates gateway-specific wire semantics.
 
 Endpoint sharing is isolated in `src/endpoint_share.tsx`: a transient top-level
 Portal dialog above Settings owns category checkboxes, opaque share content,
@@ -131,19 +226,30 @@ third-party inputs. `readfile` uses `SquareText` with path and selector-aware
 line/byte/match summaries; historical `max_bytes` is validated only as a legacy
 input field and omitted from the primary summary while remaining in expanded
 redacted details. `memmgr` search/SQL uses `DatabaseSearch`, while its
-other operations use `Database`; `self_tool` uses `Info` with a schema-validated
-action summary. A recognized structured summary replaces raw parameters only in
+other operations use `Database`; `self_tool` queries use `Eye` with the query
+scope. A validated `cwd` with `new_path` uses `FolderInput` and an inline
+change-directory summary. The path is the requested target, never proof of a
+successful change. Built-in banners share one muted palette per theme. The icon,
+bold operation and smaller regular text (e.g. memo text or search terms, not
+SQL or mail bodies) form one line. Bytes belong in the disclosure, not the
+banner. The presentation may omit a duplicate matching `core.memo` notice
+beside a memo action in the same scope. Keep standalone notices, forced
+removals and blocked finishes. Never infer or change the active memo here. A recognized structured summary replaces raw parameters only in
 the primary chat row: the expandable disclosure retains the complete redacted
 argument detail supplied by the Host projection. These are Interface affordances
 only and must not reinterpret action status, success, persistence or capability
 semantics. Ordinary and stream presentations share the same identity and summary. Tool
 surfaces use the locally bundled IBM Plex Mono face, are 90% of the prose width
 on wider viewports (full width on narrow screens), and keep elapsed metadata at
-the right edge. Running rows alone show a muted leading execution dot; successful
+one shared right edge, including standalone banners and commands in full-width
+file-edit groups. Running rows alone show a muted leading execution dot; successful
 rows omit both the marker and its layout slot so tool identity shifts left and
 returns to the stronger settled color, while failures retain an explicit status.
 Rows with details are the disclosure target themselves, with hover/focus feedback,
-keyboard activation and selection protection rather than a persistent arrow.
+keyboard activation and selection protection rather than a persistent arrow or
+result icon. The row also opens a read-only Host result preview when available,
+even without command arguments. Automatic previews are opt-in; auto-opened
+file edits show the diff first, not command output.
 Live elapsed and countdown values use fixed-width, tabular digit cells: only
 changed digits perform a short clipped vertical roll, labels and units remain
 stationary, and outgoing/incoming glyphs never cross-fade in the same pixels.
@@ -153,6 +259,11 @@ model waiting keeps its existing star identity. System notices use their own hal
 contract. An in-progress context-compression notice is one concise status line
 (“Conversation compressing...” / “对话压缩中...”), without a duplicate category
 title and detail; completed notices retain their compression metrics.
+An external reply registration (`core.external.reply.recorded`) is also a
+system notice row: Lucide `Send` mark in the same 13px contract and a readable
+"registered" title naming channel and phase. It states registration by the
+Host, never delivery, never carries the request key or reply body, and never
+folds into the tool group (the raw `external_reply` action row is dropped).
 
 Browser acceptance startup evidence lives in `tests/browser/browser-startup.mjs`,
 not the application bundle. It preserves the 30-second startup gate and records

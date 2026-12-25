@@ -100,43 +100,94 @@ describe("thread latest-content following", () => {
     expect(source).toContain(`lastScrollMetricsRef.current = {
       scrollTop: viewport.scrollTop,
       scrollHeight: viewport.scrollHeight,
+      clientHeight: viewport.clientHeight,
     };`);
+    // 视口变高（输入区收起、侧栏折叠、窗口缩放）同样会夹取 scrollTop：
+    // 分类器必须拿到视口高度，否则把夹取当成用户上滚而永久脱钩。
+    expect(handler).toContain("clientHeight: event.currentTarget.clientHeight,");
     // 工作面板内层滚动同样不能把上滚误当贴底。
     expect(source).toContain("const lastWorkScrollMetricsRef = useRef<ScrollMetrics | null>(null);");
     expect(source).toContain("followLatest.current = !userScrollUp && isNearScrollBottom(");
   });
 
   it("keeps following the tail through the activation settling window", () => {
+    const armAt = source.indexOf("const armFollowSettleWatch = useCallback((deadlineMs: number | null) => {");
+    const stopAt = source.indexOf("const stopFollowSettleWatch = useCallback(() => {");
+    expect(armAt).toBeGreaterThan(stopAt);
+    const arm = source.slice(armAt, source.indexOf("  }, []);", armAt));
+    const stop = source.slice(stopAt, source.indexOf("  }, []);", stopAt));
+    // The watch covers DOM changes and size changes of the active pane only,
+    // coalesced to one check per frame, and never polls.
+    expect(arm).toContain("new MutationObserver(scheduleRePin)");
+    expect(arm).toContain("new ResizeObserver(scheduleRePin)");
+    expect(arm).toContain("mutation?.observe(pane, {");
+    expect(arm).toContain("resize?.observe(pane);");
+    expect(arm).toContain("scheduled = window.requestAnimationFrame(rePin);");
+    expect(arm).toContain("if (scheduled) return;");
+    // Arming tears the previous watch down first: re-activation and a turn
+    // ending both re-arm, and a second observer pair would double re-pin.
+    expect(arm.indexOf("stopFollowSettleWatch();")).toBeLessThan(
+      arm.indexOf("restoredFollowWatchRef.current = {"),
+    );
+    // Same guards as the bottom follower: a detached viewport, a reader who
+    // scrolled up, or a pending prepend must never be fought.
+    expect(arm).toContain("!viewport.isConnected");
+    expect(arm).toContain("!followThreadLatest.current");
+    expect(arm).toContain("followHoldOffRef.current");
+    expect(arm).toContain("previousScrollMetrics.current");
+    // Only ever moves down to the content bottom.
+    expect(arm).toContain("const target = streamContentScrollTop(viewport);");
+    expect(arm).toContain("if (target > viewport.scrollTop) viewport.scrollTop = target;");
+    // Hard deadline: the watch always ends, so it cannot linger on big sessions.
+    // A finite deadline always ends the watch (activation, turn end); only
+    // the working phase passes null and keeps it armed until stop.
+    expect(arm).toContain("deadline: deadlineMs === null ? 0 : window.setTimeout(stopFollowSettleWatch, deadlineMs)");
+    expect(arm).not.toContain("setInterval");
+    // Stop tears everything down (observers, timer, frame) and is idempotent.
+    expect(stop).toContain("restoredFollowWatchRef.current?.mutation.disconnect();");
+    expect(stop).toContain("restoredFollowWatchRef.current?.resize.disconnect();");
+    expect(stop).toContain("window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);");
+    expect(stop).toContain("window.cancelAnimationFrame(");
+    expect(stop).toContain("restoredFollowWatchRef.current = null;");
+    // Every ref the arming callback closes over must be declared before it.
+    for (const ref of [
+      "const viewportRef = useRef",
+      "const previousScrollMetrics = useRef",
+      "const followThreadLatest = useRef",
+      "const followHoldOffRef = useRef(false);",
+      "const restoredFollowFrameRef = useRef",
+      "const restoredFollowWatchRef = useRef",
+    ]) {
+      const declaredAt = source.indexOf(ref);
+      expect(declaredAt).toBeGreaterThan(-1);
+      expect(declaredAt).toBeLessThan(stopAt);
+    }
+    expect(source).toContain("const ACTIVATION_FOLLOW_SETTLE_MS = 600;");
+
+    const restoreStart = source.indexOf("renderedSessionIdRef.current = activeSessionId;");
     const restore = source.slice(
-      source.indexOf("renderedSessionIdRef.current = activeSessionId;"),
-      source.indexOf("}, [activeSessionId]);", source.indexOf("renderedSessionIdRef.current = activeSessionId;")),
+      restoreStart,
+      source.indexOf("}, [activeSessionId]);", restoreStart),
     );
     // Armed only when the restored position follows the tail: a detached
     // reader keeps the exact position they left.
-    expect(restore).toContain("if (followThreadLatest.current) {");
-    // The watch covers DOM changes and size changes of the active pane only,
-    // coalesced to one check per frame, and never polls.
-    expect(restore).toContain("new MutationObserver(scheduleRePin)");
-    expect(restore).toContain("new ResizeObserver(scheduleRePin)");
-    expect(restore).toContain("mutation?.observe(pane, {");
-    expect(restore).toContain("resize?.observe(pane);");
-    expect(restore).toContain("scheduled = window.requestAnimationFrame(rePin);");
-    expect(restore).toContain("if (scheduled) return;");
-    // Same guards as the bottom follower: never fight the user or a prepend.
-    expect(restore).toContain("renderedSessionIdRef.current !== activeSessionId");
-    expect(restore).toContain("!followThreadLatest.current");
-    expect(restore).toContain("followHoldOffRef.current");
-    expect(restore).toContain("previousScrollMetrics.current");
-    // Only ever moves down to the content bottom.
-    expect(restore).toContain("const target = streamContentScrollTop(viewport);");
-    expect(restore).toContain("if (target > viewport.scrollTop) viewport.scrollTop = target;");
-    // Hard deadline: the watch always ends, so it cannot linger on big sessions.
-    expect(restore).toContain("deadline: window.setTimeout(stop, ACTIVATION_FOLLOW_SETTLE_MS)");
-    expect(source).toContain("const ACTIVATION_FOLLOW_SETTLE_MS = 600;");
-    // Re-activation tears the previous watch down (observers, timer, frame).
-    expect(restore).toContain("restoredFollowWatchRef.current?.mutation.disconnect();");
-    expect(restore).toContain("restoredFollowWatchRef.current?.resize.disconnect();");
-    expect(restore).toContain("window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);");
-    expect(restore).not.toContain("setInterval");
+    expect(restore).toContain("armFollowSettleWatch(turnSettling ? null : ACTIVATION_FOLLOW_SETTLE_MS);");
+    // The switch itself must tear the previous watch down before restoring.
+    expect(restore.indexOf("stopFollowSettleWatch();")).toBeLessThan(restore.indexOf("viewport.scrollTop = restoreSessionScrollTop("));
+    // A turn ending is a structural commit with the same settling as an
+    // activation: the browser clamps scrollTop when the content shrinks before
+    // the final frame lands, and the version-keyed follower does not re-run.
+    // While the Session works the watch stays armed (no deadline): the
+    // throttled preview, gap consumption and folds change geometry in
+    // commits that carry no version change. A turn ending gets the bounded
+    // window; a detached reader stops the watch.
+    const settleAt = source.indexOf('const turnSettling = activeSession?.state === "working";');
+    expect(settleAt).toBeGreaterThan(-1);
+    const settle = source.slice(settleAt, source.indexOf("}, [turnSettling, armFollowSettleWatch, stopFollowSettleWatch]);", settleAt));
+    expect(settle).toContain("if (!followThreadLatest.current) {");
+    expect(settle).toContain("stopFollowSettleWatch();");
+    expect(settle).toContain("armFollowSettleWatch(turnSettling ? null : ACTIVATION_FOLLOW_SETTLE_MS);");
+    expect(settle).toContain("useLayoutEffect(");
+    expect(source).toContain("}, [turnSettling, armFollowSettleWatch, stopFollowSettleWatch]);");
   });
 });

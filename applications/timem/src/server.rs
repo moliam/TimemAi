@@ -1,40 +1,33 @@
+mod agent_api;
+mod choice;
 mod command_dedup;
 mod command_lane;
+mod context_composition;
 mod desktop_launch;
+mod endpoint_authoring;
+mod external_access;
+mod feishu_process;
 mod file_preview;
 mod mem_maintenance;
 mod model_endpoint_import;
 mod model_endpoint_share;
 mod response_preview;
 mod self_upgrade;
+mod session_model_telemetry;
 mod session_resource_monitor;
 mod session_work_file_monitor;
+mod skills;
+use timem_session::skills::{DefaultSkillAction, SkillAction, SkillLocations, SkillResult};
 mod websocket_delivery;
-
-#[cfg(test)]
-use command_dedup::COMMAND_DEDUP_CAPACITY;
-use command_dedup::{CommandDedupCache, CommandDedupState, MAX_COMMAND_DEDUP_RESULT_BYTES};
-use command_lane::TicketCommandLane;
-#[cfg(test)]
-use desktop_launch::{browser_auto_open_allowed_for, browser_command};
-use desktop_launch::{open_browser, open_directory_in_terminal, should_auto_open_browser};
-use mem_maintenance::*;
-use model_endpoint_import::{
-    scan_model_endpoint_imports, ModelEndpointImportCandidate, ModelEndpointImportCandidateReport,
-    MAX_MODEL_ENDPOINT_IMPORT_CANDIDATES,
-};
-use self_upgrade::{SharedUpgradeRuntime, UpgradePhase};
-use websocket_delivery::{command_ack, finish_command_dedup};
-#[cfg(test)]
-use websocket_delivery::{
-    command_lane, execute_browser_command, reserve_command_dedup, run_ordered_blocking_queue,
-};
+mod work_diagrams;
+use work_diagrams::WorkDiagrams;
 
 use crate::semantic_delivery::OrderedEventDelivery;
 use crate::session_groups::{
     load_session_groups, normalize_session_group_name, save_session_groups, SessionGroup,
     MAX_SESSION_GROUPS,
 };
+use crate::session_teams::render_resident_team;
 use crate::web_instance::{WebInstanceInfo, WebInstanceLease, WebInstanceRegistration};
 use crate::worker_roles::{
     load_role_library, load_roles, normalize_group_name, normalize_role_fields,
@@ -50,6 +43,7 @@ use crate::{
 use agent_core::chat_library::{
     ChatFavorite, ChatLibrary, ChatLibraryCapacity, ChatSearchHit, CreateFavoriteOutcome,
 };
+use agent_core::diagram;
 use agent_core::mcp::{McpRuntime, McpServerConfig, McpServerReport, McpStore, McpTool};
 use agent_core::session_store::{
     ChatCommandDeliveryState, ChatHistoryEventKind, ChatHistoryRecord, ChatHistoryRole,
@@ -86,8 +80,24 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+#[cfg(test)]
+use command_dedup::COMMAND_DEDUP_CAPACITY;
+use command_dedup::{CommandDedupCache, CommandDedupState, MAX_COMMAND_DEDUP_RESULT_BYTES};
+use command_lane::TicketCommandLane;
+#[cfg(test)]
+use desktop_launch::{browser_auto_open_allowed_for, browser_command};
+use desktop_launch::{open_browser, open_directory_in_terminal, should_auto_open_browser};
+use mem_maintenance::*;
+use model_endpoint_import::{
+    scan_model_endpoint_imports, ModelEndpointImportCandidate, ModelEndpointImportCandidateReport,
+    MAX_MODEL_ENDPOINT_IMPORT_CANDIDATES,
+};
+use self_upgrade::{SharedUpgradeRuntime, UpgradePhase};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use session_model_telemetry::{
+    restore_session_model_telemetry, SessionModelTelemetryState, WebModelTelemetry,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{IsTerminal, Write},
@@ -119,6 +129,11 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{broadcast, mpsc as tokio_mpsc, oneshot, Notify},
     time::{sleep, timeout, Instant},
+};
+use websocket_delivery::{command_ack, finish_command_dedup};
+#[cfg(test)]
+use websocket_delivery::{
+    command_lane, execute_browser_command, reserve_command_dedup, run_ordered_blocking_queue,
 };
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web_assets.rs"));
@@ -170,6 +185,9 @@ const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 /// serialized snapshot exceeds it, the context is not restored after restart
 /// (the session starts from an empty dynamic context instead of failing).
 const MAX_PROMPT_CONTEXT_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+/// Prefix on errors raised after the server has served, i.e. during graceful
+/// shutdown. Lets the entry point distinguish them from startup failures.
+pub const SHUTDOWN_PHASE_ERROR_PREFIX: &str = "graceful_shutdown_error:";
 const MAX_SESSION_UPLOADS: usize = 20;
 const MAX_BROWSER_COMMAND_BYTES: usize = 1024 * 1024;
 const BROWSER_COMMAND_QUEUE_CAPACITY: usize = 32;
@@ -228,6 +246,7 @@ struct AppState {
     /// 客户端上报的会话选中时间（ms）。仅视图排序元数据——供快照 LRU 排序与
     /// turns 预算使用，绝不承载领域状态；持久化为 mem 目录下的有界 JSON。
     session_view_focus: Arc<Mutex<BTreeMap<String, u64>>>,
+    choices: Arc<Mutex<timem_session::choice::Choices>>,
     command_dedup: Arc<Mutex<CommandDedupCache>>,
     semantic_delivery: Arc<SemanticEventDelivery>,
     web_instance: Arc<Mutex<WebInstanceLease>>,
@@ -235,6 +254,8 @@ struct AppState {
     command_lanes: Arc<Mutex<HashMap<String, Arc<TicketCommandLane>>>>,
     command_global_barrier: Arc<RwLock<()>>,
     mem_epoch: Arc<RwLock<u64>>,
+    agent_api: Arc<agent_api::AgentApi>,
+    external_access: Arc<external_access::Runtime>,
     debug: Option<Arc<DebugStore>>,
     runtime_log: RuntimeLog,
     lifecycle_diagnostics: LifecycleDiagnostics,
@@ -256,6 +277,8 @@ struct AppState {
     /// result. mailbox_tick suppresses their terminal notice while watched,
     /// so the receipt is not delivered twice.
     mailbox_send_receipt_watch: Arc<Mutex<BTreeSet<(String, String)>>>,
+    // Serializes mailbox index read/modify/write; never held during the fast-read wait.
+    mailbox_mutation: Arc<Mutex<()>>,
     /// Per-session send lanes: mailbox send handling waits synchronously for
     /// the fast-read receipt window off the bridge loop. Cross-session sends
     /// run in parallel (mailbox state files are per-session), while
@@ -440,6 +463,13 @@ struct ModelEndpointConfig {
     function_calling: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     capability_probe: Option<agent_core::PersistedCapabilityProbe>,
+    /// User preference: prefer the provider's native compaction. The UI only
+    /// offers it once the endpoint demonstrated the capability.
+    #[serde(default = "default_true")]
+    native_compaction: bool,
+    /// Core's durable probe result for the current endpoint identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_compaction_observation: Option<agent_core::NativeCompactionObservation>,
 }
 
 fn default_true() -> bool {
@@ -476,6 +506,9 @@ struct ModelEndpointReport {
     private_ca_configured: bool,
     reasoning_effort: Option<String>,
     function_calling: bool,
+    native_compaction: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_compaction_observation: Option<agent_core::NativeCompactionObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rate_limited_since_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -511,6 +544,18 @@ impl From<&ModelEndpointConfig> for ModelEndpointReport {
             private_ca_configured: !endpoint.private_ca_pem.is_empty(),
             reasoning_effort: endpoint.reasoning_effort.clone(),
             function_calling: endpoint.function_calling,
+            native_compaction: endpoint.native_compaction,
+            // A record for another identity says nothing about this endpoint.
+            native_compaction_observation: endpoint.native_compaction_observation.clone().filter(
+                |observation| {
+                    observation.identity
+                        == agent_core::native_compaction_identity_parts(
+                            &endpoint.api_protocol,
+                            &endpoint.base_url,
+                            &endpoint.model,
+                        )
+                },
+            ),
             rate_limited_since_ms: None,
             probing: false,
         }
@@ -746,6 +791,11 @@ impl Default for WebWorkInstructionView {
 #[derive(Debug, Clone, Serialize)]
 struct WebSession {
     session_id: String,
+    created_at_ms: i64,
+    /// Only on projections that omit turns. A sidebar must not load history or
+    /// use the transport's view-focus LRU to place a session by activity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omitted_turn_activity_at_ms: Option<u128>,
     display_name: String,
     group_id: Option<String>,
     ordinal: u32,
@@ -759,6 +809,8 @@ struct WebSession {
     max_llm_input_tokens: u32,
     tools: Vec<ToolSummary>,
     mcp_server_ids: Vec<String>,
+    /// False while the Session still follows the MEM default MCP selection.
+    mcp_selection_customized: bool,
     #[serde(skip)]
     mcp_config_revision: u64,
     #[serde(skip)]
@@ -766,6 +818,12 @@ struct WebSession {
     #[serde(skip)]
     preview_throttle: response_preview::PreviewThrottleState,
     runtime_profile: WebSessionRuntimeProfile,
+    #[serde(skip)]
+    user_system_prompt: String,
+    #[serde(skip)]
+    external_access: agent_core::session_store::ExternalAccessSettings,
+    // Effective Host projection only. A saved Feishu profile is not a listener.
+    accepts_external_input: bool,
     contexts: Vec<WebContext>,
     workers: Vec<WebWorker>,
     active_context_id: String,
@@ -776,7 +834,7 @@ struct WebSession {
     consumed_attachment_ids: BTreeSet<String>,
     messages: Vec<WebChatMessage>,
     turns: Vec<WebTurn>,
-    /// 仅快照投影：turns 被 hello 预算省略时为 true，可经 `session_turns_load`
+    /// 仅传输投影：恢复期间或超出 Hello 预算时可省略 turns，经 `session_turns_load`
     /// 取回；权威内存会话中恒为 false。
     #[serde(skip_serializing_if = "is_false")]
     turns_omitted: bool,
@@ -806,6 +864,10 @@ struct WebSession {
     #[serde(skip_serializing_if = "Option::is_none")]
     context_cleared_at_ms: Option<u128>,
     telemetry_reset_at_ms: Option<u128>,
+    /// Host-authoritative whole-history model telemetry projection. Derived
+    /// from the complete retained history rather than the slimmed snapshot
+    /// event window, so Session Insights never samples only the turn tail.
+    model_telemetry: SessionModelTelemetryState,
     /// Memo text saved in the restored prompt-context snapshot. A restart
     /// makes the memo inactive; this value only feeds the resume notice.
     #[serde(skip)]
@@ -879,6 +941,8 @@ struct WebSessionRuntime {
     /// Per-endpoint session reasoning selections keyed by endpoint id; they
     /// take precedence over the session-wide override.
     endpoint_reasoning_efforts: BTreeMap<String, String>,
+    /// Per-endpoint "allow automatic adjustment" switch; absent means off.
+    endpoint_reasoning_auto_adjust: BTreeMap<String, bool>,
     /// Per-endpoint session input-token window overrides keyed by endpoint id.
     endpoint_max_input_tokens: BTreeMap<String, u32>,
     settings: RuntimeSettings,
@@ -889,6 +953,7 @@ struct WebSessionRuntime {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct WebSessionRuntimeProfile {
+    reasoning_selection_revision: u64,
     model_endpoint_id: Option<String>,
     /// Host-observed route; pending binding snapshots apply before the next model API request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -899,6 +964,9 @@ struct WebSessionRuntimeProfile {
     reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     endpoint_reasoning_efforts: BTreeMap<String, String>,
+    /// Endpoint ids whose "allow automatic adjustment" switch is on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    endpoint_reasoning_auto_adjust: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     endpoint_max_input_tokens: BTreeMap<String, u32>,
     model: String,
@@ -913,6 +981,10 @@ struct WebSessionRuntimeProfile {
     bash_approval: String,
     work_instructions: String,
     include_reasoning_in_context: bool,
+    /// True when the Agent pins its own choice: the system switch is only the
+    /// default, so a restored Agent keeps an explicit choice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_reasoning_in_context_overridden: bool,
     api_key_configured: bool,
 }
 
@@ -945,6 +1017,9 @@ struct WebTurn {
     /// fact from an event stream that is trimmed for transport.
     #[serde(skip_serializing_if = "Option::is_none")]
     file_changes: Option<WebTurnFileChanges>,
+    /// Ordered publications and direct diagrams, independent of the event tail.
+    #[serde(skip_serializing_if = "WorkDiagrams::is_empty")]
+    work_diagrams: WorkDiagrams,
     /// Folding state behind `file_changes`; transport-only, never serialized.
     #[serde(skip)]
     file_change_state: TurnFileChangeAccumulator,
@@ -1003,24 +1078,36 @@ const TURN_FILE_CHANGES_LIMIT: usize = 128;
 const TURN_FILE_CHANGE_DIFF_BYTES: usize = 1024 * 1024;
 
 /// The `edits` array of a `core.action` topic payload, if it carries one.
-fn action_event_edits(payload: &Value) -> Vec<Value> {
+fn action_event_edits(payload: &Value) -> &[Value] {
     if payload
         .get("topic")
         .and_then(|topic| topic.get("name"))
         .and_then(Value::as_str)
         != Some(CORE_TOPIC_ACTION)
     {
-        return Vec::new();
+        return &[];
     }
     payload
         .get("payload")
         .and_then(|inner| inner.get("edits"))
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default()
 }
 
 impl TurnFileChangeAccumulator {
+    /// Borrow the evidence before moving the event into history or its preview.
+    /// An explicitly empty ledger is authoritative too.
+    fn observe_payload(&mut self, payload: &Value) -> bool {
+        let edits = action_event_edits(payload);
+        self.observe(edits);
+        if let Some(rows) = action_event_turn_edits(payload) {
+            self.observe_net(rows);
+            return true;
+        }
+        !edits.is_empty()
+    }
+
     /// Fold one `core.action` payload's `edits` array into the turn summary.
     fn observe(&mut self, edits: &[Value]) {
         for edit in edits {
@@ -1117,7 +1204,7 @@ impl TurnFileChangeAccumulator {
 /// The `turn_edits` array of a `core.action` topic payload, when the event
 /// carries ledger rows. Presence (even empty) marks authoritative net
 /// evidence: a created-then-deleted file legitimately yields no row.
-fn action_event_turn_edits(payload: &Value) -> Option<Vec<Value>> {
+fn action_event_turn_edits(payload: &Value) -> Option<&[Value]> {
     let topic = payload
         .get("topic")
         .and_then(|topic| topic.get("name"))
@@ -1131,7 +1218,7 @@ fn action_event_turn_edits(payload: &Value) -> Option<Vec<Value>> {
         .get("payload")
         .and_then(|inner| inner.get("turn_edits"))
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
 }
 
 /// Clamp ledger rows into the same bounded summary shape as the fold.
@@ -1285,6 +1372,8 @@ struct PendingWorkInstructionTurn {
     command_id: Option<String>,
     worker_roles: Vec<WorkerRole>,
     direct_resume: bool,
+    external_key: Option<String>,
+    legacy_external: bool,
     /// Preserves the runtime origin across the Host decision delay.
     entry_kind: String,
 }
@@ -1396,6 +1485,25 @@ fn session_view_recency(view_focus: &BTreeMap<String, u64>, session: &WebSession
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireEvent {
+    ChoiceUpdated {
+        choice: timem_session::choice::ChoiceProjection,
+    },
+    DefaultSkillResult {
+        request_id: String,
+        result: SkillResult,
+    },
+    DefaultSkillsChanged {
+        sessions_changed: bool,
+        template_changed: bool,
+    },
+    SkillResult {
+        session_id: String,
+        request_id: String,
+        result: SkillResult,
+    },
+    SkillsChanged {
+        session_id: String,
+    },
     SessionTurns {
         session_id: String,
         turns: Vec<WebTurn>,
@@ -1419,6 +1527,10 @@ enum WireEvent {
     SessionUpdated {
         session: Box<WebSession>,
     },
+    SessionExternalInputChanged {
+        session_id: String,
+        accepts_external_input: bool,
+    },
     SessionRenamed {
         session_id: String,
         display_name: String,
@@ -1439,6 +1551,10 @@ enum WireEvent {
         session_id: String,
         reset_at_ms: u128,
     },
+    SessionModelTelemetryUpdated {
+        session_id: String,
+        telemetry: WebModelTelemetry,
+    },
     SessionResourceUsage {
         session_id: String,
         sampled_at_ms: u128,
@@ -1454,6 +1570,12 @@ enum WireEvent {
     },
     SessionGroupsUpdated {
         groups: Vec<SessionGroup>,
+    },
+    /// A Session moved into, out of, or between teams. The Web protocol has
+    /// carried this event since groups were introduced; the Host now emits it.
+    SessionGroupChanged {
+        session_id: String,
+        group_id: Option<String>,
     },
     SessionOrderUpdated {
         group_id: Option<String>,
@@ -1501,6 +1623,11 @@ enum WireEvent {
         key: String,
         value: String,
         runtime_profile: WebSessionRuntimeProfile,
+    },
+    SessionSystemPromptResult {
+        session_id: String,
+        request_id: String,
+        text: String,
     },
     SessionWorkInstructionUpdated {
         session_id: String,
@@ -1653,10 +1780,22 @@ enum WireEvent {
         session_id: String,
         detail: ToolDetail,
     },
+    /// MEM default flags changed; no Session selection is implied by this event.
+    McpDefaultsChanged {
+        servers: Vec<McpServerReport>,
+    },
     McpUpdated {
         session_id: Option<String>,
         servers: Vec<McpServerReport>,
         enabled_server_ids: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp_selection_customized: Option<bool>,
+    },
+    /// Connection-local receipt. Session selections travel in ordered updates instead.
+    McpGroupShareResult {
+        request_id: String,
+        session_id: String,
+        added: usize,
     },
     McpServerSecretsRevealed {
         server_id: String,
@@ -1735,6 +1874,7 @@ struct WebSessionResourceUsage {
 
 #[derive(Debug, Clone, Serialize)]
 struct WebSnapshot {
+    choices: Vec<timem_session::choice::ChoiceProjection>,
     server: ServerInfo,
     sessions: Vec<WebSession>,
     role_library: WorkerRoleLibrary,
@@ -1745,6 +1885,11 @@ struct WebSnapshot {
 struct ServerInfo {
     version: String,
     protocol_version: u8,
+    supports_skill_count: bool,
+    supports_session_system_prompt: bool,
+    supports_default_skills: bool,
+    supports_session_create_endpoint: bool,
+    supports_external_access: bool,
     port: u16,
     bind_host: String,
     public_access: bool,
@@ -1898,11 +2043,26 @@ struct ModelEndpointInput {
     reasoning_effort: Option<String>,
     #[serde(default = "default_true")]
     function_calling: bool,
+    #[serde(default = "default_true")]
+    native_compaction: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientCommand {
+    ChoiceConfirm {
+        session_id: String,
+        choice_id: String,
+        #[serde(flatten)]
+        selection: timem_session::choice::ChoiceSelection,
+    },
+    DefaultSkills {
+        action: DefaultSkillAction,
+    },
+    Skills {
+        session_id: String,
+        action: SkillAction,
+    },
     MailboxClear {
         session_id: String,
     },
@@ -1914,6 +2074,8 @@ enum ClientCommand {
         workspace_dir: Option<String>,
         #[serde(default)]
         group_id: Option<String>,
+        #[serde(default)]
+        model_endpoint_id: Option<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
     },
@@ -2199,10 +2361,33 @@ enum ClientCommand {
         endpoint_id: String,
         reasoning_effort: String,
     },
+    /// Per-endpoint "allow automatic adjustment" switch for the `reason_effort`
+    /// tool. Off by default; on exposes the tool and lets model steps store
+    /// the resulting level as the session's own selection.
+    SessionEndpointReasoningAutoAdjustUpdate {
+        session_id: String,
+        endpoint_id: String,
+        enabled: bool,
+    },
     SessionEndpointMaxInputTokensUpdate {
         session_id: String,
         endpoint_id: String,
         max_input_tokens: Option<u32>,
+    },
+    /// Per-Agent "include thinking chain in context" switch. The system switch
+    /// is only the default: `Some` pins an explicit choice that survives a
+    /// restore, `None` drops the pin so the Agent follows the system again.
+    SessionIncludeReasoningInContextUpdate {
+        session_id: String,
+        enabled: Option<bool>,
+    },
+    SessionSystemPromptGet {
+        session_id: String,
+    },
+    SessionSystemPromptUpdate {
+        session_id: String,
+        text: String,
+        previous: String,
     },
     SessionWorkInstructionRefresh {
         session_id: String,
@@ -2271,6 +2456,15 @@ enum ClientCommand {
         server_id: String,
         enabled: bool,
     },
+    /// Enable the source Session's MCP servers in every other Session of its group.
+    McpSessionShareGroup {
+        session_id: String,
+    },
+    /// MEM-level default: whether new and still-following Sessions enable this server.
+    McpServerDefaultToggle {
+        server_id: String,
+        default_enabled: bool,
+    },
     McpServerReconnect {
         session_id: String,
         server_id: String,
@@ -2333,6 +2527,12 @@ enum ClientCommand {
 impl ClientCommand {
     fn mutation_lane(&self) -> Option<String> {
         match self {
+            Self::DefaultSkills { .. }
+            | Self::Skills {
+                action: SkillAction::Share { .. } | SkillAction::ShareGroup,
+                ..
+            } => Some("global".to_string()),
+            Self::Skills { session_id, .. } => Some(format!("session:{session_id}")),
             Self::TurnHistoryPage { .. }
             | Self::HistoryPage { .. }
             | Self::SessionTurnLocate { .. }
@@ -2390,6 +2590,7 @@ impl ClientCommand {
             } => Some("session-groups".to_string()),
             Self::SessionCreate { .. } => Some("session:create".to_string()),
             Self::McpServerUpsert { config, .. } => Some(format!("mcp:{}", config.id)),
+            Self::McpServerDefaultToggle { server_id, .. } => Some(format!("mcp:{server_id}")),
             Self::SessionRename { session_id, .. }
             | Self::SessionRestartCwdResolve { session_id, .. }
             | Self::SessionApiKeyUpdate { session_id, .. }
@@ -2400,6 +2601,7 @@ impl ClientCommand {
             | Self::ChatMessageDelete { session_id, .. }
             | Self::TurnSubmit { session_id, .. }
             | Self::TurnSupplement { session_id, .. }
+            | Self::ChoiceConfirm { session_id, .. }
             | Self::TurnCancel { session_id, .. }
             | Self::MessageQueueUpdate { session_id, .. }
             | Self::MessageQueueRemove { session_id, .. }
@@ -2413,7 +2615,11 @@ impl ClientCommand {
             | Self::SessionRuntimeUpdate { session_id, .. }
             | Self::SessionReasoningEffortUpdate { session_id, .. }
             | Self::SessionEndpointReasoningEffortUpdate { session_id, .. }
+            | Self::SessionEndpointReasoningAutoAdjustUpdate { session_id, .. }
             | Self::SessionEndpointMaxInputTokensUpdate { session_id, .. }
+            | Self::SessionIncludeReasoningInContextUpdate { session_id, .. }
+            | Self::SessionSystemPromptGet { session_id }
+            | Self::SessionSystemPromptUpdate { session_id, .. }
             | Self::SessionWorkInstructionRefresh { session_id }
             | Self::SessionWorkInstructionSelectionUpdate { session_id, .. }
             | Self::SessionUsageReset { session_id }
@@ -2421,6 +2627,7 @@ impl ClientCommand {
             | Self::ModelEndpointApply { session_id, .. }
             | Self::ModelEndpointChainApply { session_id, .. }
             | Self::McpSessionToggle { session_id, .. }
+            | Self::McpSessionShareGroup { session_id }
             | Self::McpServerReconnect { session_id, .. }
             | Self::TimerCreate { session_id, .. }
             | Self::TimerDelete { session_id, .. }
@@ -2434,7 +2641,12 @@ impl ClientCommand {
     fn uses_global_mutation_barrier(&self) -> bool {
         matches!(
             self,
-            Self::RuntimeUpdate { .. }
+            Self::DefaultSkills { .. }
+                | Self::Skills {
+                    action: SkillAction::Share { .. } | SkillAction::ShareGroup,
+                    ..
+                }
+                | Self::RuntimeUpdate { .. }
                 | Self::MemSwitch { .. }
                 | Self::MemTemporaryRetentionUpdate { .. }
                 | Self::MemConversationCapacityUpdate { .. }
@@ -2448,6 +2660,8 @@ impl ClientCommand {
                 | Self::SystemResourceCapsEscalate { .. }
                 | Self::MemTemporaryItemsDelete { .. }
                 | Self::McpServerDelete { .. }
+                | Self::McpSessionShareGroup { .. }
+                | Self::McpServerDefaultToggle { .. }
                 | Self::ModelEndpointUpsert { .. }
                 | Self::ModelEndpointDelete { .. }
                 | Self::ModelEndpointDeleteMany { .. }
@@ -2468,7 +2682,17 @@ impl ClientCommand {
     fn result_is_sensitive(&self) -> bool {
         matches!(
             self,
-            Self::SessionApiKeyReveal { .. }
+            Self::DefaultSkills {
+                action: DefaultSkillAction::Scan | DefaultSkillAction::Content { .. },
+            } | Self::Skills {
+                action: SkillAction::Content { .. }
+                    | SkillAction::EnabledCount
+                    | SkillAction::Scan
+                    | SkillAction::Targets { .. },
+                ..
+            } | Self::SessionSystemPromptGet { .. }
+                | Self::SessionSystemPromptUpdate { .. }
+                | Self::SessionApiKeyReveal { .. }
                 | Self::McpServerSecretsReveal { .. }
                 | Self::ModelEndpointSecretReveal { .. }
                 | Self::ModelEndpointShareExport { .. }
@@ -2478,7 +2702,9 @@ impl ClientCommand {
     fn result_is_direct(&self) -> bool {
         matches!(
             self,
-            Self::ModelEndpointShareImport { .. }
+            Self::DefaultSkills { .. } | Self::Skills { .. } | Self::ModelEndpointShareImport { .. }
+                | Self::SessionSystemPromptGet { .. }
+                | Self::SessionSystemPromptUpdate { .. }
                 | Self::TurnHistoryPage { .. }
                 | Self::HistoryPage { .. }
                 | Self::SessionTurnLocate { .. }
@@ -2499,6 +2725,7 @@ impl ClientCommand {
                 | Self::ModelEndpointSecretReveal { .. }
                 | Self::ModelEndpointShareExport { .. }
                 | Self::ModelEndpointImportScan { .. }
+                | Self::McpSessionShareGroup { .. }
                 | Self::MemTemporaryItemsList
                 | Self::MemTemporaryItemsDelete { .. }
                 | Self::MemStorageUsageQuery
@@ -2573,6 +2800,7 @@ pub async fn run(
         crate::os::LaunchParent::capture()
     };
     let template = WorkerTemplate::from_environment(&launch)?;
+    let agent_api = Arc::new(agent_api::AgentApi::new(launch.agent_api));
     let preferred_web_port = preferred_web_port(&template.initial_space);
     println!("Starting Timem Web and restoring the selected workspace...");
     let token = launch
@@ -2666,6 +2894,7 @@ pub async fn run(
         listen_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
         session_restore_in_progress: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         public_access: launch.public_access,
+        choices: Default::default(),
         manager,
         template: Arc::new(template),
         mem,
@@ -2683,6 +2912,8 @@ pub async fn run(
         command_lanes: Arc::new(Mutex::new(HashMap::new())),
         command_global_barrier: Arc::new(RwLock::new(())),
         mem_epoch: Arc::new(RwLock::new(1)),
+        agent_api,
+        external_access: Default::default(),
         debug,
         runtime_log,
         lifecycle_diagnostics: diagnostics.clone(),
@@ -2694,6 +2925,7 @@ pub async fn run(
         mem_mail_runtime: Arc::new(MemMailRuntime::default()),
         mailbox_state_cache: Arc::new(Mutex::new(HashMap::new())),
         mailbox_send_receipt_watch: Arc::new(Mutex::new(BTreeSet::new())),
+        mailbox_mutation: Default::default(),
         mailbox_send_lane_locks: Arc::new(Mutex::new(HashMap::new())),
         resource_samples: Arc::new(session_resource_monitor::ResourceSampleCache::new()),
         file_previews: Arc::new(file_preview::FilePreviewLinks::default()),
@@ -2714,6 +2946,7 @@ pub async fn run(
     session_resource_monitor::spawn_session_resource_monitor(state.clone());
     session_work_file_monitor::spawn_session_work_file_monitor(state.clone());
     spawn_mailbox_scheduler(state.clone());
+    choice::spawn_scheduler(state.clone());
     spawn_conversation_rolling_loop(state.clone());
 
     let listener = bind_web_listener(launch.port, launch.public_access, preferred_web_port)
@@ -2800,6 +3033,7 @@ pub async fn run(
     }
     spawn_idle_temporary_maintenance_loop(state.clone());
     spawn_model_endpoint_health_scanner(state.clone());
+    spawn_startup_native_compaction_probes(&state);
     let shutdown_reason = Arc::new(Mutex::new(None));
     let serve_result = axum::serve(
         listener,
@@ -2815,7 +3049,12 @@ pub async fn run(
     .map_err(|error| error.to_string());
     serve_result?;
     diagnostics.event("graceful_shutdown_cleanup_started", serde_json::Value::Null);
-    cleanup_guard.cleanup()?;
+    // The server did start and serve; anything failing from here on is a
+    // shutdown-phase error. Tag it so the entry point reports it as such
+    // instead of "could not start".
+    cleanup_guard
+        .cleanup()
+        .map_err(|error| format!("{SHUTDOWN_PHASE_ERROR_PREFIX}{error}"))?;
     agent_core::resource_caps::cleanup_instance_resource_limits();
     diagnostics.event("graceful_shutdown_completed", serde_json::Value::Null);
     let reason = shutdown_reason
@@ -2962,6 +3201,8 @@ impl WebRuntimeCleanupGuard {
 
     fn cleanup(mut self) -> Result<(), String> {
         let result = shutdown_web_runtime(&self.state);
+        // Mark cleaned regardless of outcome: Drop must never repeat a shutdown
+        // that already ran, whether or not it reported an error.
         self.cleaned = true;
         result
     }
@@ -3018,7 +3259,9 @@ fn persist_prompt_context_snapshots(
             .prompt_context_path_for_session(&session_id)
             .try_exists()
             .map_err(|error| format!("prompt_context_stat_failed:{error}"))?;
-        // Invalidate first: any export/write failure must not retain an older generation.
+        // Invalidate first: any export/write failure must not retain an older
+        // generation. The snapshot is a single-use handoff; a stale one is
+        // worse than none because restore would resurrect the wrong context.
         if let Err(error) = remove_prompt_context_snapshot(state, &session_id) {
             first_error.get_or_insert(error);
             continue;
@@ -3035,6 +3278,16 @@ fn persist_prompt_context_snapshots(
                 if let Err(error) = write_prompt_context_snapshot(state, &session_id, &snapshot) {
                     first_error.get_or_insert(error);
                 }
+            }
+            // A busy worker cannot answer within the bounded shutdown wait, so
+            // its context cannot be exported and the invalidated snapshot stays
+            // gone. That is an expected skip during shutdown, not a runtime
+            // failure: report it, but do not fail the shutdown (which would
+            // surface as a bogus "could not start" on the next launch).
+            Ok(Err(error)) | Err(error) if error == "prompt_context_export_timeout" => {
+                eprintln!(
+                    "[timem_web_warning] prompt_context_export_skipped session_id={session_id:?} reason={error}"
+                );
             }
             // Shutdown continues, but the caller receives the persistence failure.
             Ok(Err(error)) | Err(error) => {
@@ -3136,6 +3389,8 @@ fn write_prompt_context_snapshot(
 }
 
 fn shutdown_web_runtime(state: &AppState) -> Result<(), String> {
+    state.external_access.clear();
+    state.agent_api.clear_scoped();
     let mut first_error = None;
     match state.web_instance_registration.lock() {
         Ok(mut registration) => {
@@ -3503,6 +3758,9 @@ fn debug_html_response(body: axum::body::Bytes) -> Response {
 }
 fn client_command_trace_fields(command: &ClientCommand) -> (&'static str, Option<String>) {
     match command {
+        ClientCommand::DefaultSkills {
+            action: DefaultSkillAction::ApplyAll { .. },
+        } => ("default_skills_apply_all", None),
         ClientCommand::TurnSubmit { session_id, .. } => ("turn_submit", Some(session_id.clone())),
         ClientCommand::TurnSupplement { session_id, .. } => {
             ("turn_supplement", Some(session_id.clone()))
@@ -3886,6 +4144,7 @@ fn build_router(state: AppState, port: u16) -> Router {
             health: get(health),
             snapshot: get(snapshot),
             attach_sessions: get(attach_sessions),
+            artifact: get(published_artifact),
             upload: post(upload_file),
             performance_trace: post(performance_trace),
             debug_browse: get(debug_browse),
@@ -3897,11 +4156,20 @@ fn build_router(state: AppState, port: u16) -> Router {
             upgrade_check: post(upgrade_check),
             upgrade_apply: post(upgrade_apply),
             upgrade_restart: post(upgrade_restart),
+            external_access: get(external_access::get)
+                .put(external_access::put)
+                .post(external_access::export_connection),
+            external_access_probe: post(external_access::feishu_probe),
+            agent_status: get(agent_api::status),
+            agent_submit: post(agent_api::submit),
+            agent_result: get(agent_api::result),
+            agent_recent: get(agent_api::recent),
             websocket: get(websocket),
             static_assets: get(static_asset),
         },
         MAX_UPLOAD_BYTES + 64 * 1024,
         4 * 1024,
+        64 * 1024,
     )
 }
 
@@ -3970,6 +4238,47 @@ async fn attach_sessions(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(json!({ "sessions": attach_sessions_snapshot(&state) })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ArtifactQuery {
+    token: Option<String>,
+    session_id: String,
+    id: String,
+}
+
+async fn published_artifact(
+    State((state, _)): State<(AppState, u16)>,
+    Query(query): Query<ArtifactQuery>,
+    headers: HeaderMap,
+    connect_info: ConnectInfo<SocketAddr>,
+) -> Response {
+    if !authorized_api_request(&state, query.token.as_deref(), &headers, *connect_info) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !diagram::valid_id(&query.id) || ensure_session_exists(&state, &query.session_id).is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(store) = current_session_store(&state) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    // Return data to the viewer, never an SVG document in the application origin.
+    match tokio::task::spawn_blocking(move || store.published_diagram(&query.session_id, &query.id))
+        .await
+    {
+        Ok(Ok(image)) => (
+            [
+                ("cache-control", "private, no-store"),
+                ("x-content-type-options", "nosniff"),
+            ],
+            Json(image),
+        )
+            .into_response(),
+        Ok(Err("artifact_not_found" | "artifact_session_unavailable")) => {
+            StatusCode::NOT_FOUND.into_response()
+        }
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn upload_file(
@@ -4791,21 +5100,45 @@ fn assistant_speaker_name() -> String {
     "ASSISTANT".to_string()
 }
 
+#[cfg(test)]
 fn handle_command_with_id(
     state: &AppState,
     port: u16,
     command_id: Option<&str>,
     command: ClientCommand,
 ) -> Result<Option<WireEvent>, String> {
+    handle_command_with_external_access(state, port, command_id, command, None)
+}
+
+fn handle_command_with_external_access(
+    state: &AppState,
+    port: u16,
+    command_id: Option<&str>,
+    command: ClientCommand,
+    external: Option<&agent_api::Access>,
+) -> Result<Option<WireEvent>, String> {
     match command {
+        ClientCommand::DefaultSkills { action } => {
+            return skills::handle_defaults(state, command_id, action)
+        }
+        ClientCommand::Skills { session_id, action } => {
+            return skills::handle(state, command_id, session_id, action)
+        }
         ClientCommand::SessionCreate {
             display_name,
             workspace_dir,
             group_id,
+            model_endpoint_id,
             env,
         } => {
-            let session_id =
-                create_session_in_group(state, display_name, workspace_dir, group_id, env)?;
+            let session_id = create_session_in_group(
+                state,
+                display_name,
+                workspace_dir,
+                group_id,
+                model_endpoint_id.as_deref(),
+                env,
+            )?;
             let session = state
                 .sessions
                 .lock()
@@ -4816,6 +5149,30 @@ fn handle_command_with_id(
             if let Some(event) = work_instruction_notice_event(state, &session_id) {
                 publish_semantic(state, event);
             }
+            // A new member changes every teammate's roster; the new
+            // Session's own roster is pushed when its worker binds.
+            let teammates = {
+                let sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned")?;
+                let group = sessions
+                    .get(&session_id)
+                    .and_then(|session| session.group_id.clone());
+                group
+                    .map(|group| {
+                        sessions
+                            .values()
+                            .filter(|peer| {
+                                peer.session_id != session_id
+                                    && peer.group_id.as_deref() == Some(group.as_str())
+                            })
+                            .map(|peer| peer.session_id.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+            let _ = sync_team_rosters(state, &teammates);
             let event = WireEvent::SessionCreated {
                 session: Box::new(session),
             };
@@ -4883,6 +5240,28 @@ fn handle_command_with_id(
                 .ok_or_else(|| "session_not_found".to_string())?
                 .display_name = display_name.clone();
             persist_web_session(state, &session_id)?;
+            // A roster lists peers by display name, so a rename re-renders
+            // every teammate's block (the renamed Session's own block never
+            // lists itself and is unchanged).
+            let teammates = {
+                let sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned")?;
+                let group = sessions
+                    .get(&session_id)
+                    .and_then(|session| session.group_id.clone());
+                group
+                    .map(|group| {
+                        sessions
+                            .values()
+                            .filter(|peer| peer.group_id.as_deref() == Some(group.as_str()))
+                            .map(|peer| peer.session_id.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+            let _ = sync_team_rosters(state, &teammates);
             let event = WireEvent::SessionRenamed {
                 session_id,
                 display_name,
@@ -4918,6 +5297,9 @@ fn handle_command_with_id(
                 group.name = name;
                 Ok(())
             })?;
+            // The team name is the first line of every member's roster.
+            let members = group_members(state, &group_id);
+            let _ = sync_team_rosters(state, &members);
             let event = WireEvent::SessionGroupsUpdated { groups };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
@@ -4989,8 +5371,59 @@ fn handle_command_with_id(
             session_id,
             group_id,
         } => {
-            let _legacy_move_request = (session_id, group_id);
-            return Err("session_group_assignment_fixed".to_string());
+            // `None` moves the Session out of every team (back to Unsorted).
+            // The membership (`group_id`) is the only persisted fact; the
+            // roster text is derived from it and re-pushed to every affected
+            // worker below, so no second copy of the roster exists anywhere.
+            if let Some(group_id) = group_id.as_deref() {
+                if !current_mem_state(state)?
+                    .session_groups
+                    .iter()
+                    .any(|group| group.id == group_id)
+                {
+                    return Err("session_group_not_found".to_string());
+                }
+            }
+            let before = {
+                let mut sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned".to_string())?;
+                let Some(session) = sessions.get_mut(&session_id) else {
+                    return Err("session_not_found".to_string());
+                };
+                if session.group_id == group_id {
+                    drop(sessions);
+                    let event = WireEvent::SessionGroupChanged {
+                        session_id,
+                        group_id,
+                    };
+                    publish_semantic(state, event.clone());
+                    return Ok(Some(event));
+                }
+                let before = session.group_id.clone();
+                session.group_id = group_id.clone();
+                // Joining a bucket appends after its last member so the
+                // manual order already inside that bucket is untouched.
+                let next_ordinal = sessions
+                    .values()
+                    .filter(|peer| peer.session_id != session_id && peer.group_id == group_id)
+                    .map(|peer| peer.ordinal)
+                    .max()
+                    .map_or(0, |max| max.saturating_add(1));
+                sessions.get_mut(&session_id).expect("held").ordinal = next_ordinal;
+                before
+            };
+            // Outside the session lock: the helper takes it itself.
+            let targets = team_sync_targets(state, &session_id, before.as_deref());
+            persist_web_session(state, &session_id)?;
+            sync_team_rosters(state, &targets)?;
+            let event = WireEvent::SessionGroupChanged {
+                session_id,
+                group_id,
+            };
+            publish_semantic(state, event.clone());
+            return Ok(Some(event));
         }
         ClientCommand::SessionReorder {
             group_id,
@@ -5151,6 +5584,10 @@ fn handle_command_with_id(
             toggle_session_timer(state, &session_id, &timer_id, enabled)?;
         }
         ClientCommand::MailboxClear { session_id } => {
+            let _mutation = state
+                .mailbox_mutation
+                .lock()
+                .map_err(|_| "mailbox_mutation_poisoned")?;
             let mut mailbox = load_mailbox_state(state, &session_id)?;
             let self_name = mailbox.mailbox_name.clone();
             let mut retained = Vec::new();
@@ -5185,7 +5622,7 @@ fn handle_command_with_id(
             );
         }
         ClientCommand::MailboxGet { session_id } => {
-            let mailbox = load_mailbox_state(state, &session_id)?;
+            let mailbox = load_mailbox_state_syncing_team(state, &session_id)?;
             publish_semantic(
                 state,
                 WireEvent::MailboxUpdated {
@@ -5222,6 +5659,26 @@ fn handle_command_with_id(
         }
         ClientCommand::SessionDelete { session_id } => {
             let worker_ids = session_worker_ids(state, &session_id)?;
+            // Capture the departing member's team before it leaves the store
+            // so the remaining members' rosters can be re-rendered below.
+            let former_teammates = state
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|sessions| {
+                    let group = sessions.get(&session_id)?.group_id.clone()?;
+                    Some(
+                        sessions
+                            .values()
+                            .filter(|peer| {
+                                peer.session_id != session_id
+                                    && peer.group_id.as_deref() == Some(group.as_str())
+                            })
+                            .map(|peer| peer.session_id.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .unwrap_or_default();
             {
                 let mut manager = state
                     .manager
@@ -5232,6 +5689,9 @@ fn handle_command_with_id(
                 }
             }
             current_session_store(state)?.delete_session(&session_id)?;
+            state.external_access.remove(&session_id);
+            choice::remove_session(state, &session_id);
+            agent_api::close_turn(state, &session_id, None);
             session_tool_repo(state, &session_id)?.delete_session_data()?;
             state
                 .sessions
@@ -5244,6 +5704,7 @@ fn handle_command_with_id(
                     cache.remove(&path);
                 }
             }
+            let _ = sync_team_rosters(state, &former_teammates);
             let event = WireEvent::SessionDeleted { session_id };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
@@ -5477,14 +5938,18 @@ fn handle_command_with_id(
                     }));
                 }
                 if let Some(turn) = turn_for_command_id(state, &session_id, command_id)? {
-                    redeliver_recorded_turn(
-                        state,
-                        &session_id,
-                        command_id,
-                        input_kind.as_deref(),
-                        &text,
-                        &turn,
-                    )?;
+                    // Concurrent external retries can reach this lookup after
+                    // HTTP preflight. Never re-drive an existing external Turn.
+                    if !command_id.starts_with(agent_api::COMMAND_PREFIX) {
+                        redeliver_recorded_turn(
+                            state,
+                            &session_id,
+                            command_id,
+                            input_kind.as_deref(),
+                            &text,
+                            &turn,
+                        )?;
+                    }
                     return Ok(Some(WireEvent::TurnUpdated { session_id, turn }));
                 }
             }
@@ -5526,6 +5991,13 @@ fn handle_command_with_id(
                     }
                     nonempty_text(text, "turn text")?
                 };
+                if let Some((permit, id)) = external.zip(command_id) {
+                    if let Some(turn) =
+                        agent_api::submit_scoped(state, &session_id, id, text.clone(), permit)?
+                    {
+                        return Ok(Some(WireEvent::TurnUpdated { session_id, turn }));
+                    }
+                }
                 let worker_roles =
                     resolve_worker_roles(state, &session_id, &role_ids, role_id.as_deref())?;
                 let (turn_in_progress, queue_nonempty) = {
@@ -5545,6 +6017,11 @@ fn handle_command_with_id(
                     if resume_directly {
                         return Err("resume_directly_requires_idle_session".to_string());
                     }
+                    // External Agent requests never join the browser queue: the
+                    // caller receives an explicit busy outcome and decides itself.
+                    if command_id.is_some_and(|id| id.starts_with(agent_api::COMMAND_PREFIX)) {
+                        return Err("session_busy".to_string());
+                    }
                     let command_id = command_id
                         .ok_or_else(|| "message_queue_command_id_required".to_string())?;
                     let message_queue = enqueue_next_turn_intent(
@@ -5561,7 +6038,7 @@ fn handle_command_with_id(
                         message_queue,
                     }));
                 }
-                submit_turn_with_selected_attachments_and_kind(
+                submit_turn_with_kind_and_scope(
                     state,
                     &session_id,
                     text,
@@ -5573,6 +6050,8 @@ fn handle_command_with_id(
                     } else {
                         "task"
                     },
+                    None,
+                    external.is_some(),
                 )?
             };
             return Ok(Some(WireEvent::TurnUpdated { session_id, turn }));
@@ -5661,6 +6140,13 @@ fn handle_command_with_id(
                 session_id: session_id.clone(),
                 message_queue: message_queue_projection(state, &session_id)?,
             }));
+        }
+        ClientCommand::ChoiceConfirm {
+            session_id,
+            choice_id,
+            selection,
+        } => {
+            choice::confirm(state, &session_id, &choice_id, selection)?;
         }
         ClientCommand::TurnSupplement {
             session_id,
@@ -5795,6 +6281,9 @@ fn handle_command_with_id(
                     }
                     return Err(error);
                 }
+                if let Some(turn_id) = cancelled_session.cancelling_turn_id.as_deref() {
+                    agent_api::close_turn(state, &session_id, Some(turn_id));
+                }
                 publish_semantic(
                     state,
                     WireEvent::TurnCancelling {
@@ -5928,35 +6417,20 @@ fn handle_command_with_id(
             return Ok(None);
         }
         ClientCommand::SessionTurnsLoad { session_id } => {
-            let turns = state
+            let (mut turns, active, cancelling) = state
                 .sessions
                 .lock()
-                .map(|sessions| {
-                    sessions
-                        .get(&session_id)
-                        .map(|session| {
-                            let active_turn_id = session.active_turn_id.clone();
-                            let cancelling = session.cancelling_turn_id.clone();
-                            session
-                                .turns
-                                .iter()
-                                .map(|turn| {
-                                    let is_live = Some(turn.turn_id.clone()) == active_turn_id
-                                        || Some(turn.turn_id.clone()) == cancelling
-                                        || turn.state == "working";
-                                    let mut projected = if is_live {
-                                        turn.clone()
-                                    } else {
-                                        slim_restored_turn_for_snapshot(turn)
-                                    };
-                                    slim_turn_for_snapshot_transport(&mut projected);
-                                    projected
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default()
+                .map_err(|_| "session_store_poisoned")?
+                .get(&session_id)
+                .map(|session| {
+                    (
+                        session.turns.clone(),
+                        session.active_turn_id.clone(),
+                        session.cancelling_turn_id.clone(),
+                    )
                 })
                 .unwrap_or_default();
+            project_session_turns(&mut turns, active.as_deref(), cancelling.as_deref());
             return Ok(Some(WireEvent::SessionTurns { session_id, turns }));
         }
         ClientCommand::TurnHistoryPage {
@@ -6083,12 +6557,94 @@ fn handle_command_with_id(
             decision,
             payload,
         } => {
+            if topic_name == agent_core::CORE_TOPIC_EXTERNAL_REPLY {
+                return Err("private_topic".into());
+            }
             let always_allow = decision == "always_allow";
             let decision = match decision.as_str() {
                 "accept" | "always_allow" => HostDecision::Accept,
                 "decline" => HostDecision::Decline,
                 _ => return Err("invalid_topic_reply_decision".to_string()),
             };
+            if topic_name == agent_core::endpoint::CONFIRM {
+                let Some((id, worker)) = request_id.as_deref().zip(worker_id.as_deref()) else {
+                    return Err("endpoint_confirmation_missing_scope".into());
+                };
+                if always_allow || !is_primary_worker(state, &session_id, worker) {
+                    return Err("invalid_endpoint_confirmation".into());
+                }
+                let pending = {
+                    let sessions = state
+                        .sessions
+                        .lock()
+                        .map_err(|_| "session_store_poisoned")?;
+                    sessions
+                        .get(&session_id)
+                        .and_then(|session| {
+                            let active = session.active_turn_id.as_deref()?;
+                            let turn = session.turns.iter().find(|turn| turn.turn_id == active)?;
+                            turn.events.iter().rev().find(|item| {
+                                item.source == "core_topic"
+                                    && item.payload["worker_id"] == worker
+                                    && item.payload["payload"]["request_id"] == id
+                                    && matches!(
+                                        item.payload["topic"]["name"].as_str(),
+                                        Some(
+                                            agent_core::endpoint::CONFIRM
+                                                | agent_core::endpoint::RESOLVED
+                                        )
+                                    )
+                            })
+                        })
+                        .is_some_and(|item| {
+                            item.payload["topic"]["name"] == agent_core::endpoint::CONFIRM
+                        })
+                };
+                if !pending {
+                    return Err("stale_endpoint_confirmation".into());
+                }
+                let reply = TopicReply::new(session_id.clone(), topic_name, decision, json!({}))
+                    .with_request_id(id);
+                relay_topic_reply_to_requesting_worker(state, &session_id, Some(worker), reply)?;
+                return Ok(None);
+            }
+            if topic_name == diagram::REVIEW {
+                let Some((id, worker)) = request_id.as_deref().zip(worker_id.as_deref()) else {
+                    return Err("diagram_reply_missing_scope".into());
+                };
+                if always_allow || !diagram::valid_reply(decision, &payload) {
+                    return Err("invalid_diagram_reply".into());
+                }
+                let pending = {
+                    let sessions = state
+                        .sessions
+                        .lock()
+                        .map_err(|_| "session_store_poisoned")?;
+                    sessions
+                        .get(&session_id)
+                        .and_then(|session| {
+                            let active = session.active_turn_id.as_deref()?;
+                            session.turns.iter().find(|turn| turn.turn_id == active)
+                        })
+                        .is_some_and(|turn| {
+                            turn.events.iter().rev().any(|item| {
+                                item.source == "core_topic"
+                                    && item.payload["topic"]["name"] == diagram::REVIEW
+                                    && item.payload["worker_id"] == worker
+                                    && item.payload["payload"]["request_id"] == id
+                            })
+                        })
+                };
+                if !pending {
+                    return Err("stale_diagram_reply".into());
+                }
+                let reply = TopicReply::new(session_id.clone(), topic_name, decision, payload)
+                    .with_request_id(id);
+                relay_topic_reply_to_requesting_worker(state, &session_id, Some(worker), reply)?;
+                // Do not synthesize shell approval history. Only the worker's
+                // matching result determines whether a reference is valid.
+                return Ok(None);
+            }
             let approval_summary = decision_summary(&topic_name, decision, &payload);
             if topic_name == CORE_TOPIC_WORK_INSTRUCTION_LOAD {
                 if resolve_work_instruction_decision(
@@ -6154,7 +6710,11 @@ fn handle_command_with_id(
             );
             // Propagate config change to all active sessions
             let field = runtime_config_field_from_key(&key)?;
-            propagate_runtime_config_to_sessions(state, field, &report.value);
+            if field == agent_core::RuntimeConfigField::IncludeReasoningInContext {
+                propagate_reasoning_default(state, report.value == "on")?;
+            } else {
+                propagate_runtime_config_to_sessions(state, field, &report.value);
+            }
         }
         ClientCommand::SessionRuntimeUpdate {
             session_id,
@@ -6173,6 +6733,32 @@ fn handle_command_with_id(
                     runtime_profile,
                 },
             );
+        }
+        ClientCommand::SessionSystemPromptGet { session_id } => {
+            let request_id = command_id.ok_or("session_system_prompt_request_id_required")?;
+            let sessions = state
+                .sessions
+                .lock()
+                .map_err(|_| "session_store_poisoned")?;
+            let session = sessions.get(&session_id).ok_or("session_not_found")?;
+            return Ok(Some(WireEvent::SessionSystemPromptResult {
+                text: session.user_system_prompt.clone(),
+                session_id,
+                request_id: request_id.into(),
+            }));
+        }
+        ClientCommand::SessionSystemPromptUpdate {
+            session_id,
+            text,
+            previous,
+        } => {
+            let request_id = command_id.ok_or("session_system_prompt_request_id_required")?;
+            let text = update_session_system_prompt(state, &session_id, text, &previous)?;
+            return Ok(Some(WireEvent::SessionSystemPromptResult {
+                text,
+                session_id,
+                request_id: request_id.into(),
+            }));
         }
         ClientCommand::SessionWorkInstructionRefresh { session_id } => {
             let work_instruction = refresh_session_work_instruction(state, &session_id)?;
@@ -6240,6 +6826,25 @@ fn handle_command_with_id(
                 },
             );
         }
+        ClientCommand::SessionEndpointReasoningAutoAdjustUpdate {
+            session_id,
+            endpoint_id,
+            enabled,
+        } => {
+            let runtime_profile = update_session_endpoint_reasoning_auto_adjust(
+                state,
+                &session_id,
+                &endpoint_id,
+                enabled,
+            )?;
+            publish_semantic(
+                state,
+                WireEvent::SessionRuntimeUpdated {
+                    session_id,
+                    runtime_profile,
+                },
+            );
+        }
         ClientCommand::SessionEndpointMaxInputTokensUpdate {
             session_id,
             endpoint_id,
@@ -6259,30 +6864,45 @@ fn handle_command_with_id(
                 },
             );
         }
+        ClientCommand::SessionIncludeReasoningInContextUpdate {
+            session_id,
+            enabled,
+        } => {
+            let runtime_profile =
+                update_session_include_reasoning_in_context(state, &session_id, enabled)?;
+            publish_semantic(
+                state,
+                WireEvent::SessionRuntimeUpdated {
+                    session_id,
+                    runtime_profile,
+                },
+            );
+        }
         ClientCommand::SessionUsageReset { session_id } => {
             let reset_at_ms = now_ms();
-            {
+            let telemetry = {
                 let mut sessions = state
                     .sessions
                     .lock()
                     .map_err(|_| "session_store_poisoned".to_string())?;
                 let session = sessions.get_mut(&session_id).ok_or("session_not_found")?;
                 session.telemetry_reset_at_ms = Some(reset_at_ms);
-            }
-            let stored = {
-                let sessions = state
-                    .sessions
-                    .lock()
-                    .map_err(|_| "session_store_poisoned".to_string())?;
-                let session = sessions.get(&session_id).ok_or("session_not_found")?;
-                stored_session_from_web_session(state, session)
+                session.model_telemetry.clear_observations();
+                session.model_telemetry.projection()
             };
-            current_session_store(state)?.upsert_session(&stored)?;
+            persist_web_session(state, &session_id)?;
             let event = WireEvent::SessionUsageReset {
                 session_id: session_id.clone(),
                 reset_at_ms,
             };
             publish_semantic(state, event.clone());
+            publish_semantic(
+                state,
+                WireEvent::SessionModelTelemetryUpdated {
+                    session_id,
+                    telemetry,
+                },
+            );
         }
         ClientCommand::SessionResourceUsageQuery { session_id } => {
             ensure_session_exists(state, &session_id)?;
@@ -6364,22 +6984,10 @@ fn handle_command_with_id(
                 .flatten();
             let endpoint_id = upsert_model_endpoint(state, *endpoint)?;
             let updated_endpoint = model_endpoint_config(state, &endpoint_id)?;
-            let event = WireEvent::ModelEndpointsUpdated {
-                endpoints: model_endpoint_reports(state)?,
-            };
-            publish_semantic(state, event.clone());
-            if let Some(previous_endpoint) = previous_endpoint {
-                for (session_id, runtime_profile) in
-                    sync_endpoint_runtime_fields(state, &previous_endpoint, &updated_endpoint)?
-                {
-                    publish_semantic(
-                        state,
-                        WireEvent::SessionRuntimeUpdated {
-                            session_id,
-                            runtime_profile,
-                        },
-                    );
-                }
+            let event =
+                publish_endpoint_change(state, previous_endpoint.as_ref(), &updated_endpoint)?;
+            if native_compaction_probe_due_on_save(&updated_endpoint) {
+                spawn_native_compaction_probe(state, &updated_endpoint.id);
             }
             return Ok(Some(event));
         }
@@ -6519,6 +7127,46 @@ fn handle_command_with_id(
             let event = mcp_updated_event(state, Some(session_id))?;
             publish_semantic(state, event.clone());
             return Ok(Some(event));
+        }
+        ClientCommand::McpServerDefaultToggle {
+            server_id,
+            default_enabled,
+        } => {
+            {
+                let mut mem = state
+                    .mem
+                    .lock()
+                    .map_err(|_| "mem_state_poisoned".to_string())?;
+                let mut configs = mem.mcp_configs.clone();
+                let config = configs
+                    .iter_mut()
+                    .find(|config| config.id == server_id)
+                    .ok_or_else(|| "mcp_server_not_found".to_string())?;
+                config.default_enabled = default_enabled;
+                mem.mcp_store.save(&configs)?;
+                mem.mcp_configs = configs;
+            }
+            // Sessions that never chose their own set keep following the new default.
+            for session_id in apply_default_mcp_to_following_sessions(state)? {
+                persist_web_session(state, &session_id)?;
+                let event = mcp_updated_event(state, Some(session_id))?;
+                publish_semantic(state, event);
+            }
+            // Everyone needs the new flag; only the definition list changes here.
+            let event = WireEvent::McpDefaultsChanged {
+                servers: mcp_reports(&current_mem_state(state)?),
+            };
+            publish_semantic(state, event.clone());
+            return Ok(Some(event));
+        }
+        ClientCommand::McpSessionShareGroup { session_id } => {
+            let request_id = command_id.ok_or("mcp_request_id_required")?.to_string();
+            let added = share_mcp_with_group(state, &session_id)?;
+            return Ok(Some(WireEvent::McpGroupShareResult {
+                request_id,
+                session_id,
+                added,
+            }));
         }
         ClientCommand::McpServerReconnect {
             session_id,
@@ -6866,10 +7514,13 @@ fn handle_command_with_id(
                 .settings = settings.clone();
             // The persisted system setting outranks the launch default so new
             // and restored Sessions inherit it.
-            if let Ok(mut template_settings) = state.template.settings.lock() {
-                template_settings.include_reasoning_in_context = enabled;
-            }
-            update_all_worker_include_reasoning_in_context(state, enabled)?;
+            state
+                .template
+                .settings
+                .lock()
+                .map_err(|_| "template_settings_poisoned")?
+                .include_reasoning_in_context = enabled;
+            propagate_reasoning_default(state, enabled)?;
             let event = WireEvent::MemSettingsUpdated {
                 temporary_retention_days: settings.temporary_retention_days,
                 temporary_capacity_bytes: settings.temporary_capacity_bytes,
@@ -7282,6 +7933,9 @@ fn switch_mem_space(
             .sessions
             .lock()
             .map_err(|_| "session_store_poisoned".to_string())?;
+        state.external_access.clear();
+        choice::clear(state);
+        state.agent_api.clear_scoped();
         sessions.clear();
     }
     {
@@ -7322,7 +7976,12 @@ fn mcp_reports(mem: &WebMemState) -> Vec<McpServerReport> {
         .map(|config| {
             mem.mcp_reports
                 .get(&config.id)
+                .filter(|report| report.config.same_connection(config))
                 .cloned()
+                .map(|mut report| {
+                    report.config.default_enabled = config.default_enabled;
+                    report
+                })
                 .unwrap_or_else(|| McpServerReport {
                     config: config.clone(),
                     state: if config.enabled {
@@ -7345,7 +8004,11 @@ fn upsert_mcp_server(state: &AppState, mut config: McpServerConfig) -> Result<()
         .mem
         .lock()
         .map_err(|_| "mem_state_poisoned".to_string())?;
+    // Only the dedicated default toggle may change the MEM policy. In particular,
+    // an older client or a stale editor must not overwrite someone else's toggle.
+    config.default_enabled = false;
     if let Some(existing) = mem.mcp_configs.iter().find(|item| item.id == config.id) {
+        config.default_enabled = existing.default_enabled;
         merge_redacted_mcp_values(&mut config, existing);
     }
     if let Some(existing) = mem.mcp_configs.iter_mut().find(|item| item.id == config.id) {
@@ -7475,6 +8138,102 @@ fn delete_mcp_server(state: &AppState, server_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Ids of definitions enabled for Sessions that have not chosen their own set.
+fn default_mcp_server_ids(state: &AppState) -> Result<Vec<String>, String> {
+    let mem = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned".to_string())?;
+    let mut ids: Vec<_> = mem
+        .mcp_configs
+        .iter()
+        .filter(|config| config.enabled && config.default_enabled)
+        .map(|config| config.id.clone())
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
+/// Called under the global mutation barrier. An absent group is not a shared
+/// group. A no-op must not turn a follower into a customized Session.
+fn share_mcp_with_group(state: &AppState, session_id: &str) -> Result<usize, String> {
+    let (group, mut server_ids) = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned".to_string())?;
+        let source = sessions.get(session_id).ok_or("session_not_found")?;
+        let Some(group) = source.group_id.clone() else {
+            return Ok(0);
+        };
+        (group, source.mcp_server_ids.clone())
+    };
+    {
+        let mem = state
+            .mem
+            .lock()
+            .map_err(|_| "mem_state_poisoned".to_string())?;
+        server_ids.retain(|id| {
+            mem.mcp_configs
+                .iter()
+                .any(|config| config.enabled && &config.id == id)
+        });
+    }
+    if server_ids.is_empty() {
+        return Ok(0);
+    }
+    let changed = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned".to_string())?;
+        let mut changed = Vec::new();
+        for peer in sessions.values_mut() {
+            if peer.session_id == session_id || peer.group_id.as_ref() != Some(&group) {
+                continue;
+            }
+            let before = peer.mcp_server_ids.len();
+            for id in &server_ids {
+                if !peer.mcp_server_ids.contains(id) {
+                    peer.mcp_server_ids.push(id.clone());
+                }
+            }
+            if peer.mcp_server_ids.len() != before {
+                peer.mcp_server_ids.sort();
+                peer.mcp_selection_customized = true;
+                peer.mcp_config_revision = peer.mcp_config_revision.saturating_add(1);
+                changed.push(peer.session_id.clone());
+            }
+        }
+        changed
+    };
+    for peer in &changed {
+        persist_web_session(state, peer)?;
+        publish_semantic(state, mcp_updated_event(state, Some(peer.clone()))?);
+    }
+    Ok(changed.len())
+}
+
+/// A Session that still follows the default must see a changed default on its next
+/// turn, so the new set is written into its effective selection.
+fn apply_default_mcp_to_following_sessions(state: &AppState) -> Result<Vec<String>, String> {
+    let default_ids = default_mcp_server_ids(state)?;
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned".to_string())?;
+    let mut changed = Vec::new();
+    for session in sessions.values_mut() {
+        if session.mcp_selection_customized || session.mcp_server_ids == default_ids {
+            continue;
+        }
+        session.mcp_server_ids = default_ids.clone();
+        session.mcp_config_revision = session.mcp_config_revision.saturating_add(1);
+        changed.push(session.session_id.clone());
+    }
+    Ok(changed)
+}
+
 fn enable_mcp_for_session(
     state: &AppState,
     session_id: &str,
@@ -7508,6 +8267,8 @@ fn enable_mcp_for_session(
     if session.mcp_server_ids != before {
         session.mcp_config_revision = session.mcp_config_revision.saturating_add(1);
     }
+    // Choosing is what makes a Session independent, even when the choice changes nothing.
+    session.mcp_selection_customized = true;
     Ok(())
 }
 
@@ -7556,11 +8317,9 @@ fn schedule_mcp_server_refresh(state: &AppState, server_id: &str) -> Result<bool
         if !config.enabled {
             return Ok(false);
         }
-        if mem
-            .mcp_reports
-            .get(server_id)
-            .is_some_and(|report| report.config == config && report.state == "connecting")
-        {
+        if mem.mcp_reports.get(server_id).is_some_and(|report| {
+            report.config.same_connection(&config) && report.state == "connecting"
+        }) {
             return Ok(false);
         }
         mem.mcp_reports.insert(
@@ -7596,17 +8355,25 @@ fn schedule_mcp_server_refresh(state: &AppState, server_id: &str) -> Result<bool
                 },
             };
             let connected = report.state == "connected";
-            let accepted = state.mem.lock().ok().is_some_and(|mut mem| {
-                if mem.space != space || !mem.mcp_configs.iter().any(|current| current == &config) {
-                    return false;
-                }
-                mem.mcp_reports.insert(config.id.clone(), report);
-                true
-            });
-            if !accepted {
+            // The report is only accepted while it still describes the current
+            // mem state and connection; a config replaced meanwhile is stale.
+            let still_current = |mem: &WebMemState| {
+                mem.space == space
+                    && mem
+                        .mcp_configs
+                        .iter()
+                        .any(|current| current.same_connection(&config))
+            };
+            if !state.mem.lock().ok().is_some_and(|mem| still_current(&mem)) {
                 runtime.disconnect(&config.id);
                 return;
             }
+            // Mark the sessions before the connected report becomes visible:
+            // a connected report means the discovered tools are ready, and
+            // every session using this server must already carry the pending
+            // revision that applies them. Observers that act on the report
+            // would otherwise race the marking and apply a revision that is
+            // bumped again right after.
             let session_ids = if connected {
                 mark_sessions_using_mcp_server(&state, &config.id).unwrap_or_default()
             } else {
@@ -7625,6 +8392,17 @@ fn schedule_mcp_server_refresh(state: &AppState, server_id: &str) -> Result<bool
                     })
                     .unwrap_or_default()
             };
+            let accepted = state.mem.lock().ok().is_some_and(|mut mem| {
+                if !still_current(&mem) {
+                    return false;
+                }
+                mem.mcp_reports.insert(config.id.clone(), report);
+                true
+            });
+            if !accepted {
+                runtime.disconnect(&config.id);
+                return;
+            }
             for session_id in session_ids {
                 if let Ok(event) = mcp_updated_event(&state, Some(session_id)) {
                     publish_semantic(&state, event);
@@ -7714,7 +8492,7 @@ fn sync_session_mcp(state: &AppState, session_id: &str) -> Result<(), String> {
     for config in &configs {
         let cached = cached_reports
             .get(&config.id)
-            .filter(|report| report.config == *config && report.state == "connected")
+            .filter(|report| report.config.same_connection(config) && report.state == "connected")
             .map(|report| report.tools.clone());
         if let Some(discovered) = cached {
             tools.extend(discovered);
@@ -7768,20 +8546,26 @@ fn sync_session_mcp(state: &AppState, session_id: &str) -> Result<(), String> {
 
 fn mcp_updated_event(state: &AppState, session_id: Option<String>) -> Result<WireEvent, String> {
     let servers = mcp_reports(&current_mem_state(state)?);
-    let enabled_server_ids = match session_id.as_deref() {
+    let (enabled_server_ids, mcp_selection_customized) = match session_id.as_deref() {
         Some(session_id) => state
             .sessions
             .lock()
             .map_err(|_| "session_store_poisoned".to_string())?
             .get(session_id)
-            .map(|session| session.mcp_server_ids.clone())
+            .map(|session| {
+                (
+                    session.mcp_server_ids.clone(),
+                    Some(session.mcp_selection_customized),
+                )
+            })
             .ok_or_else(|| "session_not_found".to_string())?,
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
     Ok(WireEvent::McpUpdated {
         session_id,
         servers,
         enabled_server_ids,
+        mcp_selection_customized,
     })
 }
 
@@ -7808,6 +8592,7 @@ fn create_session(
         state,
         display_name,
         requested_workspace,
+        None,
         None,
         env_overrides,
     )
@@ -7857,6 +8642,7 @@ fn create_session_in_group(
     display_name: Option<String>,
     requested_workspace: Option<String>,
     group_id: Option<String>,
+    model_endpoint_id: Option<&str>,
     env_overrides: BTreeMap<String, String>,
 ) -> Result<String, String> {
     if let Some(group_id) = group_id.as_deref() {
@@ -7868,26 +8654,41 @@ fn create_session_in_group(
             return Err("session_group_not_found".to_string());
         }
     }
+    // Resolve a single saved route before allocating a session or starting its worker.
+    // Legacy callers can still supply env overrides instead of a binding.
+    if model_endpoint_id.is_some() && !env_overrides.is_empty() {
+        return Err("session_endpoint_env_conflict".to_string());
+    }
+    let endpoint = model_endpoint_id
+        .map(|id| model_endpoint_config(state, id))
+        .transpose()?;
     let session_id = generate_session_id(state)?;
     let tool_repo = session_tool_repo(state, &session_id)?;
     let current_dir = state
         .template
         .resolve_workspace(requested_workspace.as_deref())?;
     let mut settings = state.template.session_settings(&env_overrides)?;
-    apply_session_sticky_key(&mut settings.config, &session_id);
+    if endpoint.is_none() {
+        apply_session_sticky_key(&mut settings.config, &session_id);
+    }
     let session_env = state.template.session_env(&settings, &env_overrides);
-    let runtime = WebSessionRuntime {
+    let mut runtime = WebSessionRuntime {
         model_endpoint_id: None,
         active_model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
         endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
         endpoint_max_input_tokens: BTreeMap::new(),
         settings,
         env: session_env,
         env_overrides,
         forward_compatible_cache: BTreeMap::new(),
     };
+    if let Some(endpoint) = endpoint {
+        bind_endpoint_to_runtime(&mut runtime, &session_id, &endpoint)?;
+        runtime.model_endpoint_ids.push(endpoint.id);
+    }
     let max_llm_input_tokens = runtime.settings.config.max_llm_input_tokens;
     let runtime_profile = WebSessionRuntimeProfile::from_runtime(&runtime);
     let global_roles = current_mem_state(state)?.role_library.roles;
@@ -7898,6 +8699,12 @@ fn create_session_in_group(
         runtime.settings.work_instruction_mode,
         None,
     )?;
+    // Get the current default before acquiring the Session lock.
+    let mcp_server_ids = default_mcp_server_ids(state)?;
+    // Snapshot before publication, even if the session never opens its Skill panel.
+    current_session_store(state)?
+        .skill_library(&session_id, SkillLocations::from_env())?
+        .initialize()?;
     {
         let mut sessions = state
             .sessions
@@ -7909,9 +8716,6 @@ fn create_session_in_group(
             .max()
             .map(|value| value.saturating_add(1))
             .unwrap_or(0);
-        // MCP definitions are mem-scoped, but enablement is Session-scoped.
-        // New Sessions start empty and users opt in explicitly from the MCP panel.
-        let mcp_server_ids = Vec::new();
         let (mcp_config_revision, applied_mcp_config_revision) =
             initial_mcp_revisions(&mcp_server_ids);
         let session_display_name = display_name
@@ -7931,6 +8735,11 @@ fn create_session_in_group(
             WebSession {
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: session_id.clone(),
+                user_system_prompt: String::new(),
+                external_access: Default::default(),
+                accepts_external_input: state.agent_api.enabled(),
+                created_at_ms: now_ms_i64(),
+                omitted_turn_activity_at_ms: None,
                 turns_omitted: false,
                 group_id,
                 display_name: session_display_name,
@@ -7947,6 +8756,7 @@ fn create_session_in_group(
                 max_llm_input_tokens,
                 tools: tool_repo.list()?,
                 mcp_server_ids,
+                mcp_selection_customized: false,
                 mcp_config_revision,
                 applied_mcp_config_revision,
                 runtime_profile,
@@ -7970,6 +8780,7 @@ fn create_session_in_group(
                 timers: Vec::new(),
                 context_cleared_at_ms: None,
                 telemetry_reset_at_ms: None,
+                model_telemetry: SessionModelTelemetryState::default(),
                 previous_memo_for_notice: None,
                 message_queue: SessionMessageQueue::new(MAX_NEXT_TURN_INTENTS),
                 pending_completion_message_id: None,
@@ -8144,7 +8955,7 @@ fn migrate_spool_envelopes(
     spool_dir: &Path,
     peer_names: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    for (_path, mut mail) in crate::mailbox::scan_mails(spool_dir) {
+    for (path, mut mail) in crate::mailbox::scan_mails(spool_dir) {
         let old_from = mail.from.clone();
         let old_to = mail.to.clone();
         if let Some(to) = peer_names.get(&mail.to) {
@@ -8154,7 +8965,7 @@ fn migrate_spool_envelopes(
             mail.from = from.clone();
         }
         if mail.from != old_from || mail.to != old_to {
-            crate::mailbox::write_mail(&crate::mailbox::mailbox_spool_root(), &mail)?;
+            crate::mailbox::rewrite_migrated_envelope(&path, &mail)?;
         }
     }
     Ok(())
@@ -8370,7 +9181,7 @@ fn restore_stored_sessions_with_runtime_restart_marker(
         match restore_stored_session(state, stored, record_runtime_restart) {
             Ok(()) => {
                 restored.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                publish_restored_session(state, &session_id);
+                publish_restored_session(state, &session_id, true);
             }
             Err(error) => eprintln!(
                 "[timem_web_session_restore_error] session_id={session_id:?} reason={error}"
@@ -8398,12 +9209,12 @@ fn restore_stored_sessions_with_runtime_restart_marker(
             let session_id = stored.session_id.clone();
             match restore_stored_session(&state, stored, record_runtime_restart) {
                 Ok(()) => {
-                    restored.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let first = restored.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                     // Progressive visibility: publish each restored session
                     // immediately so connected clients see the list fill up
                     // (newest first) instead of waiting for the whole
                     // background restore to finish.
-                    publish_restored_session(&state, &session_id);
+                    publish_restored_session(&state, &session_id, first);
                 }
                 Err(error) => eprintln!(
                     "[timem_web_session_restore_error] session_id={session_id:?} reason={error}"
@@ -8417,13 +9228,16 @@ fn restore_stored_sessions_with_runtime_restart_marker(
     Ok(restored.load(std::sync::atomic::Ordering::SeqCst))
 }
 
-fn publish_restored_session(state: &AppState, session_id: &str) {
-    if let Some(session) = state
+fn publish_restored_session(state: &AppState, session_id: &str, first: bool) {
+    let session = state
         .sessions
         .lock()
         .ok()
-        .and_then(|sessions| sessions.get(session_id).cloned())
-    {
+        .and_then(|sessions| sessions.get(session_id).cloned());
+    if let Some(mut session) = session {
+        // A final Hello will follow. Keep the landing page readable, but do
+        // not broadcast every background timeline twice or bypass diff caps.
+        project_session_history(&mut session, !first);
         publish_semantic(
             state,
             WireEvent::SessionCreated {
@@ -8737,6 +9551,7 @@ fn interrupted_turn_from_queued_message(
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         },
     )
@@ -8769,9 +9584,13 @@ fn append_interrupted_queued_message_history(
 
 fn restore_stored_session(
     state: &AppState,
-    stored: StoredSession,
+    mut stored: StoredSession,
     record_runtime_restart: bool,
 ) -> Result<(), String> {
+    if let Err(error) = agent_core::validate_user_system_prompt(&stored.user_system_prompt) {
+        eprintln!("[timem_web_warning] invalid_stored_session_system_prompt: {error}");
+        stored.user_system_prompt.clear();
+    }
     let stored_current_dir = PathBuf::from(&stored.current_dir);
     let stored_workspace_available = stored_current_dir.is_dir();
     let current_dir = if stored_workspace_available {
@@ -8785,6 +9604,17 @@ fn restore_stored_session(
     };
     if record_runtime_restart {
         append_runtime_restart_history_marker(state, &stored.session_id)?;
+    }
+    // Migrate legacy followers once before exposing them. A broken Skill file must
+    // not prevent access to session history or grant fallback permissions.
+    if let Err(error) = current_session_store(state)?
+        .skill_library(&stored.session_id, SkillLocations::from_env())?
+        .initialize()
+    {
+        eprintln!(
+            "[timem_skill_restore_failed] session_id={:?} reason={error}",
+            stored.session_id
+        );
     }
     let explicit_overrides = stored.env_overrides.clone().unwrap_or_default();
     let stored_env = if stored.env.is_empty() {
@@ -8804,6 +9634,7 @@ fn restore_stored_session(
         model_endpoint_ids: stored.model_endpoint_ids.clone(),
         reasoning_effort_override: stored.reasoning_effort_override.clone(),
         endpoint_reasoning_efforts: stored.endpoint_reasoning_efforts.clone(),
+        endpoint_reasoning_auto_adjust: stored.endpoint_reasoning_auto_adjust.clone(),
         endpoint_max_input_tokens: stored.endpoint_max_input_tokens.clone(),
         settings,
         env: session_env,
@@ -8869,8 +9700,32 @@ fn restore_stored_session(
         SESSION_HISTORY_PAGE_LIMIT,
     )?;
     let history_records = history_page.records;
+    let telemetry_reset_at_ms = stored
+        .telemetry_reset_at_ms
+        .and_then(|value| u128::try_from(value).ok());
+    let model_telemetry = match restore_session_model_telemetry(
+        &current_session_store(state)?,
+        &stored.session_id,
+        telemetry_reset_at_ms,
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(error) => {
+            state.runtime_log.record(
+                "session_model_telemetry_restore_failed",
+                json!({
+                    "session_id": stored.session_id,
+                    "reason": error,
+                }),
+            );
+            eprintln!(
+                "[timem_web_warning] session_model_telemetry_restore_failed session_id={:?} reason={error}",
+                stored.session_id
+            );
+            SessionModelTelemetryState::default()
+        }
+    };
     let messages = restored_messages_from_history_records(&history_records);
-    let mut turns = restored_turns_from_history_records(&history_records);
+    let mut turns = restored_turns_from_history_records(history_records);
     mark_restored_interrupted_turn(
         &mut turns,
         stored.state,
@@ -8884,8 +9739,14 @@ fn restore_stored_session(
         .map(|debug| debug.session_dir(&stored.session_id))
         .transpose()?
         .map(|path| path.display().to_string());
-    let (mcp_config_revision, applied_mcp_config_revision) =
-        initial_mcp_revisions(&stored.mcp_server_ids);
+    // The default can change while a follower is offline. Its stored list is
+    // only the last effective selection, not an independent choice.
+    let mcp_server_ids = if stored.mcp_selection_customized {
+        stored.mcp_server_ids.clone()
+    } else {
+        default_mcp_server_ids(state)?
+    };
+    let (mcp_config_revision, applied_mcp_config_revision) = initial_mcp_revisions(&mcp_server_ids);
     let restored_message_queue = load_message_queue_resilient(state, &stored.session_id);
     // A real process restart keeps the queued, never-dispatched user input in
     // the message queue instead of flushing it into chat history: the user
@@ -8924,6 +9785,14 @@ fn restore_stored_session(
             WebSession {
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: stored.session_id.clone(),
+                user_system_prompt: stored.user_system_prompt.clone(),
+                external_access: stored.external_access.clone(),
+                accepts_external_input: external_access::general_enabled(
+                    &stored.external_access,
+                    state.agent_api.enabled(),
+                ),
+                created_at_ms: stored.created_at_ms,
+                omitted_turn_activity_at_ms: None,
                 turns_omitted: false,
                 group_id: stored.group_id.clone(),
                 display_name: stored.display_name.clone(),
@@ -8945,7 +9814,8 @@ fn restore_stored_session(
                 debug_dir,
                 max_llm_input_tokens,
                 tools,
-                mcp_server_ids: stored.mcp_server_ids.clone(),
+                mcp_server_ids,
+                mcp_selection_customized: stored.mcp_selection_customized,
                 mcp_config_revision,
                 applied_mcp_config_revision,
                 runtime_profile,
@@ -8968,9 +9838,8 @@ fn restore_stored_session(
                 active_memo: None,
                 timers,
                 context_cleared_at_ms: None,
-                telemetry_reset_at_ms: stored
-                    .telemetry_reset_at_ms
-                    .and_then(|value| u128::try_from(value).ok()),
+                telemetry_reset_at_ms,
+                model_telemetry,
                 previous_memo_for_notice: None,
                 message_queue,
                 pending_completion_message_id: None,
@@ -9199,6 +10068,7 @@ fn restored_messages_from_history_records(records: &[ChatHistoryRecord]) -> Vec<
     let mut seen_ids = BTreeSet::new();
     records
         .iter()
+        .filter(|record| matches!(record, ChatHistoryRecord::Message { .. }))
         .cloned()
         .filter_map(web_message_from_history_record)
         // Identical duplicated records must collapse to one message: client
@@ -9215,7 +10085,27 @@ fn restored_messages_from_history_records(records: &[ChatHistoryRecord]) -> Vec<
 const RESTORED_EVENT_TEXT_LIMIT_BYTES: usize = 256;
 const RESTORED_EVENT_DEPTH_LIMIT: usize = 12;
 
-fn truncate_restored_event_value(value: Value, depth: usize) -> Value {
+fn truncate_restored_event_value(mut value: Value, depth: usize) -> Value {
+    // A reviewed SVG is answer content, not an action preview. Preserve only
+    // its bounded, revalidated source, not arbitrary extra history fields.
+    if depth == 0 && value["topic"]["name"] == diagram::RESULT {
+        let confirmed = diagram::confirmed_source(&value["payload"]).is_some();
+        // Keep the topic envelope even for declined or invalid drafts. A null
+        // event would violate the wire contract for every snapshot consumer.
+        let diagram = value
+            .get_mut("payload")
+            .and_then(Value::as_object_mut)
+            .and_then(|inner| inner.remove("diagram"));
+        let mut projection = truncate_restored_event_value(value, 1);
+        if confirmed {
+            if let Some(mut diagram) = diagram {
+                projection["payload"]["diagram"] = json!({
+                    "width":diagram["width"], "height":diagram["height"], "source":diagram["source"].take()
+                });
+            }
+        }
+        return projection;
+    }
     match value {
         Value::String(text) => {
             if text.len() <= RESTORED_EVENT_TEXT_LIMIT_BYTES {
@@ -9321,6 +10211,21 @@ fn slim_restored_action_event(payload: Value, raw_payload: &Value) -> Value {
     if let Some(command) = slim_attributes.get("command") {
         inner.insert("command".to_string(), command.clone());
     }
+    // A directory change and a read-only inspection have the same action
+    // name. Preserve just the bounded, structured discriminator and target
+    // so the preview can distinguish them without fetching raw tool history.
+    // Never truncate an input into a different operation or copy extra keys.
+    if inner.get("action").and_then(Value::as_str) == Some("self_tool") {
+        let input = &payload["payload"]["input"];
+        if input.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| {
+                matches!(key.as_str(), "type" | "new_path") && value.is_string()
+            })
+        }) && input == &raw_payload["payload"]["input"]
+        {
+            inner.insert("input".into(), input.clone());
+        }
+    }
     // 用户反馈：重启（或刷新）后「本轮文件修改」总结卡整块消失，只剩折叠的
     // Thought/Action——恢复时 core.action 被精简成白名单字段，edits（文件修改证据的
     // 唯一来源）被丢掉了。这里按恢复预算重建一份：文件、op、行数、skip 全留，
@@ -9385,9 +10290,15 @@ fn clamp_restored_diff(text: &str, limit: usize) -> (String, bool) {
     (prefix, true)
 }
 
-fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<WebTurn> {
+// Restoration appends contiguous sequence numbers in file order. Until the
+// final trim there are no previews, gaps or removals, unlike a live WebTurn.
+fn next_restored_timeline_seq(turn: &WebTurn) -> u64 {
+    (turn.user_entries.len() + turn.events.len()) as u64
+}
+
+fn restored_turns_from_history_records(records: Vec<ChatHistoryRecord>) -> Vec<WebTurn> {
     let mut turns = BTreeMap::<String, WebTurn>::new();
-    for record in records.iter().cloned() {
+    for record in records {
         match record {
             ChatHistoryRecord::Message {
                 role,
@@ -9415,6 +10326,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                     history_event_count: 0,
 
                     file_changes: None,
+                    work_diagrams: WorkDiagrams::default(),
                     file_change_state: TurnFileChangeAccumulator::default(),
                 });
                 turn.created_at_ms = turn.created_at_ms.min(created_at_ms as u128);
@@ -9430,7 +10342,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                         source: "ui_activity".to_string(),
                         payload: session_work_file_monitor::work_file_notice_payload(),
                         created_at_ms: created_at_ms as u128,
-                        timeline_seq: Some(next_turn_timeline_seq(turn)),
+                        timeline_seq: Some(next_restored_timeline_seq(turn)),
                     });
                     continue;
                 }
@@ -9440,7 +10352,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                         text: content,
                         attachments: Vec::new(),
                         created_at_ms: created_at_ms as u128,
-                        timeline_seq: Some(next_turn_timeline_seq(turn)),
+                        timeline_seq: Some(next_restored_timeline_seq(turn)),
                         command_id,
                         delivery_state,
                         worker_roles: Vec::new(),
@@ -9518,17 +10430,6 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                 let mut raw_payload = extra
                     .remove("payload")
                     .unwrap_or_else(|| json!({"kind": format!("{kind:?}")}));
-                let folded_edits = action_event_edits(&raw_payload);
-                let net_edits = action_event_turn_edits(&raw_payload);
-                let mut transport_payload = truncate_restored_event_value(raw_payload.clone(), 0);
-                strip_model_response_turn_edits_for_transport(&mut transport_payload);
-                let payload = slim_restored_action_event(transport_payload, &raw_payload);
-                // Removing the redundant `turn_edits` from transport is not a
-                // lossy trim: the full summary lives in `file_changes`. Compare
-                // against the raw event with that same field removed so a large
-                // final diff does not falsely trigger full-history hydration.
-                strip_model_response_turn_edits_for_transport(&mut raw_payload);
-                let events_slimmed = payload != raw_payload;
                 let source = extra
                     .remove("source")
                     .and_then(|value| value.as_str().map(str::to_string))
@@ -9547,6 +10448,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                     history_event_count: 0,
 
                     file_changes: None,
+                    work_diagrams: WorkDiagrams::default(),
                     file_change_state: TurnFileChangeAccumulator::default(),
                 });
                 turn.created_at_ms = turn.created_at_ms.min(created_at_ms as u128);
@@ -9554,22 +10456,20 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
                     turn.state = "completed".to_string();
                     turn.completion = Some(completion);
                 }
-                turn.events_slimmed = turn.events_slimmed || events_slimmed;
-                if !folded_edits.is_empty() {
-                    turn.file_change_state.observe(&folded_edits);
-                }
-                if let Some(rows) = net_edits {
-                    turn.file_change_state.observe_net(&rows);
-                }
+                turn.work_diagrams.observe(&source, &raw_payload);
+                turn.file_change_state.observe_payload(&raw_payload);
+                // Removing the folded ledger is lossless; do it before the
+                // preview comparison so it cannot trigger a history fetch.
+                strip_model_response_turn_edits_for_transport(&mut raw_payload);
                 turn.events.push(WebTurnEvent {
                     event_id: format!(
                         "history_event_{turn_id}_{created_at_ms}_{}",
                         turn.events.len()
                     ),
                     source,
-                    payload,
+                    payload: raw_payload,
                     created_at_ms: created_at_ms as u128,
-                    timeline_seq: Some(next_turn_timeline_seq(turn)),
+                    timeline_seq: Some(next_restored_timeline_seq(turn)),
                 });
             }
         }
@@ -9582,7 +10482,7 @@ fn restored_turns_from_history_records(records: &[ChatHistoryRecord]) -> Vec<Web
         // The summary is folded from the complete history above, so trimming
         // the transport window can never shrink the reported file set.
         turn.file_changes = turn.file_change_state.summary_if_any();
-        trim_restored_turn_events(&mut turn.events);
+        slim_terminal_events(turn);
     }
     let mut restored = turns.into_values().collect::<Vec<_>>();
     restored.sort_by_key(|turn| turn.created_at_ms);
@@ -9671,7 +10571,7 @@ fn web_message_from_history_record(record: ChatHistoryRecord) -> Option<WebChatM
 fn entry_kind_is_system_input(kind: &str) -> bool {
     matches!(
         kind,
-        "mailbox" | "mailbox_status" | "timer" | "queued_interrupted"
+        "mailbox" | "mailbox_status" | "timer" | "queued_interrupted" | "choice_timeout"
     ) || kind == session_resource_monitor::RESOURCE_OBSERVATION_ENTRY_KIND
 }
 
@@ -9685,7 +10585,9 @@ fn history_user_entry_kind(kind: Option<&str>) -> &str {
             | "timer"
             | "mailbox"
             | "mailbox_status"
-            | "resource_observation"),
+            | "resource_observation"
+            | "choice_timeout"
+            | agent_api::EXTERNAL_SUPPLEMENT_KIND),
         ) => kind,
         _ => "task",
     }
@@ -9760,7 +10662,9 @@ fn compute_next_fire_ms(spec: &TimerSpec, now_ms_value: u128) -> Result<u64, Str
         return Ok(u64::MAX);
     }
     if let Some(after_ms) = spec.after_ms {
-        return Ok(now_ms_value as u64 + after_ms);
+        return (now_ms_value as u64)
+            .checked_add(after_ms)
+            .ok_or_else(|| "after_ms_invalid".into());
     }
     if let Some(at) = spec.at.as_deref() {
         let parsed = chrono::DateTime::parse_from_rfc3339(at)
@@ -10171,6 +11075,42 @@ fn update_session_timer(
     trigger: Option<String>,
     queue_timeout_minutes: Option<u64>,
 ) -> Result<(), String> {
+    edit_session_timer(
+        state,
+        session_id,
+        timer_id,
+        None,
+        agent_core::timem_aboutme_cli::TimerEdit {
+            prompt: Some(prompt.into()),
+            name,
+            mode,
+            after_ms,
+            at,
+            interval_ms,
+            trigger,
+            queue_timeout_minutes,
+        },
+    )
+}
+
+fn edit_session_timer(
+    state: &AppState,
+    session_id: &str,
+    timer_id: &str,
+    expected: Option<&Value>,
+    edit: agent_core::timem_aboutme_cli::TimerEdit,
+) -> Result<(), String> {
+    let agent_core::timem_aboutme_cli::TimerEdit {
+        prompt,
+        name,
+        mode,
+        after_ms,
+        at,
+        interval_ms,
+        trigger,
+        queue_timeout_minutes,
+    } = edit;
+    let prompt = prompt.as_deref().unwrap_or_default();
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
         return Err("prompt_required".to_string());
@@ -10215,6 +11155,18 @@ fn update_session_timer(
             .iter_mut()
             .find(|timer| timer.spec.timer_id == timer_id)
             .ok_or_else(|| "timer_not_found".to_string())?;
+        // Compare and authorize against the same locked timer that is edited.
+        if let Some(expected) = expected {
+            if !timer.spec.allow_agent_edit {
+                return Err("timer_agent_edit_forbidden".into());
+            }
+            if &json!(&*timer) != expected {
+                return Err("timem_aboutme_state_changed".into());
+            }
+        }
+        let mut candidate = timer.clone();
+        let original = timer;
+        let timer = &mut candidate;
         let new_mode = mode.unwrap_or_else(|| timer.spec.mode.clone());
         if schedule_update {
             // Validate before mutating so a rejected edit leaves no partial
@@ -10262,6 +11214,7 @@ fn update_session_timer(
         if !changed {
             return Ok(());
         }
+        *original = candidate;
     }
     persist_timers(state, session_id)?;
     sync_worker_timers(state, session_id);
@@ -10344,6 +11297,7 @@ fn fire_trigger_timers(state: &AppState, session_id: &str, trigger: &str) {
 fn spawn_timer_scheduler(state: AppState) {
     tokio::spawn(async move {
         loop {
+            external_access::supervise_gateways(&state);
             fire_due_timers(&state);
             dispatch_timed_out_queue_intents(&state);
             sleep(TIMER_SCHEDULER_INTERVAL).await;
@@ -10552,6 +11506,10 @@ struct SentMail {
     resp_timeout_secs: i64,
     #[serde(default = "default_true")]
     notified: bool,
+    /// Every recipient of a team/multi/reply mail in send order. Empty for
+    /// direct mail; `to` is always the first recipient.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipients: Vec<String>,
 }
 
 fn default_resp_timeout() -> i64 {
@@ -10571,6 +11529,14 @@ struct MemMail {
     to: String,
     msg: String,
     created_at_ms: u128,
+    /// All recipients of a team/multi/reply mail (canonical ids, in send
+    /// order, sender excluded). Empty for direct and for pre-team bodies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipients: Vec<String>,
+    /// Delivered without waking (mention policy). Persisted with the body
+    /// so the receiving host can present it silently after a restart too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    silent: bool,
 }
 
 /// Body-free mailbox index. Incoming states are queued/read; outgoing states
@@ -10588,6 +11554,16 @@ struct MailboxEntry {
     receipt_sent: bool,
     #[serde(default = "default_resp_timeout")]
     resp_timeout_secs: i64,
+    /// Every participant of this mail's thread (sender and all recipients),
+    /// canonical ids, excluding the reader. Empty for direct mail written
+    /// before team mail; `reply` then falls back to the peer alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipients: Vec<String>,
+    /// Incoming group mail only: `"mention"` was delivered silently and is
+    /// still waiting for the reader's next request; `None` once presented or
+    /// for every mail that woke the reader directly. Absent on old indexes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    silent: Option<bool>,
 }
 
 /// Host-authoritative, body-free mailbox index persisted in mailbox.json.
@@ -11369,7 +12345,21 @@ fn store_mem_mail_with_budget(
     let path = mem_mail_path_in_dir(&dir, &mail.id);
     if path.exists() {
         return match load_mem_mail(state, &mail.id) {
-            Ok(existing) if existing == *mail => Ok(()),
+            Ok(mut existing) => {
+                // A group spool envelope addresses one member, whereas the shared
+                // MEM body may have been stored by a different member first.
+                if existing.recipients.len() > 1
+                    && existing.recipients.contains(&existing.to)
+                    && existing.recipients.contains(&mail.to)
+                {
+                    existing.to.clone_from(&mail.to);
+                }
+                if existing == *mail {
+                    Ok(())
+                } else {
+                    Err("mem_mail_id_conflict".to_string())
+                }
+            }
             _ => Err("mem_mail_id_conflict".to_string()),
         };
     }
@@ -11513,6 +12503,8 @@ fn entry_mem_mail(
             },
             msg: format!("[mail body unavailable: {}]", entry.id),
             created_at_ms: entry.created_at_ms,
+            recipients: entry.recipients.clone(),
+            silent: false,
         })
 }
 
@@ -11548,6 +12540,7 @@ fn mailbox_snapshot(state: &AppState, mailbox: &MailboxState) -> MailboxSnapshot
                 status: entry.state.clone(),
                 resp_timeout_secs: entry.resp_timeout_secs,
                 notified: entry.notified,
+                recipients: entry.recipients.clone(),
             });
         }
     }
@@ -11656,6 +12649,8 @@ fn migrate_legacy_mailbox_value(
                 to: mailbox_name.clone(),
                 msg: legacy.msg,
                 created_at_ms: legacy.created_at_ms,
+                recipients: Vec::new(),
+                silent: false,
             },
         )?;
         entries.push(MailboxEntry {
@@ -11667,6 +12662,8 @@ fn migrate_legacy_mailbox_value(
             notified: true,
             receipt_sent: legacy.receipt_sent,
             resp_timeout_secs: default_resp_timeout(),
+            recipients: Vec::new(),
+            silent: None,
         });
     }
     for mail in value
@@ -11685,6 +12682,8 @@ fn migrate_legacy_mailbox_value(
                 to: legacy.to.clone(),
                 msg: legacy.msg,
                 created_at_ms: legacy.created_at_ms,
+                recipients: Vec::new(),
+                silent: false,
             },
         )?;
         entries.push(MailboxEntry {
@@ -11696,6 +12695,8 @@ fn migrate_legacy_mailbox_value(
             notified: legacy.notified,
             receipt_sent: true,
             resp_timeout_secs: legacy.resp_timeout_secs,
+            recipients: Vec::new(),
+            silent: None,
         });
     }
     Ok(MailboxState {
@@ -11855,6 +12856,16 @@ fn apply_mailbox_receipt_to_entry(
     sent: &mut MailboxEntry,
     receipt: &crate::mailbox::MailboxMail,
 ) -> bool {
+    let from = crate::mailbox::normalize_mailbox_id(&receipt.from);
+    let matches_peer = |peer: &str| crate::mailbox::normalize_mailbox_id(peer) == from;
+    let addressed = if sent.recipients.is_empty() {
+        matches_peer(&sent.peer)
+    } else {
+        sent.recipients.iter().any(|peer| matches_peer(peer))
+    };
+    if !addressed {
+        return false;
+    }
     let status = receipt.receipt_status.as_deref().unwrap_or("read");
     if !matches!(status, "read" | "timeout" | "discarded" | "failed") {
         return false;
@@ -11895,6 +12906,10 @@ fn mailbox_terminal_notice(sent: &MailboxEntry) -> Option<String> {
         return None;
     }
     let text = match sent.state.as_str() {
+        "read" if sent.recipients.len() > 1 => format!(
+            "[mailbox] 群发邮件 {} 至少有一名收件方已接收；这不是全员回执",
+            sent.id
+        ),
         "read" => format!("[mailbox] 邮件 {} 已被 {} 读取", sent.id, sent.peer),
         "timeout" => format!(
             "[mailbox] 邮件 {} 未被 {} 读取（已读超时）",
@@ -11912,7 +12927,12 @@ const MAILBOX_SCHEDULER_INTERVAL: std::time::Duration = std::time::Duration::fro
 fn spawn_mailbox_scheduler(state: AppState) {
     tokio::spawn(async move {
         loop {
-            mailbox_tick(&state);
+            let tick_state = state.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || mailbox_tick(&tick_state)).await
+            {
+                eprintln!("[timem_web_warning] mailbox_scheduler_stopped reason={error}");
+                break;
+            }
             sleep(MAILBOX_SCHEDULER_INTERVAL).await;
         }
     });
@@ -11925,7 +12945,7 @@ fn mailbox_receipt(
     status: &str,
 ) -> crate::mailbox::MailboxMail {
     crate::mailbox::MailboxMail {
-        id: unique_web_id("receipt"),
+        id: format!("receipt_{}_{}", std::process::id(), unique_web_id("mail")),
         from: from.to_string(),
         to: to.to_string(),
         msg: format!("mail {mail_id}: {status}"),
@@ -11935,6 +12955,8 @@ fn mailbox_receipt(
         kind: "receipt".to_string(),
         receipt_for: Some(mail_id.to_string()),
         receipt_status: Some(status.to_string()),
+        recipients: Vec::new(),
+        silent: false,
     }
 }
 
@@ -11972,6 +12994,10 @@ fn mailbox_tick(state: &AppState) {
             .collect()
     };
     for session_id in targets {
+        let Ok(_mutation) = state.mailbox_mutation.lock() else {
+            eprintln!("[timem_web_warning] mailbox_mutation_poisoned");
+            return;
+        };
         let mut mailbox = match load_mailbox_state(state, &session_id) {
             Ok(mailbox) => mailbox,
             Err(error) => {
@@ -12000,6 +13026,27 @@ fn mailbox_tick(state: &AppState) {
             .map(|(index, entry)| (entry.id.clone(), index))
             .collect();
         for (path, mail) in crate::mailbox::scan_mails(&spool_dir) {
+            if crate::mailbox::normalize_mailbox_id(&mail.to)
+                != crate::mailbox::normalize_mailbox_id(&mailbox.mailbox_name)
+            {
+                continue;
+            }
+            if mail.kind == "mail" && mail.msg.len() > MAILBOX_MAX_MSG_BYTES {
+                eprintln!("[timem_web_warning] mailbox_intake_body_over_capacity");
+                if crate::mailbox::mailbox_exists(&crate::mailbox::mailbox_spool_root(), &mail.from)
+                    && write_mailbox_receipt(
+                        &mail.id,
+                        &mailbox.mailbox_name,
+                        &mail.from,
+                        "discarded",
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                intake_paths.push(path);
+                continue;
+            }
             if mail.kind == "receipt" {
                 if let Some(index) = mail
                     .receipt_for
@@ -12017,6 +13064,8 @@ fn mailbox_tick(state: &AppState) {
                         to: mail.to.clone(),
                         msg: mail.msg,
                         created_at_ms: mail.created_at_ms,
+                        recipients: mail.recipients.clone(),
+                        silent: mail.silent,
                     },
                 );
                 if let Err(error) = stored {
@@ -12032,12 +13081,18 @@ fn mailbox_tick(state: &AppState) {
                 mailbox.entries.push(MailboxEntry {
                     id: mail.id,
                     dir: "in".to_string(),
-                    peer: mail.from,
+                    peer: mail.from.clone(),
                     created_at_ms: mail.created_at_ms,
                     state: "queued".to_string(),
                     notified: true,
                     receipt_sent: false,
                     resp_timeout_secs: default_resp_timeout(),
+                    recipients: mail_thread_participants(
+                        &mail.from,
+                        &mail.recipients,
+                        &mailbox.mailbox_name,
+                    ),
+                    silent: mail.silent.then_some(true),
                 });
                 changed = true;
             }
@@ -12100,9 +13155,23 @@ fn mailbox_tick(state: &AppState) {
                     continue;
                 }
             };
-            let prompt = format!("[mailbox] {} 发来 mail:\n{}", mail.from, mail.msg);
-            if deliver_mailbox_prompt(state, &session_id, &prompt, "mailbox").is_ok() {
+            let prompt = incoming_mail_prompt(&self_name, &mail);
+            // A silent group mail stays silent only if this reader is not
+            // mentioned; `@id_x` must match the whole token so `id_abc`
+            // never wakes `id_abcd`. Mentioned readers are woken normally.
+            let silent = mailbox.entries[index].silent == Some(true)
+                && !mail_mentions_all(&mail.msg)
+                && !mail_mentions_any_form(&mail.msg, &self_name);
+            let delivered = if silent {
+                primary_worker_handle(state, &session_id)
+                    .and_then(|worker| worker.queue_runtime_note(prompt))
+                    .is_ok()
+            } else {
+                deliver_mailbox_prompt(state, &session_id, &prompt, "mailbox").is_ok()
+            };
+            if delivered {
                 mailbox.entries[index].state = "read".to_string();
+                mailbox.entries[index].silent = None;
                 changed = true;
             }
         }
@@ -12239,6 +13308,24 @@ fn read_local_mailbox_name(state: &AppState, session_id: &str) -> Option<String>
         .map(std::string::ToString::to_string)
 }
 
+/// Loads the mailbox like `load_mailbox_state` and, when this call minted
+/// the address, re-renders the roster of every teammate: the roster lists
+/// peers by mailbox id, so a placeholder must not outlive the mint. The
+/// minting Session's own worker gets its address through
+/// `sync_worker_mailbox_name` on its next request.
+fn load_mailbox_state_syncing_team(
+    state: &AppState,
+    session_id: &str,
+) -> Result<MailboxState, String> {
+    let before = read_local_mailbox_name(state, session_id);
+    let mailbox = load_mailbox_state(state, session_id)?;
+    if before.is_none() && mailbox.mailbox_name != "(no mailbox yet)" {
+        let teammates = team_sync_targets(state, session_id, None);
+        let _ = sync_team_rosters(state, &teammates);
+    }
+    Ok(mailbox)
+}
+
 /// Mirrors the Host-owned mailbox address into the worker so Core can restate
 /// it once after a compaction or a context clear. Read-only: a session that
 /// never used its mailbox is not minted here.
@@ -12249,6 +13336,123 @@ fn sync_worker_mailbox_name(
 ) -> Result<(), String> {
     let name = read_local_mailbox_name(state, session_id);
     worker.update_mailbox_name(name)
+}
+
+/// One peer in a Session's team roster.
+pub(crate) struct SessionRosterEntry {
+    pub display_name: String,
+    pub mailbox: String,
+}
+
+/// The Host-owned team roster for `session_id`: the team name and every
+/// other member with its mailbox address. Members that never minted a
+/// mailbox are listed with a placeholder so the model does not guess ids.
+fn resident_team_for(state: &AppState, session_id: &str) -> Option<String> {
+    let (group_id, groups, peers) = {
+        let sessions = state.sessions.lock().ok()?;
+        let session = sessions.get(session_id)?;
+        let group_id = session.group_id.clone()?;
+        let groups = current_mem_state(state).ok()?.session_groups;
+        let group_name = groups
+            .iter()
+            .find(|group| group.id == group_id)?
+            .name
+            .clone();
+        let mut peers: Vec<SessionRosterEntry> = sessions
+            .values()
+            .filter(|peer| {
+                peer.session_id != session_id && peer.group_id.as_deref() == Some(group_id.as_str())
+            })
+            .map(|peer| SessionRosterEntry {
+                display_name: peer.display_name.clone(),
+                mailbox: read_local_mailbox_name(state, &peer.session_id)
+                    .unwrap_or_else(|| "(no mailbox yet)".to_string()),
+            })
+            .collect();
+        peers.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+        (group_name, groups, peers)
+    };
+    let _ = groups;
+    Some(render_resident_team(&group_id, &peers))
+}
+
+/// Pushes the current roster of each listed Session's team into its primary
+/// worker. Callers pass the moved Session plus every member of its old and
+/// new team; a Session in no team clears the slot. Failures are reported,
+/// never fatal: the roster is derived state and the next sync repairs it.
+fn sync_team_rosters(state: &AppState, session_ids: &[String]) -> Result<(), String> {
+    let mut first_error = None;
+    for session_id in session_ids {
+        let team = resident_team_for(state, session_id);
+        match primary_worker_handle(state, session_id)
+            .and_then(|worker| worker.update_session_team(team))
+        {
+            Ok(()) => {}
+            Err(error) => {
+                // A Session without a bound worker (just created, or being
+                // torn down) has no Core to update; its roster arrives when
+                // the worker binds. Only a real channel failure is reported.
+                if matches!(
+                    error.as_str(),
+                    "session_not_found" | "session_worker_not_found"
+                ) {
+                    continue;
+                }
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Members of one team by id, for roster re-rendering after a Host-side
+/// membership or team-name change.
+fn group_members(state: &AppState, group_id: &str) -> Vec<String> {
+    state
+        .sessions
+        .lock()
+        .map(|sessions| {
+            sessions
+                .values()
+                .filter(|peer| peer.group_id.as_deref() == Some(group_id))
+                .map(|peer| peer.session_id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every Session whose roster changes when `session_id` moves from `before`
+/// to its current team: the Session itself plus every member of both teams
+/// (`None` is Unsorted and has no roster). Must be called before the move
+/// is applied only if `before` is passed explicitly; the current team is
+/// read from the store.
+fn team_sync_targets(state: &AppState, session_id: &str, before: Option<&str>) -> Vec<String> {
+    let mut targets = vec![session_id.to_string()];
+    if let Ok(sessions) = state.sessions.lock() {
+        let after = sessions
+            .get(session_id)
+            .and_then(|session| session.group_id.clone());
+        let affected: Vec<&str> = [before, after.as_deref()].into_iter().flatten().collect();
+        if !affected.is_empty() {
+            for peer in sessions.values() {
+                let group = peer.group_id.as_deref();
+                if peer.session_id != session_id
+                    && group.is_some()
+                    && affected.contains(&group.unwrap_or(""))
+                {
+                    targets.push(peer.session_id.clone());
+                }
+            }
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    targets
 }
 
 /// Mirrors this session's persistent work file path into the worker so the
@@ -12265,6 +13469,21 @@ fn sync_worker_session_work_file(
 }
 
 /// Resolves a mailbox name to a session of this very instance, if any.
+/// Refreshes every Host-owned resident slot of this Session's primary worker
+/// right before a model request: mailbox address, work file, and the team
+/// roster (Host-rendered, re-read on every call). Called on every path that
+/// starts or resumes a Core turn so no request runs with a stale roster.
+fn refresh_worker_residents(
+    state: &AppState,
+    session_id: &str,
+) -> Result<CoreSessionWorkerHandle, String> {
+    let worker = primary_worker_handle(state, session_id)?;
+    sync_worker_mailbox_name(state, session_id, &worker)?;
+    sync_worker_session_work_file(state, session_id, &worker)?;
+    let _ = sync_team_rosters(state, std::slice::from_ref(&session_id.to_string()));
+    Ok(worker)
+}
+
 fn find_local_session_by_mailbox(state: &AppState, mailbox_name: &str) -> Option<String> {
     let session_ids: Vec<String> = {
         let sessions = state.sessions.lock().ok()?;
@@ -12282,27 +13501,67 @@ fn find_local_session_by_mailbox(state: &AppState, mailbox_name: &str) -> Option
     })
 }
 
+/// The model-visible text of one incoming mail. Group mail names the whole
+/// thread so the reader knows who else saw it and whom `reply` reaches.
+fn incoming_mail_prompt(self_name: &str, mail: &MemMail) -> String {
+    let thread = if mail.recipients.is_empty() {
+        String::new()
+    } else {
+        let others: Vec<&str> = mail
+            .recipients
+            .iter()
+            .map(String::as_str)
+            .filter(|r| *r != self_name)
+            .collect();
+        if others.is_empty() {
+            String::new()
+        } else {
+            format!(" (also sent to: {})", others.join(", "))
+        }
+    };
+    format!("[mailbox] {} 发来 mail{}:\n{}", mail.from, thread, mail.msg)
+}
+
 /// In-process delivery for local recipients: no spool envelope or receipt is
 /// created. Injection counts as read, matching the cross-instance intake.
-fn deliver_local_mailbox_mail(
+/// `silent` is the mention policy: the mail is recorded as read and queued
+/// as a runtime note for the reader's next request, but it does not wake an
+/// idle Session. A non-silent mail keeps the historical behavior (supplement
+/// into an active Turn, otherwise a fresh Turn).
+fn deliver_local_mailbox_mail_with_policy(
     state: &AppState,
     recipient_session_id: &str,
     mail: &MemMail,
+    silent: bool,
 ) -> Result<(), String> {
-    let prompt = format!("[mailbox] {} 发来 mail:\n{}", mail.from, mail.msg);
-    deliver_mailbox_prompt(state, recipient_session_id, &prompt, "mailbox")?;
-    let mut mailbox = load_mailbox_state(state, recipient_session_id)
+    let mailbox = load_mailbox_state(state, recipient_session_id)
         .map_err(|error| format!("recipient_mailbox_state_load_failed:{error}"))?;
-    mailbox.entries.push(MailboxEntry {
-        id: mail.id.clone(),
-        dir: "in".to_string(),
-        peer: mail.from.clone(),
-        created_at_ms: mail.created_at_ms,
-        state: "read".to_string(),
-        notified: true,
-        receipt_sent: true,
-        resp_timeout_secs: default_resp_timeout(),
-    });
+    let self_name = mailbox.mailbox_name.clone();
+    let prompt = incoming_mail_prompt(&self_name, mail);
+    if silent {
+        let worker = primary_worker_handle(state, recipient_session_id)?;
+        worker
+            .queue_runtime_note(prompt)
+            .map_err(|error| format!("recipient_runtime_note_rejected:{error}"))?;
+    } else {
+        deliver_mailbox_prompt(state, recipient_session_id, &prompt, "mailbox")?;
+    }
+    let mailbox = {
+        let mut mailbox = mailbox;
+        mailbox.entries.push(MailboxEntry {
+            id: mail.id.clone(),
+            dir: "in".to_string(),
+            peer: mail.from.clone(),
+            created_at_ms: mail.created_at_ms,
+            state: "read".to_string(),
+            notified: true,
+            receipt_sent: true,
+            resp_timeout_secs: default_resp_timeout(),
+            recipients: mail_thread_participants(&mail.from, &mail.recipients, &self_name),
+            silent: None,
+        });
+        mailbox
+    };
     if let Err(error) = save_mailbox_state(state, recipient_session_id, &mailbox) {
         eprintln!(
             "[timem_web_warning] mailbox_local_intake_save_failed session_id={recipient_session_id:?} reason={error}"
@@ -12317,6 +13576,18 @@ fn deliver_local_mailbox_mail(
         },
     );
     Ok(())
+}
+
+/// Thread participants as seen by one reader: the sender plus every other
+/// recipient, never the reader itself.
+fn mail_thread_participants(from: &str, recipients: &[String], self_name: &str) -> Vec<String> {
+    let mut thread = vec![from.to_string()];
+    for recipient in recipients {
+        if recipient != self_name && !thread.contains(recipient) {
+            thread.push(recipient.clone());
+        }
+    }
+    thread
 }
 
 fn write_mail_envelope(
@@ -12338,8 +13609,105 @@ fn write_mail_envelope(
             kind: "mail".to_string(),
             receipt_for: None,
             receipt_status: None,
+            recipients: mail.recipients.clone(),
+            silent: mail.silent,
         },
     )
+}
+
+/// Per-recipient view of one group mail: same id and body, `to` is this
+/// recipient. The envelope still names every recipient so the receiving
+/// host records the whole thread for `reply`.
+fn mail_for(recipient: &str, mail: &MemMail) -> MemMail {
+    let mut view = mail.clone();
+    view.to = recipient.to_string();
+    view
+}
+
+/// `@id_x` mention of exactly `recipient` (a canonical id, so the match is
+/// on the full token; `@id_abc` never matches `id_abcd`).
+fn mail_mentions(body: &str, recipient: &str) -> bool {
+    body.match_indices('@').any(|(index, _)| {
+        let is_token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+        let before = body[..index].chars().next_back();
+        if before.is_some_and(|c| is_token(c) || c == '@') {
+            return false;
+        }
+        body[index + 1..]
+            .strip_prefix(recipient)
+            .is_some_and(|rest| !recipient.is_empty() && !rest.chars().next().is_some_and(is_token))
+    })
+}
+
+/// The same address written either way (`@id_x` or `@x`) names one reader.
+fn mail_mentions_any_form(body: &str, address: &str) -> bool {
+    mail_mentions(body, address)
+        || mail_mentions(body, &crate::mailbox::normalize_mailbox_id(address))
+}
+
+/// `@all` wakes every recipient.
+fn mail_mentions_all(body: &str) -> bool {
+    mail_mentions(body, "all")
+}
+
+/// What the Host did with one mailbox send topic; the error (if any) is the
+/// reason the tool reports instead of a delivery claim.
+struct MailSendOutcome {
+    mail_id: String,
+    initially_read: bool,
+    accepted_count: usize,
+    failed_recipients: Vec<String>,
+    unresolved_team_members: usize,
+    error: Option<String>,
+}
+
+fn mailbox_send_refusal(
+    state: &AppState,
+    session_id: &str,
+    sender_mailbox: &MailboxState,
+    code: &str,
+    reason: &str,
+) -> MailSendOutcome {
+    let created_at_ms = now_ms();
+    let mail_id = crate::mailbox::generate_mail_id(
+        &format!("{code}:{session_id}"),
+        created_at_ms,
+        &sender_mailbox.mailbox_name,
+    );
+    let mut ledger = sender_mailbox.clone();
+    ledger.entries.push(MailboxEntry {
+        id: mail_id.clone(),
+        dir: "out".to_string(),
+        peer: String::new(),
+        created_at_ms,
+        state: "failed".to_string(),
+        notified: false,
+        receipt_sent: true,
+        resp_timeout_secs: agent_core::host::MAILBOX_DEFAULT_RESP_TIMEOUT_SECS,
+        recipients: Vec::new(),
+        silent: None,
+    });
+    prune_mailbox_entries(&mut ledger.entries);
+    if let Err(error) = save_mailbox_state(state, session_id, &ledger) {
+        eprintln!(
+            "[timem_web_warning] mailbox_sent_ledger_save_failed session_id={session_id:?} reason={error}"
+        );
+    }
+    publish_semantic(
+        state,
+        WireEvent::MailboxUpdated {
+            session_id: session_id.to_string(),
+            mailbox: mailbox_snapshot(state, &ledger),
+        },
+    );
+    MailSendOutcome {
+        mail_id,
+        initially_read: false,
+        accepted_count: 0,
+        failed_recipients: Vec::new(),
+        unresolved_team_members: 0,
+        error: Some(reason.to_string()),
+    }
 }
 
 fn valid_mail_id(value: &str) -> bool {
@@ -12364,10 +13732,22 @@ fn handle_mailbox_send_topic(
     state: &AppState,
     session_id: &str,
     payload: &serde_json::Value,
-) -> Option<(String, bool)> {
+) -> Option<MailSendOutcome> {
+    let mutation = state.mailbox_mutation.lock().ok()?;
+    // A first send mints the sender's address; teammates list it in their
+    // roster, so the mint re-renders theirs before the send proceeds.
+    let _ = load_mailbox_state_syncing_team(state, session_id);
+    handle_mailbox_send_topic_with_mailbox(state, session_id, payload, mutation)
+}
+
+fn handle_mailbox_send_topic_with_mailbox(
+    state: &AppState,
+    session_id: &str,
+    payload: &serde_json::Value,
+    mutation: std::sync::MutexGuard<'_, ()>,
+) -> Option<MailSendOutcome> {
     // Accept canonical id_ addresses plus legacy mb- and bare ids: normalize
     // first so one id keeps addressing the same session and spool resources.
-    let to = crate::mailbox::canonical_mailbox_id(payload["to"].as_str().unwrap_or(""));
     let msg = payload["msg"].as_str().unwrap_or("").to_string();
     let queue_timeout_secs = payload["queue_timeout_secs"]
         .as_i64()
@@ -12376,25 +13756,121 @@ fn handle_mailbox_send_topic(
     let resp_timeout_secs = payload["resp_timeout_secs"]
         .as_i64()
         .unwrap_or(agent_core::host::MAILBOX_DEFAULT_RESP_TIMEOUT_SECS);
-    if to.is_empty() || msg.is_empty() {
+    if msg.is_empty() {
         return None;
     }
+    let audience = payload["audience"].as_str().unwrap_or("direct");
+    let wakeup = payload["wakeup"].as_str().unwrap_or("all");
     let Ok(mut sender_mailbox) = load_mailbox_state(state, session_id) else {
         return None;
     };
+    // Resolve the audience into canonical recipients. `team` is expanded here
+    // because membership is Host-owned; the model never enumerates it.
+    let mut unresolved_team_members = 0;
+    let recipients: Vec<String> = match audience {
+        "team" => {
+            let members = state.sessions.lock().ok().and_then(|sessions| {
+                let team = sessions.get(session_id)?.group_id.as_deref()?;
+                Some(
+                    sessions
+                        .values()
+                        .filter(|peer| {
+                            peer.session_id != session_id && peer.group_id.as_deref() == Some(team)
+                        })
+                        .map(|peer| peer.session_id.clone())
+                        .collect::<Vec<_>>(),
+                )
+            });
+            let Some(members) = members else {
+                return Some(mailbox_send_refusal(
+                    state,
+                    session_id,
+                    &sender_mailbox,
+                    "team_none",
+                    "this Agent is not in a team, so there is no one to send to",
+                ));
+            };
+            let mut peers = Vec::new();
+            let mut minted = false;
+            for member in members {
+                let previous = read_local_mailbox_name(state, &member);
+                match previous.as_ref().cloned().or_else(|| {
+                    load_mailbox_state(state, &member)
+                        .ok()
+                        .map(|mailbox| mailbox.mailbox_name)
+                }) {
+                    Some(name) => {
+                        minted |= previous.is_none();
+                        peers.push(crate::mailbox::canonical_mailbox_id(&name));
+                    }
+                    None => unresolved_team_members += 1,
+                }
+            }
+            if minted {
+                let _ = sync_team_rosters(state, &team_sync_targets(state, session_id, None));
+            }
+            peers.sort();
+            peers.dedup();
+            if peers.is_empty() {
+                return Some(mailbox_send_refusal(
+                    state,
+                    session_id,
+                    &sender_mailbox,
+                    "team_empty",
+                    if unresolved_team_members == 0 {
+                        "the team has no other member"
+                    } else {
+                        "no team member mailbox could be opened"
+                    },
+                ));
+            }
+            peers
+        }
+        _ => {
+            let mut tos: Vec<String> = payload["recipients"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(single) = payload["to"].as_str() {
+                tos.insert(0, single.to_string());
+            }
+            let mut canon: Vec<String> = Vec::new();
+            for to in tos {
+                let to = crate::mailbox::canonical_mailbox_id(&to);
+                if !to.is_empty() && !canon.contains(&to) {
+                    canon.push(to);
+                }
+            }
+            canon
+        }
+    };
+    // A direct send without a usable address is a caller error (no ledger
+    // entry, as before). The oversized-body refusal below must still reach
+    // the ledger, so `to` is allowed to be empty only on that path.
+    let to = recipients.first().cloned().unwrap_or_default();
+    // A send without a usable address is a caller error (no ledger entry, as
+    // before) unless the body is over capacity: that refusal must still reach
+    // the ledger. Every line below uses `to`, never `recipients[0]`.
+    if recipients.is_empty() && msg.len() <= MAILBOX_MAX_MSG_BYTES {
+        return None;
+    }
     let spool_root = crate::mailbox::mailbox_spool_root();
     let mut msg = msg;
     let mut status = "sent";
-    if msg.len() > MAILBOX_MAX_MSG_BYTES {
+    let msg_over_capacity = msg.len() > MAILBOX_MAX_MSG_BYTES;
+    if msg_over_capacity {
         status = "failed";
         msg = format!("[refused oversized body: {} bytes]", msg.len());
     }
-    let local_recipient = if status == "sent" {
-        find_local_session_by_mailbox(state, &to)
-    } else {
-        None
-    };
+
     let created_at_ms = now_ms();
+    let mut delivery_failure: Option<String> = None;
     // The mailbox tool generates the id and reports it in its action result.
     // Topic delivery is asynchronous, so the Host must adopt that id instead of
     // minting a second one; otherwise later receipts name an id the model has
@@ -12414,7 +13890,9 @@ fn handle_mailbox_send_topic(
                 .entries
                 .iter()
                 .any(|entry| entry.id == mail_id)
-            || crate::mailbox::spool_contains_mail(&spool_root, &to, &mail_id);
+            || recipients
+                .iter()
+                .any(|to| crate::mailbox::spool_contains_mail(&spool_root, to, &mail_id));
         if !taken {
             unique = true;
             break;
@@ -12427,11 +13905,18 @@ fn handle_mailbox_send_topic(
     if !unique {
         if provided_mail_id.is_none() {
             eprintln!("[timem_web_warning] mailbox_send_failed to={to:?} reason=mail_id_collision");
-            return Some((mail_id, false));
+            return Some(mailbox_send_refusal(
+                state,
+                session_id,
+                &sender_mailbox,
+                "id_collision",
+                "the Host could not assign a unique mail id",
+            ));
         }
         // Keep the caller's id so the failure notice matches the action result;
         // never fabricate a body or spool envelope under a duplicate id.
         status = "failed";
+        delivery_failure = Some("the mail id was already taken".to_string());
     }
     // Watch the mail id before any delivery attempt: mailbox_tick must
     // suppress the terminal notice while this handler folds the receipt into
@@ -12445,12 +13930,17 @@ fn handle_mailbox_send_topic(
     } else {
         false
     };
+    // One body, one id, shared by every recipient: a thread stays one mail
+    // (visible in `reply`) instead of N private copies.
+    let silent = wakeup == "mention" && audience != "direct";
     let mail = MemMail {
         id: mail_id.clone(),
         from: sender_mailbox.mailbox_name.clone(),
         to: to.clone(),
         msg,
         created_at_ms,
+        recipients: recipients.clone(),
+        silent,
     };
     let body_stored = if unique {
         match store_mem_mail(state, &mail) {
@@ -12458,61 +13948,132 @@ fn handle_mailbox_send_topic(
             Err(error) => {
                 eprintln!("[timem_web_warning] mailbox_send_failed to={to:?} reason={error}");
                 status = "failed";
+                delivery_failure = Some("the mail could not be stored".to_string());
                 false
             }
         }
     } else {
         false
     };
+    let mut failed_recipients: Vec<String> = Vec::new();
+    let mut read_recipients: Vec<String> = Vec::new();
     if !body_stored {
         // Keep a terminal metadata entry so the sending session receives a
         // failure notice; no body or spool envelope is fabricated at capacity.
-    } else if let Some(recipient_session_id) = local_recipient.as_deref() {
-        match deliver_local_mailbox_mail(state, recipient_session_id, &mail) {
-            Ok(()) => status = "read",
-            Err(reason) => {
-                eprintln!(
-                    "[timem_web_warning] mailbox_local_delivery_deferred to={to:?} mail_id={mail_id:?} reason={reason}"
-                );
-                state.lifecycle_diagnostics.checkpoint(
-                    "mailbox_local_delivery_deferred",
-                    serde_json::json!({
-                        "to": &to,
-                        "mail_id": &mail_id,
-                        "reason": &reason,
-                    }),
-                );
-                if let Err(error) =
-                    write_mail_envelope(&spool_root, &mail, queue_timeout_secs, resp_timeout_secs)
-                {
-                    eprintln!("[timem_web_warning] mailbox_send_failed to={to:?} reason={error}");
-                    status = "failed";
+    } else if status != "sent" {
+        // Refused before delivery (oversized body): nothing leaves the Host.
+    } else {
+        for recipient in &recipients {
+            // A self-send would deliver through a second snapshot of this
+            // mailbox, then overwrite that incoming entry with the outgoing one.
+            if crate::mailbox::normalize_mailbox_id(recipient)
+                == crate::mailbox::normalize_mailbox_id(&sender_mailbox.mailbox_name)
+            {
+                failed_recipients.push(recipient.clone());
+                continue;
+            }
+            let local_recipient = find_local_session_by_mailbox(state, recipient);
+            match local_recipient.as_deref() {
+                Some(recipient_session_id) => {
+                    let mentioned = wakeup == "all"
+                        || mail_mentions_any_form(&mail.msg, recipient)
+                        || mail_mentions_all(&mail.msg);
+                    match deliver_local_mailbox_mail_with_policy(
+                        state,
+                        recipient_session_id,
+                        &mail,
+                        silent && !mentioned,
+                    ) {
+                        // A synchronous local hand-off counts as read only
+                        // when the reader was actually woken; a silent
+                        // delivery is parked for the reader's next request,
+                        // so the sender must not be told it was consumed.
+                        Ok(()) => {
+                            if !silent || mentioned {
+                                read_recipients.push(recipient.clone());
+                            }
+                        }
+                        Err(reason) => {
+                            eprintln!(
+                                "[timem_web_warning] mailbox_local_delivery_deferred to={recipient:?} mail_id={mail_id:?} reason={reason}"
+                            );
+                            state.lifecycle_diagnostics.checkpoint(
+                                "mailbox_local_delivery_deferred",
+                                serde_json::json!({
+                                    "to": recipient,
+                                    "mail_id": &mail_id,
+                                    "reason": &reason,
+                                }),
+                            );
+                            // A deferred local hand-off (active turn ending,
+                            // worker not ready, restart cwd decision pending)
+                            // leaves the envelope spooled; the recipient's
+                            // scheduler retries it instead of losing the mail.
+                            if let Err(error) = write_mail_envelope(
+                                &spool_root,
+                                &mail_for(recipient, &mail),
+                                queue_timeout_secs,
+                                resp_timeout_secs,
+                            ) {
+                                eprintln!("[timem_web_warning] mailbox_send_failed to={recipient:?} reason={error}");
+                                failed_recipients.push(recipient.clone());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if !crate::mailbox::mailbox_exists(&spool_root, recipient) {
+                        failed_recipients.push(recipient.clone());
+                    } else if let Err(error) = write_mail_envelope(
+                        &spool_root,
+                        &mail_for(recipient, &mail),
+                        queue_timeout_secs,
+                        resp_timeout_secs,
+                    ) {
+                        eprintln!("[timem_web_warning] mailbox_send_failed to={recipient:?} reason={error}");
+                        failed_recipients.push(recipient.clone());
+                    }
                 }
             }
         }
-        // A deferred local hand-off (active turn ending, worker not ready,
-        // restart cwd decision pending) leaves the envelope spooled; the
-        // recipient's mailbox scheduler retries it instead of losing the mail.
-    } else if status == "sent" {
-        if !crate::mailbox::mailbox_exists(&spool_root, &to) {
+        if !failed_recipients.is_empty() && failed_recipients.len() == recipients.len() {
             status = "failed";
-        } else if let Err(error) =
-            write_mail_envelope(&spool_root, &mail, queue_timeout_secs, resp_timeout_secs)
-        {
-            eprintln!("[timem_web_warning] mailbox_send_failed to={to:?} reason={error}");
-            status = "failed";
+            delivery_failure = Some(format!(
+                "no recipient could be reached ({})",
+                failed_recipients.join(", ")
+            ));
+        }
+        // Ledger state for a multi-recipient mail is the best outcome across
+        // recipients: `read` once any local recipient consumed it synchronously.
+        if status != "failed" && !read_recipients.is_empty() {
+            status = "read";
         }
     }
+    let sender_ledger_peer = match recipients.as_slice() {
+        [only] => only.clone(),
+        [first, rest @ ..] => format!("{first}+{}", rest.len()),
+        // Oversized refusal without any recipient: a terminal entry with no
+        // peer, still naming the id so the failure notice matches the result.
+        [] => String::new(),
+    };
     sender_mailbox.entries.push(MailboxEntry {
         id: mail_id.clone(),
         dir: "out".to_string(),
-        peer: to,
+        peer: sender_ledger_peer,
         created_at_ms,
         state: status.to_string(),
         notified: false,
         receipt_sent: true,
         resp_timeout_secs,
+        recipients: recipients.clone(),
+        silent: None,
     });
+    if !failed_recipients.is_empty() {
+        state.runtime_log.record(
+            "mailbox_group_send_partial_failure",
+            json!({ "session_id": session_id, "mail_id": mail_id, "failed": failed_recipients }),
+        );
+    }
     prune_mailbox_entries(&mut sender_mailbox.entries);
     if let Err(error) = save_mailbox_state(state, session_id, &sender_mailbox) {
         eprintln!(
@@ -12526,6 +14087,7 @@ fn handle_mailbox_send_topic(
             mailbox: mailbox_snapshot(state, &sender_mailbox),
         },
     );
+    drop(mutation);
     // Give a fast receiver a moment to consume the mail: fold the read
     // receipt into the action result instead of a separate [mailbox] notice.
     let mut initially_read = false;
@@ -12550,41 +14112,50 @@ fn handle_mailbox_send_topic(
                 _ => {}
             }
         }
-        // Ordering matters at this boundary: the entry must be marked as
-        // notified (and saved) BEFORE the watch is released. Releasing first
-        // would let mailbox_tick deliver the notice in the gap and duplicate
-        // the receipt that already rides the action result. The scheduler
-        // runs on its own task: a stale snapshot it loaded before our mark
-        // and saved after (carrying unrelated entry changes) can roll
-        // `notified` back, so release only after a verified mark — re-marking
-        // once if the flag was lost. The residual exposure shrinks to the
-        // microseconds between the verified save and the watch removal.
+        // Serialize the read/modify/write with scheduler intake, then remove
+        // the watch under the same guard so a receipt has only one owner.
+        let mutation = state.mailbox_mutation.lock().ok()?;
         if initially_read {
-            for _ in 0..2 {
-                let marked = load_mailbox_state(state, session_id)
-                    .ok()
-                    .and_then(|mut mailbox| {
-                        let entry = mailbox
-                            .entries
-                            .iter_mut()
-                            .find(|entry| entry.dir == "out" && entry.id == mail_id)?;
-                        if entry.notified {
-                            return Some(());
-                        }
-                        entry.notified = true;
-                        save_mailbox_state(state, session_id, &mailbox).ok()?;
-                        Some(())
-                    });
-                if marked == Some(()) {
-                    break;
-                }
-            }
+            initially_read = load_mailbox_state(state, session_id)
+                .ok()
+                .and_then(|mut mailbox| {
+                    let entry = mailbox.entries.iter_mut().find(|entry| {
+                        entry.dir == "out" && entry.id == mail_id && entry.state == "read"
+                    })?;
+                    entry.notified = true;
+                    save_mailbox_state(state, session_id, &mailbox).ok()
+                })
+                .is_some();
         }
         if let Ok(mut watch) = state.mailbox_send_receipt_watch.lock() {
             watch.remove(&(session_id.to_string(), mail_id.clone()));
         }
+        drop(mutation);
     }
-    Some((mail_id, initially_read))
+    Some(MailSendOutcome {
+        mail_id,
+        initially_read,
+        accepted_count: if status == "failed" {
+            0
+        } else {
+            recipients.len() - failed_recipients.len()
+        },
+        failed_recipients,
+        unresolved_team_members,
+        // The oversized refusal is recorded as `failed` and a [mailbox]
+        // notice follows; the action result must not claim a delivery.
+        error: if status == "failed" {
+            Some(delivery_failure.unwrap_or_else(|| {
+                if msg_over_capacity {
+                    format!("the body exceeds the mailbox limit of {MAILBOX_MAX_MSG_BYTES} bytes")
+                } else {
+                    "the mail could not be stored or delivered".to_string()
+                }
+            }))
+        } else {
+            None
+        },
+    })
 }
 
 fn deliver_timer_fire(
@@ -13256,15 +14827,29 @@ fn dispatch_next_turn_intent_if_ready(state: &AppState, session_id: &str) {
             return;
         }
     };
-    if let Err(error) = primary_worker_handle(state, session_id).and_then(|worker| {
-        turn_image_parts(&payload.attachments).and_then(|images| {
-            worker.run_turn_with_command_id_and_images(
-                payload.text,
-                context,
-                Some(intent.command_id.clone()),
-                images,
-            )
-        })
+    // A queued/automatic/timer dispatch is a model request like any other:
+    // the roster and the other resident slots must be current when it starts.
+    let worker = match refresh_worker_residents(state, session_id) {
+        Ok(worker) => worker,
+        Err(error) => {
+            reject_queued_dispatch(state, session_id, &intent.command_id, &payload.turn_id);
+            publish_core_semantic(
+                state,
+                session_id,
+                WireEvent::HostError {
+                    message: format!("message_queue_worker_unavailable:{error}"),
+                },
+            );
+            return;
+        }
+    };
+    if let Err(error) = turn_image_parts(&payload.attachments).and_then(|images| {
+        worker.run_turn_with_command_id_and_images(
+            payload.text,
+            context,
+            Some(intent.command_id.clone()),
+            images,
+        )
     }) {
         reject_queued_dispatch(state, session_id, &intent.command_id, &payload.turn_id);
         publish_core_semantic(
@@ -13290,18 +14875,68 @@ fn reject_queued_dispatch(state: &AppState, session_id: &str, command_id: &str, 
     publish_message_queue(state, session_id);
 }
 
-fn persist_web_session(state: &AppState, session_id: &str) -> Result<(), String> {
-    let stored = {
-        let sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned".to_string())?;
-        let session = sessions
-            .get(session_id)
-            .ok_or_else(|| "session_not_found".to_string())?;
-        stored_session_from_web_session(state, session)
+fn update_session_system_prompt(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    previous: &str,
+) -> Result<String, String> {
+    agent_core::validate_user_system_prompt(&text)?;
+    if state.session_restore_in_progress.load(Ordering::SeqCst) {
+        return Err("session_system_prompt_restoring".into());
+    }
+    let text = if text.trim().is_empty() {
+        String::new()
+    } else {
+        text
     };
-    current_session_store(state)?.upsert_session(&stored)
+    let store = current_session_store(state)?;
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?;
+    let session = sessions.get_mut(session_id).ok_or("session_not_found")?;
+    if session.user_system_prompt != previous {
+        return Err("session_system_prompt_conflict".into());
+    }
+    if session.user_system_prompt == text {
+        return Ok(text);
+    }
+    let manager = state
+        .manager
+        .lock()
+        .map_err(|_| "worker_manager_poisoned")?;
+    let handles = session
+        .workers
+        .iter()
+        .filter_map(|worker| manager.handle(&worker.worker_id))
+        .collect::<Vec<_>>();
+    drop(manager);
+    let mut stored = stored_session_from_web_session_with_store(&store, session);
+    stored.user_system_prompt.clone_from(&text);
+    store.upsert_session(&stored).map_err(|error| {
+        eprintln!("[timem_web_warning] session_system_prompt_persistence_failed: {error}");
+        "session_system_prompt_persistence_failed"
+    })?;
+    session.user_system_prompt.clone_from(&text);
+    for handle in handles {
+        if let Err(error) = handle.update_user_system_prompt(text.clone()) {
+            eprintln!("[timem_web_warning] session_system_prompt_worker_update_failed: {error}");
+        }
+    }
+    Ok(text)
+}
+
+fn persist_web_session(state: &AppState, session_id: &str) -> Result<(), String> {
+    // Keep the Session locked through the write so a concurrent metadata
+    // save cannot restore a snapshot taken before a System prompt edit.
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?;
+    let session = sessions.get(session_id).ok_or("session_not_found")?;
+    let store = current_session_store(state)?;
+    store.upsert_session(&stored_session_from_web_session_with_store(&store, session))
 }
 
 fn persist_web_session_candidate(state: &AppState, session: &WebSession) -> Result<(), String> {
@@ -13323,21 +14958,20 @@ fn stored_session_from_web_session_with_store(
     session: &WebSession,
 ) -> StoredSession {
     StoredSession {
+        user_system_prompt: session.user_system_prompt.clone(),
+        external_access: session.external_access.clone(),
         model_endpoint_id: session.runtime.model_endpoint_id.clone(),
         model_endpoint_ids: session.runtime.model_endpoint_ids.clone(),
         reasoning_effort_override: session.runtime.reasoning_effort_override.clone(),
         endpoint_reasoning_efforts: session.runtime.endpoint_reasoning_efforts.clone(),
+        endpoint_reasoning_auto_adjust: session.runtime.endpoint_reasoning_auto_adjust.clone(),
         endpoint_max_input_tokens: session.runtime.endpoint_max_input_tokens.clone(),
         telemetry_reset_at_ms: session
             .telemetry_reset_at_ms
             .and_then(|value| i64::try_from(value).ok()),
         session_id: session.session_id.clone(),
         display_name: session.display_name.clone(),
-        created_at_ms: session
-            .turns
-            .first()
-            .map(|turn| turn.created_at_ms as i64)
-            .unwrap_or_else(now_ms_i64),
+        created_at_ms: session.created_at_ms,
         updated_at_ms: now_ms_i64(),
         current_dir: session.current_dir.clone(),
         profile: StoredSessionProfile {
@@ -13377,6 +15011,7 @@ fn stored_session_from_web_session_with_store(
                 .collect(),
         ),
         mcp_server_ids: session.mcp_server_ids.clone(),
+        mcp_selection_customized: session.mcp_selection_customized,
         state: if session.state == "error" {
             StoredSessionState::Error
         } else if session.active_turn_id.is_some()
@@ -13461,7 +15096,7 @@ fn redeliver_recorded_turn(
     if turn.state == "interrupted" {
         return Ok(());
     }
-    let worker = primary_worker_handle(state, session_id)?;
+    let worker = refresh_worker_residents(state, session_id)?;
     if input_kind == Some("toolgen") {
         let instruction = (!text.trim().is_empty()).then(|| text.trim().to_string());
         worker.run_toolgen_with_command_id(
@@ -13539,6 +15174,29 @@ fn try_append_turn_supplement_with_kind(
     worker_roles: Vec<WorkerRole>,
     entry_kind: &str,
 ) -> Result<Option<WebTurn>, String> {
+    try_append_scoped_turn_supplement(
+        state,
+        session_id,
+        text,
+        attachment_ids,
+        command_id,
+        worker_roles,
+        entry_kind,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_append_scoped_turn_supplement(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    attachment_ids: Option<&[String]>,
+    command_id: Option<&str>,
+    worker_roles: Vec<WorkerRole>,
+    entry_kind: &str,
+    expected_turn_id: Option<&str>,
+) -> Result<Option<WebTurn>, String> {
     if !session_has_active_turn(state, session_id)? {
         state.runtime_log.record(
             "supplement_no_active_turn",
@@ -13556,9 +15214,7 @@ fn try_append_turn_supplement_with_kind(
             "command_id": command_id,
         }),
     );
-    let worker_handle = primary_worker_handle(state, session_id)?;
-    sync_worker_mailbox_name(state, session_id, &worker_handle)?;
-    sync_worker_session_work_file(state, session_id, &worker_handle)?;
+    let worker_handle = refresh_worker_residents(state, session_id)?;
     let selected_attachments = {
         let sessions = state
             .sessions
@@ -13600,14 +15256,18 @@ fn try_append_turn_supplement_with_kind(
     let mut appended_turn = None;
     let system_input = entry_kind_is_system_input(entry_kind);
     let before_enqueue = || {
-        appended_turn = Some(append_turn_supplement_with_selected_attachments(
+        appended_turn = Some(append_turn_user_entry_with_attachments_scoped(
             state,
             session_id,
-            text.clone(),
-            attachment_ids,
-            command_id,
-            worker_roles.clone(),
-            entry_kind,
+            TurnUserEntryInput {
+                kind: entry_kind,
+                text: text.clone(),
+                attachments: Vec::new(),
+                attachment_ids,
+                command_id,
+                worker_roles: worker_roles.clone(),
+            },
+            expected_turn_id,
         )?);
         Ok(())
     };
@@ -14035,7 +15695,7 @@ fn attach_worker_to_session_context(
     parent_worker_id: Option<String>,
     primary: bool,
 ) -> Result<String, String> {
-    let (runtime, current_dir, mcp_server_ids) = {
+    let (runtime, current_dir, mcp_server_ids, user_system_prompt, guidance) = {
         let sessions = state
             .sessions
             .lock()
@@ -14064,6 +15724,8 @@ fn attach_worker_to_session_context(
             session.runtime.clone(),
             PathBuf::from(&context.current_dir),
             session.mcp_server_ids.clone(),
+            session.user_system_prompt.clone(),
+            external_access::guidance(&session.external_access, state.agent_api.enabled()),
         )
     };
 
@@ -14072,6 +15734,14 @@ fn attach_worker_to_session_context(
         state
             .template
             .new_core_at(&mem, &current_dir, &runtime.settings, runtime.env.clone())?;
+    core.set_user_system_prompt(user_system_prompt.clone())?;
+    core.set_external_reply_guidance(guidance);
+    core.enable_endpoint_authoring();
+    core.bind_diagram_renderer(DIAGRAM_PROGRAM);
+    core.bind_skill_library(
+        mem.session_store
+            .skill_library(session_id, SkillLocations::from_env())?,
+    );
     let mcp_configs = mem
         .mcp_configs
         .iter()
@@ -14084,7 +15754,7 @@ fn attach_worker_to_session_context(
         if let Some(report) = mem
             .mcp_reports
             .get(&config.id)
-            .filter(|report| report.config == *config && report.state == "connected")
+            .filter(|report| report.config.same_connection(config) && report.state == "connected")
         {
             mcp_tools.extend(report.tools.clone());
             if let Some(instructions) = report.instructions.as_ref() {
@@ -14141,6 +15811,16 @@ fn attach_worker_to_session_context(
     let session = sessions
         .get_mut(session_id)
         .ok_or_else(|| "session_not_found".to_string())?;
+    if session.user_system_prompt != user_system_prompt {
+        let manager = state
+            .manager
+            .lock()
+            .map_err(|_| "worker_manager_poisoned")?;
+        let handle = manager
+            .handle(&worker_id)
+            .ok_or("created_worker_not_found")?;
+        handle.update_user_system_prompt(session.user_system_prompt.clone())?;
+    }
     let context = session
         .contexts
         .iter_mut()
@@ -14207,6 +15887,51 @@ fn submit_turn_with_selected_attachments_and_kind(
     worker_roles: Vec<WorkerRole>,
     entry_kind: &str,
 ) -> Result<WebTurn, String> {
+    submit_turn_with_kind_and_scope(
+        state,
+        session_id,
+        text,
+        attachment_ids,
+        command_id,
+        worker_roles,
+        entry_kind,
+        None,
+        false,
+    )
+}
+
+fn submit_turn_with_external_key(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    command_id: &str,
+    key: &str,
+) -> Result<WebTurn, String> {
+    submit_turn_with_kind_and_scope(
+        state,
+        session_id,
+        text,
+        Some(&[]),
+        Some(command_id),
+        Vec::new(),
+        agent_api::EXTERNAL_SUPPLEMENT_KIND,
+        Some(key),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_turn_with_kind_and_scope(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    attachment_ids: Option<&[String]>,
+    command_id: Option<&str>,
+    worker_roles: Vec<WorkerRole>,
+    entry_kind: &str,
+    external_key: Option<&str>,
+    legacy_external: bool,
+) -> Result<WebTurn, String> {
     validate_session_model_service_config(state, session_id)?;
     // Only an explicit user Turn revives a fully stopped Session. Timer,
     // mailbox and other Host-generated system turns keep the pre-existing
@@ -14245,6 +15970,9 @@ fn submit_turn_with_selected_attachments_and_kind(
             worker_roles.clone(),
             entry_kind,
         )?;
+        if let Some(key) = external_key {
+            agent_api::bind_turn(state, session_id, &turn.turn_id, key)?;
+        }
         publish_semantic(
             state,
             WireEvent::TurnUpdated {
@@ -14273,6 +16001,8 @@ fn submit_turn_with_selected_attachments_and_kind(
                 attachments,
                 command_id: command_id.map(str::to_string),
                 worker_roles,
+                external_key: external_key.map(str::to_owned),
+                legacy_external,
                 direct_resume: entry_kind == "resume_directly",
                 entry_kind: entry_kind.to_string(),
             });
@@ -14327,6 +16057,9 @@ fn submit_turn_with_selected_attachments_and_kind(
         worker_roles.clone(),
         entry_kind,
     )?;
+    if let Some(key) = external_key {
+        agent_api::bind_turn(state, session_id, &turn.turn_id, key)?;
+    }
     // Publish the authoritative turn before allowing Core to emit activity for
     // it. Otherwise a fast worker event can overtake the direct command reply.
     publish_semantic(
@@ -14346,12 +16079,21 @@ fn submit_turn_with_selected_attachments_and_kind(
         }),
     );
     let enqueue_started = std::time::Instant::now();
-    let worker = primary_worker_handle(state, session_id)?;
-    sync_worker_mailbox_name(state, session_id, &worker)?;
-    sync_worker_session_work_file(state, session_id, &worker)?;
+    let worker = refresh_worker_residents(state, session_id)?;
     let additional_context =
         session_context_with_roles(state, session_id, &attachments, &worker_roles)?;
-    let enqueue_result = if entry_kind == "resume_directly" {
+    let enqueue_result = if let Some(key) = external_key {
+        worker.run_external_request_turn(vec![(
+            agent_core::UserSupplement::external(key, text),
+            command_id.map(str::to_owned),
+        )])
+    } else if legacy_external {
+        worker.run_system_turn_with_command_id(
+            format!("{}\n{text}", agent_core::EXTERNAL_LEGACY_REQUEST_FRAME),
+            additional_context,
+            command_id.map(str::to_owned),
+        )
+    } else if entry_kind == "resume_directly" {
         worker.resume_turn_directly_with_command_id(
             additional_context,
             command_id.map(str::to_string),
@@ -14443,6 +16185,7 @@ fn cancel_pending_work_instruction_turn(
         session.active_turn_id = None;
         session.cancelling_turn_id = None;
         session.state = aggregate_web_session_state(&session.workers, "ready");
+        agent_api::close_turn(state, session_id, Some(&turn_id));
         turn_id
     };
     let mut extra = BTreeMap::new();
@@ -14503,16 +16246,42 @@ fn resolve_work_instruction_decision(
             publish_semantic(state, event);
         }
     }
-    let worker = primary_worker_handle(state, session_id)?;
-    sync_worker_mailbox_name(state, session_id, &worker)?;
-    sync_worker_session_work_file(state, session_id, &worker)?;
+    let worker = refresh_worker_residents(state, session_id)?;
     let additional_context = session_context_with_roles(
         state,
         session_id,
         &pending.attachments,
         &pending.worker_roles,
     )?;
-    if pending.direct_resume {
+    if let Some(key) = pending.external_key {
+        if !agent_api::can_start(state, session_id, &key) {
+            let turn_id = state.sessions.lock().ok().and_then(|sessions| {
+                sessions
+                    .get(session_id)
+                    .and_then(current_turn_id)
+                    .map(str::to_owned)
+            });
+            if let Some(turn_id) = turn_id {
+                agent_api::close_turn(state, session_id, Some(&turn_id));
+                rollback_web_turn(state, session_id, &turn_id, pending.attachments);
+            }
+            return Err("external_access_disabled".into());
+        }
+        worker.run_external_request_turn(vec![(
+            agent_core::UserSupplement::external(key, pending.text),
+            pending.command_id,
+        )])?;
+    } else if pending.legacy_external {
+        worker.run_system_turn_with_command_id(
+            format!(
+                "{}\n{}",
+                agent_core::EXTERNAL_LEGACY_REQUEST_FRAME,
+                pending.text
+            ),
+            additional_context,
+            pending.command_id,
+        )?;
+    } else if pending.direct_resume {
         worker.resume_turn_directly_with_command_id(additional_context, pending.command_id)?;
     } else if entry_kind_is_system_input(&pending.entry_kind) {
         worker.run_system_turn_with_command_id(
@@ -14564,6 +16333,22 @@ fn update_all_worker_context_compress_threshold_percent(
     Ok(())
 }
 
+fn propagate_reasoning_default(state: &AppState, enabled: bool) -> Result<(), String> {
+    update_all_worker_include_reasoning_in_context(state, enabled)?;
+    // Unpinned Agents follow the system default immediately; a pinned
+    // Agent keeps its own choice and its projection stays as is.
+    for (session_id, runtime_profile) in follow_system_include_reasoning(state, enabled)? {
+        publish_semantic(
+            state,
+            WireEvent::SessionRuntimeUpdated {
+                session_id,
+                runtime_profile,
+            },
+        );
+    }
+    Ok(())
+}
+
 fn update_all_worker_include_reasoning_in_context(
     state: &AppState,
     enabled: bool,
@@ -14573,6 +16358,14 @@ fn update_all_worker_include_reasoning_in_context(
         .lock()
         .map_err(|_| "session_store_poisoned".to_string())?
         .values()
+        // The system switch is only the default: an Agent that pinned its own
+        // choice keeps it.
+        .filter(|session| {
+            !session
+                .runtime
+                .env_overrides
+                .contains_key("TIMEM_INCLUDE_REASONING_IN_CONTEXT")
+        })
         .flat_map(|session| {
             session
                 .workers
@@ -15092,6 +16885,8 @@ fn normalize_model_endpoint_input(
     }
     settings.config.openai_compatible.catalog_id = input.catalog_id.clone();
     settings.config.openai_compatible.requirements = input.requirements.clone();
+    settings.config.http_headers = http_headers.clone();
+    settings.config.request_fields = request_fields.clone();
     settings.config.openai_compatible.reasoning_effort = reasoning_effort.clone();
     agent_core::model_requirements::validate_config(&settings.config)?;
     let endpoint_id = existing
@@ -15100,6 +16895,14 @@ fn normalize_model_endpoint_input(
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| unique_web_id("endpoint"));
     let function_calling = input.function_calling || api_protocol == "openai-responses";
+    // The probe result belongs to one identity; a changed protocol, gateway or
+    // model leaves the capability unknown until the next probe.
+    let native_compaction_observation = existing
+        .and_then(|item| item.native_compaction_observation.clone())
+        .filter(|observation| {
+            observation.identity
+                == agent_core::native_compaction_identity_parts(&api_protocol, &base_url, &model)
+        });
     let mut endpoint = ModelEndpointConfig {
         catalog_id: input.catalog_id,
         requirements: input.requirements,
@@ -15120,6 +16923,8 @@ fn normalize_model_endpoint_input(
         reasoning_effort,
         function_calling,
         capability_probe: None,
+        native_compaction: input.native_compaction,
+        native_compaction_observation,
     };
     settings.config.interaction.native_tools_supported =
         model_endpoint_native_tools_knowledge(&endpoint);
@@ -15183,6 +16988,31 @@ fn model_endpoint_reports(state: &AppState) -> Result<Vec<ModelEndpointReport>, 
         .collect())
 }
 
+fn publish_endpoint_change(
+    state: &AppState,
+    previous_endpoint: Option<&ModelEndpointConfig>,
+    updated_endpoint: &ModelEndpointConfig,
+) -> Result<WireEvent, String> {
+    let event = WireEvent::ModelEndpointsUpdated {
+        endpoints: model_endpoint_reports(state)?,
+    };
+    publish_semantic(state, event.clone());
+    if let Some(previous_endpoint) = previous_endpoint {
+        for (session_id, runtime_profile) in
+            sync_endpoint_runtime_fields(state, previous_endpoint, updated_endpoint)?
+        {
+            publish_semantic(
+                state,
+                WireEvent::SessionRuntimeUpdated {
+                    session_id,
+                    runtime_profile,
+                },
+            );
+        }
+    }
+    Ok(event)
+}
+
 fn upsert_model_endpoint(state: &AppState, input: ModelEndpointInput) -> Result<String, String> {
     let mut mem = state
         .mem
@@ -15205,6 +17035,15 @@ fn upsert_model_endpoint(state: &AppState, input: ModelEndpointInput) -> Result<
         return Err("model_endpoint_name_conflict".to_string());
     }
     let endpoint_id = endpoint.id.clone();
+    store_normalized_endpoint(&mut mem, existing_index, endpoint)?;
+    Ok(endpoint_id)
+}
+
+fn store_normalized_endpoint(
+    mem: &mut WebMemState,
+    existing_index: Option<usize>,
+    endpoint: ModelEndpointConfig,
+) -> Result<(), String> {
     let mut next = mem.model_endpoints.clone();
     if let Some(index) = existing_index {
         next[index] = endpoint;
@@ -15214,7 +17053,7 @@ fn upsert_model_endpoint(state: &AppState, input: ModelEndpointInput) -> Result<
     next.sort_by(|left, right| left.name.cmp(&right.name));
     save_model_endpoints(&mem.layout.memory_dir(), &next)?;
     mem.model_endpoints = next;
-    Ok(endpoint_id)
+    Ok(())
 }
 
 fn unique_import_name(base: &str, taken: &BTreeSet<String>) -> String {
@@ -15306,6 +17145,7 @@ fn import_model_endpoints(
                 api_key,
                 reasoning_effort: candidate.reasoning_effort.clone(),
                 function_calling: true,
+                native_compaction: true,
                 http_headers: candidate.http_headers.clone(),
                 request_fields: candidate.request_fields.clone(),
                 allow_cross_origin_redirects: false,
@@ -15732,6 +17572,12 @@ fn project_endpoint_onto_config(
             .then_some(endpoint.private_ca_pem.clone()),
     };
     project_model_endpoint_capability(config, endpoint);
+    config.interaction.native_compaction.enabled = endpoint.native_compaction;
+    let native_compaction_identity = agent_core::native_compaction_identity(config);
+    config.interaction.native_compaction.observation = endpoint
+        .native_compaction_observation
+        .clone()
+        .filter(|observation| observation.identity == native_compaction_identity);
     Ok(())
 }
 
@@ -15761,6 +17607,20 @@ fn supported_reasoning_levels(config: &ModelServiceConfig) -> Vec<String> {
     agent_core::model_requirements::capabilities(config)
         .map(|model| model.efforts.clone())
         .unwrap_or_default()
+}
+
+/// Effective per-endpoint "allow automatic adjustment" switch. The map only
+/// records explicit opt-outs, so an absent entry (new session, legacy session,
+/// newly bound endpoint) means on.
+fn endpoint_reasoning_auto_adjust_enabled(map: &BTreeMap<String, bool>, endpoint_id: &str) -> bool {
+    map.get(endpoint_id).copied().unwrap_or(true)
+}
+
+/// Projects the user's per-endpoint "allow automatic adjustment" switch onto
+/// the live config so Core can decide whether the `reason_effort` tool is
+/// offered for this turn. Absent means on.
+fn apply_session_reasoning_auto_adjust(config: &mut ModelServiceConfig, enabled: Option<bool>) {
+    config.interaction.reasoning_auto_adjust = enabled.unwrap_or(true);
 }
 
 fn apply_session_reasoning_override(
@@ -15804,49 +17664,50 @@ fn apply_session_endpoint_input_override(
     }
 }
 
+fn bind_endpoint_to_runtime(
+    runtime: &mut WebSessionRuntime,
+    session_id: &str,
+    endpoint: &ModelEndpointConfig,
+) -> Result<(), String> {
+    project_endpoint_onto_config(&mut runtime.settings.config, endpoint)?;
+    apply_session_sticky_key(&mut runtime.settings.config, session_id);
+    if let Some(tokens) = runtime.endpoint_max_input_tokens.get(&endpoint.id) {
+        runtime.settings.config.max_llm_input_tokens = *tokens;
+    }
+    let reasoning_override =
+        session_endpoint_reasoning_override(runtime, &endpoint.id).map(str::to_string);
+    apply_session_reasoning_override(&mut runtime.settings.config, reasoning_override.as_deref());
+    apply_session_reasoning_auto_adjust(
+        &mut runtime.settings.config,
+        runtime
+            .endpoint_reasoning_auto_adjust
+            .get(&endpoint.id)
+            .copied(),
+    );
+
+    runtime.model_endpoint_id = Some(endpoint.id.clone());
+    runtime.active_model_endpoint_id = Some(endpoint.id.clone());
+    let endpoint_env = session_cached_env_values(&runtime.settings);
+    for key in ENDPOINT_OWNED_ENV_KEYS {
+        if let Some(value) = endpoint_env.get(key) {
+            runtime.env_overrides.insert(key.to_string(), value.clone());
+        }
+    }
+    runtime.env.extend(endpoint_env);
+    // A downgraded Host may have retained transport values it did not own.
+    // They must not override the newly selected endpoint on save.
+    for key in CACHED_MODEL_HTTP_TRANSPORT_ENV_KEYS {
+        runtime.forward_compatible_cache.remove(*key);
+    }
+    Ok(())
+}
+
 fn model_endpoint_session_candidate(
     session: &WebSession,
     endpoint: &ModelEndpointConfig,
 ) -> Result<WebSession, String> {
     let mut candidate = session.clone();
-    project_endpoint_onto_config(&mut candidate.runtime.settings.config, endpoint)?;
-    apply_session_sticky_key(
-        &mut candidate.runtime.settings.config,
-        &candidate.session_id,
-    );
-    let max_input_override = candidate
-        .runtime
-        .endpoint_max_input_tokens
-        .get(&endpoint.id)
-        .copied();
-    let reasoning_override =
-        session_endpoint_reasoning_override(&candidate.runtime, &endpoint.id).map(str::to_string);
-    if let Some(tokens) = max_input_override {
-        candidate.runtime.settings.config.max_llm_input_tokens = tokens;
-    }
-    apply_session_reasoning_override(
-        &mut candidate.runtime.settings.config,
-        reasoning_override.as_deref(),
-    );
-
-    candidate.runtime.model_endpoint_id = Some(endpoint.id.clone());
-    candidate.runtime.active_model_endpoint_id = Some(endpoint.id.clone());
-    let endpoint_env = session_cached_env_values(&candidate.runtime.settings);
-    candidate.runtime.env.extend(endpoint_env.clone());
-    for key in ENDPOINT_OWNED_ENV_KEYS {
-        if let Some(value) = endpoint_env.get(key).cloned() {
-            candidate
-                .runtime
-                .env_overrides
-                .insert(key.to_string(), value);
-        }
-    }
-    // These values may have been retained as forward-compatible cache by an
-    // older Host. The current Host owns their endpoint semantics and must not
-    // let stale cache entries override the newly selected endpoint on save.
-    for key in CACHED_MODEL_HTTP_TRANSPORT_ENV_KEYS {
-        candidate.runtime.forward_compatible_cache.remove(*key);
-    }
+    bind_endpoint_to_runtime(&mut candidate.runtime, &candidate.session_id, endpoint)?;
     candidate.max_llm_input_tokens = candidate.runtime.settings.config.max_llm_input_tokens;
     candidate.runtime_profile = WebSessionRuntimeProfile::from_runtime(&candidate.runtime);
     Ok(candidate)
@@ -15893,6 +17754,14 @@ fn worker_model_service_route_for_session(
             &mut fallback,
             session_endpoint_reasoning_override(&session.runtime, endpoint_id),
         );
+        apply_session_reasoning_auto_adjust(
+            &mut fallback,
+            session
+                .runtime
+                .endpoint_reasoning_auto_adjust
+                .get(endpoint_id)
+                .copied(),
+        );
         failover.push(fallback);
     }
     Ok(WorkerModelServiceRoute { config, failover })
@@ -15928,7 +17797,7 @@ fn endpoint_apply_error_with_rollback(
 fn commit_model_endpoint_candidate(
     state: &AppState,
     session_id: &str,
-    candidate: WebSession,
+    mut candidate: WebSession,
     previous_route: WorkerModelServiceRoute,
     handles: &[timem_session::CoreSessionWorkerHandle],
 ) -> Result<WebSessionRuntimeProfile, String> {
@@ -15936,13 +17805,20 @@ fn commit_model_endpoint_candidate(
         .sessions
         .lock()
         .map_err(|_| "session_store_poisoned".to_string())?;
-    if !sessions.contains_key(session_id) {
+    let Some(session) = sessions.get_mut(session_id) else {
         return Err(endpoint_apply_error_with_rollback(
             handles,
             &previous_route,
             "session_not_found".to_string(),
         ));
-    }
+    };
+    candidate.accepts_external_input = session.accepts_external_input;
+    candidate
+        .external_access
+        .clone_from(&session.external_access);
+    candidate
+        .user_system_prompt
+        .clone_from(&session.user_system_prompt);
     if let Err(error) = persist_web_session_candidate(state, &candidate) {
         return Err(endpoint_apply_error_with_rollback(
             handles,
@@ -15951,9 +17827,6 @@ fn commit_model_endpoint_candidate(
         ));
     }
     let profile = candidate.runtime_profile.clone();
-    let session = sessions
-        .get_mut(session_id)
-        .expect("session presence checked before persistence");
     session.runtime = candidate.runtime;
     session.max_llm_input_tokens = candidate.max_llm_input_tokens;
     session.runtime_profile = profile.clone();
@@ -16099,6 +17972,14 @@ fn apply_model_endpoint_chain(
         apply_session_reasoning_override(
             &mut config,
             session_endpoint_reasoning_override(&candidate.runtime, &endpoint.id),
+        );
+        apply_session_reasoning_auto_adjust(
+            &mut config,
+            candidate
+                .runtime
+                .endpoint_reasoning_auto_adjust
+                .get(&endpoint.id)
+                .copied(),
         );
         failover.push(config);
     }
@@ -16290,6 +18171,14 @@ fn update_session_endpoint_override(
             &mut active_config,
             session_endpoint_reasoning_override(&candidate.runtime, &endpoint_id),
         );
+        apply_session_reasoning_auto_adjust(
+            &mut active_config,
+            candidate
+                .runtime
+                .endpoint_reasoning_auto_adjust
+                .get(&endpoint_id)
+                .copied(),
+        );
         candidate.runtime.settings.config = active_config;
         candidate
             .runtime
@@ -16362,6 +18251,22 @@ fn update_session_endpoint_reasoning_effort(
                 return Err("session_reasoning_effort_unsupported".to_string());
             }
         }
+        let runtime = &mut candidate.runtime;
+        if runtime
+            .active_model_endpoint_id
+            .as_ref()
+            .or(runtime.model_endpoint_id.as_ref())
+            == Some(&endpoint_id_owned)
+        {
+            let revision = &mut runtime
+                .settings
+                .config
+                .interaction
+                .reasoning_selection_revision;
+            *revision = revision
+                .checked_add(1)
+                .ok_or("reasoning_selection_revision_exhausted")?;
+        }
         if clear_override {
             candidate
                 .runtime
@@ -16372,6 +18277,31 @@ fn update_session_endpoint_reasoning_effort(
                 .runtime
                 .endpoint_reasoning_efforts
                 .insert(endpoint_id_owned, effort.clone());
+        }
+        Ok(())
+    })
+}
+
+/// Per-endpoint "allow automatic adjustment" switch. Absent means on, so the
+/// map only keeps explicit opt-outs; turning it on removes the entry.
+fn update_session_endpoint_reasoning_auto_adjust(
+    state: &AppState,
+    session_id: &str,
+    endpoint_id: &str,
+    enabled: bool,
+) -> Result<WebSessionRuntimeProfile, String> {
+    let endpoint_id_owned = endpoint_id.to_string();
+    update_session_endpoint_override(state, session_id, endpoint_id, |candidate| {
+        if enabled {
+            candidate
+                .runtime
+                .endpoint_reasoning_auto_adjust
+                .remove(&endpoint_id_owned);
+        } else {
+            candidate
+                .runtime
+                .endpoint_reasoning_auto_adjust
+                .insert(endpoint_id_owned, false);
         }
         Ok(())
     })
@@ -16406,6 +18336,112 @@ fn update_session_endpoint_max_input_tokens(
         }
         Ok(())
     })
+}
+
+/// Applies the per-Agent "include thinking chain in context" choice to its
+/// runtime state. `Some` pins an explicit override (which restore keeps);
+/// `None` drops the pin so the Agent inherits `inherited`, the system switch.
+fn apply_session_include_reasoning(
+    runtime: &mut WebSessionRuntime,
+    choice: Option<bool>,
+    inherited: bool,
+) -> bool {
+    let enabled = choice.unwrap_or(inherited);
+    let value = if enabled { "on" } else { "off" }.to_string();
+    runtime.settings.include_reasoning_in_context = enabled;
+    match choice {
+        Some(_) => {
+            runtime.env_overrides.insert(
+                "TIMEM_INCLUDE_REASONING_IN_CONTEXT".to_string(),
+                value.clone(),
+            );
+        }
+        None => {
+            runtime
+                .env_overrides
+                .remove("TIMEM_INCLUDE_REASONING_IN_CONTEXT");
+        }
+    }
+    runtime
+        .env
+        .insert("TIMEM_INCLUDE_REASONING_IN_CONTEXT".to_string(), value);
+    enabled
+}
+
+fn update_session_include_reasoning_in_context(
+    state: &AppState,
+    session_id: &str,
+    enabled: Option<bool>,
+) -> Result<WebSessionRuntimeProfile, String> {
+    let inherited = state
+        .template
+        .settings
+        .lock()
+        .map_err(|_| "template_settings_poisoned".to_string())?
+        .include_reasoning_in_context;
+    let value = if enabled.unwrap_or(inherited) {
+        "on"
+    } else {
+        "off"
+    }
+    .to_string();
+    let worker_ids = session_worker_ids(state, session_id)?;
+    {
+        let manager = state
+            .manager
+            .lock()
+            .map_err(|_| "worker_manager_poisoned".to_string())?;
+        for worker_id in &worker_ids {
+            manager
+                .handle(worker_id)
+                .ok_or_else(|| "session_worker_not_found".to_string())?
+                .update_runtime_config(
+                    agent_core::RuntimeConfigField::IncludeReasoningInContext,
+                    value.clone(),
+                )?;
+        }
+    }
+    let runtime_profile = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned".to_string())?;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        apply_session_include_reasoning(&mut session.runtime, enabled, inherited);
+        session.runtime_profile = WebSessionRuntimeProfile::from_runtime(&session.runtime);
+        session.runtime_profile.clone()
+    };
+    persist_web_session(state, session_id)?;
+    Ok(runtime_profile)
+}
+
+/// Refreshes every Agent that did not pin its own thinking-in-context choice
+/// so its projection matches the live Core after the system switch changed.
+fn follow_system_include_reasoning(
+    state: &AppState,
+    enabled: bool,
+) -> Result<Vec<(String, WebSessionRuntimeProfile)>, String> {
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?;
+    let mut updated = Vec::new();
+    for (session_id, session) in sessions.iter_mut() {
+        if session
+            .runtime
+            .env_overrides
+            .contains_key("TIMEM_INCLUDE_REASONING_IN_CONTEXT")
+            || session.runtime_profile.include_reasoning_in_context == enabled
+        {
+            continue;
+        }
+        apply_session_include_reasoning(&mut session.runtime, None, enabled);
+        session.runtime_profile = WebSessionRuntimeProfile::from_runtime(&session.runtime);
+        updated.push((session_id.clone(), session.runtime_profile.clone()));
+    }
+    Ok(updated)
 }
 
 /// Removes any endpoint binding and restores the template default
@@ -16491,6 +18527,224 @@ fn mark_endpoint_rate_limited(state: &AppState, endpoint_id: &str, now: u128) ->
 
 /// Probes one endpoint. Ok(true) = available, Ok(false) = rate-limited,
 /// Err = other transport error (availability judgement unchanged).
+/// Responses endpoints only: the trigger is a Responses input item type. An
+/// endpoint without a key cannot answer a probe.
+fn native_compaction_probe_applicable(endpoint: &ModelEndpointConfig) -> bool {
+    endpoint.api_protocol == "openai-responses" && !endpoint.api_key.is_empty()
+}
+
+fn native_compaction_observation_is_current(endpoint: &ModelEndpointConfig) -> bool {
+    endpoint
+        .native_compaction_observation
+        .as_ref()
+        .is_some_and(|observation| {
+            observation.identity
+                == agent_core::native_compaction_identity_parts(
+                    &endpoint.api_protocol,
+                    &endpoint.base_url,
+                    &endpoint.model,
+                )
+        })
+}
+
+/// Saving re-asks endpoints that are unknown or answered "unsupported": the
+/// gateway may have gained the capability since the last probe.
+fn native_compaction_probe_due_on_save(endpoint: &ModelEndpointConfig) -> bool {
+    native_compaction_probe_applicable(endpoint)
+        && endpoint
+            .native_compaction_observation
+            .as_ref()
+            .is_none_or(|observation| {
+                !native_compaction_observation_is_current(endpoint) || !observation.supported
+            })
+}
+
+/// A restart re-asks only unknown endpoints; a recorded "unsupported" stands
+/// until the user saves the endpoint again.
+fn native_compaction_probe_due_at_startup(endpoint: &ModelEndpointConfig) -> bool {
+    native_compaction_probe_applicable(endpoint)
+        && endpoint
+            .native_compaction_observation
+            .as_ref()
+            .is_none_or(|_| !native_compaction_observation_is_current(endpoint))
+}
+
+/// Probes whether the endpoint folds a tiny window into an opaque compaction
+/// item. `Err` leaves the capability unknown (transport trouble, protocol
+/// rejected); the answer is only remembered for the identity that gave it.
+fn probe_model_endpoint_native_compaction(
+    endpoint: &ModelEndpointConfig,
+    base_config: &ModelServiceConfig,
+) -> Result<agent_core::NativeCompactionObservation, String> {
+    let mut config = base_config.clone();
+    project_endpoint_onto_config(&mut config, endpoint)?;
+    let identity = agent_core::native_compaction_identity(&config);
+    let http_request = agent_core::prepare_native_compaction_probe_request(&config)?;
+    let mut client = HttpModelClient::default();
+    let audit_file = std::env::temp_dir().join(format!(
+        "timem_model_endpoint_compaction_probe_{}.jsonl",
+        endpoint.id
+    ));
+    match client.native_compact(&config, &http_request, &audit_file, &mut || false) {
+        Ok(_) => Ok(agent_core::NativeCompactionObservation {
+            identity,
+            supported: true,
+            reason: "compaction_item_observed".to_string(),
+        }),
+        Err(agent_core::NativeCompactionFailure::Unsupported(reason)) => {
+            Ok(agent_core::NativeCompactionObservation {
+                identity,
+                supported: false,
+                reason,
+            })
+        }
+        Err(agent_core::NativeCompactionFailure::Transient(reason)) => Err(reason),
+    }
+}
+
+/// Stores or clears a probe result for the endpoint as long as its identity is
+/// unchanged. A stale record (endpoint edited meanwhile) is ignored.
+fn persist_native_compaction_observation(
+    state: &AppState,
+    endpoint_id: &str,
+    observation: agent_core::NativeCompactionObservation,
+) -> Result<(), String> {
+    let mut mem = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned".to_string())?;
+    let Some(index) = mem
+        .model_endpoints
+        .iter()
+        .position(|endpoint| endpoint.id == endpoint_id)
+    else {
+        return Ok(());
+    };
+    if !native_compaction_probe_applicable(&mem.model_endpoints[index])
+        || observation.identity
+            != agent_core::native_compaction_identity_parts(
+                &mem.model_endpoints[index].api_protocol,
+                &mem.model_endpoints[index].base_url,
+                &mem.model_endpoints[index].model,
+            )
+    {
+        return Ok(());
+    }
+    if mem.model_endpoints[index]
+        .native_compaction_observation
+        .as_ref()
+        == Some(&observation)
+    {
+        return Ok(());
+    }
+    let mut next = mem.model_endpoints.clone();
+    next[index].native_compaction_observation = Some(observation);
+    save_model_endpoints(&mem.layout.memory_dir(), &next)?;
+    mem.model_endpoints = next;
+    Ok(())
+}
+
+/// Clears a stored observation (Core observed success after an "unsupported"
+/// record, so the record no longer holds). A stale or missing record is a no-op.
+fn clear_native_compaction_observation(state: &AppState, endpoint_id: &str) -> Result<(), String> {
+    let mut mem = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned".to_string())?;
+    let Some(index) = mem
+        .model_endpoints
+        .iter()
+        .position(|endpoint| endpoint.id == endpoint_id)
+    else {
+        return Ok(());
+    };
+    if mem.model_endpoints[index]
+        .native_compaction_observation
+        .is_none()
+    {
+        return Ok(());
+    }
+    let mut next = mem.model_endpoints.clone();
+    next[index].native_compaction_observation = None;
+    save_model_endpoints(&mem.layout.memory_dir(), &next)?;
+    mem.model_endpoints = next;
+    Ok(())
+}
+
+/// Probes one endpoint synchronously, persists the answer, re-broadcasts the
+/// endpoint reports and lets bound Sessions pick the result up.
+fn run_native_compaction_probe(state: &AppState, endpoint_id: &str) {
+    let prepared = model_endpoint_config_if_exists(state, endpoint_id)
+        .ok()
+        .flatten()
+        .and_then(|endpoint| {
+            state
+                .template
+                .settings
+                .lock()
+                .ok()
+                .map(|settings| (endpoint, settings.config.clone()))
+        });
+    let Some((endpoint, base_config)) = prepared else {
+        return;
+    };
+    match probe_model_endpoint_native_compaction(&endpoint, &base_config) {
+        Ok(observation) => {
+            if persist_native_compaction_observation(state, endpoint_id, observation).is_err() {
+                return;
+            }
+            if let Ok(updated) = model_endpoint_reports(state) {
+                publish_semantic(
+                    state,
+                    WireEvent::ModelEndpointsUpdated { endpoints: updated },
+                );
+            }
+            refresh_sessions_bound_to_endpoints(state, &[endpoint_id.to_string()]);
+        }
+        Err(error) => state.runtime_log.record(
+            "native_compaction_probe_failed",
+            json!({ "endpoint_id": endpoint_id, "error": error }),
+        ),
+    }
+}
+
+/// Probes one endpoint on a dedicated thread so a slow gateway never blocks
+/// the command that triggered the probe.
+fn spawn_native_compaction_probe(state: &AppState, endpoint_id: &str) {
+    let state = state.clone();
+    let endpoint_id = endpoint_id.to_string();
+    let _ = std::thread::Builder::new()
+        .name("timem-native-compaction-probe".to_string())
+        .spawn(move || run_native_compaction_probe(&state, &endpoint_id));
+}
+
+/// Probes Responses endpoints whose capability is still unknown, sequentially
+/// so a restart never bursts every gateway at once.
+fn spawn_startup_native_compaction_probes(state: &AppState) {
+    let endpoint_ids = state
+        .mem
+        .lock()
+        .map(|mem| {
+            mem.model_endpoints
+                .iter()
+                .filter(|endpoint| native_compaction_probe_due_at_startup(endpoint))
+                .map(|endpoint| endpoint.id.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if endpoint_ids.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    let _ = std::thread::Builder::new()
+        .name("timem-native-compaction-probe".to_string())
+        .spawn(move || {
+            for endpoint_id in endpoint_ids {
+                run_native_compaction_probe(&state, &endpoint_id);
+            }
+        });
+}
+
 fn probe_model_endpoint(
     endpoint: &ModelEndpointConfig,
     base_config: &ModelServiceConfig,
@@ -16984,6 +19238,14 @@ fn update_session_runtime_setting(
             .runtime
             .env
             .extend(session_cached_env_values(&session.runtime.settings));
+        if field == agent_core::RuntimeConfigField::IncludeReasoningInContext {
+            // An explicit per-Agent choice outranks the system default and
+            // survives a restore like any other explicit override.
+            session
+                .runtime
+                .env_overrides
+                .insert(key.to_string(), report.value.clone());
+        }
         session.runtime_profile = WebSessionRuntimeProfile::from_runtime(&session.runtime);
         session.max_llm_input_tokens = session.runtime.settings.config.max_llm_input_tokens;
         if field == agent_core::RuntimeConfigField::WorkInstructions {
@@ -17369,6 +19631,7 @@ fn start_web_turn_with_selected_attachments_and_roles(
         history_event_count: 0,
 
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     };
     session.pending_turn_id = Some(turn.turn_id.clone());
@@ -17546,6 +19809,7 @@ fn start_web_toolgen_turn(
         history_event_count: 0,
 
         file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
     };
     session.pending_turn_id = Some(turn.turn_id.clone());
@@ -17665,6 +19929,15 @@ fn append_turn_user_entry_with_attachments(
     session_id: &str,
     input: TurnUserEntryInput<'_>,
 ) -> Result<WebTurn, String> {
+    append_turn_user_entry_with_attachments_scoped(state, session_id, input, None)
+}
+
+fn append_turn_user_entry_with_attachments_scoped(
+    state: &AppState,
+    session_id: &str,
+    input: TurnUserEntryInput<'_>,
+    expected_turn_id: Option<&str>,
+) -> Result<WebTurn, String> {
     let TurnUserEntryInput {
         kind,
         text,
@@ -17684,6 +19957,9 @@ fn append_turn_user_entry_with_attachments(
     let active_turn_id = current_turn_id(session)
         .map(str::to_string)
         .ok_or_else(|| "active_turn_not_found".to_string())?;
+    if expected_turn_id.is_some_and(|id| id != active_turn_id) {
+        return Err("choice_turn_changed".to_string());
+    }
     if !session
         .turns
         .iter()
@@ -17714,7 +19990,19 @@ fn append_turn_user_entry_with_attachments(
     });
     if turn.user_entries.len() > MAX_TURN_USER_ENTRIES {
         let excess = turn.user_entries.len() - MAX_TURN_USER_ENTRIES;
-        turn.user_entries.drain(..excess);
+        let protected = turn.user_entries.iter().position(|entry| {
+            entry.kind == agent_api::EXTERNAL_SUPPLEMENT_KIND
+                || entry
+                    .command_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(agent_api::COMMAND_PREFIX))
+        });
+        if let Some(protected) = protected.filter(|index| *index < excess) {
+            turn.user_entries.drain(protected + 1..excess + 1);
+            turn.user_entries.drain(..protected);
+        } else {
+            turn.user_entries.drain(..excess);
+        }
     }
     let turn_snapshot = turn.clone();
     let created_at_ms = turn_snapshot
@@ -17863,11 +20151,21 @@ fn append_turn_event(
         next_turn_timeline_seq(turn)
     };
     let created_at_ms = now_ms();
-    // Fold file-change evidence in the same step the event enters the turn, so
-    // the client renders an authoritative summary instead of re-deriving it.
-    let folded_edits = action_event_edits(&payload);
-    let net_edits = action_event_turn_edits(&payload);
-    let is_transient_action_output = is_transient_action_output_event(&payload);
+    // Fold both summaries before the event window is trimmed for transport.
+    turn.work_diagrams.observe(source, &payload);
+    if turn.file_change_state.observe_payload(&payload) {
+        turn.file_changes = turn.file_change_state.summary_if_any();
+    }
+    let diagram_topic = payload["topic"]["name"].as_str();
+    if diagram_topic == Some(diagram::RESULT) {
+        turn.events.retain(|item| {
+            !(item.payload["topic"]["name"] == diagram::REVIEW
+                && item.payload["payload"]["request_id"] == payload["payload"]["request_id"])
+        });
+    }
+    let is_transient_action_output = is_transient_action_output_event(&payload)
+        || diagram_topic == Some(diagram::REVIEW)
+        || (diagram_topic == Some(diagram::RESULT) && payload["payload"]["status"] != "confirmed");
     let history_event =
         (!is_transient_action_output).then(|| (created_at_ms as i64, payload.clone()));
     let mut event_payload = payload;
@@ -17879,15 +20177,6 @@ fn append_turn_event(
         created_at_ms,
         timeline_seq: Some(timeline_seq),
     });
-    if !folded_edits.is_empty() {
-        turn.file_change_state.observe(&folded_edits);
-    }
-    if let Some(rows) = net_edits {
-        turn.file_change_state.observe_net(&rows);
-        turn.file_changes = turn.file_change_state.summary_if_any();
-    } else if !folded_edits.is_empty() {
-        turn.file_changes = turn.file_change_state.summary_if_any();
-    }
     // Mid-run `core.action` "output" snapshots are live-only projection
     // events (capped per action): the authoritative finish event carries the
     // final bounded preview into history, so streaming updates stay transient.
@@ -18070,6 +20359,9 @@ fn chat_history_kind_for_source(source: &str, payload: &Value) -> ChatHistoryEve
 }
 
 fn history_event_content(source: &str, payload: &Value) -> String {
+    if payload["topic"]["name"] == diagram::RESULT {
+        return format!("{source}: confirmed diagram");
+    }
     let compact = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
     format!("{source}: {}", compact_text_for_history(&compact, 2_000))
 }
@@ -18122,16 +20414,11 @@ fn work_instruction_mode_allows(mode: WorkInstructionLoadMode, allowed: Option<b
     }
 }
 
-/// Compaction may have dropped the resident instruction block while the turn
-/// keeps running for hours without another turn-start context. Re-send the
-/// freshly loaded block (or its load-failure marker) through the runtime
-/// supplement shuttle: Core strips a still-visible duplicate, re-anchors on
-/// the latest content, and restores the block when it was the only loss.
-/// Bounded: one supplement per completed compaction of the primary context,
-/// silently dropped when no turn is running (the next turn-start context
-/// carries the block anyway).
+/// Slots survive compaction by themselves. Refresh from disk here too:
+/// the active turn can span hours without another turn-start context. Copy the
+/// selection first; filesystem reads must not hold the Session registry lock.
 fn refresh_resident_instructions_after_compaction(state: &AppState, session_id: &str) {
-    let context = {
+    let selection = {
         let Ok(sessions) = state.sessions.lock() else {
             return;
         };
@@ -18143,35 +20430,32 @@ fn refresh_resident_instructions_after_compaction(state: &AppState, session_id: 
             session.work_instruction_allowed,
         )
         .then(|| {
-            let (status, context) = work_instruction_resident_context(
-                Path::new(&session.current_dir),
-                session.work_instruction_selection.as_ref(),
-            )?;
-            let text = match status {
-                WorkInstructionLoadStatus::Loaded => {
-                    "Context compaction finished; the resident work instructions were re-loaded and follow."
-                }
-                // `NotFound` is an explicit removal and sends nothing.
-                _ => {
-                    "Context compaction finished; the resident work instructions could not be re-loaded (see the note)."
-                }
-            };
-            Some((text, context))
+            (
+                session.current_dir.clone(),
+                session.work_instruction_selection.clone(),
+            )
         })
-        .flatten()
     };
-    let Some((text, context)) = context else {
+    let instructions = selection.and_then(|(dir, selected)| {
+        work_instruction_resident_context(Path::new(&dir), selected.as_ref())
+    });
+    let work_file = match session_work_file_context(state, session_id) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("[timem_work_file_warning] {error}");
+            None
+        }
+    };
+    let Some(context) = combine_additional_contexts([
+        instructions.as_ref().map(|(_, value)| value.as_str()),
+        work_file.as_deref(),
+    ]) else {
         return;
     };
     let Ok(worker_handle) = primary_worker_handle(state, session_id) else {
         return;
     };
-    match worker_handle.try_add_system_supplement_with_context_and_command_id_after(
-        text,
-        Some(context),
-        None,
-        || Ok(()),
-    ) {
+    match worker_handle.refresh_resident_work(context) {
         Ok(true) => state.runtime_log.record(
             "work_instruction_refreshed_after_compaction",
             json!({ "session_id": session_id }),
@@ -18416,8 +20700,7 @@ fn session_work_file_context(state: &AppState, session_id: &str) -> Result<Optio
         path.display()
     );
     // Content injection is best-effort: a missing or unreadable work file
-    // still leaves the pointer line, and the block markers let Core dedupe
-    // repeats and re-inject the last accepted block after a compaction.
+    // still leaves the pointer line. Core replaces the complete work-file slot.
     let body = match std::fs::read_to_string(&path) {
         Ok(content) if !content.trim().is_empty() => {
             let mut content = content.trim().to_string();
@@ -18504,7 +20787,7 @@ fn session_context_with_roles(
     // Silent mode (or an approved Ask) loads the resident instructions. A
     // load failure is never silent: the marker reaches the model and tells
     // Core this is not a removal, so the last accepted block stays anchored
-    // for compaction re-injection. Off / unapproved Ask are explicit removals.
+    // until refreshed. Off / unapproved Ask are explicit removals.
     let instructions = work_instruction_mode_allows(
         session.runtime.settings.work_instruction_mode,
         session.work_instruction_allowed,
@@ -19014,7 +21297,7 @@ fn emit_worker_activity(
     context_id: &str,
     worker_id: &str,
     mut event: Value,
-) {
+) -> Option<ActiveTurnEventRef> {
     event["session_id"] = json!(session_id);
     event["context_id"] = json!(context_id);
     event["worker_id"] = json!(worker_id);
@@ -19029,10 +21312,11 @@ fn emit_worker_activity(
             turn_id: turn_ref.as_ref().map(|value| value.turn_id.clone()),
             timeline_seq: turn_ref.as_ref().map(|value| value.timeline_seq),
             created_at_ms: turn_ref.as_ref().map(|value| value.created_at_ms),
-            turn_event_id: turn_ref.map(|value| value.event_id),
+            turn_event_id: turn_ref.as_ref().map(|value| value.event_id.clone()),
             event,
         },
     );
+    turn_ref
 }
 
 fn mark_core_command_accepted(state: &AppState, session_id: &str, command_id: &str) {
@@ -19192,6 +21476,7 @@ fn activate_core_started_turn(
                 history_event_count: 0,
 
                 file_changes: None,
+                work_diagrams: WorkDiagrams::default(),
                 file_change_state: TurnFileChangeAccumulator::default(),
             };
             session.turns.push(turn);
@@ -19334,6 +21619,16 @@ fn handle_scoped_worker_event(
     event: CoreSessionWorkerEvent,
 ) {
     match event {
+        CoreSessionWorkerEvent::EndpointCommand {
+            command,
+            reply,
+            expires,
+            cancelled,
+        } => {
+            endpoint_authoring::dispatch(
+                state, session_id, worker_id, command, reply, expires, cancelled,
+            );
+        }
         CoreSessionWorkerEvent::CommandAccepted { command_id } => {
             mark_core_command_accepted(state, session_id, &command_id);
         }
@@ -19462,6 +21757,10 @@ fn handle_scoped_worker_event(
         }
         CoreSessionWorkerEvent::Topics(events) => {
             for event in events {
+                if event.topic.name == agent_core::host::CORE_TOPIC_CHOICE {
+                    choice::post_topic(state, session_id, context_id, worker_id, event);
+                    continue;
+                }
                 // The session's primary context compression just completed:
                 // this is the after_compression trigger boundary. Subworker
                 // contexts compress independently and must not fire it.
@@ -19614,6 +21913,17 @@ fn handle_scoped_worker_event(
                     continue;
                 }
                 response_preview::flush_pending(state, session_id);
+                if event.topic.name == agent_core::CORE_TOPIC_EXTERNAL_REPLY {
+                    agent_api::record_topic(state, session_id, context_id, worker_id, event);
+                    continue;
+                }
+                // The Host's sanitized registration notice is the public
+                // projection for this tool; raw action events may carry reply text.
+                if event.topic.name == CORE_TOPIC_ACTION
+                    && event.payload["action"].as_str() == Some("external_reply")
+                {
+                    continue;
+                }
                 if event.topic.name == "core.model.preview" {
                     if !toolgen_scoped {
                         response_preview::publish(state, session_id, worker_id, &event);
@@ -19762,14 +22072,19 @@ fn handle_scoped_worker_event(
                 }
                 if event.topic.name == CORE_TOPIC_MAILBOX {
                     let sent = handle_mailbox_send_topic(state, session_id, &event.payload);
-                    if let (Some(request_id), Some((mail_id, initially_read))) =
-                        (event.request_id(), sent)
-                    {
+                    if let (Some(request_id), Some(outcome)) = (event.request_id(), sent) {
                         let reply = TopicReply::new(
                             session_id.to_string(),
                             event.topic.name.clone(),
                             HostDecision::Accept,
-                            json!({ "mail_id": mail_id, "initially_read": initially_read }),
+                            json!({
+                                "mail_id": outcome.mail_id,
+                                "initially_read": outcome.initially_read,
+                                "accepted_count": outcome.accepted_count,
+                                "failed_recipients": outcome.failed_recipients,
+                                "unresolved_team_members": outcome.unresolved_team_members,
+                                "error": outcome.error,
+                            }),
                         )
                         .with_request_id(request_id);
                         let _ = relay_topic_reply_to_requesting_worker(
@@ -19841,6 +22156,37 @@ fn handle_scoped_worker_event(
                         event: wire_payload,
                     },
                 );
+            }
+        }
+        CoreSessionWorkerEvent::NativeCompactionObservationPersistence {
+            endpoint_id,
+            observation,
+        } => {
+            let persisted = match &observation {
+                Some(observation) => {
+                    persist_native_compaction_observation(state, &endpoint_id, observation.clone())
+                }
+                None => clear_native_compaction_observation(state, &endpoint_id),
+            };
+            match persisted {
+                Ok(()) => {
+                    if let Ok(updated) = model_endpoint_reports(state) {
+                        publish_semantic(
+                            state,
+                            WireEvent::ModelEndpointsUpdated { endpoints: updated },
+                        );
+                    }
+                }
+                Err(error) => state.runtime_log.record(
+                    "native_compaction_observation_persistence_failed",
+                    json!({
+                        "session_id": session_id,
+                        "context_id": context_id,
+                        "worker_id": worker_id,
+                        "endpoint_id": endpoint_id,
+                        "error": error,
+                    }),
+                ),
             }
         }
         CoreSessionWorkerEvent::CapabilityProbePersistence { identity, record } => {
@@ -19973,7 +22319,7 @@ fn handle_scoped_worker_event(
                     eprintln!("[timem_web_debug_error] session_id={session_id:?} reason={error}");
                 }
             }
-            emit_worker_activity(
+            let turn_ref = emit_worker_activity(
                 state,
                 session_id,
                 context_id,
@@ -19985,6 +22331,20 @@ fn handle_scoped_worker_event(
                     "ttft_ms": ttft.map(|value| value.as_millis()),
                 }),
             );
+            if let Some(turn_ref) = turn_ref {
+                if let Ok(mut sessions) = state.sessions.lock() {
+                    if let Some(session) = sessions.get_mut(session_id) {
+                        session.model_telemetry.observe_model_request_completed(
+                            &turn_ref.turn_id,
+                            context_id,
+                            worker_id,
+                            round,
+                            latency,
+                            ttft,
+                        );
+                    }
+                }
+            }
         }
         CoreSessionWorkerEvent::ModelResponseParsed { tool_count } => {
             if let Some(debug) = state.debug.as_ref() {
@@ -20004,6 +22364,7 @@ fn handle_scoped_worker_event(
             tool_calls,
             truncated,
             runtime_phase,
+            composition,
         } => {
             if let Some(debug) = state.debug.as_ref() {
                 if let Err(error) = debug.record_llm_response(
@@ -20022,13 +22383,48 @@ fn handle_scoped_worker_event(
                     eprintln!("[timem_web_debug_error] session_id={session_id:?} reason={error}");
                 }
             }
-            emit_worker_activity(
+            let turn_ref = emit_worker_activity(
                 state,
                 session_id,
                 context_id,
                 worker_id,
-                json!({ "kind": "model_response", "round": round, "usage": usage, "runtime_phase": runtime_phase }),
+                json!({
+                    "kind": "model_response",
+                    "round": round,
+                    "usage": usage,
+                    "runtime_phase": runtime_phase,
+                    // Display-only split of this request's exact prompt_tokens.
+                    "context_composition": composition
+                        .as_ref()
+                        .and_then(|composition| context_composition::anchor(composition, usage.prompt_tokens)),
+                }),
             );
+            if let Some(turn_ref) = turn_ref {
+                let telemetry = state.sessions.lock().ok().and_then(|mut sessions| {
+                    let session = sessions.get_mut(session_id)?;
+                    if !session.model_telemetry.observe_model_response(
+                        &turn_ref.turn_id,
+                        context_id,
+                        worker_id,
+                        round,
+                        turn_ref.created_at_ms,
+                        session.telemetry_reset_at_ms,
+                        &usage,
+                    ) {
+                        return None;
+                    }
+                    Some(session.model_telemetry.projection())
+                });
+                if let Some(telemetry) = telemetry {
+                    publish_semantic(
+                        state,
+                        WireEvent::SessionModelTelemetryUpdated {
+                            session_id: session_id.to_string(),
+                            telemetry,
+                        },
+                    );
+                }
+            }
         }
         CoreSessionWorkerEvent::ModelRetry {
             attempt,
@@ -20130,11 +22526,19 @@ fn handle_scoped_worker_event(
             } else {
                 None
             };
+            let mut terminal_outcome = json!({
+                "text": outcome.text,
+                "completion": completion,
+                "work_diagrams": null,
+            });
             let (message_id, turn_id) = if let Ok(mut sessions) = state.sessions.lock() {
                 sessions
                     .get_mut(session_id)
                     .map(|session| {
-                        let turn_id = session.active_turn_id.take();
+                        let turn_id = session
+                            .active_turn_id
+                            .take()
+                            .or_else(|| session.pending_turn_id.take());
                         session.pending_turn_id = None;
                         session.cancelling_turn_id = None;
                         if let Some(active_turn_id) = turn_id.as_deref() {
@@ -20145,6 +22549,14 @@ fn handle_scoped_worker_event(
                             {
                                 turn.state = "finished".to_string();
                                 turn.completion = Some(completion.clone());
+                                if !turn.work_diagrams.is_empty() {
+                                    terminal_outcome["work_diagrams"] = json!(&turn.work_diagrams);
+                                }
+                                // Live clients may receive no further snapshot. Send the folded
+                                // projection even when a revert left an explicit empty edit list.
+                                if let Some(changes) = &turn.file_changes {
+                                    terminal_outcome["file_changes"] = json!(changes);
+                                }
                             }
                         }
                         let reported_session_working = session
@@ -20208,9 +22620,9 @@ fn handle_scoped_worker_event(
                                 });
                         (message_id, turn_id)
                     })
-                    .unwrap_or((None, None))
+                    .unwrap_or_default()
             } else {
-                (None, None)
+                Default::default()
             };
             if let Some(turn_id) = turn_id.as_deref() {
                 let mut extra = BTreeMap::new();
@@ -20229,13 +22641,20 @@ fn handle_scoped_worker_event(
                 );
             }
             let _ = persist_web_session(state, session_id);
+            let finished_external_turn = turn_id.clone();
+            if !should_resubmit_unconsumed_supplements {
+                if let Some(turn_id) = turn_id.as_deref() {
+                    choice::cancel_turn(state, session_id, turn_id);
+                }
+            }
+            terminal_outcome["message_id"] = json!(message_id);
             publish_core_semantic(
                 state,
                 session_id,
                 WireEvent::TurnFinished {
                     session_id: session_id.to_string(),
                     turn_id,
-                    outcome: json!({ "text": outcome.text, "message_id": message_id, "completion": completion }),
+                    outcome: terminal_outcome,
                 },
             );
             // Accepted-but-unconsumed supplements belong to the just-finished
@@ -20246,6 +22665,9 @@ fn handle_scoped_worker_event(
             // higher-priority follow-up.
             let priority_handoff_ready = !should_resubmit_unconsumed_supplements
                 || resubmit_unconsumed_supplements(state, session_id, context_id, worker_id);
+            if let Some(finished_turn) = finished_external_turn.as_deref() {
+                agent_api::close_turn(state, session_id, Some(finished_turn));
+            }
             if priority_handoff_ready {
                 dispatch_next_turn_intent_if_ready(state, session_id);
             }
@@ -20277,7 +22699,7 @@ fn resubmit_unconsumed_supplements(
     context_id: &str,
     worker_id: &str,
 ) -> bool {
-    let supplements = state
+    let mut supplements = state
         .sessions
         .lock()
         .ok()
@@ -20287,6 +22709,11 @@ fn resubmit_unconsumed_supplements(
                 .map(|session| std::mem::take(&mut session.pending_unconsumed_supplements))
         })
         .unwrap_or_default();
+    supplements.retain(|item| {
+        item.external_request_id
+            .as_deref()
+            .is_none_or(|key| agent_api::can_handoff(state, session_id, key))
+    });
     if supplements.is_empty() {
         return true;
     }
@@ -20310,7 +22737,10 @@ fn resubmit_unconsumed_supplements(
         Err(error) => {
             if let Ok(mut sessions) = state.sessions.lock() {
                 if let Some(session) = sessions.get_mut(session_id) {
-                    let mut retained = supplements;
+                    let mut retained = supplements
+                        .into_iter()
+                        .filter(|item| item.external_request_id.is_none())
+                        .collect::<Vec<_>>();
                     retained.append(&mut session.pending_unconsumed_supplements);
                     session.pending_unconsumed_supplements = retained;
                 }
@@ -20394,7 +22824,9 @@ fn submit_unconsumed_supplement_handoff(
                 })
             });
             user_entries.push(WebTurnUserEntry {
-                kind: if system_handoff {
+                kind: if supplement.external_request_id.is_some() {
+                    agent_api::EXTERNAL_SUPPLEMENT_KIND.to_string()
+                } else if system_handoff {
                     "mailbox".to_string()
                 } else if index == 0 {
                     "task".to_string()
@@ -20427,6 +22859,7 @@ fn submit_unconsumed_supplement_handoff(
             history_event_count: 0,
 
             file_changes: None,
+            work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
         };
         session.pending_turn_id = Some(turn.turn_id.clone());
@@ -20506,11 +22939,40 @@ fn submit_unconsumed_supplement_handoff(
         combine_additional_contexts([host_context.as_deref(), returned_context.as_deref()]);
     let input = supplements
         .iter()
+        .filter(|item| item.external_request_id.is_none())
         .map(|supplement| supplement.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let enqueue = primary_worker_handle(state, session_id).and_then(|worker| {
-        if system_handoff {
+    // Mailbox/timer handoffs start a real model request (often the first one
+    // after a teammate changed), so the resident slots are refreshed first.
+    let enqueue = refresh_worker_residents(state, session_id).and_then(|worker| {
+        let external = supplements
+            .iter()
+            .filter_map(|item| {
+                item.external_request_id
+                    .as_ref()
+                    .map(|key| (agent_core::UserSupplement::external(key, &item.text), None))
+            })
+            .collect::<Vec<_>>();
+        for item in supplements
+            .iter()
+            .filter_map(|item| item.external_request_id.as_deref())
+        {
+            agent_api::bind_turn(state, session_id, &turn.turn_id, item)?;
+        }
+        if !external.is_empty() {
+            if input.is_empty() {
+                worker.run_external_request_turn(external)
+            } else {
+                worker.run_turn_batch_with_supplements_and_images(
+                    input,
+                    additional_context,
+                    None,
+                    external,
+                    turn_image_parts(&attachments)?,
+                )
+            }
+        } else if system_handoff {
             // Runtime-originated supplements replay through the system turn
             // channel so they still render under ## RUNTIME, never as a user
             // question. Mailbox/timer handoffs carry no images.
@@ -20527,6 +22989,7 @@ fn submit_unconsumed_supplement_handoff(
         }
     });
     if let Err(error) = enqueue {
+        agent_api::close_turn(state, session_id, Some(&turn.turn_id));
         if let Ok(mut sessions) = state.sessions.lock() {
             sessions.insert(session_id.to_string(), previous_session);
         }
@@ -20596,7 +23059,23 @@ fn trim_restored_turn_events(events: &mut Vec<WebTurnEvent>) -> bool {
     if excess == 0 {
         return false;
     }
-    events.drain(0..excess);
+    let mut protected = diagram::MAX_PUBLICATIONS;
+    let mut drop_count = excess;
+    events.retain(|item| {
+        if drop_count == 0 {
+            return true;
+        }
+        if protected > 0
+            && (item.payload["topic"]["name"] == diagram::PUBLISHED
+                || (item.payload["topic"]["name"] == diagram::RESULT
+                    && item.payload["payload"]["status"] == "confirmed"))
+        {
+            protected -= 1;
+            return true;
+        }
+        drop_count -= 1;
+        false
+    });
     true
 }
 
@@ -20648,40 +23127,77 @@ fn slim_turn_for_snapshot_transport(turn: &mut WebTurn) {
     }
 }
 
-/// Snapshot-only projection: terminal (non-working) turns are rendered
-/// collapsed first, so their events only need the preview skeleton. The
-/// in-memory WebSession keeps full events for live delivery; this clone is
-/// slimmed right before serialization so a mid-work reconnect also gets a
-/// small hello frame. The active/working turn keeps full fidelity.
-fn slim_restored_turn_for_snapshot(turn: &WebTurn) -> WebTurn {
-    let mut slim = turn.clone();
-    let mut events_slimmed = slim.events_slimmed;
-    slim.events = slim
-        .events
-        .iter()
-        .map(|event| {
-            let payload = slim_restored_action_event(
-                truncate_restored_event_value(event.payload.clone(), 0),
-                &event.payload,
-            );
-            events_slimmed = events_slimmed || payload != event.payload;
-            WebTurnEvent {
-                event_id: event.event_id.clone(),
-                source: event.source.clone(),
-                payload,
-                created_at_ms: event.created_at_ms,
-                timeline_seq: event.timeline_seq,
-            }
-        })
-        .collect();
-    if trim_restored_turn_events(&mut slim.events) {
-        events_slimmed = true;
+/// All evidence has already been folded. Select the bounded window (including
+/// protected diagram events) *before* cloning or walking any JSON for preview.
+fn slim_terminal_events(turn: &mut WebTurn) {
+    turn.events_slimmed |= trim_restored_turn_events(&mut turn.events);
+    for event in &mut turn.events {
+        let payload = slim_restored_action_event(
+            truncate_restored_event_value(event.payload.clone(), 0),
+            &event.payload,
+        );
+        turn.events_slimmed |= payload != event.payload;
+        event.payload = payload;
     }
-    slim.events_slimmed = events_slimmed;
-    slim
+}
+
+/// Only project a detached session. An active/cancelling turn retains its
+/// stream; the live-only ledger and oversized diffs never ship in a snapshot.
+fn project_session_turns(turns: &mut [WebTurn], active: Option<&str>, cancelling: Option<&str>) {
+    for turn in turns {
+        let id = Some(turn.turn_id.as_str());
+        if id != active && id != cancelling && turn.state != "working" {
+            slim_terminal_events(turn);
+        }
+        slim_turn_for_snapshot_transport(turn);
+    }
+}
+
+fn omit_session_turns(session: &mut WebSession) {
+    session.omitted_turn_activity_at_ms = session.turns.last().map(|turn| {
+        let entries = turn.user_entries.iter().map(|entry| entry.created_at_ms);
+        let events = turn
+            .events
+            .iter()
+            .filter(|event| event.source != "ui_activity")
+            .map(|event| event.created_at_ms);
+        entries
+            .chain(events)
+            .chain(turn.interrupted_at_ms)
+            .max()
+            .unwrap_or_default()
+            .max(turn.created_at_ms)
+    });
+    session.turns = Vec::new();
+    session.turns_omitted = true;
+}
+
+/// Both the progress event and a client connecting mid-restore use this
+/// projection. Keep messages, activity and cursors; a click on a background
+/// row can request its turns immediately, even before the final Hello.
+fn project_session_history(session: &mut WebSession, defer_background: bool) {
+    if defer_background
+        && !session.turns.is_empty()
+        && session.state != "working"
+        && session.active_turn_id.is_none()
+        && session.cancelling_turn_id.is_none()
+    {
+        omit_session_turns(session);
+        return;
+    }
+    project_session_turns(
+        &mut session.turns,
+        session.active_turn_id.as_deref(),
+        session.cancelling_turn_id.as_deref(),
+    );
 }
 
 fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
+    // Sample before cloning so a partial baseline can never claim that the
+    // restore is complete if the last worker finishes during projection.
+    let restoring = state
+        .session_restore_in_progress
+        .load(std::sync::atomic::Ordering::SeqCst);
     let mut sessions: Vec<_> = state
         .sessions
         .lock()
@@ -20714,18 +23230,10 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
     // 明明装得下却要点击后再加载。现在每个会话独立判断装不装得下：装得下就装，
     // 预算总量不变。
     let mut turns_budget_bytes = 0usize;
-    for session in sessions.iter_mut() {
-        session.turns_omitted = false;
-        let active_turn_id = session.active_turn_id.clone();
-        let cancelling = session.cancelling_turn_id.clone();
-        for turn in session.turns.iter_mut() {
-            let is_live = Some(turn.turn_id.clone()) == active_turn_id
-                || Some(turn.turn_id.clone()) == cancelling
-                || turn.state == "working";
-            if !is_live {
-                *turn = slim_restored_turn_for_snapshot(turn);
-            }
-            slim_turn_for_snapshot_transport(turn);
+    for (index, session) in sessions.iter_mut().enumerate() {
+        project_session_history(session, restoring && index != 0);
+        if session.turns_omitted {
+            continue;
         }
         let turns_bytes = serde_json::to_vec(&session.turns)
             .map(|bytes| bytes.len())
@@ -20737,8 +23245,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
         if within_budget {
             turns_budget_bytes = turns_budget_bytes.saturating_add(turns_bytes);
         } else {
-            session.turns = Vec::new();
-            session.turns_omitted = true;
+            omit_session_turns(session);
         }
     }
     let runtime_options = state
@@ -20804,17 +23311,21 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
         .map(|mem| (mem.role_library, mem.session_groups))
         .unwrap_or_default();
     WebSnapshot {
+        choices: choice::snapshot(state),
         server: ServerInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: 1,
+            supports_skill_count: true,
+            supports_session_system_prompt: true,
+            supports_default_skills: true,
+            supports_session_create_endpoint: true,
+            supports_external_access: true,
             port,
             bind_host: web_bind_host(state.public_access).to_string(),
             public_access: state.public_access,
             debug_mode: state.debug.is_some(),
             performance_trace: state.runtime_log.enabled(),
-            restoring: state
-                .session_restore_in_progress
-                .load(std::sync::atomic::Ordering::SeqCst),
+            restoring,
             mem,
             runtime_options,
             session_env_defaults,
@@ -21054,6 +23565,7 @@ impl WorkerTemplate {
             settings.config.core_profile(),
             &memory_dir,
             InterfacePreferences::markdown()
+                .with_choice_support(true)
                 .with_claude_codex_tool_discovery(mem.settings.claude_codex_tool_discovery),
         );
         core.change_prompt_cwd(current_dir.display().to_string())?;
@@ -21467,8 +23979,15 @@ fn round_budget_value(max_rounds: u32) -> String {
 }
 
 const RETIRED_SESSION_ENV_KEYS: &[&str] = &["TIMEM_GATEWAY_PROVIDER"];
-const DERIVED_INTERACTION_ENV_KEYS: &[&str] =
-    &["TIMEM_TOOL_CALL_MODE", "TIMEM_PARALLEL_TOOL_CALLS"];
+// Cached effective values, not per-Session choices: the template supplies the
+// current host default on restore. `TIMEM_INCLUDE_REASONING_IN_CONTEXT` mirrors
+// the system switch, which promises that restored Sessions inherit its current
+// state rather than the value cached when the Session last saved.
+const DERIVED_INTERACTION_ENV_KEYS: &[&str] = &[
+    "TIMEM_TOOL_CALL_MODE",
+    "TIMEM_PARALLEL_TOOL_CALLS",
+    "TIMEM_INCLUDE_REASONING_IN_CONTEXT",
+];
 // Newer hosts may persist these as effective runtime cache fields. They are not
 // user-editable Session environment overrides, and older hosts cannot apply
 // their transport semantics. Ignore them only when they came from the cached
@@ -21538,16 +24057,22 @@ impl WebSessionRuntimeProfile {
         profile.active_model_endpoint_id = runtime.active_model_endpoint_id.clone();
         profile.model_endpoint_ids = runtime.model_endpoint_ids.clone();
         profile.endpoint_reasoning_efforts = runtime.endpoint_reasoning_efforts.clone();
+        profile.endpoint_reasoning_auto_adjust = runtime.endpoint_reasoning_auto_adjust.clone();
         profile.endpoint_max_input_tokens = runtime.endpoint_max_input_tokens.clone();
+        profile.include_reasoning_in_context_overridden = runtime
+            .env_overrides
+            .contains_key("TIMEM_INCLUDE_REASONING_IN_CONTEXT");
         profile
     }
 
     fn from_settings(settings: &RuntimeSettings) -> Self {
         Self {
+            reasoning_selection_revision: settings.config.interaction.reasoning_selection_revision,
             model_endpoint_id: None,
             active_model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
             endpoint_reasoning_efforts: BTreeMap::new(),
+            endpoint_reasoning_auto_adjust: BTreeMap::new(),
             endpoint_max_input_tokens: BTreeMap::new(),
             reasoning_effort: settings.config.openai_compatible.reasoning_effort.clone(),
             model: settings.config.model.clone(),
@@ -21566,6 +24091,7 @@ impl WebSessionRuntimeProfile {
             )
             .to_string(),
             include_reasoning_in_context: settings.include_reasoning_in_context,
+            include_reasoning_in_context_overridden: false,
             api_key_configured: !settings.config.api_key.is_empty(),
         }
     }
@@ -21743,6 +24269,7 @@ struct WebLaunchOptions {
     include_reasoning_in_context: Option<String>,
     debug: bool,
     open_browser: bool,
+    agent_api: bool,
 }
 
 impl Default for WebLaunchOptions {
@@ -21765,6 +24292,7 @@ impl Default for WebLaunchOptions {
             include_reasoning_in_context: None,
             debug: false,
             open_browser: true,
+            agent_api: false,
         }
     }
 }
@@ -21824,6 +24352,10 @@ impl WebLaunchOptions {
                     index += 1;
                 }
                 "--public-host" => string(&mut options.public_host)?,
+                "--agent-api" => {
+                    options.agent_api = true;
+                    index += 1;
+                }
                 "--space" => string(&mut options.space)?,
                 argument if argument.starts_with("--space=") => {
                     options.space = Some(argument["--space=".len()..].to_string());
@@ -22084,7 +24616,7 @@ pub(crate) fn print_version() {
 }
 
 fn print_help() {
-    println!("Timem Web\n\nUsage: timem [options]\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
+    println!("Timem Web\n\nUsage: timem [options]\n       timem diagram --help       built-in diagram Skill CLI\n       timem feishu --help        bundled Feishu gateway\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --agent-api                  expose /api/agent/v1 for external Agents (same access rules as the WebUI)\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
 }
 
 fn public_access_url(configured_host: Option<&str>, port: u16, token: &str) -> Option<String> {

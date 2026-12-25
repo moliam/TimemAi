@@ -25,10 +25,25 @@ The product Web host is split by internal responsibility under `src/server/`:
   local graphical-session auto-open check. It does not own Web or Agent lifecycle decisions.
 - `websocket_delivery.rs` owns authenticated browser command delivery after generic WebSocket
   framing.
+- `feishu_cli.rs` starts the bundled Feishu gateway with local Python; it is a separate CLI mode, not a Host or an owner of Turn state. The bundled gateway may acknowledge a validated Feishu question with a bounded best-effort reaction on the original message; this is not Host admission and never gates request delivery.
+- `agent_api.rs` owns the opt-in HTTP adapter for external conversations: Web
+  Host access policy, bounded submissions and waits, and narrow Session/Turn
+  views. It reuses Host admission and Core execution. The private, bounded in-memory reply projection binds opaque keys to authorized source, MEM, Agent, primary Worker and Turn; it is not a durable ledger.
+- `external_access.rs` owns the authenticated, per-Agent settings projection and bounded managed Feishu bindings; `feishu_process.rs` verifies the selected bot identity and owns the local child process. The gateway supplies the verified bot and event location as request context, never as reply-routing authority. Neither owns Turn semantics or changes Host exposure. The sidebar gets only `accepts_external_input` (effective General API or running managed listener). Changes publish `session_external_input_changed`; the existing Host tick checks at most 16 gateway children for exits without polling profiles.
+- `src/mailbox.rs` owns the shared local spool format and atomic no-overwrite
+  publication. Separate Web Hosts share it only under a common HOME and use
+  separate MEMs. The owning Host serializes mailbox index updates and does not
+  hold that guard while waiting for a read receipt.
 - `mem_maintenance.rs` owns bounded memory-space maintenance.
 - `server.rs` remains the parent composition module while further behavior-preserving extraction is
   performed incrementally. New code should enter the narrowest existing submodule rather than
   rebuilding these responsibilities in the parent.
+
+- `src/server/file_preview/` is the read-only workspace preview component. `detect.rs` only chooses a view from
+  extension/type and never widens access; `reader.rs` owns the page shell and source view; `code.rs` shares
+  syntect highlighting; `markdown.rs` and `csv.rs` are isolated rich views behind the same ticket, path, CSP and
+  size budgets. Renderers do not touch tickets, authorization, routing or the network, and any content/parse
+  failure falls back to the line-numbered source view.
 
 - `src/scope_isolation.rs` owns the startup-only decision to re-exec the current process into a
   private systemd user scope before any process-wide state is initialized. It never manages other
@@ -48,7 +63,11 @@ The product Web host is split by internal responsibility under `src/server/`:
 - Platform-backed secure random generation and diagnostic file leases. Web owns
   access-token and single-instance policy, while `core/platform` owns OS random,
   permissions, sharing, and lock primitives.
-- Session worker orchestration and browser-facing snapshots.
+- Session worker orchestration and browser-facing snapshots. Preserve the
+  original `created_at_ms` across metadata saves, even with no turns. When
+  hello omits turns for size, project `omitted_turn_activity_at_ms` from the
+  latest turn's timestamps. This is distinct from the view-focus LRU used for
+  transport priority. Neither field determines execution or manual ordering.
 - HTTP/WebSocket Bridge projection delivery that converts Core projection changes into
   revisioned, self-sufficient browser snapshots/updates while preserving Core
   Turn identity, input admission, activity, and immutable outcome exactly. The
@@ -84,7 +103,10 @@ The product Web host is split by internal responsibility under `src/server/`:
   growing memory. The Host does not create a per-command ledger or
   `web_command_dedup.json`. Same-Session mutations are FIFO across sockets,
   independent Sessions may execute in parallel, and global mutations exclude
-  Session mutations through the global barrier.
+  Session mutations through the global barrier. Workers must enter their FIFO
+  lane **before** acquiring either side of that barrier. Different sockets can
+  reach a worker out of ticket order; a waiting ticket must not exclude its
+  predecessor. Recheck the MEM epoch under the barrier before dispatch.
 - Ordered semantic event delivery. After authoritative state is persisted,
   mutations and Core topics enter one in-memory linearization point that assigns
   `event_seq` and broadcasts the envelope without filesystem I/O. WebSocket
@@ -95,6 +117,11 @@ The product Web host is split by internal responsibility under `src/server/`:
   changes Session state and the per-MEM Web instance lease under one epoch
   barrier, resets the bounded process-local dedup cache, and prevents old
   accepted work from executing in the new space.
+- Restart progress and partial snapshots keep the first timeline available.
+  Background rows can defer turns with `turns_omitted`, preserving messages,
+  activity hints and the direct `session_turns_load` path. The final Hello
+  reinstates the normal working-first/LRU budget. Fold the complete history
+  into turn evidence before selecting and projecting the bounded event tail.
 - Per-session browser upload storage and attachment metadata. Uploaded bytes
   remain host-local; the host only contributes their paths as session context.
 - Atomic, single-use persistence of Core-owned dynamic prompt-context snapshots
@@ -102,6 +129,11 @@ The product Web host is split by internal responsibility under `src/server/`:
   snapshot and consumes it before import so a crash cannot replay an old
   generation. Core defines whether a snapshot is empty; the Host must not drop
   Native exchanges, memo state, or pending notices by inspecting text deltas.
+  A worker that cannot answer within the bounded shutdown wait is reported as
+  an expected skip and never fails the shutdown; its invalidated snapshot is
+  not resurrected. Errors raised after the server has served carry
+  `SHUTDOWN_PHASE_ERROR_PREFIX` and are reported as shutdown errors, not as
+  startup failures.
 - Memory-space-scoped Worker Role library ownership. Roles and Role groups are
   shared by every Session in the active memory space, persisted atomically
   outside individual Session directories, and projected into snapshots and
@@ -111,10 +143,28 @@ The product Web host is split by internal responsibility under `src/server/`:
   continues to store immutable Role snapshots so past prompts remain readable.
 - MEM-owned System settings such as the validated per-tool model-visible result budget. The Host persists the exact allowed value, projects it in snapshots/events, applies it to new Core workers, and queues updates for existing workers without moving the actual result-envelope gate out of Core.
 - Host-only settings and UI command validation.
+- `timem self` dispatches before Host startup. Current Agent reads project only safe fields; writes recheck the confirmed snapshot under the private command barrier and use the same per-endpoint or round-budget update and broadcast as the UI. Neither MEM nor Agent is chosen by a child. Shared endpoint edits retain revision checks and explicit confirmation.
+- `main.rs` dispatches `timem diagram` to the compiled Skill CLI before starting any Host or acquiring a MEM lock. The product ships one executable; no PATH lookup, script installation or additional service. Standalone help works without a Session; operations require a live foreground capability.
+- Build embeds the local diagram worker as a trusted renderer program for AgentCore. Host correlates automatic `core.diagram.review` render-probe replies (only `confirmed`/`render_failed`, never a user decision or always-allow) to active worker requests; the Session waits at most `RENDER_PROBE_TIMEOUT` so a shell or disconnected browser cannot park the worker. The draft probe and result are transient. `GET /api/artifact` authenticates the request, checks the Session and reads only a published artifact via Core off the async executor. Return JSON, never active HTML or SVG.
+- `server/skills.rs` adapts authenticated Skill commands to Session operations, resolves current Host Sessions and returns previews/target excerpts only to the requester. Built-in and user defaults are addressed without a Session. Initialize independent Skill selections before Session publication, including legacy restore. Default mutations use the global barrier after restore. Only `apply_all` resolves the bounded set of current MEM Sessions, never a page or a client list. Only Session or MEM-wide scope invalidation is broadcast. `share_group` resolves the source Session's group members on the Host (same group id, ungrouped → none), merges into every member under the global barrier, and broadcasts `skills_changed` only to members that may have changed; the report carries counts only.
 - MCP configuration projection and Session enablement routing. Server
   definitions are persisted in the active mem, secrets remain server-side and
   are redacted in browser snapshots, and each Session carries its own enabled
-  server-id set. UI changes advance a Session-local desired revision. Worker
+  server-id set. Each definition also carries a MEM-level `default_enabled`
+  flag (separate from `enabled`, which gates whether the definition can be
+  used at all). A Session created after the default layer records
+  `mcp_selection_customized=false` and follows the default; its first own
+  toggle (including turning the last server off) makes it independent. Stored
+  files without the field are legacy Sessions that keep their list and are
+  never rewritten. Default toggles run under the global barrier, rewrite only
+  following Sessions, and are announced with `mcp_defaults_changed`; never
+  reuse `mcp_updated` for this, because clients prune ids on that event.
+  `mcp_session_share_group` unions the source Session's enabled ids into each
+  other member of the same explicit group. Only actual additions make a peer
+  independent. Send only the count (including zero) to the requester as a
+  correlated `mcp_group_share_result`; broadcast the new selection and ownership
+  together via `mcp_updated`. The default flag never invalidates the connection
+  cache. UI changes advance a Session-local desired revision. Worker
   creation, Session restore, and new-turn submission must not wait on external
   MCP I/O: they apply only an exact connected tool cache and schedule missing
   discovery on a deduplicated background task. Successful discovery advances a
@@ -122,6 +172,16 @@ The product Web host is split by internal responsibility under `src/server/`:
   connection status without blocking agent work. The host must not mutate a
   running worker capability set, parse MCP arguments, or execute MCP tool calls
   itself.
+- `server/work_diagrams.rs` preserves the order of `core.diagram.published` IDs
+  and inline diagrams. Protect up to twelve publications (or legacy confirmations)
+  inside the event tail. Collect direct closed diagram fences only from public
+  intermediate model Markdown before history preview trimming. The ordered,
+  bounded `work_diagrams` projection travels on the Turn and terminal outcome.
+  It stores no separate history, grants no permission to render SVG, and
+  does not parse private reasoning, tools or final answers.
+- Fold file changes before trimming events. Deliver the bounded `file_changes`
+  on both the Turn snapshot and its terminal outcome, including an empty `edits`
+  list after a revert. Completion does not require a final model response topic.
 - Session-scoped ToolGen commands and ToolRepo projections. The Web host may
   start ToolGen manually for an exact completed turn, attach optional user
   guidance, list/search/detail/rename tools, and request opening a validated
@@ -149,6 +209,11 @@ MCP map values for editing. Such plaintext is a direct reply to the requesting
 WebSocket only: it must not enter broadcast events, snapshots, prompt context,
 history, activity, or audit. The browser must discard the reply after closing
 the editor, changing Session/mem, reconnecting, or saving.
+
+The custom System prompt is persisted with Session metadata and projected to
+that Session’s current and newly created Workers. The editor reads and saves
+with requester-only results (no snapshot or replay payload); the Host rejects
+a save if its previously read text no longer matches.
 
 Core topic routing is keyed by the cross-language scope tuple
 `session_id/context_id/worker_id` plus the authoritative Core `TurnToken`.
@@ -226,6 +291,13 @@ It must not contain:
 
 ### Model endpoint binding
 
+Hosts advertising `supports_session_create_endpoint` accept an optional
+`session_create.model_endpoint_id`. Resolve it in the current MEM before creating
+the Session. Its one-entry chain must be effective for the first worker, stored
+Session and `session_created` projection. Reject unknown IDs and combinations
+with nonempty `env`; when the ID is omitted, preserve Host defaults and legacy
+`env` handling. Clients never need the saved endpoint secrets to bind it.
+
 The Host projects the Session's durable model endpoint ID, not a browser-inferred
 configuration match. Endpoint edits update the complete route for idle bound
 Sessions. Selecting a different endpoint during an active Turn updates only the
@@ -239,7 +311,15 @@ only when its complete secret-free Core identity matches the currently bound end
 normalized base URL, model, and relevant reasoning options. Persistence must validate both the
 Session runtime snapshot that emitted the event and, while holding the MEM lock, an identity rebuilt
 from the current durable endpoint. A late event is discarded if either identity has drifted, so an
-endpoint edit cannot be overwritten by an older probe result. The Host may project exact catalog
+endpoint edit cannot be overwritten by an older probe result. The per-endpoint
+"allow automatic adjustment" switch (`StoredSession.endpoint_reasoning_auto_adjust`,
+which only records explicit opt-outs: absent = on) is projected onto the live config as
+`InteractionConfig.reasoning_auto_adjust` next to the session reasoning override,
+and is sent as `session_endpoint_reasoning_auto_adjust_update`. Only explicit selections use `update_session_endpoint_reasoning_effort`.
+Each active-endpoint selection advances the runtime-only selection revision,
+even if the default is unchanged. Core projects temporary `reason_effort`
+changes on the active Turn, not into stored preferences or a second Host cache.
+The Host may project exact catalog
 knowledge or an unknown value into Core, but it must not classify provider failures or invent a
 capability result.
 
@@ -266,6 +346,10 @@ oversized, or failed replacement snapshots must never silently reuse older state
 ### 模型白名单接入
 Web host 持久化接入点 catalog_id，公开 Core 的 model_catalog 投影，保存时调用 Core 准入检查，并向会话配置传递绑定。界面负责展示、交互和提前提示，不作为约束的唯一执行点。
 
+
+### Endpoint authoring adapter
+
+`server/endpoint_authoring.rs` handles the private Worker event for the selected built-in timem-aboutme skill. It resolves the live MEM under the command mutation barrier, accepts only the active primary Worker, and runs the same endpoint normalization, store, report and binding refresh as the settings command. Read operations redact secrets; revision checks run again after single-use confirmation. AI saves never run deployment commands or invoke the save-time availability probe. `Command::ToggleSkill` is the ordinary-Skill write of the same channel: the preview `cwd` must equal the Host-owned session cwd and the previewed `path`/`enabled` must still match the live self catalog, otherwise `skill_stale`; the write then goes through the same `skills::execute` authority as the Skill panel (builtins stay `skill_builtin_managed`), publishes `SkillsChanged`, and reports `effective: next_turn`.
 
 ### Endpoint Base64 sharing adapter
 

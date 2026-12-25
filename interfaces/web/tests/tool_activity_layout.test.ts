@@ -234,8 +234,8 @@ it("uses the structured run_bash edit summary in ordinary and stream rows", () =
   expect(styles).toContain('.stream-tool-head > .bash-edit-preview { flex: 1; }');
 });
 
-it("increases readable tool invocation summaries by half a pixel", () => {
-  expect(styles).toContain('.tool-invocation-preview { font-size: 11px !important; line-height: 1.5; }');
+it("keeps readable tool invocation summaries on a whole-pixel line box", () => {
+  expect(styles).toContain('.tool-invocation-preview { font-size: 11px !important; line-height: 17px; }');
   expect(styles).toContain('.bash-edit-preview { font-size: 11.5px !important; }');
   expect(source).toContain('className="stream-tool-command-preview tool-invocation-preview"');
   expect(source).toContain('className="tool-activity-command tool-invocation-preview"');
@@ -264,7 +264,9 @@ it("shows generic tool arguments as a collapsed preview or expanded detail, neve
 
   expect(stream).toContain("const code = activity.code?.trim();");
   expect(stream).toContain("const invocationPreview = !structuredInvocation || !!activity.run_bash_edit ? toolInvocationPreview(activity) : undefined;");
-  expect(stream).toContain("const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length;");
+  // Built-in tool banners disclose their redacted parameters even when the
+  // action carries no command, detail or edits.
+  expect(stream).toContain("!!activity.tool_input || !!detailSize");
   // Edits auto-open is the documented exception: preview stays visible while
   // the fold shows only the diff panel, never the command detail.
   expect(stream).toContain("(!open || editsAutoOpen) && invocationPreview ? <span");
@@ -328,8 +330,13 @@ it("uses one typography contract for system-level notices", () => {
   expect(activityView).toContain('className="system-notice-title"');
   expect(memo).toContain('system-notice memo-notice');
   expect(memo).toContain('className="system-notice-detail system-notice-long-detail"');
-  expect(compact.match(/system-notice context-compress-notice/g)).toHaveLength(2);
-  const requestedCompact = compact.slice(compact.indexOf('compact_phase === "requested"'), compact.indexOf("const breakdown"));
+  // requested, provider fallback and the breakdown share one contract.
+  expect(compact.match(/system-notice context-compress-notice/g)).toHaveLength(3);
+  const fallbackCompact = compact.slice(compact.indexOf('compact_phase === "provider_fallback"'), compact.indexOf("const breakdown"));
+  expect(fallbackCompact).toContain('className="turn-work-item notice system-notice context-compress-notice"');
+  expect(fallbackCompact).toContain('<strong className="system-notice-title">{t("context.nativeCompactionFallback")}</strong>');
+  expect(fallbackCompact).toContain('<span className="system-notice-detail">{activity.fallback_reason}</span>');
+  const requestedCompact = compact.slice(compact.indexOf('compact_phase === "requested"'), compact.indexOf('compact_phase === "provider_fallback"'));
   expect(requestedCompact).toContain('<strong className="system-notice-title">{t("context.compressing")}</strong>');
   expect(requestedCompact).not.toContain('t("context.dynamic")');
   expect(requestedCompact).not.toContain('className="system-notice-detail"');
@@ -375,9 +382,10 @@ it("renders timer lifecycle rows as standalone system-status lines", () => {
   expect(source).not.toContain('timer-row-');
   // Grouping never absorbs timer rows in either mode.
   const grouping = readFileSync(new URL("../src/activity_groups.ts", import.meta.url), "utf8");
-  expect(grouping).toContain('activity.tone === "action" && !activity.timer');
+  // Built-in tool banners (timer included) stay standalone in both modes.
+  expect(grouping).toContain('activity.tone === "action" && !activity.banner');
   expect(source).toContain('if (previous && foldable(entry) && foldable(previous[0])) previous.push(entry);');
-  expect(source).toMatch(/if \(activity\.timer\)\s*\n?\s*return \(\s*\n\s*<div key=\{key\} className="stream-tool-merged-item">/);
+  expect(source).toMatch(/if \(activity\.banner\)\s*\n?\s*return \(\s*\n\s*<div key=\{key\} className="stream-tool-merged-item stream-tool-banner-item">/);
   expect(styles).toContain(', .timer-tool-preview) { grid-column: 2; }');
   expect(styles).toContain('.timer-tool-icon { color: #8bc8ba; }');
 });
@@ -405,7 +413,7 @@ it("renders pipe-delimited result size before elapsed in both tool views", () =>
   expect(source).toContain("return `${Math.ceil(bytes / 1024)}KB`;");
   expect(styles).toContain(".stream-tool-meta {");
   expect(styles).toContain(".tool-activity-meta,");
-  expect(styles).toContain(".tool-activity-duration-slot { display: none; }");
+  expect(styles).not.toMatch(/\.tool-activity-duration-slot\s*\{[^}]*display:\s*none/);
   expect(styles).toContain(".tool-activity summary .tool-activity-sep { display: none; }");
 });
 
@@ -431,7 +439,8 @@ describe("command preview and expanded body", () => {
 
   it("keeps absorbed stream rows stable and archive rows expandable", () => {
     expect(stream).toContain("absorbed?: boolean");
-    expect(stream).toContain("if (previous.absorbed !== next.absorbed) return false;");
+    expect(stream).toContain("previous.absorbed !== next.absorbed");
+    expect(stream).toContain("previous.previewLead !== next.previewLead");
     expect(source).toContain("absorbed={!isToolActivityRunning(activity.tool_status || TOOL_STATUS_RUNNING) && (superseded || handoffIds.has(activity.id))}");
     expect(ordinary).not.toContain("fencedCode");
   });

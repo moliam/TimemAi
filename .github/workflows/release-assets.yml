@@ -100,13 +100,15 @@ jobs:
           fi
           scripts/package_release_assets.sh ${{ matrix.target }} target/${{ matrix.target }}/release dist-assets
 
-          # Smoke: the packaged executable must at least print usage.
+          # Verify the shipped CLI, not a helper on the build machine’s PATH.
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             target/${{ matrix.target }}/release/timem.exe --help >/dev/null
-          elif [[ "${{ matrix.target }}" == aarch64-* ]]; then
+            target/${{ matrix.target }}/release/timem.exe diagram --help | grep -Fq "diagram publish"
+          elif [[ "${{ matrix.target }}" == aarch64-unknown-linux-* ]]; then
             echo "cross-built binary; host execution smoke runs in release validation"
           else
             target/${{ matrix.target }}/release/timem --help >/dev/null
+            target/${{ matrix.target }}/release/timem diagram --help | grep -Fq "diagram publish"
           fi
 
       - name: Upload release assets

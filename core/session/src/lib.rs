@@ -1,4 +1,6 @@
+pub mod choice;
 pub mod message_queue;
+pub mod skills;
 
 use agent_core::{
     core_initialized_topic_event_with_worker, run_direct_resume_turn_with_model_client,
@@ -290,9 +292,20 @@ pub enum CoreSessionWorkerEvent {
     /// but must not rewrite it from worker/topic arrival order.
     TurnProjection(agent_core::TurnProjection),
     Topics(Vec<CoreTopicEvent>),
+    /// Private capability call. Never serialized into the public event stream.
+    EndpointCommand {
+        command: agent_core::endpoint::Command,
+        reply: mpsc::SyncSender<Result<serde_json::Value, String>>,
+        expires: Instant,
+        cancelled: Arc<AtomicBool>,
+    },
     CapabilityProbePersistence {
         identity: agent_core::CapabilityProbeIdentity,
         record: Option<agent_core::PersistedCapabilityProbe>,
+    },
+    NativeCompactionObservationPersistence {
+        endpoint_id: String,
+        observation: Option<agent_core::NativeCompactionObservation>,
     },
     ModelRequest {
         round: u32,
@@ -320,6 +333,9 @@ pub enum CoreSessionWorkerEvent {
         tool_calls: Vec<agent_core::NativeToolCall>,
         truncated: bool,
         runtime_phase: Option<String>,
+        /// Prompt composition measured for the request that produced this
+        /// response (UI estimate only; compaction never reads it).
+        composition: Option<agent_core::PromptCompositionBreakdown>,
     },
     ModelRetry {
         attempt: u32,
@@ -421,6 +437,17 @@ enum CoreSessionWorkerCommand {
     SessionWorkFileUpdated {
         path: Option<String>,
     },
+    /// Projects the Host-owned team roster into the `resident_team` delta.
+    /// Core re-renders it on every request, so roster changes need no
+    /// synthetic message and are not exported with the context.
+    SessionTeamUpdated {
+        team: Option<String>,
+    },
+    /// A Host-authored fact for the next model request that must not start a
+    /// Turn by itself (silent team mail). Core presents it once.
+    RuntimeNoteQueued {
+        note: String,
+    },
     Shutdown,
 }
 
@@ -432,6 +459,11 @@ pub struct UnconsumedSupplement {
     /// supplement still renders as a runtime observation.
     #[serde(default)]
     pub system_input: bool,
+    /// External request origin preserved across a Host handoff so a replayed
+    /// request still renders as a runtime observation, never as user text.
+    /// Carries the requester's id so a structured reply can still be routed.
+    #[serde(default)]
+    pub external_request_id: Option<String>,
     pub text: String,
     pub additional_context: Option<String>,
     pub command_id: Option<String>,
@@ -445,12 +477,15 @@ impl From<QueuedSupplement> for UnconsumedSupplement {
             command_id: supplement.command_id,
             manual_context_compress: supplement.manual_context_compress,
             system_input: supplement.system_input,
+            external_request_id: supplement.external_request_id,
         }
     }
 }
 
 #[derive(Default)]
 struct SupplementMailbox {
+    // Coalescing state, separate from the input queue and never handed off.
+    resident_work_refresh: Option<String>,
     accepting: bool,
     queue: Vec<QueuedSupplement>,
 }
@@ -458,6 +493,9 @@ struct SupplementMailbox {
 /// A manual compaction request should not wait behind long local work as
 /// long as a normal supplement: 10s is enough for a user-visible hint.
 const MANUAL_CONTEXT_COMPRESS_DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// A connected client paints the SVG in the background and answers within this
+/// bound; otherwise the static validation stands and the worker continues.
+const RENDER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct QueuedSupplement {
     text: String,
@@ -469,6 +507,11 @@ struct QueuedSupplement {
     /// Runtime-triggered message (mailbox/timer/interruption) instead of a
     /// user-typed supplement.
     system_input: bool,
+    /// External request (Agent API / chat gateway) accepted while the turn
+    /// was busy. Rides the supplement shuttle for ordering and dispatch
+    /// deadline, but keeps its own origin (the requester's id) so the Host
+    /// can resolve its reply.
+    external_request_id: Option<String>,
     queued_at: Instant,
     /// Manual context-compression request normalized onto the supplement
     /// shuttle: it rides the dispatch timeout to force the next model
@@ -487,6 +530,8 @@ enum PendingRuntimeUpdate {
         value: String,
     },
     MaxRounds(u32),
+    UserSystemPrompt(String),
+    ExternalReplyGuidance(agent_core::ExternalReplyGuidance),
     ClaudeCodexToolDiscovery(bool),
     ModelToolResultBytes(usize),
     ContextCompressThresholdPercent(u8),
@@ -667,6 +712,50 @@ impl CoreSessionWorkerHandle {
         )
     }
 
+    /// Starts a user turn that also carries initial supplements and turn
+    /// images. Used when a Host handoff mixes unconsumed local input (kept as
+    /// the turn input and images) with external requests (carried as initial
+    /// supplements so their keys are answerable from the first request).
+    pub fn run_turn_batch_with_supplements_and_images(
+        &self,
+        input: impl Into<String>,
+        additional_context: Option<String>,
+        command_id: Option<String>,
+        supplements: Vec<(agent_core::UserSupplement, Option<String>)>,
+        images: Vec<agent_core::ModelImagePart>,
+    ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_kind(
+            input,
+            additional_context,
+            command_id,
+            supplements,
+            false,
+            false,
+            images,
+        )
+    }
+
+    /// Starts a Turn scoped to one or more external requests the Host admitted
+    /// while the Agent was idle. The Turn's own input is a runtime observation
+    /// (never a user question) and each request rides as an initial supplement
+    /// carrying its Host-issued key, so the key is answerable from the first
+    /// model request without a second supplement. The Turn's `final_answer`
+    /// belongs to nobody: replies leave only through `external_reply`.
+    pub fn run_external_request_turn(
+        &self,
+        requests: Vec<(agent_core::UserSupplement, Option<String>)>,
+    ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_kind(
+            agent_core::EXTERNAL_REQUEST_TURN_INPUT.to_string(),
+            None,
+            None,
+            requests,
+            false,
+            true,
+            Vec::new(),
+        )
+    }
+
     /// Starts a Turn whose input the Host generated itself (mailbox delivery,
     /// timer fire, queued interruption): Core renders it as a runtime
     /// observation instead of a user question.
@@ -754,6 +843,7 @@ impl CoreSessionWorkerHandle {
                         images: Vec::new(),
                         command_id,
                         system_input: supplement.system_input,
+                        external_request_id: supplement.external_request_id,
                         queued_at: Instant::now(),
                         manual_context_compress: false,
                     })
@@ -830,6 +920,7 @@ impl CoreSessionWorkerHandle {
                     images: Vec::new(),
                     command_id: None,
                     system_input: false,
+                    external_request_id: None,
                     queued_at: Instant::now(),
                     manual_context_compress: false,
                 });
@@ -863,6 +954,7 @@ impl CoreSessionWorkerHandle {
             images: Vec::new(),
             command_id: None,
             system_input: false,
+            external_request_id: None,
             queued_at: Instant::now(),
             manual_context_compress: false,
         });
@@ -925,6 +1017,34 @@ impl CoreSessionWorkerHandle {
             images,
             command_id,
             false,
+            None,
+            before_enqueue,
+        )
+    }
+
+    /// External request (Agent API / chat gateway) accepted while the turn is
+    /// busy. The Host has already decided admission; Core only queues it on the
+    /// supplement shuttle under its own origin so it rides the same dispatch
+    /// deadline as user supplements and keeps its `command_id` for reply lookup.
+    /// `Ok(false)` means the mailbox is closed (turn finishing): the Host must
+    /// resubmit it as a new turn instead of claiming it was appended.
+    pub fn try_add_external_request_with_command_id_after<F>(
+        &self,
+        request_id: impl Into<String>,
+        text: impl Into<String>,
+        command_id: Option<String>,
+        before_enqueue: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        self.enqueue_supplement_with_context_and_command_id_after(
+            text,
+            None,
+            Vec::new(),
+            command_id,
+            false,
+            Some(request_id.into()),
             before_enqueue,
         )
     }
@@ -948,10 +1068,12 @@ impl CoreSessionWorkerHandle {
             Vec::new(),
             command_id,
             true,
+            None,
             before_enqueue,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_supplement_with_context_and_command_id_after<F>(
         &self,
         supplement: impl Into<String>,
@@ -959,6 +1081,7 @@ impl CoreSessionWorkerHandle {
         images: Vec<agent_core::ModelImagePart>,
         command_id: Option<String>,
         system_input: bool,
+        external_request_id: Option<String>,
         before_enqueue: F,
     ) -> Result<bool, String>
     where
@@ -994,6 +1117,7 @@ impl CoreSessionWorkerHandle {
             images,
             command_id,
             system_input,
+            external_request_id,
             queued_at: Instant::now(),
             manual_context_compress: false,
         });
@@ -1028,6 +1152,7 @@ impl CoreSessionWorkerHandle {
             images: Vec::new(),
             command_id: None,
             system_input: false,
+            external_request_id: None,
             queued_at: Instant::now(),
             manual_context_compress: true,
         });
@@ -1092,6 +1217,30 @@ impl CoreSessionWorkerHandle {
             .map_err(|_| "core_session_worker_stopped".to_string())
     }
 
+    pub fn refresh_resident_work(&self, context: String) -> Result<bool, String> {
+        let mut mailbox = self
+            .supplement_mailbox
+            .lock()
+            .map_err(|_| "supplement_mailbox_poisoned".to_string())?;
+        if !mailbox.accepting {
+            return Ok(false);
+        }
+        mailbox.resident_work_refresh = Some(context);
+        Ok(true)
+    }
+
+    pub fn update_session_team(&self, team: Option<String>) -> Result<(), String> {
+        self.command_tx
+            .send(CoreSessionWorkerCommand::SessionTeamUpdated { team })
+            .map_err(|_| "core_session_worker_stopped".to_string())
+    }
+
+    pub fn queue_runtime_note(&self, note: String) -> Result<(), String> {
+        self.command_tx
+            .send(CoreSessionWorkerCommand::RuntimeNoteQueued { note })
+            .map_err(|_| "core_session_worker_stopped".to_string())
+    }
+
     pub fn update_session_work_file(&self, path: Option<String>) -> Result<(), String> {
         self.command_tx
             .send(CoreSessionWorkerCommand::SessionWorkFileUpdated { path })
@@ -1116,6 +1265,7 @@ impl CoreSessionWorkerHandle {
     fn close_supplement_mailbox(&self) {
         if let Ok(mut mailbox) = self.supplement_mailbox.lock() {
             mailbox.accepting = false;
+            mailbox.resident_work_refresh = None;
             mailbox.queue.clear();
         }
     }
@@ -1124,6 +1274,7 @@ impl CoreSessionWorkerHandle {
         if let Ok(mut mailbox) = self.supplement_mailbox.lock() {
             if !mailbox.accepting {
                 mailbox.accepting = true;
+                mailbox.resident_work_refresh = None;
                 mailbox.queue.clear();
             }
         }
@@ -1209,6 +1360,40 @@ impl CoreSessionWorkerHandle {
             PendingRuntimeUpdate::OpenAiCompatible { key, value },
             CoreSessionWorkerCommand::RuntimeConfigUpdated,
         )
+    }
+
+    /// Coalesced; read at the next request boundary without creating a turn.
+    pub fn update_user_system_prompt(&self, text: String) -> Result<(), String> {
+        agent_core::validate_user_system_prompt(&text)?;
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            return Err("core_session_worker_stopped".into());
+        }
+        let mut pending = self
+            .pending_runtime_updates
+            .lock()
+            .map_err(|_| "core_runtime_update_poisoned")?;
+        pending.retain(|update| !matches!(update, PendingRuntimeUpdate::UserSystemPrompt(_)));
+        pending.push(PendingRuntimeUpdate::UserSystemPrompt(text));
+        Ok(())
+    }
+
+    /// Selects which external-reply runtime guidance the next request renders.
+    /// Coalesced like the user prompt; applied at the next request boundary
+    /// without creating a turn. Never persisted and never projected.
+    pub fn update_external_reply_guidance(
+        &self,
+        guidance: agent_core::ExternalReplyGuidance,
+    ) -> Result<(), String> {
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            return Err("core_session_worker_stopped".into());
+        }
+        let mut pending = self
+            .pending_runtime_updates
+            .lock()
+            .map_err(|_| "core_runtime_update_poisoned")?;
+        pending.retain(|update| !matches!(update, PendingRuntimeUpdate::ExternalReplyGuidance(_)));
+        pending.push(PendingRuntimeUpdate::ExternalReplyGuidance(guidance));
+        Ok(())
     }
 
     pub fn update_max_rounds(&self, max_rounds: u32) -> Result<(), String> {
@@ -1946,6 +2131,7 @@ impl CoreSessionWorker {
                 pending_runtime_updates,
                 interaction_profile: None,
                 pending_debug_reasoning: None,
+                pending_prompt_composition: None,
             };
 
             let context_id = identity.context_id.clone();
@@ -2370,6 +2556,12 @@ impl CoreSessionWorker {
                     CoreSessionWorkerCommand::SessionWorkFileUpdated { path } => {
                         core.update_session_work_file(path);
                     }
+                    CoreSessionWorkerCommand::SessionTeamUpdated { team } => {
+                        core.update_session_team(team);
+                    }
+                    CoreSessionWorkerCommand::RuntimeNoteQueued { note } => {
+                        core.queue_runtime_note(note);
+                    }
                     CoreSessionWorkerCommand::ExportContext { result_tx } => {
                         let _ = result_tx.send(Ok(core.export_dynamic_context()));
                     }
@@ -2461,6 +2653,9 @@ struct WorkerTurnUi {
     /// Reasoning captured for the in-flight round; attached to the matching
     /// ModelResponse event for the debug dump and never shown as content.
     pending_debug_reasoning: Option<(u32, String, bool)>,
+    /// Prompt composition measured for the request in flight; carried on the
+    /// matching `ModelResponse` so the Host can anchor it to exact usage.
+    pending_prompt_composition: Option<agent_core::PromptCompositionBreakdown>,
 }
 
 fn toolgen_completion_instruction(protocol: ResponseProtocolKind) -> &'static str {
@@ -2798,9 +2993,39 @@ fn apply_worker_runtime_update(
         }
         // Model routes are consumed atomically by the dedicated request-boundary
         // hook and are never passed through this field-by-field updater.
-        PendingRuntimeUpdate::ModelServiceRoute { .. } => {}
+        PendingRuntimeUpdate::ModelServiceRoute { .. }
+        | PendingRuntimeUpdate::UserSystemPrompt(_)
+        | PendingRuntimeUpdate::ExternalReplyGuidance(_) => {}
     }
     core.notify_runtime_config_changed();
+}
+
+impl WorkerTurnUi {
+    fn wait_for_topic_reply(
+        &self,
+        event: CoreTopicEvent,
+        timeout: Option<Duration>,
+    ) -> Option<agent_core::TopicReply> {
+        self.event_tx
+            .send(CoreSessionWorkerEvent::Topics(vec![event.clone()]))
+            .ok()?;
+        let deadline = timeout.map(|t| Instant::now() + t);
+        while !self.cancel_requested.load(Ordering::SeqCst) {
+            let poll = Duration::from_millis(50);
+            let wait = match deadline {
+                Some(end) => end.checked_duration_since(Instant::now())?.min(poll),
+                None => poll,
+            };
+            match self.reply_rx.recv_timeout(wait) {
+                Ok(reply) if agent_core::resolve_topic_reply(&event, None, &reply).is_ok() => {
+                    return Some(reply)
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+        None
+    }
 }
 
 impl WorkerTurnUi {
@@ -2860,6 +3085,36 @@ impl TurnUi for WorkerTurnUi {
             .send(CoreSessionWorkerEvent::TurnProjection(projection.clone()));
     }
 
+    fn take_user_system_prompt_update(&mut self) -> Option<String> {
+        let mut pending = self.pending_runtime_updates.lock().ok()?;
+        let index = pending
+            .iter()
+            .position(|update| matches!(update, PendingRuntimeUpdate::UserSystemPrompt(_)))?;
+        match pending.remove(index) {
+            PendingRuntimeUpdate::UserSystemPrompt(text) => Some(text),
+            _ => unreachable!("matched user system prompt update"),
+        }
+    }
+
+    fn take_external_reply_guidance_update(&mut self) -> Option<agent_core::ExternalReplyGuidance> {
+        let mut pending = self.pending_runtime_updates.lock().ok()?;
+        let index = pending
+            .iter()
+            .position(|update| matches!(update, PendingRuntimeUpdate::ExternalReplyGuidance(_)))?;
+        match pending.remove(index) {
+            PendingRuntimeUpdate::ExternalReplyGuidance(guidance) => Some(guidance),
+            _ => unreachable!("matched external reply guidance update"),
+        }
+    }
+
+    fn take_resident_work_refresh(&mut self) -> Option<String> {
+        self.supplement_mailbox
+            .lock()
+            .ok()?
+            .resident_work_refresh
+            .take()
+    }
+
     fn apply_pending_runtime_updates(
         &mut self,
         core: &mut AgentCore,
@@ -2875,7 +3130,11 @@ impl TurnUi for WorkerTurnUi {
                             // Model routes are consumed atomically by the
                             // dedicated request-boundary hook; draining them
                             // here would silently drop a user reorder.
-                            matches!(update, PendingRuntimeUpdate::ModelToolResultBytes(_))
+                            matches!(
+                                update,
+                                PendingRuntimeUpdate::ModelToolResultBytes(_)
+                                    | PendingRuntimeUpdate::UserSystemPrompt(_)
+                            )
                         });
                     *updates = deferred;
                     applicable
@@ -3006,8 +3265,25 @@ impl TurnUi for WorkerTurnUi {
             });
     }
 
+    fn on_persisted_native_compaction_observation(
+        &mut self,
+        endpoint_id: &str,
+        observation: Option<&agent_core::NativeCompactionObservation>,
+    ) {
+        let _ = self.event_tx.send(
+            CoreSessionWorkerEvent::NativeCompactionObservationPersistence {
+                endpoint_id: endpoint_id.to_string(),
+                observation: observation.cloned(),
+            },
+        );
+    }
+
     fn on_model_interaction_reasoning(&mut self, round: u32, reasoning: &str, truncated: bool) {
         self.pending_debug_reasoning = Some((round, reasoning.to_string(), truncated));
+    }
+
+    fn on_prompt_composition(&mut self, composition: &agent_core::PromptCompositionBreakdown) {
+        self.pending_prompt_composition = Some(composition.clone());
     }
 
     fn on_model_interaction_response(&mut self, round: u32, response: &agent_core::LlmResponse) {
@@ -3026,6 +3302,7 @@ impl TurnUi for WorkerTurnUi {
             tool_calls: response.tool_calls.clone(),
             truncated: response.truncated,
             runtime_phase: self.phase.clone(),
+            composition: self.pending_prompt_composition.take(),
         });
     }
 
@@ -3077,39 +3354,156 @@ impl TurnUi for WorkerTurnUi {
             event.topic.attributes["runtime_phase"] = serde_json::json!(phase);
             event.payload["runtime_phase"] = serde_json::json!(phase);
         }
-        let _ = self
-            .event_tx
-            .send(CoreSessionWorkerEvent::Topics(vec![event.clone()]));
-        let timeout = request.timeout();
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
-        loop {
-            if self.cancel_requested.load(Ordering::SeqCst) {
-                return request.safe_default().into();
-            }
-            let wait_for = match deadline {
-                Some(deadline) => {
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        return request.safe_default().into();
-                    };
-                    remaining.min(Duration::from_millis(50))
-                }
-                None => Duration::from_millis(50),
-            };
-            let reply = match self.reply_rx.recv_timeout(wait_for) {
-                Ok(reply) => Some(reply),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return request.safe_default().into(),
-            };
-            let Some(reply) = reply else {
-                continue;
-            };
-            if let Ok(decision) = agent_core::resolve_topic_reply(&event, None, &reply) {
+        self.wait_for_topic_reply(event, request.timeout())
+            .map(|reply| {
                 if reply.always_allow {
                     self.pending_bash_always_allow = true;
                 }
-                return decision;
+                reply.decision
+            })
+            .unwrap_or_else(|| request.safe_default().into())
+    }
+
+    fn request_diagram_review(&mut self, event: &CoreTopicEvent) -> Option<agent_core::TopicReply> {
+        if event.topic.name != agent_core::diagram::REVIEW {
+            return None;
+        }
+        let mut scoped = event
+            .clone()
+            .with_worker_scope(&self.context_id, &self.worker_id);
+        scoped.session_id = self.session_id.clone();
+        // Bounded probe: no client (shell, disconnected browser) must not park
+        // the worker; the static validation then stands as the verdict.
+        let mut reply = self.wait_for_topic_reply(scoped, Some(RENDER_PROBE_TIMEOUT))?;
+        // The agent may be a fork; only translate back after checking the
+        // external session, worker channel, topic and exact request id.
+        reply.session_id = event.session_id.clone();
+        Some(reply)
+    }
+
+    fn endpoint_command(
+        &mut self,
+        command: agent_core::endpoint::Command,
+    ) -> Result<serde_json::Value, String> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let expires = Instant::now() + Duration::from_secs(10);
+        self.event_tx
+            .send(CoreSessionWorkerEvent::EndpointCommand {
+                command,
+                reply,
+                expires,
+                cancelled: self.cancel_requested.clone(),
+            })
+            .map_err(|_| "endpoint_host_unavailable")?;
+        while !self.cancel_requested.load(Ordering::SeqCst) {
+            let wait = expires
+                .checked_duration_since(Instant::now())
+                .ok_or("endpoint_result_unknown_check_before_retry")?;
+            match rx.recv_timeout(wait.min(Duration::from_millis(50))) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("endpoint_result_unknown_check_before_retry".into())
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
             }
         }
+        Err("endpoint_cancelled".into())
+    }
+
+    fn confirm_endpoint(&mut self, event: &CoreTopicEvent) -> HostDecision {
+        if event.topic.name != agent_core::endpoint::CONFIRM || event.request_id().is_none() {
+            return HostDecision::Decline;
+        }
+        let mut event = event
+            .clone()
+            .with_worker_scope(&self.context_id, &self.worker_id);
+        event.session_id = self.session_id.clone();
+        self.wait_for_topic_reply(event, Some(agent_core::endpoint::CONFIRM_TIMEOUT))
+            .filter(|reply| !reply.always_allow)
+            .map_or(HostDecision::Decline, |reply| reply.decision)
+    }
+
+    /// Submits one external reply draft to the Host and waits briefly for its
+    /// receipt. The receipt only reports whether the draft was bound to a live
+    /// pending request; delivery is the Host's policy.
+    fn request_external_reply(
+        &mut self,
+        event: &CoreTopicEvent,
+    ) -> Option<agent_core::ExternalReplyReceipt> {
+        let mut event = event.clone();
+        event.session_id = self.session_id.clone();
+        if let Some(phase) = self.phase.as_deref() {
+            event.topic.attributes["runtime_phase"] = serde_json::json!(phase);
+            event.payload["runtime_phase"] = serde_json::json!(phase);
+        }
+        let event = event.with_worker_scope(&self.context_id, &self.worker_id);
+        let request_id = event.payload["request_id"].as_str().map(str::to_owned)?;
+        if self
+            .event_tx
+            .send(CoreSessionWorkerEvent::Topics(vec![event.clone()]))
+            .is_err()
+        {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                return None;
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            match self
+                .reply_rx
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+            {
+                Ok(reply) => {
+                    if reply.topic_name == event.topic.name
+                        && reply.payload["request_id"].as_str() == Some(request_id.as_str())
+                    {
+                        let status = reply
+                            .payload
+                            .get("status")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("request_closed")
+                            .to_string();
+                        let accepted = reply
+                            .payload
+                            .get("accepted")
+                            .and_then(|value| value.as_bool())
+                            .unwrap_or(status == "recorded");
+                        // `closed` is the Host's explicit word; absent means
+                        // "not closed", so a non-final note keeps the key.
+                        let closed = reply
+                            .payload
+                            .get("closed")
+                            .and_then(|value| value.as_bool())
+                            .unwrap_or(false);
+                        return Some(agent_core::ExternalReplyReceipt {
+                            accepted,
+                            closed,
+                            status,
+                        });
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
+    /// Hands one posted `choice` question to the Host without waiting for the
+    /// pick; the pick is submitted later as a new user message. Returns false
+    /// only when no Host is attached to receive topics.
+    fn post_choice(&mut self, event: &CoreTopicEvent) -> bool {
+        let mut event = event.clone();
+        event.session_id = self.session_id.clone();
+        if let Some(phase) = self.phase.as_deref() {
+            event.topic.attributes["runtime_phase"] = serde_json::json!(phase);
+            event.payload["runtime_phase"] = serde_json::json!(phase);
+        }
+        let event = event.with_worker_scope(&self.context_id, &self.worker_id);
+        self.event_tx
+            .send(CoreSessionWorkerEvent::Topics(vec![event]))
+            .is_ok()
     }
 
     /// Sends a mailbox send topic and waits for the Host-owned mailbox ledger
@@ -3155,6 +3549,25 @@ impl TurnUi for WorkerTurnUi {
                                     .get("initially_read")
                                     .and_then(|value| value.as_bool())
                                     .unwrap_or(false),
+                                accepted_count: reply.payload["accepted_count"]
+                                    .as_u64()
+                                    .and_then(|n| usize::try_from(n).ok()),
+                                failed_recipients: reply.payload["failed_recipients"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect(),
+                                unresolved_team_members: reply.payload["unresolved_team_members"]
+                                    .as_u64()
+                                    .and_then(|n| usize::try_from(n).ok())
+                                    .unwrap_or_default(),
+                                error: reply
+                                    .payload
+                                    .get("error")
+                                    .and_then(|value| value.as_str())
+                                    .filter(|value| !value.is_empty())
+                                    .map(str::to_string),
                             });
                     }
                 }
@@ -3210,6 +3623,9 @@ impl WorkerTurnUi {
                 }
                 .with_images(images),
             );
+            if let Some(last) = supplements.last_mut() {
+                last.external_request_id = queued.external_request_id;
+            }
         }
         supplements
     }
@@ -3222,6 +3638,7 @@ impl WorkerTurnUi {
                 let supplements = std::mem::take(&mut mailbox.queue);
                 if supplements.is_empty() {
                     mailbox.accepting = false;
+                    mailbox.resident_work_refresh = None;
                 }
                 self.accept_queued_supplements(supplements)
             })
@@ -3235,6 +3652,7 @@ impl WorkerTurnUi {
             .lock()
             .map(|mut mailbox| {
                 mailbox.accepting = false;
+                mailbox.resident_work_refresh = None;
                 std::mem::take(&mut mailbox.queue)
             })
             .unwrap_or_default();
@@ -3257,6 +3675,7 @@ impl WorkerTurnUi {
                 command_id: None,
                 manual_context_compress: true,
                 system_input: false,
+                external_request_id: None,
             });
         }
         supplements

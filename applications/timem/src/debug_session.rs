@@ -2834,6 +2834,7 @@ mod tests {
             .record_prompt("session_test", "worker_0", 1, "first prompt", None, None)
             .unwrap();
         let native_request = agent_core::ModelInteractionRequest {
+            native_compaction_replays: Vec::new(),
             rendered_prompt: "second prompt".to_string(),
             images: Vec::new(),
             images_delta_id: None,
@@ -2877,6 +2878,7 @@ mod tests {
             send_parallel_tool_calls: true,
             tool_choice: agent_core::NativeToolChoice::Auto,
             critical_reasoning: false,
+            reasoning_adjust: 0,
         };
         store
             .record_prompt(
@@ -2946,6 +2948,7 @@ mod tests {
         let store = DebugStore::create().unwrap();
         let session_dir = store.session_dir("session_native_timeline").unwrap();
         let request = agent_core::ModelInteractionRequest {
+            native_compaction_replays: Vec::new(),
             rendered_prompt: "rendered prompt before native messages".to_string(),
             images: Vec::new(),
             images_delta_id: None,
@@ -2993,6 +2996,7 @@ mod tests {
             send_parallel_tool_calls: true,
             tool_choice: agent_core::NativeToolChoice::Auto,
             critical_reasoning: false,
+            reasoning_adjust: 0,
         };
         store
             .record_prompt(
@@ -3254,6 +3258,7 @@ mod tests {
         let interaction = agent_core::ModelInteractionRequest {
             rendered_prompt: "p".to_string(),
             critical_reasoning: true,
+            reasoning_adjust: 0,
             ..agent_core::ModelInteractionRequest::inline("p")
         };
         let payload = serde_json::json!({

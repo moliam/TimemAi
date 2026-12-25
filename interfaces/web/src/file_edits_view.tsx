@@ -4,7 +4,8 @@ import { useTimedClipboardCopy } from "./clipboard_copy";
 import { useBetaPreference } from "./beta_preferences";
 import { useStreamWorkInProgress } from "./stream_work_context";
 import { useFileEditsDuringWork } from "./stream_ui_mode";
-import { t } from "./i18n";
+import { t, useT } from "./i18n";
+import { TurnSummary } from "./turn_summary";
 import type { StringKey } from "./i18n";
 import { fileEditsPresentation, parseDiffRows } from "./tool_presentation";
 import type { DiffRow, FileEditOp, FileEditPresentation, FileEditsPresentation } from "./tool_presentation";
@@ -179,19 +180,16 @@ export function turnFileChangesSummary(value: unknown): TurnEditsSummary | undef
 // Folded-turn change summary: rendered beside the archived Thought/Action
 // frame so the whole turn's file diff stays visible without expanding it.
 export function TurnEditsSummaryBox({ summary }: { summary: TurnEditsSummary }) {
+  const t = useT();
   return (
-    <section className="turn-edits-summary" aria-label={t("tools.turnEditsTitle")}>
-      <div className="turn-edits-summary-head">
-        <b>{t("tools.turnEditsTitle")}</b>
-        <FileEditsChip edits={summary.edits} />
-      </div>
+    <TurnSummary kind="edits" title={t("tools.turnEditsTitle")} badge={<FileEditsChip edits={summary.edits} />}>
       <FileEditsPanel edits={summary.edits} listLimit={FILE_EDITS_TURN_LIST_LIMIT} />
       {summary.overflowCount > 0 && (
         <div className="file-edit-notice">
           {t("tools.turnEditsOverflow", { count: summary.overflowCount })}
         </div>
       )}
-    </section>
+    </TurnSummary>
   );
 }
 

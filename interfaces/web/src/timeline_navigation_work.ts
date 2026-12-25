@@ -8,6 +8,19 @@ export type TimelineNavigationWork = {
 
 export type TimelineNavigationInvalidation = "scroll" | "content" | "layout";
 
+// Image attachment/release and controls inside a size-contained diagram
+// cannot move message or heading anchors. Insertion/removal of the slot
+// itself still targets its parent; mixed batches must invalidate as usual.
+export function observeTimelineContent(root: Element, invalidate: () => void) {
+  const observer = new MutationObserver(records => {
+    if (records.some(({ target }) => !(target instanceof Element && target.closest(".diagram-slot")))) {
+      invalidate();
+    }
+  });
+  observer.observe(root, { childList: true, subtree: true });
+  return observer;
+}
+
 /**
  * Keeps the performance trade-off explicit:
  * - scroll may only derive navigation state from cached offsets;

@@ -34,6 +34,8 @@ struct Basic {
     reasoning_effort: Option<String>,
     #[serde(default = "default_true")]
     function_calling: bool,
+    #[serde(default = "default_true")]
+    native_compaction: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,6 +78,7 @@ pub(super) fn export(
             requirements: endpoint.requirements.clone(),
             reasoning_effort: endpoint.reasoning_effort.clone(),
             function_calling: endpoint.function_calling,
+            native_compaction: endpoint.native_compaction,
         }),
         advanced: advanced.then(|| Advanced {
             request_fields: endpoint.request_fields.clone(),
@@ -129,6 +132,7 @@ fn decode(data: &str) -> Result<ModelEndpointInput, String> {
         requirements: basic.requirements,
         reasoning_effort: basic.reasoning_effort,
         function_calling: basic.function_calling,
+        native_compaction: basic.native_compaction,
         request_fields: advanced
             .as_ref()
             .map(|v| v.request_fields.clone())

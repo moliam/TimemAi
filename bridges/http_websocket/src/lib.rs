@@ -100,162 +100,6 @@ fn projection_token(projection: &TurnProjection) -> &TurnToken {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use timem_ui_contract::projections::{
-        ActiveTurnProjection, FinishedTurnProjection, TurnActivity, TurnInputAdmission,
-        TurnProjectionOutcome,
-    };
-
-    fn token(turn_id: &str, epoch: u64) -> TurnToken {
-        TurnToken {
-            session_id: "session".to_string(),
-            turn_id: turn_id.to_string(),
-            epoch,
-        }
-    }
-
-    fn active(turn_id: &str, epoch: u64, stop_requested: bool) -> TurnProjection {
-        TurnProjection::Active(ActiveTurnProjection {
-            token: token(turn_id, epoch),
-            stop_requested,
-            input_admission: TurnInputAdmission::Open,
-            activity: TurnActivity::Running,
-        })
-    }
-
-    fn finished(turn_id: &str, epoch: u64) -> TurnProjection {
-        TurnProjection::Finished(FinishedTurnProjection {
-            token: token(turn_id, epoch),
-            outcome: TurnProjectionOutcome::Completed,
-        })
-    }
-
-    #[test]
-    fn caches_exact_core_projection_and_adds_only_revision() {
-        let mut cache = TurnProjectionCache::default();
-        assert_eq!(
-            cache.apply(active("a", 1, false)),
-            ProjectionApplyResult::Applied { revision: 1 }
-        );
-        assert_eq!(
-            cache.apply(active("a", 1, true)),
-            ProjectionApplyResult::Applied { revision: 2 }
-        );
-        let current = cache.current().unwrap();
-        assert_eq!(current.revision, 2);
-        assert_eq!(current.projection, active("a", 1, true));
-    }
-
-    #[test]
-    fn duplicate_and_stale_delivery_cannot_advance_or_revive_projection() {
-        let mut cache = TurnProjectionCache::default();
-        cache.apply(active("a", 1, false));
-        assert_eq!(
-            cache.apply(active("a", 1, false)),
-            ProjectionApplyResult::Duplicate { revision: 1 }
-        );
-        cache.apply(finished("a", 1));
-        assert_eq!(
-            cache.apply(active("a", 1, true)),
-            ProjectionApplyResult::IgnoredStale {
-                current_revision: 2
-            }
-        );
-        assert_eq!(
-            cache.apply(active("older", 0, false)),
-            ProjectionApplyResult::IgnoredStale {
-                current_revision: 2
-            }
-        );
-        assert_eq!(cache.current().unwrap().projection, finished("a", 1));
-    }
-
-    #[test]
-    fn newer_core_epoch_replaces_finished_projection_without_bridge_lifecycle() {
-        let mut cache = TurnProjectionCache::default();
-        cache.apply(finished("a", 1));
-        assert_eq!(
-            cache.apply(active("b", 2, false)),
-            ProjectionApplyResult::Applied { revision: 2 }
-        );
-        assert_eq!(cache.current().unwrap().projection, active("b", 2, false));
-    }
-
-    #[test]
-    fn next_turn_intents_are_bounded_fifo_deduplicated_and_revisioned() {
-        let mut queue = NextTurnIntentQueue::new(2);
-        assert_eq!(
-            queue.enqueue("command-a".to_string(), "A".to_string()),
-            NextTurnEnqueueResult::Enqueued {
-                enqueue_seq: 1,
-                revision: 1
-            }
-        );
-        assert_eq!(
-            queue.enqueue("command-a".to_string(), "duplicate".to_string()),
-            NextTurnEnqueueResult::Duplicate {
-                enqueue_seq: 1,
-                revision: 1
-            }
-        );
-        assert_eq!(
-            queue.enqueue("command-b".to_string(), "B".to_string()),
-            NextTurnEnqueueResult::Enqueued {
-                enqueue_seq: 2,
-                revision: 2
-            }
-        );
-        assert_eq!(
-            queue.enqueue("command-c".to_string(), "C".to_string()),
-            NextTurnEnqueueResult::Full {
-                capacity: 2,
-                revision: 2
-            }
-        );
-        let (first, revision) = queue.pop_front().unwrap();
-        assert_eq!(
-            (first.command_id.as_str(), first.payload.as_str()),
-            ("command-a", "A")
-        );
-        assert_eq!(revision, 3);
-        assert_eq!(queue.front().unwrap().command_id, "command-b");
-    }
-
-    #[test]
-    fn next_turn_queue_round_trip_preserves_order_and_monotonic_sequence() {
-        let mut queue = NextTurnIntentQueue::new(3);
-        queue.enqueue("command-a".to_string(), 10u32);
-        queue.enqueue("command-b".to_string(), 20u32);
-        let encoded = serde_json::to_vec(&queue).unwrap();
-        let mut restored: NextTurnIntentQueue<u32> = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(restored.snapshot(), queue.snapshot());
-        restored.pop_front();
-        assert_eq!(
-            restored.enqueue("command-c".to_string(), 30),
-            NextTurnEnqueueResult::Enqueued {
-                enqueue_seq: 3,
-                revision: 4
-            }
-        );
-    }
-
-    #[test]
-    fn removing_a_queued_intent_advances_revision_and_is_idempotent() {
-        let mut queue = NextTurnIntentQueue::new(2);
-        queue.enqueue("command-a".to_string(), "A".to_string());
-        assert!(matches!(
-            queue.remove("command-a"),
-            NextTurnRemoveResult::Removed { revision: 2, .. }
-        ));
-        assert!(matches!(
-            queue.remove("command-a"),
-            NextTurnRemoveResult::Missing { revision: 2 }
-        ));
-    }
-}
-
 /// Input accepted for delivery to a future Core Turn. This is communication state,
 /// not a Turn lifecycle state, and therefore carries no Turn token or epoch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -391,5 +235,162 @@ impl<T> NextTurnIntentQueue<T> {
             intent,
             revision: self.revision,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use timem_ui_contract::projections::{
+        ActiveTurnProjection, FinishedTurnProjection, TurnActivity, TurnInputAdmission,
+        TurnProjectionOutcome,
+    };
+
+    fn token(turn_id: &str, epoch: u64) -> TurnToken {
+        TurnToken {
+            session_id: "session".to_string(),
+            turn_id: turn_id.to_string(),
+            epoch,
+        }
+    }
+
+    fn active(turn_id: &str, epoch: u64, stop_requested: bool) -> TurnProjection {
+        TurnProjection::Active(ActiveTurnProjection {
+            reasoning: None,
+            token: token(turn_id, epoch),
+            stop_requested,
+            input_admission: TurnInputAdmission::Open,
+            activity: TurnActivity::Running,
+        })
+    }
+
+    fn finished(turn_id: &str, epoch: u64) -> TurnProjection {
+        TurnProjection::Finished(FinishedTurnProjection {
+            token: token(turn_id, epoch),
+            outcome: TurnProjectionOutcome::Completed,
+        })
+    }
+
+    #[test]
+    fn caches_exact_core_projection_and_adds_only_revision() {
+        let mut cache = TurnProjectionCache::default();
+        assert_eq!(
+            cache.apply(active("a", 1, false)),
+            ProjectionApplyResult::Applied { revision: 1 }
+        );
+        assert_eq!(
+            cache.apply(active("a", 1, true)),
+            ProjectionApplyResult::Applied { revision: 2 }
+        );
+        let current = cache.current().unwrap();
+        assert_eq!(current.revision, 2);
+        assert_eq!(current.projection, active("a", 1, true));
+    }
+
+    #[test]
+    fn duplicate_and_stale_delivery_cannot_advance_or_revive_projection() {
+        let mut cache = TurnProjectionCache::default();
+        cache.apply(active("a", 1, false));
+        assert_eq!(
+            cache.apply(active("a", 1, false)),
+            ProjectionApplyResult::Duplicate { revision: 1 }
+        );
+        cache.apply(finished("a", 1));
+        assert_eq!(
+            cache.apply(active("a", 1, true)),
+            ProjectionApplyResult::IgnoredStale {
+                current_revision: 2
+            }
+        );
+        assert_eq!(
+            cache.apply(active("older", 0, false)),
+            ProjectionApplyResult::IgnoredStale {
+                current_revision: 2
+            }
+        );
+        assert_eq!(cache.current().unwrap().projection, finished("a", 1));
+    }
+
+    #[test]
+    fn newer_core_epoch_replaces_finished_projection_without_bridge_lifecycle() {
+        let mut cache = TurnProjectionCache::default();
+        cache.apply(finished("a", 1));
+        assert_eq!(
+            cache.apply(active("b", 2, false)),
+            ProjectionApplyResult::Applied { revision: 2 }
+        );
+        assert_eq!(cache.current().unwrap().projection, active("b", 2, false));
+    }
+
+    #[test]
+    fn next_turn_intents_are_bounded_fifo_deduplicated_and_revisioned() {
+        let mut queue = NextTurnIntentQueue::new(2);
+        assert_eq!(
+            queue.enqueue("command-a".to_string(), "A".to_string()),
+            NextTurnEnqueueResult::Enqueued {
+                enqueue_seq: 1,
+                revision: 1
+            }
+        );
+        assert_eq!(
+            queue.enqueue("command-a".to_string(), "duplicate".to_string()),
+            NextTurnEnqueueResult::Duplicate {
+                enqueue_seq: 1,
+                revision: 1
+            }
+        );
+        assert_eq!(
+            queue.enqueue("command-b".to_string(), "B".to_string()),
+            NextTurnEnqueueResult::Enqueued {
+                enqueue_seq: 2,
+                revision: 2
+            }
+        );
+        assert_eq!(
+            queue.enqueue("command-c".to_string(), "C".to_string()),
+            NextTurnEnqueueResult::Full {
+                capacity: 2,
+                revision: 2
+            }
+        );
+        let (first, revision) = queue.pop_front().unwrap();
+        assert_eq!(
+            (first.command_id.as_str(), first.payload.as_str()),
+            ("command-a", "A")
+        );
+        assert_eq!(revision, 3);
+        assert_eq!(queue.front().unwrap().command_id, "command-b");
+    }
+
+    #[test]
+    fn next_turn_queue_round_trip_preserves_order_and_monotonic_sequence() {
+        let mut queue = NextTurnIntentQueue::new(3);
+        queue.enqueue("command-a".to_string(), 10u32);
+        queue.enqueue("command-b".to_string(), 20u32);
+        let encoded = serde_json::to_vec(&queue).unwrap();
+        let mut restored: NextTurnIntentQueue<u32> = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored.snapshot(), queue.snapshot());
+        restored.pop_front();
+        assert_eq!(
+            restored.enqueue("command-c".to_string(), 30),
+            NextTurnEnqueueResult::Enqueued {
+                enqueue_seq: 3,
+                revision: 4
+            }
+        );
+    }
+
+    #[test]
+    fn removing_a_queued_intent_advances_revision_and_is_idempotent() {
+        let mut queue = NextTurnIntentQueue::new(2);
+        queue.enqueue("command-a".to_string(), "A".to_string());
+        assert!(matches!(
+            queue.remove("command-a"),
+            NextTurnRemoveResult::Removed { revision: 2, .. }
+        ));
+        assert!(matches!(
+            queue.remove("command-a"),
+            NextTurnRemoveResult::Missing { revision: 2 }
+        ));
     }
 }

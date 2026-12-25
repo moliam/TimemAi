@@ -42,7 +42,7 @@ These mechanisms are complementary and must remain separate:
 
 - `process_job`: establishes kernel-backed Job membership before user code can fork; controls only that Job; reports membership and completion. Linux uses cgroup v2, while other platforms may provide Job Objects or native equivalents behind the same facade.
 - direct-child wait registration: records which in-process owner has exclusive responsibility for `Child::wait` and its exit status. It neither attributes descendants nor terminates processes.
-- subreaper/orphan fallback: adopts and finally `waitpid`s descendants whose normal parent chain disappeared, preventing zombies and exposing genuinely unowned processes. It never infers Job ownership from timing; a platform Job backend remains authoritative for attribution.
+- subreaper/orphan fallback: adopts and finally `waitpid`s descendants whose normal parent chain disappeared, preventing zombies. Its bounded snapshots and events are Runtime-wide diagnostics, not Session facts. Absence of a registered waiter does not mean a process is outside a Job; the platform Job backend remains authoritative for attribution.
 
 Killing a Job does not reap Unix child exit records, and reaping a child does not establish or control Job membership. Combining these responsibilities would either lose exit status or risk signalling unrelated work.
 

@@ -42,7 +42,7 @@ describe("header endpoint selector", () => {
       'className={`header-model header-model-control${open ? " selected" : ""}`}',
     );
     expect(source).toContain('className="header-model-control-name"');
-    expect(source).toContain("<ContextDonut ratio={ratio} size={15} />");
+    expect(source).toContain("<ContextDonut ratio={ratio} size={15} composition={contextComposition} />");
     expect(source).toContain('className="header-model-control-reasoning"');
     expect(source).toContain('className="header-model-popover"');
     expect(source).toContain('className="header-model-popover-context"');
@@ -129,13 +129,8 @@ describe("header endpoint selector", () => {
     expect(styles).toContain(".context-donut-value { stroke: #7cd8c2;");
   });
   it("moves the current session name out of the header and into the collapsed sidebar", () => {
-    expect(source).not.toContain(
-      '<strong title={activeSession?.display_name ?? "No session"}>',
-    );
-    expect(source).toContain('className="collapsed-session-card"');
-    expect(source).toContain(
-      'title={activeSession?.display_name ?? "No session"}',
-    );
+    expect(source).not.toMatch(/<strong\s+title=\{activeSession\?\.display_name/);
+    expect(source).toMatch(/className="collapsed-session-card"\s+title=\{activeSession\?\.display_name \?\? t\("sessions.noSession"\)\}/);
     expect(styles).toContain(
       '.sidebar.collapsed > :not(.collapsed-brand, .collapsed-session-card, .sidebar-footer)',
     );
@@ -155,7 +150,12 @@ describe("header endpoint selector", () => {
 
 it("keeps editor checkboxes compact instead of styled as text inputs", () => {
   expect(styles).toContain('.endpoint-transport-toggle > span { display: flex; align-items: center; gap: 7px; }');
-  expect(styles).toContain('.endpoint-transport-toggle input { width: 14px; height: 14px; margin: 0; accent-color: #64bbaa; }');
+  expect(styles).toContain('.endpoint-transport-toggle input { width: 14px; height: 14px; margin: 0; accent-color: var(--selection-accent); }');
+  // Every selected control inside the endpoint editor shares one accent.
+  const accents = [...styles.matchAll(/\.endpoint-(?:api-protocol \.endpoint-stream-toggle|transport-toggle|reasoning-adaptive|share-options) input \{[^}]*accent-color: ([^;]+);/g)].map((m) => m[1]);
+  expect(accents.length).toBeGreaterThanOrEqual(4);
+  expect(new Set(accents)).toEqual(new Set(["var(--selection-accent)"]));
+  expect(styles).toContain('.endpoint-reasoning-chip input:checked + span { color: var(--selection-text); border-color: var(--selection-border); background: var(--selection-surface); }');
   const bareTextInputRules =
     styles.match(/\.endpoint-editor-grid input(?!:not)/g) ?? [];
   expect(bareTextInputRules).toEqual([]);
@@ -402,8 +402,7 @@ it("marks unchecked reasoning chips as disabled and reports the enabled count", 
   expect(panel).toContain('data-enabled={levelEnabled ? "true" : "false"}');
   expect(panel).toContain('title={levelEnabled ? undefined : t("endpoints.reasoningLevelDisabled")}');
   expect(panel).toContain('{!levelEnabled && <em className="endpoint-reasoning-chip-state">');
-  // Candidates must stay the single source the chips and the count share.
-  expect(source).toContain('const reasoningLevelCandidates = selectedModel?.efforts ?? ["none", ...REASONING_EFFORT_OPTIONS];');
+  // Candidate values (including deployment-defined levels) are covered in model_endpoints.test.ts.
   // Unchecked chips remain clickable (the toggle is how a level gets enabled).
   expect(panel).toContain("onChange={e =>\n                updateAllowedReasoning(level, e.target.checked)");
   expect(styles).toContain('.endpoint-reasoning-chip[data-enabled="false"] span {');
@@ -417,4 +416,56 @@ it("marks unchecked reasoning chips as disabled and reports the enabled count", 
     expect(catalog.endpoints.reasoningLevelDisabled).toBeTruthy();
     expect(catalog.endpoints.reasoningCountHint).toBeTruthy();
   }
+});
+
+describe("header model popover context block", () => {
+  it("merges context length and usage into one block with a thinking-chain switch", () => {
+    // User request: one 「上下文」 block instead of two rows, plus a per-Agent
+    // 「加入思考链」 checkbox whose explicit choice outlives a restore.
+    expect(source).toContain(
+      'className="header-model-popover-row header-model-popover-context-block"',
+    );
+    expect(source).toContain(
+      '<span className="header-model-popover-label">{t("headerModel.context")}</span>',
+    );
+    expect(source).not.toContain('{t("headerModel.contextLength")}</span>');
+    expect(source).not.toContain('{t("headerModel.contextManagement")}</span>');
+    expect(source).toContain('aria-label={t("headerModel.contextLength")}');
+    expect(source).toContain('aria-label={t("headerModel.includeReasoning")}');
+    expect(source).toContain(
+      "onChange={(event) => onIncludeReasoningChange(event.target.checked)}",
+    );
+    expect(source).toContain("onClick={() => onIncludeReasoningChange(null)}");
+    expect(styles).toContain(
+      ".header-model-popover-context-block { grid-template-columns: 92px minmax(0, 1fr); align-items: start; }",
+    );
+    expect(styles).toContain(
+      ".header-model-popover-context-line { display: grid; grid-template-columns: minmax(0, 1fr) auto;",
+    );
+  });
+
+  it("sends the typed Host command and renders only the Host projection", () => {
+    expect(source).toContain('type: "session_include_reasoning_in_context_update"');
+    expect(source).toMatch(
+      /includeReasoning=\{\s*activeSession\?\.runtime_profile\?\.include_reasoning_in_context \?\? false\s*\}/,
+    );
+    expect(source).toMatch(
+      /includeReasoningOverridden=\{\s*activeSession\?\.runtime_profile\?\.include_reasoning_in_context_overridden \?\?\s*false\s*\}/,
+    );
+    // No optimistic state: the checkbox and the reset button read the projection.
+    expect(source).toContain("disabled={!session || !includeReasoningOverridden}");
+    expect(source).toContain(
+      "{includeReasoningOverridden\n                      ? t(\"headerModel.includeReasoningPinned\")\n                      : t(\"headerModel.includeReasoningFollowsSystem\")}",
+    );
+  });
+
+  it("labels the block and the switch in both catalogs", () => {
+    expect(zhCatalog.headerModel.context).toBe("上下文");
+    expect(zhCatalog.headerModel.includeReasoning).toBe("加入思考链");
+    expect(zhCatalog.headerModel.includeReasoningFollowsSystem).toBe("跟随系统");
+    expect(zhCatalog.headerModel.includeReasoningPinned).toBe("已单独设置");
+    expect(enCatalog.headerModel.context).toBe("Context");
+    expect(enCatalog.headerModel.includeReasoning).toBe("Include thinking chain");
+    expect(enCatalog.headerModel.includeReasoningFollowsSystem).toBe("System default");
+  });
 });

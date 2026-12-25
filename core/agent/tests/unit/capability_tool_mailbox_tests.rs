@@ -17,6 +17,10 @@ impl ActionRuntime for NoopRuntime {
         Some(crate::host::MailSendReply {
             mail_id: "mail_noop01".to_string(),
             initially_read: false,
+            accepted_count: None,
+            failed_recipients: Vec::new(),
+            unresolved_team_members: 0,
+            error: None,
         })
     }
 }
@@ -24,6 +28,8 @@ impl ActionRuntime for NoopRuntime {
 struct RecordingRuntime {
     topics: Vec<crate::host::CoreTopicEvent>,
     initially_read: bool,
+    error: Option<String>,
+    partial: bool,
 }
 
 impl ActionRuntime for RecordingRuntime {
@@ -43,6 +49,14 @@ impl ActionRuntime for RecordingRuntime {
         Some(crate::host::MailSendReply {
             mail_id: "mail_abc123".to_string(),
             initially_read: self.initially_read,
+            accepted_count: self.partial.then_some(1),
+            failed_recipients: if self.partial {
+                vec!["id_unreachable".to_string()]
+            } else {
+                Vec::new()
+            },
+            unresolved_team_members: 0,
+            error: self.error.clone(),
         })
     }
 }
@@ -63,6 +77,20 @@ fn mailbox_test_core(tag: &str) -> AgentCore {
         },
         &root,
     )
+}
+
+fn write_mem_mail_participants(core: &AgentCore, id: &str, from: &str, recipients: [&str; 3]) {
+    let dir = core.memory_file().parent().unwrap().join("mail");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(format!("mail_{id}.json")),
+        serde_json::to_string(&json!({
+            "id": id, "from": from, "to": recipients[0], "recipients": recipients,
+            "msg": "group body", "created_at_ms": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 }
 
 fn write_mailbox_json(core: &AgentCore, state: serde_json::Value) {
@@ -255,8 +283,10 @@ fn mailbox_unknown_action_fails_closed() {
 fn mailbox_send_reports_the_runtime_assigned_id() {
     let mut core = mailbox_test_core("send_id");
     let mut runtime = RecordingRuntime {
+        partial: false,
         topics: Vec::new(),
         initially_read: false,
+        error: None,
     };
     let action = ParsedAction {
         action: "mailbox".to_string(),
@@ -292,8 +322,10 @@ fn mailbox_send_reports_the_runtime_assigned_id() {
 fn mailbox_send_folds_a_fast_read_receipt_into_the_result() {
     let mut core = mailbox_test_core("send_consumed");
     let mut runtime = RecordingRuntime {
+        partial: false,
         topics: Vec::new(),
         initially_read: true,
+        error: None,
     };
     let action = ParsedAction {
         action: "mailbox".to_string(),
@@ -338,4 +370,256 @@ fn mailbox_send_keeps_legacy_behavior_with_and_without_action() {
         missing_to.contains("Cannot send mail") && missing_to.contains("to_required"),
         "{missing_to}"
     );
+}
+
+fn sent_payload(runtime: &RecordingRuntime) -> &serde_json::Value {
+    &runtime.topics.first().expect("send topic").payload
+}
+
+fn run_recording(
+    core: &mut AgentCore,
+    input: serde_json::Value,
+    runtime: &mut RecordingRuntime,
+) -> String {
+    let action = ParsedAction {
+        action: "mailbox".to_string(),
+        name: None,
+        call_id: "test_call".to_string(),
+        raw_input: input,
+    };
+    match execute_action(core, &action, runtime) {
+        ActionExecution::Completed(outcome) => outcome.text,
+        ActionExecution::NeedsApproval(_) => panic!("mailbox never needs approval"),
+    }
+}
+
+/// The Host owns team membership, so the tool must send an empty recipient
+/// list plus the team marker and never invent members.
+#[test]
+fn mailbox_send_team_defers_recipient_expansion_to_the_host() {
+    let mut core = mailbox_test_core("send_team");
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: None,
+    };
+    let text = run_recording(
+        &mut core,
+        json!({"action": "send_team", "msg": "ship it @all"}),
+        &mut runtime,
+    );
+    let payload = sent_payload(&runtime);
+    assert_eq!(payload["audience"], "team");
+    assert_eq!(
+        payload["wakeup"], "mention",
+        "group mail is silent unless mentioned by default"
+    );
+    assert_eq!(payload["to"], "");
+    assert!(payload.get("recipients").is_none(), "{payload}");
+    assert!(
+        text.contains("Mail sent to the team") && text.contains("action `reply`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn mailbox_send_multi_dedupes_and_mirrors_the_first_recipient_into_to() {
+    let mut core = mailbox_test_core("send_multi");
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: None,
+    };
+    let text = run_recording(
+        &mut core,
+        json!({"action": "send_multi", "to": ["id_a", " id_b ", "id_a", ""], "msg": "fyi", "wakeup": "all"}),
+        &mut runtime,
+    );
+    let payload = sent_payload(&runtime);
+    assert_eq!(payload["recipients"], json!(["id_a", "id_b"]));
+    assert_eq!(
+        payload["to"], "id_a",
+        "older hosts still deliver to one address"
+    );
+    assert_eq!(payload["wakeup"], "all");
+    assert!(
+        text.contains("2 recipients") && text.contains("Wake-up requested for every recipient"),
+        "{text}"
+    );
+
+    let missing = run(&mut core, json!({"action": "send_multi", "msg": "fyi"}));
+    assert!(missing.contains("to_required"), "{missing}");
+}
+
+/// Reply addresses exactly the participants of the answered mail minus self,
+/// so one thread stays shared instead of forking into private copies.
+#[test]
+fn mailbox_reply_targets_every_other_participant_of_the_mail() {
+    let mut core = mailbox_test_core("reply");
+    write_mailbox_json(&core, seeded_state(&core));
+    // `m_new` came from mb-bbb and was also delivered to mb-ddd and me.
+    write_mem_mail_participants(&core, "m_new", "mb-bbb", ["mb-bbb", "mb-ddd", "mb-self"]);
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: None,
+    };
+    let text = run_recording(
+        &mut core,
+        json!({"action": "reply", "mail_id": "m_new", "msg": "done"}),
+        &mut runtime,
+    );
+    let payload = sent_payload(&runtime);
+    assert_eq!(payload["recipients"], json!(["mb-bbb", "mb-ddd"]));
+    assert_eq!(payload["audience"], "reply");
+    assert!(text.contains("2 recipients"), "{text}");
+
+    let unknown = run(
+        &mut core,
+        json!({"action": "reply", "mail_id": "nope", "msg": "x"}),
+    );
+    assert!(unknown.contains("mail_not_found"), "{unknown}");
+    let no_id = run(&mut core, json!({"action": "reply", "msg": "x"}));
+    assert!(no_id.contains("mail_id_required"), "{no_id}");
+}
+
+#[test]
+fn mailbox_resident_team_delta_is_rendered_on_every_request_and_follows_the_host() {
+    let mut core = mailbox_test_core("team_delta");
+    let render = |core: &mut AgentCore| core.build_next_prompt();
+    assert!(
+        !render(&mut core).contains("resident_team"),
+        "no team, no slot"
+    );
+    assert!(core.update_session_team(Some("  You are in team Core. Others: id_a (A)  ".into())));
+    assert!(
+        !core.update_session_team(Some("You are in team Core. Others: id_a (A)".into())),
+        "trimmed-equal roster is not a change"
+    );
+    let prompt = render(&mut core);
+    // Boundary syntax depends on the response protocol; only the slot id and
+    // its text are contractual.
+    let at = prompt.find("resident_team").expect("resident_team slot id");
+    let slot = &prompt[at..];
+    assert!(
+        slot.contains("You are in team Core. Others: id_a (A)"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("  You are in team Core"),
+        "roster is trimmed: {prompt}"
+    );
+    assert!(core.update_session_team(None));
+    assert!(
+        !render(&mut core).contains("resident_team"),
+        "leaving the team removes the slot"
+    );
+}
+
+#[test]
+fn mailbox_send_reports_a_host_refusal_instead_of_a_delivery() {
+    let mut core = mailbox_test_core("refusal");
+    write_mailbox_json(&core, seeded_state(&core));
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: Some("this Session is not in a team, so there is no one to send to".to_string()),
+    };
+    let text = run_recording(
+        &mut core,
+        json!({"action": "send_team", "msg": "anyone?"}),
+        &mut runtime,
+    );
+    assert!(text.contains("error:"), "{text}");
+    assert!(
+        text.contains("Mail not sent (mail id mail_abc123)"),
+        "{text}"
+    );
+    assert!(text.contains("not in a team"), "{text}");
+    assert!(!text.contains("Mail sent to"), "{text}");
+}
+
+#[test]
+fn mailbox_reply_excludes_the_sender_under_either_address_spelling() {
+    let mut core = mailbox_test_core("reply_self_spelling");
+    // Own mailbox file says `id_self01`; the thread body spells it bare.
+    let mut state = seeded_state(&core);
+    state["mailbox_name"] = json!("id_self01");
+    // The ledger peer and the body agree on the one other participant.
+    state["entries"][1]["peer"] = json!("id_bbb0001");
+    write_mailbox_json(&core, state);
+    write_mem_mail_participants(
+        &core,
+        "m_new",
+        "id_bbb0001",
+        ["id_bbb0001", "self01", "id_self01"],
+    );
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: None,
+    };
+    let text = run_recording(
+        &mut core,
+        json!({"action": "reply", "mail_id": "m_new", "msg": "done"}),
+        &mut runtime,
+    );
+    let payload = sent_payload(&runtime);
+    assert_eq!(payload["to"], json!("id_bbb0001"), "{text}");
+    assert!(
+        !text.contains("2 recipients") && text.contains("1 recipients"),
+        "the sender is excluded under either spelling: {text}"
+    );
+}
+
+#[test]
+fn mailbox_reply_to_own_group_mail_uses_addresses_not_the_display_summary() {
+    let mut core = mailbox_test_core("reply_sent_group");
+    let mut state = seeded_state(&core);
+    state["entries"][2]["peer"] = json!("mb-ccc+2");
+    write_mailbox_json(&core, state);
+    write_mem_mail_participants(&core, "s_mid", "mb-self", ["mb-ccc", "mb-ddd", "mb-eee"]);
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: None,
+    };
+    run_recording(
+        &mut core,
+        json!({"action": "reply", "mail_id": "s_mid", "msg": "update"}),
+        &mut runtime,
+    );
+    assert_eq!(
+        sent_payload(&runtime)["recipients"],
+        json!(["mb-ccc", "mb-ddd", "mb-eee"])
+    );
+}
+
+#[test]
+fn mailbox_partial_result_is_not_hidden_by_a_fast_receipt() {
+    let mut core = mailbox_test_core("partial_receipt");
+    let mut runtime = RecordingRuntime {
+        topics: Vec::new(),
+        initially_read: true,
+        error: None,
+        partial: true,
+    };
+    let text = run_recording(
+        &mut core,
+        json!({"action": "send_multi", "to": ["id_reached", "id_unreachable"], "msg": "hello"}),
+        &mut runtime,
+    );
+    assert!(
+        text.contains("Mail partially sent")
+            && text.contains("1 recipient(s) accepted")
+            && text.contains("id_unreachable"),
+        "{text}"
+    );
+    assert!(!text.contains("already consumed"), "{text}");
 }

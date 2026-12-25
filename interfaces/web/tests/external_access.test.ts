@@ -1,0 +1,118 @@
+import { describe, expect, it } from "vitest";
+import { generalConnection, canSubmit, feishuState, isAppIdShape, notReadyMessageKey, probeMessageKey, resolveAppId, type ExternalAccessProfile, type ExternalAccessProjection, type FeishuProbeResult } from "../src/external_access";
+import { getLocale, setLocale, t } from "../src/i18n";
+
+const profiles: ExternalAccessProfile[] = [
+  { name: "team-a", app_id: "cli_aaaa", ready: true },
+  { name: "team-b", app_id: "cli_shared", ready: true },
+  { name: "team-c", app_id: "cli_shared", ready: false },
+];
+const projection = (overrides: Partial<ExternalAccessProjection> = {}): ExternalAccessProjection => ({
+  general_enabled: null, feishu_profile: null, api_available: false, feishu_running: false, profiles, ...overrides,
+});
+
+describe("external access submit rules", () => {
+  it("keeps Save disabled when the draft equals a running or off projection", () => {
+    expect(canSubmit({ general_enabled: null, feishu_profile: null }, projection())).toEqual({ edited: false, reconnect: false });
+    expect(canSubmit({ general_enabled: true, feishu_profile: "team-a" }, projection({ general_enabled: true, feishu_profile: "team-a", feishu_running: true }))).toEqual({ edited: false, reconnect: false });
+  });
+  it("allows an unchanged draft to re-activate a saved profile that is not running", () => {
+    const saved = projection({ feishu_profile: "team-a", feishu_running: false });
+    expect(feishuState(saved)).toBe("saved");
+    expect(canSubmit({ general_enabled: null, feishu_profile: "team-a" }, saved)).toEqual({ edited: false, reconnect: true });
+    // Any edit (even to the same profile via another general setting) is a plain save, not a reconnect.
+    expect(canSubmit({ general_enabled: true, feishu_profile: "team-a" }, saved)).toEqual({ edited: true, reconnect: false });
+  });
+  it("requires the Feishu row to be saved before a same-value reconnect is offered", () => {
+    expect(canSubmit({ general_enabled: null, feishu_profile: null }, projection({ general_enabled: null }))).toEqual({ edited: false, reconnect: false });
+  });
+});
+
+describe("external access App ID resolution", () => {
+  it("accepts only the cli_ shape", () => {
+    expect(isAppIdShape("cli_a1B2")).toBe(true);
+    expect(isAppIdShape(" cli_a1B2 ")).toBe(true);
+    expect(isAppIdShape("cli_")).toBe(false);
+    expect(isAppIdShape("cli_a-b")).toBe(false);
+    expect(isAppIdShape("app_xxx")).toBe(false);
+  });
+  it("selects a profile on a unique exact match, asks for a choice on ambiguity, and reports unknown", () => {
+    expect(resolveAppId("", profiles)).toBeNull();
+    expect(resolveAppId("cli_aaaa", profiles)).toEqual({ kind: "profile", name: "team-a" });
+    expect(resolveAppId(" cli_aaaa ", profiles)).toEqual({ kind: "profile", name: "team-a" });
+    expect(resolveAppId("cli_shared", profiles)).toEqual({ kind: "ambiguous", names: ["team-b", "team-c"] });
+    expect(resolveAppId("cli_AAAA", profiles)).toEqual({ kind: "unknown" });
+    expect(resolveAppId("cli_missing", profiles)).toEqual({ kind: "unknown" });
+  });
+});
+
+describe("external access probe result mapping", () => {
+  const cases: [FeishuProbeResult, string, string][] = [
+    [{ status: "ready", profile: { name: "a", app_id: "cli_a", ready: true } }, "externalAccess.feishuProbeReady", "配置检测通过：a。请保存以启动监听。"],
+    [{ status: "unauthenticated", reason: "feishu_profile_not_authenticated", hint: "login" }, "externalAccess.feishuProbeUnauthenticated", "Lark CLI 还没有登录这个机器人"],
+    [{ status: "unavailable", reason: "feishu_subscription_unavailable", hint: "bot_event_subscription" }, "externalAccess.feishuProbeUnavailable", "还没有开通消息接收能力"],
+    [{ status: "unavailable", reason: "feishu_profile_mismatch", hint: "recreate_profile" }, "externalAccess.feishuProbeMismatch", "本机配置与这个 App ID 不一致"],
+    [{ status: "not_found", reason: "feishu_profile_not_found", hint: "create_profile" }, "externalAccess.feishuProbeNotFound", "本机还没有这个机器人的配置"],
+    [{ status: "ambiguous", reason: "feishu_profile_ambiguous", hint: "choose_profile" }, "externalAccess.feishuProbeAmbiguous", "多个配置使用这个 App ID"],
+    [{ status: "failed", reason: "feishu_app_id_invalid", hint: "invalid" }, "externalAccess.feishuProbeInvalid", "App ID 格式不对"],
+    [{ status: "failed", reason: "feishu_cli_unavailable", hint: "cli" }, "externalAccess.feishuProbeCliUnavailable", "没有安装 Lark CLI"],
+    [{ status: "failed", reason: "feishu_cli_timeout", hint: "cli" }, "externalAccess.feishuProbeFailed", "检测没有完成"],
+  ];
+  it("maps every Host machine code to non-technical copy in both locales", () => {
+    setLocale("zh");
+    for (const [result, key, fragment] of cases) {
+      const text = t(probeMessageKey(result), result.status === "ready" ? { name: result.profile.name } : undefined);
+      expect(probeMessageKey(result)).toBe(key);
+      expect(text).toContain(fragment);
+    }
+    setLocale("en");
+    for (const [result] of cases) expect(t(probeMessageKey(result), result.status === "ready" ? { name: result.profile.name } : undefined)).not.toMatch(/^externalAccess\./);
+  });
+  it("explains why a discovered bot cannot be selected", () => {
+    const lapsed = { name: "team-c", app_id: "cli_shared", ready: false };
+    expect(notReadyMessageKey({ ...lapsed, token_status: "needs_refresh" })).toBe("externalAccess.feishuNotReadyRefreshFailed");
+    expect(notReadyMessageKey({ ...lapsed, token_status: null })).toBe("externalAccess.feishuNotReadyLoginRequired");
+    expect(notReadyMessageKey(lapsed)).toBe("externalAccess.feishuNotReadyLoginRequired");
+    setLocale("en");
+    expect(t(notReadyMessageKey({ ...lapsed, token_status: "needs_refresh" }))).toContain("lark-cli auth login");
+  });
+  it("keeps every guidance sentence free of internal jargon", () => {
+    setLocale("zh");
+    const guidance = [
+      "externalAccess.feishuProbeUnauthenticated", "externalAccess.feishuProbeUnavailable", "externalAccess.feishuProbeNotFound",
+      "externalAccess.feishuProbeCliUnavailable", "externalAccess.feishuAskAgentPrompt", "externalAccess.feishuConnectNewHint",
+      "externalAccess.feishuNotReadyRefreshFailed", "externalAccess.feishuNotReadyLoginRequired",
+    ].map(key => t(key as never));
+    for (const sentence of guidance) {
+      for (const jargon of ["profile", "guidance", "scoped", "gateway", "token", "MEM"]) expect(sentence.toLowerCase()).not.toContain(jargon);
+    }
+  });
+});
+
+describe("external access copy", () => {
+  it("states the inherited Host effect in both locales", () => {
+    setLocale("zh");
+    expect(t("externalAccess.generalInherit", { state: t("externalAccess.generalOff") })).toBe("跟随 Host 设置（当前：拒绝）");
+    setLocale("en");
+    expect(getLocale()).toBe("en");
+    expect(t("externalAccess.generalInherit", { state: t("externalAccess.generalOn") })).toBe("Follow Host setting (currently: Allowed)");
+  });
+});
+
+
+describe("shareable connection details", () => {
+  const metadata = { api_path: "/api/agent/v1", agent_id: "agent/id", auth_mode: "webui_token" as const, scoped: true };
+  it("uses the current origin and encodes the Agent path segment without any credential", () => {
+    expect(generalConnection(projection({ ...metadata, general_enabled: true }), "https://example.test:9443")).toEqual({
+      base: "https://example.test:9443/api/agent/v1", agent_id: "agent/id", auth_mode: "webui_token", scoped: true,
+      requests: "https://example.test:9443/api/agent/v1/sessions/agent%2Fid/requests",
+    });
+  });
+  it("hides off and unknown projections and preserves inherited legacy mode", () => {
+    const origin = "http://localhost:13764";
+    expect(generalConnection(projection({ ...metadata, general_enabled: false, api_available: true }), origin)).toBeNull();
+    expect(generalConnection(projection(metadata), origin)).toBeNull();
+    expect(generalConnection(projection({ general_enabled: true }), origin)).toBeNull();
+    expect(generalConnection(projection({ ...metadata, api_available: true, scoped: false, auth_mode: "loopback" }), origin)?.scoped).toBe(false);
+  });
+});

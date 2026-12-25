@@ -1,5 +1,6 @@
+import { isArtifactId } from "./artifact_reference";
 import { parseModelError } from "./model_error";
-import { fileEditsPresentation, mailboxPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation } from "./tool_presentation";
+import { builtInToolBanner, fileEditsPresentation, mailboxPresentation, memorySearchPresentation, memoPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation } from "./tool_presentation";
 import type { MarkdownOutlineItem } from "./markdown_outline";
 import {
   Activity,
@@ -10,7 +11,6 @@ import {
   CoreTopicEvent,
   Decision,
   Session,
-  SessionWorker,
   TurnCompletion,
   VersionedTurnProjection,
   WebTurn,
@@ -118,10 +118,26 @@ export const MAX_AUTO_HYDRATE_EVENTS = 2000;
 /// quadratically as its event list grows.
 export const MAX_CLIENT_TURN_EVENTS = 2000;
 
-function boundedTurnEvents(events: WebTurnEvent[]): WebTurnEvent[] {
-  return events.length > MAX_CLIENT_TURN_EVENTS
-    ? events.slice(-MAX_CLIENT_TURN_EVENTS)
-    : events;
+// Keep the Core results needed by diagram references inside the same event
+// budget. This is retention, not validation: the viewer still checks the
+// source and the turn-local reference. Normal live appends inspect one row.
+export function boundedTurnEvents(events: WebTurnEvent[]): WebTurnEvent[] {
+  let excess = events.length - MAX_CLIENT_TURN_EVENTS;
+  if (excess <= 0) return events;
+  const retained: WebTurnEvent[] = [];
+  let index = 0;
+  while (excess > 0) {
+    const event = events[index++];
+    const topic = event.payload as unknown as CoreTopicEvent;
+    const name = topic.topic?.name;
+    const image = name === "core.diagram.published" || (name === "core.diagram.result" && topic.payload?.status === "confirmed");
+    if (event.source === "core_topic" && image && retained.length < 12) {
+      retained.push(event);
+    } else {
+      excess--;
+    }
+  }
+  return retained.length ? retained.concat(events.slice(index)) : events.slice(index);
 }
 
 export function turnNeedsFullEventFetch(
@@ -394,10 +410,77 @@ export function tailPath(path: string, maxChars = 28) {
   return `…${path.slice(-(Math.max(2, maxChars) - 1))}`;
 }
 
-export function workspacePathLabel(path: string) {
-  const normalized = path.replace(/[\\/]+$/, "");
-  const leaf = normalized.split(/[\\/]/).at(-1) || normalized;
-  return normalized === leaf ? leaf : `…/${leaf}`;
+export type SuggestedWorkspace = {
+  path: string;
+  /** Number of sessions whose `current_dir` is this path. */
+  inUse: number;
+  /** True when at least one session on this path is currently working. */
+  working: boolean;
+  /** True when this is the directory of the session the user is looking at. */
+  current: boolean;
+};
+
+type WorkspaceSession = Pick<Session,
+  "session_id" | "current_dir" | "state" | "active_turn_id" | "workers"
+>;
+
+function workspaceBusy(session: WorkspaceSession) {
+  return session.state === "working" || !!session.active_turn_id ||
+    session.workers.some((worker) => worker.state === "working");
+}
+
+// A preview replaces its Session and turns array without changing the picker.
+// Compare only the ordered inputs used below, not histories or worker details.
+export function sameWorkspaceSessions(
+  previous: readonly WorkspaceSession[],
+  next: readonly WorkspaceSession[],
+): boolean {
+  return previous === next || (previous.length === next.length && previous.every((a, index) => {
+    const b = next[index];
+    return a === b || (
+      a.session_id === b.session_id && a.current_dir === b.current_dir &&
+      workspaceBusy(a) === workspaceBusy(b)
+    );
+  }));
+}
+
+/**
+ * Directories a new session is likely to be created in: the cwd of every
+ * session already in this Timem instance comes first, because users usually
+ * continue in a directory they are already working in; configured workspace
+ * dirs follow. Sessions on the same cwd are merged so each path appears once.
+ */
+export function suggestSessionWorkspaces(
+  sessions: readonly WorkspaceSession[],
+  knownDirs: string[],
+  activeSessionId: string | null,
+): SuggestedWorkspace[] {
+  const byPath = new Map<string, SuggestedWorkspace>();
+  const order = new Map<string, number>();
+  const ensure = (path: string): SuggestedWorkspace => {
+    let entry = byPath.get(path);
+    if (!entry) {
+      entry = { path, inUse: 0, working: false, current: false };
+      byPath.set(path, entry);
+      order.set(path, order.size);
+    }
+    return entry;
+  };
+  for (const session of sessions) {
+    const dir = session.current_dir?.trim();
+    if (!dir) continue;
+    const entry = ensure(dir);
+    entry.inUse += 1;
+    entry.working ||= workspaceBusy(session);
+    entry.current ||= session.session_id === activeSessionId;
+  }
+  for (const dir of knownDirs) ensure(dir);
+  return [...byPath.values()].sort((a, b) => {
+    if (a.current !== b.current) return a.current ? -1 : 1;
+    if (a.working !== b.working) return a.working ? -1 : 1;
+    if (a.inUse !== b.inUse) return b.inUse - a.inUse;
+    return (order.get(a.path) ?? 0) - (order.get(b.path) ?? 0);
+  });
 }
 
 export function runtimeConnectionLabel(
@@ -471,7 +554,6 @@ export type SessionCreateDecision =
       command: Extract<ClientCommand, { type: "session_create" }>;
       displayName: string;
       workspaceDir: string;
-      env: Record<string, string>;
     };
 
 export type DraftSubmissionLock = { current: boolean };
@@ -612,54 +694,6 @@ export function resolveActiveSessionId(
   return sessions[0]?.session_id ?? "";
 }
 
-export type SessionWorkerTreeRow = {
-  worker: SessionWorker;
-  depth: number;
-  isLast: boolean;
-};
-
-export function sessionWorkerTreeRows(
-  workers: readonly SessionWorker[],
-): SessionWorkerTreeRow[] {
-  const ordered = [...workers].sort(
-    (left, right) =>
-      left.ordinal - right.ordinal ||
-      left.worker_id.localeCompare(right.worker_id),
-  );
-  const byId = new Map(ordered.map((worker) => [worker.worker_id, worker]));
-  const children = new Map<string, SessionWorker[]>();
-  const roots: SessionWorker[] = [];
-  for (const worker of ordered) {
-    const parentId = worker.parent_worker_id;
-    if (!parentId || parentId === worker.worker_id || !byId.has(parentId)) {
-      roots.push(worker);
-      continue;
-    }
-    children.set(parentId, [...(children.get(parentId) ?? []), worker]);
-  }
-  const rows: SessionWorkerTreeRow[] = [];
-  const visited = new Set<string>();
-  const append = (worker: SessionWorker, depth: number, isLast: boolean) => {
-    if (visited.has(worker.worker_id)) return;
-    visited.add(worker.worker_id);
-    rows.push({ worker, depth, isLast });
-    const nested = children.get(worker.worker_id) ?? [];
-    nested.forEach((child, index) =>
-      append(child, depth + 1, index === nested.length - 1),
-    );
-  };
-  roots.forEach((worker, index) =>
-    append(worker, 0, index === roots.length - 1),
-  );
-  // A malformed parent cycle has no root. Keep every worker visible instead of
-  // dropping it from the Session tree.
-  ordered
-    .filter((worker) => !visited.has(worker.worker_id))
-    .forEach((worker, index, remaining) => {
-      append(worker, 0, index === remaining.length - 1);
-    });
-  return rows;
-}
 
 export type TurnInteractionPhase =
   | { kind: "idle" }
@@ -911,7 +945,7 @@ export function sessionRenameDecision(
 export function sessionCreateDecision(
   displayNameDraft: string,
   workspaceDirDraft: string,
-  envDraft: Record<string, string>,
+  endpointId: string,
   groupId: string | null,
   creating: boolean,
   isMemSwitching = false,
@@ -921,22 +955,16 @@ export function sessionCreateDecision(
   const workspaceDir = workspaceDirDraft.trim();
   if (!workspaceDir) return { kind: "skip", reason: "empty_workspace" };
   const displayName = displayNameDraft.trim();
-  const env = Object.fromEntries(
-    Object.entries(envDraft)
-      .map(([key, value]) => [key, value.trim()])
-      .filter(([, value]) => value),
-  );
   return {
     kind: "send",
     displayName,
     workspaceDir,
-    env,
     command: {
       type: "session_create",
       ...(displayName ? { display_name: displayName } : {}),
       workspace_dir: workspaceDir,
       group_id: groupId,
-      env,
+      ...(endpointId ? { model_endpoint_id: endpointId } : {}),
     },
   };
 }
@@ -1152,7 +1180,7 @@ export function boundSessionHistory(session: Session): Session {
     messages: trimMessages(sortMessagesStable(session.messages)),
     turns: trimTurns(session.turns).map((turn) => ({
       ...turn,
-      events: turn.events,
+      events: boundedTurnEvents(turn.events),
     })),
   };
 }
@@ -1486,7 +1514,15 @@ export function appendTurnEvent(
   if (!turnId) return session;
   if (!turnEventBelongsToSession(session, event)) return session;
   const turnIndex = session.turns.findIndex((turn) => turn.turn_id === turnId);
-  if (turnIndex < 0) return session;
+  if (turnIndex < 0) {
+    // An over-budget hello omits the turn, not later activity. Retain just
+    // the Host timestamp without loading history or fabricating a turn.
+    if (session.turns_omitted && !event.local_timestamp && event.source !== "ui_activity" &&
+        event.created_at_ms > (session.omitted_turn_activity_at_ms ?? 0)) {
+      return { ...session, omitted_turn_activity_at_ms: event.created_at_ms };
+    }
+    return session;
+  }
   const target = session.turns[turnIndex];
   if (target.events.some((existing) => existing.event_id === event.event_id))
     return session;
@@ -1571,6 +1607,7 @@ export function finishTurn(
   turnId: string | null | undefined,
   completion: TurnCompletion,
   outcomeText?: string,
+  summaries?: Pick<WebTurn, "work_diagrams" | "file_changes">,
 ): Session {
   const workers = session.workers.map((worker) =>
     worker.state === "working" ? { ...worker, state: "ready" } : worker,
@@ -1598,6 +1635,8 @@ export function finishTurn(
             state: "finished",
             completion,
             final_answer: turn.final_answer ?? (summary || undefined),
+            work_diagrams: summaries?.work_diagrams ?? turn.work_diagrams,
+            file_changes: summaries?.file_changes ?? turn.file_changes,
           }
         : turn,
     ),
@@ -1775,9 +1814,10 @@ export function sessionContextCompressPending(session: Session): boolean {
   return pending;
 }
 
-export function sessionContextUsage(
-  session: Session,
-): import("./protocol").UsageStats | undefined {
+export function sessionContextReading(session: Session): {
+  usage: import("./protocol").UsageStats;
+  composition?: import("./protocol").ContextComposition;
+} | undefined {
   const floorMs = sessionContextUsageFloorMs(session);
 
   for (let turnIndex = session.turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
@@ -1792,8 +1832,13 @@ export function sessionContextUsage(
       if (floorMs !== undefined && event.created_at_ms < floorMs) continue;
       if (event.source === "worker_activity" && event.payload.kind === "model_response") {
         const usage = event.payload.usage;
-        if (usage && typeof usage === "object")
-          return usage as import("./protocol").UsageStats;
+        if (usage && typeof usage === "object") {
+          const stats = usage as import("./protocol").UsageStats;
+          const split = event.payload.context_composition;
+          return isContextComposition(split) && split.prompt_tokens === stats.prompt_tokens
+            ? { usage: stats, composition: split }
+            : { usage: stats };
+        }
       }
       if (event.source !== "core_topic") continue;
       const topic = event.payload as {
@@ -1808,7 +1853,7 @@ export function sessionContextUsage(
         Number.isFinite(after) &&
         after >= 0
       ) {
-        return { prompt_tokens: after };
+        return { usage: { prompt_tokens: after } };
       }
     }
 
@@ -1817,11 +1862,29 @@ export function sessionContextUsage(
     // to the live runtime context.
     if (floorMs !== undefined && turn.created_at_ms < floorMs) continue;
     const latest = turn.completion?.latest_usage;
-    if (latest) return latest;
+    if (latest) return { usage: latest };
   }
   const restored = session.restored_context_prompt_tokens;
-  if (restored && restored > 0) return { prompt_tokens: restored };
+  if (restored && restored > 0) return { usage: { prompt_tokens: restored } };
   return undefined;
+}
+
+export function sessionContextUsage(session: Session) {
+  return sessionContextReading(session)?.usage;
+}
+
+function isContextComposition(value: unknown): value is import("./protocol").ContextComposition {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as { prompt_tokens?: unknown; parts?: unknown };
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (!count(candidate.prompt_tokens) || !Array.isArray(candidate.parts)) return false;
+  const validParts = new Set(["system_prompt", "tool_descriptions", "resident_guidance", "skill_descriptions", "mcp", "thinking", "interaction"]);
+  let total = 0;
+  for (const item of candidate.parts) {
+    if (!item || !validParts.delete(item.part) || !count(item.tokens) || !count(item.permille) || item.permille > 1000) return false;
+    total += item.tokens;
+  }
+  return total === candidate.prompt_tokens;
 }
 
 export function sessionRuntimeUsage(
@@ -1996,6 +2059,21 @@ export function enqueueDecision(decisions: Decision[], incoming: Decision) {
   return exists ? decisions : [...decisions, incoming];
 }
 
+export function resolveDiagramReview(decisions: Decision[], event: CoreTopicEvent) {
+  return decisions.filter(({ event: item }) => !(item.topic.name === "core.diagram.review" &&
+    item.session_id === event.session_id && item.payload.request_id === event.payload.request_id));
+}
+
+export const ENDPOINT_DECISION_REQUEST = "core.user.endpoint.request";
+export const ENDPOINT_DECISION_RESOLVED = "core.user.endpoint.resolved";
+
+export function resolveEndpointDecision(decisions: Decision[], event: CoreTopicEvent) {
+  const id = event.payload.request_id;
+  if (event.topic.name !== ENDPOINT_DECISION_RESOLVED || typeof id !== "string") return decisions;
+  return decisions.filter(({ event: item }) => !(item.topic.name === ENDPOINT_DECISION_REQUEST &&
+    item.session_id === event.session_id && item.worker_id === event.worker_id && item.payload.request_id === id));
+}
+
 export function decisionsFromSessions(sessions: readonly Session[]) {
   let decisions: Decision[] = [];
   for (const session of sessions) {
@@ -2003,10 +2081,16 @@ export function decisionsFromSessions(sessions: readonly Session[]) {
       if (turn.state !== "working") continue;
       for (const event of turn.events) {
         if (event.source !== "core_topic") continue;
-        const decision = requestDecision(
-          event.payload as unknown as CoreTopicEvent,
-          turn.turn_id,
-        );
+        const topic = event.payload as unknown as CoreTopicEvent;
+        if (topic.topic?.name === "core.diagram.result") {
+          decisions = resolveDiagramReview(decisions, topic);
+          continue;
+        }
+        if (topic.topic?.name === ENDPOINT_DECISION_RESOLVED) {
+          decisions = resolveEndpointDecision(decisions, topic);
+          continue;
+        }
+        const decision = requestDecision(topic, turn.turn_id);
         if (decision) decisions = enqueueDecision(decisions, decision);
       }
     }
@@ -2465,6 +2549,20 @@ export function completedModelEventsByRound(
 
 /** Streaming Welford aggregation over completed model requests only. */
 export function sessionModelTelemetry(session: Session): SessionModelTelemetry {
+  const projection = session.model_telemetry;
+  if (projection) {
+    const result: SessionModelTelemetry = { samples: projection.samples };
+    if (projection.tokens_per_second !== undefined) {
+      result.tokensPerSecond = projection.tokens_per_second;
+    }
+    if (projection.ttft_mean_seconds !== undefined) {
+      result.ttftMeanSeconds = projection.ttft_mean_seconds;
+    }
+    if (projection.ttft_std_dev_seconds !== undefined) {
+      result.ttftStdDevSeconds = projection.ttft_std_dev_seconds;
+    }
+    return result;
+  }
   let completionTokens = 0;
   let modelLatencyMs = 0;
   let samples = 0;
@@ -2554,6 +2652,14 @@ function retainRecentModelPulseSample(
 }
 
 export function sessionModelPulse(session: Session): SessionModelPulse {
+  const projection = session.model_telemetry;
+  if (projection) {
+    return {
+      tokensPerSecond: projection.pulse.tokens_per_second,
+      ttftSeconds: projection.pulse.ttft_seconds,
+      cacheHitPercent: projection.pulse.cache_hit_percent,
+    };
+  }
   const resetAtMs = session.telemetry_reset_at_ms ?? undefined;
   const recent: ModelPulseSample[] = [];
   for (const turn of session.turns) {
@@ -2817,6 +2923,19 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
   const payload = event.payload;
   const label = (value: unknown) => (typeof value === "string" ? value : "");
   switch (event.topic.name) {
+    case "core.external.reply.recorded": {
+      const { channel, phase } = payload;
+      if ((channel !== "feishu" && channel !== "http") || (phase !== "progress" && phase !== "final")) return null;
+      return {
+        id: clientId(), sessionId: event.session_id, kind: "external_reply_notice",
+        externalReply: { channel, phase }, title: "", tone: "notice", createdAt: Date.now(),
+      };
+    }
+    case "core.diagram.published":
+      return isArtifactId(payload.id) ? {
+        id: clientId(), sessionId: event.session_id, kind: "published_diagram", artifactId: payload.id,
+        title: "", tone: "notice", createdAt: Date.now(),
+      } : null;
     case "core.model.response": {
       const finalAnswer = label(payload.final_answer).trim();
       if (finalAnswer && payload.runtime_phase !== "toolgen") return null;
@@ -2841,7 +2960,7 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
       return null;
     case "core.action": {
       const action = label(payload.action) || "action";
-      if (action === "task_finished" || action === "turn_finished") return null;
+      if (action === "task_finished" || action === "turn_finished" || action === "external_reply") return null;
       const status = label(payload.status) || label(payload.event) || "running";
       const statusText = humanizeToolStatus(status);
       const input =
@@ -2875,19 +2994,26 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
           ? (kind[name] as number)
           : undefined;
       const detail = command ? "" : formatToolArguments(input);
+      // Built-in system tools (timer, memo, mailbox, memory, compression) keep
+      // their structured redacted input for the banner parameter disclosure.
+      const presentations = {
+        timer: timerPresentation(action, redactedInput),
+        mailbox: mailboxPresentation(action, redactedInput),
+        memory_search: memorySearchPresentation(action, redactedInput),
+        self_tool: selfToolPresentation(action, redactedInput),
+        memo: memoPresentation(action, redactedInput),
+      };
+      const banner = builtInToolBanner(action, redactedInput, presentations);
       return {
         id: clientId(),
         sessionId: event.session_id,
         tone: "action",
         title: `${toolActivityDisplayName(action, toolMode)} · ${statusText}`,
         tool_name: action,
-        memory_search: memorySearchPresentation(action, redactedInput),
-        self_tool: selfToolPresentation(action, redactedInput),
+        ...presentations,
         readfile: readFilePresentation(action, redactedInput),
         run_bash_edit: runBashEditPresentation(action, redactedInput),
         edits: fileEditsPresentation(payload.edits),
-        timer: timerPresentation(action, redactedInput),
-        mailbox: mailboxPresentation(action, redactedInput),
         tool_status: status,
         tool_mode: toolMode,
         elapsed_ms:
@@ -2915,6 +3041,8 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
             : undefined,
         execution_started:
           payload.event === "execution_start" || payload.event === "finish",
+        banner,
+        tool_input: banner && isRecordValue(redactedInput) ? redactedInput : undefined,
         detail,
         code: command ? redactSensitiveDisplayText(command) : undefined,
         code_language: command
@@ -2939,6 +3067,19 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
             typeof payload.estimated_prompt_tokens === "number"
               ? payload.estimated_prompt_tokens
               : undefined,
+          detail: "",
+          createdAt: Date.now(),
+        };
+      }
+      if (payload.phase === "provider_fallback") {
+        return {
+          id: clientId(),
+          sessionId: event.session_id,
+          tone: "notice",
+          kind: "context_compress",
+          compact_phase: "provider_fallback",
+          title: "Native compaction unavailable",
+          fallback_reason: typeof payload.reason === "string" ? payload.reason : undefined,
           detail: "",
           createdAt: Date.now(),
         };
@@ -3043,13 +3184,33 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
         tone: "notice",
         kind: "memo_notice",
         title: `memo ${op}`,
-        detail: op === "deleted" ? "" : label(payload.text),
+        detail: op === "deleted" ? "" : redactSensitiveDisplayText(label(payload.text)),
         createdAt: Date.now(),
       };
     }
     default:
       return null;
   }
+}
+
+// core.memo reports the actual transition (a requested create can update an
+// existing memo). Fold only the matching display copy, never state or guards.
+// A truncated history with no banner must still show its standalone notice.
+type TimelineActivity = { event: WebTurnEvent; activity: Activity | null };
+export function isMemoBannerEcho(previous: TimelineActivity | undefined, item: TimelineActivity) {
+  if (item.activity?.kind !== "memo_notice" || item.event.source !== "core_topic") return false;
+  const action = previous?.activity;
+  if (!action?.memo || !action.banner || previous?.event.source !== "core_topic" ||
+      (action.tool_status !== "completed" && action.tool_status !== "running")) return false;
+  const source = previous.event.payload as unknown as CoreTopicEvent;
+  const notice = item.event.payload as unknown as CoreTopicEvent;
+  if (source.topic.name !== "core.action" || notice.topic.name !== "core.memo" ||
+      source.session_id !== notice.session_id || source.context_id !== notice.context_id ||
+      source.worker_id !== notice.worker_id) return false;
+  const { op, text } = notice.payload;
+  if (action.memo.kind === "delete") return op === "deleted" && text == null;
+  return (op === "created" || op === "updated") && typeof text === "string" &&
+    action.memo.text.trim() === item.activity.detail?.trim();
 }
 
 /**
@@ -3144,6 +3305,10 @@ export function toolDisplayName(name: string) {
   if (name === "self_tool") return "Self Tool";
   if (name === "timer_after" || name === "timer_every" || name === "timer_on" || name === "timer_cancel") return "Timer";
   return name;
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 function formatToolArguments(input: Record<string, unknown> | undefined) {
@@ -3260,7 +3425,8 @@ export function requestDecision(
   return {
     event,
     turnId: turnId ?? undefined,
-    title: isLongRunningCommand ? "Long-running command" : "Decision required",
+    title: isLongRunningCommand ? "Long-running command" : event.topic.name === ENDPOINT_DECISION_REQUEST
+      ? t("endpoints.confirmWrite") : "Decision required",
     detail,
   };
 }

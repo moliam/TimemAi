@@ -3,10 +3,16 @@
 ## 1. 范围与权威文件
 
 机器格式：`resources/provider_model_catalog.schema.json`（JSON Schema Draft 2020-12）。
-首批目录：`resources/openai_model_catalog.json`、`resources/zhipu_model_catalog.json`、`resources/kimi_model_catalog.json`、`resources/kimi_code_model_catalog.json`。证据快照：同目录 `.sources.json`。
+内置目录：`resources/openai_model_catalog.json`、`resources/zhipu_model_catalog.json`、`resources/kimi_model_catalog.json`、`resources/kimi_code_model_catalog.json`、`resources/deepseek_model_catalog.json`。证据快照：同目录 `.sources.json`。
+模型模板是配置，不是代码：模板 JSON 放到外部目录经 `TIMEM_MODEL_CATALOG_DIR` 加载即可，不改编译。
+接入一个新端点前先核对它的 wire 是否已被现有 handler 覆盖：OpenAI 兼容 Chat Completions + 顶层
+`reasoning_effort` 枚举 = 通用 `openai` provider + `enum_body_field`（内置 GPT Chat 模板同款），
+这正是多数"OpenAI 格式网关"的形态，**无需新增 provider 或适配器**。随附示例见
+`docs/examples/catalog/`（当前为一个 DeepSeek 模型网关）；证据快照放在 `docs/examples/catalog-sources/`，
+因为加载目录只能放模型 `.json`。
 `activation=runtime_supported` 表示 Core 已实现本文限定的加载、约束及映射，不代表远端 API 实测。
 profile 的 `binding_status` 独立记录官方 API 文档审核状态，不能因本地回归通过而改成已审核。
-接入点分层与来源优先级见 [模型接入点架构](model-endpoint-architecture.md)。
+接入点分层与来源优先级见 [模型接入点架构](model-endpoint-architecture.md)。用户部署的单个网关优先走内置 Skill `timem-aboutme` 和 [`requirements.wire`](model-endpoint-architecture.md#不增加厂商的接入点映射)，不必新增目录或 provider。
 
 根 schema_version=2 是格式版本；目录和条目的 revision 是数据版本。v1 到 v2 是不兼容的
 维护期迁移，旧应用不能直接消费；没有修改用户已有 endpoint store。
@@ -159,8 +165,10 @@ python3 scripts/validate_openai_model_catalog.py --self-test
 ```
 
 依赖 Python 3 与 jsonschema（Draft 2020-12）。schema 自校验、关闭未知字段、语义引用与映射、
-原文哈希、精确选项/默认/限制及负例一并验证。该脚本针对本批 9 模型，不是通用 Rust runtime。
+原文哈希、精确选项/默认/限制及负例一并验证。该脚本针对内置目录的全部 OpenAI 模型，不是通用 Rust runtime。
 独立执行 JSON Schema 只保证结构，不保证文档证据或业务语义。
+模型页不列举推理档位时，校验器把档位集合钉在显式声明的推断清单上，并禁止该模型标为已审核；
+推断的依据与撤销条件见 [OpenAI 模型白名单](openai-model-catalog.md)。
 
 ## 10. 新模型配置部署
 
@@ -191,6 +199,14 @@ python3 scripts/validate_openai_model_catalog.py --self-test
    分支；不得在测试里按厂商名写 if。
 6. **新增 wire 风格**：同时补 `model_payload::apply_reasoning` 分支、`model_catalog` 的形状校验
    （如 `catalog_deepseek_reasoning_mismatch`）与矩阵里的字段断言，三者缺一都会留下静默缺口。
+   `limits` 在 schema 里允许 `null`（未知），但内置目录的加载器要求 `context_window_tokens` 与
+   `max_output_tokens` 必须有值：先用实测或官方页面取证（例如向网关探测上限并记录错误正文），
+   再写进 `.sources.json` 的 excerpt，不得抄底层模型的数值代替网关的真实边界。
+   模板的"默认上下文长度"通过 `max_input_tokens` 表达：UI 建议值与输入上限都取
+   `min(建议值, max_input_tokens)`，`context_window_tokens` 仍是硬边界。
+   **不要把只需配置就能表达的接入点编译进二进制**，也不要为它新增 provider。先按 handler
+   对号：已有 handler 覆盖 → 放外部 JSON 即可；只有 wire 语义确实无人实现时才加 `ReasoningAdapter`，
+   并优先挂到通用 `openai` provider 下，由 JSON 的 `bindings[].handler` 选择，不以厂商名做门控。
 
 维护这条流程的理由：`required_tool_choice` 缺省曾被读成“支持”，DeepSeek 思考模式因此在实际压缩
 请求上返回 `400 Thinking mode does not support this tool_choice`——目录少写一个字段，线上就是一次

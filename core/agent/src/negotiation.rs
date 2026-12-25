@@ -25,6 +25,7 @@ struct ProbeKey {
     model: String,
     enable_thinking: Option<bool>,
     reasoning_effort: Option<String>,
+    wire_fingerprint: Option<String>,
 }
 
 impl PartialEq for ProbeKey {
@@ -35,6 +36,7 @@ impl PartialEq for ProbeKey {
             && self.model == other.model
             && self.enable_thinking == other.enable_thinking
             && self.reasoning_effort == other.reasoning_effort
+            && self.wire_fingerprint == other.wire_fingerprint
     }
 }
 
@@ -46,6 +48,7 @@ impl Hash for ProbeKey {
         self.model.hash(state);
         self.enable_thinking.hash(state);
         self.reasoning_effort.hash(state);
+        self.wire_fingerprint.hash(state);
     }
 }
 
@@ -303,6 +306,12 @@ pub fn capability_probe_identity(config: &ModelServiceConfig) -> Option<Capabili
         model: config.model.clone(),
         enable_thinking: config.openai_compatible.enable_thinking,
         reasoning_effort: config.openai_compatible.reasoning_effort.clone(),
+        wire_fingerprint: config
+            .openai_compatible
+            .requirements
+            .wire
+            .as_ref()
+            .map(|w| w.fingerprint()),
     })
 }
 
@@ -314,6 +323,12 @@ fn probe_key(config: &ModelServiceConfig) -> ProbeKey {
         model: config.model.clone(),
         enable_thinking: config.openai_compatible.enable_thinking,
         reasoning_effort: config.openai_compatible.reasoning_effort.clone(),
+        wire_fingerprint: config
+            .openai_compatible
+            .requirements
+            .wire
+            .as_ref()
+            .map(|w| w.fingerprint()),
     }
 }
 
@@ -466,6 +481,8 @@ pub fn model_availability_probe_request() -> ModelInteractionRequest {
         send_parallel_tool_calls: false,
         tool_choice: NativeToolChoice::Auto,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     }
 }
 
@@ -493,6 +510,8 @@ fn probe_request(prompt: &str, parallel: bool) -> ModelInteractionRequest {
         send_parallel_tool_calls: true,
         tool_choice: NativeToolChoice::Required,
         critical_reasoning: false,
+        reasoning_adjust: 0,
+        native_compaction_replays: Vec::new(),
     }
 }
 
@@ -634,7 +653,7 @@ fn compact_reason(reason: &str) -> String {
         .collect()
 }
 
-fn normalized_gateway(base_url: &str) -> String {
+pub(crate) fn normalized_gateway(base_url: &str) -> String {
     let without_suffix = base_url
         .split(['?', '#'])
         .next()

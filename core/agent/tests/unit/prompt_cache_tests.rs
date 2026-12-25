@@ -412,3 +412,19 @@ fn appending_delta_keeps_model_visible_token_text_as_a_prefix_before_trailer() {
         "appending a delta must preserve the exact prior model-visible token prefix"
     );
 }
+
+#[test]
+fn quoted_resident_markers_in_a_checkpoint_never_start_new_cache_blocks() {
+    for boundaries in crate::response_protocol::KNOWN_PROMPT_BOUNDARIES {
+        let slot = boundaries.render_delta_open("resident_skills", 0);
+        let next = boundaries.render_delta_open("resident_work_file", 0);
+        let history = boundaries.render_delta_open("pd_8", 0);
+        let later = boundaries.render_delta_open("pd_9", 0);
+        let prompt = format!("{}\n{slot}real-index\n{next}work-file\n{history}checkpoint quotes:\n{slot}quoted-index\n{next}quoted-path\n{later}new input", boundaries.wrap_static_prompt("static"));
+        let blocks = plan_prompt_cache(&prompt);
+        assert_eq!(blocks.len(), 5);
+        assert!(blocks[1].text.contains("real-index"));
+        assert!(blocks[3].text.contains("quoted-index") && blocks[3].text.contains("quoted-path"));
+        assert!(blocks[4].text.contains("new input"));
+    }
+}

@@ -17,6 +17,7 @@ fn token() -> TurnToken {
 #[test]
 fn active_turn_projection_keeps_the_existing_wire_shape() {
     let projection = TurnProjection::Active(ActiveTurnProjection {
+        reasoning: None,
         token: token(),
         stop_requested: false,
         input_admission: TurnInputAdmission::Open,

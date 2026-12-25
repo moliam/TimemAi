@@ -33,6 +33,9 @@ validate_one() {
     "**Options**"
   )
   local forbidden=(
+    '#### `draw`'
+    '#### `publish`'
+    "TIMEM_CLI"
     "Runtime info:"
     "{{RT_ENV}}"
     "cwd:"

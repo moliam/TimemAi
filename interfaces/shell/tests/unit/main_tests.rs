@@ -168,6 +168,7 @@ fn projection_token(turn_id: &str, epoch: u64) -> TurnToken {
 
 fn active_projection(token: TurnToken, stop_requested: bool) -> TurnProjection {
     TurnProjection::Active(ActiveTurnProjection {
+        reasoning: None,
         token,
         stop_requested,
         input_admission: TurnInputAdmission::Open,
@@ -1223,7 +1224,7 @@ fn cli_help_lists_all_env_backed_options() {
     let help = cli_help_text();
     for expected in [
         "\x1b[1mPrecedence:",
-        "command line options override non-empty process env values; non-empty process env values override the restored Session cache.\x1b[0m",
+        "command line options override non-empty process env values; non-empty process env values override the restored Agent cache.\x1b[0m",
         "macOS/Linux env file: source /path/to/your/env",
         "Windows PowerShell: $env:TIMEM_API_KEY",
         "--space",
@@ -1260,7 +1261,7 @@ fn cli_help_lists_all_env_backed_options() {
         "Use Ctrl+D or /exit",
         "timem                     start Web Host",
         "timem --shell [options]   start interactive shell",
-        "timem attach [--space <absolute-path>] [--ui-mode ordinary|stream]   attach a terminal to a running Web Host session",
+        "timem attach [--space <absolute-path>] [--ui-mode ordinary|stream]   attach a terminal to a running Web Host Agent",
     ] {
         assert!(help.contains(expected), "missing help item: {expected}");
     }
@@ -1279,7 +1280,7 @@ fn cli_help_lists_all_env_backed_options() {
         "--space <absolute-path>        env TIMEM_SPACE; MEM directory, default under the user home"
     ));
     assert!(help.contains("timem --shell --space /absolute/path/to/mem"));
-    assert!(help.contains("Attach selects the Host and Session before prompting for the UI mode."));
+    assert!(help.contains("Attach selects the Host and Agent before prompting for the UI mode."));
     assert!(help.contains(
         "Non-interactive terminals default to ordinary; --once-json always uses ordinary."
     ));
@@ -2346,6 +2347,8 @@ fn shell_session_resume_uses_shared_store_and_notice_format() {
         http_transport: Default::default(),
     };
     let stored = StoredSession {
+        user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
@@ -2365,6 +2368,7 @@ fn shell_session_resume_uses_shared_store_and_notice_format() {
         ),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: false,
         state: StoredSessionState::Ready,
         last_turn_id: None,
         raw_chat_history_path: store
@@ -2372,6 +2376,7 @@ fn shell_session_resume_uses_shared_store_and_notice_format() {
             .display()
             .to_string(),
         endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
         endpoint_max_input_tokens: BTreeMap::new(),
         telemetry_reset_at_ms: None,
         work_instruction_selected_files: None,
@@ -2434,6 +2439,8 @@ fn shell_start_recovers_valid_session_from_partially_corrupt_index() {
         http_transport: Default::default(),
     };
     let stored = StoredSession {
+        user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
@@ -2448,6 +2455,7 @@ fn shell_start_recovers_valid_session_from_partially_corrupt_index() {
         env: BTreeMap::new(),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: false,
         state: StoredSessionState::Interrupted,
         last_turn_id: None,
         raw_chat_history_path: store
@@ -2455,6 +2463,7 @@ fn shell_start_recovers_valid_session_from_partially_corrupt_index() {
             .display()
             .to_string(),
         endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
         endpoint_max_input_tokens: BTreeMap::new(),
         telemetry_reset_at_ms: None,
         work_instruction_selected_files: None,
@@ -2511,6 +2520,8 @@ fn shell_resume_uses_stored_session_cwd_for_core_prompt_context() {
     };
     store
         .upsert_session(&StoredSession {
+            user_system_prompt: String::new(),
+            external_access: Default::default(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
             reasoning_effort_override: None,
@@ -2530,6 +2541,7 @@ fn shell_resume_uses_stored_session_cwd_for_core_prompt_context() {
             ),
             env_overrides: None,
             mcp_server_ids: Vec::new(),
+            mcp_selection_customized: false,
             state: StoredSessionState::Ready,
             last_turn_id: None,
             raw_chat_history_path: store
@@ -2537,6 +2549,7 @@ fn shell_resume_uses_stored_session_cwd_for_core_prompt_context() {
                 .display()
                 .to_string(),
             endpoint_reasoning_efforts: BTreeMap::new(),
+            endpoint_reasoning_auto_adjust: BTreeMap::new(),
             endpoint_max_input_tokens: BTreeMap::new(),
             telemetry_reset_at_ms: None,
             work_instruction_selected_files: None,
@@ -2587,6 +2600,8 @@ fn shell_resume_prefers_non_empty_launch_env_then_cli_over_stored_session_env() 
         ("TIMEM_API_KEY".to_string(), "launch-key".to_string()),
     ]);
     let session = StoredSession {
+        user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
@@ -2618,6 +2633,7 @@ fn shell_resume_prefers_non_empty_launch_env_then_cli_over_stored_session_env() 
         ]),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: false,
         state: StoredSessionState::Ready,
         last_turn_id: None,
         raw_chat_history_path: root
@@ -2625,6 +2641,7 @@ fn shell_resume_prefers_non_empty_launch_env_then_cli_over_stored_session_env() 
             .display()
             .to_string(),
         endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
         endpoint_max_input_tokens: BTreeMap::new(),
         telemetry_reset_at_ms: None,
         work_instruction_selected_files: None,
@@ -2662,6 +2679,8 @@ fn shell_resume_prefers_non_empty_launch_env_then_cli_over_stored_session_env() 
 fn shell_resume_ignores_empty_launch_env_values_instead_of_clearing_cache() {
     let workspace = std::env::current_dir().unwrap();
     let session = StoredSession {
+        user_system_prompt: String::new(),
+        external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,
@@ -2679,10 +2698,12 @@ fn shell_resume_ignores_empty_launch_env_values_instead_of_clearing_cache() {
         ]),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
+        mcp_selection_customized: false,
         state: StoredSessionState::Ready,
         last_turn_id: None,
         raw_chat_history_path: String::new(),
         endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
         endpoint_max_input_tokens: BTreeMap::new(),
         telemetry_reset_at_ms: None,
         work_instruction_selected_files: None,
@@ -2839,6 +2860,8 @@ fn shell_can_resume_web_style_session_history() {
     };
     store
         .upsert_session(&StoredSession {
+            user_system_prompt: String::new(),
+            external_access: Default::default(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
             reasoning_effort_override: None,
@@ -2858,6 +2881,7 @@ fn shell_can_resume_web_style_session_history() {
             ),
             env_overrides: None,
             mcp_server_ids: Vec::new(),
+            mcp_selection_customized: false,
             state: StoredSessionState::Ready,
             last_turn_id: Some("turn_web_1".to_string()),
             raw_chat_history_path: store
@@ -2865,6 +2889,7 @@ fn shell_can_resume_web_style_session_history() {
                 .display()
                 .to_string(),
             endpoint_reasoning_efforts: BTreeMap::new(),
+            endpoint_reasoning_auto_adjust: BTreeMap::new(),
             endpoint_max_input_tokens: BTreeMap::new(),
             telemetry_reset_at_ms: None,
             work_instruction_selected_files: None,

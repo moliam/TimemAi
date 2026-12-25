@@ -8,12 +8,14 @@ use crate::{
     is_model_input_too_large_error, is_retryable_model_system_error,
     model_failover_failure_threshold, model_failover_strike_delay,
     model_input_overflow_recovery_audit_event, model_retry_audit_event, model_retry_decision,
-    normalize_user_supplements_with_context, ActionRuntime, AgentCore, CoreStep, CoreTopicEvent,
-    HostDecisionRequest, HttpModelClient, LlmResponse, LongRunningCommandDecision,
-    LongRunningCommandStatus, ModelCallOutcome, ModelInteractionRequest, ModelServiceConfig,
-    ModelSystemRetryPolicy, PromptComponentRole, RoundLimitDecisionRequest, RoundLimitResolution,
-    RuntimeProfiler, StoppedTurn, TurnActivity, TurnInput, TurnOutcome, TurnProjection,
-    TurnProjectionOutcome, TurnStopReason, TurnStopSummary, TurnUi, UsageStats, UserSupplement,
+    normalize_user_supplements_with_context, prepare_native_compaction_http_request, ActionRuntime,
+    AgentCore, CoreStep, CoreTopicEvent, HostDecisionRequest, HttpModelClient, LlmResponse,
+    LongRunningCommandDecision, LongRunningCommandStatus, ModelCallOutcome,
+    ModelInteractionRequest, ModelServiceConfig, ModelSystemRetryPolicy, NativeCompactionFailure,
+    NativeCompactionObservation, PromptComponentRole, RoundLimitDecisionRequest,
+    RoundLimitResolution, RuntimeProfiler, StoppedTurn, TurnActivity, TurnInput, TurnOutcome,
+    TurnProjection, TurnProjectionOutcome, TurnStopReason, TurnStopSummary, TurnUi, UsageStats,
+    UserSupplement,
 };
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -206,6 +208,128 @@ pub trait ModelClient {
         _on_content: &mut dyn FnMut(&serde_json::Value),
     ) -> Result<LlmResponse, String> {
         self.call_model_interaction(config, request, audit_file, should_cancel)
+    }
+
+    /// Provider-native context compaction over the endpoint's own transport.
+    /// The default declines; the turn then falls back to the model-driven
+    /// `context_compress` request in the same round.
+    fn native_compact(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _http_request: &crate::PreparedModelHttpRequest,
+        _audit_file: &Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<(serde_json::Value, u32), NativeCompactionFailure> {
+        Err(NativeCompactionFailure::Transient(
+            "model_client_native_compaction_unavailable".to_string(),
+        ))
+    }
+}
+
+enum NativeCompactionOutcome {
+    Compacted,
+    Fallback,
+    /// The user cancelled the turn while the compaction request was in
+    /// flight. The cancel flag is left set: the caller must end the turn at
+    /// the next loop boundary exactly like any other cancelled model wait.
+    Cancelled,
+}
+
+fn apply_user_system_prompt_update(core: &mut AgentCore, ui: &mut dyn TurnUi) -> bool {
+    let mut changed = false;
+    if let Some(text) = ui.take_user_system_prompt_update() {
+        match core.set_user_system_prompt(text) {
+            Ok(true) => changed = true,
+            Ok(false) => {}
+            Err(error) => eprintln!("[session_config_warning] {error}"),
+        }
+    }
+    // Host-authored runtime guidance for external replies rides the same
+    // request boundary; it never persists and never reaches a projection.
+    if let Some(guidance) = ui.take_external_reply_guidance_update() {
+        changed |= core.set_external_reply_guidance(guidance);
+    }
+    changed
+}
+
+/// Runs the provider-native compaction strategy for a pending forced
+/// compaction. Success rewrites the context and the caller re-renders the
+/// prompt; any failure falls back to the model-driven `context_compress`
+/// request already built for this round, remembering endpoints that lack the
+/// capability so they are not asked again.
+#[allow(clippy::too_many_arguments)]
+fn run_native_compaction(
+    core: &mut AgentCore,
+    config: &mut ModelServiceConfig,
+    model_client: &mut dyn ModelClient,
+    interaction_request: &ModelInteractionRequest,
+    audit_file: &Path,
+    ui: &mut dyn TurnUi,
+    session: &str,
+    turn_projection: &mut TurnProjectionState,
+    round: u32,
+) -> NativeCompactionOutcome {
+    let identity = crate::native_compaction::native_compaction_identity(config);
+    let endpoint_id = config
+        .interaction
+        .model_endpoint_id
+        .clone()
+        .unwrap_or_default();
+    let attempt = prepare_native_compaction_http_request(config, interaction_request)
+        .map_err(NativeCompactionFailure::Transient)
+        .and_then(|http_request| {
+            publish_turn_projection(
+                ui,
+                turn_projection
+                    .waiting_model(round, request_reasoning(config, interaction_request)),
+            );
+            // The transport polls this predicate on every tick. It must only
+            // observe the flag: consuming it here would clear a user cancel
+            // while the request keeps running, and the turn loop would never
+            // see it again. The flag is consumed at the loop boundary.
+            let shared_ui = std::cell::RefCell::new(&mut *ui);
+            let mut should_cancel = || shared_ui.borrow_mut().is_cancel_requested();
+            model_client.native_compact(config, &http_request, audit_file, &mut should_cancel)
+        });
+    // A cancel that arrived during the compaction request ends the turn; it
+    // is not a compaction failure and must not fall back to the model-driven
+    // path.
+    if ui.is_cancel_requested() {
+        publish_turn_projection(ui, turn_projection.request_stop());
+        return NativeCompactionOutcome::Cancelled;
+    }
+    match attempt {
+        Ok((item, item_tokens)) => {
+            let report = core.record_native_compaction(&identity, item, item_tokens);
+            ui.on_core_topic_events(&[crate::context_compress_topic_event(session, &report)]);
+            if config
+                .interaction
+                .native_compaction
+                .observation
+                .as_ref()
+                .is_some_and(|observation| !observation.supported)
+            {
+                config.interaction.native_compaction.observation = None;
+                ui.on_persisted_native_compaction_observation(&endpoint_id, None);
+            }
+            NativeCompactionOutcome::Compacted
+        }
+        Err(failure) => {
+            let reason = failure.reason().to_string();
+            if let NativeCompactionFailure::Unsupported(_) = &failure {
+                let observation = NativeCompactionObservation {
+                    identity: identity.clone(),
+                    supported: false,
+                    reason: reason.clone(),
+                };
+                config.interaction.native_compaction.observation = Some(observation.clone());
+                ui.on_persisted_native_compaction_observation(&endpoint_id, Some(&observation));
+            }
+            ui.on_core_topic_events(&[crate::native_compaction_fallback_topic_event(
+                session, &reason,
+            )]);
+            NativeCompactionOutcome::Fallback
+        }
     }
 }
 
@@ -423,9 +547,8 @@ fn negotiate_interaction_for_turn(
     outcome
 }
 
-// `% == 0` is deliberate: `is_multiple_of` is stable only from Rust 1.87,
-// above the installer-declared MSRV (1.83).
-#[allow(unknown_lints)] // MSRV Clippy predates this lint.
+// Keep this reusable crate compatible with compilers predating `is_multiple_of`.
+#[allow(unknown_lints)] // Older Clippy predates this lint.
 #[allow(clippy::manual_is_multiple_of)]
 fn should_reprobe_negative_capability(
     config: &ModelServiceConfig,
@@ -438,6 +561,38 @@ fn should_reprobe_negative_capability(
         && profile.resolved_mode == crate::ToolCallMode::Inline
         && round > 0
         && (round - 1) % CAPABILITY_NEGATIVE_REPROBE_ROUND_INTERVAL == 0
+}
+
+fn request_reasoning(
+    config: &ModelServiceConfig,
+    request: &ModelInteractionRequest,
+) -> Option<timem_ui_contract::projections::TurnReasoning> {
+    let endpoint_id = config.interaction.model_endpoint_id.as_ref()?;
+    let resolved = crate::model_requirements::resolve_reasoning(
+        config,
+        request.critical_reasoning,
+        request.reasoning_adjust,
+    );
+    let effort = resolved.intensity_label();
+    (!effort.is_empty()).then(|| timem_ui_contract::projections::TurnReasoning {
+        endpoint_id: endpoint_id.clone(),
+        effort: effort.to_owned(),
+        selection_revision: config.interaction.reasoning_selection_revision,
+    })
+}
+
+// Re-evaluate the user's switch and daily selection on route updates as
+// well as Turn admission. Even two endpoints with identical level lists
+// must not share a temporary step. Switching never refills the Turn budget.
+fn project_turn_reasoning(core: &mut AgentCore, config: &ModelServiceConfig, reset_offset: bool) {
+    if reset_offset {
+        core.reasoning_adjust = 0;
+    }
+    let (available, levels) = crate::model_requirements::reasoning_adjust_projection(config);
+    core.configure_reasoning_adjust(
+        available && config.interaction.reasoning_auto_adjust,
+        levels,
+    );
 }
 
 // This internal orchestration boundary deliberately keeps the turn-owned services
@@ -492,12 +647,14 @@ fn run_session_turn_with_model_client_and_reminder_override(
     .profile;
     core.set_interaction_profile(&profile);
     ui.on_interaction_profile(&profile);
+    project_turn_reasoning(core, config, false);
     let start = Instant::now();
     let mut user_wait_this_turn = Duration::ZERO;
     let additional_context = request
         .additional_context
         .map(str::trim)
         .filter(|context| !context.is_empty());
+    apply_user_system_prompt_update(core, ui);
     let mut step = if direct_resume {
         core.begin_direct_resume_turn(additional_context)
     } else if system_input {
@@ -506,7 +663,14 @@ fn run_session_turn_with_model_client_and_reminder_override(
         core.begin_turn(request.input, additional_context)
     };
     let mut rounds = 0u32;
+    // Wire level of the previous request in this turn; the first request
+    // compares against H0 inside `reasoning_change`.
+    let mut previous_reasoning: Option<String> = None;
     let mut reminders_evaluated_after_round = None;
+    // One provider-native attempt per turn: a transient failure falls back to
+    // the model-driven path, and a repeated refusal must not re-ask the
+    // endpoint on every round.
+    let mut native_compaction_attempted = false;
     let mut model_wait_this_turn = Duration::ZERO;
     let mut latest_usage: Option<UsageStats> = None;
 
@@ -532,11 +696,35 @@ fn run_session_turn_with_model_client_and_reminder_override(
         }
         match step {
             CoreStep::NeedModel { ref prompt, .. } => {
+                if apply_user_system_prompt_update(core, ui) {
+                    step = CoreStep::NeedModel {
+                        prompt: core.build_next_prompt(),
+                        rounds_remaining: core.remaining_rounds(),
+                    };
+                    continue;
+                }
+                let prior_endpoint = config.interaction.model_endpoint_id.clone();
+                let prior_selection = config.interaction.reasoning_selection_revision;
                 let route_changed = ui.apply_pending_model_service_route(core, config, failover);
                 if route_changed {
                     consecutive_endpoint_failures = 0;
                 }
-                if route_changed || ui.apply_pending_runtime_updates(core, config) {
+                let runtime_changed =
+                    route_changed || ui.apply_pending_runtime_updates(core, config);
+                // The opaque compaction item is readable only by the endpoint
+                // that produced it; align the covered history with the current
+                // route before any profile change materializes native exchanges.
+                let compaction_view_changed =
+                    core.sync_native_compaction_view(&crate::native_compaction_identity(config));
+                if runtime_changed {
+                    project_turn_reasoning(
+                        core,
+                        config,
+                        prior_endpoint != config.interaction.model_endpoint_id
+                            || prior_selection != config.interaction.reasoning_selection_revision,
+                    );
+                }
+                if runtime_changed || compaction_view_changed {
                     core.set_response_protocol(config.response_protocol);
                     profile = negotiate_interaction_for_turn(
                         model_client,
@@ -554,6 +742,17 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         rounds_remaining: core.remaining_rounds(),
                     };
                     continue;
+                }
+                if let Some(context) = ui.take_resident_work_refresh() {
+                    // An unchanged refresh must not consume a model round, enqueue
+                    // an input or add even a one-line compaction reminder.
+                    if core.refresh_resident_work(&context) {
+                        step = CoreStep::NeedModel {
+                            prompt: core.build_next_prompt(),
+                            rounds_remaining: core.remaining_rounds(),
+                        };
+                        continue;
+                    }
                 }
                 let supplements = normalize_user_supplements_with_context(
                     ui.drain_user_supplements_with_context(),
@@ -675,17 +874,53 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     .turn_input_delta_id()
                     .map(str::to_string)
                     .filter(|_| !interaction_request.images.is_empty());
-                let reasoning_upgrade =
-                    apply_higher_than_h0_trailer(config, &mut interaction_request);
+                let reasoning_upgrade = apply_reasoning_change_trailer(
+                    config,
+                    &mut interaction_request,
+                    previous_reasoning.as_deref(),
+                );
+                if !native_compaction_attempted
+                    && core.native_compaction_required()
+                    && crate::native_compaction_attempt_allowed(config)
+                {
+                    native_compaction_attempted = true;
+                    match run_native_compaction(
+                        core,
+                        config,
+                        model_client,
+                        &interaction_request,
+                        request.audit_file,
+                        ui,
+                        request.session,
+                        &mut turn_projection,
+                        rounds,
+                    ) {
+                        NativeCompactionOutcome::Compacted => {
+                            step = CoreStep::NeedModel {
+                                prompt: core.build_next_prompt(),
+                                rounds_remaining: core.remaining_rounds(),
+                            };
+                            continue;
+                        }
+                        // The loop head consumes the still-set cancel flag and
+                        // emits the authoritative cancelled turn outcome.
+                        NativeCompactionOutcome::Cancelled => continue,
+                        NativeCompactionOutcome::Fallback => {}
+                    }
+                }
                 let api_payload =
                     crate::prepare_model_interaction_http_request(config, &interaction_request)
                         .model_request
                         .body;
-                publish_turn_projection(
-                    ui,
-                    turn_projection.set_activity(TurnActivity::WaitingModel { round: rounds }),
-                );
+                let reasoning = request_reasoning(config, &interaction_request);
+                if let Some(change) = &reasoning_upgrade {
+                    previous_reasoning = Some(change.to.clone());
+                }
+                publish_turn_projection(ui, turn_projection.waiting_model(rounds, reasoning));
                 ui.on_reasoning_upgrade(reasoning_upgrade);
+                // Measured after the prompt was flushed and built, so the
+                // parts add up to exactly what this request sends.
+                ui.on_prompt_composition(&core.prompt_composition());
                 ui.on_model_api_request(rounds, &interaction_request, &api_payload);
                 last_round_for_preview = rounds;
                 let model_call = call_model_with_system_retries(
@@ -752,6 +987,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         let continue_supplements_after_final_answer =
                             ui.continue_supplements_after_final_answer();
                         let mut action_runtime = TurnActionRuntime::new(ui);
+                        action_runtime.projection = Some(&mut turn_projection);
                         action_runtime.preview =
                             Some((&mut response_preview, request.session, &turn_id));
                         step = core.apply_model_response_with_repair_audit_and_runtime(
@@ -852,8 +1088,18 @@ fn run_session_turn_with_model_client_and_reminder_override(
                             // the stale snapshot before the failover advances
                             // through it.
                             let failed_endpoint = config.interaction.model_endpoint_id.clone();
+                            let prior_selection = config.interaction.reasoning_selection_revision;
                             let route_changed =
                                 ui.apply_pending_model_service_route(core, config, failover);
+                            if route_changed {
+                                project_turn_reasoning(
+                                    core,
+                                    config,
+                                    failed_endpoint != config.interaction.model_endpoint_id
+                                        || prior_selection
+                                            != config.interaction.reasoning_selection_revision,
+                                );
+                            }
                             if route_changed
                                 && config.interaction.model_endpoint_id.as_deref()
                                     != failed_endpoint.as_deref()
@@ -901,6 +1147,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                                     ),
                                 ]);
                                 *config = failover.remove(0);
+                                project_turn_reasoning(core, config, true);
                                 consecutive_endpoint_failures = 0;
                                 ui.on_core_topic_events(&[
                                     crate::host::model_endpoint_failover_topic_event(
@@ -988,6 +1235,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     continue;
                 }
                 let mut action_runtime = TurnActionRuntime::new(ui);
+                action_runtime.projection = Some(&mut turn_projection);
                 step = core.resolve_user_approval_with_audit_and_runtime(
                     &approval,
                     approved,
@@ -1166,6 +1414,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
     }
     core.record_turn_final_audit(request.audit_file, request.session, &turn_id, &outcome);
     core.finish_action_audit_turn();
+    core.reset_turn_reasoning();
     publish_turn_projection(ui, turn_projection.close_input());
     let projection_outcome = projection_outcome_from_turn_outcome(&outcome);
     publish_turn_projection(ui, turn_projection.finish(projection_outcome));
@@ -1218,6 +1467,7 @@ fn is_terminal_stop(step: &CoreStep) -> bool {
 }
 
 struct TurnActionRuntime<'a> {
+    projection: Option<&'a mut TurnProjectionState>,
     ui: &'a mut dyn TurnUi,
     pending_supplements: Vec<String>,
     user_wait: Duration,
@@ -1230,6 +1480,7 @@ impl<'a> TurnActionRuntime<'a> {
     fn new(ui: &'a mut dyn TurnUi) -> Self {
         Self {
             ui,
+            projection: None,
             pending_supplements: Vec::new(),
             user_wait: Duration::ZERO,
             model_response_progress: None,
@@ -1278,8 +1529,48 @@ impl ActionRuntime for TurnActionRuntime<'_> {
         self.ui.on_core_topic_events(events);
     }
 
+    /// Background render probe, not a user decision: the turn keeps running and
+    /// the user is never asked to confirm. A client that cannot answer in time
+    /// simply leaves the static validation as the verdict.
+    fn request_diagram_review(&mut self, event: &CoreTopicEvent) -> Option<crate::TopicReply> {
+        self.projection.as_ref()?;
+        self.ui.request_diagram_review(event)
+    }
+
+    fn endpoint_command(
+        &mut self,
+        command: crate::endpoint::Command,
+    ) -> Result<serde_json::Value, String> {
+        self.ui.endpoint_command(command)
+    }
+
+    fn confirm_endpoint(&mut self, event: &CoreTopicEvent) -> crate::HostDecision {
+        let Some(projection) = self.projection.as_deref_mut() else {
+            return crate::HostDecision::Decline;
+        };
+        publish_turn_projection(self.ui, projection.set_activity(TurnActivity::WaitingUser));
+        self.ui.pause_for_user_decision();
+        let start = Instant::now();
+        let decision = self.ui.confirm_endpoint(event);
+        self.user_wait = self.user_wait.saturating_add(start.elapsed());
+        self.ui.resume_after_user_decision();
+        publish_turn_projection(self.ui, projection.set_activity(TurnActivity::Running));
+        decision
+    }
+
     fn request_mail_send(&mut self, event: &CoreTopicEvent) -> Option<crate::MailSendReply> {
         self.ui.request_mail_send(event)
+    }
+
+    fn request_external_reply(
+        &mut self,
+        event: &CoreTopicEvent,
+    ) -> Option<crate::ExternalReplyReceipt> {
+        self.ui.request_external_reply(event)
+    }
+
+    fn post_choice(&mut self, event: &CoreTopicEvent) -> bool {
+        self.ui.post_choice(event)
     }
 
     fn on_model_response_parsed(
@@ -1689,12 +1980,30 @@ fn turn_stop_parts(
     (String::new(), Some(stop.into_stopped_turn()), None)
 }
 
-fn apply_higher_than_h0_trailer(
+/// Projects the real wire-level change against the previous request of this
+/// turn (H0 for the first request) and injects the model-facing trailer only
+/// when the request is a real increase above H0.
+fn apply_reasoning_change_trailer(
     config: &ModelServiceConfig,
     request: &mut crate::ModelInteractionRequest,
+    previous: Option<&str>,
 ) -> Option<crate::model_requirements::ReasoningUpgrade> {
-    let upgrade = crate::model_requirements::reasoning_upgrade(config, request.critical_reasoning);
-    if upgrade.is_some() {
+    let upgrade = crate::model_requirements::reasoning_change(
+        config,
+        previous,
+        request.critical_reasoning,
+        request.reasoning_adjust,
+    );
+    if upgrade.is_some()
+        && crate::model_requirements::is_above_daily(
+            config,
+            &crate::model_requirements::resolve_reasoning(
+                config,
+                request.critical_reasoning,
+                request.reasoning_adjust,
+            ),
+        )
+    {
         request.rendered_prompt = crate::prompt_render::apply_reasoning_intensity_upgrade_trailer(
             &request.rendered_prompt,
             request.resolved_mode,
@@ -1713,3 +2022,89 @@ fn epoch_millis() -> u128 {
 #[cfg(test)]
 #[path = "../tests/unit/session_runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod external_reply_bridge_tests {
+    //! The per-turn ActionRuntime bridge must forward the external reply hook
+    //! to the TurnUi; a missing forwarding shows up only end to end as
+    //! `host_unavailable` from the tool.
+    use super::*;
+    use crate::host::{external_reply_topic_event, CoreTopicEvent, ExternalReplyReceipt, TurnUi};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct RecordingUi {
+        topics: RefCell<Vec<CoreTopicEvent>>,
+    }
+
+    impl TurnUi for RecordingUi {
+        fn request_external_reply(
+            &mut self,
+            event: &CoreTopicEvent,
+        ) -> Option<ExternalReplyReceipt> {
+            self.topics.borrow_mut().push(event.clone());
+            Some(ExternalReplyReceipt {
+                accepted: true,
+                closed: false,
+                status: "recorded".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn turn_action_runtime_forwards_external_reply_to_the_ui() {
+        let mut ui = RecordingUi::default();
+        let mut bridge = TurnActionRuntime::new(&mut ui);
+        let event = external_reply_topic_event("session_bridge", "req_bridge", "x", false);
+        let receipt = bridge
+            .request_external_reply(&event)
+            .expect("forwarded receipt");
+        assert!(receipt.accepted && !receipt.closed && receipt.status == "recorded");
+        let topics = ui.topics.borrow();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].payload["request_id"], "req_bridge");
+        assert_eq!(topics[0].payload["final"], false);
+    }
+
+    #[test]
+    fn turn_action_runtime_reports_no_host_when_the_ui_has_none() {
+        struct NoHost;
+        impl TurnUi for NoHost {}
+        let mut ui = NoHost;
+        let mut bridge = TurnActionRuntime::new(&mut ui);
+        let event = external_reply_topic_event("session_bridge", "req_bridge", "x", true);
+        assert!(bridge.request_external_reply(&event).is_none());
+    }
+
+    #[test]
+    fn turn_action_runtime_forwards_choice_without_waiting_for_a_pick() {
+        #[derive(Default)]
+        struct ChoiceUi {
+            topics: RefCell<Vec<CoreTopicEvent>>,
+        }
+        impl TurnUi for ChoiceUi {
+            fn post_choice(&mut self, event: &CoreTopicEvent) -> bool {
+                self.topics.borrow_mut().push(event.clone());
+                true
+            }
+        }
+        let event = crate::host::choice_topic_event(
+            "s",
+            "c1",
+            "Q?",
+            &["a".into(), "b".into()],
+            -1,
+            "working",
+        );
+        let mut ui = ChoiceUi::default();
+        assert!(TurnActionRuntime::new(&mut ui).post_choice(&event));
+        let topics = ui.topics.borrow();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].payload["choice_id"], "c1");
+
+        struct NoHost;
+        impl TurnUi for NoHost {}
+        let mut ui = NoHost;
+        assert!(!TurnActionRuntime::new(&mut ui).post_choice(&event));
+    }
+}

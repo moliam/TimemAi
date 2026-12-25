@@ -3,6 +3,12 @@ import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   plugins: [react()],
+  // Mermaid is a separate on-demand worker. Keep its parser imports local
+  // to one worker bundle instead of fetching runtime chunks for each graph.
+  worker: {
+    format: "es",
+    rollupOptions: { output: { inlineDynamicImports: true } },
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,

@@ -1,0 +1,35 @@
+kind: tool
+id: choice
+binding_type: builtin
+binding_name: choice
+summary: Ask the user to pick one of the options you list; the pick arrives later as a new user message.
+description: |
+  Use this when the work depends on a decision only the user can make and the
+  options are clear enough to list. Ask in the user's language and keep each
+  option short enough to read at a glance.
+
+  `placement` decides where the user sees the question: `working` (default)
+  shows it beside the running work and you may keep going; `final` shows it
+  with your final answer, so call `choice` before `final_answer`, never after
+  it. The pick is not a tool result: it arrives later as a new user message,
+  so do not poll for it and do not answer on the user's behalf.
+
+  `timeout_secs` is how long the question stays answerable; -1 (default)
+  keeps it open until the user answers.
+
+  The result is {"status":"posted","choice_id":...} once the question has
+  been handed to the user's Interface; `posted` does not mean the user has
+  seen or answered it.
+input_schema: |
+  {
+    "type":"object","additionalProperties":false,
+    "properties":{
+      "question":{"type":"string","minLength":1,"maxLength":1024,"description":"One question for the user, in the user's language."},
+      "options":{"type":"array","minItems":2,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256},"description":"The distinct options the user may pick from."},
+      "timeout_secs":{"type":"integer","description":"Seconds the question stays answerable: -1 (default) keeps it open until answered; otherwise 1..86400."},
+      "placement":{"type":"string","enum":["working","final"],"description":"working (default) shows the question beside the running work; final shows it with the final answer."}
+    },
+    "required":["question","options"]
+  }
+example_json: |
+  {"choice":{"question":"Which database should the migration target?","options":["PostgreSQL","SQLite"]}}

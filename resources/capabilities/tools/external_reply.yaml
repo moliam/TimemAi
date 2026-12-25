@@ -1,0 +1,35 @@
+kind: tool
+id: external_reply
+binding_type: builtin
+binding_name: external_reply
+summary: Submit the reply to one external request that arrived while you were working.
+description: |
+  Use this to answer an external request that reached this Agent while it was
+  still working. Each such request names its key on the line
+  `EXTERNAL_REQUEST_WHILE_WORKING request_id=...`; pass exactly that key and the
+  reply text meant for that requester. Do not answer an external request inside
+  final_answer: that text goes to the user who owns this Agent and is never
+  shown to the external requester.
+
+  The reply must contain only what directly answers that request. Do not copy
+  the user's other work, private files, paths, credentials or internal details
+  into it; this Agent's context is not shared with the requester.
+
+  This submits a message for the requester. Whether it is actually sent is
+  decided by the Host policy, not by you: `recorded` only means the message is
+  bound to that request, not that it was delivered. `final` defaults to true
+  and closes the request; pass false for an optional progress note or
+  acknowledgement when you judge one helps, and keep the request open for a
+  later answer. The Host bounds how many non-final messages a request takes.
+input_schema: |
+  {
+    "type":"object","additionalProperties":false,
+    "properties":{
+      "request_id":{"type":"string","minLength":1,"maxLength":128,"description":"The request_id exactly as shown on the EXTERNAL_REQUEST_WHILE_WORKING line."},
+      "reply":{"type":"string","minLength":1,"maxLength":8192,"description":"The message for that requester. Markdown allowed."},
+      "final":{"type":"boolean","default":true,"description":"true (default) closes the request with this answer; false sends an optional progress note or acknowledgement and keeps the request open."}
+    },
+    "required":["request_id","reply"]
+  }
+example_json: |
+  {"external_reply":{"request_id":"ext_7f3a9c","reply":"The build passed on main; the failing test was fixed in commit 1a2b3c4."}}

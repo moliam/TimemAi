@@ -117,6 +117,24 @@ def violations(root: Path) -> list[str]:
         if (root / relative).exists():
             errors.append(f"legacy or unsupported architecture path exists: {relative}")
 
+    # The built-in diagram Skill must not grow the provider's always-paid tool catalog.
+    for name in ("draw", "publish"):
+        if (root / f"resources/capabilities/tools/{name}.yaml").is_file():
+            errors.append(f"diagram command belongs to the Skill, not a native tool: {name}")
+
+    # Keep the built-in guide, tool interface and tool implementation paired.
+    endpoint_files = (
+        "resources/capabilities/tools/endpoint.yaml",
+        "resources/capabilities/tools/endpoint.rs",
+        "resources/capabilities/skills/timem-aboutme/SKILL.md",
+        "resources/capabilities/skills/timem-aboutme/cli.rs",
+        "core/agent/src/skill_cli.rs",
+    )
+    if any((root / path).is_file() for path in endpoint_files):
+        for path in endpoint_files:
+            if not (root / path).is_file():
+                errors.append(f"timem-aboutme capability contract is incomplete: {path}")
+
     architecture_contract = text(root, "docs/semantic-project-layout.md")
     for marker in ARCHITECTURE_CONTRACT_MARKERS:
         if marker not in architecture_contract:
@@ -227,6 +245,7 @@ def violations(root: Path) -> list[str]:
         'Router::new()',
         '.route("/api/health"',
         '.route("/api/snapshot"',
+        '.route("/api/artifact"',
         '.route("/api/upload"',
         '.route("/ws"',
         "DefaultBodyLimit::max",
@@ -383,7 +402,7 @@ def write_fixture(root: Path) -> None:
         "bridges/http_websocket/Cargo.toml": '[package]\nname = "timem_http_websocket"\n[dependencies]\ntimem_ui_contract = { path = "../../core/ui_contract" }\n',
         "bridges/http_websocket/module_boundary.md": "http websocket boundary\n",
         "bridges/http_websocket/src/lib.rs": "use timem_ui_contract::projections::TurnProjection;\npub mod routes;\npub struct DeliveryRevision;\n",
-        "bridges/http_websocket/src/routes.rs": 'use axum::{extract::DefaultBodyLimit, Router};\nuse crate::apply_browser_security_headers;\npub fn build_browser_router() { Router::new().route("/api/health", health).route("/api/snapshot", snapshot).route("/api/upload", upload).route("/ws", websocket); let _ = DefaultBodyLimit::max(1); apply_browser_security_headers(); }\n',
+        "bridges/http_websocket/src/routes.rs": 'use axum::{extract::DefaultBodyLimit, Router};\nuse crate::apply_browser_security_headers;\npub fn build_browser_router() { Router::new().route("/api/health", health).route("/api/snapshot", snapshot).route("/api/artifact", artifact).route("/api/upload", upload).route("/ws", websocket); let _ = DefaultBodyLimit::max(1); apply_browser_security_headers(); }\n',
         "interfaces/shell/Cargo.toml": '[package]\nname = "timem_shell"\n[dependencies]\ntimem_in_process = { path = "../../bridges/in_process" }\ntimem_ui_contract = { path = "../../core/ui_contract" }\n',
         "interfaces/shell/src/app.rs": "fn main() { run_in_process_turn(); }\n",
         "interfaces/shell/module_boundary.md": "shell boundary\n",
@@ -428,6 +447,10 @@ def self_test() -> None:
 
     cases = (
         ("legacy directory", lambda root: (root / "timem_shell").mkdir()),
+        ("diagram introduces a provider schema", lambda root: (
+            (root / "resources/capabilities/tools").mkdir(parents=True, exist_ok=True),
+            (root / "resources/capabilities/tools/draw.yaml").write_text("id: draw\n"),
+        )),
         ("removed timem_web package identity", lambda root: (root / "applications/timem/Cargo.toml").write_text('[package]\nname = "timem_web"\n')),
         ("renamed unified binary", lambda root: (root / "applications/timem/Cargo.toml").write_text('[package]\nname = "timem"\n[[bin]]\nname = "timem-web"\n')),
         (

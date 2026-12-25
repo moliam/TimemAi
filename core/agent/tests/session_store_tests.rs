@@ -840,6 +840,48 @@ fn stored_sessions_are_host_agnostic_and_sorted_by_recent_update() {
 }
 
 #[test]
+fn legacy_session_without_mcp_selection_field_keeps_its_own_selection() {
+    let root = tmp_dir("legacy_mcp_selection");
+    let store = SessionStore::new(&root);
+    let mut session = new_stored_session(
+        "session_new",
+        "Follows default",
+        "/tmp/project",
+        profile(),
+        store.history_path_for_session("session_new"),
+    );
+    session.mcp_server_ids = vec!["preset".to_string()];
+    store.upsert_session(&session).unwrap();
+    let metadata = store.metadata_path_for_session("session_new");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+    assert_eq!(json["mcp_selection_customized"], false);
+    // A file written before the default layer existed has no such field.
+    json.as_object_mut()
+        .unwrap()
+        .remove("mcp_selection_customized");
+    fs::write(&metadata, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let restored = store.load_session("session_new").unwrap().unwrap();
+    assert_eq!(restored.mcp_server_ids, vec!["preset"]);
+    assert!(
+        restored.mcp_selection_customized,
+        "a Session that never followed a default is not adopted by it later"
+    );
+
+    assert!(
+        !new_stored_session(
+            "session_fresh",
+            "Fresh",
+            "/tmp/project",
+            profile(),
+            store.history_path_for_session("session_fresh"),
+        )
+        .mcp_selection_customized
+    );
+}
+
+#[test]
 fn resilient_session_index_load_preserves_valid_records_and_backs_up_corruption() {
     let root = tmp_dir("resilient_corrupt_index");
     let store = SessionStore::new(&root);

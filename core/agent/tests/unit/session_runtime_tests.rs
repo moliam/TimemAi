@@ -1,4 +1,5 @@
 use super::*;
+use crate::prompt_render::REASON_EFFORT_GUIDANCE;
 use crate::{
     ApprovalRequest, BashApprovalMode, CapabilityRegistry, CoreActionKind, CoreProfile,
     CoreTopicEvent, FinishedTurnProjection, HostDecision, NoopTurnUi, OutputExpansionRequest,
@@ -114,12 +115,15 @@ fn higher_than_h0_trailer_is_injected_only_for_a_real_reasoning_upgrade() {
     let base = format!("body\n\n{}", crate::prompt_render::RESPONSE_TRAILER);
     let mut h0_request = crate::ModelInteractionRequest::inline(base.clone());
     h0_request.critical_reasoning = false;
-    assert_eq!(apply_higher_than_h0_trailer(&config, &mut h0_request), None);
+    assert_eq!(
+        apply_reasoning_change_trailer(&config, &mut h0_request, None),
+        None
+    );
     assert_eq!(h0_request.rendered_prompt, base);
 
     let mut upgraded_request = crate::ModelInteractionRequest::inline(base.clone());
     upgraded_request.critical_reasoning = true;
-    let upgrade = apply_higher_than_h0_trailer(&config, &mut upgraded_request).unwrap();
+    let upgrade = apply_reasoning_change_trailer(&config, &mut upgraded_request, None).unwrap();
     assert_eq!(
         (upgrade.from.as_str(), upgrade.to.as_str()),
         ("low", "high")
@@ -132,7 +136,7 @@ fn higher_than_h0_trailer_is_injected_only_for_a_real_reasoning_upgrade() {
     let mut non_upgraded_critical = crate::ModelInteractionRequest::inline(base.clone());
     non_upgraded_critical.critical_reasoning = true;
     assert_eq!(
-        apply_higher_than_h0_trailer(&config, &mut non_upgraded_critical),
+        apply_reasoning_change_trailer(&config, &mut non_upgraded_critical, None),
         None
     );
     assert_eq!(non_upgraded_critical.rendered_prompt, base);
@@ -164,7 +168,7 @@ fn higher_than_h0_trailer_preserves_context_compression_protocol() {
     ] {
         let mut request = crate::ModelInteractionRequest::inline(format!("body\n\n{source}"));
         request.critical_reasoning = true;
-        assert!(apply_higher_than_h0_trailer(&config, &mut request).is_some());
+        assert!(apply_reasoning_change_trailer(&config, &mut request, None).is_some());
         let (body, trailer) =
             crate::prompt_render::split_formatted_response_trailer(&request.rendered_prompt);
         assert_eq!(body, "body");
@@ -841,6 +845,118 @@ fn session_turn_uses_model_service_config_response_protocol_over_core_state() {
     assert_eq!(outcome.repair_issue, None);
 }
 
+#[test]
+fn reason_effort_native_rounds_match_active_projection_and_restore_each_turn() {
+    #[derive(Default)]
+    struct Trace {
+        current: Option<String>,
+        revision: u64,
+        requests: Vec<String>,
+    }
+    impl TurnUi for Trace {
+        fn on_turn_projection(&mut self, projection: &TurnProjection) {
+            self.current = match projection {
+                TurnProjection::Active(active) => active.reasoning.as_ref().map(|live| {
+                    assert_eq!(live.endpoint_id, "ep");
+                    assert_eq!(live.selection_revision, self.revision);
+                    live.effort.clone()
+                }),
+                TurnProjection::Finished(_) => None,
+            };
+        }
+        fn apply_pending_model_service_route(
+            &mut self,
+            _: &mut AgentCore,
+            config: &mut ModelServiceConfig,
+            _: &mut Vec<ModelServiceConfig>,
+        ) -> bool {
+            // While request 5 is in flight the user selects medium again.
+            // The delayed boost must not hide this pick even though H0 is unchanged.
+            if self.requests.len() == 5 && self.revision == 7 {
+                self.revision += 1;
+                config.interaction.reasoning_selection_revision = self.revision;
+                return true;
+            }
+            false
+        }
+        fn on_model_api_request(&mut self, _: u32, _: &ModelInteractionRequest, payload: &Value) {
+            let effort = payload["reasoning"]["effort"].as_str().unwrap();
+            assert_eq!(self.current.as_deref(), Some(effort));
+            let instructions = payload["instructions"].as_str().unwrap();
+            assert_eq!(instructions.matches(REASON_EFFORT_GUIDANCE).count(), 1);
+            self.requests.push(effort.into());
+        }
+    }
+    let dir = tmp_dir("turn_effort");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let mut cfg = test_config();
+    cfg.api_protocol = crate::ApiProtocol::OpenAiResponses;
+    cfg.interaction.tool_call_mode = crate::ToolCallMode::Native;
+    cfg.interaction.model_endpoint_id = Some("ep".into());
+    cfg.interaction.reasoning_auto_adjust = true;
+    cfg.interaction.reasoning_selection_revision = 7;
+    cfg.openai_compatible.requirements.version = 1;
+    cfg.openai_compatible.requirements.allowed_reasoning =
+        Some(vec!["low".into(), "medium".into(), "high".into()]);
+    cfg.openai_compatible.reasoning_effort = Some("medium".into());
+    let mut trace = Trace {
+        revision: 7,
+        ..Default::default()
+    };
+    for op in ["boost", "decrease", "boost"] {
+        let mut model = ReplayModel::new(
+            [
+                ("reason_effort", serde_json::json!({"op":op})),
+                ("task_finished", serde_json::json!({"summary":"done"})),
+            ]
+            .into_iter()
+            .map(|(name, arguments)| {
+                Ok(LlmResponse {
+                    content: String::new(),
+                    model_name: cfg.model.clone(),
+                    usage: usage(100, 10),
+                    truncated: false,
+                    tool_calls: vec![crate::NativeToolCall {
+                        assistant_continuation: None,
+                        id: format!("{op}_{name}"),
+                        name: name.into(),
+                        raw_arguments: arguments.to_string(),
+                        arguments,
+                    }],
+                })
+            }),
+        );
+        let outcome = run_session_turn_with_model_client(
+            &mut core,
+            &mut cfg,
+            TurnInput {
+                input: op,
+                session: "test_session",
+                audit_file: &dir.join("audit.json"),
+                runtime: "test",
+                run_bash_target: "test_machine",
+                additional_context: None,
+                images: &[],
+            },
+            &mut trace,
+            None,
+            &mut model,
+        );
+        assert_eq!(outcome.text, "done");
+        assert_eq!(core.reasoning_adjust(), 0);
+        assert_eq!(trace.current, None);
+        assert_eq!(
+            cfg.openai_compatible.reasoning_effort.as_deref(),
+            Some("medium")
+        );
+    }
+    assert_eq!(
+        trace.requests,
+        ["medium", "high", "medium", "low", "medium", "medium"]
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
 struct NativeFinishModel;
 impl ModelClient for NativeFinishModel {
     fn call_model(
@@ -1043,8 +1159,12 @@ impl ModelClient for QuietStreamPreviewModel {
         let chunk = |text: &str| serde_json::json!({"choices": [{"delta": {"content": text}}]});
         on_content(&chunk("<ASSISTANT><final_answer>alpha"));
         on_content(&chunk(" beta"));
+        // Idle well past the 100ms coalescing window: the flush rides on the
+        // transport's cancel poll (nominally every 10ms), and a loaded runner
+        // (macOS) stretches both the sleep and the poll. A 60ms margin let
+        // the stream complete before the due poll tick; 300ms cannot.
         let idle = Instant::now();
-        while idle.elapsed() < Duration::from_millis(160) {
+        while idle.elapsed() < Duration::from_millis(400) {
             if should_cancel() {
                 return Err("cancelled_by_user".to_string());
             }
@@ -8529,7 +8649,7 @@ fn session_work_file_content_block_survives_compaction() {
             .matches("[BEGIN SESSION INSTRUCTION")
             .count(),
         1,
-        "only the turn-one historical copy may remain before compaction: {}",
+        "only one resident copy may appear before compaction: {}",
         model.prompts[1]
     );
     assert!(
@@ -9837,13 +9957,13 @@ fn session_work_file_changed_content_updates_block_without_repeating_pointer() {
         "changed work file content must be admitted: {second_prompt}"
     );
     assert!(
-        second_prompt.contains("first version"),
-        "the historical copy remains visible: {second_prompt}"
+        !second_prompt.contains("first version"),
+        "a superseded work file must leave the model request: {second_prompt}"
     );
     assert_eq!(
         second_prompt.matches("[BEGIN SESSION INSTRUCTION").count(),
-        2,
-        "a changed content version adds one new block: {second_prompt}"
+        1,
+        "a changed content version replaces its one resident block: {second_prompt}"
     );
     let _ = fs::remove_dir_all(dir);
 }
@@ -10550,7 +10670,10 @@ fn host_load_failure_marker_keeps_the_instruction_anchor_across_compaction() {
 
     // A later explicit removal (no block, no marker) still wins.
     let third = begin_turn_prompt(&mut core, "third", "uploaded files: only");
-    assert_eq!(third.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+    assert!(
+        !third.contains(STATIC_INSTRUCTION_MARKER),
+        "deselection must clear the resident before compression"
+    );
     assert!(!third.contains(crate::WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX));
     let prompt = match core.apply_model_response(llm(
         r#"{"context_compress":{"summary":"drop removed","keywords":"checkpoint keywords"}}"#,
@@ -10662,7 +10785,10 @@ fn partial_supplement_context_keeps_turn_start_anchors_across_compaction() {
     // The turn-start context is still authoritative: an explicit removal on
     // the next turn clears every anchor again.
     let next = begin_turn_prompt(&mut core, "second turn", "uploaded files: only");
-    assert_eq!(next.matches(STATIC_INSTRUCTION_MARKER).count(), 1);
+    assert!(
+        !next.contains(STATIC_INSTRUCTION_MARKER),
+        "deselection must clear the resident before compression"
+    );
     let prompt = match core.apply_model_response(llm(
         r#"{"context_compress":{"summary":"drop removed","keywords":"checkpoint keywords"}}"#,
         3_000,
@@ -10858,4 +10984,55 @@ fn mid_turn_supplement_images_reach_the_model_anchored_to_their_own_user_block()
     assert!(second_prompt[pos..].contains("supplement-marker"));
 
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn session_turn_repeated_invalid_compaction_ids_stop_even_without_a_round_limit() {
+    let dir = tmp_dir("invalid_compaction_budget");
+    let audit = dir.join("audit.json");
+    let mut core = test_core("static", test_profile(), &dir);
+    let mut config = test_config();
+    core.set_max_llm_input_tokens(config.max_llm_input_tokens);
+    core.set_round_budget(crate::UNLIMITED_ROUND_BUDGET);
+    let mut model = ReplayModel::new((0..8).map(|_| Ok(llm(
+        r#"{"context_compress":{"keep":["resident_work"],"summary":"not accepted","keywords":"test"}}"#,
+        99_000, false,
+    ))));
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "keep working",
+            session: "test_session",
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &[],
+        },
+        &mut NoopTurnUi,
+        None,
+        &mut model,
+    );
+    assert_eq!(
+        outcome.stop_reason,
+        Some(TurnStopReason::ProtocolRepairFailed)
+    );
+    assert_eq!(outcome.repair_issue.as_deref(), Some("invalid_prompt_refs"));
+    // Initial call, three corrections, then one non-compaction continuation.
+    assert_eq!(model.prompts.len(), 5);
+    for (index, prompt) in model.prompts.iter().enumerate().skip(1) {
+        assert!(prompt.contains(r#""missing_ids":["resident_work"]"#));
+        assert!(!prompt.contains("Your action's output is too large:"));
+        assert_eq!(
+            prompt.matches("[Context WARN]").count(),
+            usize::from(index < 4)
+        );
+    }
+    assert!(model
+        .prompts
+        .last()
+        .unwrap()
+        .contains("Retry limit reached"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

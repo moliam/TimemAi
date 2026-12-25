@@ -1,10 +1,18 @@
+import { SessionSystemPromptButton, type PromptReply } from "./session_system_prompt";
+import { ArtifactScope, PublishedArtifact } from "./published_artifact";
+import { confirmedDrawings, ConfirmedDiagrams, probeDiagram, renderProbe, SVG_REVIEW, SVG_RESULT, type DiagramReply } from "./svg_diagram";
 import { useThrottledValue } from "./use_throttled_value";
+import { DefaultSkillSettings, SkillButton, type SkillCommand, type SkillListener, type SkillTransport } from "./skill_panel";
+import { GlobeCheck } from "./globe_check_icon";
+import { ExternalAccessPanel } from "./external_access_panel";
+import { ChoiceCard, type ChoiceReply } from "./choice_card";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon } from "./tool_invocation";
+import { ToolBanner, ToolBannerDetails } from "./tool_banner";
 import { EMPTY_TURN_EDITS_SUMMARY, FileEditsChip, FileEditsPanel, TurnEditsSummaryBox, turnFileChangesSummary } from "./file_edits_view";
 import { insideMergeableStreamRow, useSelectionGestureGuard } from "./selection_gesture";
 import { EndpointSharePanel, type ShareTransport, type ShareResult } from "./endpoint_share";
-import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, type ProviderSpec } from "./model_endpoints";
+import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, parseEndpointWire, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, nativeCompactionSupported, toggleEndpointNativeCompaction, type ProviderSpec } from "./model_endpoints";
 import { persistComposerDraftTexts, readComposerDraftTexts } from "./composer_drafts";
 import { SESSION_CREATE_CONFIRM_TIMEOUT_MS, sessionCreateFailure, sessionCreateUnconfirmed } from "./session_create_guard";
 import { createComposerWriteThrough, type ComposerWriteThrough } from "./composer_input";
@@ -18,7 +26,7 @@ import { FlippingTime } from "./flipping_time";
 import { UserText } from "./user_text";
 import { CollapsibleSystemEntryText } from "./collapsible_system_entry";
 import { formatUserEntryTime } from "./user_entry_time";
-import { userMessageHistoryItems } from "./user_message_history";
+import { isStreamMailEntry, isVisibleUserEntry, systemEntryKind, userMessageHistoryItems } from "./user_message_history";
 import {
   AssistantRuntimeProvider,
   ThreadMessageLike,
@@ -37,7 +45,6 @@ import {
   useSensors,
 } from "@dnd-kit/core";
 import {
-  arrayMove,
   SortableContext,
   sortableKeyboardCoordinates,
   useSortable,
@@ -63,18 +70,16 @@ import {
   CircleX,
   ClipboardCheck,
   ClockAlert,
-  Clock3,
   Clock8,
   Copy,
   CornerDownRight,
   CornerUpLeft,
   Cpu,
   Database,
+  Ellipsis,
   Eye,
   EyeOff,
-  Folder,
   FolderOpen,
-  FolderPlus,
   Gauge,
   Infinity as InfinityIcon,
   GripVertical,
@@ -100,12 +105,14 @@ import {
   Send,
   Share2,
   Settings,
+  PackageOpen,
   Shield,
   Sparkles,
   Star,
   Terminal,
   SquareTerminal,
   TriangleAlert,
+  Users,
   Trash2,
   User,
   Wrench,
@@ -134,6 +141,7 @@ import {
   useState,
   useSyncExternalStore,
   useId,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { Appearance, applyAppearance, loadAppearance } from "./appearance";
@@ -179,11 +187,13 @@ import {
   VersionedTurnProjection,
   WebTurn,
   WebTurnEvent,
+  WebTurnUserEntry,
   WireEvent,
   WorkerRole,
   WorkerRoleGroup,
   WorkerRoleLibrary,
   SessionGroup,
+  type Choice,
 } from "./protocol";
 import {
   applyWorkerRoleMutation,
@@ -195,6 +205,7 @@ import {
   adjacentUserMessageIndex,
   anchorScrollDelta,
   classifyPinnedScrollChange,
+  pinFoldBottom,
   canScrollInDirection,
   isNearScrollBottom,
   pickViewportTurnAnchor,
@@ -227,6 +238,7 @@ import {
   boundSessionHistory,
   clearDecisionsForWorker,
   coalesceActionLifecycle,
+  isMemoBannerEcho,
   compareTurnTimelineItems,
   compareTurnStreamItems,
   completionStopReasonText,
@@ -237,13 +249,17 @@ import {
   turnInteractionPhase,
   decisionKey,
   decisionsFromSessions,
+  resolveDiagramReview,
+  resolveEndpointDecision,
+  ENDPOINT_DECISION_REQUEST,
+  ENDPOINT_DECISION_RESOLVED,
   draftForSession,
   enqueueDecision,
   finishSessionDraftSubmission,
   finishTurn,
   groupDecisionsBySessionTurn,
   manualToolGenCommand,
-  MAX_CLIENT_TURN_EVENTS,
+  boundedTurnEvents,
   parseMailboxEntryText,
   parseTimerEntryText,
   prependHistoryRecords,
@@ -258,17 +274,18 @@ import {
   runtimeConnectionLabel,
   sessionCancellationApplies,
   shouldRenderTurnWorkFrame,
-  sessionContextUsage,
+  sessionContextReading,
   sessionContextCompressPending,
   sessionCreateDecision,
   sessionInteractionLockReason as sessionInteractionLockReasonForState,
   sessionRenameDecision,
   sessionTurnKey,
   sessionVisuallyWorking,
-  sessionWorkerTreeRows,
   setSessionDraft,
   streamProcessOutlineSections,
   StreamProcessOutlineSection,
+  sameWorkspaceSessions,
+  suggestSessionWorkspaces,
   tailPath,
   toolActivityDisplayName,
   toolDisplayName,
@@ -388,11 +405,14 @@ import {
   formatLiveElapsed,
 } from "./tool_status";
 import { MarkdownContent } from "./markdown_render";
+import { TurnDiagramsSummaryBox } from "./turn_diagrams";
 import { FileLinkProvider } from "./file_links";
 import { BrowserPerformanceTrace } from "./performance_trace";
 import { createFrameTask, FrameTask } from "./frame_task";
+import { useSessionTimelineBlocks } from "./session_navigation";
+import { TeamBranches } from "./team_branches";
 import { reconcileSessionTimelineCache } from "./session_timeline_cache";
-import { requestTimelineNavigationWork } from "./timeline_navigation_work";
+import { observeTimelineContent, requestTimelineNavigationWork } from "./timeline_navigation_work";
 import { selectedUserMessageText, useTimedClipboardCopy } from "./clipboard_copy";
 import { resultTailLines } from "./result_preview";
 import "./styles.css";
@@ -575,6 +595,7 @@ function makeMessage(
 ): ChatMessage {
   return {
     id: id ?? `${role}-${clientId()}`,
+    local_timestamp: true,
     role,
     text,
     created_at_ms: Date.now(),
@@ -633,6 +654,8 @@ const LEFT_SIDEBAR_MIN_WIDTH = 180;
 const LEFT_SIDEBAR_MAX_WIDTH = 380;
 const RIGHT_SIDEBAR_MIN_WIDTH = 180;
 const RIGHT_SIDEBAR_MAX_WIDTH = 480;
+// Team blocks in the recent view preview the newest members and fold the rest.
+const TIMELINE_TEAM_PREVIEW_MEMBERS = 3;
 
 type SidebarLayout = {
   leftWidth: number;
@@ -646,7 +669,7 @@ function clampSidebarWidth(value: number, minimum: number, maximum: number) {
 }
 
 function loadSidebarLayout(): SidebarLayout {
-  const fallback = {
+  const fallback: SidebarLayout = {
     leftWidth: 200,
     rightWidth: 200,
     leftCollapsed: false,
@@ -659,6 +682,8 @@ function loadSidebarLayout(): SidebarLayout {
       window.localStorage.getItem(SIDEBAR_LAYOUT_STORAGE_KEY) ?? "null",
     ) as Partial<SidebarLayout> | null;
     if (!stored) return fallback;
+    // `sessionView` from older storage is read and ignored: the sidebar has a
+    // single recent view now.
     return {
       leftWidth: clampSidebarWidth(
         Number(stored.leftWidth) || fallback.leftWidth,
@@ -699,9 +724,29 @@ function TimemApp() {
     groups: [],
   });
   const [sessionGroups, setSessionGroups] = useState<SessionGroup[]>([]);
-  const [collapsedSessionGroupIds, setCollapsedSessionGroupIds] = useState<
-    Set<string>
-  >(() => new Set());
+  // One open row disclosure; membership still comes only from the Host.
+  const [sessionMenu, setSessionMenu] = useState<{ id: string; page: "actions" | "teams" } | null>(null);
+  const [externalAccess, setExternalAccess] = useState<{ id: string; name: string } | null>(null);
+  // Teams preview their newest members and fold the rest; the ids here are
+  // fully expanded. Pure UI state, never persisted.
+  const [expandedTeamIds, setExpandedTeamIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  // Whole-team disclosure is independent of the member preview.
+  const [collapsedTeamIds, setCollapsedTeamIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  useEffect(() => {
+    setCollapsedTeamIds((current) => {
+      if (current.size === 0) return current;
+      const next = new Set(sessionGroups.filter(({ id }) => current.has(id)).map(({ id }) => id));
+      return next.size === current.size ? current : next;
+    });
+  }, [sessionGroups]);
+  // The team just created; the sidebar offers to create its first Agent.
+  const [firstAgentTeam, setFirstAgentTeam] = useState<SessionGroup | null>(
+    null,
+  );
   const [sessionGroupEditor, setSessionGroupEditor] = useState<{
     id?: string;
     name: string;
@@ -720,6 +765,18 @@ function TimemApp() {
     Record<string, string[]>
   >({});
   const [decisions, setDecisions] = useState<Decision[]>([]);
+  const [choices, setChoices] = useState<Choice[]>([]);
+  const [pendingChoiceIds, setPendingChoiceIds] = useState<Set<string>>(new Set());
+  const pendingChoiceIdsRef = useRef<Set<string>>(new Set());
+  const choicesByTurn = useMemo(() => {
+    const map = new Map<string, Choice[]>();
+    for (const choice of choices) {
+      const key = sessionTurnKey(choice.session_id, choice.turn_id);
+      const list = map.get(key);
+      if (list) list.push(choice); else map.set(key, [choice]);
+    }
+    return map;
+  }, [choices]);
   const [connected, setConnected] = useState(false);
   const [snapshotReady, setSnapshotReady] = useState(false);
   const [runtimeEverConnected, setRuntimeEverConnected] = useState(false);
@@ -847,11 +904,18 @@ function TimemApp() {
   const memorySettingsOpenRef = useRef(false);
   memorySettingsOpenRef.current =
     showAppearance && settingsSection === "memory";
+  const [skillBaseline, setSkillBaseline] = useState(0);
+  const systemPromptReply = useRef<((reply: PromptReply) => boolean) | null>(null);
+  const skillListener = useRef<SkillListener | null>(null);
+  const defaultSkillListener = useRef<SkillListener | null>(null);
   const [showMcp, setShowMcp] = useState(false);
   const [mcpPanelAnchorRight, setMcpPanelAnchorRight] = useState<number | null>(null);
+  // Name of a team the user just asked to create. When the Host confirms a
+  // team with that name, the UI offers to create its first Agent in it. Pure
+  // UI guidance: the dialog opens only after the Host's authoritative list.
+  const pendingFirstAgentTeamRef = useRef<string | null>(null);
   const [newSessionTarget, setNewSessionTarget] = useState<{
     groupId: string | null;
-    groupName: string;
   } | null>(null);
   const [deleteSessionCandidate, setDeleteSessionCandidate] =
     useState<Session | null>(null);
@@ -860,9 +924,6 @@ function TimemApp() {
   const [deleteMessageCandidate, setDeleteMessageCandidate] =
     useState<ChatMessageDeleteCandidate | null>(null);
   const [renamingSessionId, setRenamingSessionId] = useState("");
-  const [expandedSessionIds, setExpandedSessionIds] = useState<Set<string>>(
-    () => new Set(),
-  );
   const [unreadCompletedSessionIds, setUnreadCompletedSessionIds] = useState<
     Set<string>
   >(() => new Set());
@@ -913,6 +974,7 @@ function TimemApp() {
   const [revealedMcpSecrets, setRevealedMcpSecrets] = useState<
     Record<string, Record<string, string>>
   >({});
+  const [mcpGroupReport, setMcpGroupReport] = useState<{ sessionId: string; count: number } | null>(null);
   const [pendingHistorySessionIds, setPendingHistorySessionIds] = useState<
     Set<string>
   >(() => new Set());
@@ -961,6 +1023,17 @@ function TimemApp() {
   const sessionCreateTimerRef = useRef<number | undefined>(undefined);
   const pendingAttachmentRemoveIdsRef = useRef<Set<string>>(new Set());
   const pendingDecisionKeysRef = useRef<Set<string>>(new Set());
+  // A replied decision stays disabled until the Host removes it; drop the
+  // pending mark as soon as that decision is gone so nothing can stick.
+  useEffect(() => {
+    const live = new Set(decisions.map((decision) => decisionKey(decision)));
+    const stale = [...pendingDecisionKeys].filter((key) => !live.has(key));
+    if (stale.length === 0) return;
+    for (const key of stale) pendingDecisionKeysRef.current.delete(key);
+    setPendingDecisionKeys((current) =>
+      new Set([...current].filter((key) => live.has(key))),
+    );
+  }, [decisions, pendingDecisionKeys]);
   const pendingRenameSessionIdsRef = useRef<Set<string>>(new Set());
   const pendingDeleteSessionIdsRef = useRef<Set<string>>(new Set());
   const pendingDeleteMessageKeysRef = useRef<Set<string>>(new Set());
@@ -985,6 +1058,7 @@ function TimemApp() {
   const pendingToolgenRequestsRef = useRef<Set<string>>(new Set());
   const fileInput = useRef<HTMLInputElement | null>(null);
   const newSessionButtonRef = useRef<HTMLButtonElement | null>(null);
+  const sessionListRef = useRef<HTMLElement | null>(null);
   const appearancePanelRef = useRef<HTMLElement | null>(null);
   const mcpButtonRef = useRef<HTMLButtonElement | null>(null);
   const mcpPanelRef = useRef<HTMLElement | null>(null);
@@ -1083,6 +1157,7 @@ function TimemApp() {
   const closeMcpPanel = useCallback((restoreFocus = true) => {
     setShowMcp(false);
     setRevealedMcpSecrets({});
+    setMcpGroupReport(null);
     if (restoreFocus) mcpButtonRef.current?.focus({ preventScroll: true });
   }, []);
   // Open the MCP panel next to its trigger instead of at a fixed left inset.
@@ -1153,6 +1228,11 @@ function TimemApp() {
     if (restoreFocus)
       mobileSessionButtonRef.current?.focus({ preventScroll: true });
   }, []);
+  const openNewSessionDialog = (button: HTMLButtonElement, groupId: string | null) => {
+    newSessionButtonRef.current = button;
+    setNewSessionTarget({ groupId });
+    closeMobileSidebar(false);
+  };
   const closeNewSessionDialog = useCallback((restoreFocus = true) => {
     setNewSessionTarget(null);
     if (!restoreFocus) return;
@@ -1406,6 +1486,11 @@ function TimemApp() {
     },
     [snapshotReady],
   );
+
+  const sendSkillCommand = useCallback((command: SkillCommand, id: string) => {
+    if (!sendCommand(command, id)) return undefined;
+    return () => { sentCommandsRef.current.delete(id); };
+  }, [sendCommand]);
 
   const sendCommandRef = useRef(sendCommand);
   sendCommandRef.current = sendCommand;
@@ -1950,6 +2035,7 @@ function TimemApp() {
   );
 
   const clearAllPendingCommands = useCallback(() => {
+    setSkillBaseline(value => value + 1);
     interruptEndpointShare();
     creatingSessionRef.current = false;
     cancellingSessionIds.current.clear();
@@ -1960,6 +2046,9 @@ function TimemApp() {
     cancellingSessionTimeouts.current.clear();
     pendingAttachmentRemoveIdsRef.current.clear();
     pendingDecisionKeysRef.current.clear();
+    // A reconnect re-syncs every choice from the hello snapshot; stale local marks must go.
+    pendingChoiceIdsRef.current.clear();
+    setPendingChoiceIds(new Set());
     pendingRenameSessionIdsRef.current.clear();
     pendingDeleteSessionIdsRef.current.clear();
     pendingDeleteMessageKeysRef.current.clear();
@@ -1990,6 +2079,7 @@ function TimemApp() {
     setDeleteEndpointCandidates([]);
     setRevealedSessionApiKeys({});
     setRevealedMcpSecrets({});
+    setMcpGroupReport(null);
     setPendingHistorySessionIds(new Set());
     setPendingUploadSessionIds(new Set());
     setPendingUploadFiles({});
@@ -2067,7 +2157,20 @@ function TimemApp() {
     });
   }, [activeSessionId]);
 
+  const moveSessionToTeam = useCallback(
+    (sessionId: string, groupId: string | null) => {
+      setSessionMenu(null);
+      sendCommand({
+        type: "session_group_move",
+        session_id: sessionId,
+        group_id: groupId,
+      });
+    },
+    [sendCommand],
+  );
+
   const beginRename = useCallback((session: Session) => {
+    setSessionMenu(null);
     setRenamingSessionId(session.session_id);
     setRenameDraft(session.display_name);
   }, []);
@@ -2101,8 +2204,8 @@ function TimemApp() {
           setRenamingSessionId("");
           setRenameDraft("");
           reportUiError(
-            "Rename session failed",
-            "Reconnect to Timem Web before renaming this session.",
+            "Rename Agent failed",
+            "Reconnect to Timem Web before renaming this Agent.",
             sessionId,
           );
           return;
@@ -2140,7 +2243,6 @@ function TimemApp() {
     setServer(snapshot.server);
     applyBetaDebugDefault(snapshot.server.debug_mode);
     performanceTraceRef.current.setEnabled(snapshot.server.performance_trace);
-    if (!snapshot.server.debug_mode) setExpandedSessionIds(new Set());
     const authoritativeRoleLibrary = snapshot.role_library ?? {
       roles: snapshot.sessions[0]?.roles ?? [],
       groups: [],
@@ -2277,6 +2379,16 @@ function TimemApp() {
         eventCursorRef.current = event.event_seq;
         return;
       }
+      if (event.type === "default_skill_result" || event.type === "default_skills_changed") {
+        // Older hosts omitted the scope because some sessions followed every edit.
+        if (event.type === "default_skill_result" || (event.template_changed ?? event.sessions_changed !== true)) defaultSkillListener.current?.(event);
+        if (event.type === "default_skills_changed" && event.sessions_changed !== false) skillListener.current?.(event);
+        return;
+      }
+      if (event.type === "skill_result" || event.type === "skills_changed") {
+        skillListener.current?.(event);
+        return;
+      }
       if (event.type === "model_endpoint_share_exported" || event.type === "model_endpoint_share_imported") {
         finishEndpointShare(
           event.request_id,
@@ -2284,14 +2396,51 @@ function TimemApp() {
         );
         return;
       }
+      if (event.type === "session_system_prompt_result") {
+        if (!fromSemantic) {
+          sentCommandsRef.current.delete(event.request_id);
+          systemPromptReply.current?.(event);
+        }
+        return;
+      }
       if (event.type === "command_ack") {
-        if (event.status === "accepted") return;
+        if (event.status === "accepted") {
+          const pending = sentCommandsRef.current.get(event.command_id);
+          if (pending?.type === "default_skills" && pending.action.op === "apply_all") {
+            defaultSkillListener.current?.(event);
+          }
+          return;
+        }
+        if (event.status === "rejected" && systemPromptReply.current?.({
+          request_id: event.command_id, error: event.error ?? "session_system_prompt_failed",
+        })) {
+          sentCommandsRef.current.delete(event.command_id);
+          return;
+        }
         if (event.status === "rejected" && finishEndpointShare(
           event.command_id,
           { error: event.error ?? "model_endpoint_share_failed" },
         )) return;
         const completed = sentCommandsRef.current.get(event.command_id);
         sentCommandsRef.current.delete(event.command_id);
+        // Release only the matching command's click guard. ACKs never supply
+        // a selection, share count or server configuration.
+        if (completed?.type === "choice_confirm" && event.status === "rejected") {
+          removePendingKey(pendingChoiceIdsRef, setPendingChoiceIds, completed.choice_id);
+        }
+        if (completed?.type === "mcp_server_default_toggle") {
+          removePendingKey(pendingMcpKeysRef, setPendingMcpKeys, `mcp-default:${completed.server_id}`);
+        } else if (completed?.type === "mcp_session_share_group") {
+          removePendingKey(pendingMcpKeysRef, setPendingMcpKeys, "share-group");
+        }
+        if (completed?.type === "default_skills") {
+          if (event.status === "rejected") defaultSkillListener.current?.(event);
+          return;
+        }
+        if (completed?.type === "skills") {
+          if (event.status === "rejected") skillListener.current?.(event);
+          return;
+        }
         if (
           event.status === "committed" &&
           completed?.type === "model_endpoint_delete_many" &&
@@ -2464,7 +2613,7 @@ function TimemApp() {
             reportUiError(
               "API key update rejected",
               event.error ||
-                "The runtime rejected this Session credential. Check the value and try again.",
+                "The runtime rejected this Agent credential. Check the value and try again.",
               sessionId,
             );
           } else if (isModelSubmissionCommand(completed)) {
@@ -2580,6 +2729,7 @@ function TimemApp() {
         // Browser commands are never restored or replayed across connections.
         clearAllPendingCommands();
         setDecisions(decisionsFromSessions(event.snapshot.sessions));
+        setChoices(boundChoices(event.snapshot.choices ?? []));
         applySnapshot(event.snapshot);
         setFavorites([]);
         setChatSearchResults([]);
@@ -2615,6 +2765,20 @@ function TimemApp() {
           event.session.tools.length,
         );
         if (userInitiated) {
+          // A Session created from a team heading lands in that team; show
+          // the whole team so the new row is never hidden behind "more".
+          if (event.session.group_id) {
+            const createdGroupId = event.session.group_id;
+            setCollapsedTeamIds((current) => {
+              if (!current.has(createdGroupId)) return current;
+              const next = new Set(current);
+              next.delete(createdGroupId);
+              return next;
+            });
+            setExpandedTeamIds((current) =>
+              current.has(createdGroupId) ? current : new Set(current).add(createdGroupId),
+            );
+          }
           setActiveSessionId(event.session.session_id);
         }
         // Progressive background restore publishes sessions before the final
@@ -2633,6 +2797,14 @@ function TimemApp() {
       }
       if (event.type === "session_restart_cwd_resolved") {
         setSessions((current) => upsertSession(current, event.session));
+        return;
+      }
+      if (event.type === "session_external_input_changed") {
+        setSessions((current) => current.map((session) =>
+          session.session_id === event.session_id
+            ? { ...session, accepts_external_input: event.accepts_external_input }
+            : session,
+        ));
         return;
       }
       if (event.type === "session_renamed") {
@@ -2668,7 +2840,21 @@ function TimemApp() {
         setSessions((current) =>
           current.map((session) =>
             session.session_id === event.session_id
-              ? { ...session, telemetry_reset_at_ms: event.reset_at_ms }
+              ? {
+                  ...session,
+                  telemetry_reset_at_ms: event.reset_at_ms,
+                  model_telemetry: undefined,
+                }
+              : session,
+          ),
+        );
+        return;
+      }
+      if (event.type === "session_model_telemetry_updated") {
+        setSessions((current) =>
+          current.map((session) =>
+            session.session_id === event.session_id
+              ? { ...session, model_telemetry: event.telemetry }
               : session,
           ),
         );
@@ -2732,6 +2918,7 @@ function TimemApp() {
         return;
       }
       if (event.type === "session_deleted") {
+        setChoices((current) => current.filter((choice) => choice.session_id !== event.session_id));
         removePendingKey(
           pendingDeleteSessionIdsRef,
           setPendingDeleteSessionIds,
@@ -2741,11 +2928,6 @@ function TimemApp() {
           current?.session_id === event.session_id ? null : current,
         );
         toolCountBySessionRef.current.delete(event.session_id);
-        setExpandedSessionIds((current) => {
-          const next = new Set(current);
-          next.delete(event.session_id);
-          return next;
-        });
         setDecisions((current) =>
           current.filter(
             (decision) => decision.event.session_id !== event.session_id,
@@ -2766,6 +2948,26 @@ function TimemApp() {
         setSessionGroups(event.groups);
         setSessionGroupEditor(null);
         setSessionGroupDeleteConfirmId("");
+        const pendingTeamName = pendingFirstAgentTeamRef.current;
+        if (pendingTeamName) {
+          pendingFirstAgentTeamRef.current = null;
+          const created = event.groups.find(
+            (group) => group.name === pendingTeamName,
+          );
+          if (created) {
+            setFirstAgentTeam(created);
+            setExpandedTeamIds((current) =>
+              current.has(created.id) ? current : new Set(current).add(created.id),
+            );
+          }
+        }
+        // A pending first-Agent offer outlives its team only until the Host
+        // lists teams again without it (deleted elsewhere / another client).
+        setFirstAgentTeam((current) =>
+          current && !event.groups.some((group) => group.id === current.id)
+            ? null
+            : current,
+        );
         return;
       }
       if (event.type === "session_order_updated") {
@@ -2969,7 +3171,7 @@ function TimemApp() {
           id: clientId(),
           sessionId: event.session_id,
           tone: "notice",
-          title: "Session setting updated",
+          title: "Agent setting updated",
           detail: `${runtimeOptionLabel(event.key)}: ${event.value}`,
           createdAt: Date.now(),
         };
@@ -3040,6 +3242,15 @@ function TimemApp() {
               : session,
           ),
         );
+        return;
+      }
+      if (event.type === "choice_updated") {
+        // The Host owns the lifecycle; a terminal projection also releases the pending mark.
+        setChoices((current) => boundChoices([...current.filter((item) => item.id !== event.choice.id), event.choice]));
+        if (event.choice.state !== "pending") {
+          pendingChoiceIdsRef.current.delete(event.choice.id);
+          setPendingChoiceIds((current) => { const next = new Set(current); next.delete(event.choice.id); return next; });
+        }
         return;
       }
       if (event.type === "turn_updated") {
@@ -3126,9 +3337,27 @@ function TimemApp() {
         pushActivity(activity);
         return;
       }
+      if (event.type === "mcp_defaults_changed") {
+        // Only the definition list carries the flags. Each following Session's own
+        // selection arrives separately as its mcp_updated event.
+        setServer((current) =>
+          current ? { ...current, mcp_servers: event.servers } : current,
+        );
+        return;
+      }
+      if (event.type === "mcp_group_share_result") {
+        const request = sentCommandsRef.current.get(event.request_id);
+        if (request?.type === "mcp_session_share_group" && request.session_id === event.session_id) {
+          setMcpGroupReport({ sessionId: event.session_id, count: event.added });
+        }
+        return;
+      }
       if (event.type === "mcp_updated") {
-        pendingMcpKeysRef.current.clear();
-        setPendingMcpKeys(new Set());
+        // Peer updates may precede the private share receipt or a defaults update.
+        for (const key of pendingMcpKeysRef.current) {
+          if (key !== "share-group" && !key.startsWith("mcp-default:")) pendingMcpKeysRef.current.delete(key);
+        }
+        setPendingMcpKeys(new Set(pendingMcpKeysRef.current));
         setRevealedMcpSecrets({});
         setServer((current) =>
           current ? { ...current, mcp_servers: event.servers } : current,
@@ -3137,7 +3366,11 @@ function TimemApp() {
           setSessions((current) =>
             current.map((session) =>
               session.session_id === event.session_id
-                ? { ...session, mcp_server_ids: event.enabled_server_ids }
+                ? {
+                    ...session,
+                    mcp_server_ids: event.enabled_server_ids,
+                    mcp_selection_customized: event.mcp_selection_customized ?? session.mcp_selection_customized,
+                  }
                 : session,
             ),
           );
@@ -3297,7 +3530,7 @@ function TimemApp() {
           turnHistoryPagesRef.current.delete(key);
           if (restored) setSessions((current) => current.map((session) => session.session_id !== event.session_id ? session : {
             ...session, turns: session.turns.map((turn) => turn.turn_id === event.turn_id && turn.state !== "working"
-              ? { ...turn, events: restored.events.length > MAX_CLIENT_TURN_EVENTS ? restored.events.slice(-MAX_CLIENT_TURN_EVENTS) : restored.events, events_slimmed: false, user_entries: turn.user_entries.map((entry) => ({ ...entry, timeline_seq: undefined })) } : turn),
+              ? { ...turn, events: boundedTurnEvents(restored.events), events_slimmed: false, user_entries: turn.user_entries.map((entry) => ({ ...entry, timeline_seq: undefined })) } : turn),
           }));
           else {
             // No stored records survived retention rotation for this turn; it
@@ -3424,6 +3657,7 @@ function TimemApp() {
           source: "worker_activity",
           payload: event.event,
           created_at_ms: event.created_at_ms ?? Date.now(),
+          local_timestamp: event.created_at_ms == null ? true : undefined,
           timeline_seq: event.timeline_seq ?? undefined,
         };
         const workerState =
@@ -3467,6 +3701,18 @@ function TimemApp() {
           event.session_id,
         );
         setPendingToolgenRequests(new Set(pendingToolgenRequestsRef.current));
+        // Decisions only live while their turn is working (the same rule
+        // decisionsFromSessions applies to snapshots); drop them when the turn
+        // ends so a replied card cannot linger in a perpetual pending state.
+        setDecisions((current) =>
+          current.filter(
+            (decision) =>
+              decision.event.session_id !== event.session_id ||
+              (event.turn_id != null &&
+                decision.turnId !== undefined &&
+                decision.turnId !== event.turn_id),
+          ),
+        );
         cancellingSessionIds.current.delete(event.session_id);
         setStopClickLockedSessionIds((current) => {
           const next = new Set(current);
@@ -3494,6 +3740,7 @@ function TimemApp() {
                   event.turn_id,
                   event.outcome.completion ?? {},
                   event.outcome.text,
+                  event.outcome,
                 )
               : session,
           ),
@@ -3514,6 +3761,7 @@ function TimemApp() {
             source: "core_topic",
             payload: topic as unknown as Record<string, unknown>,
             created_at_ms: event.created_at_ms ?? Date.now(),
+            local_timestamp: event.created_at_ms == null ? true : undefined,
             timeline_seq: event.timeline_seq ?? undefined,
           }),
           topic,
@@ -3525,6 +3773,29 @@ function TimemApp() {
         next[sessionIndex] = nextSession;
         return next;
       });
+      if (topic.topic.name === SVG_RESULT) setDecisions(current => resolveDiagramReview(current, topic));
+      if (topic.topic.name === ENDPOINT_DECISION_RESOLVED) setDecisions(current => resolveEndpointDecision(current, topic));
+      // Automatic render probe for a preview Core accepted statically: paint the
+      // exact source offscreen and answer once. No dialog, no user decision.
+      const probe = renderProbe(topic, event.turn_id);
+      if (probe) {
+        const key = decisionKey({ event: topic, turnId: probe.turnId ?? undefined, title: "", detail: "" });
+        if (!pendingDecisionKeysRef.current.has(key)) {
+          pendingDecisionKeysRef.current.add(key);
+          probeDiagram(probe.drawing).then(ok => {
+            pendingDecisionKeysRef.current.delete(key);
+            sendCommandRef.current({
+              type: "topic_reply",
+              session_id: probe.sessionId,
+              worker_id: probe.workerId ?? undefined,
+              topic_name: SVG_REVIEW,
+              request_id: probe.requestId,
+              decision: ok ? "accept" : "decline",
+              payload: { result: ok ? "confirmed" : "render_failed" },
+            });
+          });
+        }
+      }
       const pendingDecision = requestDecision(topic, event.turn_id);
       if (pendingDecision)
         setDecisions((current) => enqueueDecision(current, pendingDecision));
@@ -4125,7 +4396,7 @@ function TimemApp() {
     : "Connection lost";
   const runtimeDisconnectedDetail = runtimeUnavailable
     ? "Restart timem and reopen the authenticated URL to continue."
-    : "Reconnecting to Timem runtime… sending and session changes are paused until it reconnects.";
+    : "Reconnecting to Timem runtime… sending and Agent changes are paused until it reconnects.";
   const showRuntimeUnavailableDialog =
     runtimeUnavailable && !runtimeUnavailableDialogDismissed;
   useEffect(() => {
@@ -4221,7 +4492,15 @@ function TimemApp() {
     activeSession?.runtime_profile?.active_model_endpoint_id ??
     activeSession?.runtime_profile?.model_endpoint_id ??
     null;
+  // Only a live request on this route and manual selection may override
+  // the header. The endpoint list always shows the saved preference.
+  const projection = activeSession?.turn_projection?.projection;
+  const liveReasoning = projection?.state === "active" ? projection.reasoning : undefined;
   const headerReasoningValue =
+    (liveReasoning && liveReasoning.endpoint_id === headerActiveEndpointId &&
+    liveReasoning.selection_revision === activeSession?.runtime_profile?.reasoning_selection_revision
+      ? liveReasoning.effort
+      : undefined) ??
     (headerActiveEndpointId
       ? activeSession?.runtime_profile?.endpoint_reasoning_efforts?.[
           headerActiveEndpointId
@@ -4232,10 +4511,31 @@ function TimemApp() {
   const headerDefaultEffort =
     endpointCatalogModel(headerModelEndpoint, server?.model_catalog ?? [])
       ?.default_effort ?? "";
-  const headerContextUsage = activeSession
-    ? sessionContextUsage(activeSession)
-    : undefined;
-  const headerContextUsed = headerContextUsage?.prompt_tokens ?? 0;
+  // The model may boost/decrease the level for one request (reason_effort).
+  // The chip shows that live level; while it differs from the user's saved
+  // selection the chip is tinted, and it returns to normal on the next request
+  // that uses the saved level again. Only the Host projection decides this.
+  const headerSavedReasoningValue =
+    (headerActiveEndpointId
+      ? activeSession?.runtime_profile?.endpoint_reasoning_efforts?.[
+          headerActiveEndpointId
+        ]
+      : undefined) ??
+    activeSession?.runtime_profile?.reasoning_effort ??
+    "";
+  const headerReasoningTransient =
+    !!liveReasoning &&
+    liveReasoning.effort !== headerSavedReasoningValue &&
+    headerReasoningValue === liveReasoning.effort;
+  // Per-endpoint switch; absent means on (default). Read from the Host's
+  // runtime profile only (never a local shadow).
+  const headerReasoningAutoAdjust =
+    activeSession?.runtime_profile?.endpoint_reasoning_auto_adjust?.[
+      headerActiveEndpointId ?? ""
+    ] !== false;
+  const headerContextReading = activeSession ? sessionContextReading(activeSession) : undefined;
+  const headerContextUsed = headerContextReading?.usage.prompt_tokens ?? 0;
+  const headerContextComposition = headerContextReading?.composition;
   const headerContextLimit = activeSession?.max_llm_input_tokens || undefined;
   const headerContextBound =
     !!headerModelEndpoint &&
@@ -4294,7 +4594,10 @@ function TimemApp() {
   const clearContextLabel = t("context.clearTitle");
   const sessionBusy =
     activeSession?.state === "working" || !!activeSession?.pending_turn_id;
-  const mcpLabel = `Manage MCP servers · ${connectedMcpCount} connected${failedMcpCount ? ` · ${failedMcpCount} failed` : ""}`;
+  const mcpLabel = t(failedMcpCount ? "mcp.manageFailed" : "mcp.manage", {
+    connected: connectedMcpCount,
+    failed: failedMcpCount,
+  });
   const selectedRoleIdsForSession = activeSession
     ? (selectedRoleIds[activeSession.session_id] ?? [])
     : [];
@@ -4311,15 +4614,30 @@ function TimemApp() {
       hasPendingToolgenForSession(pendingToolgenRequests, activeSessionKey),
     [activeSessionKey, pendingToolgenRequests],
   );
+  const replyToChoice = useCallback(
+    (choice: Choice, reply: ChoiceReply) => {
+      if (runtimeLocked || pendingChoiceIdsRef.current.has(choice.id)) return;
+      pendingChoiceIdsRef.current.add(choice.id);
+      setPendingChoiceIds((current) => new Set(current).add(choice.id));
+      const sent = sendCommand({ type: "choice_confirm", session_id: choice.session_id, choice_id: choice.id, ...reply });
+      if (!sent) {
+        pendingChoiceIdsRef.current.delete(choice.id);
+        setPendingChoiceIds((current) => { const next = new Set(current); next.delete(choice.id); return next; });
+      }
+    },
+    [runtimeLocked, sendCommand],
+  );
   const replyToDecision = useCallback(
     (
       decision: Decision,
       decisionValue: "accept" | "decline" | "always_allow",
+      review?: DiagramReply,
     ) => {
       if (runtimeLocked) return;
       const key = decisionKey(decision);
       if (pendingDecisionKeysRef.current.has(key)) return;
       pendingDecisionKeysRef.current.add(key);
+      setPendingDecisionKeys((current) => new Set(current).add(key));
       const event = decision.event;
       const sent = sendCommand({
         type: "topic_reply",
@@ -4331,10 +4649,15 @@ function TimemApp() {
             ? event.payload.request_id
             : undefined,
         decision: decisionValue,
-        payload: { summary: decision.detail },
+        payload: event.topic.name === ENDPOINT_DECISION_REQUEST ? {} : review ?? { summary: decision.detail },
       });
-      queueMicrotask(() => pendingDecisionKeysRef.current.delete(key));
       if (!sent) {
+        pendingDecisionKeysRef.current.delete(key);
+        setPendingDecisionKeys((current) => {
+          const next = new Set(current);
+          next.delete(key);
+          return next;
+        });
         reportUiError(
           "Decision reply failed",
           "Reconnect to Timem Web before replying to this runtime request.",
@@ -4391,37 +4714,545 @@ function TimemApp() {
   const mailboxLabel = showMailbox
     ? t("mailbox.ariaLabel")
     : `${t("mailbox.ariaLabel")} · ${mailboxCountLabel}`;
-  const mobileSessionsLabel = showMobileSessions
-    ? "Close session navigation"
-    : "Open session navigation";
-  const knownSessionGroupIds = new Set(sessionGroups.map((group) => group.id));
-  const sessionBucketId = (session: Session) =>
-    session.group_id && knownSessionGroupIds.has(session.group_id)
-      ? session.group_id
-      : "__ungrouped";
-  const ungroupedSessions = sessions.filter(
-    (session) => sessionBucketId(session) === "__ungrouped",
+  const mobileSessionsLabel = t(showMobileSessions ? "sessions.closeNavigation" : "sessions.openNavigation");
+  const sessionGroupNames = useMemo(
+    () => new Map(sessionGroups.map(({ id, name }) => [id, name])),
+    [sessionGroups],
   );
-  const orderedSessions = (items: Session[]) =>
-    [...items].sort(
-      (left, right) =>
-        left.ordinal - right.ordinal ||
-        left.session_id.localeCompare(right.session_id),
+  // The recent view lists teams as one block (placed at the most active
+  // member) and every other Session on its own; the block header carries the
+  // team actions that the former grouped view owned. Rows share one renderer.
+  const timelineBlocks = useSessionTimelineBlocks(
+    snapshotReady ? server?.mem.space_dir ?? "" : null,
+    sessions,
+    sessionGroups,
+  );
+  const renderSessionRows = (rows: Session[]) =>
+    rows.map((session) => {
+                                      // Rows may sit in a team block or on their
+                                      // own; the hover title still names the team.
+                                      const groupName = session.group_id
+                                        ? sessionGroupNames.get(session.group_id)
+                                        : undefined;
+                                      const groupHint = groupName === undefined ? t("sessions.unsorted")
+                                        : t("sessions.timelineGroup", { name: groupName });
+                                      // Keep the ID available even when the name is truncated.
+                                      const idHint = t("sessions.timelineId", { id: session.session_id });
+                                      const renamingSession =
+                                        pendingRenameSessionIds.has(
+                                          session.session_id,
+                                        );
+                                      const deletingSession =
+                                        pendingDeleteSessionIds.has(
+                                          session.session_id,
+                                        );
+                                      const visuallyWorking =
+                                        sessionVisuallyWorking(session);
+                                      const externalHint = session.accepts_external_input === true
+                                        ? t("externalAccess.inputHint") : undefined;
+                                      const statusIcon = visuallyWorking ? (
+                                        <span
+                                          className="session-working-icon"
+                                          role="img"
+                                          title={t("sessions.workingBadge")}
+                                          aria-label={t("sessions.workingBadge")}
+                                        />
+                                      ) : session.state === "interrupted" ? (
+                                        <span
+                                          className="session-interrupted-icon"
+                                          role="img"
+                                          title={t("sessions.restartInterruptedBadge")}
+                                          aria-label={t("sessions.restartInterruptedBadge")}
+                                        >
+                                          <CircleStop size={15} aria-hidden="true" />
+                                        </span>
+                                      ) : unreadCompletedSessionIds.has(session.session_id) ? (
+                                        <span
+                                          className="session-unread-dot"
+                                          title={t("sessions.completedBadge")}
+                                          aria-label={t("sessions.completedBadge")}
+                                        />
+                                      ) : null;
+                                      const renameLabel = t("sessions.rename", { name: session.display_name });
+                                      // The Host keeps `active_model_endpoint_id`
+                                      // on the failover target after the turn
+                                      // settles (until the user re-applies an
+                                      // endpoint), so the list must show it in
+                                      // every state — the header selector made
+                                      // the same mistake once.
+                                      const sessionActiveEndpointId =
+                                        session.runtime_profile?.active_model_endpoint_id ??
+                                        session.runtime_profile?.model_endpoint_id;
+                                      const sessionEndpointName = sessionActiveEndpointId
+                                        ? (server?.model_endpoints ?? []).find(
+                                            (endpoint) => endpoint.id === sessionActiveEndpointId,
+                                          )?.name ?? t("modelService.endpointDeleted")
+                                        : endpointLabelForProfile(
+                                            server?.model_endpoints ?? [],
+                                            session.runtime_profile,
+                                          );
+                                      return (
+                                        <Fragment key={session.session_id}>
+                                          <SortableSessionRow
+                                            id={`session:${session.session_id}`}
+                                            data-session-id={session.session_id}
+                                            disabled={
+                                              runtimeLocked ||
+                                              sessionDeleteMode ||
+                                              renamingSessionId ===
+                                                session.session_id ||
+                                              renamingSession
+                                            }
+                                            className={`session-row ${externalHint ? "accepts-external-input" : ""} ${session.session_id === activeSession?.session_id ? "active" : ""} ${visuallyWorking ? "working" : ""} ${unreadCompletedSessionIds.has(session.session_id) ? "has-unread-completion" : ""} ${renamingSession ? "renaming-session" : ""} ${renamingSessionId === session.session_id || runtimeLocked ? "controls-suppressed" : ""} ${sessionDeleteMode ? "delete-selecting" : ""} ${selectedDeleteSessionId === session.session_id ? "delete-selected" : ""} ${sessionMenu?.id === session.session_id ? "menu-open" : ""}`}
+                                            aria-busy={
+                                              renamingSession ||
+                                              deletingSession ||
+                                              undefined
+                                            }
+                                          >
+                                            {renamingSessionId ===
+                                            session.session_id ? (
+                                              <input
+                                                className="session-rename-input"
+                                                autoFocus
+                                                value={renameDraft}
+                                                aria-label={renameLabel}
+                                                disabled={runtimeLocked}
+                                                onChange={(event) =>
+                                                  setRenameDraft(
+                                                    event.target.value,
+                                                  )
+                                                }
+                                                onBlur={(event) => {
+                                                  if (
+                                                    event.currentTarget.dataset
+                                                      .cancelled === "true"
+                                                  )
+                                                    return;
+                                                  finishRename(
+                                                    session.session_id,
+                                                  );
+                                                }}
+                                                onKeyDown={(event) => {
+                                                  if (
+                                                    event.key === "Enter" &&
+                                                    !event.nativeEvent
+                                                      .isComposing
+                                                  ) {
+                                                    event.preventDefault();
+                                                    finishRename(
+                                                      session.session_id,
+                                                    );
+                                                  }
+                                                  if (event.key === "Escape") {
+                                                    event.preventDefault();
+                                                    event.currentTarget.dataset.cancelled =
+                                                      "true";
+                                                    setRenamingSessionId("");
+                                                    setRenameDraft("");
+                                                  }
+                                                }}
+                                              />
+                                            ) : (
+                                              <button
+                                                type="button"
+                                                className={`session ${session.session_id === activeSession?.session_id ? "active" : ""}`}
+                                                title={
+                                                  runtimeLocked
+                                                    ? t("sessions.locked")
+                                                    : [
+                                                        session.display_name,
+                                                        externalHint,
+                                                        groupHint,
+                                                        idHint,
+                                                        groupName !== undefined && sessionEndpointName
+                                                          ? `${t("newSession.endpoint")}: ${sessionEndpointName}`
+                                                          : null,
+                                                      ].filter(Boolean).join("\n")
+                                                }
+                                                aria-description={externalHint ? `${groupHint}. ${externalHint}` : groupHint}
+                                                aria-label={
+                                                  runtimeLocked
+                                                    ? t("sessions.lockedFor", { name: session.display_name })
+                                                    : renamingSession
+                                                      ? t("sessions.savingNameFor", { name: session.display_name })
+                                                      : undefined
+                                                }
+                                                aria-current={
+                                                  session.session_id ===
+                                                  activeSession?.session_id
+                                                    ? "page"
+                                                    : undefined
+                                                }
+                                                disabled={runtimeLocked}
+                                                onClick={() => {
+                                                  if (sessionDeleteMode) {
+                                                    setSelectedDeleteSessionId(
+                                                      (current) =>
+                                                        current ===
+                                                        session.session_id
+                                                          ? ""
+                                                          : session.session_id,
+                                                    );
+                                                    return;
+                                                  }
+                                                  performanceTraceRef.current.beginSessionSelection(
+                                                    session.session_id,
+                                                  );
+                                                  if (
+                                                    session.session_id ===
+                                                    activeSessionIdRef.current
+                                                  )
+                                                    performanceTraceRef.current.observeSessionPainted(
+                                                      session.session_id,
+                                                    );
+                                                  setActiveSessionId(
+                                                    session.session_id,
+                                                  );
+                                                  closeMobileSidebar();
+                                                }}
+                                              >
+                                                {externalHint ? (
+                                                  <span className="session-member-icon session-external-icon" title={externalHint}>
+                                                    <GlobeCheck size={16} aria-hidden="true" />
+                                                  </span>
+                                                ) : (
+                                                  // Standalone Agents share the team row's robot mark so every
+                                                  // Agent in the list carries the same identity icon.
+                                                  <span className="session-member-icon">
+                                                    {statusIcon ?? <Bot size={14} aria-hidden="true" />}
+                                                  </span>
+                                                )}
+                                                {/* External access outranks every other row mark. */}
+                                                <span className="session-identity">
+                                                  <span
+                                                    className="session-name"
+                                                    // No title here: the row button carries the
+                                                    // full hint (name, team, ID) and the global
+                                                    // tooltip fallback reads the nearest titled
+                                                    // ancestor, so a shorter title would hide
+                                                    // the team line.
+                                                    title={undefined}
+                                                    onDoubleClick={() => {
+                                                      if (
+                                                        !runtimeLocked &&
+                                                        !sessionDeleteMode &&
+                                                        renamingSessionId !==
+                                                          session.session_id
+                                                      )
+                                                        beginRename(session);
+                                                    }}
+                                                  >
+                                                    {session.display_name}
+                                                  </span>
+                                                </span>
+                                                <span
+                                                  className={`session-endpoint-reveal ${renamingSession ? "pending" : ""}`}
+                                                  title={
+                                                    renamingSession
+                                                      ? t("sessions.savingName")
+                                                      : sessionEndpointName
+                                                  }
+                                                >
+                                                  {renamingSession ? (
+                                                    <span className="session-pending">
+                                                      {t("sessions.savingName")}
+                                                    </span>
+                                                  ) : (
+                                                    <span>
+                                                      {sessionEndpointName}
+                                                    </span>
+                                                  )}
+                                                </span>
+                                                <span className="sr-only">
+                                                  {t("sessions.state", { state: sessionStateLabel(session.state) })}
+                                                </span>
+                                              </button>
+                                            )}
+                                            {!sessionDeleteMode &&
+                                              renamingSessionId !==
+                                                session.session_id && (
+                                                <div
+                                                  className="session-action-control"
+                                                  onPointerDown={(event) => event.stopPropagation()}
+                                                  onBlur={(event) => {
+                                                    if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+                                                      setSessionMenu(null);
+                                                    }
+                                                  }}
+                                                  onKeyDown={(event) => {
+                                                    if (event.key === "Escape" && sessionMenu?.id === session.session_id) {
+                                                      event.preventDefault();
+                                                      event.stopPropagation();
+                                                      event.currentTarget.querySelector<HTMLButtonElement>(".session-more-button")?.focus();
+                                                      setSessionMenu(null);
+                                                    } else if (event.key === " " || event.key === "Enter") {
+                                                      event.stopPropagation();
+                                                    }
+                                                  }}
+                                                >
+                                                  <SessionIdCopyButton id={session.session_id} disabled={runtimeLocked || renamingSession} />
+                                                  <button
+                                                    type="button"
+                                                    className="session-action-button session-more-button"
+                                                    title={t("common.moreActions")}
+                                                    aria-label={t("common.moreActions")}
+                                                    aria-expanded={sessionMenu?.id === session.session_id}
+                                                    disabled={runtimeLocked || renamingSession}
+                                                    onClick={() => setSessionMenu((current) =>
+                                                      current?.id === session.session_id ? null : { id: session.session_id, page: "actions" },
+                                                    )}
+                                                  >
+                                                    <Ellipsis size={14} aria-hidden="true" />
+                                                  </button>
+                                                  {sessionMenu?.id === session.session_id && !runtimeLocked && !renamingSession && (
+                                                    sessionMenu.page === "actions" ? (
+                                                      <div className="session-team-menu session-actions-menu" role="group" aria-label={t("common.moreActions")}>
+                                                        <button type="button" className="session-team-option session-move-action" onClick={() => setSessionMenu({ id: session.session_id, page: "teams" })}>
+                                                          <Users size={12} aria-hidden="true" />
+                                                          {t("sessions.moveToTeam")}
+                                                          <ChevronRight size={12} aria-hidden="true" />
+                                                        </button>
+                                                        <button type="button" className="session-team-option session-rename-action" onClick={() => beginRename(session)}>
+                                                          <Pencil size={12} aria-hidden="true" />
+                                                          {t("sessions.renameAction")}
+                                                        </button>
+                                                        {server?.supports_external_access && (
+                                                          <button type="button" className="session-team-option session-external-access-action" onClick={() => {
+                                                            setSessionMenu(null);
+                                                            setExternalAccess({ id: session.session_id, name: session.display_name });
+                                                          }}>
+                                                            <MessageSquareText size={12} aria-hidden="true" />
+                                                            {t("externalAccess.menu")}
+                                                          </button>
+                                                        )}
+                                                      </div>
+                                                    ) : (
+                                                      <div className="session-team-menu" role="group" aria-label={t("sessions.moveToTeamMenu")}>
+                                                        <button type="button" className="session-team-option session-team-back" autoFocus onClick={(event) => {
+                                                          event.currentTarget.closest(".session-action-control")?.querySelector<HTMLButtonElement>(".session-more-button")?.focus();
+                                                          setSessionMenu({ id: session.session_id, page: "actions" });
+                                                        }}>
+                                                          <ChevronLeft size={12} aria-hidden="true" />
+                                                          {t("sessions.moveToTeamMenu")}
+                                                        </button>
+                                                        {sessionGroups.length === 0 && (
+                                                          <div className="session-team-menu-empty">{t("sessions.noTeams")}</div>
+                                                        )}
+                                                        {sessionGroups.map((group) => (
+                                                          <button
+                                                            key={group.id}
+                                                            type="button"
+                                                            aria-pressed={session.group_id === group.id}
+                                                            className={`session-team-option${session.group_id === group.id ? " current" : ""}`}
+                                                            disabled={session.group_id === group.id}
+                                                            onClick={() => moveSessionToTeam(session.session_id, group.id)}
+                                                          >
+                                                            {session.group_id === group.id
+                                                              ? t("sessions.currentTeam", { name: group.name })
+                                                              : group.name}
+                                                          </button>
+                                                        ))}
+                                                        {sessionGroups.length > 0 && <div className="session-team-menu-separator" role="separator" />}
+                                                        <button
+                                                          type="button"
+                                                          aria-pressed={session.group_id == null}
+                                                          className={`session-team-option${session.group_id == null ? " current" : ""}`}
+                                                          disabled={session.group_id == null}
+                                                          onClick={() => moveSessionToTeam(session.session_id, null)}
+                                                        >
+                                                          {t("sessions.leaveTeam")}
+                                                        </button>
+                                                      </div>
+                                                    )
+                                                  )}
+                                                </div>
+                                              )}
+                                            {sessionDeleteMode && (
+                                              <button
+                                                type="button"
+                                                className={`session-delete-select ${selectedDeleteSessionId === session.session_id ? "selected" : ""}`}
+                                                title={t("sessions.selectForDelete", { name: session.display_name })}
+                                                aria-label={t("sessions.selectForDelete", { name: session.display_name })}
+                                                aria-pressed={
+                                                  selectedDeleteSessionId ===
+                                                  session.session_id
+                                                }
+                                                disabled={
+                                                  runtimeLocked ||
+                                                  deletingSession
+                                                }
+                                                onClick={() =>
+                                                  setSelectedDeleteSessionId(
+                                                    (current) =>
+                                                      current ===
+                                                      session.session_id
+                                                        ? ""
+                                                        : session.session_id,
+                                                  )
+                                                }
+                                              >
+                                                {deletingSession ? (
+                                                  <LoaderCircle size={14} />
+                                                ) : selectedDeleteSessionId ===
+                                                  session.session_id ? (
+                                                  <Check size={14} />
+                                                ) : null}
+                                              </button>
+                                            )}
+                                          </SortableSessionRow>
+                                        </Fragment>
+                                      );
+                                    });
+  const visibleTeamMembers = (id: string, members: Session[]) =>
+    collapsedTeamIds.has(id) ? []
+      : expandedTeamIds.has(id) ? members : members.slice(0, TIMELINE_TEAM_PREVIEW_MEMBERS);
+  const renderTimelineBlocks = () => timelineBlocks.map((block) => {
+    if (block.kind === "session") {
+      return <div className="session-block session-block-single" key={`single:${block.session.session_id}`}>{renderSessionRows([block.session])}</div>;
+    }
+    const { group, sessions: members } = block;
+    const expanded = expandedTeamIds.has(group.id);
+    const hasMembers = members.length > 0;
+    const collapsed = hasMembers && collapsedTeamIds.has(group.id);
+    const shown = visibleTeamMembers(group.id, members);
+    const Heading = hasMembers ? "button" : "div";
+    const listId = `team-members-${group.id}`;
+    const hidden = members.length - shown.length;
+    const canFold = members.length > TIMELINE_TEAM_PREVIEW_MEMBERS;
+    const editing = sessionGroupEditor?.id === group.id;
+    const hasUnreadCompletion = members.some((session) => unreadCompletedSessionIds.has(session.session_id));
+    const teamTitle = t("sessions.timelineGroup", { name: group.name });
+    return (
+      <section
+        key={`team:${group.id}`}
+        className={`session-group session-team-block ${hasUnreadCompletion ? "has-unread-completion" : ""}`}
+        data-team-id={group.id}
+        data-active-member={activeSession?.group_id === group.id || undefined}
+        aria-label={teamTitle}
+      >
+        <div className="session-group-heading">
+          {editing ? (
+            <form
+              className="session-group-name-editor"
+              onSubmit={(event) => { event.preventDefault(); saveSessionGroup(); }}
+            >
+              <input
+                autoFocus
+                value={sessionGroupEditor.name}
+                aria-label={t("sessions.renameGroup", { name: group.name })}
+                onChange={(event) => setSessionGroupEditor({ id: group.id, name: event.target.value })}
+                disabled={runtimeLocked}
+                onBlur={(event) => {
+                  if (event.currentTarget.dataset.cancelled === "true") return;
+                  if (sessionGroupEditor.name.trim()) saveSessionGroup();
+                  else setSessionGroupEditor(null);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.currentTarget.dataset.cancelled = "true";
+                    setSessionGroupEditor(null);
+                  }
+                }}
+              />
+            </form>
+          ) : (
+            <Heading className="session-group-toggle" title={teamTitle} {...(hasMembers ? {
+              type: "button" as const,
+              "aria-expanded": !collapsed,
+              "aria-controls": listId,
+              onClick: () => {
+                setCollapsedTeamIds((current) => {
+                  const next = new Set(current);
+                  if (next.has(group.id)) next.delete(group.id);
+                  else next.add(group.id);
+                  return next;
+                });
+                if (!collapsed) {
+                  setSessionMenu((current) => current && members.some(({ session_id }) => session_id === current.id) ? null : current);
+                }
+              },
+            } : {})}>
+              <Users size={18} strokeWidth={1.8} className="session-group-icon" aria-hidden="true" />
+              <span className="session-group-name">{group.name}</span>
+              {/* Count only: no "members"/"人" wording. */}
+              <span className="session-group-count" title={t("sessions.teamMemberCount", { count: members.length })}>{members.length}</span>
+              {hasUnreadCompletion && <span className="session-group-unread-dot" aria-label={t("sessions.unreadBadge")} />}
+              {hasMembers && (collapsed
+                ? <ChevronRight className="session-group-chevron" size={12} aria-hidden="true" />
+                : <ChevronDown className="session-group-chevron" size={12} aria-hidden="true" />)}
+            </Heading>
+          )}
+          {!editing && (
+            <div className="session-group-actions">
+              <button
+                type="button"
+                className="session-group-new"
+                title={t("sessions.newInGroup", { name: group.name })}
+                aria-label={t("sessions.newInGroup", { name: group.name })}
+                disabled={runtimeLocked || sessionDeleteMode}
+                onClick={(event) => openNewSessionDialog(event.currentTarget, group.id)}
+              >
+                <Plus size={14} />
+              </button>
+              <button
+                type="button"
+                title={t("sessions.renameGroup", { name: group.name })}
+                aria-label={t("sessions.renameGroup", { name: group.name })}
+                disabled={runtimeLocked || sessionDeleteMode}
+                onClick={() => setSessionGroupEditor({ id: group.id, name: group.name })}
+              >
+                <Pencil size={12} />
+              </button>
+              <button
+                type="button"
+                className={sessionGroupDeleteConfirmId === group.id ? "confirming" : ""}
+                disabled={runtimeLocked || sessionDeleteMode || members.length > 0}
+                title={
+                  members.length > 0
+                    ? t("sessions.emptyGroupFirst")
+                    : sessionGroupDeleteConfirmId === group.id
+                      ? t("sessions.confirmDeleteGroup")
+                      : t("sessions.deleteGroup", { name: group.name })
+                }
+                aria-label={t("sessions.deleteGroup", { name: group.name })}
+                onClick={() => {
+                  if (sessionGroupDeleteConfirmId === group.id) {
+                    sendCommand({ type: "session_group_delete", group_id: group.id });
+                    setSessionGroupDeleteConfirmId("");
+                  } else setSessionGroupDeleteConfirmId(group.id);
+                }}
+              >
+                <Trash2 size={12} />
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="session-group-list" id={listId} hidden={collapsed}>
+          <TeamBranches rows={shown.length + (!collapsed && canFold ? 1 : 0)} />
+          {renderSessionRows(shown)}
+          {!collapsed && canFold && (
+            <button
+              type="button"
+              className="session-team-more"
+              aria-expanded={expanded}
+              title={expanded ? t("sessions.teamLessTitle", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : undefined}
+              onClick={() => setExpandedTeamIds((current) => {
+                const next = new Set(current);
+                if (next.has(group.id)) next.delete(group.id); else next.add(group.id);
+                return next;
+              })}
+            >
+              {expanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+              {expanded ? t("sessions.teamLess", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : t("sessions.teamMore", { count: hidden })}
+            </button>
+          )}
+        </div>
+      </section>
     );
-  const sessionBuckets = [
-    ...sessionGroups.map((group) => ({
-      id: group.id,
-      group,
-      sessions: orderedSessions(
-        sessions.filter((session) => session.group_id === group.id),
-      ),
-    })),
-    {
-      id: "__ungrouped",
-      group: undefined,
-      sessions: orderedSessions(ungroupedSessions),
-    },
-  ];
+  });
+
   const sessionNavigationSensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: { delay: 200, tolerance: 5 },
@@ -4435,28 +5266,9 @@ function TimemApp() {
     const overId = event.over ? String(event.over.id) : "";
     if (!overId || activeId === overId || runtimeLocked || sessionDeleteMode)
       return;
-    if (activeId.startsWith("group:") && overId.startsWith("group:")) {
-      const activeGroupId = activeId.slice("group:".length);
-      const overGroupId = overId.slice("group:".length);
-      if (activeGroupId === "__ungrouped" || overGroupId === "__ungrouped")
-        return;
-      const oldIndex = sessionGroups.findIndex(
-        (group) => group.id === activeGroupId,
-      );
-      const newIndex = sessionGroups.findIndex(
-        (group) => group.id === overGroupId,
-      );
-      if (oldIndex < 0 || newIndex < 0) return;
-      const reorderedGroups = arrayMove(sessionGroups, oldIndex, newIndex);
-      if (
-        sendCommand({
-          type: "session_groups_reorder",
-          groups: reorderedGroups,
-        })
-      )
-        setSessionGroups(reorderedGroups);
-      return;
-    }
+    // Only Session rows are sortable/droppable in the recent view; a Session
+    // dropped onto a row of another team moves there (below), and the hover
+    // team menu covers every other move.
     if (!activeId.startsWith("session:") || !overId.startsWith("session:"))
       return;
     const activeSessionId = activeId.slice("session:".length);
@@ -4469,41 +5281,20 @@ function TimemApp() {
     );
     if (!activeSession || !overSession) return;
     const activeGroupId = activeSession.group_id ?? null;
-    if (activeGroupId !== (overSession.group_id ?? null)) return;
-    const bucket = sessionBuckets.find(
-      ({ group }) => (group?.id ?? null) === activeGroupId,
-    );
-    if (!bucket) return;
-    const oldIndex = bucket.sessions.findIndex(
-      (session) => session.session_id === activeSessionId,
-    );
-    const newIndex = bucket.sessions.findIndex(
-      (session) => session.session_id === overSessionId,
-    );
-    if (oldIndex < 0 || newIndex < 0) return;
-    const reorderedSessionIds = arrayMove(
-      bucket.sessions,
-      oldIndex,
-      newIndex,
-    ).map((session) => session.session_id);
-    if (
-      sendCommand({
-        type: "session_reorder",
-        group_id: activeGroupId,
-        session_ids: reorderedSessionIds,
-      })
-    ) {
-      const ordinalById = new Map(
-        reorderedSessionIds.map((sessionId, ordinal) => [sessionId, ordinal]),
+    // Dropping onto a Session of another team moves the dragged Session
+    // there (appended at the end by the Host); the Host's event places it.
+    if (activeGroupId !== (overSession.group_id ?? null)) {
+      moveSessionToTeam(
+        activeSessionId,
+        overSession.group_id ?? null,
       );
-      setSessions((current) =>
-        current.map((session) => {
-          const ordinal = ordinalById.get(session.session_id);
-          return ordinal === undefined ? session : { ...session, ordinal };
-        }),
-      );
+      return;
     }
-  };
+    // Inside one team the recent view orders members by their own activity,
+    // so a manual reorder would have no visible effect: the drag is a no-op
+    // instead of sending a command the user cannot see applied. The Host's
+    // `session_reorder` command stays for other clients.
+    };
   useEffect(() => {
     if (
       selectedDeleteSessionId &&
@@ -4515,13 +5306,53 @@ function TimemApp() {
     }
     if (sessionDeleteMode && sessions.length === 0) setSessionDeleteMode(false);
   }, [selectedDeleteSessionId, sessionDeleteMode, sessions]);
+  const dismissNewSessionDialog = useCallback(() => {
+    if (!creatingSessionRef.current) closeNewSessionDialog();
+  }, [closeNewSessionDialog]);
+  const createSession = useCallback(
+    (command: Extract<ClientCommand, { type: "session_create" }>) => {
+      if (runtimeLocked) return;
+      if (creatingSessionRef.current) return;
+      creatingSessionRef.current = true;
+      setCreatingSession(true);
+      if (sendCommand(command)) {
+        closeNewSessionDialog();
+        // Fault tolerance: a create command that never gets confirmed
+        // (host rejection lost, transport died) must not leave the
+        // dialog locked in `creating`; the close button is disabled
+        // while it is set.
+        window.clearTimeout(sessionCreateTimerRef.current);
+        sessionCreateTimerRef.current = window.setTimeout(() => {
+          if (!creatingSessionRef.current) return;
+          creatingSessionRef.current = false;
+          setCreatingSession(false);
+          const failure = sessionCreateUnconfirmed();
+          reportUiError(failure.title, failure.detail, "system");
+        }, SESSION_CREATE_CONFIRM_TIMEOUT_MS);
+      } else {
+        creatingSessionRef.current = false;
+        setCreatingSession(false);
+        reportUiError(
+          t("sessions.createFailedTitle"),
+          t("sessions.createReconnect"),
+          "system",
+        );
+      }
+    },
+    [runtimeLocked, sendCommand, closeNewSessionDialog, reportUiError],
+  );
   const saveSessionGroup = (editor = sessionGroupEditor) => {
     const name = editor?.name.trim();
     if (!editor || !name || runtimeLocked) return;
     const command: ClientCommand = editor.id
       ? { type: "session_group_update", group_id: editor.id, name }
       : { type: "session_group_create", name };
-    if (sendCommand(command)) setSessionGroupEditor(null);
+    if (sendCommand(command)) {
+      // The Host answers with the full team list; a newly created team then
+      // gets an offer to create its first Agent.
+      if (!editor.id) pendingFirstAgentTeamRef.current = name;
+      setSessionGroupEditor(null);
+    }
   };
   const cancelSessionDeleteMode = () => {
     setSessionDeleteMode(false);
@@ -4584,8 +5415,13 @@ function TimemApp() {
   // Stable context identity: SessionTimelinePane consumes this context, so a
   // fresh closure on every render would re-render every mounted timeline even
   // when its props are unchanged (memo cannot block context propagation).
+  // The final Hello replaces the progressive timeline, including any pages
+  // hydrated into it. Keep explicit expansion immediate, but fetch the newest
+  // process automatically only against the stable baseline.
+  const restoring = server?.restoring === true;
   const requestTurnHistory = useCallback(
     (sessionId: string, turnId: string, priority = false) => {
+      if (restoring && !priority) return;
       const queue = turnHydrationQueueRef.current;
       enqueueTurnHistoryHydration(
         queue,
@@ -4599,7 +5435,7 @@ function TimemApp() {
       );
       pumpTurnHistoryHydration(queue, startTurnHistoryChain);
     },
-    [startTurnHistoryChain],
+    [startTurnHistoryChain, restoring],
   );
   return (
     <TurnHistoryRequestContext.Provider value={requestTurnHistory}>
@@ -4635,7 +5471,7 @@ function TimemApp() {
               <button
                 type="button"
                 className="collapsed-brand brand-logo-toggle brand-logo-restore"
-                title="Show session navigation"
+                title={t("sessions.showNavigation")}
                 aria-label={t("sessions.showNavigation")}
                 onClick={() =>
                   setSidebarLayout((current) => ({
@@ -4657,8 +5493,10 @@ function TimemApp() {
               <button
                 type="button"
                 className="collapsed-session-card"
-                title={activeSession?.display_name ?? "No session"}
-                aria-label={`Current session: ${activeSession?.display_name ?? "No session"}. Show session navigation`}
+                title={activeSession?.display_name ?? t("sessions.noSession")}
+                aria-label={t("sessions.currentNavigation", {
+                  name: activeSession?.display_name ?? t("sessions.noSession"),
+                })}
                 onClick={() =>
                   setSidebarLayout((current) => ({
                     ...current,
@@ -4666,7 +5504,7 @@ function TimemApp() {
                   }))
                 }
               >
-                <span>{activeSession?.display_name ?? "No session"}</span>
+                <span>{activeSession?.display_name ?? t("sessions.noSession")}</span>
               </button>
             </>
           )}
@@ -4674,7 +5512,7 @@ function TimemApp() {
             <button
               type="button"
               className="sidebar-resize-handle left"
-              title="Resize session navigation"
+              title={t("sessions.resizeNavigation")}
               aria-label={t("sessions.resizeNavigation")}
               onPointerDown={(event) => startSidebarResize("left", event)}
             />
@@ -4683,7 +5521,7 @@ function TimemApp() {
             <button
               type="button"
               className="brand-logo-toggle"
-              title="Hide session navigation"
+              title={t("sessions.hideNavigation")}
               aria-label={t("sessions.hideNavigation")}
               onClick={() =>
                 setSidebarLayout((current) => ({
@@ -4694,7 +5532,7 @@ function TimemApp() {
             >
               <img
                 src="/timem_logo.png"
-                alt="Timem logo"
+                alt=""
                 className="brand-logo"
               />
               <span
@@ -4710,7 +5548,7 @@ function TimemApp() {
             <button
               type="button"
               className="mobile-sidebar-close"
-              title="Close sessions"
+              title={t("sessions.closePanel")}
               aria-label={t("sessions.closePanel")}
               onClick={() => closeMobileSidebar()}
             >
@@ -4721,16 +5559,24 @@ function TimemApp() {
             className={`session-management-actions ${sessionDeleteMode ? "deleting" : ""}`}
           >
             <div className="session-create-actions">
-              <button
-                type="button"
+              <SplitButton
                 className="new-session-group"
-                title="New session group"
-                aria-label={t("sessions.newGroup")}
+                label={t("sessions.newAgent")}
                 disabled={runtimeLocked || sessionDeleteMode}
-                onClick={() => setSessionGroupEditor({ name: "" })}
+                onClick={(event) => openNewSessionDialog(event.currentTarget, null)}
+                items={[
+                  {
+                    label: t("sessions.newAgent"),
+                    onSelect: (event) => openNewSessionDialog(event.currentTarget, null),
+                  },
+                  {
+                    label: t("sessions.newGroup"),
+                    onSelect: () => setSessionGroupEditor({ name: "" }),
+                  },
+                ]}
               >
-                <FolderPlus size={16} />
-              </button>
+                <Plus size={16} />
+              </SplitButton>
             </div>
             <div className="session-delete-actions">
               {sessionDeleteMode && (
@@ -4779,7 +5625,7 @@ function TimemApp() {
                 {sessionDeleteMode ? (
                   <Check size={15} strokeWidth={2.25} />
                 ) : (
-                  <Trash2 size={15} />
+                  <Trash2 size={14} />
                 )}
               </button>
             </div>
@@ -4815,7 +5661,36 @@ function TimemApp() {
               </button>
             </form>
           )}
+          {firstAgentTeam && !sessionDeleteMode && (
+            <div className="session-team-offer" role="status">
+              <span className="session-team-offer-text">
+                {t("sessions.createFirstAgent", { name: firstAgentTeam.name })}
+              </span>
+              <button
+                type="button"
+                className="session-team-offer-accept"
+                disabled={runtimeLocked}
+                onClick={(event) => {
+                  const team = firstAgentTeam;
+                  setFirstAgentTeam(null);
+                  openNewSessionDialog(event.currentTarget, team.id);
+                }}
+              >
+                {t("sessions.newAgent")}
+              </button>
+              <button
+                type="button"
+                className="session-team-offer-dismiss"
+                title={t("common.later")}
+                aria-label={t("common.later")}
+                onClick={() => setFirstAgentTeam(null)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
           <nav
+            ref={sessionListRef}
             className="session-list"
             aria-label={t("nav.sessions")}
             aria-busy={!snapshotReady}
@@ -4825,8 +5700,15 @@ function TimemApp() {
               collisionDetection={closestCenter}
               onDragEnd={handleSessionNavigationDragEnd}
             >
+              {/* Every visible Session row shares one sortable context so a
+                  drag can target any row; team blocks are not sortable. */}
               <SortableContext
-                items={sessionBuckets.map(({ id }) => `group:${id}`)}
+                items={timelineBlocks.flatMap((block) =>
+                  block.kind === "session"
+                    ? [`session:${block.session.session_id}`]
+                    : visibleTeamMembers(block.group.id, block.sessions)
+                        .map((session) => `session:${session.session_id}`),
+                )}
                 strategy={verticalListSortingStrategy}
               >
                 {!snapshotReady ? (
@@ -4836,611 +5718,13 @@ function TimemApp() {
                     aria-live="polite"
                   >
                     <LoaderCircle size={18} aria-hidden="true" />
-                    <span>Loading sessions…</span>
+                    <span>{t("sessions.loading")}</span>
                   </div>
                 ) : (
-                  sessionBuckets.map(
-                    ({
-                      id: bucketId,
-                      group: bucket,
-                      sessions: bucketSessions,
-                    }) => {
-                      const collapsed = collapsedSessionGroupIds.has(bucketId);
-                      const hasUnreadCompletion = bucketSessions.some(
-                        (session) =>
-                          unreadCompletedSessionIds.has(session.session_id),
-                      );
-                      return (
-                        <SortableSessionGroup
-                          id={`group:${bucketId}`}
-                          disabled={
-                            runtimeLocked ||
-                            sessionDeleteMode ||
-                            !bucket ||
-                            sessionGroupEditor?.id === bucket.id
-                          }
-                          className={`session-group ${collapsed ? "collapsed" : ""} ${hasUnreadCompletion ? "has-unread-completion" : ""}`}
-                          key={bucketId}
-                        >
-                          {({ attributes, listeners }) => (
-                            <>
-                              <div
-                                className="session-group-heading"
-                                {...attributes}
-                                {...listeners}
-                              >
-                                {bucket &&
-                                sessionGroupEditor?.id === bucket.id ? (
-                                  <form
-                                    className="session-group-name-editor"
-                                    onSubmit={(event) => {
-                                      event.preventDefault();
-                                      saveSessionGroup();
-                                    }}
-                                  >
-                                    <input
-                                      autoFocus
-                                      value={sessionGroupEditor.name}
-                                      aria-label={`Rename ${bucket.name}`}
-                                      onChange={(event) =>
-                                        setSessionGroupEditor({
-                                          id: bucket.id,
-                                          name: event.target.value,
-                                        })
-                                      }
-                                      disabled={runtimeLocked}
-                                      onBlur={(event) => {
-                                        if (
-                                          event.currentTarget.dataset
-                                            .cancelled === "true"
-                                        )
-                                          return;
-                                        if (sessionGroupEditor.name.trim())
-                                          saveSessionGroup();
-                                        else setSessionGroupEditor(null);
-                                      }}
-                                      onKeyDown={(event) => {
-                                        if (event.key === "Escape") {
-                                          event.preventDefault();
-                                          event.currentTarget.dataset.cancelled =
-                                            "true";
-                                          setSessionGroupEditor(null);
-                                        }
-                                      }}
-                                    />
-                                  </form>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="session-group-toggle"
-                                    title={`${collapsed ? "Expand" : "Collapse"} ${bucket?.name ?? "Unsorted"}${collapsed && hasUnreadCompletion ? "; contains unread completed work" : ""}`}
-                                    aria-label={`${collapsed ? "Expand" : "Collapse"} ${bucket?.name ?? "Unsorted"}${collapsed && hasUnreadCompletion ? ", contains unread completed work" : ""}`}
-                                    aria-expanded={!collapsed}
-                                    onClick={() =>
-                                      setCollapsedSessionGroupIds((current) => {
-                                        const next = new Set(current);
-                                        if (next.has(bucketId))
-                                          next.delete(bucketId);
-                                        else next.add(bucketId);
-                                        return next;
-                                      })
-                                    }
-                                  >
-                                    {collapsed ? (
-                                      <ChevronRight
-                                        className="session-group-chevron"
-                                        size={13}
-                                        aria-hidden="true"
-                                      />
-                                    ) : (
-                                      <ChevronDown
-                                        className="session-group-chevron"
-                                        size={13}
-                                        aria-hidden="true"
-                                      />
-                                    )}
-                                    {collapsed ? (
-                                      <Folder
-                                        className="session-group-folder"
-                                        size={14}
-                                        aria-hidden="true"
-                                      />
-                                    ) : (
-                                      <FolderOpen
-                                        className="session-group-folder"
-                                        size={14}
-                                        aria-hidden="true"
-                                      />
-                                    )}
-                                    <span className="session-group-name">
-                                      {bucket?.name ?? "Unsorted"}
-                                    </span>
-                                    {collapsed && hasUnreadCompletion && (
-                                      <span
-                                        className="session-group-unread-dot"
-                                        aria-label="Group contains unread completed work"
-                                      />
-                                    )}
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  className="session-group-new"
-                                  title={`New session in ${bucket?.name ?? "Unsorted"}`}
-                                  aria-label={`New session in ${bucket?.name ?? "Unsorted"}`}
-                                  disabled={runtimeLocked || sessionDeleteMode}
-                                  onClick={(event) => {
-                                    newSessionButtonRef.current =
-                                      event.currentTarget;
-                                    setNewSessionTarget({
-                                      groupId: bucket?.id ?? null,
-                                      groupName: bucket?.name ?? "Unsorted",
-                                    });
-                                    closeMobileSidebar(false);
-                                  }}
-                                >
-                                  <Plus size={14} />
-                                </button>
-                                {bucket &&
-                                  sessionGroupEditor?.id !== bucket.id && (
-                                    <div className="session-group-actions">
-                                      <button
-                                        type="button"
-                                        title={`Rename ${bucket.name}`}
-                                        aria-label={`Rename ${bucket.name}`}
-                                        disabled={
-                                          runtimeLocked || sessionDeleteMode
-                                        }
-                                        onClick={() =>
-                                          setSessionGroupEditor({
-                                            id: bucket.id,
-                                            name: bucket.name,
-                                          })
-                                        }
-                                      >
-                                        <Pencil size={12} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className={
-                                          sessionGroupDeleteConfirmId ===
-                                          bucket.id
-                                            ? "confirming"
-                                            : ""
-                                        }
-                                        disabled={
-                                          runtimeLocked ||
-                                          sessionDeleteMode ||
-                                          bucketSessions.length > 0
-                                        }
-                                        title={
-                                          bucketSessions.length > 0
-                                            ? "Delete every session in this group before deleting the group"
-                                            : sessionGroupDeleteConfirmId ===
-                                                bucket.id
-                                              ? "Click again to delete this empty group"
-                                              : `Delete ${bucket.name}`
-                                        }
-                                        aria-label={`Delete ${bucket.name}`}
-                                        onClick={() => {
-                                          if (
-                                            sessionGroupDeleteConfirmId ===
-                                            bucket.id
-                                          ) {
-                                            sendCommand({
-                                              type: "session_group_delete",
-                                              group_id: bucket.id,
-                                            });
-                                            setSessionGroupDeleteConfirmId("");
-                                          } else
-                                            setSessionGroupDeleteConfirmId(
-                                              bucket.id,
-                                            );
-                                        }}
-                                      >
-                                        <Trash2 size={12} />
-                                      </button>
-                                    </div>
-                                  )}
-                              </div>
-                              {!collapsed && (
-                                <div className="session-group-list">
-                                  <SortableContext
-                                    items={bucketSessions.map(
-                                      (session) =>
-                                        `session:${session.session_id}`,
-                                    )}
-                                    strategy={verticalListSortingStrategy}
-                                  >
-                                    {bucketSessions.map((session) => {
-                                      const renamingSession =
-                                        pendingRenameSessionIds.has(
-                                          session.session_id,
-                                        );
-                                      const deletingSession =
-                                        pendingDeleteSessionIds.has(
-                                          session.session_id,
-                                        );
-                                      const visuallyWorking =
-                                        sessionVisuallyWorking(session);
-                                      // The Host keeps `active_model_endpoint_id`
-                                      // on the failover target after the turn
-                                      // settles (until the user re-applies an
-                                      // endpoint), so the list must show it in
-                                      // every state — the header selector made
-                                      // the same mistake once.
-                                      const sessionActiveEndpointId =
-                                        session.runtime_profile?.active_model_endpoint_id ??
-                                        session.runtime_profile?.model_endpoint_id;
-                                      const sessionEndpointName = sessionActiveEndpointId
-                                        ? (server?.model_endpoints ?? []).find(
-                                            (endpoint) => endpoint.id === sessionActiveEndpointId,
-                                          )?.name ?? t("modelService.endpointDeleted")
-                                        : endpointLabelForProfile(
-                                            server?.model_endpoints ?? [],
-                                            session.runtime_profile,
-                                          );
-                                      return (
-                                        <Fragment key={session.session_id}>
-                                          <SortableSessionRow
-                                            id={`session:${session.session_id}`}
-                                            disabled={
-                                              runtimeLocked ||
-                                              sessionDeleteMode ||
-                                              renamingSessionId ===
-                                                session.session_id ||
-                                              renamingSession
-                                            }
-                                            className={`session-row ${server?.debug_mode && session.workers.length > 0 ? "has-workers" : ""} ${session.session_id === activeSession?.session_id ? "active" : ""} ${visuallyWorking ? "working" : ""} ${unreadCompletedSessionIds.has(session.session_id) ? "has-unread-completion" : ""} ${renamingSession ? "renaming-session" : ""} ${renamingSessionId === session.session_id || runtimeLocked ? "controls-suppressed" : ""} ${sessionDeleteMode ? "delete-selecting" : ""} ${selectedDeleteSessionId === session.session_id ? "delete-selected" : ""}`}
-                                            aria-busy={
-                                              renamingSession ||
-                                              deletingSession ||
-                                              undefined
-                                            }
-                                          >
-                                            {server?.debug_mode && (
-                                              <button
-                                                type="button"
-                                                className={`session-expand ${session.workers.length > 0 ? "available" : ""} ${expandedSessionIds.has(session.session_id) ? "expanded" : ""}`}
-                                                title={
-                                                  runtimeLocked
-                                                    ? "Session controls are temporarily locked"
-                                                    : session.workers.length ===
-                                                        0
-                                                      ? "No workers in this session"
-                                                      : `${expandedSessionIds.has(session.session_id) ? "Hide" : "Show"} workers`
-                                                }
-                                                aria-label={
-                                                  runtimeLocked
-                                                    ? `Workers locked while the runtime synchronizes for ${session.display_name}`
-                                                    : session.workers.length ===
-                                                        0
-                                                      ? `No workers for ${session.display_name}`
-                                                      : `${expandedSessionIds.has(session.session_id) ? "Hide" : "Show"} workers for ${session.display_name}`
-                                                }
-                                                aria-expanded={
-                                                  session.workers.length > 0 &&
-                                                  expandedSessionIds.has(
-                                                    session.session_id,
-                                                  )
-                                                }
-                                                disabled={
-                                                  runtimeLocked ||
-                                                  sessionDeleteMode ||
-                                                  renamingSessionId ===
-                                                    session.session_id ||
-                                                  session.workers.length === 0
-                                                }
-                                                onClick={() =>
-                                                  setExpandedSessionIds(
-                                                    (current) => {
-                                                      const next = new Set(
-                                                        current,
-                                                      );
-                                                      if (
-                                                        next.has(
-                                                          session.session_id,
-                                                        )
-                                                      )
-                                                        next.delete(
-                                                          session.session_id,
-                                                        );
-                                                      else
-                                                        next.add(
-                                                          session.session_id,
-                                                        );
-                                                      return next;
-                                                    },
-                                                  )
-                                                }
-                                              >
-                                                <ChevronRight size={13} />
-                                              </button>
-                                            )}
-                                            {renamingSessionId ===
-                                            session.session_id ? (
-                                              <input
-                                                className="session-rename-input"
-                                                autoFocus
-                                                value={renameDraft}
-                                                aria-label={`Rename ${session.display_name}`}
-                                                disabled={runtimeLocked}
-                                                onChange={(event) =>
-                                                  setRenameDraft(
-                                                    event.target.value,
-                                                  )
-                                                }
-                                                onBlur={(event) => {
-                                                  if (
-                                                    event.currentTarget.dataset
-                                                      .cancelled === "true"
-                                                  )
-                                                    return;
-                                                  finishRename(
-                                                    session.session_id,
-                                                  );
-                                                }}
-                                                onKeyDown={(event) => {
-                                                  if (
-                                                    event.key === "Enter" &&
-                                                    !event.nativeEvent
-                                                      .isComposing
-                                                  ) {
-                                                    event.preventDefault();
-                                                    finishRename(
-                                                      session.session_id,
-                                                    );
-                                                  }
-                                                  if (event.key === "Escape") {
-                                                    event.preventDefault();
-                                                    event.currentTarget.dataset.cancelled =
-                                                      "true";
-                                                    setRenamingSessionId("");
-                                                    setRenameDraft("");
-                                                  }
-                                                }}
-                                              />
-                                            ) : (
-                                              <button
-                                                type="button"
-                                                className={`session ${session.session_id === activeSession?.session_id ? "active" : ""}`}
-                                                title={
-                                                  runtimeLocked
-                                                    ? "Session controls are temporarily locked"
-                                                    : session.display_name
-                                                }
-                                                aria-label={
-                                                  runtimeLocked
-                                                    ? `${session.display_name} locked while the runtime synchronizes`
-                                                    : renamingSession
-                                                      ? `${session.display_name} rename is being saved`
-                                                      : undefined
-                                                }
-                                                aria-current={
-                                                  session.session_id ===
-                                                  activeSession?.session_id
-                                                    ? "page"
-                                                    : undefined
-                                                }
-                                                disabled={runtimeLocked}
-                                                onClick={() => {
-                                                  if (sessionDeleteMode) {
-                                                    setSelectedDeleteSessionId(
-                                                      (current) =>
-                                                        current ===
-                                                        session.session_id
-                                                          ? ""
-                                                          : session.session_id,
-                                                    );
-                                                    return;
-                                                  }
-                                                  performanceTraceRef.current.beginSessionSelection(
-                                                    session.session_id,
-                                                  );
-                                                  if (
-                                                    session.session_id ===
-                                                    activeSessionIdRef.current
-                                                  )
-                                                    performanceTraceRef.current.observeSessionPainted(
-                                                      session.session_id,
-                                                    );
-                                                  setActiveSessionId(
-                                                    session.session_id,
-                                                  );
-                                                  closeMobileSidebar();
-                                                }}
-                                              >
-                                                {visuallyWorking ? (
-                                                  <span
-                                                    className="session-working-icon"
-                                                    role="img"
-                                                    aria-label="Session working"
-                                                  />
-                                                ) : session.state ===
-                                                  "interrupted" ? (
-                                                  <CircleStop
-                                                    className="session-interrupted-icon"
-                                                    size={15}
-                                                    aria-label="Session interrupted by runtime restart"
-                                                  />
-                                                ) : unreadCompletedSessionIds.has(
-                                                    session.session_id,
-                                                  ) ? (
-                                                  <span
-                                                    className="session-unread-dot"
-                                                    aria-label="Session has new completed work"
-                                                  />
-                                                ) : null}
-                                                <span className="session-identity">
-                                                  <span
-                                                    className="session-name"
-                                                    title={session.display_name}
-                                                    onDoubleClick={() => {
-                                                      if (
-                                                        !runtimeLocked &&
-                                                        !sessionDeleteMode &&
-                                                        renamingSessionId !==
-                                                          session.session_id
-                                                      )
-                                                        beginRename(session);
-                                                    }}
-                                                  >
-                                                    {session.display_name}
-                                                  </span>
-                                                </span>
-                                                <span
-                                                  className={`session-endpoint-reveal ${renamingSession ? "pending" : ""}`}
-                                                  title={
-                                                    renamingSession
-                                                      ? "Saving name"
-                                                      : sessionEndpointName
-                                                  }
-                                                >
-                                                  {renamingSession ? (
-                                                    <span className="session-pending">
-                                                      Saving name...
-                                                    </span>
-                                                  ) : (
-                                                    <span>
-                                                      {sessionEndpointName}
-                                                    </span>
-                                                  )}
-                                                </span>
-                                                <span className="sr-only">
-                                                  Session state: {session.state}
-                                                </span>
-                                              </button>
-                                            )}
-                                            {!sessionDeleteMode &&
-                                              renamingSessionId !==
-                                                session.session_id && (
-                                                <button
-                                                  type="button"
-                                                  className="session-rename-button"
-                                                  title={`Rename ${session.display_name}`}
-                                                  aria-label={`Rename ${session.display_name}`}
-                                                  disabled={
-                                                    runtimeLocked ||
-                                                    renamingSession
-                                                  }
-                                                  onClick={() =>
-                                                    beginRename(session)
-                                                  }
-                                                >
-                                                  <Pencil size={12} />
-                                                </button>
-                                              )}
-                                            {sessionDeleteMode && (
-                                              <button
-                                                type="button"
-                                                className={`session-delete-select ${selectedDeleteSessionId === session.session_id ? "selected" : ""}`}
-                                                title={t("sessions.selectForDelete", { name: session.display_name })}
-                                                aria-label={t("sessions.selectForDelete", { name: session.display_name })}
-                                                aria-pressed={
-                                                  selectedDeleteSessionId ===
-                                                  session.session_id
-                                                }
-                                                disabled={
-                                                  runtimeLocked ||
-                                                  deletingSession
-                                                }
-                                                onClick={() =>
-                                                  setSelectedDeleteSessionId(
-                                                    (current) =>
-                                                      current ===
-                                                      session.session_id
-                                                        ? ""
-                                                        : session.session_id,
-                                                  )
-                                                }
-                                              >
-                                                {deletingSession ? (
-                                                  <LoaderCircle size={14} />
-                                                ) : selectedDeleteSessionId ===
-                                                  session.session_id ? (
-                                                  <Check size={14} />
-                                                ) : null}
-                                              </button>
-                                            )}
-                                          </SortableSessionRow>
-                                          {server?.debug_mode &&
-                                            session.workers.length > 0 &&
-                                            expandedSessionIds.has(
-                                              session.session_id,
-                                            ) && (
-                                              <div
-                                                className="worker-list"
-                                                role="tree"
-                                                aria-label={`Workers for ${session.display_name}: ${session.workers.length} worker${session.workers.length === 1 ? "" : "s"}`}
-                                              >
-                                                {sessionWorkerTreeRows(
-                                                  session.workers,
-                                                ).map(
-                                                  ({
-                                                    worker,
-                                                    depth,
-                                                    isLast,
-                                                  }) => {
-                                                    const workerName =
-                                                      worker.display_name ||
-                                                      `ID${worker.ordinal}`;
-                                                    return (
-                                                      <div
-                                                        className={`worker-row ${depth > 0 ? "child-worker" : "root-worker"} ${isLast ? "last-child" : ""}`}
-                                                        role="treeitem"
-                                                        aria-level={depth + 1}
-                                                        key={worker.worker_id}
-                                                        title={`${workerName} · level ${depth + 1} · ${worker.worker_id} · ${worker.context_id}`}
-                                                        style={
-                                                          {
-                                                            "--worker-depth":
-                                                              depth,
-                                                          } as CSSProperties
-                                                        }
-                                                      >
-                                                        <span
-                                                          className="worker-relation"
-                                                          aria-hidden="true"
-                                                        >
-                                                          <span />
-                                                        </span>
-                                                        {worker.state ===
-                                                        "working" ? (
-                                                          <LoaderCircle
-                                                            className="worker-working-icon"
-                                                            size={12}
-                                                            aria-label={`${workerName} working`}
-                                                          />
-                                                        ) : (
-                                                          <span
-                                                            className="worker-idle-spacer"
-                                                            aria-hidden="true"
-                                                          />
-                                                        )}
-                                                        <span
-                                                          className="worker-name"
-                                                          title={workerName}
-                                                        >
-                                                          {workerName}
-                                                        </span>
-                                                      </div>
-                                                    );
-                                                  },
-                                                )}
-                                              </div>
-                                            )}
-                                        </Fragment>
-                                      );
-                                    })}
-                                  </SortableContext>
-                                </div>
-                              )}
-                            </>
-                          )}
-                        </SortableSessionGroup>
-                      );
-                    },
-                  )
+                  <>
+                    <h2 className="session-recent-heading">{t("sessions.recent")}</h2>
+                    {renderTimelineBlocks()}
+                  </>
                 )}
               </SortableContext>
             </DndContext>
@@ -5554,13 +5838,35 @@ function TimemApp() {
                     endpointLabel={headerModelLabel}
                     reasoningOptions={headerReasoningOptions}
                     reasoningValue={headerReasoningValue}
+                    reasoningTransient={headerReasoningTransient}
                     defaultEffort={headerDefaultEffort}
                     reasoningLocked={runtimeLocked}
                     contextUsed={headerContextUsed}
+                    contextComposition={headerContextComposition}
                     contextLimit={headerContextLimit}
                     contextOverride={headerContextOverride && headerContextBound}
                     compressPending={headerContextCompressPending}
                     buttonRef={runtimeButtonRef}
+                    reasoningAutoAdjust={headerReasoningAutoAdjust}
+                    onReasoningAutoAdjustChange={(enabled) => {
+                      if (!activeSession) return;
+                      // The switch is per endpoint like the reasoning picker;
+                      // without a bound endpoint there is nothing to toggle.
+                      if (!headerActiveEndpointId) return;
+                      const accepted = sendCommand({
+                        type: "session_endpoint_reasoning_auto_adjust_update",
+                        session_id: activeSession.session_id,
+                        endpoint_id: headerActiveEndpointId,
+                        enabled,
+                      });
+                      if (!accepted) {
+                        reportUiError(
+                          "Reasoning auto-adjust update failed",
+                          t("errors.checkConnection"),
+                          activeSession.session_id,
+                        );
+                      }
+                    }}
                     onReasoningChange={(effort) => {
                       if (!activeSession) return;
                       const accepted =
@@ -5585,6 +5891,20 @@ function TimemApp() {
                         );
                       }
                     }}
+                    onNativeCompactionChange={(enabled) => {
+                      if (!headerModelEndpoint) return;
+                      const accepted = sendCommand({
+                        type: "model_endpoint_upsert",
+                        endpoint: toggleEndpointNativeCompaction(headerModelEndpoint, enabled),
+                      });
+                      if (!accepted) {
+                        reportUiError(
+                          "Endpoint update failed",
+                          t("errors.checkConnection"),
+                          activeSession?.session_id,
+                        );
+                      }
+                    }}
                     onContextLimitChange={(tokens) => {
                       if (!activeSession || !headerModelEndpoint) return;
                       const accepted = headerContextBound
@@ -5605,6 +5925,28 @@ function TimemApp() {
                       if (!accepted) {
                         reportUiError(
                           "Context window update failed",
+                          t("errors.checkConnection"),
+                          activeSession.session_id,
+                        );
+                      }
+                    }}
+                    includeReasoning={
+                      activeSession?.runtime_profile?.include_reasoning_in_context ?? false
+                    }
+                    includeReasoningOverridden={
+                      activeSession?.runtime_profile?.include_reasoning_in_context_overridden ??
+                      false
+                    }
+                    onIncludeReasoningChange={(enabled) => {
+                      if (!activeSession) return;
+                      const accepted = sendCommand({
+                        type: "session_include_reasoning_in_context_update",
+                        session_id: activeSession.session_id,
+                        enabled,
+                      });
+                      if (!accepted) {
+                        reportUiError(
+                          t("headerModel.includeReasoningError"),
                           t("errors.checkConnection"),
                           activeSession.session_id,
                         );
@@ -5750,12 +6092,50 @@ function TimemApp() {
                   </span>
                 </button>
               )}
+              {server?.supports_session_system_prompt && activeSession && (
+                <SessionSystemPromptButton
+                  key={`${skillBaseline}:${activeSession.session_id}:${connected}`}
+                  sessionId={activeSession.session_id}
+                  sessionName={activeSession.display_name}
+                  disabled={!connected || !snapshotReady || runtimeLocked}
+                  send={sendCommand}
+                  forget={(id) => sentCommandsRef.current.delete(id)}
+                  reply={systemPromptReply}
+                  onOpen={() => {
+                    setShowAppearance(false);
+                    setShowRuntime(false);
+                    setShowMcp(false);
+                    setShowToolRepo(false);
+                    if (showMailbox) closeMailboxPanel();
+                    if (showTimers) closeTimersPanel();
+                  }}
+                />
+              )}
+              <SkillButton
+                key={`${skillBaseline}:${sessionWorkLocked}:${activeSessionKey}:${activeSession?.current_dir}`}
+                sessionId={sessionWorkLocked ? "" : activeSessionKey}
+                supportsCount={server?.supports_skill_count === true}
+                send={sendSkillCommand}
+                listener={skillListener}
+                onDefaults={server?.supports_default_skills ? () => {
+                  setSettingsSection("skills");
+                  setShowAppearance(true);
+                } : undefined}
+                onOpen={() => {
+                  setShowAppearance(false);
+                  setShowRuntime(false);
+                  setShowMcp(false);
+                  setShowToolRepo(false);
+                  if (showMailbox) closeMailboxPanel();
+                  if (showTimers) closeTimersPanel();
+                }}
+              />
               <button
                 type="button"
                 ref={mcpButtonRef}
                 title={mcpLabel}
                 aria-label={mcpLabel}
-                className={`icon-button mcp-button ${connectedMcpCount > 0 ? "enabled" : ""} ${failedMcpCount > 0 ? "has-failures" : ""} ${showMcp ? "selected" : ""}`}
+                className={`icon-button mcp-button ${failedMcpCount > 0 ? "has-failures" : ""}`}
                 aria-expanded={showMcp}
                 aria-controls="mcp-panel"
                 onClick={() => {
@@ -5766,13 +6146,10 @@ function TimemApp() {
                   else setShowMcp(true);
                 }}
               >
-                <span className="mcp-button-stack" aria-hidden="true">
-                  <span className="mcp-button-label">MCP</span>
-                  <Plug size={11} />
-                </span>
+                <Plug size={17} aria-hidden="true" />
                 {connectedMcpCount > 0 && (
                   <span
-                    className="mcp-count mcp-count-connected"
+                    className="header-count-badge mcp-count mcp-count-connected"
                     aria-hidden="true"
                   >
                     {connectedMcpCount}
@@ -5836,8 +6213,43 @@ function TimemApp() {
               </button>
             </div>
           </header>
+          {externalAccess && (
+            <ExternalAccessPanel
+              sessionId={externalAccess.id}
+              sessionName={externalAccess.name}
+              onClose={() => setExternalAccess(null)}
+              onAskAgent={(id, bots) => {
+                // Natural-language setup: the Agent asks step by step (timem-aboutme Skill)
+                // and can offer the bots this machine already has. Saving still happens
+                // in this panel, which the user reopens when ready.
+                const list = bots.length === 0
+                  ? t("externalAccess.feishuAskAgentNoBots")
+                  : t("externalAccess.feishuAskAgentBots", { list: bots.map(bot => t(bot.ready ? "externalAccess.feishuAskAgentBotEntry" : "externalAccess.feishuAskAgentBotEntryNotReady", { name: bot.name, id: bot.app_id })).join(t("externalAccess.feishuAskAgentBotSeparator")) });
+                if (sendTextForSession(id, `${t("externalAccess.feishuAskAgentPrompt")}\n\n${list}`)) {
+                  setExternalAccess(null);
+                  setActiveSessionId(id);
+                  closeMobileSidebar(false);
+                }
+              }}
+            />
+          )}
           {showAppearance && (
             <SettingsCenter
+              defaultSkillsSupported={server?.supports_default_skills === true}
+              mcpServers={server?.mcp_servers ?? []}
+              pendingMcpKeys={pendingMcpKeys}
+              onMcpDefaultToggle={(serverId, defaultEnabled) => {
+                const key = `mcp-default:${serverId}`;
+                if (!connected || !addPendingKey(pendingMcpKeysRef, setPendingMcpKeys, key)) return;
+                if (!sendCommand({
+                  type: "mcp_server_default_toggle",
+                  server_id: serverId,
+                  default_enabled: defaultEnabled,
+                })) removePendingKey(pendingMcpKeysRef, setPendingMcpKeys, key);
+              }}
+              skillBaseline={skillBaseline}
+              defaultSkillListener={defaultSkillListener}
+              sendSkillCommand={sendSkillCommand}
               panelRef={appearancePanelRef}
               section={settingsSection}
               onSectionChange={setSettingsSection}
@@ -5857,7 +6269,7 @@ function TimemApp() {
               contextCompressThresholdPending={pendingContextCompressThreshold}
               onContextCompressThresholdChange={saveContextCompressThreshold}
               includeReasoningInContext={
-                server?.mem?.include_reasoning_in_context ?? true
+                server?.mem?.include_reasoning_in_context ?? false
               }
               includeReasoningInContextPending={pendingIncludeReasoningInContext}
               onIncludeReasoningInContextChange={saveIncludeReasoningInContext}
@@ -5949,6 +6361,7 @@ function TimemApp() {
               session={activeSession}
               pendingKeys={pendingMcpKeys}
               revealedSecrets={revealedMcpSecrets}
+              groupReport={mcpGroupReport?.sessionId === activeSession?.session_id ? mcpGroupReport : null}
               onClose={closeMcpPanel}
               onCommand={(key, command) => {
                 if (
@@ -5956,6 +6369,7 @@ function TimemApp() {
                   !addPendingKey(pendingMcpKeysRef, setPendingMcpKeys, key)
                 )
                   return;
+                if (command.type === "mcp_session_share_group") setMcpGroupReport(null);
                 if (!sendCommand(command))
                   removePendingKey(pendingMcpKeysRef, setPendingMcpKeys, key);
               }}
@@ -6049,6 +6463,8 @@ function TimemApp() {
             }
             pendingAttachmentRemoveIds={pendingAttachmentRemoveIds}
             pendingDecisionKeys={pendingDecisionKeys}
+            pendingChoiceIds={pendingChoiceIds}
+            choicesByTurn={choicesByTurn}
             uploadingAttachment={
               !!activeSession &&
               pendingUploadSessionIds.has(activeSession.session_id)
@@ -6065,7 +6481,6 @@ function TimemApp() {
                 : false
             }
             onLoadMoreHistory={loadMoreHistory}
-            onSend={sendText}
             onSendForSession={sendTextForSession}
             onMessageQueueCommand={(command) => sendCommand(command)}
             selectedRoleIds={selectedRoleIdsForSession}
@@ -6131,6 +6546,7 @@ function TimemApp() {
               }
             }}
             onDecisionReply={replyToDecision}
+            onChoiceReply={replyToChoice}
           />
           </FileLinkProvider>
         </main>
@@ -6432,44 +6848,16 @@ function TimemApp() {
         )}
         {newSessionTarget && (
           <NewSessionDialog
+            sessions={sessions}
+            activeSessionId={activeSession?.session_id ?? null}
             workspaces={server?.workspace_dirs ?? []}
-            runtimeDefaults={server?.session_env_defaults ?? {}}
+            endpoints={server?.supports_session_create_endpoint ? server.model_endpoints : undefined}
             groupId={newSessionTarget.groupId}
-            groupName={newSessionTarget.groupName}
+            groups={sessionGroups}
             creating={creatingSession}
             memSwitching={runtimeLocked}
-            onClose={() => {
-              if (!creatingSessionRef.current) closeNewSessionDialog();
-            }}
-            onCreate={(command) => {
-              if (runtimeLocked) return;
-              if (creatingSessionRef.current) return;
-              creatingSessionRef.current = true;
-              setCreatingSession(true);
-              if (sendCommand(command)) {
-                closeNewSessionDialog();
-                // Fault tolerance: a create command that never gets confirmed
-                // (host rejection lost, transport died) must not leave the
-                // dialog locked in `creating`; the close button is disabled
-                // while it is set.
-                window.clearTimeout(sessionCreateTimerRef.current);
-                sessionCreateTimerRef.current = window.setTimeout(() => {
-                  if (!creatingSessionRef.current) return;
-                  creatingSessionRef.current = false;
-                  setCreatingSession(false);
-                  const failure = sessionCreateUnconfirmed();
-                  reportUiError(failure.title, failure.detail, "system");
-                }, SESSION_CREATE_CONFIRM_TIMEOUT_MS);
-              } else {
-                creatingSessionRef.current = false;
-                setCreatingSession(false);
-                reportUiError(
-                  "Create session failed",
-                  "Reconnect to Timem Web before creating a new session.",
-                  "system",
-                );
-              }
-            }}
+            onClose={dismissNewSessionDialog}
+            onCreate={createSession}
           />
         )}
         {memSwitchCandidate && (
@@ -6541,8 +6929,8 @@ function TimemApp() {
                   sessionId,
                 );
                 reportUiError(
-                  "Delete session failed",
-                  "Reconnect to Timem Web before deleting this session.",
+                  "Delete Agent failed",
+                  "Reconnect to Timem Web before deleting this Agent.",
                   sessionId,
                 );
               }
@@ -6695,43 +7083,114 @@ function TimemApp() {
   );
 }
 
-function SortableSessionGroup({
-  id,
-  disabled,
+function sessionStateLabel(state: Session["state"]) {
+  switch (state) {
+    case "ready": return t("sessions.ready");
+    case "working": return t("sessions.working");
+    case "interrupted": return t("sessions.interrupted");
+    case "error": return t("sessions.error");
+    case "stopped": return t("sessions.stopped");
+    default: return state;
+  }
+}
+
+// A split button: the main part runs the default action, the arrow opens a
+// menu with the alternatives. The menu closes on blur like the team menu.
+function SplitButton({
   className,
+  label,
+  disabled,
+  onClick,
+  items,
   children,
 }: {
-  id: string;
-  disabled: boolean;
   className: string;
-  children: (dragHandleProps: {
-    attributes: ReturnType<typeof useSortable>["attributes"];
-    listeners: ReturnType<typeof useSortable>["listeners"];
-  }) => ReactNode;
+  label: string;
+  disabled: boolean;
+  onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  items: {
+    label: string;
+    onSelect: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  }[];
+  children: ReactNode;
 }) {
-  const sortable = useSortable({
-    id,
-    disabled,
-    transition: {
-      duration: 180,
-      easing: "cubic-bezier(.2, .8, .2, 1)",
-    },
-  });
+  const [open, setOpen] = useState(false);
+  const menuLabel = t("common.moreActions");
   return (
-    <section
-      ref={sortable.setNodeRef}
-      className={`${className} ${sortable.isDragging ? "dragging" : ""}`}
-      style={{
-        transform: CSS.Transform.toString(sortable.transform),
-        transition: sortable.transition,
-        zIndex: sortable.isDragging ? 5 : undefined,
+    <div
+      className={`split-button ${open ? "open" : ""}`}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+          setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && open) {
+          event.preventDefault();
+          setOpen(false);
+        }
       }}
     >
-      {children({
-        attributes: sortable.attributes,
-        listeners: sortable.listeners,
-      })}
-    </section>
+      <button
+        type="button"
+        className={`split-button-main ${className}`}
+        title={label}
+        aria-label={label}
+        disabled={disabled}
+        onClick={onClick}
+      >
+        {children}
+      </button>
+      <button
+        type="button"
+        className="split-button-arrow"
+        title={menuLabel}
+        aria-label={menuLabel}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <ChevronDown size={11} aria-hidden="true" />
+      </button>
+      {open && (
+        <div
+          className="split-button-menu"
+          role="menu"
+          aria-label={menuLabel}
+        >
+          {items.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              role="menuitem"
+              className="split-button-item"
+              onClick={(event) => {
+                setOpen(false);
+                item.onSelect(event);
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SessionIdCopyButton({ id, disabled }: { id: string; disabled: boolean }) {
+  const t = useT();
+  const { copyState, copy, copyLabel, copyClass } = useTimedClipboardCopy(id, {
+    idle: t("sessions.copyId"),
+    copied: t("sessions.idCopied"),
+    failed: t("sessions.copyIdFailed"),
+  });
+  return (
+    <button type="button" className={`session-action-button session-copy-id ${copyClass}`}
+      title={copyLabel} aria-label={copyLabel} disabled={disabled} onClick={() => void copy()}>
+      {copyState === "copied" ? <Check size={12} aria-hidden="true" /> :
+        copyState === "failed" ? <CircleX size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+    </button>
   );
 }
 
@@ -6766,7 +7225,7 @@ function SortableSessionRow({
         zIndex: sortable.isDragging ? 5 : undefined,
       }}
       {...props}
-      {...sortable.attributes}
+      {...(disabled ? undefined : sortable.attributes)}
       {...sortable.listeners}
     >
       {children}
@@ -8630,6 +9089,14 @@ function MailboxPanel({
     >
       <summary>
         <b title={mail.from}>{mail.from}</b>
+        {(mail.recipients?.length ?? 0) > 0 && (
+          <span
+            className="mailbox-item-thread"
+            title={t("mailbox.alsoSentTo", { names: mail.recipients!.join(", ") })}
+          >
+            {t("mailbox.alsoSentTo", { names: mail.recipients!.join(", ") })}
+          </span>
+        )}
         <span className="mailbox-item-preview" title={mail.msg}>
           {mail.msg}
         </span>
@@ -8658,7 +9125,9 @@ function MailboxPanel({
       className={`mailbox-item-line sent ${entry.status === "read" ? "status-read" : entry.status === "failed" || entry.status === "timeout" || entry.status === "discarded" ? "status-failed" : ""}`}
     >
       <summary>
-        <b title={entry.to}>{entry.to}</b>
+        <b title={(entry.recipients?.length ?? 0) > 0 ? entry.recipients!.join(", ") : entry.to}>
+          {(entry.recipients?.length ?? 0) > 0 ? entry.recipients!.join(", ") : entry.to}
+        </b>
         <span className="mailbox-item-preview" title={entry.msg}>
           {entry.msg}
         </span>
@@ -9636,14 +10105,14 @@ function ToolRepoPanel({
         ? `${sortedTools.length} of ${session.tools.length} tools`
         : `${sortedTools.length} tool${sortedTools.length === 1 ? "" : "s"}`;
   const toolRepoEmptyTitle = !session
-    ? "No active session"
+    ? "No active Agent"
     : searchPending
       ? "Searching ToolRepo…"
       : hasToolSearch
         ? "No matching tools"
         : "No reusable tools yet";
   const toolRepoEmptyText = !session
-    ? "Select or create a session to browse its ToolRepo."
+    ? "Select or create an Agent to browse its ToolRepo."
     : searchPending
       ? "Searching tool names and file contents. Results will update automatically."
       : hasToolSearch
@@ -9703,7 +10172,7 @@ function ToolRepoPanel({
                 }
               }}
               placeholder={
-                session ? "Search names and code" : "Select a session first"
+                session ? "Search names and code" : "Select an Agent first"
               }
               aria-label="Search ToolRepo"
             />
@@ -10020,6 +10489,20 @@ function ToolRepoPanel({
   );
 }
 
+const EMPTY_CHOICES: Choice[] = [];
+// The Host caps its snapshot, but aged-out cards have no removal event.
+// Bound the live view too, preferentially evicting the oldest terminal cards.
+const MAX_CLIENT_CHOICES = 128;
+function boundChoices(choices: Choice[]): Choice[] {
+  if (choices.length <= MAX_CLIENT_CHOICES) return choices;
+  const drop = choices.length - MAX_CLIENT_CHOICES;
+  const dropped = new Set<string>();
+  for (const choice of choices) {
+    if (dropped.size >= drop) break;
+    if (choice.state !== "pending") dropped.add(choice.id);
+  }
+  return choices.filter((choice) => !dropped.has(choice.id)).slice(-MAX_CLIENT_CHOICES);
+}
 const EMPTY_DECISIONS: Decision[] = [];
 const TurnHistoryRequestContext = createContext<(sessionId: string, turnId: string, priority?: boolean) => void>(() => {});
 const SessionTimelineActiveContext = createContext(false);
@@ -10174,6 +10657,8 @@ const VisibleTurnList = memo(function VisibleTurnList({
   turnProjection,
   restartMarkers,
   decisionsByTurn,
+  choicesByTurn,
+  pendingChoiceIds,
   sessionInteractionLocked,
   isCancelling,
   pendingDecisionKeys,
@@ -10183,6 +10668,7 @@ const VisibleTurnList = memo(function VisibleTurnList({
   pendingFavoriteSourceKeys,
   onToggleFavorite,
   onDecisionReply,
+  onChoiceReply,
   onRequestToolGen,
   onRequestMessageDelete,
 }: {
@@ -10192,6 +10678,8 @@ const VisibleTurnList = memo(function VisibleTurnList({
   isCancelling: boolean;
   restartMarkers: ChatMessage[];
   decisionsByTurn: ReadonlyMap<string, Decision[]>;
+  choicesByTurn: ReadonlyMap<string, Choice[]>;
+  pendingChoiceIds: ReadonlySet<string>;
   sessionInteractionLocked: boolean;
   pendingDecisionKeys: Set<string>;
   pendingToolGenTurnIds: Set<string>;
@@ -10206,7 +10694,9 @@ const VisibleTurnList = memo(function VisibleTurnList({
   onDecisionReply: (
     decision: Decision,
     reply: "accept" | "decline" | "always_allow",
+    review?: DiagramReply,
   ) => void;
+  onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 }) {
@@ -10249,6 +10739,8 @@ const VisibleTurnList = memo(function VisibleTurnList({
         }
         sessionInteractionLocked={sessionInteractionLocked}
         pendingDecisionKeys={pendingDecisionKeys}
+        choicesByTurn={choicesByTurn}
+        pendingChoiceIds={pendingChoiceIds}
         toolGenPending={pendingToolGenTurnIds.has(turn.turn_id)}
         toolGenBlocked={
           toolGenSessionBusy && !pendingToolGenTurnIds.has(turn.turn_id)
@@ -10261,6 +10753,7 @@ const VisibleTurnList = memo(function VisibleTurnList({
         )}
         onToggleFavorite={onToggleFavorite}
         onDecisionReply={onDecisionReply}
+        onChoiceReply={onChoiceReply}
         onRequestToolGen={onRequestToolGen}
         onRequestMessageDelete={onRequestMessageDelete}
       />
@@ -10273,6 +10766,8 @@ type SessionTimelinePaneProps = {
   active: boolean;
   isCancelling: boolean;
   decisionsByTurn: ReadonlyMap<string, Decision[]>;
+  choicesByTurn: ReadonlyMap<string, Choice[]>;
+  pendingChoiceIds: ReadonlySet<string>;
   sessionInteractionLocked: boolean;
   pendingDecisionKeys: Set<string>;
   pendingToolGenTurnIds: Set<string>;
@@ -10287,7 +10782,9 @@ type SessionTimelinePaneProps = {
   onDecisionReply: (
     decision: Decision,
     reply: "accept" | "decline" | "always_allow",
+    review?: DiagramReply,
   ) => void;
+  onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 };
@@ -10297,6 +10794,8 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
   active,
   isCancelling,
   decisionsByTurn,
+  choicesByTurn,
+  pendingChoiceIds,
   sessionInteractionLocked,
   pendingDecisionKeys,
   pendingToolGenTurnIds,
@@ -10305,6 +10804,7 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
   pendingFavoriteSourceKeys,
   onToggleFavorite,
   onDecisionReply,
+  onChoiceReply,
   onRequestToolGen,
   onRequestMessageDelete,
 }: SessionTimelinePaneProps) {
@@ -10325,8 +10825,6 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
   const streamUiMode = useStreamUiMode();
   const streamArchive = useStreamArchive();
   const requestTurnHistory = useContext(TurnHistoryRequestContext);
-  const requestTurnHistoryRef = useRef(requestTurnHistory);
-  requestTurnHistoryRef.current = requestTurnHistory;
   const sessionId = renderedSession.session_id;
   useEffect(() => {
     if (!streamUiMode || streamArchive || !active) return;
@@ -10335,9 +10833,9 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
     // the Host; oldest-first order made the directory the user is looking
     // at wait behind every older turn's chained history pages.
     for (const turn of turnsToAutoHydrate(visibleTurns, { streamUiMode, streamArchive, timelineActive: true })) {
-      requestTurnHistoryRef.current(sessionId, turn.turn_id);
+      requestTurnHistory(sessionId, turn.turn_id);
     }
-  }, [streamUiMode, streamArchive, active, visibleTurns, sessionId]);
+  }, [streamUiMode, streamArchive, active, visibleTurns, sessionId, requestTurnHistory]);
   const restartMarkers = useMemo(
     () =>
       visibleRuntimeRestartMarkers(
@@ -10358,6 +10856,20 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
       aria-hidden={!active || undefined}
     >
       <SessionTimelineActiveContext.Provider value={active}>
+        {active && (() => {
+          const mountedIds = new Set(visibleTurns.map((turn) => turn.turn_id));
+          return Array.from(choicesByTurn.values()).flat().filter((choice) =>
+            choice.session_id === sessionId && choice.state === "pending" && !mountedIds.has(choice.turn_id),
+          ).map((choice) => (
+            <ChoiceCard
+              key={choice.id}
+              choice={choice}
+              pending={pendingChoiceIds.has(choice.id)}
+              locked={sessionInteractionLocked}
+              onReply={(reply) => onChoiceReply(choice, reply)}
+            />
+          ));
+        })()}
         <VisibleTurnList
           sessionId={renderedSession.session_id}
           turns={visibleTurns}
@@ -10365,6 +10877,8 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
           restartMarkers={restartMarkers}
           isCancelling={active && isCancelling}
           decisionsByTurn={decisionsByTurn}
+          choicesByTurn={choicesByTurn}
+          pendingChoiceIds={pendingChoiceIds}
           sessionInteractionLocked={sessionInteractionLocked}
           pendingDecisionKeys={pendingDecisionKeys}
           pendingToolGenTurnIds={pendingToolGenTurnIds}
@@ -10373,6 +10887,7 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
           pendingFavoriteSourceKeys={pendingFavoriteSourceKeys}
           onToggleFavorite={onToggleFavorite}
           onDecisionReply={onDecisionReply}
+          onChoiceReply={onChoiceReply}
           onRequestToolGen={onRequestToolGen}
           onRequestMessageDelete={onRequestMessageDelete}
         />
@@ -10528,13 +11043,15 @@ function TimemThread({
   selectedRoleIds,
   onRolesConsumed,
   onLoadMoreHistory,
-  onSend,
   onSendForSession,
   onMessageQueueCommand,
   onCancel,
   onUpload,
   onRemoveAttachment,
   onDecisionReply,
+  onChoiceReply,
+  choicesByTurn,
+  pendingChoiceIds,
   onRequestToolGen,
   favoriteBySource,
   pendingFavoriteSourceKeys,
@@ -10558,6 +11075,8 @@ function TimemThread({
   restartCwdResolutionEnabled: boolean;
   onResolveRestartCwd: (decision: "use_runtime" | "keep_session") => void;
   decisions: Decision[];
+  choicesByTurn: ReadonlyMap<string, Choice[]>;
+  pendingChoiceIds: ReadonlySet<string>;
   fileInput: React.RefObject<HTMLInputElement | null>;
   isCancelling: boolean;
   stopClickLocked: boolean;
@@ -10577,7 +11096,6 @@ function TimemThread({
     favoriteId?: string,
   ) => boolean;
   onLoadMoreHistory: (session: Session) => void;
-  onSend: (text: string, commandId?: string) => boolean;
   onSendForSession: (
     sessionId: string,
     text: string,
@@ -10600,7 +11118,9 @@ function TimemThread({
   onDecisionReply: (
     decision: Decision,
     reply: "accept" | "decline" | "always_allow",
+    review?: DiagramReply,
   ) => void;
+  onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 }) {
@@ -10656,6 +11176,9 @@ function TimemThread({
   const restoredSessionIdRef = useRef<string | undefined>(undefined);
   const restoredFollowFrameRef = useRef<number | null>(null);
   const restoredFollowWatchRef = useRef<{ mutation: MutationObserver | { disconnect(): void }; resize: ResizeObserver | { disconnect(): void }; deadline: number } | null>(null);
+  // 贴底观察器最近一次钉底写入的滚动位置：随后的 scroll 事件若仍停在这个位置，
+  // 说明视图还跟着观察器、没有用户位移；内容此时长高只能是把底部推远。
+  const lastFollowPinRef = useRef<number | null>(null);
   // Set by the history-prepend restore effect; the timeline-signature follow
   // effect consumes it so a prepend commit keeps its restored scroll position.
   const preservedPrependFrameRef = useRef(false);
@@ -10669,11 +11192,32 @@ function TimemThread({
   // 与 pinnedScrollTopRef 同帧的 scrollHeight：用来区分「浏览器把 scrollTop 夹小
   // （上方内容变矮）」和「用户自己往上滚（高度没变）」。
   const pinnedScrollHeightRef = useRef(0);
+  // 与 pinnedScrollTopRef 同帧的视口高度：视口变高同样会夹小 scrollTop。
+  const pinnedScrollClientHeightRef = useRef(0);
   // 最近一次 scroll 事件后的视口几何。onScroll 需要它来判断 scrollTop 变小是
   // 用户上滚还是布局收缩；滚动条拖动、辅助技术滚动不会经过 wheel/touch/key。
   const lastScrollMetricsRef = useRef<ScrollMetrics | null>(null);
+  // 与 lastScrollMetricsRef 同帧的底部空槽：内容高度要从滚动范围里扣掉当时的空槽，
+  // 否则空槽清零会被误算成内容增长或收缩。
+  const lastScrollGapRef = useRef(0);
   // 用户主动上滚后置位：回到底部或点“跳到最新”之前，不再自动贴底。
   const followHoldOffRef = useRef(false);
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    foldPinListeners.set(viewport, (metrics) => {
+      if (!followThreadLatest.current || followHoldOffRef.current || previousScrollMetrics.current) return;
+      // Both the commit and scroll handlers must compare against the fold pin.
+      // The next preview can grow before the queued scroll event arrives.
+      lastScrollMetricsRef.current = metrics;
+      lastScrollGapRef.current = streamScrollGap;
+      lastFollowPinRef.current = metrics.scrollTop;
+      pinnedScrollTopRef.current = metrics.scrollTop;
+      pinnedScrollHeightRef.current = metrics.scrollHeight;
+      pinnedScrollClientHeightRef.current = metrics.clientHeight;
+    });
+    return () => { foldPinListeners.delete(viewport); };
+  }, []);
   const turns = activeSession?.turns ?? [];
   // 空槽清零会把内容底边下移恰好一个空槽高度：贴底跟随者必须在同一任务里
   // 重新钉住，否则视口停在差 gap 像素处，而 UI 已显示“当前已是最新内容”
@@ -10688,6 +11232,7 @@ function TimemThread({
     const pinned = followThreadLatest.current && !followHoldOffRef.current && !previousScrollMetrics.current;
     resetStreamScrollGap();
     if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
+    if (pinned) lastFollowPinRef.current = viewport.scrollTop;
   }, []);
   useEffect(() => {
     resetStreamScrollGapFollowed();
@@ -10731,6 +11276,7 @@ function TimemThread({
       }
       pinnedScrollTopRef.current = viewport.scrollTop;
       pinnedScrollHeightRef.current = viewport.scrollHeight;
+      pinnedScrollClientHeightRef.current = viewport.clientHeight;
       return;
     }
     // 只吸收「工作过程中」的变矮：任务结束时归档会一次性收起大段过程内容，
@@ -10738,6 +11284,7 @@ function TimemThread({
     if (!followThreadLatest.current || !streamFollowing) {
       pinnedScrollTopRef.current = viewport.scrollTop;
       pinnedScrollHeightRef.current = viewport.scrollHeight;
+      pinnedScrollClientHeightRef.current = viewport.clientHeight;
       return;
     }
     const previous = pinnedScrollTopRef.current;
@@ -10745,8 +11292,8 @@ function TimemThread({
     const movedUp = previous - viewport.scrollTop;
     const shrank = previousHeight - viewport.scrollHeight;
     const change = classifyPinnedScrollChange(
-      { scrollTop: previous, scrollHeight: previousHeight },
-      { scrollTop: viewport.scrollTop, scrollHeight: viewport.scrollHeight },
+      { scrollTop: previous, scrollHeight: previousHeight, clientHeight: pinnedScrollClientHeightRef.current },
+      { scrollTop: viewport.scrollTop, scrollHeight: viewport.scrollHeight, clientHeight: viewport.clientHeight },
     );
     if (change === "user-scroll-up") {
       // 用户反馈：工作时空槽把画面往下拉。根因是这段补偿分不清「浏览器夹取」和
@@ -10759,10 +11306,13 @@ function TimemThread({
       // 用户反馈：空槽不能越滚越大——补偿同样走 applyStreamScrollGap 的上限夹取，
       // 不随提交次数累加成整屏空白；补偿高度不超过真实收拢高度。
       applyStreamScrollGap(streamScrollGap + Math.min(movedUp, shrank));
-      viewport.scrollTop = previous;
+      // 钳到内容底边：恢复到的旧位置可能落在 (本次补偿新增的) 空槽里，否则
+      // scroll 处理器会把它再拉回来，两处写入同帧互相拉扯。
+      viewport.scrollTop = Math.min(previous, streamContentScrollTop(viewport));
     }
     pinnedScrollTopRef.current = viewport.scrollTop;
     pinnedScrollHeightRef.current = viewport.scrollHeight;
+    pinnedScrollClientHeightRef.current = viewport.clientHeight;
   }, [activeSession?.session_id, activeSession?.state, streamLayoutVersion, threadAwayFromBottom]);
   // 滚轮/触控板/触摸/翻页键的“向上”意图在滚动发生前就脱钩：贴底跟随只在真正
   // 回到底部时恢复。否则流式内容每帧变高，用户慢滚的那几像素会被一次次拉回底部。
@@ -11031,9 +11581,7 @@ function TimemThread({
   const lockedControlHint = sessionInteractionLocked
     ? sessionInteractionLockReason
     : "";
-  const missingSessionHint = activeSession
-    ? ""
-    : "Create a session before using Timem";
+  const missingSessionHint = activeSession ? "" : t("composer.createSessionFirst");
   const uploadingAttachmentText = uploadingAttachmentFile
     ? t("composer.uploading", { name: uploadingAttachmentFile.name })
     : t("composer.uploadingFile");
@@ -11127,9 +11675,7 @@ function TimemThread({
         : next;
     });
   }, [activeSessionId, liveSessionKey]);
-  const welcomeTitle = activeSession
-    ? "Ready when you are."
-    : "Create a session to start.";
+  const welcomeTitle = t(activeSession ? "sessions.welcomeTitle" : "sessions.emptyTitle");
   // 省略 turns 的会话正在按需拉取：Hello 快照到达后给拉取一个宽限期；宽限期
   // 内仍为空就显示"加载失败 + 重试"，而不是让时间线看起来像"内容被删了"。
   // 宽限按"会话变为省略态"起算，不依赖拉取内部实现。
@@ -11142,9 +11688,7 @@ function TimemThread({
     return () => window.clearTimeout(timer);
   }, [turnsOmittedKey]);
   const turnsLoadExhausted = turnsOmittedKey !== null && turnsLoadExhaustedKey === turnsOmittedKey;
-  const welcomeText = activeSession
-    ? "Ask Timem to investigate, write, or work with you."
-    : "Use New session to choose a workspace and runtime profile.";
+  const welcomeText = t(activeSession ? "sessions.welcomeText" : "sessions.emptyText");
   const [userMessageNavigation, setUserMessageNavigation] = useState({
     previous: false,
     next: false,
@@ -11745,8 +12289,7 @@ function TimemThread({
         layout: userMessageNavigationLayoutTaskRef.current,
       });
     update();
-    const mutationObserver = new MutationObserver(update);
-    mutationObserver.observe(viewport, { childList: true, subtree: true });
+    const mutationObserver = observeTimelineContent(viewport, update);
     const resizeObserver =
       typeof ResizeObserver === "undefined"
         ? undefined
@@ -11762,13 +12305,20 @@ function TimemThread({
     };
   }, [activeSessionId]);
 
-  useLayoutEffect(() => {
-    window.dispatchEvent(new Event("session-timeline-activation-change"));
-  }, [activeSessionId]);
-
-  useLayoutEffect(() => {
-    const viewport = viewportRef.current;
-    renderedSessionIdRef.current = activeSessionId;
+  // Bounded bottom re-pin watch. While the user follows the tail, the
+  // timeline keeps settling for a few hundred ms after a structural commit
+  // (archive fold flips in later effects, the reserved bottom gap is
+  // cleared, the completed frame re-renders, fonts and images load, and the
+  // browser itself can pull scrollTop back when the content shrinks before
+  // the final frame lands). The bottom follower's version key does not
+  // change for most of that, so the viewport rests short of the latest
+  // content while the UI already reports "at latest". Watch the active pane
+  // for the settling window and re-pin after each DOM or size change
+  // (coalesced to one check per frame). Observers only fire on real changes
+  // (no polling), the watch observes one pane (no timeline traversal), and
+  // it always ends at the hard deadline, so large sessions pay a bounded
+  // constant cost.
+  const stopFollowSettleWatch = useCallback(() => {
     if (restoredFollowFrameRef.current !== null) {
       if (restoredFollowFrameRef.current !== -1)
         window.cancelAnimationFrame(restoredFollowFrameRef.current);
@@ -11778,6 +12328,85 @@ function TimemThread({
       restoredFollowFrameRef.current = null;
       restoredFollowWatchRef.current = null;
     }
+  }, []);
+  // `deadlineMs === null` keeps the watch armed until the turn ends or the
+  // user detaches: while a Session is working, the timeline keeps changing
+  // in commits that carry no version change (the throttled preview render
+  // lands up to 200ms after its turn update, the reserved gap is consumed,
+  // a run folds in a later effect), and the version-keyed follower alone
+  // leaves the view one chunk behind — which also makes the next fold
+  // reserve no gap, so the browser clamps the view up to older content.
+  const armFollowSettleWatch = useCallback((deadlineMs: number | null) => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    stopFollowSettleWatch();
+    const pane = viewport.querySelector<HTMLElement>(
+      '[data-session-timeline-active="true"]',
+    );
+    let scheduled = 0;
+    const rePin = () => {
+      scheduled = 0;
+      if (
+        !viewport.isConnected
+        || !followThreadLatest.current
+        || followHoldOffRef.current
+        || previousScrollMetrics.current
+      ) return;
+      const target = streamContentScrollTop(viewport);
+      const rePinned = target > viewport.scrollTop;
+      if (target > viewport.scrollTop) viewport.scrollTop = target;
+      if (rePinned) lastFollowPinRef.current = target;
+    };
+    const scheduleRePin = () => {
+      if (scheduled) return;
+      scheduled = window.requestAnimationFrame(rePin);
+    };
+    const mutation = typeof MutationObserver === "undefined"
+      ? null
+      : new MutationObserver(scheduleRePin);
+    const resize = typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(scheduleRePin);
+    restoredFollowFrameRef.current = -1; // marks "watch armed"
+    restoredFollowWatchRef.current = {
+      mutation: mutation ?? { disconnect() {} },
+      resize: resize ?? { disconnect() {} },
+      deadline: deadlineMs === null ? 0 : window.setTimeout(stopFollowSettleWatch, deadlineMs),
+    };
+    if (pane) {
+      mutation?.observe(pane, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true,
+      });
+      resize?.observe(pane);
+    }
+    // First correction after the whole commit (layout + passive).
+    restoredFollowFrameRef.current = window.requestAnimationFrame(rePin);
+  }, []);
+  // While the Session works, the bounded watch stays armed for a follower
+  // (every real DOM/size change re-pins downward, one check per frame, never
+  // polling). A turn ending is a structural commit with the same settling as
+  // a session activation — the gap clears, the work stream archives, the final
+  // answer and the stats line render in later commits — so it gets the same
+  // bounded window; after that the watch ends and large sessions pay nothing.
+  const turnSettling = activeSession?.state === "working";
+  useLayoutEffect(() => {
+    if (!followThreadLatest.current) {
+      stopFollowSettleWatch();
+      return;
+    }
+    armFollowSettleWatch(turnSettling ? null : ACTIVATION_FOLLOW_SETTLE_MS);
+  }, [turnSettling, armFollowSettleWatch, stopFollowSettleWatch]);
+  useLayoutEffect(() => {
+    window.dispatchEvent(new Event("session-timeline-activation-change"));
+  }, [activeSessionId]);
+
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    renderedSessionIdRef.current = activeSessionId;
+    stopFollowSettleWatch();
     if (!viewport || !activeSessionId) return;
     const position = sessionScrollPositionsRef.current.get(activeSessionId);
     followThreadLatest.current = position?.followLatest ?? true;
@@ -11799,7 +12428,9 @@ function TimemThread({
     lastScrollMetricsRef.current = {
       scrollTop: viewport.scrollTop,
       scrollHeight: viewport.scrollHeight,
+      clientHeight: viewport.clientHeight,
     };
+    lastScrollGapRef.current = streamScrollGap;
     // The restore lands on the first committed frame's height, but the
     // activation keeps settling for a few hundred ms: the archive fold flips
     // in later effects, the reserved bottom gap is cleared, the completed
@@ -11812,58 +12443,8 @@ function TimemThread({
     // changes (no polling), the watch observes one pane (no timeline
     // traversal), and it always ends at the hard deadline, so large sessions
     // pay a bounded constant cost.
-    if (followThreadLatest.current) {
-      const pane = viewport.querySelector<HTMLElement>(
-        '[data-session-timeline-active="true"]',
-      );
-      let scheduled = 0;
-      const rePin = () => {
-        scheduled = 0;
-        if (
-          renderedSessionIdRef.current !== activeSessionId
-          || !followThreadLatest.current
-          || followHoldOffRef.current
-          || previousScrollMetrics.current
-        ) return;
-        const target = streamContentScrollTop(viewport);
-        if (target > viewport.scrollTop) viewport.scrollTop = target;
-      };
-      const scheduleRePin = () => {
-        if (scheduled) return;
-        scheduled = window.requestAnimationFrame(rePin);
-      };
-      const mutation = typeof MutationObserver === "undefined"
-        ? null
-        : new MutationObserver(scheduleRePin);
-      const resize = typeof ResizeObserver === "undefined"
-        ? null
-        : new ResizeObserver(scheduleRePin);
-      const stop = () => {
-        window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);
-        restoredFollowWatchRef.current?.mutation.disconnect();
-        restoredFollowWatchRef.current?.resize.disconnect();
-        if (scheduled) window.cancelAnimationFrame(scheduled);
-        restoredFollowFrameRef.current = null;
-        restoredFollowWatchRef.current = null;
-      };
-      restoredFollowFrameRef.current = -1; // marks "watch armed"
-      restoredFollowWatchRef.current = {
-        mutation: mutation ?? { disconnect() {} },
-        resize: resize ?? { disconnect() {} },
-        deadline: window.setTimeout(stop, ACTIVATION_FOLLOW_SETTLE_MS),
-      };
-      if (pane) {
-        mutation?.observe(pane, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          characterData: true,
-        });
-        resize?.observe(pane);
-      }
-      // First correction after the whole activation commit (layout + passive).
-      restoredFollowFrameRef.current = window.requestAnimationFrame(rePin);
-    }
+    if (followThreadLatest.current)
+      armFollowSettleWatch(turnSettling ? null : ACTIVATION_FOLLOW_SETTLE_MS);
   }, [activeSessionId]);
 
   // 跳转到检索库指定的 Turn（收藏/搜索结果）。请求只在目标 Turn 渲染后执行：
@@ -12400,7 +12981,7 @@ function TimemThread({
           event.preventDefault();
         }}
         onScroll={(event) => {
-          const nearBottom = isNearScrollBottom({
+          let nearBottom = isNearScrollBottom({
             scrollTop: event.currentTarget.scrollTop,
             scrollHeight: event.currentTarget.scrollHeight - streamScrollGap,
             clientHeight: event.currentTarget.clientHeight,
@@ -12422,7 +13003,9 @@ function TimemThread({
               lastScrollMetricsRef.current = {
                 scrollTop: event.currentTarget.scrollTop,
                 scrollHeight: event.currentTarget.scrollHeight,
+                clientHeight: event.currentTarget.clientHeight,
               };
+              lastScrollGapRef.current = streamScrollGap;
               if (activeSessionId)
                 sessionScrollPositionsRef.current.set(activeSessionId, {
                   scrollTop: event.currentTarget.scrollTop,
@@ -12439,23 +13022,51 @@ function TimemThread({
           const currentMetrics = {
             scrollTop: event.currentTarget.scrollTop,
             scrollHeight: event.currentTarget.scrollHeight,
+            clientHeight: event.currentTarget.clientHeight,
           };
           const previousMetrics = lastScrollMetricsRef.current;
+          const previousGap = lastScrollGapRef.current;
           const userScrollUp = previousMetrics
             ? classifyPinnedScrollChange(previousMetrics, currentMetrics) === "user-scroll-up"
             : false;
           lastScrollMetricsRef.current = currentMetrics;
+          lastScrollGapRef.current = streamScrollGap;
           if (userScrollUp) {
             // 滚动条拖动、辅助技术滚动等不会经过 wheel/touch/key；只要几何证明
             // 是用户上滚，就在这里脱钩，避免下一条流式内容把视口拉回底部。
             followHoldOffRef.current = true;
             followThreadLatest.current = false;
+            lastFollowPinRef.current = null;
+          }
+          // 用户反馈：任务结束时视图停在旧位置，不再跟到最终答案。最终答案、归档
+          // 折叠与空槽清零可能落在同一帧：跟随者还停在上一帧的内容底边，scroll
+          // 事件却已看到长高后的内容，仅凭瞬时距离会把它当成用户离开了底部而永久
+          // 脱钩。跟随者没有上滚而内容长高了，多出来的距离不是用户走过的：把它从
+          // 距离里扣掉再判定是否仍在底部。这里只修正判定，不写滚动位置——钉底由
+          // 贴底观察器在提交后完成，两个写入方不会在同一帧互相拉扯。
+          let layoutGrowth = 0;
+          if (
+            followThreadLatest.current
+            && !followHoldOffRef.current
+            && previousMetrics
+            && lastFollowPinRef.current !== null
+            && Math.abs(currentMetrics.scrollTop - lastFollowPinRef.current) <= 1
+          ) {
+            const content = currentMetrics.scrollHeight - streamScrollGap;
+            const previousContent = previousMetrics.scrollHeight - previousGap;
+            layoutGrowth = Math.max(0, content - previousContent);
           }
           const distanceToBottom =
             event.currentTarget.scrollHeight -
             streamScrollGap -
             event.currentTarget.scrollTop -
-            event.currentTarget.clientHeight;
+            event.currentTarget.clientHeight -
+            layoutGrowth;
+          nearBottom = isNearScrollBottom({
+            scrollTop: event.currentTarget.scrollTop + layoutGrowth,
+            scrollHeight: event.currentTarget.scrollHeight - streamScrollGap,
+            clientHeight: event.currentTarget.clientHeight,
+          });
           const follow = resolveFollowLatest({
             holdOff: followHoldOffRef.current,
             nearBottom,
@@ -12531,14 +13142,17 @@ function TimemThread({
               session.session_id === activeSessionId && isCancelling
             }
             decisionsByTurn={decisionsByTurn}
+            choicesByTurn={choicesByTurn}
             sessionInteractionLocked={sessionInteractionLocked}
             pendingDecisionKeys={pendingDecisionKeys}
+            pendingChoiceIds={pendingChoiceIds}
             pendingToolGenTurnIds={pendingToolGenTurnIds}
             toolGenSessionBusy={toolGenSessionBusy}
             favoriteBySource={favoriteBySource}
             pendingFavoriteSourceKeys={pendingFavoriteSourceKeys}
             onToggleFavorite={onToggleFavorite}
             onDecisionReply={onDecisionReply}
+            onChoiceReply={onChoiceReply}
             onRequestToolGen={onRequestToolGen}
             onRequestMessageDelete={onRequestMessageDelete}
           />
@@ -13054,7 +13668,9 @@ function TimemThread({
                       ? sessionInteractionLockReason
                       : activeSession.state === "working"
                         ? t("composer.placeholderQueue")
-                        : t("composer.placeholderDirect")
+                        : activeSession.group_id
+                          ? t("composer.placeholderTeam")
+                          : t("composer.placeholderDirect")
                 }
                 ariaLabel={t("composer.messageAria")}
                 hint={composerHint}
@@ -13090,7 +13706,9 @@ function TimemThread({
                   placeholder={
                     activeSession.state === "working"
                       ? t("composer.placeholderQueue")
-                      : t("composer.placeholderDirect")
+                      : activeSession.group_id
+                        ? t("composer.placeholderTeam")
+                        : t("composer.placeholderDirect")
                   }
                   onCommit={applyAuthoritativeComposerText}
                   onLiveCommit={commitComposerExpandedDraft}
@@ -13474,6 +14092,8 @@ type TurnInteractionProps = {
   turnProjection: VersionedTurnProjection | null | undefined;
   isCancelling: boolean;
   decisions: Decision[];
+  choicesByTurn: ReadonlyMap<string, Choice[]>;
+  pendingChoiceIds: ReadonlySet<string>;
   sessionInteractionLocked: boolean;
   pendingDecisionKeys: Set<string>;
   toolGenPending: boolean;
@@ -13488,7 +14108,9 @@ type TurnInteractionProps = {
   onDecisionReply: (
     decision: Decision,
     reply: "accept" | "decline" | "always_allow",
+    review?: DiagramReply,
   ) => void;
+  onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 };
@@ -13545,6 +14167,8 @@ const TurnInteraction = memo(function TurnInteraction({
   defaultArchived,
   isCancelling,
   decisions,
+  choicesByTurn,
+  pendingChoiceIds,
   sessionInteractionLocked,
   pendingDecisionKeys,
   toolGenPending,
@@ -13553,6 +14177,7 @@ const TurnInteraction = memo(function TurnInteraction({
   favoritePending,
   onToggleFavorite,
   onDecisionReply,
+  onChoiceReply,
   onRequestToolGen,
   onRequestMessageDelete,
 }: TurnInteractionProps) {
@@ -13565,7 +14190,9 @@ const TurnInteraction = memo(function TurnInteraction({
   const lastWorkScrollMetricsRef = useRef<ScrollMetrics | null>(null);
   const previousUpdateCount = useRef(
     turn.events.length +
-      turn.user_entries.filter((entry) => entry.kind === "supplement").length +
+      turn.user_entries.filter(
+        (entry) => entry.kind === "supplement" || isStreamMailEntry(entry, turn),
+      ).length +
       decisions.length,
   );
   const previousTurnState = useRef(turn.state);
@@ -13605,7 +14232,7 @@ const TurnInteraction = memo(function TurnInteraction({
           event,
           activity: activity ? { ...activity, timelineSeq: event.timeline_seq, execution_order: event.execution_order, settled_order: event.settled_order } : activity,
         })),
-      ),
+      ).filter((item, index, items) => !isMemoBannerEcho(items[index - 1], item)),
     [lifecycleEvents, sessionId],
   );
   // The host folds this summary from the full turn history and ships it on the
@@ -13619,7 +14246,10 @@ const TurnInteraction = memo(function TurnInteraction({
     () =>
       turn.user_entries
         .map((entry, roleIndex) => ({ entry, roleIndex }))
-        .filter(({ entry }) => entry.kind === "supplement")
+        .filter(
+          ({ entry }) =>
+            entry.kind === "supplement" || isStreamMailEntry(entry, turn),
+        )
         .map(({ entry, roleIndex }) => ({
           type: "supplement" as const,
           key: `user-supplement-${entry.created_at_ms}-${roleIndex}`,
@@ -13632,6 +14262,7 @@ const TurnInteraction = memo(function TurnInteraction({
             kind: "user_supplement" as const,
             title: "",
             detail: entry.text,
+            userEntry: entry,
             createdAt: entry.created_at_ms,
             timelineSeq: entry.timeline_seq,
           },
@@ -13752,8 +14383,11 @@ const TurnInteraction = memo(function TurnInteraction({
     (count, run) => count + run.summary.activities.length,
     0,
   );
+  // Agent questions of this turn stay visible until the turn archives (answered
+  // ones read-only), exactly like runtime requests; they count as visible process.
+  const turnChoices = choicesByTurn.get(sessionTurnKey(sessionId, turn.turn_id)) ?? EMPTY_CHOICES;
   const hasVisibleProcess =
-    scrollItems.some((item) => item.activity !== null) || decisions.length > 0;
+    scrollItems.some((item) => item.activity !== null) || decisions.length > 0 || turnChoices.length > 0;
   const runningStreamTools = useMemo(() => streamRetention
     ? scrollItems.filter(item => item.activity && streamRetention.isRetained(item.activity) && (item.activity as Activity).tool_name !== "sub_answer").map(item => ({ ...item.activity!, createdAt: item.createdAt }))
     : [], [streamRetention, scrollItems]);
@@ -13811,6 +14445,7 @@ const TurnInteraction = memo(function TurnInteraction({
     lastWorkScrollMetricsRef.current = {
       scrollTop: scroll.scrollTop,
       scrollHeight: scroll.scrollHeight,
+      clientHeight: scroll.clientHeight,
     };
   }, [workStreamVisible]);
 
@@ -13898,166 +14533,93 @@ const TurnInteraction = memo(function TurnInteraction({
     setPendingUpdates(0);
   };
 
-  const visibleUserEntries = turn.user_entries.filter(
-    (entry) => entry.kind !== "approval" && entry.kind !== "resume_directly",
-  );
-  // Machine-injected entries share the system notice treatment: mailbox
-  // delivery/status (structured kind) and legacy [mailbox] history, plus timers.
-  const isSystemTriggeredEntry = (entry: (typeof turn.user_entries)[number]) =>
-    entry.kind === "mailbox" ||
-    entry.kind === "mailbox_status" ||
-    entry.kind === "timer" ||
-    entry.kind === "resource_observation" ||
-    entry.text.startsWith("[mailbox] ");
+  const visibleUserEntries = turn.user_entries
+    .map((entry, roleIndex) => ({ entry, roleIndex, systemKind: systemEntryKind(entry) }))
+    .filter(
+      ({ entry }) => isVisibleUserEntry(entry) && !isStreamMailEntry(entry, turn),
+    );
   const systemOnlyFrame =
     visibleUserEntries.length > 0 &&
-    visibleUserEntries.every(isSystemTriggeredEntry);
+    visibleUserEntries.every(({ systemKind }) => systemKind !== null);
 
+  const scope = useMemo(() => ({ sessionId, token: queryToken() }), [sessionId]);
+  // 审批请求必须始终可见：stream 模式下工作面板默认收起，卡片不能跟着面板一起被折叠。
+  // Agent questions land in the turn that asked them: "working" beside the
+  // runtime request cards, "final" after the answer so the reply is the last word.
+  const choiceCards = (placement: "working" | "final") => turnChoices
+    .filter((choice) => (choice.placement ?? "working") === placement)
+    .map((choice) => (
+      <ChoiceCard
+        key={choice.id}
+        choice={choice}
+        pending={pendingChoiceIds.has(choice.id)}
+        locked={sessionInteractionLocked}
+        onReply={(reply) => onChoiceReply(choice, reply)}
+      />
+    ));
+  const decisionCards = decisions
+    .filter((item) => item.event.topic.name !== SVG_REVIEW)
+    .map((decision, index) => (
+      <InlineDecision
+        key={decisionKey(decision)}
+        decision={decision}
+        pending={pendingDecisionKeys.has(decisionKey(decision))}
+        locked={sessionInteractionLocked}
+        position={index + 1}
+        total={decisions.length}
+        onReply={(reply) => onDecisionReply(decision, reply)}
+      />
+    ));
+  // Anything that needs the user's answer keeps the work frame open, whether it is a
+  // runtime request or an Agent question; collapsed frames render them outside.
+  const pendingCards = [...decisionCards, ...choiceCards("working")];
   return (
+    <ArtifactScope value={scope}>
     <article
       className={`turn-interaction ${isWorking ? "active" : "completed"}`}
       data-turn-id={turn.turn_id}
     >
-      {!!turn.user_entries.filter(
-        (entry) => entry.kind !== "approval" && entry.kind !== "resume_directly",
-      ).length && (
+      {visibleUserEntries.length > 0 && (
         <section className="turn-user-frame" data-user-message-anchor>
           <div className={`turn-user-content${systemOnlyFrame ? " system-only" : ""}`}>
-            {turn.user_entries
-              .map((entry, roleIndex) => ({ entry, roleIndex }))
-              .filter(
-                ({ entry }) =>
-                  entry.kind !== "approval" && entry.kind !== "resume_directly",
-              )
-              .map(({ entry, roleIndex }) => {
-                const timerParts =
-                  entry.kind === "timer" ? parseTimerEntryText(entry.text) : null;
-                // "mailbox" carries delivered mail, "mailbox_status" carries
-                // read/timeout/discarded/failed notices; legacy history only
-                // has the [mailbox] prefix, so keep it as a fallback.
-                const isMailboxEntry =
-                  entry.kind === "mailbox" ||
-                  entry.kind === "mailbox_status" ||
-                  entry.text.startsWith("[mailbox] ");
-                const isSystemTriggered = isSystemTriggeredEntry(entry);
-                const mailboxText = isMailboxEntry
-                  ? entry.text.replace(/^\[mailbox\]\s*/, "")
-                  : null;
-                // Delivered mail splits into "<sender> 发来 mail:" meta and the
-                // bare body; receipt/status notices keep the whole line as meta.
-                const mailboxParts = isMailboxEntry
-                  ? parseMailboxEntryText(entry.text)
-                  : null;
-                return (
-                <div
-                  className={`turn-user-entry ${isMailboxEntry ? "mailbox" : entry.kind}${isSystemTriggered ? " system-triggered" : ""}`}
-                  key={`${entry.created_at_ms}-${roleIndex}`}
+            {visibleUserEntries.map(({ entry, roleIndex, systemKind }) => (
+              <div
+                className={`turn-user-entry ${systemKind ?? entry.kind}${systemKind ? " system-triggered" : ""}`}
+                key={`${entry.created_at_ms}-${roleIndex}`}
+              >
+                <button
+                  type="button"
+                  className="chat-message-delete user-message-delete"
+                  title="Delete this message from the conversation and raw chat log"
+                  aria-label="Delete user message"
+                  disabled={!canDeleteConversationContent}
+                  onClick={() =>
+                    onRequestMessageDelete({
+                      sessionId,
+                      turnId: turn.turn_id,
+                      role: "user",
+                      roleIndex,
+                      preview: entry.text,
+                    })
+                  }
                 >
-                  <button
-                    type="button"
-                    className="chat-message-delete user-message-delete"
-                    title="Delete this message from the conversation and raw chat log"
-                    aria-label="Delete user message"
-                    disabled={!canDeleteConversationContent}
-                    onClick={() =>
-                      onRequestMessageDelete({
-                        sessionId,
-                        turnId: turn.turn_id,
-                        role: "user",
-                        roleIndex,
-                        preview: entry.text,
-                      })
-                    }
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                  {entry.kind === "supplement" && !isMailboxEntry && (
-                    <span>{t("composer.supplementTag")}</span>
-                  )}
-                  {timerParts && (
-                    <div className="timer-entry-head">
-                      <span className="timer-entry-badge" aria-hidden="true">
-                        <AlarmClock size={11} />
-                      </span>
-                      <span>
-                        {timerParts.name ? t("timer.headPrefix") : t("timer.timerTag")}
-                      </span>
-                      {timerParts.name && <b className="timer-entry-name">{timerParts.name}</b>}
-                      <span>{t("timer.triggerTag")}</span>
-                    </div>
-                  )}
-                  {isMailboxEntry && (
-                    <div className="mailbox-entry-head">
-                      <span className="mailbox-entry-badge" aria-hidden="true">
-                        <Mail size={11} />
-                      </span>
-                      {mailboxParts ? (
-                        <span>{t("mailbox.mailFrom", { sender: mailboxParts.sender })}</span>
-                      ) : (
-                        <span>{mailboxText}</span>
-                      )}
-                    </div>
-                  )}
-                  {isSystemTriggered ? (
-                    mailboxParts ? (
-                      mailboxParts.body.length > 0 && (
-                        <CollapsibleSystemEntryText text={mailboxParts.body} />
-                      )
-                    ) : timerParts && timerParts.prompt.length > 0 ? (
-                      <CollapsibleSystemEntryText text={timerParts.prompt} />
-                    ) : null
-                  ) : (
-                    <UserText
-                      text={timerParts ? timerParts.prompt : (mailboxText ?? entry.text)}
-                    />
-                  )}
-                  {(
-                    entry.worker_roles ??
-                    (entry.worker_role ? [entry.worker_role] : [])
-                  ).length > 0 && (
-                    <div
-                      className="turn-entry-roles"
-                      aria-label={t("roles.appliedAria", { names: (entry.worker_roles ?? (entry.worker_role ? [entry.worker_role] : [])).map((role) => role.name).join("、") })}
-                    >
-                      <BriefcaseBusiness size={12} />
-                      <span>Role</span>
-                      {(
-                        entry.worker_roles ??
-                        (entry.worker_role ? [entry.worker_role] : [])
-                      ).map((role) => (
-                        <b key={role.id} title={role.description}>
-                          {role.name}
-                        </b>
-                      ))}
-                    </div>
-                  )}
-                  {!!entry.attachments?.length && (
-                    <div className="turn-entry-attachments">
-                      {entry.attachments.map((attachment) => (
-                        <span key={attachment.id} title={attachment.path}>
-                          <Paperclip size={13} />
-                          <i aria-hidden="true">:</i>
-                          <b>{attachment.name}</b>
-                          <small>{formatBytes(attachment.bytes)}</small>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  <time
-                    className="turn-entry-time"
-                    dateTime={new Date(entry.created_at_ms).toISOString()}
-                    data-time={formatUserEntryTime(entry.created_at_ms)}
-                    aria-label={formatUserEntryTime(entry.created_at_ms)}
-                  />
-                </div>
-                );
-              })}
+                  <Trash2 size={13} />
+                </button>
+                <UserEntryContent entry={entry} />
+                <time
+                  className="turn-entry-time"
+                  dateTime={new Date(entry.created_at_ms).toISOString()}
+                  data-time={formatUserEntryTime(entry.created_at_ms)}
+                  aria-label={formatUserEntryTime(entry.created_at_ms)}
+                />
+              </div>
+            ))}
           </div>
         </section>
       )}
-      {showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0) && (
+      {showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0 || turnChoices.length > 0) && (
         <section
-          className={`turn-assistant-frame ${isWorking ? "working" : interrupted ? "interrupted" : turn.state} ${workStreamVisible ? "" : "collapsed-work"}`}
+          className={`turn-assistant-frame ${isWorking ? "working" : interrupted ? "interrupted" : turn.state} ${workStreamVisible ? "" : "collapsed-work"}${!workStreamVisible && pendingCards.length > 0 ? " decision-open" : ""}`}
         >
           {canToggleWorkStream && (
             <div className="turn-assistant-heading">
@@ -14136,6 +14698,7 @@ const TurnInteraction = memo(function TurnInteraction({
                   const currentMetrics = {
                     scrollTop: event.currentTarget.scrollTop,
                     scrollHeight: event.currentTarget.scrollHeight,
+                    clientHeight: event.currentTarget.clientHeight,
                   };
                   const previousMetrics = lastWorkScrollMetricsRef.current;
                   const userScrollUp = previousMetrics
@@ -14176,6 +14739,7 @@ const TurnInteraction = memo(function TurnInteraction({
                   {/* 展开态复用流式呈现：折叠只是折叠，不换另一套行渲染。 */}
                   <StreamWorkProvider value={isWorking}>
                     <StreamActivityPresentation
+                      events={turn.events}
                       activities={workItems.flatMap(({ activity }) =>
                         activity ? [activity] : [],
                       )}
@@ -14201,17 +14765,8 @@ const TurnInteraction = memo(function TurnInteraction({
                       })}
                     </button>
                   )}
-                  {decisions.map((decision, index) => (
-                    <InlineDecision
-                      key={decisionKey(decision)}
-                      decision={decision}
-                      pending={pendingDecisionKeys.has(decisionKey(decision))}
-                      locked={sessionInteractionLocked}
-                      position={index + 1}
-                      total={decisions.length}
-                      onReply={(reply) => onDecisionReply(decision, reply)}
-                    />
-                  ))}
+                  {decisionCards}
+                  {choiceCards("working")}
                 </div>
               </div>
               {hasLiveUsage && <LiveTurnUsage turn={turn} />}
@@ -14230,6 +14785,11 @@ const TurnInteraction = memo(function TurnInteraction({
               )}
             </div>
           )}
+          {!workStreamVisible && pendingCards.length > 0 && (
+            <div className="turn-work-panel turn-decision-panel">
+              <div className="turn-work-scroll has-content">{pendingCards}</div>
+            </div>
+          )}
         </section>
       )}
       {/* 用户反馈：重启后「本轮文件修改」总结卡片不见了——它原来只在归档布局里
@@ -14237,6 +14797,11 @@ const TurnInteraction = memo(function TurnInteraction({
           哪些文件的独立信息，不该取决于过程区怎么展示，所以两种布局都渲染。 */}
       {showWorkFrame && !isWorking && turnEditsSummary.edits.length > 0 && (
         <TurnEditsSummaryBox summary={turnEditsSummary} />
+      )}
+      {turn.state !== "working" && turn.state !== "pending" && (
+        <ConfirmedDiagrams value={turn.events}>
+          <TurnDiagramsSummaryBox turn={turn} confirmed={confirmedDrawings} />
+        </ConfirmedDiagrams>
       )}
       {persistentToolGenItems.length > 0 && (
         <div className="turn-persistent-toolgen" aria-label="ToolGen result">
@@ -14308,7 +14873,9 @@ const TurnInteraction = memo(function TurnInteraction({
             />
           </section>
         )}
+      {choiceCards("final")}
     </article>
+    </ArtifactScope>
   );
 }, areTurnInteractionPropsEqual);
 
@@ -14330,16 +14897,27 @@ function areTurnInteractionPropsEqual(
     previous.onDecisionReply !== next.onDecisionReply ||
     previous.onRequestToolGen !== next.onRequestToolGen ||
     previous.onRequestMessageDelete !== next.onRequestMessageDelete ||
+    previous.onChoiceReply !== next.onChoiceReply ||
     previous.decisions.length !== next.decisions.length
   )
     return false;
-  return previous.decisions.every((decision, index) => {
+  const decisionsEqual = previous.decisions.every((decision, index) => {
     const nextDecision = next.decisions[index];
     return (
       decision === nextDecision &&
       previous.pendingDecisionKeys.has(decisionKey(decision)) ===
         next.pendingDecisionKeys.has(decisionKey(nextDecision))
     );
+  });
+  if (!decisionsEqual) return false;
+  // Only this turn's questions matter; other turns' choice updates must not rerender it.
+  const key = sessionTurnKey(previous.sessionId, previous.turn.turn_id);
+  const before = previous.choicesByTurn.get(key) ?? EMPTY_CHOICES;
+  const after = next.choicesByTurn.get(key) ?? EMPTY_CHOICES;
+  return before.length === after.length && before.every((choice, index) => {
+    const nextChoice = after[index];
+    return choice === nextChoice &&
+      previous.pendingChoiceIds.has(choice.id) === next.pendingChoiceIds.has(nextChoice.id);
   });
 }
 
@@ -14383,6 +14961,12 @@ function subscribeStreamInteraction(update: () => void) {
 let streamScrollGap = 0;
 let streamScrollGapHost: HTMLElement | null = null;
 let streamScrollGapContent = 0;
+const foldPinListeners = new WeakMap<HTMLElement, (metrics: ReturnType<typeof pinFoldBottom>) => void>();
+
+function pinStreamFold(viewport: HTMLElement) {
+  const metrics = pinFoldBottom(viewport, streamScrollGap);
+  foldPinListeners.get(viewport)?.(metrics);
+}
 
 // 用户反馈：工作时空槽能被滚成整屏空白，把聊天区顶出屏幕。空槽只是布局锚、不是
 // 可读内容，因此两层约束：预留仍按整块高度（收拢期间不跳动），但
@@ -14434,8 +15018,14 @@ function consumeStreamScrollGap(viewport: HTMLElement) {
   const content = viewport.scrollHeight - streamScrollGap;
   const growth = content - streamScrollGapContent;
   streamScrollGapContent = content;
-  if (growth > 0 && streamScrollGap > 0)
-    applyStreamScrollGap(streamScrollGap - growth);
+  if (!(growth > 0 && streamScrollGap > 0)) return;
+  // 用户反馈：收拢后视图偶尔停在最新内容下方几像素的空白里。吃掉空槽会让滚动
+  // 范围底边上移，浏览器把贴底的 scrollTop 夹到新的滚动范围底边（仍含剩余空槽），
+  // 而 scroll 处理器要到下一帧才把它拉回内容底边。贴底状态下同帧重新钉到内容
+  // 底边，不留给空白任何可见窗口；用户正在阅读上方时不动。
+  const pinned = viewport.scrollTop >= streamContentScrollTop(viewport) - 1;
+  applyStreamScrollGap(streamScrollGap - growth);
+  if (pinned) pinStreamFold(viewport);
 }
 
 // 收纳前先在底部预留同样高度的空槽。收拢期间整段变矮时，浏览器不会再因为新
@@ -14446,10 +15036,13 @@ function reserveStreamScrollGap(height: number, viewport: HTMLElement) {
   // 预留按整块高度：收拢期间总高度不缩水，贴底状态才不会被浏览器夹。
   const reserved = Math.min(height, streamScrollGapLimit - streamScrollGap);
   if (!(reserved > 0.5)) return;
-  const pinned =
-    viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 1;
+  // 贴底判定看「内容底边」而不是滚动范围底边：跟随着本来就停在空槽上沿，
+  // 用 max-scrollTop 判定会在已有空槽时把贴底误判为未贴底，下一次收拢就不预留。
+  // 已到达或越过内容底边（落在空槽内，scrollTop 只会因取整略大）都算贴底；
+  // 只有明显停在内容底边之上才是用户在阅读上方。
+  const pinned = viewport.scrollTop >= streamContentScrollTop(viewport) - 1;
   applyStreamScrollGap(streamScrollGap + reserved);
-  if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
+  if (pinned) pinStreamFold(viewport);
   streamScrollGapContent = viewport.scrollHeight - streamScrollGap;
 }
 
@@ -14468,7 +15061,12 @@ function StreamProcess({ closing, onArchived, hostId, children }: {
       return;
     }
     const viewport = node.closest<HTMLElement>(".chat-scroll");
-    let followBottom = !!viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 100;
+    // 判定贴底看「内容底边」而不是滚动范围底边：跟随者本来就停在预留空槽的
+    // 上沿，空槽越大离滚动范围底边越远，用后者会把贴底误判为远离底部，收拢
+    // 期间新内容变高时就不跟随，视图停在收拢前的旧位置。
+    let followBottom =
+      !!viewport &&
+      streamContentScrollTop(viewport) - viewport.scrollTop < 100;
     let frame = 0;
     const stopFollowing = () => { followBottom = false; cancelAnimationFrame(frame); };
     viewport?.addEventListener("wheel", stopFollowing, { passive: true });
@@ -14562,7 +15160,8 @@ function ModelRetryStatusPill({ status }: { status: ActiveModelRetryStatus }) {
   );
 }
 
-function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activities, responseArriving }: {
+function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activities, responseArriving, events }: {
+  events: WebTurn["events"];
   responseArriving: boolean;
   thoughtText: string;
   thoughtTimelineSeq?: number;
@@ -14603,10 +15202,11 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
   // turn-stream-tools 容器，否则非流式验收会看到泄漏的 provisional UI。
   if (uniqueEntries.length === 0) return null;
   const groups: (typeof entries)[] = [];
-  // Timer lifecycle rows are standalone system-status lines in stream mode
-  // too: they never merge into the foldable tool runs.
-  const foldable = (entry: { activity?: { tone?: string; timer?: unknown } | null } | undefined) =>
-    entry?.activity?.tone === "action" && !entry.activity.timer;
+  // Built-in system-tool banners (timer, memo, mail, memory, compression) are
+  // standalone status lines in stream mode too: they never merge into the
+  // foldable "tools xN" runs and stay visible in the rendering area.
+  const foldable = (entry: { activity?: { tone?: string; banner?: unknown } | null } | undefined) =>
+    entry?.activity?.tone === "action" && !entry.activity.banner;
   for (const entry of uniqueEntries) {
     const previous = groups.at(-1);
     if (previous && foldable(entry) && foldable(previous[0])) previous.push(entry);
@@ -14633,7 +15233,7 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
   };
   const isFoldableActionGroup = (group: (typeof renderedGroups)[number]) => {
     const head = groupHead(group);
-    return head?.activity?.tone === "action" && !head.activity.timer;
+    return head?.activity?.tone === "action" && !head.activity.banner;
   };
   for (let index = 0; index < renderedGroups.length; index++) {
     const next = renderedGroups[index];
@@ -14645,6 +15245,9 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
       // 已消费的空组截断回溯：更早文本已配给前面动作组，再向前会重复消费、
       // 同段文本渲染两遍（[remark1][remark2][动作][间隔][动作] 场景）。
       if (candidate.consumed) break;
+      // Visible milestones separate prose on either side; never pull a remark across them.
+      const kind = groupHead(candidate)?.activity?.kind;
+      if (kind === "published_diagram" || kind === "external_reply_notice") break;
       if (remarkSource === -1 && isRemarkGroup(candidate)) remarkSource = back;
       if (thoughtSource === -1 && isThoughtGroup(candidate)) thoughtSource = back;
       if (remarkSource !== -1) break;
@@ -14676,9 +15279,9 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
     {visibleGroups.map((group, index) => {
       const { key, activity } = group.entries[0];
       if (activity?.tone === "action") {
-        if (activity.timer)
+        if (activity.banner)
           return (
-            <div key={key} className="stream-tool-merged-item">
+            <div key={key} className="stream-tool-merged-item stream-tool-banner-item">
               <div><StreamToolRow activity={activity} /></div>
             </div>
           );
@@ -14694,15 +15297,21 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
           ? streamChapterIndex++
           : -1;
         return <StreamToolRun key={key} activities={group.entries.map(entry => entry.activity!)} superseded={superseded} handoffIds={handoffIds}
-          lead={leadEntry ? { text: leadText, markdown: !!leadEntry.activity, chapterIndex: leadChapterIndex } : undefined} />;
+          lead={leadEntry ? { text: leadText, markdown: !!leadEntry.activity, chapterIndex: leadChapterIndex, events } : undefined} />;
       }
       const previewText = group.entries[0].thoughtText;
       if (previewText)
-        return <div key={key} className="stream-thought-text" aria-label="Model thought preview"><StreamText text={previewText} /></div>;
+        return <div key={key} className="stream-thought-text" aria-label="Model thought preview">
+          <ConfirmedDiagrams value={events}><StreamText text={previewText} /></ConfirmedDiagrams>
+        </div>;
       const isProcessChapter = activity?.kind === "free_talk" && !!(activity.detail ?? "").trim();
       const chapterIndex = isProcessChapter ? streamChapterIndex++ : -1;
       return activity?.kind === "free_talk"
-          ? <div key={key} className="stream-thought-text" {...(chapterIndex >= 0 ? { "data-stream-chapter": chapterIndex } : {})}><StreamMarkdown text={activity.detail ?? ""} /></div>
+          ? <div key={key} className="stream-thought-text" {...(chapterIndex >= 0 ? { "data-stream-chapter": chapterIndex } : {})}>
+              <ConfirmedDiagrams value={events}>
+                <StreamMarkdown text={activity.detail ?? ""} />
+              </ConfirmedDiagrams>
+            </div>
           : activity ? <ActivityView key={key} activity={activity} /> : null;
     })}
   </section>;
@@ -14712,7 +15321,7 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
   activities: Activity[];
   superseded: boolean;
   handoffIds: Set<string>;
-  lead?: { text: string; markdown: boolean; chapterIndex: number };
+  lead?: { text: string; markdown: boolean; chapterIndex: number; events: WebTurn["events"] };
 }) {
   const showResults = useToolResultStatus();
   const [expanded, setExpanded] = useState(false);
@@ -14763,8 +15372,13 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
   const folded = merged && completedIds.size === activities.length;
   // 收纳开始前按当前整块高度预留底部空槽，见 reserveStreamScrollGap：变化期间
   // 总高度不缩水，贴底状态下的 scrollTop 就不会被夹、上方内容不会整体下移。
+  // A restored group mounts already folded. There is no height to lose:
+  // reserving a gap here forces a layout read/write cycle for every group.
+  const wasMerged = useRef(merged);
   useLayoutEffect(() => {
-    const run = merged ? runRef.current : null;
+    const folding = merged && !wasMerged.current;
+    wasMerged.current = merged;
+    const run = folding ? runRef.current : null;
     const viewport = run?.closest<HTMLElement>(".chat-scroll");
     if (!run || !viewport) return;
     reserveStreamScrollGap(run.getBoundingClientRect().height, viewport);
@@ -14801,22 +15415,33 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
   // 含换行、列表、代码、表格或强调标记的富文本保持块级渲染（胶囊靠右另起一行），
   // 避免把 markdown 段落结构压成一行。
   const leadInline = !!lead && !/[\n*_\[\]`|]|^\s*(?:[-+]|\d+\.)\s/.test(lead.text.trim());
+  // Folded rows stay mounted at zero height, so DOM neighbours aren't
+  // necessarily visual neighbours. Track only this render's visible rows.
+  let previousVisibleWasEdit = false;
   return <div ref={runRef} className={`stream-tool-run${folded ? " merged" : ""}`}>
     {lead ? (
       <div className={`stream-thought-text stream-tool-lead${leadInline ? " inline" : ""}`} {...(lead.chapterIndex >= 0 ? { "data-stream-chapter": lead.chapterIndex } : {})}>
         {leadInline
           ? <span className="stream-tool-lead-text">{lead.text}</span>
-          : lead.markdown ? <StreamMarkdown text={lead.text} /> : <StreamText text={lead.text} />}
+          : <ConfirmedDiagrams value={lead.events}>
+              {lead.markdown ? <StreamMarkdown text={lead.text} /> : <StreamText text={lead.text} />}
+            </ConfirmedDiagrams>}
         {leadInline ? toggleButton : null}
       </div>
     ) : null}
     {leadInline ? null : toggleButton}
     {activities.map((activity, index) => {
       const mergeable = completedIds.has(activity.id);
-      return <div key={activity.id} className={`stream-tool-merged-item${mergeable ? " stream-tool-mergeable" : ""}${merged && mergeable ? " merged" : ""}`} inert={merged && mergeable}>
+      const hidden = merged && mergeable;
+      const isEdit = !!activity.edits?.length;
+      const followsEdit = previousVisibleWasEdit && isEdit;
+      if (!hidden) previousVisibleWasEdit = isEdit;
+      return <div key={activity.id}
+        className={`stream-tool-merged-item${mergeable ? " stream-tool-mergeable" : ""}${hidden ? " merged" : ""}${followsEdit ? " adjacent-edit" : ""}`}
+        inert={hidden}>
         {/* 一次性收缩：行一旦被收纳（完成且 handoff/superseded），命令预览永久单行 */}
         {/* 用户反馈：多条命令的结果框同时展开再一起收起，是收拢幅度和跳动的大头。
-            只让最下面一条自动展开结果预览；上面几条保留行尾眼睛徽章可手动展开。 */}
+            只让最下面一条自动预览；其余结果随工具行手动展开。 */}
         <div><StreamToolRow activity={activity} previewLead={index === activities.length - 1} absorbed={!isToolActivityRunning(activity.tool_status || TOOL_STATUS_RUNNING) && (superseded || handoffIds.has(activity.id))} /></div>
       </div>;
     })}
@@ -14866,7 +15491,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
     activity.tool_name || activity.title,
     activity.tool_mode,
   );
-  const structuredInvocation = !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
+  const structuredInvocation = !!activity.banner || !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
   const code = activity.code?.trim();
   // 收纳前（运行中或新近完成）命令体最多 5 行；收纳后永久单行。
   // 用户反馈：收纳要连续、不能瞬移——先把整块平滑收拢，收拢结束再换成收纳后的
@@ -14886,7 +15511,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
   // 用户反馈：run_bash 编辑行的标题曾只显示文件路径（与下方修改行重复），
   // 看起来像「没有标题」。命令文本存在时优先作为横幅标题。
   const invocationPreview = !structuredInvocation || !!activity.run_bash_edit ? toolInvocationPreview(activity) : undefined;
-  const detail = activity.detail?.trim();
+  const detail = activity.banner ? undefined : activity.detail?.trim();
   const [liveElapsedMs, setLiveElapsedMs] = useState(() =>
     Math.max(0, Date.now() - activity.createdAt),
   );
@@ -14903,17 +15528,13 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
   const hasEdits = !!activity.edits?.length;
   const [expanded, setExpanded] = useState(() => hasEdits);
   const [manuallyToggled, setManuallyToggled] = useState(false);
-  // 用户反馈：结果预览自动展开显示（运行中/未收纳常驻 tail，持续刷新）；不展示
-  // 「结果预览」标签；被收纳或手动收起后仅在工具行尾保留图标徽章可再展开。
+  // 手动展开工具行同时查看结果。只允许组尾自动预览，收纳动画结束再撤掉；
+  // 选中文字临时撑开折叠区、自动展示 diff 都不是用户请求查看输出。
   const resultPreview = activity.result_preview;
-  const [previewReopened, setPreviewReopened] = useState(false);
-  const [previewDismissed, setPreviewDismissed] = useState(false);
-  // 用户反馈：带文件修改证据的命令优先显示 diff 框，不再默认展开结果预览；
-  // 预览只在用户主动点行尾眼睛徽章后出现。
-  // 只有组里最下面那条命令自动展开结果预览（previewLead）；其余行默认收起，
-  // 避免多条结果框同时占据高度、再一起收起时的整页跳动。
   const previewDuringWork = useToolPreviewDuringWork();
-  const previewVisible = !!resultPreview && !previewDismissed && (previewReopened || (previewDuringWork && previewLead && !hasEdits && (running || !settledAbsorbed)));
+  const previewVisible = !!resultPreview && (manuallyToggled
+    ? expanded
+    : previewDuringWork && previewLead && !hasEdits && (running || !settledAbsorbed));
   const rowRef = useRef<HTMLDivElement>(null);
   const [interactionHeld, setInteractionHeld] = useState(false);
   useEffect(() => {
@@ -14932,7 +15553,10 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
   }, []);
   const open = expanded || interactionHeld;
   const editsAutoOpen = hasEdits && !manuallyToggled;
-  const hasExpandableDetail = !!code || !!detail || !!activity.edits?.length;
+  const { size, detailSize } = toolResultSizes(activity);
+  const hasDetail = !!code || !!detail || !!activity.edits?.length || !!activity.tool_input || !!detailSize;
+  const hasExpandableDetail = hasDetail || !!resultPreview;
+  const outputOpen = hasDetail ? open : previewVisible;
   // 用户反馈：选中 diff / 输出里的文字时，不要顺带展开命令（会导致页面跳动）。
   const { onPointerDown: trackSelectionGesture, ignoreToggle } = useSelectionGestureGuard();
   const toggle = (event?: { clientX: number; clientY: number }) => {
@@ -14945,7 +15569,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
       return;
     }
     setManuallyToggled(true);
-    setExpanded(current => !current);
+    setExpanded(!outputOpen);
   };
   const revealDiffOnly = () => {
     // Back to the diff-only auto state while the fold stays open: used by the
@@ -14958,8 +15582,8 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
     <div ref={rowRef} className={`stream-tool-row${running ? " running" : ""}`}>
       <div className={`stream-tool-head${hasExpandableDetail ? " stream-tool-toggle" : ""}`}
         role={hasExpandableDetail ? "button" : undefined} tabIndex={hasExpandableDetail ? 0 : undefined}
-        aria-expanded={hasExpandableDetail ? open : undefined}
-        aria-label={hasExpandableDetail ? (open ? t("tools.collapseOutput") : t("tools.expandOutput")) : undefined}
+        aria-expanded={hasExpandableDetail ? outputOpen : undefined}
+        aria-label={hasExpandableDetail ? (outputOpen && !editsAutoOpen ? t("tools.collapseOutput") : t("tools.expandOutput")) : undefined}
         onPointerDown={hasExpandableDetail ? trackSelectionGesture : undefined}
         onClick={hasExpandableDetail ? event => toggle(event) : undefined}
         onKeyDown={hasExpandableDetail ? event => {
@@ -14971,23 +15595,26 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
             <span className="stream-tool-dot" aria-hidden="true" />
           </span>
         )}
+        {activity.banner ? (
+          <ToolBanner banner={activity.banner} />
+        ) : (
+          <>
         <b><ToolActivityIcon activity={activity} toolName={toolName} failed={isToolActivityFailed(status)} /></b>
         {status === "background_running" && <span className="stream-tool-background">(bg)</span>}
         {/* 标题层级：命令文本 > run_bash 编辑路径（无命令文本时）> 结构化调用 > 首个文件名回退。 */}
-        {(!open || editsAutoOpen) && invocationPreview ? <span className="stream-tool-command-preview tool-invocation-preview" title={invocationPreview}>{invocationPreview.replace(/\s+/g, " ")}{multilineCommand ? " …" : ""}</span> : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? <span className="stream-tool-command-preview tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</span> : null}
+            {(!open || editsAutoOpen) && invocationPreview ? <span className="stream-tool-command-preview tool-invocation-preview" title={invocationPreview}>{invocationPreview.replace(/\s+/g, " ")}{multilineCommand ? " …" : ""}</span> : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? <span className="stream-tool-command-preview tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</span> : null}
+          </>
+        )}
         {!running && activity.edits?.length ? <FileEditsChip edits={activity.edits} onActivate={revealDiffOnly} /> : null}
         {((running
           ? liveElapsedMs
           : activity.elapsed_ms) !== undefined ||
-          activity.tool_output_bytes !== undefined) && (() => {
+          size !== undefined) && (() => {
           const elapsed = running
             ? formatLiveElapsed(liveElapsedMs)
             : activity.elapsed_ms !== undefined
               ? formatToolElapsed(activity.elapsed_ms!)
               : undefined;
-          const size = activity.tool_output_bytes !== undefined
-            ? formatResultBytes(activity.tool_output_bytes)
-            : undefined;
           return (
             <span className="stream-tool-meta">
               {size !== undefined && (
@@ -15009,19 +15636,6 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
             </span>
           );
         })()}
-        {!running && resultPreview && !previewVisible && (
-          <button
-            type="button"
-            className="stream-tool-result-reopen"
-            onClick={event => {
-              event.stopPropagation();
-              setPreviewReopened(true);
-            }}
-            aria-label={t("tools.resultPreview")}
-          >
-            <Eye size={12} aria-hidden="true" />
-          </button>
-        )}
       </div>
       <div className={`stream-tool-fold${open ? " expanded" : ""}`} inert={!open}>
         <div>
@@ -15037,31 +15651,36 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
           )}
           {activity.edits?.length ? <FileEditsPanel edits={activity.edits} /> : null}
           {!editsAutoOpen && detail && <div className="stream-tool-detail">{detail}</div>}
+          {open && activity.banner && <ToolBannerDetails activity={activity} size={detailSize} />}
         </div>
       </div>
       {previewVisible && (
         <StreamToolResultPreview
           text={resultPreview}
           running={running}
-          onCollapse={() => setPreviewDismissed(true)}
+          onCollapse={hasEdits ? revealDiffOnly : () => {
+            setManuallyToggled(true);
+            setExpanded(false);
+          }}
         />
       )}
     </div>
   );
 }, (previous, next) => {
-  if (previous.absorbed !== next.absorbed) return false;
+  if (previous.absorbed !== next.absorbed || previous.previewLead !== next.previewLead) return false;
   const a = previous.activity;
   const b = next.activity;
   return a.id === b.id && a.tool_status === b.tool_status && a.tool_name === b.tool_name &&
     a.tool_mode === b.tool_mode && a.title === b.title && a.code === b.code && a.detail === b.detail &&
     a.tool_output_bytes === b.tool_output_bytes && a.result_preview === b.result_preview && a.elapsed_ms === b.elapsed_ms && JSON.stringify(a.memory_search) === JSON.stringify(b.memory_search) &&
+    a.detail === b.detail && JSON.stringify(a.banner) === JSON.stringify(b.banner) && JSON.stringify(a.tool_input) === JSON.stringify(b.tool_input) &&
     JSON.stringify(a.self_tool) === JSON.stringify(b.self_tool) && JSON.stringify(a.readfile) === JSON.stringify(b.readfile) &&
     JSON.stringify(a.run_bash_edit) === JSON.stringify(b.run_bash_edit) &&
     JSON.stringify(a.edits) === JSON.stringify(b.edits);
 });
 
 // 结果预览框：内容优先（不渲染「结果预览」标题），运行中持续刷新 tail
-// （aria-live + 呼吸点），可随时手动收起；重新展开由工具行尾的图标徽章承担。
+// （aria-live + 呼吸点），可随时手动收起，点击工具行重新展开。
 // 仅展示 tail；文本允许复制，展示前逐行执行敏感信息脱敏，与 diff 行为一致。
 const StreamToolResultPreview = memo(function StreamToolResultPreview({
   text,
@@ -15263,6 +15882,7 @@ function TurnAnswerDelivery({
       {streamRetained && <StreamProcess closing={turn.state !== "working" && streamArchive} onArchived={onStreamArchived} hostId={processHostId}>
         <StreamWorkProvider value={streamWorking}>
           <StreamActivityPresentation
+            events={turn.events}
             thoughtText={intermediate && !retainedThought ? thoughtText : ""}
             thoughtTimelineSeq={preview?.timeline_seq}
             activities={streamTools}
@@ -15272,22 +15892,24 @@ function TurnAnswerDelivery({
       </StreamProcess>}
       {hasPreview && preview?.interruption && <div className="response-preview-interruption" role="status">{preview.interruption === "cancelled" ? t("interim.previewStopped") : preview.interruption === "network_error" ? t("interim.previewNetworkError") : t("interim.previewModelError")}</div>}
       {(hasFinal || !!previewText) && (
-        <FinalAnswerDelivery
-          text={deliveredText}
-          layoutKey={`${streamRetained}:${workExpanded}`}
-          processSections={processSections}
-          processHostId={streamRetained ? processHostId : undefined}
-          provisional={!hasFinal}
-          streaming={!hasFinal && preview?.response?.status === "streaming"}
-          completion={turn.completion}
-          toolGenPending={toolGenPending}
-          toolGenBlocked={toolGenBlocked}
-          favorite={favorite}
-          favoritePending={favoritePending}
-          onToggleFavorite={onToggleFavorite}
-          onToolGen={onToolGen}
-          onDelete={onDelete}
-        />
+        <ConfirmedDiagrams value={turn.events}>
+            <FinalAnswerDelivery
+              text={deliveredText}
+              layoutKey={`${streamRetained}:${workExpanded}`}
+              processSections={processSections}
+              processHostId={streamRetained ? processHostId : undefined}
+              provisional={!hasFinal}
+              streaming={!hasFinal && preview?.response?.status === "streaming"}
+              completion={turn.completion}
+              toolGenPending={toolGenPending}
+              toolGenBlocked={toolGenBlocked}
+              favorite={favorite}
+              favoritePending={favoritePending}
+              onToggleFavorite={onToggleFavorite}
+              onToolGen={onToolGen}
+              onDelete={onDelete}
+            />
+        </ConfirmedDiagrams>
       )}
       {streamUiMode && streamWorking && modelRetryStatus && (
         <ModelRetryStatusPill status={modelRetryStatus} />
@@ -15819,8 +16441,7 @@ function FinalAnswerContent({ text, provisional = false, layoutKey, processSecti
         : new ResizeObserver(refresh);
     resizeObserver?.observe(content);
     resizeObserver?.observe(viewport);
-    const mutationObserver = new MutationObserver(refresh);
-    mutationObserver.observe(content, { childList: true, subtree: true });
+    const mutationObserver = observeTimelineContent(content, refresh);
     return () => {
       setScrollListening(false);
       window.removeEventListener(
@@ -16045,19 +16666,40 @@ function FinalAnswerContent({ text, provisional = false, layoutKey, processSecti
 
 function ContextDonut({
   ratio,
-  size = 16,
+  size = 15,
+  composition,
 }: {
   ratio: number;
   size?: number;
+  /** Optional three-way split of the same exact usage: resident / thinking / interaction. */
+  composition?: import("./protocol").ContextComposition;
 }) {
   const clamped = Math.max(0, Math.min(100, ratio));
   const stroke = size >= 20 ? 2.8 : 2;
   const radius = (size - stroke) / 2;
   const circumference = 2 * Math.PI * radius;
+  const filled = (clamped / 100) * circumference;
   const level = clamped >= 90 ? "critical" : clamped >= 75 ? "warning" : "normal";
+  // The home ring folds the seven Host parts into three: everything the
+  // runtime keeps resident, retained thinking, and ordinary interaction.
+  const shares = composition && composition.prompt_tokens > 0
+    ? (() => {
+        const pick = (...parts: import("./protocol").ContextPart[]) =>
+          composition.parts.filter((part) => parts.includes(part.part)).reduce((sum, part) => sum + part.tokens, 0);
+        const resident = pick("system_prompt", "tool_descriptions", "resident_guidance", "skill_descriptions", "mcp");
+        const thinking = pick("thinking");
+        const interaction = pick("interaction");
+        const total = resident + thinking + interaction || 1;
+        return [
+          { className: "resident", length: (resident / total) * filled },
+          { className: "thinking", length: (thinking / total) * filled },
+          { className: "interaction", length: (interaction / total) * filled },
+        ];
+      })()
+    : null;
   return (
     <svg
-      className={`context-donut ${level}`}
+      className={`context-donut ${level}${shares ? " split" : ""}`}
       width={size}
       height={size}
       viewBox={`0 0 ${size} ${size}`}
@@ -16071,17 +16713,39 @@ function ContextDonut({
         fill="none"
         strokeWidth={stroke}
       />
-      <circle
-        className="context-donut-value"
-        cx={size / 2}
-        cy={size / 2}
-        r={radius}
-        fill="none"
-        strokeWidth={stroke}
-        strokeDasharray={`${(clamped / 100) * circumference} ${circumference}`}
-        strokeLinecap="round"
-        transform={`rotate(-90 ${size / 2} ${size / 2})`}
-      />
+      {shares ? (
+        shares.map((share, index) => {
+          // Lay the three arcs end to end inside the filled span; each dash
+          // is its own length, offset by the arcs before it.
+          const offset = shares.slice(0, index).reduce((sum, item) => sum + item.length, 0);
+          return (
+            <circle
+              key={share.className}
+              className={`context-donut-value ${share.className}`}
+              cx={size / 2}
+              cy={size / 2}
+              r={radius}
+              fill="none"
+              strokeWidth={stroke}
+              strokeDasharray={`${share.length} ${circumference - share.length}`}
+              strokeDashoffset={-offset}
+              transform={`rotate(-90 ${size / 2} ${size / 2})`}
+            />
+          );
+        })
+      ) : (
+        <circle
+          className="context-donut-value"
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          strokeWidth={stroke}
+          strokeDasharray={`${filled} ${circumference}`}
+          strokeLinecap="round"
+          transform={`rotate(-90 ${size / 2} ${size / 2})`}
+        />
+      )}
     </svg>
   );
 }
@@ -16109,6 +16773,8 @@ function HeaderModelControl({
   endpointLabel,
   reasoningOptions,
   reasoningValue,
+  reasoningTransient = false,
+  contextComposition,
   defaultEffort,
   reasoningLocked,
   contextUsed,
@@ -16117,7 +16783,13 @@ function HeaderModelControl({
   compressPending,
   buttonRef,
   onReasoningChange,
+  reasoningAutoAdjust,
+  onReasoningAutoAdjustChange,
   onContextLimitChange,
+  includeReasoning,
+  includeReasoningOverridden,
+  onIncludeReasoningChange,
+  onNativeCompactionChange,
   onCompact,
   onClear,
   onOpenModelPanel,
@@ -16130,8 +16802,16 @@ function HeaderModelControl({
   endpointLabel: string;
   reasoningOptions: string[];
   reasoningValue: string;
+  /** The live request level differs from the user's saved selection. */
+  reasoningTransient?: boolean;
+  /** Three-way context split for the ring; omitted when usage is not a model_response reading. */
+  contextComposition?: import("./protocol").ContextComposition;
   defaultEffort: string;
   reasoningLocked: boolean;
+  /** The user's "allow automatic adjustment" switch for the active endpoint.
+   * Model steps last only for this Turn. Manual picks set the default. */
+  reasoningAutoAdjust: boolean;
+  onReasoningAutoAdjustChange: (enabled: boolean) => void;
   contextUsed: number;
   contextLimit: number | undefined;
   contextOverride: boolean;
@@ -16139,6 +16819,14 @@ function HeaderModelControl({
   buttonRef: MutableRefObject<HTMLButtonElement | null>;
   onReasoningChange: (effort: string) => void;
   onContextLimitChange: (tokens: number | null) => void;
+  /** Host projection of this Agent's thinking-chain switch and whether it is
+   * pinned here instead of following the system default. */
+  includeReasoning: boolean;
+  includeReasoningOverridden: boolean;
+  onIncludeReasoningChange: (enabled: boolean | null) => void;
+  /** Null when no session is bound; the row itself only renders once the
+   * endpoint demonstrated the capability. */
+  onNativeCompactionChange: ((enabled: boolean) => void) | null;
   onCompact: (() => boolean) | null;
   onClear: (() => void) | null;
   onOpenModelPanel: () => void;
@@ -16336,9 +17024,15 @@ function HeaderModelControl({
           {collapsedName}
         </span>
         {selectedReasoning && (
-          <span className="header-model-control-reasoning">{selectedReasoning}</span>
+          <span
+            className="header-model-control-reasoning"
+            data-transient={reasoningTransient ? "true" : undefined}
+            title={reasoningTransient ? t("headerModel.reasoningTransientHint") : undefined}
+          >
+            {selectedReasoning}
+          </span>
         )}
-        <ContextDonut ratio={ratio} size={15} />
+        <ContextDonut ratio={ratio} size={15} composition={contextComposition} />
         <ChevronDown className="header-model-control-chevron" size={11} aria-hidden="true" />
       </button>
       {open && (
@@ -16387,79 +17081,151 @@ function HeaderModelControl({
             ) : (
               <span className="header-model-popover-muted">{t("modelService.reasoningUnavailable")}</span>
             )}
-            <span />
-          </div>
-          <div className="header-model-popover-row">
-            <span className="header-model-popover-label">{t("headerModel.contextLength")}</span>
-            <span className="header-model-popover-length">
+            <label className="header-model-popover-toggle" title={t("headerModel.reasoningAutoAdjustHint")}>
               <input
-                type="number"
-                inputMode="numeric"
-                min={1}
-                max={MAX_LLM_INPUT_TOKENS_CEILING}
-                step={1}
-                value={lengthDraft}
-                disabled={!endpoint}
-                aria-label={t("headerModel.contextLength")}
-                onChange={(event) => setLengthDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    applyContextLength();
-                  }
-                }}
+                type="checkbox"
+                checked={reasoningAutoAdjust}
+                disabled={reasoningLocked || !session}
+                aria-label={t("headerModel.reasoningAutoAdjust")}
+                onChange={(event) => onReasoningAutoAdjustChange(event.target.checked)}
               />
-              <span>tokens</span>
-            </span>
-            <span className="header-model-popover-length-actions">
-              <button
-                type="button"
-                className="header-model-popover-action"
-                disabled={!endpoint || !draftDirty}
-                onClick={applyContextLength}
-              >
-                {t("headerModel.apply")}
-              </button>
-              <button
-                type="button"
-                className="header-model-popover-action"
-                disabled={!endpoint || !contextOverride}
-                title={contextOverride ? undefined : t("headerModel.resetHint")}
-                onClick={() => onContextLimitChange(null)}
-              >
-                {t("headerModel.reset")}
-              </button>
-            </span>
+              <span>{t("headerModel.reasoningAutoAdjust")}</span>
+            </label>
           </div>
-          <div className="header-model-popover-row header-model-popover-context-row">
-            <span className="header-model-popover-label">{t("headerModel.contextManagement")}</span>
-            <span className="header-model-popover-context" title={contextTitle}>
-              <ContextDonut ratio={ratio} size={22} />
-              <span>{contextLimit ? `${formatTokens(contextUsed) ?? "0"}/${formatTokens(contextLimit) ?? "0"}` : t("insights.unavailable")}</span>
-            </span>
-            <span className="header-model-popover-context-actions" aria-busy={compressing}>
-              {onCompact && (
-                <button
-                  type="button"
-                  className="header-model-popover-action"
-                  disabled={compressing}
-                  onClick={requestCompact}
+          <div className="header-model-popover-row header-model-popover-context-block">
+            <span className="header-model-popover-label">{t("headerModel.context")}</span>
+            <div className="header-model-popover-context-body">
+              <div className="header-model-popover-context-line">
+                <span className="header-model-popover-length">
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    max={MAX_LLM_INPUT_TOKENS_CEILING}
+                    step={1}
+                    value={lengthDraft}
+                    disabled={!endpoint}
+                    aria-label={t("headerModel.contextLength")}
+                    onChange={(event) => setLengthDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        applyContextLength();
+                      }
+                    }}
+                  />
+                  <span>tokens</span>
+                </span>
+                <span className="header-model-popover-length-actions">
+                  <button
+                    type="button"
+                    className="header-model-popover-action"
+                    disabled={!endpoint || !draftDirty}
+                    onClick={applyContextLength}
+                  >
+                    {t("headerModel.apply")}
+                  </button>
+                  <button
+                    type="button"
+                    className="header-model-popover-action"
+                    disabled={!endpoint || !contextOverride}
+                    title={contextOverride ? undefined : t("headerModel.resetHint")}
+                    onClick={() => onContextLimitChange(null)}
+                  >
+                    {t("headerModel.reset")}
+                  </button>
+                </span>
+              </div>
+              <div className="header-model-popover-context-line">
+                <span className="header-model-popover-context" title={contextTitle}>
+                  <ContextDonut ratio={ratio} size={22} />
+                  <span>{contextLimit ? `${formatTokens(contextUsed) ?? "0"}/${formatTokens(contextLimit) ?? "0"}` : t("insights.unavailable")}</span>
+                </span>
+                <span className="header-model-popover-context-actions" aria-busy={compressing}>
+                  {onCompact && (
+                    <button
+                      type="button"
+                      className="header-model-popover-action"
+                      disabled={compressing}
+                      onClick={requestCompact}
+                    >
+                      {compressing ? t("context.compressingAction") : t("context.compressAction")}
+                    </button>
+                  )}
+                  {onClear && (
+                    <button
+                      type="button"
+                      className="header-model-popover-action"
+                      disabled={compressing}
+                      onClick={onClear}
+                    >
+                      {t("context.clearAction")}
+                    </button>
+                  )}
+                </span>
+              </div>
+              <div className="header-model-popover-context-line">
+                <label
+                  className="header-model-popover-toggle"
+                  title={t("headerModel.includeReasoningHint")}
                 >
-                  {compressing ? t("context.compressingAction") : t("context.compressAction")}
-                </button>
-              )}
-              {onClear && (
-                <button
-                  type="button"
-                  className="header-model-popover-action"
-                  disabled={compressing}
-                  onClick={onClear}
-                >
-                  {t("context.clearAction")}
-                </button>
-              )}
-            </span>
+                  <input
+                    type="checkbox"
+                    checked={includeReasoning}
+                    disabled={!session}
+                    aria-label={t("headerModel.includeReasoning")}
+                    onChange={(event) => onIncludeReasoningChange(event.target.checked)}
+                  />
+                  <span>{t("headerModel.includeReasoning")}</span>
+                </label>
+                <span className="header-model-popover-reasoning-actions">
+                  <span className="header-model-popover-muted">
+                    {includeReasoningOverridden
+                      ? t("headerModel.includeReasoningPinned")
+                      : t("headerModel.includeReasoningFollowsSystem")}
+                  </span>
+                  <button
+                    type="button"
+                    className="header-model-popover-action"
+                    disabled={!session || !includeReasoningOverridden}
+                    aria-label={t("headerModel.includeReasoningReset")}
+                    title={
+                      includeReasoningOverridden
+                        ? undefined
+                        : t("headerModel.includeReasoningResetHint")
+                    }
+                    onClick={() => onIncludeReasoningChange(null)}
+                  >
+                    {t("headerModel.reset")}
+                  </button>
+                </span>
+              </div>
+            </div>
           </div>
+          {nativeCompactionSupported(endpoint) && (
+            <div className="header-model-popover-row">
+              <span
+                className="header-model-popover-label"
+                title={t("headerModel.nativeCompactionHint")}
+              >
+                {t("headerModel.nativeCompaction")}
+              </span>
+              <label className="header-model-popover-toggle">
+                <input
+                  type="checkbox"
+                  checked={endpoint?.native_compaction !== false}
+                  aria-label={t("headerModel.nativeCompaction")}
+                  onChange={(event) => onNativeCompactionChange?.(event.target.checked)}
+                />
+                <span>
+                  {endpoint?.native_compaction === false
+                    ? t("headerModel.nativeCompactionOff")
+                    : t("headerModel.nativeCompactionOn")}
+                </span>
+              </label>
+              <span />
+            </div>
+          )}
           <div className="header-model-popover-row header-model-popover-files-row">
             <span
               className="header-model-popover-label"
@@ -16546,6 +17312,8 @@ function LiveTurnUsage({ turn }: { turn: WebTurn }) {
 }
 
 function ActivityView({ activity, enterPulse = false }: { activity: Activity; enterPulse?: boolean }) {
+  if (activity.kind === "published_diagram" && activity.artifactId)
+    return <div className="markdown-body"><PublishedArtifact id={activity.artifactId} /></div>;
   if (activity.kind === "reasoning_notice")
     return <div className="turn-work-item notice system-notice reasoning-notice" role="status">
       <span className="activity-mark" aria-hidden="true"><InfinityIcon size={13} /></span>
@@ -16554,6 +17322,16 @@ function ActivityView({ activity, enterPulse = false }: { activity: Activity; en
   if (activity.kind === "context_compress")
     return <ContextCompressNotice activity={activity} />;
   if (activity.kind === "toolgen") return <ToolGenNotice activity={activity} />;
+  if (activity.kind === "external_reply_notice" && activity.externalReply) {
+    const { channel, phase } = activity.externalReply;
+    const label = channel === "feishu"
+      ? phase === "final" ? "messageNav.externalFeishuFinal" : "messageNav.externalFeishuProgress"
+      : phase === "final" ? "messageNav.externalHttpFinal" : "messageNav.externalHttpProgress";
+    return <div className="turn-work-item notice system-notice external-reply-notice" role="status">
+      <span className="activity-mark" aria-hidden="true"><Send size={13} /></span>
+      <div className="system-notice-line"><strong className="system-notice-title">{t(label)}</strong></div>
+    </div>;
+  }
   if (activity.kind === "memo_notice") return <MemoNotice activity={activity} />;
   if (activity.kind === "work_file_notice")
     return <WorkFileNotice activity={activity} />;
@@ -16561,12 +17339,16 @@ function ActivityView({ activity, enterPulse = false }: { activity: Activity; en
     return <ModelServiceIssueNotice activity={activity} />;
   if (activity.kind === "user_supplement")
     return (
-      <div className="turn-work-item thinking user-supplement">
+      <div className="turn-work-item user-supplement">
         <span className="activity-mark" aria-hidden="true">
           <User size={13} strokeWidth={1.8} />
         </span>
         <div className="user-supplement-line">
-          {activity.detail && <UserText text={activity.detail} />}
+          {activity.userEntry ? (
+            <UserEntryContent entry={activity.userEntry} />
+          ) : (
+            activity.detail && <UserText text={activity.detail} />
+          )}
         </div>
       </div>
     );
@@ -16739,9 +17521,11 @@ function ToolActivity({ activity }: { activity: Activity }) {
   const [manuallyToggled, setManuallyToggled] = useState(false);
   // 选中文字（diff、命令、输出）只做选择，不翻转命令的展开状态。
   const { onPointerDown: trackSelectionGesture, ignoreToggle } = useSelectionGestureGuard();
-  // 结果预览：运行中常驻实时 tail；结束自动收起（瞬时窗口），点击徽章可再次展开。
   const resultPreview = activity.result_preview;
-  const [previewReopened, setPreviewReopened] = useState(false);
+  const previewDuringWork = useToolPreviewDuringWork();
+  const previewVisible = !!resultPreview && (manuallyToggled
+    ? open
+    : previewDuringWork && !hasEdits && running);
   useEffect(() => {
     if (hasEdits) setOpen(true);
   }, [hasEdits]);
@@ -16763,14 +17547,15 @@ function ToolActivity({ activity }: { activity: Activity }) {
     const timer = window.setInterval(updateElapsed, 1_000);
     return () => window.clearInterval(timer);
   }, [activity.createdAt, pollingActivity, running, waitBudgetMs]);
-  const structuredInvocation = !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
+  const structuredInvocation = !!activity.banner || !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
   // 同流式行：run_bash 编辑行优先用命令文本作标题（路径仅在无命令文本时回退）。
   const invocationPreview = activity.tool_name === "sub_answer" || (structuredInvocation && !activity.run_bash_edit) ? undefined : toolInvocationPreview(activity);
-  const detail = activity.detail?.trim();
+  const detail = activity.banner ? undefined : activity.detail?.trim();
   const code = activity.code?.trim();
   // 折叠标题保留单行预览；展开后的命令体始终展示完整代码。
   const multilineCommand = commandHasMoreLines(activity);
-  const hasExpandableDetail = !!detail || !!code || !!activity.edits?.length;
+  const { size, detailSize } = toolResultSizes(activity);
+  const hasExpandableDetail = !!detail || !!code || !!activity.edits?.length || !!activity.tool_input || !!detailSize || !!resultPreview;
   const editsAutoOpen = hasEdits && !manuallyToggled;
   const collapseCommand = () => {
     // Dedicated collapse for the expanded command block: back to the
@@ -16788,7 +17573,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
       ? Math.max(0, waitBudgetMs - liveElapsedMs)
       : undefined;
   const summaryLabel = t("tools.detailSummary", {
-    action: open ? t("tools.detailCollapse") : t("tools.detailExpand"),
+    action: open && !editsAutoOpen ? t("tools.detailCollapse") : t("tools.detailExpand"),
     name: toolName,
   });
   const summaryContent = (
@@ -16798,18 +17583,24 @@ function ToolActivity({ activity }: { activity: Activity }) {
           <span className="tool-activity-dot" aria-hidden="true" />
         </span>
       )}
+      {activity.banner ? (
+        <ToolBanner banner={activity.banner} />
+      ) : (
+        <>
       <b><ToolActivityIcon activity={activity} toolName={toolName} failed={isToolActivityFailed(status)} /></b>
       {/* 标题层级同流式行：命令文本 > 编辑路径 > 结构化调用 > 文件名回退。 */}
-        {(!open || editsAutoOpen) && invocationPreview ? (
-        <code className="tool-activity-command tool-invocation-preview" title={invocationPreview}>
-          {invocationPreview}{multilineCommand ? " …" : ""}
-        </code>
-      ) : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? (
-        <code className="tool-activity-command tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</code>
-      ) : null}
+      {(!open || editsAutoOpen) && invocationPreview ? (
+      <code className="tool-activity-command tool-invocation-preview" title={invocationPreview}>
+        {invocationPreview}{multilineCommand ? " …" : ""}
+      </code>
+    ) : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? (
+      <code className="tool-activity-command tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</code>
+    ) : null}
+        </>
+      )}
       {!running && activity.edits?.length ? <FileEditsChip edits={activity.edits} /> : null}
       {(remainingWaitMs !== undefined || displayedElapsedMs !== undefined ||
-        activity.tool_output_bytes !== undefined) && (
+        size !== undefined) && (
         <span className="tool-activity-timing">
           {status === "background_running" && (
             <span className="tool-activity-background">{t("tools.statusBg")}</span>
@@ -16824,10 +17615,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
             );
           })()}
           {(displayedElapsedMs !== undefined ||
-            activity.tool_output_bytes !== undefined) && (() => {
-            const size = activity.tool_output_bytes !== undefined
-              ? formatResultBytes(activity.tool_output_bytes)
-              : undefined;
+            size !== undefined) && (() => {
             return (
               <span className="tool-activity-meta">
                 {size !== undefined && (
@@ -16879,7 +17667,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary
-        title={open ? t("tools.detailCollapse") : t("tools.detailExpand")}
+        title={open && !editsAutoOpen ? t("tools.detailCollapse") : t("tools.detailExpand")}
         aria-label={summaryLabel}
         onPointerDown={trackSelectionGesture}
         onClick={event => {
@@ -16918,29 +17706,20 @@ function ToolActivity({ activity }: { activity: Activity }) {
             <pre className="stream-tool-command">{code}</pre>
           </div>
         )}
+        {open && activity.banner && <ToolBannerDetails activity={activity} size={detailSize} />}
         {activity.edits?.length ? <FileEditsPanel edits={activity.edits} /> : null}
       </div>
     </details>
-      {resultPreview && (running || previewReopened) && (
-        <StreamToolResultPreview
-          text={resultPreview}
-          running={running}
-          onCollapse={() => setPreviewReopened(false)}
-        />
-      )}
-      {!running && resultPreview && !previewReopened && (
-        <button
-          type="button"
-          className="stream-tool-result-reopen"
-          onClick={event => {
-            event.stopPropagation();
-            setPreviewReopened(true);
-          }}
-          aria-label={t("tools.resultPreview")}
-        >
-          <Eye size={12} aria-hidden="true" />
-        </button>
-      )}
+    {previewVisible && (
+      <StreamToolResultPreview
+        text={resultPreview}
+        running={running}
+        onCollapse={hasEdits ? collapseCommand : () => {
+          setManuallyToggled(true);
+          setOpen(false);
+        }}
+      />
+    )}
     </>
   );
 }
@@ -17135,6 +17914,25 @@ function ContextCompressNotice({ activity }: { activity: Activity }) {
       </div>
     );
   }
+  if (activity.compact_phase === "provider_fallback") {
+    return (
+      <div
+        className="turn-work-item notice system-notice context-compress-notice"
+        role="status"
+        aria-label={t("context.nativeCompactionFallback")}
+      >
+        <span className="activity-mark" aria-hidden="true">
+          <Gauge size={13} />
+        </span>
+        <div className="system-notice-line">
+          <strong className="system-notice-title">{t("context.nativeCompactionFallback")}</strong>
+          {activity.fallback_reason && (
+            <span className="system-notice-detail">{activity.fallback_reason}</span>
+          )}
+        </div>
+      </div>
+    );
+  }
   const breakdown = hasBreakdown
     ? t("context.textToolBreakdown", {
         textBefore: formatTokens(activity.text_before_tokens) ?? "?",
@@ -17173,6 +17971,56 @@ function prefersReducedMotion() {
   );
 }
 
+/** MEM-level "Default MCP" page: which servers new and still-following Sessions enable. */
+function DefaultMcpSettings({ servers, pendingKeys, onToggle }: {
+  servers: McpServerReport[];
+  pendingKeys: Set<string>;
+  onToggle: (serverId: string, defaultEnabled: boolean) => void;
+}) {
+  const t = useT();
+  const selected = servers.filter(server => server.config.default_enabled === true).length;
+  return <section id="default-mcp-pane" className="settings-pane default-mcp-pane" role="tabpanel" aria-labelledby="defaults-mcp-tab">
+    <header className="defaults-heading">
+      <div>
+        <h3>{t("skills.mcpSelection")}
+          {servers.length > 0 && <span>{t("skills.mcpSelected", { count: selected })}</span>}
+        </h3>
+        <p>{t("skills.defaultsMcpHint")}</p>
+      </div>
+    </header>
+    {servers.length === 0 ? <div className="default-mcp-empty">
+      <Plug size={22} aria-hidden="true" />
+      <h4>{t("mcp.noServers")}</h4>
+      <p>{t("skills.mcpEmpty")}</p>
+    </div> : <section className="default-mcp-list" aria-labelledby="default-mcp-servers">
+      <div className="default-mcp-group">
+        <Plug size={16} aria-hidden="true" />
+        <h4 id="default-mcp-servers">{t("skills.mcpServers")}</h4>
+        <span>{t("skills.defaultOn")}</span>
+      </div>
+      {servers.map(server => {
+        const on = server.config.default_enabled === true;
+        const pending = pendingKeys.has(`mcp-default:${server.config.id}`);
+        const status = !server.config.enabled ? t("skills.serverDisabled")
+          : server.state === "connected" ? t("skills.serverConnected", { count: server.tools.length })
+          : server.state === "error" ? t("mcp.connectFailed")
+          : server.state === "connecting" ? t("mcp.connecting")
+          : server.state === "disconnected" ? t("skills.serverDisconnected") : null;
+        return <div className="default-mcp-row" key={server.config.id}>
+          <div className="default-mcp-info">
+            <strong className="default-mcp-name" dir="auto" title={server.config.name}>{server.config.name}</strong>
+            {status && <small>{status}</small>}
+          </div>
+          <button type="button" role="switch" aria-checked={on} disabled={pending}
+            className="session-toggle default-mcp-switch" title={t("skills.toggleDefaultMcp", { name: server.config.name })}
+            aria-label={t("skills.toggleDefaultMcp", { name: server.config.name })}
+            onClick={() => onToggle(server.config.id, !on)}><span className="session-toggle-thumb" aria-hidden="true" /></button>
+        </div>;
+      })}
+    </section>}
+  </section>;
+}
+
 function McpPanel({
   panelRef,
   anchorRight,
@@ -17180,6 +18028,7 @@ function McpPanel({
   session,
   pendingKeys,
   revealedSecrets,
+  groupReport,
   onClose,
   onCommand,
 }: {
@@ -17189,6 +18038,8 @@ function McpPanel({
   session: Session | undefined;
   pendingKeys: Set<string>;
   revealedSecrets: Record<string, Record<string, string>>;
+  /** Host reply of the last group-wide add: how many peer sessions were updated. */
+  groupReport: { count: number } | null;
   onClose: () => void;
   onCommand: (key: string, command: ClientCommand) => void;
 }) {
@@ -17196,6 +18047,8 @@ function McpPanel({
   const [deleteMode, setDeleteMode] = useState(false);
   const [selectedDeleteServerId, setSelectedDeleteServerId] = useState("");
   const enabled = new Set(session?.mcp_server_ids ?? []);
+  const shareKey = "share-group";
+  const sharePending = pendingKeys.has(shareKey);
   useEffect(() => {
     if (
       selectedDeleteServerId &&
@@ -17253,7 +18106,7 @@ function McpPanel({
           <span className="eyebrow">MCP</span>
           <h2>
             <strong className="mcp-session-name">
-              {session?.display_name ?? "Current session"}
+              {session?.display_name ?? "Current Agent"}
             </strong>{" "}
             's Capabilities
           </h2>
@@ -17310,6 +18163,22 @@ function McpPanel({
           )}
           <button
             type="button"
+            className="icon-button mcp-share-group"
+            title={t("mcp.shareGroup")}
+            aria-label={t("mcp.shareGroup")}
+            disabled={!session || enabled.size === 0 || deleteMode || sharePending}
+            onClick={() => {
+              if (!session) return;
+              onCommand(shareKey, {
+                type: "mcp_session_share_group",
+                session_id: session.session_id,
+              });
+            }}
+          >
+            <Users size={16} />
+          </button>
+          <button
+            type="button"
             className="icon-button"
             title="Close MCP panel"
             aria-label="Close MCP panel"
@@ -17319,6 +18188,16 @@ function McpPanel({
           </button>
         </div>
       </header>
+      {!editing && session?.mcp_selection_customized !== undefined && (
+        <p className="mcp-following">{t(session.mcp_selection_customized ? "skills.independentMcp" : "skills.followingMcp")}</p>
+      )}
+      {groupReport && (
+        <p className="mcp-share-report" role="status">
+          {groupReport.count > 0
+            ? t("mcp.shareGroupDone", { count: groupReport.count })
+            : t("mcp.shareGroupNone")}
+        </p>
+      )}
       {editing ? (
         <McpEditor
           config={editing}
@@ -17391,8 +18270,8 @@ function McpPanel({
                         type="button"
                         role="switch"
                         aria-checked={active}
-                        aria-label={`${active ? "Disable" : "Enable"} ${server.config.name} for this session`}
-                        className={`mcp-session-toggle ${connectionState}`}
+                        aria-label={`${active ? "Disable" : "Enable"} ${server.config.name} for this Agent`}
+                        className={`mcp-session-toggle session-toggle ${connectionState}`}
                         title={
                           deleteMode
                             ? "MCP controls are disabled while selecting a server to delete"
@@ -17410,7 +18289,7 @@ function McpPanel({
                         }
                       >
                         <span
-                          className="mcp-session-toggle-thumb"
+                          className="session-toggle-thumb"
                           aria-hidden="true"
                         />
                       </button>
@@ -18005,11 +18884,21 @@ type SettingsSection =
   | "endpoints"
   | "memory"
   | "context"
+  | "skills"
+  | "defaults-mcp"
   | "chat"
   | "governance"
   | "about";
 
 type SettingsCenterProps = {
+  defaultSkillsSupported: boolean;
+  /** MEM-level MCP definitions, for the "Default MCP" settings page. */
+  mcpServers: McpServerReport[];
+  pendingMcpKeys: Set<string>;
+  onMcpDefaultToggle: (serverId: string, defaultEnabled: boolean) => void;
+  skillBaseline: number;
+  defaultSkillListener: SkillTransport["listener"];
+  sendSkillCommand: SkillTransport["send"];
   panelRef: MutableRefObject<HTMLElement | null>;
   section: SettingsSection;
   onSectionChange: (section: SettingsSection) => void;
@@ -18539,6 +19428,17 @@ const SettingsCenter = memo(function SettingsCenter(
                 <strong>{t("settings.context")}</strong>
               </span>
             </button>
+            {props.defaultSkillsSupported && <button
+              type="button"
+              aria-controls="defaults-pane"
+              className={section === "skills" || section === "defaults-mcp" ? "active" : ""}
+              aria-current={section === "skills" || section === "defaults-mcp" ? "page" : undefined}
+              disabled={switchPending}
+              onClick={() => selectSettingsSection("skills")}
+            >
+              <PackageOpen size={16} />
+              <span><strong>{t("skills.defaultsSection")}</strong></span>
+            </button>}
             <button
               type="button"
               className={section === "chat" ? "active" : ""}
@@ -18577,6 +19477,24 @@ const SettingsCenter = memo(function SettingsCenter(
             </button>
           </nav>
           <div className="settings-center-content">
+            {(section === "skills" || section === "defaults-mcp") && props.defaultSkillsSupported && connected && !switchPending && (
+              <div id="defaults-pane" className="defaults-settings">
+                <div className="defaults-tabs" role="tablist" aria-label={t("skills.defaultsSection")}>
+                  <button id="defaults-skills-tab" type="button" role="tab" aria-selected={section === "skills"}
+                    aria-controls={section === "skills" ? "default-skills-pane" : undefined}
+                    onClick={() => selectSettingsSection("skills")}>{t("skills.defaults")}</button>
+                  <button id="defaults-mcp-tab" type="button" role="tab" aria-selected={section === "defaults-mcp"}
+                    aria-controls={section === "defaults-mcp" ? "default-mcp-pane" : undefined}
+                    onClick={() => selectSettingsSection("defaults-mcp")}>{t("skills.defaultsMcp")}</button>
+                </div>
+                {section === "skills" ? (
+                  <DefaultSkillSettings key={props.skillBaseline} listener={props.defaultSkillListener} send={props.sendSkillCommand} />
+                ) : (
+                  <DefaultMcpSettings servers={props.mcpServers} pendingKeys={props.pendingMcpKeys}
+                    onToggle={props.onMcpDefaultToggle} />
+                )}
+              </div>
+            )}
             {section === "appearance" && (
               <section
                 className="settings-pane appearance-settings-pane"
@@ -19903,7 +20821,7 @@ const SettingsCenter = memo(function SettingsCenter(
                       aria-live="polite"
                     >
                       {switchPending
-                        ? "Switching MEM and loading its sessions…"
+                        ? "Switching MEM and loading its Agents…"
                         : !cleanedPath
                           ? "Enter an absolute MEM directory."
                           : pathUnchanged
@@ -20417,7 +21335,7 @@ function CompletionCard({
   const toolGenTitle = toolGenPending
     ? "ToolGen is starting for this task..."
     : toolGenBlocked
-      ? "Another ToolGen task is already running in this session"
+      ? "Another ToolGen task is already running in this Agent"
       : "Extract reusable tool from this task";
   const facts = [
     [
@@ -20584,6 +21502,12 @@ function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.ceil(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// A built-in banner leads with the action. Only its expanded details show bytes.
+function toolResultSizes({ banner, tool_output_bytes: bytes }: Activity) {
+  const size = bytes !== undefined ? formatResultBytes(bytes) : undefined;
+  return { size: banner ? undefined : size, detailSize: banner ? size : undefined };
 }
 
 // Compact size form for pipe-delimited tool row metadata ("| 4KB | 1.2s");
@@ -21053,6 +21977,7 @@ function ModelEndpointEditor({
     max_llm_output_tokens: endpoint?.max_llm_output_tokens ?? 20_000,
     stream: endpoint?.stream ?? true,
     function_calling: endpoint?.function_calling ?? true,
+    native_compaction: endpoint?.native_compaction ?? true,
     api_key: revealedApiKey,
     http_headers: revealedHeaders ?? endpoint?.http_headers ?? {},
     request_fields: revealedRequestFields ?? endpoint?.request_fields ?? {},
@@ -21070,6 +21995,7 @@ function ModelEndpointEditor({
   const [requestRows, setRequestRows] = useState<StructuredRow[]>(() =>
     requestFieldRows(revealedRequestFields ?? endpoint?.request_fields ?? {}),
   );
+  const [wireText, setWireText] = useState(() => draft.requirements?.wire ? JSON.stringify(draft.requirements.wire, null, 2) : "");
   const initialDraftRef = useRef<ModelEndpointDraft>(structuredClone(draft));
   const [showApiKey, setShowApiKey] = useState(false);
   const [showHeaders, setShowHeaders] = useState(!endpoint);
@@ -21130,7 +22056,7 @@ function ModelEndpointEditor({
   // unknown models). Only checked chips are enabled for this endpoint; unchecked
   // ones stay visible but are marked disabled so the panel never suggests a
   // level the session selector will not accept.
-  const reasoningLevelCandidates = selectedModel?.efforts ?? ["none", ...REASONING_EFFORT_OPTIONS];
+  const reasoningLevelCandidates = endpointReasoningCandidates(selectedModel?.efforts, allowed);
   const updateAllowedReasoning = (level: string, checked: boolean) => setDraft((current) => {
     const model = catalog.find((candidate) => candidate.provider === current.requirements?.provider && candidate.model === current.model);
     const currentDaily = current.reasoning_effort === REASONING_EFFORT_DISABLED
@@ -21188,7 +22114,7 @@ function ModelEndpointEditor({
     // can be larger than a typed value smaller than the output budget.
     setContextWindowCustomDraft(String(Math.max(tokens, output + 1)));
   };
-  const dailyReasoningOptions = allowed != null
+  const dailyReasoningOptions: readonly string[] = allowed != null
     ? displayedAllowed
     : selectedModel?.efforts ?? REASONING_EFFORT_OPTIONS;
   const apiKey = draft.api_key ?? "";
@@ -21203,8 +22129,12 @@ function ModelEndpointEditor({
   const apiKeyVisibilityLabel = showApiKey ? t("endpoints.apiKeyHide") : t("endpoints.apiKeyShow");
   const headers = structuredRecord(headerRows);
   const parsedRequestFields = parseRequestFieldRows(requestRows);
+  const wire = parseEndpointWire(wireText);
+  const wireAllowed = !draft.catalog_id && !draft.requirements?.provider && draft.api_protocol === "openai-compatible";
+  const wireInvalid = !wire.valid || (wire.value !== null && !wireAllowed);
   const endpointDraft = {
     ...draft,
+    requirements: { ...(draft.requirements ?? initialEndpointRequirements()), wire: wire.value },
     http_headers: headers,
     request_fields: parsedRequestFields.value,
   };
@@ -21217,6 +22147,7 @@ function ModelEndpointEditor({
     duplicateHeaderNames ||
     duplicateRequestNames ||
     !!parsedRequestFields.error ||
+    wireInvalid ||
     !endpointDraftValid(endpointDraft);
   const save = () => {
     if (!saveDisabled) onSave(endpointDraft);
@@ -21373,6 +22304,17 @@ function ModelEndpointEditor({
               onChange={(event) => edit({ function_calling: event.target.checked })}
             />
             <span>{t("endpoints.functionCallingLabel")}</span>
+          </label>}
+          {nativeCompactionSupported(endpoint) && <label
+            className="endpoint-stream-toggle"
+            title={t("endpoints.nativeCompactionHint")}
+          >
+            <input
+              type="checkbox"
+              checked={draft.native_compaction !== false}
+              onChange={(event) => edit({ native_compaction: event.target.checked })}
+            />
+            <span>{t("endpoints.nativeCompactionLabel")}</span>
           </label>}
         </div>
         <label>
@@ -21552,7 +22494,7 @@ function ModelEndpointEditor({
                 {dailyReasoningOptions.map((effort) => (
                   <option key={effort} value={effort}>{effort}{selectedModel?.default_effort === effort && !selectedProtocol?.fixed_effort ? t("endpoints.defaultSuffix") : ""}</option>
                 ))}
-                {!selectedModel && <option value={REASONING_EFFORT_DISABLED}>{t("endpoints.reasoningEffortDisabled")}</option>}
+                {!selectedModel && !dailyReasoningOptions.includes(REASONING_EFFORT_DISABLED) && (!wire.value?.reasoning_by_effort || Object.keys(wire.value.reasoning_by_effort).length === 0) && <option value={REASONING_EFFORT_DISABLED}>{t("endpoints.reasoningEffortDisabled")}</option>}
               </select>
               {selectedProtocol?.fixed_effort ? <small className="endpoint-constraint-note">{t("endpoints.fixedReasoningNote", { level: selectedProtocol.fixed_effort })}</small> : selectedModel?.middle_default ? <small>{t("endpoints.middleDefaultNote")}</small> : null}
             </label>
@@ -21564,6 +22506,14 @@ function ModelEndpointEditor({
         </section>
         {capabilityIssue && <p role="alert" className="wide endpoint-validation-note">{endpointCapabilityIssueMessage(capabilityIssue)}</p>}
         <details className="wide endpoint-advanced"><summary>{t("endpoints.advancedSection")}</summary><div className="endpoint-editor-grid">
+        {(wireAllowed || wireText !== "") && (
+          <label className="wide">
+            {t("endpoints.wireJson")}
+            <textarea spellCheck={false} rows={5} maxLength={8192} value={wireText}
+              aria-invalid={wireInvalid || undefined} onChange={(event) => setWireText(event.target.value)} />
+            <small>{t(wireInvalid ? "endpoints.wireJsonInvalid" : "endpoints.wireJsonHint")}</small>
+          </label>
+        )}
         <label className="wide endpoint-transport-toggle">
           <span>
             <input
@@ -21825,11 +22775,11 @@ function RuntimeSettingsPanel({
         <div className="session-credential-heading">
           <KeyRound size={15} />
           <div>
-            <strong>Session API key</strong>
+            <strong>Agent API key</strong>
             <small>
               {session
                 ? session.display_name
-                : "Create or select a session first"}
+                : "Create or select an Agent first"}
             </small>
           </div>
         </div>
@@ -21840,7 +22790,7 @@ function RuntimeSettingsPanel({
               value={apiKeyDraft}
               autoComplete="new-password"
               spellCheck={false}
-              aria-label="API key for current session"
+              aria-label="API key for current Agent"
               placeholder={
                 credentialPending && keyConfigured
                   ? "Loading API key…"
@@ -21888,8 +22838,8 @@ function RuntimeSettingsPanel({
       </div>
       <p>
         {session
-          ? `Runtime settings for ${session.display_name}. Changes apply only to this Session.`
-          : "Create or select a Session to configure its runtime."}
+          ? `Runtime settings for ${session.display_name}. Changes apply only to this Agent.`
+          : "Create or select an Agent to configure its runtime."}
       </p>
       <div className="runtime-options">
         {runtimeOptions.map((option) => {
@@ -22006,7 +22956,7 @@ function RuntimeSettingsPanel({
       {(pendingRuntimeLabel || credentialPending) && (
         <p className="runtime-pending-status" role="status" aria-live="polite">
           {credentialPending
-            ? "Saving the Session API key…"
+            ? "Saving the Agent API key…"
             : pendingRuntimeLabel}
         </p>
       )}
@@ -22035,23 +22985,6 @@ function runtimeSelectOptions(key: string): readonly string[] | null {
       return null;
   }
 }
-
-const SESSION_RUNTIME_FIELDS = [
-  ["TIMEM_MODEL", "Model", "text"],
-  ["TIMEM_API_PROTOCOL", "API protocol", "api_protocol"],
-  ["TIMEM_RESPONSE_PROTOCOL", "Response protocol", "response_protocol"],
-  ["TIMEM_BASE_URL", "Base URL", "text"],
-  ["TIMEM_API_KEY", "API key", "password"],
-  ["TIMEM_TIMEOUT", "Timeout (seconds)", "number"],
-  ["TIMEM_MAX_LLM_INPUT", "Max input tokens", "text"],
-  ["TIMEM_MAX_LLM_OUTPUT", "Max output tokens", "text"],
-  ["TIMEM_BASH_APPROVAL", "Bash approval", "bash_approval"],
-  ["TIMEM_WORK_INSTRUCTIONS", "AGENTS/CLAUDE loading", "work_instructions"],
-  ["TIMEM_INCLUDE_REASONING_IN_CONTEXT", "Replay reasoning in context", "include_reasoning"],
-  ["TIMEM_ENABLE_THINKING", "Enable thinking", "boolean"],
-  ["TIMEM_REASONING_EFFORT", "Reasoning effort", "text"],
-  ["TIMEM_STREAM", "Stream response", "boolean"],
-] as const;
 
 const FAVORITE_CAPACITY_OPTIONS = [
   { label: "256 MB", bytes: 256 * 1024 * 1024 },
@@ -22249,20 +23182,109 @@ function RuntimeUnavailableDialog({
   );
 }
 
-function NewSessionDialog({
+function renderUserEntryMessage(entry: WebTurnUserEntry) {
+  const systemKind = systemEntryKind(entry);
+  if (systemKind === "timer") {
+    const { name, prompt } = parseTimerEntryText(entry.text);
+    return (
+      <>
+        <div className="timer-entry-head">
+          <span className="timer-entry-badge" aria-hidden="true">
+            <AlarmClock size={11} />
+          </span>
+          <span>{name ? t("timer.headPrefix") : t("timer.timerTag")}</span>
+          {name && <b className="timer-entry-name">{name}</b>}
+          <span>{t("timer.triggerTag")}</span>
+        </div>
+        {prompt && <CollapsibleSystemEntryText text={prompt} />}
+      </>
+    );
+  }
+  if (systemKind === "mailbox") {
+    // Deliveries split into sender and body; status notices have only a header.
+    const mail = parseMailboxEntryText(entry.text);
+    return (
+      <>
+        <div className="mailbox-entry-head">
+          <span className="mailbox-entry-badge" aria-hidden="true">
+            <Mail size={11} />
+          </span>
+          <span>
+            {mail
+              ? t("mailbox.mailFrom", { sender: mail.sender })
+              : entry.text.replace(/^\[mailbox\]\s*/, "")}
+          </span>
+        </div>
+        {mail?.body && <CollapsibleSystemEntryText text={mail.body} />}
+      </>
+    );
+  }
+  if (systemKind === "resource_observation" || systemKind === "choice_timeout") {
+    // Host-authored notice (e.g. the user did not answer in time): plain text, no user styling.
+    return entry.text && <CollapsibleSystemEntryText text={entry.text} />;
+  }
+  return (
+    <>
+      {entry.kind === "supplement" && <span>{t("composer.supplementTag")}</span>}
+      <UserText text={entry.text} />
+    </>
+  );
+}
+
+/** Shared by the user frame and the supplement echo inside the work stream. */
+function UserEntryContent({ entry }: { entry: WebTurnUserEntry }) {
+  const roles = entry.worker_roles ?? (entry.worker_role ? [entry.worker_role] : []);
+  return (
+    <>
+      {renderUserEntryMessage(entry)}
+      {roles.length > 0 && (
+        <div
+          className="turn-entry-roles"
+          aria-label={t("roles.appliedAria", { names: roles.map((role) => role.name).join("、") })}
+        >
+          <BriefcaseBusiness size={12} />
+          <span>Role</span>
+          {roles.map((role) => (
+            <b key={role.id} title={role.description}>
+              {role.name}
+            </b>
+          ))}
+        </div>
+      )}
+      {!!entry.attachments?.length && (
+        <div className="turn-entry-attachments">
+          {entry.attachments.map((attachment) => (
+            <span key={attachment.id} title={attachment.path}>
+              <Paperclip size={13} />
+              <i aria-hidden="true">:</i>
+              <b>{attachment.name}</b>
+              <small>{formatBytes(attachment.bytes)}</small>
+            </span>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+const NewSessionDialog = memo(function NewSessionDialog({
+  sessions,
+  activeSessionId,
   workspaces,
-  runtimeDefaults,
-  groupId,
-  groupName,
+  endpoints,
+  groupId: initialGroupId,
+  groups,
   creating,
   memSwitching,
   onClose,
   onCreate,
 }: {
+  sessions: Session[];
+  activeSessionId: string | null;
   workspaces: string[];
-  runtimeDefaults: Snapshot["server"]["session_env_defaults"];
+  endpoints?: ModelEndpoint[];
   groupId: string | null;
-  groupName: string;
+  groups: SessionGroup[];
   creating: boolean;
   memSwitching: boolean;
   onClose: () => void;
@@ -22270,46 +23292,55 @@ function NewSessionDialog({
     command: Extract<ClientCommand, { type: "session_create" }>,
   ) => void;
 }) {
+  useT();
+  // Prefill with the directory of the session the user is looking at, then
+  // every other directory already in use, then configured workspaces. Users
+  // rarely start somewhere new; the instance launch directory is only a
+  // fallback when nothing else is known.
+  const suggestions = useMemo(
+    () => suggestSessionWorkspaces(sessions, workspaces, activeSessionId),
+    [sessions, workspaces, activeSessionId],
+  );
   const [displayName, setDisplayName] = useState("");
-  const [workspaceDir, setWorkspaceDir] = useState(workspaces[0] ?? "");
-  const [env, setEnv] = useState<Record<string, string>>({});
-  const updateEnv = (key: string, value: string) =>
-    setEnv((current) => ({ ...current, [key]: value }));
-  const resetEnv = (key: string) =>
-    setEnv((current) => {
-      const { [key]: _removed, ...rest } = current;
-      return rest;
-    });
+  const [workspaceDir, setWorkspaceDir] = useState(suggestions[0]?.path ?? "");
+  const [endpointId, setEndpointId] = useState("");
+  const [groupId, setGroupId] = useState(initialGroupId);
+  const selectedGroup = groups.find(group => group.id === groupId);
+  const groupMissing = groupId !== null && !selectedGroup;
+  const showGroupChoice = groups.length > 0 || groupMissing;
+  // A removed choice must not turn into a silent fallback to Host defaults.
+  const endpointMissing = !!endpointId && !endpoints?.some(endpoint => endpoint.id === endpointId);
   const createDecision = sessionCreateDecision(
     displayName,
     workspaceDir,
-    env,
+    endpointId,
     groupId,
     creating,
     memSwitching,
   );
-  const canCreateSession = createDecision.kind === "send";
+  const canCreateSession = !groupMissing && !endpointMissing && createDecision.kind === "send";
   const closeIfIdle = () => {
     if (!creating) onClose();
   };
   const submit = () => {
-    if (createDecision.kind === "send") onCreate(createDecision.command);
+    if (canCreateSession) onCreate(createDecision.command);
   };
   const descriptionId = "new-session-dialog-description";
   const statusId = "new-session-dialog-status";
-  const describedBy = creating ? `${descriptionId} ${statusId}` : descriptionId;
+  const describedBy = [!showGroupChoice && descriptionId, creating && statusId]
+    .filter(Boolean).join(" ") || undefined;
   return (
     <div
-      className="modal-backdrop"
+      className="modal-backdrop new-session-backdrop"
       role="presentation"
-      aria-label="Dismiss create session"
+      aria-label={t("newSession.close")}
       onClick={closeIfIdle}
     >
       <section
         className="decision-modal session-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Create session"
+        aria-labelledby="new-session-title"
         aria-describedby={describedBy}
         onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
@@ -22322,24 +23353,40 @@ function NewSessionDialog({
       >
         <div className="modal-titlebar">
           <div>
-            <span className="eyebrow">NEW SESSION</span>
-            <h2>Start a session</h2>
+            <span className="eyebrow">{t("newSession.eyebrow")}</span>
+            <h2 id="new-session-title">{t("newSession.title")}</h2>
           </div>
           <button
             type="button"
             className="icon-button"
-            title="Close create session"
-            aria-label="Close create session"
+            title={t("newSession.close")}
+            aria-label={t("newSession.close")}
             disabled={creating}
             onClick={closeIfIdle}
           >
             <X size={16} />
           </button>
         </div>
-        <p id={descriptionId}>
-          Create this session in <strong>{groupName}</strong>, then select a
-          known workspace or enter an existing absolute directory.
-        </p>
+        {showGroupChoice ? (
+          <label className="session-group-choice">
+            <span>{t("newSession.groupLabel")}</span>
+            <select
+              value={groupId ?? ""}
+              disabled={creating}
+              aria-invalid={groupMissing || undefined}
+              title={groupMissing ? t("newSession.groupMissing") : selectedGroup?.name ?? t("sessions.unsorted")}
+              onChange={(event) => setGroupId(event.target.value || null)}
+            >
+              <option value="">{t("sessions.unsorted")}</option>
+              {groupMissing && <option value={groupId} disabled>{t("newSession.groupMissing")}</option>}
+              {groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
+            </select>
+          </label>
+        ) : (
+          <p id={descriptionId}>
+            {t("newSession.group")}<strong>{t("sessions.unsorted")}</strong>
+          </p>
+        )}
         {creating && (
           <p
             id={statusId}
@@ -22347,16 +23394,16 @@ function NewSessionDialog({
             role="status"
             aria-live="polite"
           >
-            Creating session…
+            {t("newSession.creating")}
           </p>
         )}
         <div className="session-modal-scroll">
           <label>
-            Display name
+            {t("newSession.name")}
             <input
               autoFocus
               value={displayName}
-              placeholder="Optional name"
+              placeholder={t("common.optional")}
               disabled={creating}
               onChange={(event) => setDisplayName(event.target.value)}
               onKeyDown={(event) => {
@@ -22368,13 +23415,13 @@ function NewSessionDialog({
             />
           </label>
           <label>
-            Workspace directory
+            {t("newSession.workspace")}
             <input
               type="text"
               list="new-session-workspaces"
               value={workspaceDir}
               disabled={creating}
-              placeholder="/absolute/path/to/workspace"
+              placeholder={t("newSession.pathPlaceholder")}
               autoComplete="off"
               onChange={(event) => setWorkspaceDir(event.target.value)}
               onKeyDown={(event) => {
@@ -22385,136 +23432,73 @@ function NewSessionDialog({
               }}
             />
             <datalist id="new-session-workspaces">
-              {workspaces.map((workspace) => (
-                <option value={workspace} key={workspace}>
-                  {tailPath(workspace, 64)}
+              {suggestions.map((item) => (
+                <option value={item.path} key={item.path}>
+                  {tailPath(item.path, 64)}
                 </option>
               ))}
             </datalist>
           </label>
-          <p className="mem-hint">{t("beta.workspaceHint")}</p>
-          <details className="session-runtime-overrides">
-            <summary data-expanded-label={t("sessions.overridesHide")} data-collapsed-label={t("sessions.overridesShow")}>{t("beta.runtimeEnv")}</summary>
-            <div className="session-runtime-grid">
-              {SESSION_RUNTIME_FIELDS.map(([key, label, kind]) => (
-                <label key={key}>
-                  <span>
-                    {label}
-                    <small>{key}</small>
-                  </span>
-                  <div className="session-runtime-control">
-                    {kind === "api_protocol" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "default"}
-                        </option>
-                        <option value="openai-compatible">
-                          openai-compatible
-                        </option>
-                        <option value="openai-responses">
-                          openai-responses
-                        </option>
-                        <option value="anthropic">anthropic</option>
-                      </select>
-                    ) : kind === "response_protocol" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "xml"}
-                        </option>
-                        <option value="xml">xml</option>
-                        <option value="json">json</option>
-                      </select>
-                    ) : kind === "bash_approval" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "ask"}
-                        </option>
-                        <option value="ask">ask</option>
-                        <option value="approve">approve</option>
-                      </select>
-                    ) : kind === "work_instructions" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "silent"}
-                        </option>
-                        <option value="silent">silent</option>
-                        <option value="ask">ask</option>
-                        <option value="off">off</option>
-                      </select>
-                    ) : kind === "include_reasoning" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "off"}
-                        </option>
-                        <option value="on">on</option>
-                        <option value="off">off</option>
-                      </select>
-                    ) : kind === "boolean" ? (
-                      <select
-                        value={env[key] ?? ""}
-                        disabled={creating}
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      >
-                        <option value="">
-                          Inherit · {runtimeDefaults[key] ?? "false"}
-                        </option>
-                        <option value="true">true</option>
-                        <option value="false">false</option>
-                      </select>
-                    ) : (
-                      <input
-                        type={kind}
-                        value={env[key] ?? ""}
-                        min={kind === "number" ? 1 : undefined}
-                        disabled={creating}
-                        autoComplete={
-                          kind === "password" ? "new-password" : undefined
-                        }
-                        placeholder={
-                          kind === "password"
-                            ? "Optional session-only key"
-                            : `Inherit · ${runtimeDefaults[key] ?? "default"}`
-                        }
-                        onChange={(event) => updateEnv(key, event.target.value)}
-                      />
-                    )}{" "}
-                    {env[key] !== undefined && (
+          {suggestions.length > 0 && (
+            <fieldset className="session-workspace-history">
+              <legend>{t("newSession.recentlyUsed")}</legend>
+              <ul className="session-workspace-list" aria-label={t("beta.workspaceListAria")}>
+                {suggestions.map((item) => {
+                  const selected = item.path === workspaceDir.trim();
+                  return (
+                    <li key={item.path}>
                       <button
                         type="button"
-                        className="session-runtime-reset"
-                        title={`Reset ${label} to inherited value`}
-                        aria-label={`Reset ${label} to inherited value`}
+                        className={
+                          selected
+                            ? "session-workspace-item selected"
+                            : "session-workspace-item"
+                        }
+                        title={item.path}
+                        aria-pressed={selected}
                         disabled={creating}
-                        onClick={() => resetEnv(key)}
+                        onClick={() => setWorkspaceDir(item.path)}
                       >
-                        Reset
+                        <span className="session-workspace-path">
+                          <bdi dir="ltr">{item.path}</bdi>
+                        </span>
+                        {item.current ? (
+                          <span className="session-workspace-tag current">
+                            {t("beta.workspaceCurrent")}
+                          </span>
+                        ) : item.inUse > 0 ? (
+                          <span className="session-workspace-tag">
+                            {t("beta.workspaceInUse", { count: item.inUse })}
+                          </span>
+                        ) : null}
+                        {item.working && (
+                          <span className="session-workspace-working" aria-hidden="true" />
+                        )}
                       </button>
-                    )}
-                  </div>
-                </label>
-              ))}
-            </div>
-          </details>
+                    </li>
+                  );
+                })}
+              </ul>
+            </fieldset>
+          )}
+          <p className="mem-hint">{t("beta.workspaceHint")}</p>
+          {(endpoints || endpointMissing) && (
+            <label>
+              {t("newSession.endpoint")}
+              <select
+                value={endpointId}
+                aria-invalid={endpointMissing || undefined}
+                disabled={creating || (!endpointMissing && !endpoints?.length)}
+                onChange={(event) => setEndpointId(event.target.value)}
+              >
+                <option value="">{t("newSession.defaultEndpoint")}</option>
+                {endpointMissing && <option disabled value={endpointId}>{t("newSession.endpointMissing")}</option>}
+                {endpoints?.map(endpoint => (
+                  <option key={endpoint.id} value={endpoint.id}>{endpoint.name}</option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
         <div className="decision-actions">
           <button
@@ -22523,7 +23507,7 @@ function NewSessionDialog({
             disabled={creating}
             onClick={closeIfIdle}
           >
-            Cancel
+            {t("common.cancel")}
           </button>
           <button
             type="button"
@@ -22532,13 +23516,24 @@ function NewSessionDialog({
             onClick={submit}
           >
             {creating ? <LoaderCircle size={16} /> : <Plus size={16} />}{" "}
-            {creating ? "Creating…" : "Create session"}
+            {t(creating ? "newSession.creatingButton" : "newSession.create")}
           </button>
         </div>
       </section>
     </div>
   );
-}
+}, (before, after) =>
+  before.activeSessionId === after.activeSessionId &&
+  before.workspaces === after.workspaces &&
+  before.endpoints === after.endpoints &&
+  before.groupId === after.groupId &&
+  before.groups === after.groups &&
+  before.creating === after.creating &&
+  before.memSwitching === after.memSwitching &&
+  before.onClose === after.onClose &&
+  before.onCreate === after.onCreate &&
+  sameWorkspaceSessions(before.sessions, after.sessions),
+);
 
 function ModelEndpointDeleteDialog({
   endpoints,
@@ -22656,7 +23651,7 @@ function SessionDeleteDialog({
     <div
       className="modal-backdrop"
       role="presentation"
-      aria-label="Dismiss delete session confirmation"
+      aria-label="Dismiss delete Agent confirmation"
       onClick={closeIfIdle}
     >
       <section
@@ -22678,14 +23673,14 @@ function SessionDeleteDialog({
       >
         <div className="modal-titlebar">
           <div>
-            <span className="eyebrow">DELETE SESSION</span>
+            <span className="eyebrow">DELETE AGENT</span>
             <h2>Delete “{session.display_name}”?</h2>
           </div>
           <button
             type="button"
             className="icon-button"
-            title="Close delete session confirmation"
-            aria-label="Close delete session confirmation"
+            title="Close delete Agent confirmation"
+            aria-label="Close delete Agent confirmation"
             disabled={pending}
             onClick={closeIfIdle}
           >
@@ -22693,8 +23688,8 @@ function SessionDeleteDialog({
           </button>
         </div>
         <p id={descriptionId}>
-          This permanently deletes the session, its stored task history,
-          settings, and session tools.{" "}
+          This permanently deletes the Agent, its stored task history,
+          settings, and tools.{" "}
           {session.state === "working" && "Current work will be stopped."} This
           cannot be undone.
         </p>
@@ -22705,7 +23700,7 @@ function SessionDeleteDialog({
             role="status"
             aria-live="polite"
           >
-            Stopping workers and deleting session…
+            Stopping workers and deleting Agent…
           </p>
         )}
         <div className="decision-actions">
@@ -22724,7 +23719,7 @@ function SessionDeleteDialog({
             onClick={onConfirm}
           >
             {pending ? <LoaderCircle size={16} /> : <Trash2 size={15} />}{" "}
-            {pending ? "Deleting…" : "Delete session"}
+            {pending ? "Deleting…" : "Delete Agent"}
           </button>
         </div>
       </section>
@@ -23026,23 +24021,35 @@ function InlineDecision({
   total: number;
   onReply: (decision: "accept" | "decline" | "always_allow") => void;
 }) {
-  const disabled = locked;
-  const status = locked ? "Session interaction is temporarily locked." : "";
+  const endpointWrite = decision.event.topic.name === ENDPOINT_DECISION_REQUEST;
+  const disabled = locked || pending;
+  const status = locked ? "Agent interaction is temporarily locked." : "";
   const canAlwaysAllow =
     decision.event.topic.name === "core.user.approval.request";
   const denyLabel = locked
-    ? "Decision is locked while the session changes"
+    ? "Decision is locked while the Agent changes"
     : "Deny this runtime request";
   const allowLabel = locked
-    ? "Decision is locked while the session changes"
+    ? "Decision is locked while the Agent changes"
     : "Allow this runtime request";
   const alwaysAllowLabel = locked
-    ? "Decision is locked while the session changes"
-    : "Allow and stop asking for this session";
+    ? "Decision is locked while the Agent changes"
+    : "Allow and stop asking for this Agent";
   return (
-    <section className="inline-decision" aria-label="Decision required">
-      <div className="inline-decision-heading">
+    <section
+      className={endpointWrite ? "choice-card endpoint-write-decision" : "inline-decision"}
+      aria-label={endpointWrite ? decision.title : "Decision required"}
+      aria-busy={pending}
+    >
+      <div className={endpointWrite ? "choice-card-heading" : "inline-decision-heading"}>
         <span className="eyebrow">
+          {pending && (
+            <LoaderCircle
+              className={endpointWrite ? "choice-card-pending" : "inline-decision-pending"}
+              size={12}
+              aria-hidden="true"
+            />
+          )}
           RUNTIME REQUEST{total > 1 ? ` · ${position} OF ${total}` : ""}
         </span>
         <h2>{decision.title}</h2>
@@ -23050,14 +24057,14 @@ function InlineDecision({
       <pre>{decision.detail}</pre>
       {status && (
         <span
-          className="inline-decision-status"
+          className={endpointWrite ? "choice-card-status" : "inline-decision-status"}
           role="status"
           aria-live="polite"
         >
           {status}
         </span>
       )}
-      <div className="decision-actions">
+      <div className={endpointWrite ? "choice-actions" : "decision-actions"}>
         <button
           type="button"
           className="secondary"
@@ -23117,13 +24124,17 @@ function GlobalTitleTip() {
     activeRef.current = null;
     setTip(null);
     setPos(null);
-    if (active.el.isConnected) active.el.setAttribute("title", active.title);
+    if (active.el.isConnected && !active.el.hasAttribute("title")) {
+      active.el.setAttribute("title", active.title);
+    }
   }, []);
 
   const activate = useCallback((el: Element) => {
     const active = activeRef.current;
-    if (active?.el === el) return;
-    if (active?.el.isConnected) active.el.setAttribute("title", active.title);
+    if (active?.el === el && !el.hasAttribute("title")) return;
+    if (active?.el.isConnected && !active.el.hasAttribute("title")) {
+      active.el.setAttribute("title", active.title);
+    }
     const title = el.getAttribute("title") ?? "";
     if (!title.trim()) {
       activeRef.current = null;
@@ -23135,6 +24146,20 @@ function GlobalTitleTip() {
     activeRef.current = { el, title };
     setTip({ text: title, rect: el.getBoundingClientRect() });
   }, []);
+
+  // A toggle or locale change can replace the borrowed title while the
+  // pointer and keyboard focus stay still. Watch only the active control.
+  useLayoutEffect(() => {
+    const active = activeRef.current;
+    if (!active) return;
+    const observer = new MutationObserver(() => {
+      if (activeRef.current === active && active.el.isConnected && active.el.hasAttribute("title")) {
+        activate(active.el);
+      }
+    });
+    observer.observe(active.el, { attributes: true, attributeFilter: ["title"] });
+    return () => observer.disconnect();
+  }, [tip, activate]);
 
   useEffect(() => {
     const titleHolder = (node: EventTarget | null): Element | null =>
@@ -23199,7 +24224,7 @@ function GlobalTitleTip() {
       }
       // React re-renders may rewrite `title` while hovering; keep it removed
       // so the delayed native bubble can never fight the instant one.
-      if (active.el.hasAttribute("title")) active.el.removeAttribute("title");
+      if (active.el.hasAttribute("title")) activate(active.el);
     };
     const onScroll = () => {
       const active = activeRef.current;

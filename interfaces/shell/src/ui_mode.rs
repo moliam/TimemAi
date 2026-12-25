@@ -65,7 +65,7 @@ pub fn resolve_ui_mode(
 
 pub fn ui_mode_selector(selected: ShellUiMode) -> String {
     let mut output = format!(
-        "{ANSI_BOLD}Select session UI{ANSI_RESET} {ANSI_DIM}(↑/↓ move · Enter continue · Esc exit){ANSI_RESET}\r\n"
+        "{ANSI_BOLD}Select Agent UI{ANSI_RESET} {ANSI_DIM}(↑/↓ move · Enter continue · Esc exit){ANSI_RESET}\r\n"
     );
     for mode in [ShellUiMode::Ordinary, ShellUiMode::Stream] {
         let marker = if mode == selected {
