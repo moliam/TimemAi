@@ -581,3 +581,7 @@ native call of an exchange, not tool arguments or public assistant text. It is
 replayed only for the same capability descriptor and model (not the editable template source); absent legacy metadata is
 valid. Cross-turn preserved thinking is not promised across context compression.
 See `docs/zhipu-model-catalog.md` for scope, evidence and tests.
+
+## emit_content
+
+Core owns source validation, bounded assembly and receipt-only model history. Host retains mailbox and external delivery authority; interfaces render the existing final answer. See [contract](../../docs/emit-content.md).

@@ -175,6 +175,21 @@ fn readfile_error_evidence(
     }
 }
 
+pub(crate) fn check_pipe_input(input: &Value) -> Result<(), &'static str> {
+    if input
+        .get("path")
+        .and_then(Value::as_str)
+        .is_none_or(|p| p.trim().is_empty())
+    {
+        return Err("readfile.path required");
+    }
+    parse_selector(input.get("starter"), "starter").map_err(|_| "invalid readfile.starter")?;
+    parse_selector(input.get("ender"), "ender").map_err(|_| "invalid readfile.ender")?;
+    parse_encoding_label(input.get("encoding")).map_err(|_| "invalid readfile.encoding")?;
+    parse_tail_out(input.get("tail_out")).map_err(|_| "invalid readfile.tail_out")?;
+    Ok(())
+}
+
 pub(crate) fn execute_action_outcome(core: &AgentCore, action: &ParsedAction) -> ActionOutcome {
     execute_scoped(
         resource_scope(core, &action.raw_input),

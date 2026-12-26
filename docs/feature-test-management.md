@@ -1867,3 +1867,7 @@ or oversized envelopes, and the recipient independently applying the message
 size limit. The spool requires a shared local filesystem supporting hard links;
 it is not a network federation or an exactly-once guarantee across arbitrary
 process crashes.
+
+## emit_content 原文交付
+
+见 [契约与验收](emit-content.md)。`emit_content::tests` 覆盖来源、目标、边界和错误；`scripts/tool_emit_content_smoke.mjs` 使用模拟模型检查三种协议及下一轮上下文。真实模型自主选择单独验收。

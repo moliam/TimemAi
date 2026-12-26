@@ -12,6 +12,7 @@ fn main() {
         "../../resources/capabilities/tools/endpoint.yaml",
         "../../resources/capabilities/skills/timem_diagram/cli.rs",
         "../../resources/capabilities/skills/timem-aboutme/cli.rs",
+        "../../resources/capabilities/tools/emit_content.yaml",
         "../../resources/capabilities/tools/readfile.yaml",
         "../../resources/capabilities/tools/platform/unix/run_bash.yaml",
         "../../resources/capabilities/tools/platform/windows/run_powershell.yaml",

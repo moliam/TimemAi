@@ -43,11 +43,19 @@ pub(crate) fn execute_action(
     action: &ParsedAction,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
-    let mut run = || -> Result<serde_json::Value, String> {
+    execute_reply(core, runtime, parse(action))
+}
+
+pub(crate) fn execute_reply(
+    core: &mut AgentCore,
+    runtime: &mut dyn ActionRuntime,
+    draft: Result<(String, String, bool), String>,
+) -> ActionExecution {
+    let run = || -> Result<serde_json::Value, String> {
         if runtime.should_cancel() {
             return Err("cancelled".into());
         }
-        let (key, reply, is_final) = parse(action)?;
+        let (key, reply, is_final) = draft?;
         if !core.external_reply_key_is_pending(&key) {
             return Ok(json!({ "status": "unknown_request_id" }));
         }

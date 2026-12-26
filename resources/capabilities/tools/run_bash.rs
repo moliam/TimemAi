@@ -487,6 +487,7 @@ impl ShellJobManager {
             tool_call_id,
             tail_out,
             ShellJobDelivery::Background,
+            None,
             (!edits.is_empty()).then_some(edits),
         ) {
             Ok(job) => job,
@@ -540,13 +541,14 @@ impl ShellJobManager {
         clean: &str,
         cwd: &Path,
         cli: Option<&skill_cli::Server>,
+        piped: bool,
     ) -> std::io::Result<Command> {
         let mut command =
             crate::os::command_for_local_shell(clean).map_err(std::io::Error::other)?;
         configure_run_bash_environment(&mut command, cli);
         command
             .current_dir(cwd)
-            .stdin(Stdio::null())
+            .stdin(if piped { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::os::configure_child_process_group(&mut command);
@@ -564,6 +566,7 @@ impl ShellJobManager {
         tool_call_id: &str,
         tail_out: bool,
         delivery: ShellJobDelivery,
+        stdin: Option<&mut Option<std::process::ChildStdin>>,
         edits: Option<crate::file_edits::EditContext>,
     ) -> std::io::Result<Arc<ManagedShellJob>> {
         if self.job_count() >= self.max_jobs {
@@ -585,7 +588,8 @@ impl ShellJobManager {
                     })
                     .ok()
             });
-        let mut command = Self::configured_shell_command(clean, cwd, cli.as_ref())?;
+        let mut command =
+            Self::configured_shell_command(clean, cwd, cli.as_ref(), stdin.is_some())?;
         let mut process_job = if self.force_process_group_fallback {
             None
         } else {
@@ -596,7 +600,7 @@ impl ShellJobManager {
             .is_some_and(|job| job.configure_command(&mut command).is_err())
         {
             process_job = None;
-            command = Self::configured_shell_command(clean, cwd, cli.as_ref())?;
+            command = Self::configured_shell_command(clean, cwd, cli.as_ref(), stdin.is_some())?;
         }
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -606,7 +610,8 @@ impl ShellJobManager {
                 // exact containment instead of making the optional mechanism
                 // block command execution.
                 process_job = None;
-                Self::configured_shell_command(clean, cwd, cli.as_ref())?.spawn()?
+                Self::configured_shell_command(clean, cwd, cli.as_ref(), stdin.is_some())?
+                    .spawn()?
             }
             Err(error) => return Err(error),
         };
@@ -628,6 +633,9 @@ impl ShellJobManager {
             return Err(std::io::Error::other(
                 "spawned process did not satisfy managed-child invariant",
             ));
+        }
+        if let Some(slot) = stdin {
+            *slot = child.stdin.take();
         }
         let stdout = Arc::new(Mutex::new(BoundedShellOutput::new(tail_out)));
         let stderr = Arc::new(Mutex::new(BoundedShellOutput::new(tail_out)));
@@ -757,6 +765,7 @@ impl ShellJobManager {
             tool_call_id,
             tail_out,
             ShellJobDelivery::Direct,
+            None,
             edits,
         ) {
             Ok(job) => job,
@@ -2033,6 +2042,112 @@ fn expansion_tail(target: &str) -> Option<&str> {
         }
     }
     None
+}
+
+// Pipe jobs never acquire a foreground CLI credential, promote to background,
+// publish previews or return partial output. Reuse the managed shell supervisor.
+pub(crate) fn check_pipe_command(core: &AgentCore, cmd: &str) -> Result<(), &'static str> {
+    if core.bash_approval_mode != BashApprovalMode::Approve {
+        return Err("shell_requires_approval: use the ordinary shell tool instead");
+    }
+    if cmd.trim().is_empty()
+        || cmd.len() > 8192
+        || cmd.contains('\0')
+        || contains_long_local_shell_sleep(cmd)
+    {
+        return Err("invalid foreground pipe command");
+    }
+    validate_local_shell_request(cmd)
+        .and_then(|_| validate_local_shell_lifecycle(cmd, false))
+        .map_err(|_| "shell command rejected by local shell policy")
+}
+
+pub(crate) fn pipe_stdout(
+    core: &AgentCore,
+    call_id: &str,
+    cmd: &str,
+    input: &str,
+    runtime: &mut dyn ActionRuntime,
+) -> Result<String, &'static str> {
+    check_pipe_command(core, cmd)?;
+    let manager = &core.shell_jobs;
+    let mut stdin = None;
+    let job = manager
+        .spawn_managed(
+            cmd.trim(),
+            core.current_prompt_cwd(),
+            "pipe",
+            &core.current_session_id(),
+            &core.current_action_turn_id(),
+            call_id,
+            false,
+            ShellJobDelivery::Direct,
+            Some(&mut stdin),
+            None,
+        )
+        .map_err(|_| "shell spawn failed")?;
+    struct Guard<'a>(&'a ShellJobManager, Arc<ManagedShellJob>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if matches!(
+                cancel_or_take_direct_result(&self.1),
+                CancelJobDecision::Cancel
+            ) {
+                self.1.signal();
+            }
+            self.1.join_supervisor();
+            self.0.remove_job(self.1.pid);
+        }
+    }
+    let guard = Guard(manager, job);
+    let job = &guard.1;
+    let mut writer = Some(
+        crate::os::ChildInputPipe::new(stdin.ok_or("shell stdin unavailable")?)
+            .map_err(|_| "nonblocking stdin unsupported")?,
+    );
+    let mut remaining = input.as_bytes();
+    let start = Instant::now();
+    loop {
+        if runtime.should_cancel() || runtime.should_force_handoff() {
+            return Err("cancelled");
+        }
+        if start.elapsed() >= Duration::from_secs(10) {
+            return Err("shell timeout");
+        }
+        if remaining.is_empty() {
+            drop(writer.take());
+        }
+        if let Some(done) = take_direct_result(job) {
+            if !remaining.is_empty() {
+                return Err("incomplete stdin");
+            }
+            if done.capture_error.is_some() || done.stdout_truncation.is_some() {
+                return Err("incomplete stdout");
+            }
+            if parse_exit_status_text(&done.status) != (Some(0), None) {
+                return Err("shell nonzero exit");
+            }
+            let mut capture = job.stdout.lock().map_err(|_| "stdout unavailable")?;
+            return std::str::from_utf8(capture.bytes.make_contiguous())
+                .map(str::to_owned)
+                .map_err(|_| "stdout is not UTF-8");
+        }
+        if let Some(w) = writer.as_mut() {
+            match w.try_write(&remaining[..remaining.len().min(8192)]) {
+                Ok(n) => {
+                    remaining = &remaining[n..];
+                    continue;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return Err("shell stdin failed"),
+            }
+        }
+        wait_for_job_change(job, Duration::from_millis(10));
+    }
 }
 
 pub(crate) fn execute_run_bash_action(

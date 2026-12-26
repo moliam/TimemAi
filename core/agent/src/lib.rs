@@ -54,6 +54,8 @@ pub mod data_layout;
 pub mod diagram;
 #[path = "../../../resources/capabilities/skills/timem_diagram/cli.rs"]
 pub mod diagram_cli;
+#[path = "../../../resources/capabilities/tools/emit_content.rs"]
+mod emit_content;
 #[path = "../../../resources/capabilities/tools/endpoint.rs"]
 pub mod endpoint;
 pub mod endpoint_wire;
@@ -2545,6 +2547,9 @@ pub struct AgentCore {
     send_native_parallel_tool_control: bool,
     native_exchanges: Vec<NativeExchange>,
     turn_finished_summary: Option<String>,
+    // Display only: never persist the transferred bytes in interaction history.
+    turn_finished_receipt: Option<String>,
+    local_output_allowed: bool,
     active_memo: Option<String>,
     /// Scheduled timers (see TimerSpec). They survive compression and
     /// restart; the Host scheduler is the firing authority.
@@ -2737,6 +2742,8 @@ impl AgentCore {
             send_native_parallel_tool_control: false,
             native_exchanges: Vec::new(),
             turn_finished_summary: None,
+            turn_finished_receipt: None,
+            local_output_allowed: false,
             active_memo: None,
             session_mailbox_name: None,
             session_team: None,
@@ -4721,8 +4728,10 @@ impl AgentCore {
         self.current_session_id = None;
         self.process_scope_prompted_session = None;
         self.current_action_user_question.clear();
+        self.local_output_allowed = false;
         self.last_notifications.clear();
         self.turn_finished_summary = None;
+        self.turn_finished_receipt = None;
         // The memo intentionally survives a plain clear: it is the long-task
         // anchor, the Host projection keeps it active, and the one-shot
         // runtime state restatement re-injects it on the next request.
@@ -5296,11 +5305,14 @@ impl AgentCore {
         self.pending_approval = None;
         self.last_notifications.clear();
         self.turn_finished_summary = None;
+        self.turn_finished_receipt = None;
         self.memo_finish_guard_tokens = MEMO_FINISH_GUARD_TOKEN_CAP;
         self.memo_deleted_this_turn = None;
         self.memo_deleted_trailer_shown = false;
         let action_turn_id = unique_id("action_turn");
         self.current_action_turn_id = Some(action_turn_id.clone());
+        // Runtime turns include legacy requesters who receive the final answer.
+        self.local_output_allowed = !system_input && !direct_resume;
         self.current_action_user_question = user_input.trim().to_string();
         self.turn_input_delta_id = None;
         self.pending_turn_input_delta = true;
@@ -6136,6 +6148,7 @@ impl AgentCore {
                 );
             }
             if let Some(stop_summary) = self.take_turn_finished_summary() {
+                let receipt = self.turn_finished_receipt.take();
                 if let Some(memo) = self.active_memo.clone() {
                     if self.memo_finish_guard_tokens > 0 && self.remaining_rounds() > 0 {
                         // A still-active memo contradicts "all work done".
@@ -6210,7 +6223,7 @@ impl AgentCore {
                     slices.extend(self.assistant_response_slices(
                         &raw_model_output,
                         Some(&parsed),
-                        Some(&stop_summary),
+                        Some(receipt.as_deref().unwrap_or(&stop_summary)),
                     ));
                 }
                 if !native_calls.is_empty() {
@@ -8832,6 +8845,21 @@ Runtime tool_call ids:",
         groups: Vec<ParsedActionGroup>,
         runtime: &mut dyn ActionRuntime,
     ) -> Result<Vec<String>, (Vec<String>, PendingApproval)> {
+        if let Some(reason) = emit_content::batch_error(&groups) {
+            // Reject the entire batch before any side effect; native protocols
+            // require a result for every call, including rejected siblings.
+            return Ok(groups
+                .iter()
+                .flat_map(|g| &g.actions)
+                .map(|action| {
+                    self.format_action_outcome_with_runtime(
+                        action,
+                        &ActionOutcome::failed(reason),
+                        runtime,
+                    )
+                })
+                .collect());
+        }
         let mut result_lines = Vec::new();
         for group in groups {
             if group.order == ActionGroupOrder::Parallel && group.actions.len() > 1 {

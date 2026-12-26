@@ -19,7 +19,9 @@ pub(crate) fn execute_action(
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
     match action.input_lower("action").as_str() {
-        "" | "send" | "send_team" | "send_multi" | "reply" => execute_send(core, action, runtime),
+        "" | "send" | "send_team" | "send_multi" | "reply" => {
+            execute_send(core, action, runtime, &action.input_str("msg"))
+        }
         "list" => ActionExecution::Completed(execute_list(core, action)),
         "search" => ActionExecution::Completed(execute_search(core, action)),
         "read" => ActionExecution::Completed(execute_read(core, action)),
@@ -27,10 +29,73 @@ pub(crate) fn execute_action(
     }
 }
 
-fn execute_send(
+pub(crate) fn output_body(core: &AgentCore, id: &str) -> Result<String, &'static str> {
+    load_mail_rows(core, Some(id), Some(1))
+        .into_iter()
+        .next()
+        .map(|m| m.msg)
+        .filter(|s| !s.is_empty())
+        .ok_or("mail body unavailable")
+}
+
+pub(crate) fn check_output_target(
+    core: &AgentCore,
+    args: &serde_json::Value,
+) -> Result<(), &'static str> {
+    let fields = args.as_object().ok_or("expected mailbox object")?;
+    if fields.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "to" | "action" | "mail_id" | "wakeup" | "resp_timeout" | "queue_timeout" | "max_wait"
+        )
+    }) {
+        return Err("unexpected mailbox field; omit msg");
+    }
+    core.capabilities
+        .validate_action_input("mailbox", args)
+        .map_err(|_| "invalid mailbox fields")?;
+    if fields.iter().any(|(key, v)| match key.as_str() {
+        "action" => !v.is_string(),
+        "wakeup" => !matches!(v.as_str(), Some("all" | "mention")),
+        "max_wait" | "resp_timeout" | "queue_timeout" => v.as_str().and_then(parse_secs).is_none(),
+        _ => false,
+    }) {
+        return Err("invalid mailbox action, wakeup or timeout");
+    }
+    let valid = |v: &serde_json::Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let addressed = match args
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("send")
+    {
+        "send" => valid(&args["to"]) && !fields.contains_key("mail_id"),
+        "send_multi" => {
+            args["to"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty() && v.iter().all(valid))
+                && !fields.contains_key("mail_id")
+        }
+        "send_team" => !fields.contains_key("to") && !fields.contains_key("mail_id"),
+        "reply" => {
+            !fields.contains_key("to")
+                && valid(&args["mail_id"])
+                && mail_participants(core, args["mail_id"].as_str().unwrap_or_default()).is_some()
+        }
+        _ => false,
+    };
+    if !addressed {
+        return Err(
+            "expected send + to, send_multi + to array, send_team or reply + existing mail_id",
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn execute_send(
     core: &mut AgentCore,
     action: &ParsedAction,
     runtime: &mut dyn ActionRuntime,
+    msg: &str,
 ) -> ActionExecution {
     let kind = action.input_lower("action");
     let kind = if kind.is_empty() {
@@ -38,8 +103,7 @@ fn execute_send(
     } else {
         kind.as_str()
     };
-    let msg = str_field(action, "msg");
-    if msg.is_empty() {
+    if msg.trim().is_empty() {
         return failed(
             "Cannot send mail: the `msg` body is required (detail: msg_required). Provide \
              the mail text and retry.",
@@ -150,7 +214,7 @@ fn execute_send(
         &recipients,
         audience,
         wakeup,
-        &msg,
+        msg,
         queue_timeout,
         resp_timeout,
         &mailbox_send_request_id(),

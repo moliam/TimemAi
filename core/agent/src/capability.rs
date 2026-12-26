@@ -12,6 +12,8 @@ const MEMMGR_MANIFEST: &str = include_str!("../../../resources/capabilities/tool
 const CAPMGR_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/capmgr.yaml");
 const CONTEXT_COMPRESS_MANIFEST: &str =
     include_str!("../../../resources/capabilities/tools/context_compress.yaml");
+const EMIT_CONTENT_MANIFEST: &str =
+    include_str!("../../../resources/capabilities/tools/emit_content.yaml");
 const READFILE_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/readfile.yaml");
 const RUN_BASH_MANIFEST: &str =
     include_str!("../../../resources/capabilities/tools/platform/unix/run_bash.yaml");
@@ -377,6 +379,7 @@ impl CapabilityRegistry {
                 return Err("duplicate_tool_manifest_id".to_string());
             }
         }
+        crate::emit_content::project_schema(&mut tools);
         let mut skills = BTreeMap::new();
         for (raw, body) in skill_manifests {
             let manifest = parse_skill_manifest(raw, body)?;
@@ -403,6 +406,7 @@ impl CapabilityRegistry {
                 CAPMGR_MANIFEST,
                 CONTEXT_COMPRESS_MANIFEST,
                 READFILE_MANIFEST,
+                EMIT_CONTENT_MANIFEST,
                 RUN_BASH_MANIFEST,
                 RUN_POWERSHELL_MANIFEST,
                 SELF_TOOL_MANIFEST,
@@ -554,6 +558,7 @@ impl CapabilityRegistry {
         } else {
             self.tools.remove("external_reply");
         }
+        crate::emit_content::project_schema(&mut self.tools);
     }
 
     /// The `choice` tool exists only for Interfaces that declared
