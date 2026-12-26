@@ -3028,3 +3028,33 @@ fn include_reasoning_prefers_cli_option_then_env_and_defaults_on() {
     assert!(parse_include_reasoning_in_context(Some(" TRUE "), &env));
     assert!(!parse_include_reasoning_in_context(Some("bogus"), &env));
 }
+
+#[test]
+fn emit_content_working_note_reaches_only_active_shell_panels() {
+    let event = CoreTopicEvent::new(
+        "shell-session",
+        timem_in_process::agent_api::CoreTopic::new("core.model.response", serde_json::json!({})),
+        timem_in_process::agent_api::CoreSessionState::Running,
+        serde_json::json!({"status":"working","continue_work":true,"free_talk":"```text\nuniqueMarker\n```","final_answer":""}),
+    );
+    for mode in [ShellUiMode::Ordinary, ShellUiMode::Stream] {
+        let mut status = ThinkingStatus::start("test", 100000, mode);
+        let mut ui = CliTurnUi {
+            status: None,
+            interactive_approval: false,
+            queued_input: None,
+            queued_questions: vec![],
+            active_turn: None,
+            terminal_outcome: None,
+        };
+        ui.on_turn_projection(&active_projection(projection_token("turn-1", 1), false));
+        assert!(!ui.post_local_content(&event));
+        ui.status = Some(&mut status);
+        assert!(ui.post_local_content(&event));
+        drop(ui);
+        let snapshot = status.state.lock().unwrap();
+        assert!(
+            timem_shell::render_observation_panel(&snapshot.observations).contains("uniqueMarker")
+        );
+    }
+}

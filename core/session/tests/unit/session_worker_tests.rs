@@ -6920,3 +6920,11 @@ fn release_updates_coalesce_into_bounded_batches() {
         current.iter().map(Vec::len).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn emit_content_rejects_closed_worker_channel() {
+    let (mut ui, rx, _tx) = external_reply_ui_fixture();
+    drop(rx);
+    let event = agent_core::host::memo_topic_event_with_op("s", None, "test");
+    assert!(!TurnUi::post_local_content(&mut ui, &event));
+}

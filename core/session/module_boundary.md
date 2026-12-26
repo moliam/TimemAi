@@ -55,3 +55,5 @@ updater and consumed only by `apply_user_system_prompt_update` at the next
 model request boundary, so a running request never sees a half-applied prompt
 and neither update can start a Turn. Only the newest projection of each is
 kept. Core validates the text; the Host owns persistence and membership.
+
+For emit_content working notes, WorkerTurnUi reports whether its scoped topic channel accepted the event, not whether a browser rendered it.

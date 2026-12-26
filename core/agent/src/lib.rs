@@ -1525,6 +1525,11 @@ pub trait ActionRuntime {
         false
     }
 
+    /// Accept a local-only working note. A headless adapter must not claim display.
+    fn post_local_content(&mut self, _event: &host::CoreTopicEvent) -> bool {
+        false
+    }
+
     fn on_core_topic_events(&mut self, _events: &[host::CoreTopicEvent]) {}
 
     fn endpoint_command(&mut self, _command: endpoint::Command) -> Result<Value, String> {
@@ -1694,6 +1699,9 @@ impl ActionRuntime for RunningOutputBridge<'_> {
         self.inner.should_force_handoff()
     }
 
+    fn post_local_content(&mut self, event: &host::CoreTopicEvent) -> bool {
+        self.inner.post_local_content(event)
+    }
     fn on_core_topic_events(&mut self, events: &[host::CoreTopicEvent]) {
         self.inner.on_core_topic_events(events);
     }

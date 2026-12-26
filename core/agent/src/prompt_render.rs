@@ -7,7 +7,8 @@ use timem_ui_contract::preferences::{AssistantResponseFormat, InterfacePreferenc
 
 pub(crate) const RESPONSE_TRAILER: &str =
     "Please continue the work and respond as protocol requires in user's language:";
-pub(crate) const NATIVE_RESPONSE_TRAILER: &str = "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary:";
+pub(crate) const NATIVE_RESPONSE_TRAILER: &str = "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:";
+pub(crate) const NATIVE_RESPONSE_TRAILER_WITHOUT_EMIT: &str = "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary:";
 /// Caution shared by every compression trailer. Compression drops detail and
 /// easily drifts away from the primary objective, so the model must re-anchor
 /// on the overarching workflow cadence and the user's own inputs while
@@ -46,7 +47,8 @@ pub(crate) const MAX_ACTION_RESULT_PROMPT_BYTES: usize =
     tool_result_gate::MAX_MODEL_TOOL_RESULT_BYTES;
 pub(crate) const REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Please continue the work and respond as protocol requires in user's language:";
 const REASONING_UPGRADE_NOTE: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection.";
-pub(crate) const NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Continue the work and express thought in the user's language. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary:";
+pub(crate) const NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Continue the work and express thought in the user's language. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:";
+pub(crate) const NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER_WITHOUT_EMIT: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Continue the work and express thought in the user's language. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary:";
 pub(crate) const REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER: &str = concat!(
     "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. ",
     "[Context WARN] Context near limit. Please compress it now (see the `context_compress` tool description). Carefully review the context and preserve work blueprint, directions, decisions, unfinished work, etc. ",
@@ -105,6 +107,9 @@ pub(crate) fn apply_reasoning_intensity_upgrade_trailer(
             REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER
             | REASONING_UPGRADED_MANUAL_CONTEXT_COMPRESS_TRAILER,
         ) => return rendered_prompt.to_string(),
+        Some(NATIVE_RESPONSE_TRAILER_WITHOUT_EMIT) => {
+            NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER_WITHOUT_EMIT
+        }
         Some(NATIVE_RESPONSE_TRAILER) => NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER,
         _ if tool_call_mode == ToolCallMode::Native => REASONING_UPGRADE_NOTE,
         _ => REASONING_INTENSITY_UPGRADE_TRAILER,
@@ -117,6 +122,8 @@ pub(crate) fn split_formatted_response_trailer(rendered_prompt: &str) -> (&str, 
     for trailer in [
         RESPONSE_TRAILER,
         NATIVE_RESPONSE_TRAILER,
+        NATIVE_RESPONSE_TRAILER_WITHOUT_EMIT,
+        NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER_WITHOUT_EMIT,
         CONTEXT_COMPRESS_REQUIRED_TRAILER,
         MANUAL_CONTEXT_COMPRESS_TRAILER,
         REASONING_INTENSITY_UPGRADE_TRAILER,
@@ -427,7 +434,14 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     // before the closing instruction. Compression and reasoning-upgrade
     // trailers stay request-local because they intentionally replace it.
     let static_prompt = if tool_call_mode == ToolCallMode::Native {
-        format!("{static_prompt}\n\n{NATIVE_RESPONSE_TRAILER}")
+        let trailer = if capabilities.contains_tool("emit_content")
+            && capabilities.contains_tool("task_finished")
+        {
+            NATIVE_RESPONSE_TRAILER
+        } else {
+            NATIVE_RESPONSE_TRAILER_WITHOUT_EMIT
+        };
+        format!("{static_prompt}\n\n{trailer}")
     } else {
         static_prompt
     };
@@ -1038,6 +1052,16 @@ pub(crate) fn render_delta_slices(delta: &PromptDelta) -> Vec<PromptSlice> {
         })
         .cloned()
         .collect()
+}
+
+pub(crate) fn is_native_completion_trailer(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        NATIVE_RESPONSE_TRAILER
+            | NATIVE_RESPONSE_TRAILER_WITHOUT_EMIT
+            | NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER
+            | NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER_WITHOUT_EMIT
+    )
 }
 
 #[cfg(test)]

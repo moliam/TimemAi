@@ -60,6 +60,7 @@ pub(crate) fn project_schema(
 struct Plan {
     parts: Vec<Source>,
     target: Target,
+    finish: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +145,17 @@ impl Command {
 impl Plan {
     fn parse(core: &AgentCore, input: &Value) -> Result<Self> {
         let obj = input.as_object().ok_or("expected object")?;
+        let finish = match obj.get("as_final_answer") {
+            None => false,
+            Some(Value::Bool(v)) => *v,
+            _ => return Err("as_final_answer must be a boolean"),
+        };
+        if finish {
+            builtin(core, "task_finished")?;
+            if !core.local_output_allowed {
+                return Err("a local final answer requires a local user turn");
+            }
+        }
         let parts = obj
             .get("parts")
             .and_then(Value::as_array)
@@ -160,20 +172,13 @@ impl Plan {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let target = if obj.len() == 1 {
-            if !core.local_output_allowed {
-                return Err("local display requires a local user turn");
+        let mut destinations = obj
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "parts" | "as_final_answer"));
+        let target = if let Some((name, args)) = destinations.next() {
+            if destinations.next().is_some() {
+                return Err("at most one destination after parts");
             }
-            builtin(core, "task_finished")?;
-            if core.active_memo().is_some() {
-                return Err("display finishes the task: clear the memo when done");
-            }
-            Target::Display
-        } else if obj.len() == 2 {
-            let (name, args) = obj
-                .iter()
-                .find(|(k, _)| *k != "parts")
-                .ok_or("missing destination")?;
             builtin(core, name)?;
             let fields = args.as_object().ok_or("destination must be an object")?;
             if fields.values().any(Value::is_null) {
@@ -201,9 +206,16 @@ impl Plan {
                 _ => return Err("unsupported destination"),
             }
         } else {
-            return Err("at most one destination after parts");
+            if !core.local_output_allowed {
+                return Err("local display requires a local user turn");
+            }
+            Target::Display
         };
-        let plan = Self { parts, target };
+        let plan = Self {
+            parts,
+            target,
+            finish,
+        };
         plan.validate(core)?;
         Ok(plan)
     }
@@ -268,33 +280,30 @@ impl Plan {
             data.push_str(&text);
         }
         check_cancel(runtime)?;
-        match target {
-            Target::Display => {
-                let receipt = format!("emit_content: displayed {} bytes", data.len());
-                let longest = data
-                    .as_bytes()
-                    .split(|&b| b != b'`')
-                    .map(<[u8]>::len)
-                    .max()
-                    .unwrap_or(0);
-                let fence = "`".repeat((longest + 1).max(3));
-                if !data.ends_with('\n') {
-                    data.push('\n');
-                }
-                core.record_turn_finished(format!("{fence}text\n{data}{fence}"));
-                core.turn_finished_receipt = Some(receipt.clone());
-                Ok(ActionExecution::Completed(ActionOutcome::completed(
-                    receipt,
-                )))
-            }
+        let (result, label) = match target {
+            Target::Display => (
+                ActionExecution::Completed(ActionOutcome::completed(format!(
+                    "emit_content: {} {} bytes{}",
+                    if self.finish {
+                        "displayed"
+                    } else {
+                        "submitted"
+                    },
+                    data.len(),
+                    if self.finish { "" } else { " to local UI" }
+                ))),
+                None,
+            ),
             Target::Shell(cmd) => {
                 cmd.run(core, id, &data, runtime)?;
-                Ok(ActionExecution::Completed(ActionOutcome::completed(
-                    format!(
-                        "emit_content: shell exited successfully, {} stdin bytes written",
+                let shell = crate::os::local_shell_tool_name();
+                (
+                    ActionExecution::Completed(ActionOutcome::completed(format!(
+                        "emit_content: {shell} exited successfully, {} stdin bytes written",
                         data.len()
-                    ),
-                )))
+                    ))),
+                    Some(format!("`{shell}` stdin — exited successfully")),
+                )
             }
             Target::Mailbox(mail) => {
                 let action = ParsedAction {
@@ -303,24 +312,102 @@ impl Plan {
                     name: None,
                     raw_input: mail.clone(),
                 };
-                Ok(crate::mailbox::execute_send(core, &action, runtime, &data))
+                let mut recipients = Vec::new();
+                let outcome = crate::mailbox::execute_send(
+                    core,
+                    &action,
+                    runtime,
+                    &data,
+                    Some(&mut recipients),
+                );
+                let target = if mail["action"] == "send_team" {
+                    "current team".into()
+                } else {
+                    recipients
+                        .iter()
+                        .map(|s| safe_id(s))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                (
+                    outcome,
+                    Some(format!("mailbox {target} — accepted for delivery")),
+                )
             }
             Target::ExternalReply(reply) => {
                 if data.trim().is_empty() || data.len() > crate::EXTERNAL_REPLY_MAX_BYTES {
                     return Err("external reply requires 1..8192 nonblank bytes");
                 }
-                Ok(crate::external_reply::execute_reply(
+                let outcome = crate::external_reply::execute_reply(
                     core,
                     runtime,
                     Ok((
                         reply.request_id.clone(),
-                        data,
+                        data.clone(),
                         reply.is_final.unwrap_or(true),
                     )),
-                ))
+                    true,
+                );
+                (
+                    outcome,
+                    Some(format!(
+                        "external_reply {} — recorded by Host, delivery not confirmed",
+                        safe_id(&reply.request_id)
+                    )),
+                )
+            }
+        };
+        if let ActionExecution::Completed(out) = &result {
+            if out.status == crate::ActionStatus::Completed && (self.finish || label.is_none()) {
+                let mut display = fenced(data);
+                if let Some(label) = label {
+                    display.push_str("\n\nTarget: ");
+                    display.push_str(&label);
+                }
+                if self.finish {
+                    core.record_turn_finished(display);
+                    core.turn_finished_receipt = Some(out.text.clone());
+                } else {
+                    // UI-only working note. Never append it to the parsed response or result.
+                    if !runtime.post_local_content(&crate::host::notification_topic_event(
+                        &core.current_session_id(),
+                        &crate::CoreNotification::ModelResponse {
+                            status: "working".into(),
+                            free_talk: display,
+                            final_answer: String::new(),
+                            continue_work: true,
+                        },
+                    )) {
+                        return Err("local UI unavailable");
+                    }
+                }
             }
         }
+        Ok(result)
     }
+}
+fn safe_id(s: &str) -> String {
+    if (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+    {
+        format!("`{s}`")
+    } else {
+        "[redacted id]".into()
+    }
+}
+fn fenced(mut data: String) -> String {
+    let longest = data
+        .as_bytes()
+        .split(|&b| b != b'`')
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    if !data.ends_with('\n') {
+        data.push('\n');
+    }
+    format!("{fence}text\n{data}{fence}")
 }
 fn check_text(text: &str) -> Result<()> {
     if text.len() > LIMIT || text.contains('\0') {
@@ -339,6 +426,21 @@ pub(crate) fn execute_action(
     action: &ParsedAction,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
+    // Intercept before any source or destination runs. Unlike task_finished there
+    // is no ready summary to fall back to if the guard budget is exhausted.
+    if action.raw_input["as_final_answer"] == true {
+        if let Some(memo) = core.active_memo() {
+            runtime.on_core_topic_events(&[crate::host::memo_stops_finish_topic_event(
+                core.current_session_id(),
+                memo,
+                "",
+            )]);
+            return ActionExecution::Completed(ActionOutcome::failed(format!(
+                "emit_content not executed. {}",
+                crate::memo_finish_guard_reminder(memo)
+            )));
+        }
+    }
     let plan = Plan::parse(core, &action.raw_input);
     match plan.and_then(|p| p.run(core, &action.call_id, runtime)) {
         Ok(result) => result,

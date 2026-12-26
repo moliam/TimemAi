@@ -1094,6 +1094,13 @@ impl TurnUi for CliTurnUi<'_> {
         }
     }
 
+    fn post_local_content(&mut self, event: &CoreTopicEvent) -> bool {
+        if self.status.is_none() || !self.accepts_subordinate_event() {
+            return false;
+        }
+        self.on_core_topic_events(std::slice::from_ref(event));
+        true
+    }
     fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
         if !self.accepts_subordinate_event() {
             return;

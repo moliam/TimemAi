@@ -2272,6 +2272,11 @@ pub trait TurnUi {
     ) {
     }
 
+    /// Accept a local-only working note. A headless adapter must not claim display.
+    fn post_local_content(&mut self, _event: &CoreTopicEvent) -> bool {
+        false
+    }
+
     fn on_core_topic_events(&mut self, _events: &[CoreTopicEvent]) {}
 
     /// Background render probe for a diagram preview. Hosts without a client

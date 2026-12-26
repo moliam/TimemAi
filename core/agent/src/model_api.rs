@@ -637,7 +637,7 @@ fn reattached_image_insert_index(body: &Value, protocol: ApiProtocol) -> usize {
     };
     let is_trailer = |item: &Value| -> bool {
         item.get("role").and_then(Value::as_str) == Some("user")
-            && item_text(item).trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER
+            && crate::prompt_render::is_native_completion_trailer(&item_text(item))
     };
     let anchor = items.iter().rposition(is_summary_delta).or_else(|| {
         items
@@ -1056,7 +1056,7 @@ fn append_openai_chat_exchanges(
             .get("content")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if text.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER {
+        if crate::prompt_render::is_native_completion_trailer(text) {
             tail.push(message);
             continue;
         }
@@ -1131,7 +1131,7 @@ fn append_openai_responses_exchanges(
                 continue;
             }
         }
-        let is_tail = block.text.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER;
+        let is_tail = crate::prompt_render::is_native_completion_trailer(&block.text);
         let item = json!({"role":"user","content":[{"type":"input_text","text":block.text}]});
         if is_tail {
             tail.push(item);
@@ -1179,7 +1179,7 @@ fn append_anthropic_exchanges(messages: &mut Vec<Value>, interaction: &ModelInte
             .get("text")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if text.trim() == crate::prompt_render::NATIVE_RESPONSE_TRAILER {
+        if crate::prompt_render::is_native_completion_trailer(text) {
             tail.push(block);
             continue;
         }

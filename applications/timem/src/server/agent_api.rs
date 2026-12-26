@@ -1323,6 +1323,19 @@ mod tests {
         let scoped = scoped_result("agent", "req", &turn, true);
         assert_eq!(scoped["state"], "pending");
         assert!(scoped.get("final_answer").is_none());
+        // Local working notes are timeline events, never API replies or previews.
+        let mut working = turn.clone();
+        working.final_answer = None;
+        working.events.push(super::super::WebTurnEvent {
+            event_id: "local-note".into(), source: "core_topic".into(),
+            payload: json!({"topic":{"name":"core.model.response"},"payload":{"free_talk":"local-only-marker","continue_work":true}}),
+            created_at_ms: 2, timeline_seq: Some(1),
+        });
+        let view = TurnView::read(&working);
+        assert!(view.final_answer.is_none() && view.partial_output.is_none());
+        assert!(!scoped_result("agent", "req", &working, true)
+            .to_string()
+            .contains("local-only-marker"));
         let mut cancelled = turn.clone();
         cancelled.state = "finished".into();
         cancelled.completion = Some(json!({"stop_reason": "CancelledByUser"}));

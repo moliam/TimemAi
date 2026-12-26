@@ -1871,3 +1871,5 @@ process crashes.
 ## emit_content 原文交付
 
 见 [契约与验收](emit-content.md)。`emit_content::tests` 覆盖来源、目标、边界和错误；`scripts/tool_emit_content_smoke.mjs` 使用模拟模型检查三种协议及下一轮上下文。真实模型自主选择单独验收。
+
+`as_final_answer`：省略和 false 继续，true 仅成功结束，活动 memo 拦截并提醒后可重试。隔离冒烟覆盖 Native/XML/JSON，`EMIT_BROWSER=1` 补测 Chrome 中间展示。Shell 面板、关闭通道、非本地输入、转交目标、部分成功和外部回执投影由定向测试覆盖。

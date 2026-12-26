@@ -1328,3 +1328,38 @@ fn native_reasoning_upgrade_never_repeats_static_finish_instruction() {
         apply_reasoning_intensity_upgrade_trailer(&upgraded, ToolCallMode::Native)
     );
 }
+
+#[test]
+fn emit_content_trailers_follow_capability_visibility() {
+    for visible in [true, false] {
+        let mut caps = CapabilityRegistry::builtin();
+        if !visible {
+            caps = caps.without_tool("emit_content");
+        }
+        let prompt = render_static_prompt_for_mode(
+            "STATIC",
+            &caps,
+            &JsonSuiteV1,
+            "ASSISTANT",
+            ToolCallMode::Native,
+        );
+        let tail = prompt
+            .split("[END SYSTEM PROMPT]")
+            .next()
+            .unwrap()
+            .trim()
+            .lines()
+            .last()
+            .unwrap();
+        assert!(is_native_completion_trailer(tail));
+        let upgraded = apply_reasoning_intensity_upgrade_trailer(
+            &format!("body\n\n{tail}"),
+            ToolCallMode::Native,
+        );
+        for text in [tail, &upgraded] {
+            assert_eq!(text.contains("emit_content"), visible);
+            assert_eq!(text.contains("as_final_answer: true"), visible);
+            assert!(text.contains("task_finished tool"));
+        }
+    }
+}

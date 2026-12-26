@@ -7,7 +7,10 @@ description: |
   The runtime delivers verbatim content without putting source results into your model context. Prefer emit_content FIRST when asked to show, copy or forward existing text verbatim. Do not read and retype it.
   Make one standalone call. parts are concatenated exactly in order, without separators. Each part sets
   exactly one of readfile (same selectors as readfile), text (literal separator), mailbox (read with mail_id), or local shell (stdout).
-  With only parts: show a literal code block to the LOCAL user and FINISH (clear active memo first).
+  With only parts: show a literal code block to the LOCAL user. Display and forwarding both CONTINUE by default.
+  When all work is genuinely done, set as_final_answer: true to finish on success and show the content locally
+  with the destination if forwarded. Only for local user turns, no active memo. Use parts, never summary.
+  Without this flag you must still finish separately. external_reply.final controls only that external request.
   Or add ONE sibling tool key after parts: mailbox (send/send_multi/send_team/reply; omit msg),
   external_reply (active request_id only; omit reply), or local shell (stdin; stdout discarded).
   Shell requires pre-approval, cmd and optional edit array of absolute modified paths. No background jobs.
@@ -15,7 +18,8 @@ description: |
   Only the receipt enters your history. Maximum 64 KiB per stage (30 KiB per read, 8 KiB external), UTF-8.
   An error stops delivery, not prior command side effects. Do not blindly retry a send or command.
 input_schema: |
-  {"type":"object","additionalProperties":false,"required":["parts"],"maxProperties":2,"properties":{
+  {"type":"object","additionalProperties":false,"required":["parts"],"maxProperties":3,"properties":{
+    "as_final_answer":{"type":"boolean","default":false},
     "parts":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,"properties":{
       "readfile":{"type":"object"},"text":{"type":"string"},
       "mailbox":{"type":"object","additionalProperties":false,"required":["action","mail_id"],"properties":{"action":{"type":"string","enum":["read"]},"mail_id":{"type":"string"}}}
@@ -23,4 +27,4 @@ input_schema: |
     "mailbox":{"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["send","send_team","send_multi","reply"]}}}
   }}
 example_json: |
-  [{"emit_content":{"parts":[{"readfile":{"path":"notes.txt","starter":{"line_nr":10},"ender":{"line_nr":30}}}]}},{"emit_content":{"parts":[{"text":"Report:\n"},{"readfile":{"path":"report.txt"}}],"mailbox":{"to":"id_abc123"}}}]
+  [{"emit_content":{"parts":[{"readfile":{"path":"notes.txt","starter":{"line_nr":10},"ender":{"line_nr":30}}}],"as_final_answer":true}},{"emit_content":{"parts":[{"text":"Report:\n"},{"readfile":{"path":"report.txt"}}],"mailbox":{"to":"id_abc123"}}}]

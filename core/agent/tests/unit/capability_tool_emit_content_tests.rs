@@ -7,8 +7,25 @@ use std::fs;
 struct Sink {
     events: Vec<Value>,
     cancel: bool,
+    notes: Vec<Value>,
+    reject: bool,
+    unavailable: bool,
 }
 impl ActionRuntime for Sink {
+    fn post_local_content(&mut self, e: &CoreTopicEvent) -> bool {
+        if self.unavailable {
+            return false;
+        }
+        self.notes.push(e.payload.clone());
+        true
+    }
+    fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
+        for e in events {
+            if e.topic.name == CORE_TOPIC_MEMO {
+                self.notes.push(e.payload.clone());
+            }
+        }
+    }
     fn should_cancel(&mut self) -> bool {
         self.cancel
     }
@@ -17,8 +34,12 @@ impl ActionRuntime for Sink {
         Some(MailSendReply {
             mail_id: "mail_test".into(),
             initially_read: true,
-            accepted_count: None,
-            failed_recipients: vec![],
+            accepted_count: Some(e.payload["recipients"].as_array().map_or(1, Vec::len)),
+            failed_recipients: if self.reject {
+                vec!["id_other".into()]
+            } else {
+                vec![]
+            },
             unresolved_team_members: 0,
             error: None,
         })
@@ -26,7 +47,7 @@ impl ActionRuntime for Sink {
     fn request_external_reply(&mut self, e: &CoreTopicEvent) -> Option<ExternalReplyReceipt> {
         self.events.push(e.payload.clone());
         Some(ExternalReplyReceipt {
-            accepted: true,
+            accepted: !self.reject,
             closed: false,
             status: "recorded".into(),
         })
@@ -221,5 +242,114 @@ fn mailbox_read_uses_owned_body_and_runtime_turn_cannot_display() {
         ActionStatus::Failed
     );
     assert!(core.take_turn_finished_summary().is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_finish_and_local_only_progress() {
+    let (mut core, mut sink, root) = fixture("local");
+    for args in [
+        json!({"parts":[{"text":"secret"}]}),
+        json!({"parts":[{"text":"secret"}],"as_final_answer":false}),
+    ] {
+        let out = run(&mut core, &mut sink, args);
+        assert_eq!(out.status, ActionStatus::Completed, "{}", out.text);
+        assert!(!out.text.contains("secret"));
+        assert!(core.take_turn_finished_summary().is_none());
+    }
+    assert_eq!(sink.notes.len(), 2);
+    assert_eq!(sink.notes[0]["free_talk"], "```text\nsecret\n```");
+    sink.unavailable = true;
+    for args in [
+        json!({"parts":[{"text":"secret"}]}),
+        json!({"parts":[{"text":"secret"}],"as_final_answer":"true"}),
+        json!({"parts":[{"text":"secret"}],"as_final_answer":null}),
+    ] {
+        assert_eq!(run(&mut core, &mut sink, args).status, ActionStatus::Failed);
+        assert!(core.take_turn_finished_summary().is_none());
+    }
+    let out = run(
+        &mut core,
+        &mut sink,
+        json!({"parts":[{"text":"secret"}],"as_final_answer":true}),
+    );
+    assert_eq!(out.status, ActionStatus::Completed);
+    assert_eq!(
+        core.take_turn_finished_summary().unwrap(),
+        "```text\nsecret\n```"
+    );
+    assert!(!core.turn_finished_receipt.unwrap().contains("secret"));
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn confirmed_transfer_only_finishes_once_with_safe_label() {
+    for target in [
+        json!({"mailbox":{"to":"id_abc123"}}),
+        json!({"external_reply":{"request_id":"req_test"}}),
+    ] {
+        let (mut core, mut sink, root) = fixture("delivery");
+        core.register_pending_external_reply_key("req_test".into());
+        let mut args = target.clone();
+        args["parts"] = json!([{"text":"private```"}]);
+        args["as_final_answer"] = json!(true);
+        sink.reject = true;
+        let out = run(&mut core, &mut sink, args.clone());
+        assert_eq!(out.status, ActionStatus::Failed);
+        assert!(core.take_turn_finished_summary().is_none());
+        assert_eq!(sink.events.len(), 1);
+        sink.reject = false;
+        let out = run(&mut core, &mut sink, args);
+        assert_eq!(out.status, ActionStatus::Completed, "{}", out.text);
+        let final_text = core.take_turn_finished_summary().unwrap();
+        assert!(final_text.contains("````text\nprivate```\n````"));
+        assert!(final_text.contains(if target.get("mailbox").is_some() {
+            "id_abc123"
+        } else {
+            "req_test"
+        }));
+        assert!(!out.text.contains("private"));
+        assert!(core.take_turn_finished_summary().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+#[cfg(unix)]
+#[test]
+fn final_guard_blocks_side_effects_before_sources_and_allows_retry() {
+    let (mut core, mut sink, root) = fixture("guard");
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    let path = root.join("touched");
+    let mut args = json!({"parts":[{"run_bash":{"cmd":format!("touch {}; printf data",path.display()),"edit":[path]}}],"mailbox":{"to":"id_abc123"},"as_final_answer":true});
+    core.set_active_memo("still working".into());
+    let out = run(&mut core, &mut sink, args.clone());
+    assert_eq!(out.status, ActionStatus::Failed);
+    assert!(out.text.contains("still working") && out.text.contains("memo op=delete"));
+    assert_eq!(sink.notes[0]["op"], "stops_finish");
+    assert_eq!(core.active_memo(), Some("still working"));
+    assert!(!path.exists() && sink.events.is_empty());
+    assert!(core.take_turn_finished_summary().is_none());
+    core.clear_active_memo();
+    let _ = core.begin_runtime_turn("external", None);
+    assert_eq!(
+        run(&mut core, &mut sink, args.clone()).status,
+        ActionStatus::Failed
+    );
+    assert!(!path.exists() && sink.events.is_empty());
+    args["as_final_answer"] = json!(false);
+    assert_eq!(
+        run(&mut core, &mut sink, args).status,
+        ActionStatus::Completed
+    );
+    assert!(path.exists());
+    assert_eq!(sink.events.len(), 1);
+    assert!(core.take_turn_finished_summary().is_none());
+    let _ = core.begin_turn("local", None);
+    let out = run(
+        &mut core,
+        &mut sink,
+        json!({"parts":[{"text":"raw"}],"run_bash":{"cmd":"cat >/dev/null # hidden"},"as_final_answer":true}),
+    );
+    assert_eq!(out.status, ActionStatus::Completed);
+    let answer = core.take_turn_finished_summary().unwrap();
+    assert!(answer.contains("run_bash") && !answer.contains("hidden"));
     fs::remove_dir_all(root).unwrap();
 }

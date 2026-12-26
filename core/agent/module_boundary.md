@@ -585,3 +585,5 @@ See `docs/zhipu-model-catalog.md` for scope, evidence and tests.
 ## emit_content
 
 Core owns source validation, bounded assembly and receipt-only model history. Host retains mailbox and external delivery authority; interfaces render the existing final answer. See [contract](../../docs/emit-content.md).
+
+Core also owns the explicit `as_final_answer` guard. Nonterminal display uses a local-only working topic, not a model delta or preview. The UI callback rejects by default.

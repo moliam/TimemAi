@@ -9345,7 +9345,7 @@ fn native_completion_trailer_closes_the_static_prompt_after_every_custom_section
     });
     let prompt = core.build_next_prompt();
     let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompt);
-    let trailer = "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary:";
+    let trailer = "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:";
     // The static part is the fixed prompt closed by the trailer. The three
     // additional system prompts open the Resident area as the first runtime
     // deltas, in the user's fixed order, each with its exact heading.

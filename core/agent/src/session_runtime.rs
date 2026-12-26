@@ -1532,6 +1532,9 @@ impl ActionRuntime for TurnActionRuntime<'_> {
         self.dispatch_timeout.is_some()
     }
 
+    fn post_local_content(&mut self, event: &CoreTopicEvent) -> bool {
+        self.ui.post_local_content(event)
+    }
     fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
         self.ui.on_core_topic_events(events);
     }

@@ -20,7 +20,7 @@ pub(crate) fn execute_action(
 ) -> ActionExecution {
     match action.input_lower("action").as_str() {
         "" | "send" | "send_team" | "send_multi" | "reply" => {
-            execute_send(core, action, runtime, &action.input_str("msg"))
+            execute_send(core, action, runtime, &action.input_str("msg"), None)
         }
         "list" => ActionExecution::Completed(execute_list(core, action)),
         "search" => ActionExecution::Completed(execute_search(core, action)),
@@ -96,6 +96,7 @@ pub(crate) fn execute_send(
     action: &ParsedAction,
     runtime: &mut dyn ActionRuntime,
     msg: &str,
+    confirmed: Option<&mut Vec<String>>,
 ) -> ActionExecution {
     let kind = action.input_lower("action");
     let kind = if kind.is_empty() {
@@ -235,6 +236,22 @@ pub(crate) fn execute_send(
         return failed(&format!(
             "Mail not sent (mail id {mail_id}): {error}. Nothing was delivered; a [mailbox] failure notice will name this id."
         ));
+    }
+    // A partial or unconfirmed hand-off is never terminal for emit_content.
+    if let Some(confirmed) = confirmed {
+        let count_ok = match reply.accepted_count {
+            Some(n) if audience == "team" => n > 0,
+            Some(n) => n > 0 && n == recipients.len(),
+            None => audience == "direct",
+        };
+        if !count_ok
+            || mail_id.trim().is_empty()
+            || !reply.failed_recipients.is_empty()
+            || reply.unresolved_team_members > 0
+        {
+            return failed("Mail partially accepted or unconfirmed. Inspect sent mail; do not automatically resend.");
+        }
+        confirmed.clone_from(&recipients);
     }
     let target = match audience {
         "team" => "the team".to_string(),

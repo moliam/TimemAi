@@ -304,3 +304,5 @@ access.
 - Shell must not depend on Web or an application composition root.
 - A future Rust-native desktop Interface is a peer of Shell and should consume the same in-process
   Bridge. Do not add an empty desktop Interface or `native_ffi` Bridge in anticipation of it.
+
+Local emit_content working notes require a live Shell status panel and active turn. They use the existing observation renderer.

@@ -3093,6 +3093,29 @@ fn apply_worker_runtime_update(
 }
 
 impl WorkerTurnUi {
+    fn enqueue_topics(&mut self, events: &[CoreTopicEvent]) -> bool {
+        let events = self
+            .runtime
+            .enrich_topic_events(
+                &self.session_id,
+                events.to_vec(),
+                self.current_turn_active.as_ref(),
+            )
+            .into_iter()
+            .map(|mut event| {
+                event.session_id = self.session_id.clone();
+                if let Some(phase) = self.phase.as_deref() {
+                    event.topic.attributes["runtime_phase"] = serde_json::json!(phase);
+                    event.payload["runtime_phase"] = serde_json::json!(phase);
+                }
+                event.with_worker_scope(&self.context_id, &self.worker_id)
+            })
+            .collect();
+        self.event_tx
+            .send(CoreSessionWorkerEvent::Topics(events))
+            .is_ok()
+    }
+
     fn wait_for_topic_reply(
         &self,
         event: CoreTopicEvent,
@@ -3410,27 +3433,12 @@ impl TurnUi for WorkerTurnUi {
         });
     }
 
-    fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
-        let events = self
-            .runtime
-            .enrich_topic_events(
-                &self.session_id,
-                events.to_vec(),
-                self.current_turn_active.as_ref(),
-            )
-            .into_iter()
-            .map(|mut event| {
-                event.session_id = self.session_id.clone();
-                if let Some(phase) = self.phase.as_deref() {
-                    event.topic.attributes["runtime_phase"] = serde_json::json!(phase);
-                    event.payload["runtime_phase"] = serde_json::json!(phase);
-                }
-                event.with_worker_scope(&self.context_id, &self.worker_id)
-            })
-            .collect();
-        let _ = self.event_tx.send(CoreSessionWorkerEvent::Topics(events));
+    fn post_local_content(&mut self, event: &CoreTopicEvent) -> bool {
+        self.enqueue_topics(std::slice::from_ref(event))
     }
-
+    fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
+        self.enqueue_topics(events);
+    }
     fn on_model_error(&mut self, error: &str) {
         let _ = self.event_tx.send(CoreSessionWorkerEvent::ModelError {
             error: error.to_string(),

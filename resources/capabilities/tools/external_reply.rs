@@ -43,13 +43,14 @@ pub(crate) fn execute_action(
     action: &ParsedAction,
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
-    execute_reply(core, runtime, parse(action))
+    execute_reply(core, runtime, parse(action), false)
 }
 
 pub(crate) fn execute_reply(
     core: &mut AgentCore,
     runtime: &mut dyn ActionRuntime,
     draft: Result<(String, String, bool), String>,
+    require_recorded: bool,
 ) -> ActionExecution {
     let run = || -> Result<serde_json::Value, String> {
         if runtime.should_cancel() {
@@ -71,9 +72,13 @@ pub(crate) fn execute_reply(
         if closed {
             core.record_external_reply(&key);
         }
+        if require_recorded && (!receipt.accepted || receipt.status != "recorded") {
+            return Err("Host did not confirm recording; do not automatically resend".into());
+        }
         Ok(json!({ "status": receipt.status, "closed": closed }))
     };
     ActionExecution::Completed(match run() {
+        Ok(report) if require_recorded && report["status"]!="recorded" => ActionOutcome::failed("Host did not confirm recording; do not automatically resend".to_string()),
         Ok(report) => ActionOutcome::completed(format!(
             "Action result: external_reply\n{report}\n`recorded` only means the Host bound this message to that request; whether it is sent is the Host's decision."
         )),
