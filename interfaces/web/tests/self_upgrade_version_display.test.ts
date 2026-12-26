@@ -1,3 +1,4 @@
+import { hasConfirmedUpdate } from "../src/self_upgrade";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { zh } from "../src/i18n/strings.zh";
@@ -30,4 +31,15 @@ describe("self upgrade version display", () => {
     expect(zh.system.upgradePendingRestart).toContain("v{version}");
     expect(en.system.upgradePendingRestart).toContain("v{version}");
   });
+});
+
+it("only shows a confirmed Host update, never a busy, failed or unknown state", () => {
+  expect(hasConfirmedUpdate(null)).toBe(false);
+  const current_version = "1.0.0";
+  for (const phase of ["idle", "checking", "failed", "no_update", "downloading", "pending_restart"]) {
+    expect(hasConfirmedUpdate({ current_version, phase: { phase, current_version, remote_version: "v2.0.0" } } as Parameters<typeof hasConfirmedUpdate>[0])).toBe(false);
+  }
+  const phase = { phase: "update_available" as const, current_version, remote_version: "v2.0.0" };
+  expect(hasConfirmedUpdate({ current_version, phase })).toBe(true);
+  expect(hasConfirmedUpdate({ current_version, phase: { ...phase, remote_version: "" } })).toBe(false);
 });

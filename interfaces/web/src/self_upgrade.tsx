@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { createContext, use, useEffect, useRef, useState } from "react";
 import { t, useT } from "./i18n";
 
 type UpgradePhase =
@@ -23,93 +23,112 @@ function bareVersion(version: string): string {
   return version.startsWith("v") || version.startsWith("V") ? version.slice(1) : version;
 }
 
-function queryToken() {
-  try {
-    return window.sessionStorage.getItem("timem-web-access-token") ?? "";
-  } catch {
-    return "";
-  }
-}
-
-function upgradeUrl(path: string): string {
-  const token = queryToken();
+function upgradeUrl(path: string, token: string): string {
   const query = token ? `?token=${encodeURIComponent(token)}` : "";
   return `/api/upgrade/${path}${query}`;
 }
 
-async function postUpgrade(path: string): Promise<boolean> {
-  try {
-    const response = await fetch(upgradeUrl(path), { method: "POST" });
-    return response.ok;
-  } catch {
-    return false;
-  }
+export function hasConfirmedUpdate(status: UpgradeStatus | null) {
+  const phase = status?.phase;
+  return phase?.phase === "update_available" && typeof phase.remote_version === "string"
+    && !!bareVersion(phase.remote_version.trim()) && !!status?.current_version
+    && phase.current_version === status.current_version;
 }
+
+// One shared Host status reader. Outside About, take a snapshot on connect
+// and foreground, then only follow an operation already in progress.
+export function useUpgradeStatus(ready: boolean, about: boolean, token: string) {
+  const [status, setStatus] = useState<UpgradeStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const [revision, refresh] = useState(0);
+  const posting = useRef<AbortController | null>(null);
+  // A POST belongs to the current connection. Stop waiting on disconnect;
+  // only the successor's status can tell us what happened. Never replay it.
+  useEffect(() => {
+    setBusy(false);
+    setError(false);
+    setStatus(null);
+    return () => {
+      posting.current?.abort();
+      posting.current = null;
+    };
+  }, [ready, token]);
+  useEffect(() => {
+    if (!ready || busy) {
+      setStatus(null);
+      return;
+    }
+    let failures = 0;
+    let timer: number | undefined;
+    let request: AbortController | undefined;
+    const poll = async () => {
+      window.clearTimeout(timer);
+      request?.abort();
+      const controller = new AbortController();
+      request = controller;
+      let data: UpgradeStatus | null = null;
+      try {
+        const response = await fetch(upgradeUrl("status", token), {
+          cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
+        });
+        if (response.ok) data = await response.json();
+      } catch { /* Unknown is never evidence of a new version. */ }
+      if (controller.signal.aborted) return;
+      if (!data?.phase?.phase || !data.current_version) {
+        setStatus(null);
+        // Retry only the local status read, never a release check or apply.
+        if (failures < 3) timer = window.setTimeout(poll, 800 * 2 ** failures++);
+        else if (about) timer = window.setTimeout(poll, 5000);
+        return;
+      }
+      failures = 0;
+      setStatus(data);
+      const phase = data?.phase?.phase;
+      const active = phase && ["checking", "downloading", "verifying", "staging", "applying"].includes(phase);
+      if (active || about) timer = window.setTimeout(poll, active ? 800 : 5000);
+    };
+    const foreground = () => { if (!document.hidden) { failures = 0; void poll(); } };
+    void poll();
+    document.addEventListener("visibilitychange", foreground);
+    return () => {
+      document.removeEventListener("visibilitychange", foreground);
+      request?.abort();
+      window.clearTimeout(timer);
+    };
+  }, [ready, about, busy, revision, token]);
+
+  const submit = async (path: "check" | "apply") => {
+    if (!ready || posting.current) return;
+    const controller = new AbortController();
+    posting.current = controller;
+    setBusy(true);
+    setError(false);
+    try {
+      const response = await fetch(upgradeUrl(path, token), { method: "POST", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) });
+      if (posting.current === controller) setError(!response.ok);
+    } catch {
+      if (posting.current === controller) setError(true);
+    } finally {
+      if (posting.current === controller) {
+        posting.current = null;
+        setBusy(false);
+        refresh(value => value + 1);
+      }
+    }
+  };
+  return { status: ready ? status : null, busy: busy || !ready, error, submit };
+}
+
+export const UpgradeContext = createContext<ReturnType<typeof useUpgradeStatus> | null>(null);
 
 export function SelfUpgradeSetting() {
   useT();
-  const [status, setStatus] = useState<UpgradeStatus | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [restarting, setRestarting] = useState(false);
-  const refresh = useCallback(async (): Promise<UpgradePhase | null> => {
-    try {
-      const response = await fetch(upgradeUrl("status"));
-      if (!response.ok) return null;
-      const data = (await response.json()) as UpgradeStatus;
-      setStatus(data);
-      return data.phase;
-    } catch {
-      return null;
-    }
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      const phase = await refresh();
-      if (cancelled) return;
-      const active =
-        phase?.phase === "checking" ||
-        phase?.phase === "downloading" ||
-        phase?.phase === "verifying" ||
-        phase?.phase === "staging" ||
-        phase?.phase === "applying";
-      if (active) timer = window.setTimeout(poll, 800);
-      else timer = window.setTimeout(poll, 5000);
-    };
-    poll();
-    return () => {
-      cancelled = true;
-      if (timer) window.clearTimeout(timer);
-    };
-  }, [refresh]);
-
-  const onCheck = async () => {
-    setBusy(true);
-    await postUpgrade("check");
-    window.setTimeout(refresh, 400);
-    window.setTimeout(refresh, 1500);
-    setBusy(false);
-  };
-
-  const onApply = async () => {
-    setBusy(true);
-    await postUpgrade("apply");
-    window.setTimeout(refresh, 400);
-    setBusy(false);
-  };
-
-  const onRestart = async () => {
-    setRestarting(true);
-    await postUpgrade("restart");
-    // The runtime exits gracefully; the connection drops and the
-    // reconnecting transport picks the replacement process back up.
-    window.setTimeout(() => window.location.reload(), 8000);
-  };
-
-  const phase = status?.phase ?? { phase: "idle" as const };
-  const phaseName = phase.phase;
+  const { status, busy, error, submit } = use(UpgradeContext)!;
+  const onCheck = () => submit("check");
+  const onApply = () => submit("apply");
+  const phase = status?.phase;
+  const phaseName = phase?.phase;
   const currentVersion = status?.current_version ?? "";
   const busyPhase =
     phaseName === "checking" ||
@@ -125,15 +144,17 @@ export function SelfUpgradeSetting() {
           <strong>{t("system.upgradeTitle")}</strong>
           <p>{t("system.upgradeDesc")}</p>
         </div>
-        <span className="system-upgrade-version">v{currentVersion}</span>
+        {currentVersion && <span className="system-upgrade-version">v{currentVersion}</span>}
       </div>
       <div className="system-upgrade-body">
+        {error && phaseName !== "failed" && <span role="alert">{t("system.upgradeRequestFailed")}</span>}
+        {!phase && !error && <span role="status">{t("system.upgradeWaiting")}</span>}
         {phaseName === "idle" && (
           <button
             type="button"
             className="system-upgrade-button"
             onClick={onCheck}
-            disabled={busy || restarting}
+            disabled={busy}
           >
             {t("system.upgradeCheck")}
           </button>
@@ -150,7 +171,7 @@ export function SelfUpgradeSetting() {
               type="button"
               className="system-upgrade-button"
               onClick={onCheck}
-              disabled={busy || restarting}
+              disabled={busy}
             >
               {t("system.upgradeRecheck")}
             </button>
@@ -168,7 +189,7 @@ export function SelfUpgradeSetting() {
               type="button"
               className="system-upgrade-button primary"
               onClick={onApply}
-              disabled={busy || restarting}
+              disabled={busy}
             >
               {t("system.upgradeApply")}
             </button>
@@ -199,14 +220,6 @@ export function SelfUpgradeSetting() {
             <span>
               {t("system.upgradePendingRestart", { version: bareVersion(phase.pending_version) })}
             </span>
-            <button
-              type="button"
-              className="system-upgrade-button primary"
-              onClick={onRestart}
-              disabled={busy || restarting}
-            >
-              {restarting ? t("system.upgradeRestarting") : t("system.upgradeRestartNow")}
-            </button>
           </div>
         )}
         {phaseName === "failed" && (
@@ -217,7 +230,7 @@ export function SelfUpgradeSetting() {
               type="button"
               className="system-upgrade-button"
               onClick={onCheck}
-              disabled={busy || restarting}
+              disabled={busy}
             >
               {t("system.upgradeRecheck")}
             </button>

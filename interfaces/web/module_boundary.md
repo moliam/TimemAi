@@ -10,6 +10,15 @@ Before changing this module, read `docs/turn-state-projection-architecture.md` f
 
 It may contain:
 
+- The settings gear and About share one Host upgrade status reader. Read on
+  connection and foreground, follow active work and refresh while About is
+  visible. Only `update_available` shows the localized hover/focus indicator.
+  Only explicit user actions post check/apply. The Host owns installation and
+  restart; reuse normal WebSocket reconnect, without timers that reload the page.
+  Unknown status is not idle. Retry failed local status reads with bounded backoff
+  (three retries outside About). Discard stale POST callbacks on disconnect or
+  token change, never replay a POST, and read status on the new connection.
+
 - The sidebar shows `globe-check` (tinted, no row background change) and an accessible hover hint only for Host-projected `accepts_external_input: true`; while that Agent is working the globe stays in place and breathes colour (`external-mark-breathe`, theme-paired, off under reduced motion) instead of the amber working dot every other Agent shows (snapshot or `session_external_input_changed`). Keep lifecycle indicators separate; never probe each Agent, infer from panel drafts, or assume a saved Feishu profile is running.
 - Every Agent row carries the robot mark in one icon slot, standalone rows (`--team-icon` is undefined outside a team block, so the slot falls back to 16px) exactly like team rows; a working/interrupted/unread status takes that slot instead of sitting beside it. The `globe-check` of an external-input row outranks every other mark and is shown alone.
 - The Agent menu "Accept external requests" entry (only when `server.supports_external_access`) opens `external_access_panel.tsx`: a settings dialog that reads `GET /api/external-access/:session_id` and saves the whole settings with `PUT` (previous values + `mem_epoch`). It renders only the Host projection (status pill saved-not-running vs listening, `feishu_error`), edits a local draft, never shows profile secrets or `user_name`, sends no prompt, and treats a 200 that still reports not-running as "saved, not running" rather than a reconnect. App ID resolution rules live in `external_access.ts` (unique ready match selects; ambiguous/unknown/unready stay unselected).
