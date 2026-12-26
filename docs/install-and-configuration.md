@@ -77,21 +77,47 @@ Node.js are not required. Updates replace the executable only: exit Timem first
 on Windows, extract the newer archive over the same directory, and MEM
 workspaces, Sessions, credentials, and user configuration stay untouched.
 
-### In-app self upgrade (Settings -> System)
+### In-app self upgrade (Settings -> About)
 
-Timem Web can upgrade itself without a terminal: open Settings -> System and
-use the Software upgrade card. It checks the latest GitHub Release, downloads
-the platform's prebuilt `tar.gz` with a live progress bar, verifies the
-published `.sha256` sidecar, validates the new binary with `--help` before
-swapping it in, and keeps a timestamped backup next to the executable. A
-Chrome-style restart button then hands the workspace to the replaced process
-on the same port with the same access token; the browser session keeps
-working after the reload. MEM workspaces, Sessions, credentials, and user
-configuration are never modified, and a failed upgrade leaves the running
-version untouched.
+The Web Host checks its configured release source once at startup, without
+blocking the listener. A dot on the lower-left settings gear means the Host
+confirmed a newer release. Hover or focus the gear for details. A failed or
+inconclusive check does not show a dot. Opening another tab does not run a
+second release check. Use **Settings → About → Software upgrade** to recheck.
+
+Finish active work before clicking **Upgrade now**. This single action downloads
+the platform archive, verifies the published `.sha256` sidecar and probes the
+staged binary with `--help`. The Host keeps a timestamped backup beside the
+executable and prepares the successor before handing over the workspace. No
+second restart click is required. The open Web page reconnects to the same
+address and port; public access retains the original token. The startup check
+alone never downloads an installer or initiates a restart.
+
+Use an installation with a supported prebuilt release and a writable executable
+directory. A failed download or checksum leaves the running binary in place.
+If the successor fails before handoff, inspect the reported error and the
+`.timem-restart.log` beside the executable. A failure **after** handoff (for
+example a port taken by another process) may require a manual restart or
+restoring the backup; automatic rollback is not guaranteed after handoff.
 
 `TIMEM_UPGRADE_BASE_URL` (mirror/test server) and `TIMEM_UPGRADE_REPOSITORY`
 override the download source for the in-app upgrader.
+
+The whole chain is verified end to end by `scripts/self_upgrade_smoke.sh`
+(run by `scripts/ci.sh`): a real Host runs from a temporary install copy
+against a fake release server, applies an upgrade to a binary built from the
+same sources with a bumped version, and the smoke proves the old process
+exits, the same port and MEM keep serving, the reported version is the new
+one, the same Web page reconnects without a reload, a tampered checksum or a
+staged binary that fails `--help` leaves the running service untouched, and a
+successor that cannot start is rolled back. Nothing binds to a non-loopback
+address unless the smoke is explicitly run inside a loopback-only network
+namespace (`TIMEM_UPGRADE_SMOKE_NETNS=1`), where the public-token handover is
+verified as well (wrong token rejected and the original accepted through a
+non-loopback perspective, before and after the switch). The same page is kept
+open in Chrome across the upgrade and must reconnect without a reload; with
+`TIMEM_UPGRADE_SMOKE_CLICK=1` the browser itself clicks the upgrade button
+exactly once instead of the shell sending the apply.
 
 ### One-command binary upgrade (prebuilt archives)
 

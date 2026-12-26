@@ -326,3 +326,42 @@ fn unavailable_mem_diagnostics_degrades_without_hiding_configuration_error() {
     assert!(unusable_mem.is_file());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn upgrade_successor_waits_out_slow_workspace_release_before_binding() {
+    use std::io::Write;
+    let root = temporary_root("upgrade-handoff");
+    let mem = root.join("mem");
+    fs::create_dir_all(&mem).unwrap();
+    let lock = agent_core::WorkspaceInstanceLock::acquire(&mem, "timem-web").unwrap();
+    let ready = root.join("ready");
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_timem"))
+            .args(["--no-open", "--space", mem.to_str().unwrap()])
+            .env("TIMEM_UPGRADE_BASE_URL", "http://127.0.0.1:0")
+            .env("TIMEM_UPGRADE_READY_FILE", &ready)
+            .env("TIMEM_WEB_RESTARTED", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let expected = format!("{pid} {}\n", env!("CARGO_PKG_VERSION"));
+    wait_until(WAIT_TIMEOUT, || {
+        fs::read_to_string(&ready).is_ok_and(|line| line == expected)
+    });
+    // Exceed the normal three-second workspace lock acquisition deadline.
+    thread::sleep(Duration::from_millis(3300));
+    assert!(child.0.try_wait().unwrap().is_none());
+    assert!(!mem.join("web_instance.json").exists());
+    drop(lock);
+    child.0.stdin.take().unwrap().write_all(&[1]).unwrap();
+    wait_until(WAIT_TIMEOUT, || {
+        try_read_json(&mem.join("web_instance.json")).is_some_and(|info| info["pid"] == pid)
+    });
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    wait_until(WAIT_TIMEOUT, || child.0.try_wait().unwrap().is_some());
+    fs::remove_dir_all(root).unwrap();
+}
