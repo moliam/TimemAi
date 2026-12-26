@@ -7309,7 +7309,10 @@ body.workspace-modal-open .app-shell { user-select: none; }
 .session-insight-composition-segment { display: block; height: 100%; min-width: 0; transition: width .2s ease; }
 .session-insight-composition-segment.system_prompt { background: #6f9fb0; }
 .session-insight-composition-segment.tool_descriptions { background: #7fb8e6; }
-.session-insight-composition-segment.resident_guidance { background: #6fd3c0; }
+.session-insight-composition-segment.work_guidance { background: #6fd3c0; }
+.session-insight-composition-segment.user_prompt { background: #4fb3a6; }
+.session-insight-composition-segment.team { background: #3f9c96; }
+.session-insight-composition-segment.runtime { background: #8fc9bf; }
 .session-insight-composition-segment.skill_descriptions { background: #9ad7c9; }
 .session-insight-composition-segment.mcp { background: #b9a7e0; }
 .session-insight-composition-segment.thinking { background: #e4bd76; }
@@ -7320,7 +7323,10 @@ body.workspace-modal-open .app-shell { user-select: none; }
 .session-insight-composition-swatch { width: 8px; height: 8px; border-radius: 2px; background: #2a3f49; }
 .session-insight-composition-swatch.system_prompt { background: #6f9fb0; }
 .session-insight-composition-swatch.tool_descriptions { background: #7fb8e6; }
-.session-insight-composition-swatch.resident_guidance { background: #6fd3c0; }
+.session-insight-composition-swatch.work_guidance { background: #6fd3c0; }
+.session-insight-composition-swatch.user_prompt { background: #4fb3a6; }
+.session-insight-composition-swatch.team { background: #3f9c96; }
+.session-insight-composition-swatch.runtime { background: #8fc9bf; }
 .session-insight-composition-swatch.skill_descriptions { background: #9ad7c9; }
 .session-insight-composition-swatch.mcp { background: #b9a7e0; }
 .session-insight-composition-swatch.thinking { background: #e4bd76; }

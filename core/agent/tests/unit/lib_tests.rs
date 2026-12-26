@@ -6729,6 +6729,85 @@ fn prompt_composition_partitions_the_rendered_prompt_and_isolates_thinking() {
     );
 }
 
+fn native_profile() -> InteractionProfile {
+    InteractionProfile {
+        api_protocol: "openai_compatible".to_string(),
+        model: "test".to_string(),
+        gateway: "test".to_string(),
+        requested_mode: ToolCallMode::Native,
+        resolved_mode: ToolCallMode::Native,
+        active_prompt_protocol: "json".to_string(),
+        parallel_supported: true,
+        parallel_enabled: true,
+        source: CapabilityProbeSource::Explicit,
+        reason: "test".to_string(),
+        probe_latency_ms: None,
+        observed_tool_calls: 1,
+    }
+}
+
+#[test]
+fn native_tool_schema_is_measured_apart_from_the_prompt_catalog() {
+    // Native mode sends names/descriptions/schemas in the API `tools` field;
+    // the provider bills them inside prompt_tokens. The composition must see
+    // them as their own part, built from the same definitions the request
+    // carries, and the pre-request estimate must include them.
+    let mut inline = test_core("tool_schema_inline");
+    inline.set_include_reasoning_in_context(true);
+    let _ = inline.build_next_prompt();
+    let inline_composition = inline.prompt_composition();
+    let chars = |part: &crate::PromptPartChars| part.ascii + part.non_ascii;
+    assert_eq!(
+        chars(&inline_composition.tool_schema),
+        0,
+        "inline carries the schema in the catalog"
+    );
+    assert!(chars(&inline_composition.tool_catalog) > 0);
+
+    let mut native = test_core("tool_schema_native");
+    native.set_interaction_profile(&native_profile());
+    native.set_include_reasoning_in_context(true);
+    let _ = native.build_next_prompt();
+    let native_composition = native.prompt_composition();
+    let schema_chars = chars(&native_composition.tool_schema);
+    assert!(
+        schema_chars > 0,
+        "native mode has a wire tools array to measure"
+    );
+    // It is the same set of definitions the request would send.
+    let request = native.model_interaction_request("p");
+    let mut expected = String::new();
+    for tool in &request.tools {
+        expected.push_str(&tool.name);
+        expected.push('\n');
+        expected.push_str(&tool.description);
+        expected.push('\n');
+        expected.push_str(&tool.input_schema.to_string());
+        expected.push('\n');
+    }
+    assert_eq!(schema_chars, expected.chars().count());
+    // Inline mode has a larger catalog text (it embeds schemas); native mode
+    // only lists summaries in the prompt and keeps the schema on the wire.
+    assert!(chars(&native_composition.tool_catalog) < chars(&inline_composition.tool_catalog));
+
+    // Pre-request estimate: with no observed total, the local estimate must
+    // carry the schema, or the very first request can exceed the budget.
+    native.last_observed_prompt_tokens = 0;
+    let prompt_only = crate::estimate_prompt_tokens(&native.render_prompt());
+    let estimated = native.estimate_rendered_prompt_tokens(0);
+    let schema_tokens = (native_composition.tool_schema.ascii / 4
+        + native_composition.tool_schema.non_ascii) as u32;
+    assert_eq!(estimated, prompt_only.saturating_add(schema_tokens));
+    // Once the provider reports, its exact number wins and the schema is
+    // already inside it: the estimate must not add the schema on top.
+    native.last_observed_prompt_tokens = 123_000;
+    let observed = native.estimate_rendered_prompt_tokens(0);
+    assert_eq!(
+        observed,
+        123_000.max(prompt_only.saturating_add(schema_tokens))
+    );
+}
+
 #[test]
 fn prompt_composition_never_feeds_the_compaction_threshold() {
     // The threshold decision keeps reading the provider's exact prompt_tokens.

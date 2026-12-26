@@ -48,11 +48,14 @@ const modelEvents = () => {
         context_composition: (() => { const total = 1000 + round; return { prompt_tokens: total, parts: [
           { part: "system_prompt", tokens: Math.round(total * 0.20), permille: 200 },
           { part: "tool_descriptions", tokens: Math.round(total * 0.30), permille: 300 },
-          { part: "resident_guidance", tokens: Math.round(total * 0.10), permille: 100 },
+          { part: "work_guidance", tokens: Math.round(total * 0.10), permille: 100 },
+          { part: "user_prompt", tokens: Math.round(total * 0.04), permille: 40 },
+          { part: "team", tokens: Math.round(total * 0.03), permille: 30 },
+          { part: "runtime", tokens: Math.round(total * 0.03), permille: 30 },
           { part: "skill_descriptions", tokens: Math.round(total * 0.05), permille: 50 },
           { part: "mcp", tokens: 0, permille: 0 },
           { part: "thinking", tokens: Math.round(total * 0.15), permille: 150 },
-          { part: "interaction", tokens: 0, permille: 200 },
+          { part: "interaction", tokens: 0, permille: 100 },
         ].map((part, index, all) => index === all.length - 1 ? { ...part, tokens: total - all.slice(0, -1).reduce((sum, p) => sum + p.tokens, 0) } : part) }; })() },
     });
     events.push({
@@ -1556,20 +1559,20 @@ async function main() {
     assert(await browser.evaluate(`document.querySelector('.session-insights-panel').getBoundingClientRect().width > 300`), "panel renders as a floating card");
     assert(await browser.evaluate(`[...document.querySelectorAll('.session-insight-flow-number')].map(e => e.textContent).every(t => t && t !== '0')`), "token flow shows numeric values");
     // Context composition: segmented bar + per-part rows with share AND absolute tokens,
-    // resident items folded into work guidance / Skill descriptions (no internal slot names).
+    // resident items grouped into the parts a user would edit (no internal slot names).
     assert(await browser.evaluate(`!!document.querySelector('.session-insight-composition-bar')`), "composition bar renders");
-    assert(await browser.evaluate(`document.querySelectorAll('.session-insight-composition-segment').length === 6`), "composition bar has one segment per non-empty part");
+    assert(await browser.evaluate(`document.querySelectorAll('.session-insight-composition-segment').length === 9`), "composition bar has one segment per non-empty part");
     const widths = await browser.evaluate(`[...document.querySelectorAll('.session-insight-composition-segment')].map(e => parseFloat(e.style.width))`);
     assert(Math.abs(widths.reduce((a, b) => a + b, 0) - 100) < 0.6, `composition segments fill the bar: ${JSON.stringify(widths)}`);
     const rows = await browser.evaluate(`[...document.querySelectorAll('.session-insight-composition-row[data-part]')].map(e => ({ part: e.dataset.part, percent: e.querySelector('.session-insight-composition-percent').textContent, tokens: e.querySelector('.session-insight-composition-tokens').textContent }))`);
-    assert(rows.length === 7, `seven user-facing parts listed: ${JSON.stringify(rows)}`);
+    assert(rows.length === 10, `ten user-facing parts listed: ${JSON.stringify(rows)}`);
     assert(rows.every(r => /^\d+\.\d%$/.test(r.percent)), `each row shows a percentage: ${JSON.stringify(rows)}`);
     assert(rows.every(r => r.tokens && r.tokens !== '0' || r.part === 'mcp'), `non-empty parts show absolute tokens: ${JSON.stringify(rows)}`);
     assert(rows.find(r => r.part === 'thinking').percent === '15.0%', `thinking share: ${JSON.stringify(rows)}`);
     assert(await browser.evaluate(`document.querySelector('.session-insight-composition-row.total .session-insight-composition-tokens').textContent === '1.0K'`), `total row equals the exact prompt: ${await browser.evaluate(`document.querySelector('.session-insight-composition-row.total .session-insight-composition-tokens')?.textContent`)}`);
     const panelText = await browser.evaluate(`document.querySelector('.session-insights-panel').textContent`);
     assert(!/resident_work|resident_skills|resident_team/.test(panelText), "internal slot ids never reach the UI");
-    assert((panelText.includes('工作指导') && panelText.includes('Skill 说明')) || (panelText.includes('Work guidance') && panelText.includes('Skill descriptions')), "resident items fold into the two user-facing groups");
+    assert((panelText.includes('工作指导') && panelText.includes('用户提示') && panelText.includes('团队') && panelText.includes('运行时') && panelText.includes('Skill 说明')) || (panelText.includes('Work guidance') && panelText.includes('User prompt') && panelText.includes('Team') && panelText.includes('Runtime') && panelText.includes('Skill descriptions')), "resident items are grouped into the parts a user would edit");
     // Home ring splits the same usage into resident / thinking / interaction.
     assert(await browser.evaluate(`document.querySelectorAll('.header-model-control .context-donut.split .context-donut-value').length === 3`), "home ring renders three arcs");
     assert(await browser.evaluate(`(() => { const arcs = [...document.querySelectorAll('.header-model-control .context-donut.split .context-donut-value')]; return arcs.some(a => a.classList.contains('thinking') && parseFloat(a.getAttribute('stroke-dasharray')) > 0); })()`), "home ring shows a thinking arc");

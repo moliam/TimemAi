@@ -31,8 +31,14 @@ export function clientId(prefix = "client") {
 /** User-facing part of the context window (Host-folded; internal slot ids never cross the wire). */
 export type ContextPart =
   | "system_prompt"
+  /** Prompt-side catalog text plus, in native mode, the wire `tools` array. */
   | "tool_descriptions"
-  | "resident_guidance"
+  /** Instruction files (AGENTS.md / CLAUDE.md) and the Session work file. */
+  | "work_guidance"
+  | "user_prompt"
+  | "team"
+  /** Host-resident scaffolding: reply guidance, compaction restatement, scopes, restart. */
+  | "runtime"
   | "skill_descriptions"
   | "mcp"
   | "thinking"

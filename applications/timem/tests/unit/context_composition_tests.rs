@@ -5,23 +5,37 @@ fn part(ascii: usize, non_ascii: usize) -> PromptPartChars {
     PromptPartChars { ascii, non_ascii }
 }
 
-/// Fixture: catalog 800 ASCII (200 priced), guidance 400 ASCII (100 priced).
+fn slot_index(id: &str) -> usize {
+    PROMPT_RESIDENT_SLOT_IDS
+        .iter()
+        .position(|slot| *slot == id)
+        .unwrap()
+}
+
+/// Fixture: catalog 800 ASCII (200 priced), work guidance 400 ASCII (100
+/// priced), everything else empty unless a test fills a slot by id.
 fn composition(
     system: PromptPartChars,
     thinking: PromptPartChars,
     interaction: PromptPartChars,
     skill: PromptPartChars,
 ) -> PromptCompositionBreakdown {
+    let mut out = composition_with(system, thinking, interaction);
+    out.resident_slots[slot_index("resident_skills")] = skill;
+    out
+}
+
+fn composition_with(
+    system: PromptPartChars,
+    thinking: PromptPartChars,
+    interaction: PromptPartChars,
+) -> PromptCompositionBreakdown {
     let mut resident_slots = vec![PromptPartChars::default(); PROMPT_RESIDENT_SLOT_IDS.len()];
-    resident_slots[0] = part(400, 0); // resident_work
-    let skill_index = PROMPT_RESIDENT_SLOT_IDS
-        .iter()
-        .position(|id| *id == "resident_skills")
-        .unwrap();
-    resident_slots[skill_index] = skill;
+    resident_slots[slot_index("resident_work")] = part(400, 0);
     PromptCompositionBreakdown {
         system,
         tool_catalog: part(800, 0),
+        tool_schema: PromptPartChars::default(),
         resident_slots,
         mcp: PromptPartChars::default(),
         thinking,
@@ -41,7 +55,7 @@ fn tokens_of(anchored: &ContextComposition, target: ContextPart) -> u32 {
 fn assert_invariants(anchored: &ContextComposition) {
     assert_eq!(
         anchored.parts.len(),
-        7,
+        10,
         "every user-facing part is always listed"
     );
     let sum: u32 = anchored.parts.iter().map(|part| part.tokens).sum();
@@ -71,9 +85,12 @@ fn parts_always_add_up_to_the_exact_prompt_tokens() {
     // Relative sizes survive the scaling: system:catalog:guidance = 1000:200:100.
     assert_eq!(tokens_of(&anchored, ContextPart::SystemPrompt), 2_308);
     assert_eq!(tokens_of(&anchored, ContextPart::ToolDescriptions), 461);
-    assert_eq!(tokens_of(&anchored, ContextPart::ResidentGuidance), 231);
+    assert_eq!(tokens_of(&anchored, ContextPart::WorkGuidance), 231);
     // Parts that measured nothing get nothing and never absorb residue.
     for empty in [
+        ContextPart::UserPrompt,
+        ContextPart::Team,
+        ContextPart::Runtime,
         ContextPart::SkillDescriptions,
         ContextPart::Mcp,
         ContextPart::Thinking,
@@ -94,14 +111,66 @@ fn cjk_text_is_priced_per_character_not_per_four() {
 }
 
 #[test]
-fn skill_descriptions_are_split_from_other_resident_guidance() {
+fn skill_descriptions_are_split_from_work_guidance() {
     // catalog 200 + guidance 100 + skills 300 = 600 priced -> 1000: 333/167/500.
     let composition = composition(part(0, 0), part(0, 0), part(0, 0), part(1_200, 0));
     let anchored = anchor(&composition, 1_000).expect("priced");
     assert_invariants(&anchored);
     assert_eq!(tokens_of(&anchored, ContextPart::ToolDescriptions), 333);
-    assert_eq!(tokens_of(&anchored, ContextPart::ResidentGuidance), 167);
+    assert_eq!(tokens_of(&anchored, ContextPart::WorkGuidance), 167);
     assert_eq!(tokens_of(&anchored, ContextPart::SkillDescriptions), 500);
+}
+
+#[test]
+fn resident_slots_are_grouped_by_what_a_user_would_edit() {
+    // Each resident slot lands in the group that names it, so a big number
+    // points at the thing to shrink. Nothing leaks into work guidance.
+    let mut composition = composition(part(0, 0), part(0, 0), part(0, 0), part(0, 0));
+    composition.resident_slots[slot_index("resident_work")] = part(400, 0); // 100
+    composition.resident_slots[slot_index("resident_work_file")] = part(400, 0); // 100
+    composition.resident_slots[slot_index("resident_user_prompt")] = part(800, 0); // 200
+    composition.resident_slots[slot_index("resident_team_prompt")] = part(400, 0); // 100
+    composition.resident_slots[slot_index("resident_team")] = part(400, 0); // 100
+    for id in [
+        "resident_runtime_guidance",
+        "resident_tool_repo",
+        "resident_scopes",
+        "resident_restart",
+        "resident_runtime",
+    ] {
+        composition.resident_slots[slot_index(id)] = part(400, 0); // 100 each → 500
+    }
+    composition.resident_slots[slot_index("resident_skills")] = part(400, 0); // 100
+    composition.tool_catalog = part(0, 0);
+    // catalog 0 + guidance 200 + user 200 + team 200 + runtime 500 + skills 100 = 1200 -> 1200 (1:1).
+    let anchored = anchor(&composition, 1_200).expect("priced");
+    assert_invariants(&anchored);
+    assert_eq!(tokens_of(&anchored, ContextPart::WorkGuidance), 200);
+    assert_eq!(tokens_of(&anchored, ContextPart::UserPrompt), 200);
+    assert_eq!(tokens_of(&anchored, ContextPart::Team), 200);
+    assert_eq!(tokens_of(&anchored, ContextPart::Runtime), 500);
+    assert_eq!(tokens_of(&anchored, ContextPart::SkillDescriptions), 100);
+    assert_eq!(tokens_of(&anchored, ContextPart::ToolDescriptions), 0);
+}
+
+#[test]
+fn native_tool_schema_is_folded_into_tool_descriptions() {
+    // Native mode: the prompt lists summaries (catalog) and the wire `tools`
+    // array carries name/description/schema. Both are billed by the provider;
+    // the user-facing "tool descriptions" part is their sum, never a part
+    // that silently absorbs an unmeasured remainder.
+    let mut composition = composition(part(0, 0), part(0, 0), part(0, 0), part(0, 0));
+    composition.tool_catalog = part(400, 0); // 100
+    composition.tool_schema = part(4_000, 0); // 1000
+    composition.resident_slots[slot_index("resident_work")] = part(400, 0); // 100
+    let anchored = anchor(&composition, 1_200).expect("priced");
+    assert_invariants(&anchored);
+    assert_eq!(tokens_of(&anchored, ContextPart::ToolDescriptions), 1_100);
+    assert_eq!(tokens_of(&anchored, ContextPart::WorkGuidance), 100);
+    // CJK in a description is priced per character like everywhere else.
+    composition.tool_schema = part(0, 300);
+    let anchored = anchor(&composition, 500).expect("priced");
+    assert_eq!(tokens_of(&anchored, ContextPart::ToolDescriptions), 400);
 }
 
 #[test]
@@ -180,7 +249,10 @@ fn every_part_is_listed_even_when_only_one_measured_text() {
         vec![
             ContextPart::SystemPrompt,
             ContextPart::ToolDescriptions,
-            ContextPart::ResidentGuidance,
+            ContextPart::WorkGuidance,
+            ContextPart::UserPrompt,
+            ContextPart::Team,
+            ContextPart::Runtime,
             ContextPart::SkillDescriptions,
             ContextPart::Mcp,
             ContextPart::Thinking,

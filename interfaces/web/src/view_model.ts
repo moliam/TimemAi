@@ -1878,7 +1878,7 @@ function isContextComposition(value: unknown): value is import("./protocol").Con
   const candidate = value as { prompt_tokens?: unknown; parts?: unknown };
   const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
   if (!count(candidate.prompt_tokens) || !Array.isArray(candidate.parts)) return false;
-  const validParts = new Set(["system_prompt", "tool_descriptions", "resident_guidance", "skill_descriptions", "mcp", "thinking", "interaction"]);
+  const validParts = new Set(["system_prompt", "tool_descriptions", "work_guidance", "user_prompt", "team", "runtime", "skill_descriptions", "mcp", "thinking", "interaction"]);
   let total = 0;
   for (const item of candidate.parts) {
     if (!item || !validParts.delete(item.part) || !count(item.tokens) || !count(item.permille) || item.permille > 1000) return false;

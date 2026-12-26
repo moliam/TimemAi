@@ -48,7 +48,10 @@ import {
 const COMPOSITION_PART_LABEL_KEYS = {
   system_prompt: "insights.compositionPart_system_prompt",
   tool_descriptions: "insights.compositionPart_tool_descriptions",
-  resident_guidance: "insights.compositionPart_resident_guidance",
+  work_guidance: "insights.compositionPart_work_guidance",
+  user_prompt: "insights.compositionPart_user_prompt",
+  team: "insights.compositionPart_team",
+  runtime: "insights.compositionPart_runtime",
   skill_descriptions: "insights.compositionPart_skill_descriptions",
   mcp: "insights.compositionPart_mcp",
   thinking: "insights.compositionPart_thinking",

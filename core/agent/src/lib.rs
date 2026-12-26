@@ -381,6 +381,12 @@ pub struct PromptPartChars {
 pub struct PromptCompositionBreakdown {
     pub system: PromptPartChars,
     pub tool_catalog: PromptPartChars,
+    /// Native mode only: the `tools` array as sent to the provider (names,
+    /// descriptions, input schemas). The provider bills and counts these in
+    /// `prompt_tokens`, so composition must see them too. Inline mode carries
+    /// the schema inside `tool_catalog` and leaves this zero.
+    #[serde(default)]
+    pub tool_schema: PromptPartChars,
     pub resident_slots: Vec<PromptPartChars>,
     pub mcp: PromptPartChars,
     pub thinking: PromptPartChars,
@@ -7234,9 +7240,20 @@ impl AgentCore {
             ascii: counts.ascii,
             non_ascii: counts.non_ascii,
         };
+        // Measure the `tools` array in native mode, built the same way
+        // `model_interaction_request` builds it (builtin + dynamic, MCP
+        // instructions attached). The provider bills name, description and
+        // schema; the protocol wrapper around them differs by a few bytes
+        // and Core does not know the protocol, so the three fields are
+        // measured directly.
+        let tool_schema = match self.resolved_tool_call_mode {
+            ToolCallMode::Native => self.native_tool_schema_chars(),
+            ToolCallMode::Inline | ToolCallMode::Auto => prompt_render::CharCounts::default(),
+        };
         PromptCompositionBreakdown {
             system: part(composition.system),
             tool_catalog: part(composition.tool_catalog),
+            tool_schema: part(tool_schema),
             resident_slots: composition
                 .resident_slots
                 .iter()
@@ -8276,9 +8293,38 @@ Runtime tool_call ids:",
     }
 
     fn estimate_rendered_prompt_tokens(&self, incoming_prompt_tokens: u32) -> u32 {
+        // The provider counts the native `tools` array in `prompt_tokens`
+        // (names, descriptions and schemas). Before the first response there
+        // is no observed total, so the local estimate must carry the schema
+        // too or the first request can sail past the budget uncorrected.
+        let tool_schema_tokens = match self.resolved_tool_call_mode {
+            ToolCallMode::Native => {
+                let chars = self.native_tool_schema_chars();
+                (chars.ascii / 4 + chars.non_ascii) as u32
+            }
+            ToolCallMode::Inline | ToolCallMode::Auto => 0,
+        };
         self.last_observed_prompt_tokens
             .saturating_add(incoming_prompt_tokens)
-            .max(estimate_prompt_tokens(&self.render_prompt()))
+            .max(estimate_prompt_tokens(&self.render_prompt()).saturating_add(tool_schema_tokens))
+    }
+
+    /// Characters of the native `tools` array as the provider receives it.
+    fn native_tool_schema_chars(&self) -> prompt_render::CharCounts {
+        let mut tools = self.capabilities.native_builtin_tool_definitions();
+        let mut dynamic = self.capabilities.native_dynamic_tool_definitions();
+        self.attach_mcp_instructions_to_native_tools(&mut dynamic);
+        tools.extend(dynamic);
+        let mut text = String::new();
+        for tool in &tools {
+            text.push_str(&tool.name);
+            text.push('\n');
+            text.push_str(&tool.description);
+            text.push('\n');
+            text.push_str(&tool.input_schema.to_string());
+            text.push('\n');
+        }
+        prompt_render::CharCounts::of(&text)
     }
     fn runtime_memory_precheck(&mut self, query: &str, limit: usize) -> String {
         self.current_stats.tool_calls += 1;

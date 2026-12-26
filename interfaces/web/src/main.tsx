@@ -16734,7 +16734,7 @@ function ContextDonut({
     ? (() => {
         const pick = (...parts: import("./protocol").ContextPart[]) =>
           composition.parts.filter((part) => parts.includes(part.part)).reduce((sum, part) => sum + part.tokens, 0);
-        const resident = pick("system_prompt", "tool_descriptions", "resident_guidance", "skill_descriptions", "mcp");
+        const resident = pick("system_prompt", "tool_descriptions", "work_guidance", "user_prompt", "team", "runtime", "skill_descriptions", "mcp");
         const thinking = pick("thinking");
         const interaction = pick("interaction");
         const total = resident + thinking + interaction || 1;
