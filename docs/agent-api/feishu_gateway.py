@@ -17,11 +17,12 @@ and silent terminal states (unanswered/cancelled) are never answered for it.
 Only the Python standard library and the `lark-cli` binary are required.
 """
 import argparse
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import hashlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
+import queue
 import random
 import re
 import subprocess
@@ -34,7 +35,22 @@ import urllib.request
 
 MAX_SEEN = 4096
 SEEN_TTL = 600
+# Concurrent long waits against the Host (thread count) and the bounded FIFO of
+# admitted requests whose wait has not started yet. Admission never blocks on a
+# free waiter: a request reaches the Host in event order, and the waiters
+# round-robin over the queue in short slices so a later request is answered as
+# soon as its own reply exists, even while earlier ones are still pending.
 MAX_PENDING_REPLIES = 4
+MAX_WAITING_REPLIES = 32
+WAIT_SLICE_SECONDS = 2.0
+# A request is never waited on longer than the Host keeps its result; after
+# that the pending result is delivered and the wait ends.
+RESULT_RETENTION_SECONDS = 600.0
+# How long the event reader waits for a full queue before ending the gateway.
+EVENT_QUEUE_TIMEOUT = 30.0
+# The event queue is bounded in bytes as well as in entries: at most this
+# much raw event text waits unread (parsed objects are a small multiple).
+MAX_EVENT_QUEUE_BYTES = 8 * 1024 * 1024
 MAX_PENDING_REACTIONS = 2
 REACTION_TIMEOUT = 3.0
 REACTION_EMOJIS = (
@@ -89,7 +105,7 @@ class TimemApi:
     def submit(self, session_id, request_id, text):
         return self.call("POST", f"/sessions/{urllib.parse.quote(session_id)}/requests", {"request_id": request_id, "text": text})
 
-    def wait(self, session_id, request_id, timeout, on_replies=None):
+    def wait(self, session_id, request_id, timeout, on_replies=None, max_seconds=None, cursor=0):
         """Long-wait for one request, forwarding request-scoped replies as they arrive.
 
         Each GET carries `after_reply_seq` so the Host returns early when there is
@@ -97,12 +113,14 @@ class TimemApi:
         with no increment waits until `timeout`. `on_replies(fresh, payload)` is
         invoked for each strictly ordered batch before the call returns, so a
         caller that sends progress messages sends every one exactly once. The
-        return value carries the final payload plus `replies_sent` (count) and
-        `scoped` (the Host returned a `replies` field, even empty) for the
-        legacy-vs-scoped decision.
+        return value carries the final payload plus `replies_sent` (count), `cursor`
+        (last seq sent) and `scoped` (the Host returned a `replies` field, even
+        empty) for the legacy-vs-scoped decision. `max_seconds` bounds this call so
+        a caller can poll many requests fairly and resume later from `cursor`.
         """
         deadline = time.monotonic() + timeout
-        cursor = 0
+        if max_seconds is not None:
+            deadline = min(deadline, time.monotonic() + max_seconds)
         sent = 0
         while True:
             remaining = max(0.0, deadline - time.monotonic())
@@ -120,7 +138,7 @@ class TimemApi:
                 cursor = fresh[-1]["seq"]
                 sent += len(fresh)
             if payload.get("outcome") is not None or remaining <= 0:
-                return dict(payload, replies_sent=sent, scoped=isinstance(payload, dict) and "replies" in payload)
+                return dict(payload, replies_sent=sent, cursor=cursor, scoped=isinstance(payload, dict) and "replies" in payload)
 
     def status(self, session_id, timeout=10.0):
         return self.call("GET", f"/sessions/{urllib.parse.quote(session_id)}/status", timeout=timeout)[1]
@@ -234,18 +252,104 @@ class Gateway:
         self.wait_timeout = wait_timeout
         self.reply_cap = reply_cap
         self.seen = OrderedDict()
+        # Waits in flight (future -> message id) and admitted requests whose
+        # wait has not started (FIFO). Only the event-loop thread touches them.
         self.pending = {}
+        self.waiting = deque()
         self.reacted = OrderedDict()
         self.pending_reactions = set()
 
     def collect_replies(self, block=False):
-        if not self.pending:
-            return
-        done, _ = wait(self.pending, timeout=None if block else 0, return_when=FIRST_COMPLETED)
-        for future in done:
-            message_id = self.pending.pop(future)
-            if future.result():
-                self.seen[message_id] = time.monotonic()
+        """Harvest finished wait slices and hand freed waiters to queued requests.
+
+        Only the event-loop thread touches `pending` and `waiting`; worker
+        threads never do. Called after every event and on an idle tick, so a
+        queued request starts waiting within one tick of a waiter freeing up,
+        without waiting for a new Feishu event.
+        """
+        while True:
+            if self.pending:
+                # Blocking drain at stream end: wait for a slice to finish
+                # unless another request is queued and needs the freed waiter
+                # promptly; never spin with a zero timeout.
+                done, _ = wait(self.pending, timeout=None if block else 0, return_when=FIRST_COMPLETED)
+                for future in done:
+                    entry = self.pending.pop(future)
+                    message_id, job = entry
+                    if future.cancelled():
+                        continue
+                    try:
+                        finished, cursor = future.result()
+                    except Exception as error:  # defensive: a slice reports its own errors
+                        print(f"[gateway] wait slice failed: {type(error).__name__}", file=sys.stderr, flush=True)
+                        finished, cursor = True, 0
+                    if finished:
+                        self.seen[message_id] = time.monotonic()
+                    else:
+                        # Still pending: back of the queue, so every admitted
+                        # request gets its turn (round robin) and a later one
+                        # is never stuck behind an earlier long wait.
+                        job["cursor"] = cursor
+                        self.waiting.append(job)
+            self.pump()
+            if not block or not self.pending:
+                return
+
+    def pump(self):
+        """Start wait slices for queued requests while a waiter is free."""
+        while self.waiting and len(self.pending) < MAX_PENDING_REPLIES:
+            job = self.waiting.popleft()
+            if job["message_id"] in self.seen:
+                continue
+            future = self.executor.submit(self._wait_slice, job)
+            self.pending[future] = (job["message_id"], job)
+
+    def _wait_slice(self, job):
+        """One short wait for one request, run on a waiter thread.
+
+        Returns `(finished, cursor)`. `finished` is True when the request has a
+        terminal outcome, used up its own wait budget, or passed the Host's
+        result retention; the caller then delivers the result text. Otherwise
+        the returned cursor lets the next slice resume where this one stopped.
+        """
+        send_reply, scoped = job["send_reply"], job["scoped"]
+        request_id = job["request_id"]
+        now = time.monotonic()
+        remaining = min(job["deadline"], job["admitted_at"] + RESULT_RETENTION_SECONDS) - now
+        def forward(fresh, _payload):
+            for item in fresh:
+                send_reply(clip(item["text"], self.reply_cap), f"seq{item['seq']}", markdown=True)
+
+        if remaining <= 0:
+            # The budget is spent: one last non-blocking read still forwards
+            # any reply that arrived since the last slice (the final answer
+            # may have landed in the last second); scoped stays silent when
+            # nothing new is there, legacy gets its pending text.
+            try:
+                result = self.api.wait(self.session_id, request_id, 0, on_replies=forward, cursor=job["cursor"])
+            except Exception as error:
+                return self._wait_error(error, send_reply, scoped), 0
+            self._reply_result(result, send_reply, scoped or result.get("scoped") is True)
+            return True, job["cursor"]
+        try:
+            result = self.api.wait(self.session_id, request_id, min(self.wait_timeout, remaining),
+                                   on_replies=forward, max_seconds=WAIT_SLICE_SECONDS, cursor=job["cursor"])
+        except Exception as error:
+            return self._wait_error(error, send_reply, scoped), job["cursor"]
+        if result.get("outcome") is not None:
+            self._reply_result(result, send_reply, scoped or result.get("scoped") is True)
+            return True, result.get("cursor", job["cursor"])
+        return False, result.get("cursor", job["cursor"])
+
+    def _wait_error(self, error, send_reply, scoped):
+        """A wait failed. Scoped: the model owns the voice, log only. Legacy:
+        reply with the error text when the reply itself works."""
+        if scoped:
+            # The Host may revoke the binding mid-wait (404/409) or drop the
+            # connection; never send a fixed "something went wrong" for it.
+            print(f"[gateway] scoped request wait failed: {type(error).__name__}", file=sys.stderr, flush=True)
+            return True
+        return self._report_error(error, send_reply)
 
     def schedule_reaction(self, message_id, now, executor):
         self.pending_reactions = {future for future in self.pending_reactions if not future.done()}
@@ -258,6 +362,10 @@ class Gateway:
         self.reacted[message_id] = now
 
     def handle(self, event, executor, reaction_executor=None):
+        # The executor that runs wait slices; the event loop passes the same
+        # pool on every event (tests and main agree), so keep it in sync here.
+        if executor is not None:
+            self.executor = executor
         if not isinstance(event, dict) or (
             event.get("type"), event.get("message_type")
         ) != ("im.message.receive_v1", "text"):
@@ -313,16 +421,13 @@ class Gateway:
         now = time.monotonic()
         while self.seen and next(iter(self.seen.values())) + SEEN_TTL <= now:
             self.seen.popitem(last=False)
-        if message_id in self.seen or message_id in self.pending.values():
+        if message_id in self.seen or message_id in {m for m, _ in self.pending.values()} or any(j["message_id"] == message_id for j in self.waiting):
             return
-        if len(self.seen) + len(self.pending) >= MAX_SEEN:
+        if len(self.seen) + len(self.pending) + len(self.waiting) >= MAX_SEEN:
             print("[gateway] dedup capacity reached; skipping message", file=sys.stderr, flush=True)
             return
         if reaction_executor is not None and text not in ("/status", "/outputs"):
             self.schedule_reaction(message_id, now, reaction_executor)
-        # Backpressure: no unbounded executor queue, and submit in input order.
-        if len(self.pending) >= MAX_PENDING_REPLIES:
-            self.collect_replies(block=True)
         try:
             if text == "/status":
                 st = self.api.status(self.session_id)
@@ -338,13 +443,30 @@ class Gateway:
                     body = out.get("final_answer") or out.get("partial_output")
                     send_reply(clip(body or "(暂无输出)", self.reply_cap), "outputs", markdown=bool(body))
             else:
+                # Backpressure is decided before admission: when every waiter is
+                # busy and the bounded wait queue is full, this message is
+                # refused outright instead of reaching the Host and waiting
+                # without bound for a reply slot.
+                if len(self.waiting) >= MAX_WAITING_REPLIES:
+                    print("[gateway] wait capacity reached; refusing message", file=sys.stderr, flush=True)
+                    send_reply("⏳ 正在处理太多请求，请稍后再试。", "busy")
+                    self.seen[message_id] = time.monotonic()
+                    return
                 request_id = "feishu_" + message_id.removeprefix("om_")
                 _, admission = self.api.submit(self.session_id, request_id, f"{source}\n\n{text}")
                 # A capable Host announces scoped replies at admission: the gateway then
                 # stays silent beyond what the Turn says, even before the first reply.
                 scoped = admission.get("scoped") is True
                 if admission.get("parallel_waits") is True:
-                    self.pending[executor.submit(self._wait_and_reply, request_id, send_reply, scoped)] = message_id
+                    # Admitted in event order, never held back by earlier
+                    # waits. The bounded wait queue is the only backpressure:
+                    # when it is full the request is refused before it reaches
+                    # the Host (see below), never queued without bound.
+                    self.waiting.append({
+                        "message_id": message_id, "request_id": request_id, "send_reply": send_reply,
+                        "scoped": scoped, "cursor": 0, "deadline": now + self.wait_timeout, "admitted_at": now,
+                    })
+                    self.pump()
                     return
                 if not self._wait_and_reply(request_id, send_reply, scoped):
                     return
@@ -545,19 +667,91 @@ def main(argv=None):
     try:
         if a.managed and (not ready.wait(timeout=11.0) or not wait_for_binding(gateway.api, a.session)):
             return 1
+        # Bounded in entries AND in raw bytes: the reader stops reading while
+        # the queue holds MAX_SEEN events or MAX_EVENT_QUEUE_BYTES of raw
+        # line bytes, so the parsed objects in memory have a hard ceiling.
+        # The byte count is the exact length of each raw line as read (never
+        # a re-serialization, which differs per encoding and spacing), kept
+        # under one lock because the reader adds and the loop subtracts. A
+        # queue that stays full for EVENT_QUEUE_TIMEOUT means the Host is not
+        # draining: the reader stops, and the loop first handles every event
+        # already queued (nothing accepted is abandoned), then the gateway
+        # exits with a diagnostic.
+        events = queue.Queue(maxsize=MAX_SEEN)
+        bytes_lock = threading.Lock()
+        queued_bytes = [0]
+        oversized = []
+        stalled = []
+        def read_events():
+            # Lines larger than the cap end the gateway exactly as before.
+            while True:
+                line = proc.stdout.readline(262145)
+                if not line:
+                    return
+                if len(line) > 262144 or not line.endswith(b"\n"):
+                    oversized.append(line)
+                    return
+                stripped = line.strip()
+                if stripped:
+                    raw_len = len(stripped)
+                    try:
+                        event = json.loads(stripped)
+                    except (ValueError, UnicodeError):
+                        continue
+                    # Reserve the bytes under the lock first, then wait for
+                    # entry room: the consumer subtracts what it takes, so
+                    # a reservation that is added after the put could already
+                    # have been subtracted. On failure the reservation is
+                    # rolled back.
+                    deadline = time.monotonic() + EVENT_QUEUE_TIMEOUT
+                    reserved = False
+                    try:
+                        while True:
+                            with bytes_lock:
+                                if queued_bytes[0] + raw_len <= MAX_EVENT_QUEUE_BYTES:
+                                    queued_bytes[0] += raw_len
+                                    reserved = True
+                            if reserved:
+                                break
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise queue.Full
+                            time.sleep(min(0.05, remaining))
+                        events.put((event, raw_len), timeout=max(0.0, deadline - time.monotonic()))
+                    except queue.Full:
+                        if reserved:
+                            with bytes_lock:
+                                queued_bytes[0] -= raw_len
+                        stalled.append(stripped)
+                        print("[gateway] event queue full; stopping the gateway", file=sys.stderr, flush=True)
+                        return
+        reader = threading.Thread(target=read_events, daemon=True)
+        reader.start()
         with ThreadPoolExecutor(max_workers=MAX_PENDING_REPLIES) as executor, \
                 ThreadPoolExecutor(max_workers=MAX_PENDING_REACTIONS) as reaction_executor:
-            while line := proc.stdout.readline(262145):
-                if len(line) > 262144 or not line.endswith(b"\n"):
-                    return 1
-                line = line.strip()
-                if not line:
-                    continue
+            gateway.executor = executor
+            while True:
                 try:
-                    event = json.loads(line)
-                except (ValueError, UnicodeError):
+                    event, raw_len = events.get(timeout=0.2)
+                except queue.Empty:
+                    if oversized or stalled:
+                        break
+                    # Idle tick: hand queued waits to freed waiters so a reply
+                    # is delivered without waiting for the next Feishu event.
+                    gateway.collect_replies()
+                    if not reader.is_alive() and events.empty():
+                        break
                     continue
+                with bytes_lock:
+                    queued_bytes[0] -= raw_len
                 gateway.handle(event, executor, reaction_executor)
+            # Everything that was queued has been handled (a stall or an
+            # oversized line stops the reader, never the handling of what it
+            # had already accepted); in-flight waits finish their slice.
+            gateway.collect_replies(block=True)
+        if oversized or stalled:
+            print("[gateway] event stream stopped: " + ("oversized line" if oversized else "queue stalled"), file=sys.stderr, flush=True)
+            return 1
         return proc.wait()
     except KeyboardInterrupt:
         return 130

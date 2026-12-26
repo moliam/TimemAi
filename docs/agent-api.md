@@ -103,10 +103,23 @@ owner's `open_id`, map one chat to one Session id, generate a stable
 `request_id` per inbound message id (so Feishu redelivery is idempotent),
 `POST` + `wait`, relay scoped replies to the original message (or `final_answer` for legacy requests), and surface `session_busy` as
 "busy, try later" instead of queueing on its own. The bundled gateway submits in
-event order. A Host that explicitly returns `parallel_waits: true` on admission
-can have up to four independent reply waits in that gateway; responses can arrive
-out of order and go to their original messages. Without that marker the gateway
-keeps the legacy sequential behavior. The marker by itself does not authorize
+event order and never holds a submission behind an earlier wait. A Host that
+explicitly returns `parallel_waits: true` on admission gets short, fair wait
+slices in that gateway: four waits run at a time, a slice lasts at most two
+seconds and then yields to the next queued request, so a later request whose
+answer is ready is delivered while earlier ones are still pending, and every
+admitted request keeps its place in turn. Up to 32 further requests may wait in
+the gateway's queue; when all four slots and the queue are full, a new message
+is refused with a plain busy notice before it reaches the Host. A wait never
+outlives the Host's ten-minute reply retention, and the last read at that
+budget still forwards a reply that arrived after the previous slice, so a
+final answer is never swallowed by the deadline. The event queue holds at most
+4096 parsed events and at most 8 MiB of raw event text, whichever is reached
+first (the byte count is the exact length of each raw line as read, reserved
+under one lock before the event is queued and rolled back if it is not); if it stays full for thirty seconds the reader stops, the loop
+first handles every event already queued and lets in-flight waits finish, and
+the gateway then exits with a diagnostic instead of dropping an event. Responses go to their original
+messages. Without that marker the gateway keeps the legacy sequential behavior. The marker by itself does not authorize
 publication of a reply. Everything else — Session
 ownership, tools, approvals, memory — stays in Timem. The same mapping works for
 any other channel (Slack, Telegram, a cron job, another Timem).
