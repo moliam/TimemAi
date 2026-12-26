@@ -386,6 +386,7 @@ enum CoreSessionWorkerCommand {
     },
     RuntimeConfigUpdated,
     MaxRoundsUpdated,
+    ExternalReplyKeysReleased,
     ModelToolResultBytesUpdated,
     UpdateApiKey {
         api_key: String,
@@ -532,6 +533,10 @@ enum PendingRuntimeUpdate {
     UserSystemPrompt(String),
     TeamSystemPrompt(String),
     ExternalReplyGuidance(agent_core::ExternalReplyGuidance),
+    /// Request keys the Host closed (revoked binding, closed or expired
+    /// request) that the model must no longer answer. Bounded per update by
+    /// the caller; applied at the next request boundary like the guidance.
+    ReleaseExternalReplyKeys(Vec<String>),
     ModelToolResultBytes(usize),
     ContextCompressThresholdPercent(u8),
     ModelServiceRoute {
@@ -540,6 +545,10 @@ enum PendingRuntimeUpdate {
     },
 }
 
+/// Bounded number of pending key-release batches (each at most the Host's
+/// admission bound of distinct keys), so the keys waiting for a request
+/// boundary have a hard ceiling.
+const MAX_PENDING_RELEASES: usize = 16;
 const CORE_COMMAND_ID_CAPACITY: usize = 1_024;
 
 #[derive(Default)]
@@ -1394,6 +1403,80 @@ impl CoreSessionWorkerHandle {
     }
 
     /// Selects which external-reply runtime guidance the next request renders.
+    /// Forget external request keys the Host closed, so a revoked request
+    /// stops occupying the answerable list before the turn ends. Idempotent;
+    /// a key the model never saw is simply unknown. Applied at the next
+    /// request boundary, never persisted, never projected.
+    pub fn release_external_reply_keys(&self, keys: Vec<String>) -> Result<(), String> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            return Err("core_session_worker_stopped".to_string());
+        }
+        // Revocations are carried to the worker in bounded batches, not
+        // one update per revocation (the pending queue would grow with every
+        // PUT) and not one unbounded list. A batch holds at most the Host's
+        // admission bound of distinct keys; a full batch is left for the next
+        // boundary and a new one is opened. At most MAX_PENDING_RELEASES
+        // batches wait, so the keys in flight here have a hard ceiling; past
+        // it the oldest batch makes room (only reachable after that many
+        // full admission-and-revoke cycles between two model rounds, and
+        // the Core still refuses any reply to a key the Host closed).
+        let mut keys = keys;
+        keys.sort();
+        keys.dedup();
+        let mut pending = self
+            .pending_runtime_updates
+            .lock()
+            .map_err(|_| "core_runtime_update_poisoned")?;
+        let bound = agent_core::MAX_PENDING_EXTERNAL_REPLY_KEYS;
+        let mut batches: Vec<usize> = pending
+            .iter()
+            .enumerate()
+            .filter_map(|(index, update)| {
+                matches!(update, PendingRuntimeUpdate::ReleaseExternalReplyKeys(_)).then_some(index)
+            })
+            .collect();
+        while batches.len() >= MAX_PENDING_RELEASES {
+            pending.remove(batches.remove(0));
+            for index in &mut batches {
+                *index -= 1;
+            }
+        }
+        let mut added = false;
+        for key in keys {
+            let mut placed = false;
+            for &index in &batches {
+                if let PendingRuntimeUpdate::ReleaseExternalReplyKeys(waiting) = &mut pending[index]
+                {
+                    if waiting.contains(&key) {
+                        placed = true;
+                        break;
+                    }
+                    if waiting.len() < bound {
+                        waiting.push(key.clone());
+                        placed = true;
+                        added = true;
+                        break;
+                    }
+                }
+            }
+            if !placed {
+                pending.push(PendingRuntimeUpdate::ReleaseExternalReplyKeys(vec![key]));
+                batches.push(pending.len() - 1);
+                added = true;
+            }
+        }
+        drop(pending);
+        if !added {
+            return Ok(());
+        }
+        self.command_tx
+            .send(CoreSessionWorkerCommand::ExternalReplyKeysReleased)
+            .map_err(|_| "core_session_worker_stopped".to_string())
+    }
+
     /// Coalesced like the user prompt; applied at the next request boundary
     /// without creating a turn. Never persisted and never projected.
     pub fn update_external_reply_guidance(
@@ -2486,7 +2569,8 @@ impl CoreSessionWorker {
                         core.notify_runtime_config_changed();
                     }
                     CoreSessionWorkerCommand::RuntimeConfigUpdated
-                    | CoreSessionWorkerCommand::MaxRoundsUpdated => {
+                    | CoreSessionWorkerCommand::MaxRoundsUpdated
+                    | CoreSessionWorkerCommand::ExternalReplyKeysReleased => {
                         ui.apply_pending_runtime_updates(&mut core, &mut config);
                     }
                     CoreSessionWorkerCommand::ModelToolResultBytesUpdated => {
@@ -2908,6 +2992,12 @@ fn apply_worker_runtime_update(
     use agent_core::RuntimeConfigField;
 
     match update {
+        PendingRuntimeUpdate::ReleaseExternalReplyKeys(keys) => {
+            // Also blocks a supplement still queued for this turn from
+            // registering the same key afterwards; a plain forget would let
+            // it take a slot again at the next drain.
+            core.close_external_reply_keys(keys);
+        }
         PendingRuntimeUpdate::Config { field, value } => match field {
             RuntimeConfigField::Model => {
                 config.model = value;

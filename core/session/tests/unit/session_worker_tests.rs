@@ -6817,3 +6817,106 @@ fn resident_refresh_is_consumed_once_and_never_triggers_a_followup_turn() {
     assert!(ui.close_supplements_for_host_handoff().is_empty());
     assert!(ui.take_resident_work_refresh().is_none());
 }
+
+#[test]
+fn release_updates_coalesce_into_bounded_batches() {
+    use agent_core::MAX_PENDING_EXTERNAL_REPLY_KEYS;
+    // Revocations are carried in batches of at most the admission bound of
+    // distinct keys, at most MAX_PENDING_RELEASES of them, with one worker
+    // notification per call: no update per revocation, no unbounded list,
+    // and no distinct key dropped below the ceiling.
+    let (command_tx, command_rx) = std::sync::mpsc::channel();
+    let pending_runtime_updates = Arc::new(Mutex::new(Vec::new()));
+    let handle = CoreSessionWorkerHandle {
+        command_tx,
+        supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
+            resident_work_refresh: None,
+            accepting: false,
+            queue: Vec::new(),
+        })),
+        cancel_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        manual_compact_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        cancel_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        shutdown_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        reply_tx: std::sync::mpsc::channel().0,
+        command_ids: Arc::new(Mutex::new(CoreCommandIdTracker::default())),
+        pending_runtime_updates: Arc::clone(&pending_runtime_updates),
+        background_cancel: Arc::new(|| {}),
+    };
+    let batches = || {
+        pending_runtime_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|update| match update {
+                PendingRuntimeUpdate::ReleaseExternalReplyKeys(keys) => Some(keys.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // Three revocations of one hundred distinct keys each: three hundred keys,
+    // above one admission bound, all kept in batches of at most the bound.
+    for round in 0..3 {
+        handle
+            .release_external_reply_keys((0..100).map(|i| format!("req_{round}_{i}")).collect())
+            .unwrap();
+    }
+    let current = batches();
+    assert!(
+        current
+            .iter()
+            .all(|keys| keys.len() <= MAX_PENDING_EXTERNAL_REPLY_KEYS),
+        "every batch is within the admission bound: {current:?}"
+    );
+    let all: Vec<String> = current.iter().flatten().cloned().collect();
+    let distinct: std::collections::HashSet<&str> = all.iter().map(String::as_str).collect();
+    assert_eq!(distinct.len(), 300, "no distinct revocation is dropped");
+    assert_eq!(all.len(), 300, "no duplicate either");
+    // A duplicate release adds nothing and sends nothing.
+    let notifications_before = {
+        let mut n = 0;
+        while command_rx.try_recv().is_ok() {
+            n += 1;
+        }
+        n
+    };
+    assert_eq!(
+        notifications_before, 3,
+        "one notification per revocation call"
+    );
+    handle
+        .release_external_reply_keys(vec!["req_0_0".to_string()])
+        .unwrap();
+    assert_eq!(
+        batches().iter().map(Vec::len).sum::<usize>(),
+        300,
+        "duplicate changed nothing"
+    );
+    assert!(command_rx.try_recv().is_err(), "duplicate sent nothing");
+    // The ceiling: many full batches beyond MAX_PENDING_RELEASES keep only
+    // the newest ones, so the keys waiting here have a hard ceiling.
+    let ceiling_keys = MAX_PENDING_EXTERNAL_REPLY_KEYS * MAX_PENDING_RELEASES;
+    for round in 0..MAX_PENDING_RELEASES + 4 {
+        handle
+            .release_external_reply_keys(
+                (0..MAX_PENDING_EXTERNAL_REPLY_KEYS)
+                    .map(|i| format!("full_{round}_{i}"))
+                    .collect(),
+            )
+            .unwrap();
+    }
+    let current = batches();
+    let total: usize = current.iter().map(Vec::len).sum();
+    assert!(
+        total <= ceiling_keys + 300,
+        "hard ceiling on keys waiting for a boundary: {total} <= {ceiling_keys}+300"
+    );
+    assert!(current
+        .iter()
+        .all(|keys| keys.len() <= MAX_PENDING_EXTERNAL_REPLY_KEYS));
+    assert!(
+        current.iter().flatten().any(|k| k.starts_with("full_19_")),
+        "the newest batch is kept: {:?}",
+        current.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+}

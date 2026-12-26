@@ -169,8 +169,12 @@ pub use data_layout::{
     workspace_config_file, RuntimeDataLayout, WebInstanceRegistryRecord,
 };
 pub use file_edits::{FileEditEntry, FileEditOp, FileEditsEvidence};
-/// Upper bound on answerable external request keys kept per turn.
-const MAX_PENDING_EXTERNAL_REPLY_KEYS: usize = 32;
+/// Answerable external request keys one worker keeps at once. This is the
+/// same bound as the Host's Host-wide retained scoped requests, so every
+/// request the Host admits keeps its right to be answered: the list never
+/// evicts a live key. Keys are released when the model's final reply is
+/// recorded, when the Host closes the request, and at turn end.
+pub const MAX_PENDING_EXTERNAL_REPLY_KEYS: usize = 256;
 
 pub use host::{
     capability_negotiation_topic_event, choice_topic_event, context_compress_requested_topic_event,
@@ -2386,6 +2390,11 @@ pub struct AgentCore {
     /// request is drained into the prompt, emptied when it is answered or the
     /// turn ends. Core never derives or validates a key; the Host issues it.
     pending_external_reply_keys: Vec<String>,
+    /// Keys the Host closed (revoked binding) before the model's turn saw
+    /// them. A supplement still queued for this turn registers its key later;
+    /// it must not take a slot then. Bounded like the pending list, cleared at
+    /// turn end.
+    host_closed_external_reply_keys: Vec<String>,
     /// Ordered non-disabled levels of the active endpoint's daily policy plus
     /// the index of the daily level inside it, the same shape
     /// `model_requirements` resolves against. Used only to report `at_limit`;
@@ -2641,6 +2650,7 @@ impl AgentCore {
             reasoning_adjustments: 0,
             reasoning_adjust_available: false,
             pending_external_reply_keys: Vec::new(),
+            host_closed_external_reply_keys: Vec::new(),
             reasoning_levels: None,
             diagram_budget: Arc::default(),
             residents: Default::default(),
@@ -3019,17 +3029,34 @@ impl AgentCore {
         self.pending_external_reply_keys.iter().any(|k| k == key)
     }
 
-    /// Marks `key` as seen by the model so it becomes answerable. Idempotent;
-    /// a bounded list keeps a runaway turn from accumulating keys.
-    fn register_pending_external_reply_key(&mut self, key: String) {
+    /// Marks `key` as seen by the model so it becomes answerable. Idempotent.
+    /// A full list never evicts an older key: an admitted request keeps its
+    /// right to be answered. Returns `false` when the key could not be
+    /// registered; the Host's admission bound makes that unreachable unless
+    /// the bound is violated, in which case the diagnostic is recorded.
+    fn register_pending_external_reply_key(&mut self, key: String) -> bool {
         if self.external_reply_key_is_pending(&key) {
-            return;
+            return true;
+        }
+        if let Some(position) = self
+            .host_closed_external_reply_keys
+            .iter()
+            .position(|k| *k == key)
+        {
+            // The Host revoked this request before the model saw it: never
+            // answerable, and no capacity diagnostic (nothing was admitted).
+            // Its supplement has now drained, so the mark has done its job
+            // and is consumed: the closed list only ever holds keys that are
+            // still waiting to drain, never the turn's whole history.
+            self.host_closed_external_reply_keys.remove(position);
+            return false;
         }
         if self.pending_external_reply_keys.len() >= MAX_PENDING_EXTERNAL_REPLY_KEYS {
-            self.pending_external_reply_keys.remove(0);
+            return false;
         }
         self.pending_external_reply_keys.push(key);
         self.sync_external_reply_tool();
+        true
     }
 
     /// Forgets `key` after the Host recorded a reply for it (or the turn
@@ -3039,9 +3066,45 @@ impl AgentCore {
         self.sync_external_reply_tool();
     }
 
+    /// The Host closed these requests (binding revoked): drop them from the
+    /// answerable list now, and refuse a later registration of the same key
+    /// by a supplement that is still queued for this turn. Bounded: the oldest
+    /// closed key is forgotten first, which only lets that request be
+    /// registered again (the Host still refuses any reply to it).
+    pub fn close_external_reply_keys<I, S>(&mut self, keys: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for key in keys {
+            let key = key.into();
+            // A key already registered has drained: it is simply forgotten
+            // and never enters the closed list (no drain will consume a
+            // mark for it, so it would only displace keys still waiting).
+            if self.pending_external_reply_keys.contains(&key) {
+                self.pending_external_reply_keys.retain(|k| k != &key);
+                continue;
+            }
+            if self.host_closed_external_reply_keys.contains(&key) {
+                continue;
+            }
+            if self.host_closed_external_reply_keys.len() >= MAX_PENDING_EXTERNAL_REPLY_KEYS {
+                // Defensive only: the Host admits at most this many scoped
+                // requests Host-wide and each drain consumes its mark, so the
+                // still-undrained closed keys cannot reach the bound. If it
+                // happens anyway, the oldest mark makes room; a live request
+                // stays answerable either way.
+                self.host_closed_external_reply_keys.remove(0);
+            }
+            self.host_closed_external_reply_keys.push(key);
+        }
+        self.sync_external_reply_tool();
+    }
+
     /// Drops every key at turn end so a stale key never answersable in a later
     /// turn. Unanswered requests are the Host's to report.
     pub fn clear_pending_external_reply_keys(&mut self) {
+        self.host_closed_external_reply_keys.clear();
         if !self.pending_external_reply_keys.is_empty() {
             self.pending_external_reply_keys.clear();
             self.sync_external_reply_tool();
@@ -5485,7 +5548,14 @@ impl AgentCore {
                 self.submit_worker_roles(roles);
                 // The key becomes answerable only now that the model has
                 // actually seen it; the Host's own pending set is not used.
-                self.register_pending_external_reply_key(request_id);
+                // The component is already submitted, so a full list is a
+                // Host admission bug to surface, never a reason to drop the
+                // oldest key's right to be answered.
+                if !self.register_pending_external_reply_key(request_id) {
+                    // Same channel as other Core-side warnings: stderr only,
+                    // never a topic or prompt content.
+                    eprintln!("[timem_external_reply_warning] key capacity exceeded");
+                }
                 added = true;
                 continue;
             }
