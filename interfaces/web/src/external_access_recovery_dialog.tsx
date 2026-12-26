@@ -6,11 +6,16 @@ import "./external_access_panel.css";
 type ExternalAccessRecoveryItem = {
   session_id: string;
   display_name: string;
+  /** The local profile of this Feishu binding; `null` on a read-only General row. */
+  profile: string | null;
   /** The general API is already enabled on the Host; shown read-only. */
   general: boolean;
   /** A Feishu binding was saved before the restart; it is off until re-confirmed. */
   feishu: boolean;
 };
+
+/** One key per binding: an Agent with two saved bots has two rows. */
+const rowKey = (item: Pick<ExternalAccessRecoveryItem, "session_id" | "profile">) => `${item.session_id}\u0000${item.profile ?? ""}`;
 
 type ExternalAccessRecoveryResult =
   | { status: "skipped" }
@@ -64,7 +69,7 @@ export default function ExternalAccessRecoveryDialog() {
   const { items, ticket, mem_epoch } = offer;
   const close = () => { live.current = false; setOffer(null); };
   const informational = !items.some(item => item.feishu);
-  const chosen = items.filter(item => item.feishu && selected.has(item.session_id));
+  const chosen = items.filter(item => item.feishu && selected.has(rowKey(item)));
   const decidedCount = Object.values(results).filter(r => r.status !== "sending" && r.status !== "skipped").length;
   const allDecided = submitted.current && !pending;
   const overLimit = chosen.length > offer.limit;
@@ -72,13 +77,15 @@ export default function ExternalAccessRecoveryDialog() {
     if (submitted.current || !chosen.length || overLimit) return;
     submitted.current = true;
     setPending(true);
-    setResults(Object.fromEntries(items.filter(i => i.feishu && !selected.has(i.session_id)).map(i => [i.session_id, { status: "skipped" }])));
-    for (const { session_id } of chosen) {
+    setResults(Object.fromEntries(items.filter(i => i.feishu && !selected.has(rowKey(i))).map(i => [rowKey(i), { status: "skipped" }])));
+    for (const item of chosen) {
       if (!live.current) return;
-      const update = (result: ExternalAccessRecoveryResult) => setResults(prev => ({ ...prev, [session_id]: result }));
+      const { session_id, profile } = item;
+      const key = rowKey(item);
+      const update = (result: ExternalAccessRecoveryResult) => setResults(prev => ({ ...prev, [key]: result }));
       update({ status: "sending" });
       try {
-        const { ok, data } = await post({ session_id, ticket, mem_epoch });
+        const { ok, data } = await post({ session_id, profile, ticket, mem_epoch });
         if (ok && data?.feishu_running === true) update({ status: "restored" });
         else if (!ok && typeof data?.error === "string" && /^(feishu_|external_access_|session_not_found$|unauthorized$)/.test(data.error)) {
           update({ status: "failed", error: data.error });
@@ -90,11 +97,11 @@ export default function ExternalAccessRecoveryDialog() {
     }
     setPending(false);
   };
-  const toggle = (sessionId: string, next: boolean) => {
+  const toggle = (key: string, next: boolean) => {
     setSelected((current) => {
       const nextSet = new Set(current);
-      if (next) nextSet.add(sessionId);
-      else nextSet.delete(sessionId);
+      if (next) nextSet.add(key);
+      else nextSet.delete(key);
       return nextSet;
     });
   };
@@ -122,25 +129,28 @@ export default function ExternalAccessRecoveryDialog() {
         </p>
         {!offer.overflow && <ul className="external-access-recovery-list">
           {items.map((item) => {
-            const result = results[item.session_id];
+            const key = rowKey(item);
+            const result = results[key];
             const locked = !!result || pending;
             return (
               <li
-                key={item.session_id}
+                key={key}
                 className="external-access-recovery-row"
                 data-session-id={item.session_id}
+                data-profile={item.profile ?? undefined}
                 data-result={result?.status ?? "undecided"}
-                data-selected={selected.has(item.session_id) ? "true" : "false"}
+                data-selected={selected.has(key) ? "true" : "false"}
               >
                 <label className="external-access-recovery-agent">
                   {item.feishu && <input
                     type="checkbox"
-                    checked={selected.has(item.session_id)}
+                    checked={selected.has(key)}
                     disabled={locked}
-                    onChange={(event) => toggle(item.session_id, event.target.checked)}
+                    onChange={(event) => toggle(key, event.target.checked)}
                   />}
-                  <span className="external-access-recovery-name" title={item.display_name}>
+                  <span className="external-access-recovery-name" title={item.profile ? `${item.display_name} · ${item.profile}` : item.display_name}>
                     {item.display_name}
+                    {item.profile && <small className="external-access-recovery-profile">{item.profile}</small>}
                   </span>
                 </label>
                 <span className="external-access-recovery-flags">

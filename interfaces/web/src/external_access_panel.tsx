@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { LoaderCircle, MessageSquareText, RefreshCw, X } from "lucide-react";
 import { useT, type StringKey, type TParams } from "./i18n";
 import { copyTextToClipboard, useTimedClipboardCopy } from "./clipboard_copy";
-import { generalConnection, canSubmit, feishuState, isAppIdShape, notReadyMessageKey, probeFeishuAppId, probeMessageKey, resolveAppId, type ExternalAccessError, type ExternalAccessProfile, type ExternalAccessProjection, type ExternalAccessSettings, type FeishuProbeResult } from "./external_access";
+import { generalConnection, canSubmit, draftFrom, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeFeishuAppId, probeMessageKey, projectedBindings, resolveAppId, toggleProfile, type ExternalAccessError, type ExternalAccessProfile, type ExternalAccessProjection, type ExternalAccessSettings, type FeishuProbeResult } from "./external_access";
 import "./external_access_panel.css";
 export type { ExternalAccessProfile, ExternalAccessProjection, ExternalAccessSettings } from "./external_access";
 
@@ -46,7 +46,7 @@ export function ExternalAccessPanel(props: Props) {
   const apply = (next: ExternalAccessProjection, keepError = false) => {
     if (!alive.current) return;
     setProjection(next);
-    setDraft({ general_enabled: next.general_enabled, feishu_profile: next.feishu_profile });
+    setDraft(draftFrom(next));
     setLoadError(undefined);
     if (!keepError) setError(undefined);
   };
@@ -79,7 +79,8 @@ export function ExternalAccessPanel(props: Props) {
     setBusy("save");
     setError(undefined);
     setNotice(undefined);
-    const previous: ExternalAccessSettings = { general_enabled: projection.general_enabled, feishu_profile: projection.feishu_profile };
+    // The Host compares `previous` with the saved list; a stale picture is a 409, never a silent overwrite.
+    const previous: ExternalAccessSettings = draftFrom(projection);
     const payload: ExternalAccessSettings & { previous: ExternalAccessSettings; mem_epoch?: number } = { ...draft, previous };
     if (projection.mem_epoch !== undefined) payload.mem_epoch = projection.mem_epoch;
     try {
@@ -90,8 +91,10 @@ export function ExternalAccessPanel(props: Props) {
         // The Host decides whether a reconnect actually happened: a 200 whose
         // projection still reports the gateway not running is "saved, not
         // running", never a reconnect.
-        if (feishuState(body) === "saved") setNotice("externalAccess.savedNotRunning");
-        else if (reconnectable && feishuState(body) === "listening") setNotice("externalAccess.reconnected");
+        const split = runningSplit(body);
+        if (split.saved > 0 && split.running === 0) setNotice("externalAccess.savedNotRunning");
+        else if (split.running > 0 && split.running < split.saved) { setNoticeParam({ running: split.running, saved: split.saved }); setNotice("externalAccess.savedPartial"); }
+        else if (reconnectable && split.running > 0) setNotice("externalAccess.reconnected");
         else setNotice("externalAccess.saved");
       } else if (status === 409) {
         // Another client changed the settings: reload the Host's latest values
@@ -125,7 +128,7 @@ export function ExternalAccessPanel(props: Props) {
         await load();
         if (!alive.current) return;
         // load() re-applied the projection (which may not list the bot yet); select on top of it.
-        setDraft(current => current ? { ...current, feishu_profile: result.profile.name } : current);
+        setDraft(current => current ? { ...current, feishu_profiles: toggleProfile(current.feishu_profiles, result.profile.name, true) } : current);
         setProbeResult(result);
       }
     } catch {
@@ -250,6 +253,16 @@ function GeneralConnection({ details }: { details: NonNullable<ReturnType<typeof
   </section>;
 }
 
+function bindingErrorKey(error: string | null | undefined): StringKey | null {
+  if (!error) return null;
+  if (error === "feishu_gateway_reconnecting") return "externalAccess.feishuRecovering";
+  if (error === "feishu_gateway_exited") return "externalAccess.feishuRecoveryFailed";
+  if (error === "feishu_consumer_conflict" || error === "feishu_app_in_use" || error === "feishu_duplicate_binding") return "externalAccess.feishuListenerConflict";
+  if (error === "feishu_gateway_limit") return "externalAccess.feishuGatewayLimit";
+  if (error === "feishu_cli_incompatible") return "externalAccess.feishuListenerUnknown";
+  return "externalAccess.feishuError";
+}
+
 function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, probing, probeResult, onProbe }: {
   projection: ExternalAccessProjection; draft: ExternalAccessSettings; busy: boolean; setDraft: (next: ExternalAccessSettings) => void;
   sessionId: string; onAskAgent?: (sessionId: string, bots: DiscoveredBots) => void;
@@ -257,35 +270,59 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
 }) {
   const t = useT();
   const appIdInput = useId();
+  const listId = useId();
+  const bindings = projectedBindings(projection);
   const state = feishuState(projection);
   const [appId, setAppId] = useState("");
   const resolution = resolveAppId(appId, projection.profiles);
   const candidates = probeResult?.status === "ambiguous" ? projection.profiles.filter(p => p.app_id === appId.trim()).map(p => p.name)
     : resolution?.kind === "ambiguous" ? resolution.names : resolution?.kind === "profile" ? [resolution.name] : [];
-  const selected = projection.profiles.find(profile => profile.name === draft.feishu_profile);
-  const appIdValid = isAppIdShape(appId);
   const disabled = busy || probing;
+  const saved = new Set(draft.feishu_profiles);
+  const selectedProfile = bindings[0]?.profile;
+  const toggle = (profile: string, on: boolean) => setDraft({ ...draft, feishu_profiles: toggleProfile(draft.feishu_profiles, profile, on) });
 
   return <fieldset className="external-access-fieldset" disabled={busy} aria-busy={probing}>
     <legend>{t("externalAccess.fieldFeishu")}</legend>
+    <p className="external-access-hint">{t("externalAccess.feishuMultiHint")}</p>
     {state === "listening" && <p className="external-access-status" role="status"><span className="external-access-dot listening" aria-hidden="true" />{t("externalAccess.feishuRunning")}</p>}
     {state === "saved" && <p className="external-access-status" role="status"><span className="external-access-dot saved" aria-hidden="true" />{t("externalAccess.feishuSavedNotRunning")}</p>}
-    {projection.feishu_error && <p className="external-access-warning" role="status">{
-      projection.feishu_error === "feishu_gateway_reconnecting" ? t("externalAccess.feishuRecovering")
-        : projection.feishu_error === "feishu_gateway_exited" ? t("externalAccess.feishuRecoveryFailed")
-        : ["feishu_consumer_conflict", "feishu_app_in_use"].includes(projection.feishu_error) ? t("externalAccess.feishuListenerConflict")
-        : projection.feishu_error === "feishu_cli_incompatible" ? t("externalAccess.feishuListenerUnknown")
-        : t("externalAccess.feishuError", { error: projection.feishu_error })
-    }</p>}
 
-    {/* 1. What this machine already has: pick one, or set up something new. */}
+    {/* Saved bindings: every one with its own status, removable individually. */}
+    {bindings.length > 0 && <ul className="external-access-bindings" id={listId} aria-label={t("externalAccess.feishuBindingsLabel")}>
+      {bindings.map(binding => {
+        const inDraft = saved.has(binding.profile);
+        const errorKey = bindingErrorKey(binding.error);
+        const profile = projection.profiles.find(p => p.name === binding.profile);
+        return <li key={binding.profile} className={`external-access-binding${inDraft ? "" : " removed"}`}>
+          <label className="external-access-option">
+            <input type="checkbox" name="external-access-feishu" value={binding.profile} checked={inDraft} disabled={disabled}
+              aria-describedby={errorKey ? `${listId}-${binding.profile}-status` : undefined}
+              onChange={event => toggle(binding.profile, event.target.checked)} />
+            <span>
+              <span className="external-access-profile-name">{binding.profile}</span>
+              {binding.app_id && <small>{t("externalAccess.feishuAppId", { id: binding.app_id })}</small>}
+            </span>
+          </label>
+          <span className="external-access-binding-state" id={`${listId}-${binding.profile}-status`} role="status">
+            {!inDraft ? <span className="muted">{t("externalAccess.feishuBindingRemoved")}</span>
+              : binding.running ? <><span className="external-access-dot listening" aria-hidden="true" />{t("externalAccess.feishuBindingRunning")}</>
+              : errorKey ? <span className="external-access-warning">{t(errorKey, errorKey === "externalAccess.feishuError" ? { error: binding.error ?? "" } : undefined)}</span>
+              : profile && !profile.ready ? <span className="external-access-warning">{t(notReadyMessageKey(profile))}</span>
+              : <><span className="external-access-dot saved" aria-hidden="true" />{t("externalAccess.feishuBindingSaved")}</>}
+          </span>
+        </li>;
+      })}
+    </ul>}
+
+    {/* 1. What this machine already has: check any number of ready profiles. */}
     <p className="external-access-hint">
       {projection.profiles.length === 0 ? t("externalAccess.feishuNoProfiles")
         : t(projection.profiles.length === 1 ? "externalAccess.feishuDiscoveredOne" : "externalAccess.feishuDiscovered", { count: projection.profiles.length })}
     </p>
     {projection.profiles.map(profile => <label key={profile.name} className={`external-access-option${candidates.includes(profile.name) ? " candidate" : ""}`}>
-      <input type="radio" name="external-access-feishu" value={profile.name} checked={draft.feishu_profile === profile.name} disabled={disabled || !profile.ready}
-        onChange={() => { setDraft({ ...draft, feishu_profile: profile.name }); setAppId(profile.app_id); }} />
+      <input type="checkbox" name="external-access-feishu" value={profile.name} checked={saved.has(profile.name)} disabled={disabled || !profile.ready}
+        onChange={event => { toggle(profile.name, event.target.checked); setAppId(profile.app_id); }} />
       <span>
         <span className="external-access-profile-name">{profile.name}</span>
         <small>{t("externalAccess.feishuAppId", { id: profile.app_id })}</small>
@@ -294,11 +331,7 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
         </small>
       </span>
     </label>)}
-    <label className="external-access-option">
-      <input type="radio" name="external-access-feishu" value="" checked={draft.feishu_profile === null} disabled={disabled}
-        onChange={() => { setDraft({ ...draft, feishu_profile: null }); }} />
-      <span>{t("externalAccess.feishuOff")}<small>{t("externalAccess.feishuOffHint")}</small></span>
-    </label>
+    {draft.feishu_profiles.length === 0 && <p className="external-access-hint">{t("externalAccess.feishuOffHint")}</p>}
 
     {/* 2. Connect a new bot by App ID: the Host checks the local Lark CLI before anything is saved. */}
     <div className="external-access-appid">
@@ -314,10 +347,10 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
             // ambiguous, unknown or unready input leaves the draft untouched.
             const match = resolveAppId(next, projection.profiles);
             if (match?.kind === "profile" && projection.profiles.find(profile => profile.name === match.name)?.ready) {
-              setDraft({ ...draft, feishu_profile: match.name });
+              toggle(match.name, true);
             }
           }} />
-        <button type="button" className="external-access-probe" disabled={disabled || !appIdValid} onClick={() => onProbe(appId)}>
+        <button type="button" className="external-access-probe" disabled={disabled || !isAppIdShape(appId)} onClick={() => onProbe(appId)}>
           {probing && <LoaderCircle className="spin" size={14} aria-hidden="true" />}
           {probing ? t("externalAccess.feishuProbing") : t("externalAccess.feishuProbe")}
         </button>
@@ -325,7 +358,7 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
       {probeResult && <p id={`${appIdInput}-result`} className={probeResult.status === "ready" ? "external-access-ready" : "external-access-warning"} role="status">
         {t(probeMessageKey(probeResult), probeResult.status === "ready" ? { name: probeResult.profile.name } : undefined)}
       </p>}
-      {!probeResult && appId && !appIdValid && <p className="external-access-warning" role="status">{t("externalAccess.feishuProbeInvalid")}</p>}
+      {!probeResult && appId && !isAppIdShape(appId) && <p className="external-access-warning" role="status">{t("externalAccess.feishuProbeInvalid")}</p>}
     </div>
 
     {/* 3. Not sure? The Agent explains and asks, one step at a time; the user still confirms here. */}
@@ -335,6 +368,6 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
         <MessageSquareText size={15} aria-hidden="true" />{t("externalAccess.feishuAskAgent")}
       </button>
     </div>}
-    {selected && <p className="external-access-hint">{t("externalAccess.feishuProfileHint")}</p>}
+    {selectedProfile && <p className="external-access-hint">{t("externalAccess.feishuProfileHint")}</p>}
   </fieldset>;
 }

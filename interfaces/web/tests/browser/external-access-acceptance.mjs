@@ -71,10 +71,14 @@ const profiles = [
   { name: "team-e", app_id: "cli_shared", user_name: "Eve", ready: true },
   { name: "team-c", app_id: "cli_cccc", ready: false },
 ];
+// The mock Host keeps the complete list, like the real one.
 function projectionFor(settings, state, extra = {}) {
   // team-a always listens once selected; team-b only after the Host managed to start it.
-  const running = settings.feishu_profile === "team-a" || (settings.feishu_profile === "team-b" && state.teamBStarts === true);
-  return { api_available: false, ...settings, feishu_running: running, profiles, mem_epoch: 7,
+  const binding = (profile) => ({ profile, app_id: profiles.find((p) => p.name === profile)?.app_id ?? null,
+    running: profile === "team-a" || (profile === "team-b" && state.teamBStarts === true), error: null });
+  const list = settings.feishu_profiles.map(binding);
+  return { api_available: false, general_enabled: settings.general_enabled, feishu_profile: list[0]?.profile ?? null,
+    feishu_running: list.some((b) => b.running), feishu_error: null, feishu_bindings: list, profiles, mem_epoch: 7,
     ...(settings.general_enabled === true ? { api_path: "/api/agent/v1", agent_id: SESSION, auth_mode: state.authMode ?? "loopback", scoped: true } : {}), ...extra };
 }
 
@@ -115,7 +119,7 @@ async function readBody(request) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function startHost({ recovery = [], supportsExternalAccess = true, settings = { general_enabled: null, feishu_profile: null } } = {}) {
+async function startHost({ recovery = [], supportsExternalAccess = true, settings = { general_enabled: null, feishu_profiles: [] } } = {}) {
   const commands = [];
   const peers = new Set();
   let eventSeq = 0;
@@ -138,6 +142,7 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
         if (body.session_id === "slow") await new Promise(resolve => { state.release = resolve; });
         if (body.session_id === "unknown") return json(response, 200, {});
         if (body.session_id === "a") return json(response, 503, { error: "feishu_profile_mismatch" });
+        if (body.profile !== undefined && typeof body.profile !== "string") return json(response, 400, { error: "recovery_request_invalid" });
         return json(response, 200, { feishu_running: true });
       }
       const probeMatch = probeRoute.exec(pathname);
@@ -160,11 +165,13 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
           state.puts.push(body);
           if (state.nextConflict) {
             state.nextConflict = false;
-            state.settings = { general_enabled: false, feishu_profile: null };
+            state.settings = { general_enabled: false, feishu_profiles: [] };
             return json(response, 409, { error: "external_access_stale" });
           }
           if (body.mem_epoch !== state.memEpoch) return json(response, 409, { error: "mem_epoch_mismatch" });
-          state.settings = { general_enabled: body.general_enabled, feishu_profile: body.feishu_profile };
+          // Like the real Host: a legacy single-field PUT against a multi-binding Agent is refused.
+          if (body.feishu_profiles === undefined && state.settings.feishu_profiles.length > 1) return json(response, 422, { error: "feishu_bindings_invalid" });
+          state.settings = { general_enabled: body.general_enabled, feishu_profiles: body.feishu_profiles ?? (body.feishu_profile ? [body.feishu_profile] : []) };
           return json(response, 200, projectionFor(state.settings, state));
         }
       }
@@ -278,7 +285,8 @@ const panelState = `(() => {
     tab: dialog.querySelector('[role="tab"][aria-selected="true"]')?.textContent ?? null,
     tabs: [...dialog.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent),
     general: [...dialog.querySelectorAll('input[name="external-access-general"]')].map((input) => ({ value: input.value, checked: input.checked, disabled: input.disabled })),
-    feishu: [...dialog.querySelectorAll('input[name="external-access-feishu"]')].map((input) => ({ value: input.value, checked: input.checked, disabled: input.disabled })),
+    feishu: [...dialog.querySelectorAll('input[name="external-access-feishu"]')].map((input) => ({ value: input.value, checked: input.checked, disabled: input.disabled, saved: input.closest(".external-access-binding") !== null })),
+    bindingStates: [...dialog.querySelectorAll(".external-access-binding")].map((row) => ({ profile: row.querySelector("input")?.value, state: row.querySelector(".external-access-binding-state")?.textContent ?? "" })),
     appId: dialog.querySelector('.external-access-appid input')?.value ?? null,
     appIdResult: dialog.querySelector('.external-access-appid [role="status"]')?.textContent ?? null,
     candidates: [...dialog.querySelectorAll('.external-access-option.candidate .external-access-profile-name')].map((node) => node.textContent),
@@ -288,7 +296,7 @@ const panelState = `(() => {
     notice: dialog.querySelector('.external-access-notice')?.textContent ?? null,
     confirm: dialog.querySelector('.external-access-confirm')?.textContent ?? null,
     status: [...dialog.querySelectorAll('.external-access-status')].map((node) => node.textContent),
-    discovered: dialog.querySelector('.external-access-panel > fieldset > .external-access-hint')?.textContent ?? null,
+    discovered: [...dialog.querySelectorAll('.external-access-panel > fieldset > .external-access-hint')].map((node) => node.textContent).find((text) => /发现|Found/.test(text)) ?? null,
     askButton: (() => { const button = dialog.querySelector('.external-access-ask-button'); return button ? { text: button.textContent, disabled: button.disabled } : null; })(),
     probeButton: (() => { const button = dialog.querySelector('.external-access-probe'); return button ? { text: button.textContent, disabled: button.disabled } : null; })(),
     visible: rect.width > 0 && rect.height > 0, left: Math.round(rect.left), right: Math.round(rect.right),
@@ -320,7 +328,7 @@ async function main() {
     } finally { await browser.close(); await host.close(); }
   }
   {
-    const recovery = ["unknown", "slow", "never"].map(session_id => ({ session_id, display_name: session_id, general: false, feishu: true }));
+    const recovery = ["unknown", "slow", "never"].map(session_id => ({ session_id, display_name: session_id, profile: "team-a", general: false, feishu: true }));
     const host = await startHost({ recovery });
     const browser = await startBrowser(host.url);
     const dialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
@@ -337,7 +345,7 @@ async function main() {
     } finally { host.state.release?.(); await browser.close(); await host.close(); }
   }
   {
-    const recovery = Array.from({ length: 17 }, (_, i) => ({ session_id: `id-${i}`, display_name: `Agent ${i}`, general: false, feishu: true }));
+    const recovery = Array.from({ length: 17 }, (_, i) => ({ session_id: `id-${i}`, display_name: `Agent ${i}`, profile: "team-a", general: false, feishu: true }));
     const host = await startHost({ recovery });
     const browser = await startBrowser(host.url);
     const dialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
@@ -350,8 +358,30 @@ async function main() {
       assert(!host.state.recoveryStarts.length, "changing the selection never starts listeners");
     } finally { await browser.close(); await host.close(); }
   }
+  {
+    const prefix = "regional-team-".repeat(5);
+    const recovery = ["a", "b"].map(suffix => ({ session_id: "shared", display_name: "Agent", profile: prefix + suffix, general: true, feishu: true }));
+    const host = await startHost({ recovery });
+    const browser = await startBrowser(host.url);
+    const dialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
+    try {
+      await browser.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+      await waitFor(() => browser.evaluate(`${dialog}?.querySelectorAll('[data-session-id="shared"]').length === 2`), "one row per bot on the same Agent");
+      assert(await browser.evaluate(`(() => {
+        const rows = [...${dialog}.querySelectorAll('[data-session-id="shared"]')];
+        return rows.every(row => {
+          const label = row.querySelector('.external-access-recovery-profile');
+          return label.textContent === row.dataset.profile && label.clientWidth > 0 && label.scrollWidth <= label.clientWidth + 1;
+        });
+      })()`), "long profile suffixes remain readable on mobile");
+      await browser.evaluate(`${dialog}.querySelector('[data-profile="${prefix}b"] input').click()`);
+      await browser.evaluate(`${dialog}.querySelector('button.primary').click()`);
+      await waitFor(() => browser.evaluate(`!!${dialog}?.querySelector('[data-profile="${prefix}b"][data-result="restored"]') && !!${dialog}?.querySelector('[data-profile="${prefix}a"][data-result="skipped"]')`), "independent recovery results");
+      assert(host.state.recoveryStarts.length === 1 && host.state.recoveryStarts[0].session_id === "shared" && host.state.recoveryStarts[0].profile === prefix + "b", "only selected binding starts");
+    } finally { await browser.close(); await host.close(); }
+  }
   for (const skip of [true, false]) {
-    const recovery = ["a", "b", "c", "d"].map(id => ({ session_id: id, display_name: `Agent ${id}`, general: id === "d" || id === "a", feishu: id !== "d" }));
+    const recovery = ["a", "b", "c", "d"].map(id => ({ session_id: id, display_name: `Agent ${id}`, profile: id === "d" ? null : "team-a", general: id === "d" || id === "a", feishu: id !== "d" }));
     const host = await startHost({ recovery });
     const browser = await startBrowser(host.url);
     try {
@@ -389,7 +419,7 @@ async function main() {
           const display = (style) => /^["']?Space Grotesk["']?,/.test(style.fontFamily);
           return display(eyebrow) && eyebrow.fontWeight === "600" && h2.fontWeight === "600" && display(flag);
         })()`), "recovery dialog uses the bundled display face and real font weights");
-        assert(host.state.recoveryStarts.map(b => b.session_id).join() === "a,c" && host.state.recoveryStarts.every(b => b.mem_epoch === 7 && b.ticket === "startup"), "only selected Agent IDs sent once with claim");
+        assert(host.state.recoveryStarts.map(b => b.session_id).join() === "a,c" && host.state.recoveryStarts.every(b => b.mem_epoch === 7 && b.ticket === "startup" && b.profile === "team-a"), "only selected bindings sent once with claim, each naming its profile");
       }
       await browser.evaluate(`${dialog}.querySelector('button.secondary').click()`);
       await waitFor(() => browser.evaluate(`!${dialog}`), "recovery closed");
@@ -475,7 +505,7 @@ async function main() {
     host.externalInput(SESSION, true);
     await waitFor(() => browser.evaluate(`!!(${rowFor("External access")}).querySelector('.lucide-globe-check')`), "Host enables the correct Agent");
     const firstPut = host.state.puts[0];
-    assert(firstPut.general_enabled === true && firstPut.feishu_profile === null && firstPut.previous.general_enabled === null && firstPut.previous.feishu_profile === null && firstPut.mem_epoch === 7, `PUT payload carries settings, previous and mem_epoch: ${JSON.stringify(firstPut)}`);
+    assert(firstPut.general_enabled === true && Array.isArray(firstPut.feishu_profiles) && firstPut.feishu_profiles.length === 0 && firstPut.previous.general_enabled === null && firstPut.previous.feishu_profiles.length === 0 && firstPut.mem_epoch === 7, `PUT payload carries settings, previous and mem_epoch: ${JSON.stringify(firstPut)}`);
     assert(/已保存。/.test(state.notice) && state.save.disabled, `saved notice and disabled Save: ${JSON.stringify(state)}`);
 
     assert(state.text.includes("连接信息") && state.text.includes("仅限本机访问") && state.text.includes("after_reply_seq=0"), "saved Allow shows scoped connection details and local access limits");
@@ -504,7 +534,7 @@ async function main() {
     await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "飞书" && current; }, "Feishu tab active");
     assert(!state.showsUserName, `profile rows must not show user names: ${state.text}`);
-    assert(state.feishu.length === 1 + profiles.length, `off row plus one row per profile: ${JSON.stringify(state.feishu)}`);
+    assert(state.feishu.length === profiles.length && state.feishu.every((row) => !row.saved), `one checkbox per discovered profile and no binding rows yet: ${JSON.stringify(state.feishu)}`);
     assert(state.feishu.find((row) => row.value === "team-c").disabled, "unready profile cannot be chosen");
     const type = async (value) => browser.evaluate(`(() => { const input = document.querySelector('dialog.external-access .external-access-appid input'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, ${JSON.stringify(value)}); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await type("cli_aaaa");
@@ -525,7 +555,7 @@ async function main() {
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.appId === "cli_cccc" && current; }, "unready unique App ID typed");
     assert(!state.feishu.find((row) => row.value === "team-c").checked && state.feishu.find((row) => row.value === "team-c").disabled, `an unready unique match is not selected: ${JSON.stringify(state.feishu)}`);
 
-    // 5. Choose the ambiguous profile explicitly; unsaved close asks first; Save persists the profile.
+    // 5. Choose the ambiguous profile explicitly: both bots are now checked. Unsaved close asks first; Save persists both.
     await browser.evaluate(`[...document.querySelectorAll('dialog.external-access input[name="external-access-feishu"]')].find((input) => input.value === 'team-b').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-b").checked && current.appId === "cli_shared" && current; }, "explicit choice fills the App ID field");
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:last-child').click()`);
@@ -535,19 +565,21 @@ async function main() {
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 2 && current.notice && current; }, "profile saved");
     const secondPut = host.state.puts[1];
-    assert(secondPut.feishu_profile === "team-b" && secondPut.general_enabled === true && secondPut.previous.feishu_profile === null, `second PUT: ${JSON.stringify(secondPut)}`);
-    assert(/已保存，但飞书网关未在运行。/.test(state.notice), `saved-not-running is distinct from listening: ${state.notice}`);
+    assert(secondPut.feishu_profiles.join() === "team-a,team-b" && secondPut.general_enabled === true && secondPut.previous.feishu_profiles.length === 0 && secondPut.feishu_profile === undefined, `second PUT sends the whole list and no legacy field: ${JSON.stringify(secondPut)}`);
+    assert(state.bindingStates.map((b) => `${b.profile}:${b.state}`).join("|") === "team-a:监听中|team-b:已保存，未运行", `per-binding status after save: ${JSON.stringify(state.bindingStates)}`);
+    assert(/已保存：1 个机器人在监听，2 个已保存但未运行。/.test(state.notice), `a partial save names both counts instead of one blanket status: ${state.notice}`);
     // Saved-but-not-running keeps the same settings submittable as an explicit reconnect.
     assert(!state.save.disabled && state.save.text === "保存并重连", `reconnect offered right after saving a non-running profile: ${JSON.stringify(state.save)}`);
 
     // 6. Refresh (Host now says the profile is listening) shows the listening status; then a
     //    stale other-client change yields 409: notice kept and the Host's values shown.
-    host.state.settings = { general_enabled: true, feishu_profile: "team-a" };
+    host.state.settings = { general_enabled: true, feishu_profiles: ["team-a"] };
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
-    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-a")?.checked && current; }, "refresh shows the Host's profile");
-    assert(state.status.some((label) => label === "监听中"), `listening status: ${JSON.stringify(state.status)}`);
-    await browser.evaluate(`document.querySelector('dialog.external-access input[name="external-access-feishu"][value=""]').click()`);
-    await waitFor(async () => !(await browser.evaluate(panelState)).save.disabled, "save enabled after turning Feishu off");
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-a")?.checked && current.feishu.find((row) => row.value === "team-b") && !current.feishu.find((row) => row.value === "team-b").checked && current; }, "refresh shows the Host's binding and no other checked");
+    assert(state.status.some((label) => label === "监听中") && state.bindingStates.length === 1 && state.bindingStates[0].state === "监听中", `listening status per binding: ${JSON.stringify(state.status)} ${JSON.stringify(state.bindingStates)}`);
+    await browser.evaluate(`document.querySelector('dialog.external-access input[name="external-access-feishu"][value="team-a"]').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return !current.save.disabled && current; }, "save enabled after unchecking the only binding");
+    assert(state.bindingStates[0].state === "保存后将断开", `an unchecked saved binding says it will disconnect: ${JSON.stringify(state.bindingStates)}`);
     host.state.nextConflict = true;
     const getsBeforeConflict = host.state.gets;
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
@@ -556,30 +588,30 @@ async function main() {
     state = await waitFor(async () => {
       const current = await browser.evaluate(panelState);
       return host.state.puts.length === 3 && host.state.gets > getsBeforeConflict
-        && /已被其他客户端更改/.test(current.alert ?? "") && current.feishu.some((row) => row.value === "" && !row.disabled) && current;
+        && /已被其他客户端更改/.test(current.alert ?? "") && current.feishu.every((row) => !row.checked) && current.bindingStates.length === 0 && current;
     }, "409 keeps the conflict notice after reloading");
-    assert(state.feishu.find((row) => row.value === "").checked && state.save.disabled, `conflict reload shows the other client's Feishu value (off) and disables Save: ${JSON.stringify(state.feishu)}`);
+    assert(state.feishu.every((row) => !row.checked) && state.save.disabled, `conflict reload shows the other client's Feishu value (none) and disables Save: ${JSON.stringify(state.feishu)}`);
     await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:first-child').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "通用" && current; }, "general tab after conflict");
     assert(state.general.find((row) => row.value === "off").checked && /已被其他客户端更改/.test(state.alert ?? ""), `conflict reload shows the other client's general value and keeps the notice: ${JSON.stringify(state)}`);
 
     // 7. Saved but not running (Host restarted): unchanged draft offers 保存并重连 and re-PUTs the same settings.
-    host.state.settings = { general_enabled: false, feishu_profile: "team-b" };
+    host.state.settings = { general_enabled: false, feishu_profiles: ["team-b"] };
     host.state.teamBStarts = false;
     await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
-    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "飞书" && current.feishu.find((row) => row.value === "team-b")?.checked && current; }, "refresh shows saved team-b");
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "飞书" && current.feishu.find((row) => row.value === "team-b")?.checked && current.feishu.find((row) => row.value === "team-b")?.saved && current; }, "refresh shows saved team-b");
     assert(state.save.text === "保存并重连" && !state.save.disabled, `reconnect offered for an unchanged saved profile that is not running: ${JSON.stringify(state.save)}`);
     // This time the Host manages to start the gateway on the same-value PUT.
     host.state.teamBStarts = true;
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 4 && current.notice && current; }, "reconnect PUT sent");
     const thirdPut = host.state.puts[3];
-    assert(thirdPut.general_enabled === false && thirdPut.feishu_profile === "team-b" && thirdPut.previous.feishu_profile === "team-b", `reconnect resends the same settings: ${JSON.stringify(thirdPut)}`);
+    assert(thirdPut.general_enabled === false && thirdPut.feishu_profiles.join() === "team-b" && thirdPut.previous.feishu_profiles.join() === "team-b", `reconnect resends the same list: ${JSON.stringify(thirdPut)}`);
     assert(/已保存并重连。/.test(state.notice) && state.status.includes("监听中"), `reconnect notice with listening status: ${state.notice} ${JSON.stringify(state.status)}`);
     // 7b. A reconnect the Host accepts but cannot start (200 with feishu_running=false)
     //     must read as "saved, not running" and must never claim a reconnect.
-    host.state.settings = { general_enabled: false, feishu_profile: "team-b" };
+    host.state.settings = { general_enabled: false, feishu_profiles: ["team-b"] };
     host.state.teamBStarts = false;
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-b")?.checked && current.save.text === "保存并重连" && current; }, "saved team-b offers reconnect again");
@@ -591,7 +623,7 @@ async function main() {
     // 7c. Three natural-language paths on the Feishu tab.
     await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "飞书" && current.discovered && current; }, "discovered-bots intro");
-    assert(/发现 4 个本机飞书机器人，要连接哪一个？/.test(state.discovered), `discovered intro names the count: ${state.discovered}`);
+    assert(/发现 4 个本机飞书机器人，可同时连接多个。/.test(state.discovered) && /同一个 Agent 可以同时连接多个飞书机器人/.test(state.text), `discovered intro names the count and the multi-binding rule: ${state.discovered}`);
     const putsBeforeProbes = host.state.puts.length;
     assert(state.askButton?.text === "让 AI 帮我连接" && !state.askButton.disabled, `ask-the-Agent entry: ${JSON.stringify(state.askButton)}`);
     // 7c-1: App ID probe says the CLI is not logged in -> plain-language login guidance, draft untouched.
@@ -622,7 +654,13 @@ async function main() {
     }, "probed bot saved by the user");
     assert(state.feishu.find((row) => row.value === "team-new")?.checked && !state.save.disabled, `the newly saved bot stays selected and offers reconnect: ${JSON.stringify(state.save)}`);
     assert(/已保存，但飞书网关未在运行。/.test(state.notice) && state.status.includes("已保存，未运行") && !state.status.includes("监听中"), `saved bot must not claim to be listening: ${state.notice} ${JSON.stringify(state.status)}`);
-    assert(host.state.puts[putsBeforeProbes].feishu_profile === "team-new", `Save persists the probed bot: ${JSON.stringify(host.state.puts[putsBeforeProbes])}`);
+    assert(host.state.puts[putsBeforeProbes].feishu_profiles.join() === "team-b,team-new", `Save persists the probed bot next to the saved one: ${JSON.stringify(host.state.puts[putsBeforeProbes])}`);
+    // 7c-5: Two saved bindings: uncheck the first, Save; only the remaining one stays saved.
+    await browser.evaluate(`[...document.querySelectorAll('dialog.external-access input[name="external-access-feishu"]')].find((input) => input.value === 'team-b').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return !current.save.disabled && current; }, "removing one binding enables Save");
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === putsBeforeProbes + 2 && current.notice && current.bindingStates.length === 1 && current; }, "one binding removed");
+    assert(host.state.puts[putsBeforeProbes + 1].feishu_profiles.join() === "team-new" && state.bindingStates[0].profile === "team-new", `the other binding is gone after Save: ${JSON.stringify(host.state.puts[putsBeforeProbes + 1])} ${JSON.stringify(state.bindingStates)}`);
     assert(host.state.probes.join(",") === "cli_cccc,cli_newbie,cli_newbie", `one probe per click, two for the bot that first needed adding then succeeded: ${host.state.probes}`);
     // 7c-4: "Let the AI help me connect" closes the panel and sends one natural-language request
     //       that names the discovered bots; it never saves anything itself.

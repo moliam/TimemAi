@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { generalConnection, canSubmit, feishuState, isAppIdShape, notReadyMessageKey, probeMessageKey, resolveAppId, type ExternalAccessProfile, type ExternalAccessProjection, type FeishuProbeResult } from "../src/external_access";
+import { draftFrom, generalConnection, canSubmit, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeMessageKey, projectedBindings, resolveAppId, sameProfiles, toggleProfile, type ExternalAccessProfile, type ExternalAccessProjection, type FeishuProbeResult } from "../src/external_access";
 import { getLocale, setLocale, t } from "../src/i18n";
 
 const profiles: ExternalAccessProfile[] = [
@@ -8,23 +8,56 @@ const profiles: ExternalAccessProfile[] = [
   { name: "team-c", app_id: "cli_shared", ready: false },
 ];
 const projection = (overrides: Partial<ExternalAccessProjection> = {}): ExternalAccessProjection => ({
-  general_enabled: null, feishu_profile: null, api_available: false, feishu_running: false, profiles, ...overrides,
+  general_enabled: null, feishu_profile: null, feishu_running: false, api_available: false, profiles, ...overrides,
+});
+const bound = (...names: string[]): Partial<ExternalAccessProjection> => ({
+  feishu_profile: names[0] ?? null,
+  feishu_running: false,
+  feishu_bindings: names.map(profile => ({ profile, app_id: `cli_${profile}`, running: false, error: null })),
+});
+
+describe("external access binding list", () => {
+  it("reads the list from an older Host that only sends the single fields", () => {
+    expect(projectedBindings(projection())).toEqual([]);
+    expect(projectedBindings(projection({ feishu_profile: "team-a", feishu_running: true, feishu_error: "feishu_app_in_use" }))).toEqual([
+      { profile: "team-a", running: true, error: "feishu_app_in_use" },
+    ]);
+    expect(draftFrom(projection(bound("team-a", "team-b")))).toEqual({ general_enabled: null, feishu_profiles: ["team-a", "team-b"] });
+  });
+  it("toggles profiles in place without reordering the others", () => {
+    expect(toggleProfile(["team-a", "team-b"], "team-c", true)).toEqual(["team-a", "team-b", "team-c"]);
+    expect(toggleProfile(["team-a", "team-b"], "team-a", false)).toEqual(["team-b"]);
+    expect(toggleProfile(["team-a"], "team-a", true)).toEqual(["team-a"]);
+    expect(toggleProfile([], "x", false)).toEqual([]);
+    expect(sameProfiles(["a", "b"], ["b", "a"])).toBe(false);
+  });
 });
 
 describe("external access submit rules", () => {
   it("keeps Save disabled when the draft equals a running or off projection", () => {
-    expect(canSubmit({ general_enabled: null, feishu_profile: null }, projection())).toEqual({ edited: false, reconnect: false });
-    expect(canSubmit({ general_enabled: true, feishu_profile: "team-a" }, projection({ general_enabled: true, feishu_profile: "team-a", feishu_running: true }))).toEqual({ edited: false, reconnect: false });
+    expect(canSubmit({ general_enabled: null, feishu_profiles: [] }, projection())).toEqual({ edited: false, reconnect: false });
+    expect(canSubmit({ general_enabled: true, feishu_profiles: ["team-a"] }, projection({ general_enabled: true, feishu_profile: "team-a", feishu_running: true, feishu_bindings: [{ profile: "team-a", running: true, error: null }] }))).toEqual({ edited: false, reconnect: false });
   });
-  it("allows an unchanged draft to re-activate a saved profile that is not running", () => {
-    const saved = projection({ feishu_profile: "team-a", feishu_running: false });
+  it("allows an unchanged draft to re-activate saved bindings that are not running", () => {
+    const saved = projection({ ...bound("team-a", "team-b") });
     expect(feishuState(saved)).toBe("saved");
-    expect(canSubmit({ general_enabled: null, feishu_profile: "team-a" }, saved)).toEqual({ edited: false, reconnect: true });
-    // Any edit (even to the same profile via another general setting) is a plain save, not a reconnect.
-    expect(canSubmit({ general_enabled: true, feishu_profile: "team-a" }, saved)).toEqual({ edited: true, reconnect: false });
+    expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-a", "team-b"] }, saved)).toEqual({ edited: false, reconnect: true });
+    // Any edit (a removed binding, or a general change) is a plain save, not a reconnect.
+    expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-a"] }, saved)).toEqual({ edited: true, reconnect: false });
+    expect(canSubmit({ general_enabled: true, feishu_profiles: ["team-a", "team-b"] }, saved)).toEqual({ edited: true, reconnect: false });
   });
-  it("requires the Feishu row to be saved before a same-value reconnect is offered", () => {
-    expect(canSubmit({ general_enabled: null, feishu_profile: null }, projection({ general_enabled: null }))).toEqual({ edited: false, reconnect: false });
+  it("treats order as part of the saved list", () => {
+    const saved = projection({ ...bound("team-a", "team-b") });
+    expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-b", "team-a"] }, saved).edited).toBe(true);
+  });
+  it("requires a Feishu binding to be saved before a same-value reconnect is offered", () => {
+    expect(canSubmit({ general_enabled: null, feishu_profiles: [] }, projection({ general_enabled: null }))).toEqual({ edited: false, reconnect: false });
+  });
+  it("reports listening when at least one binding runs and keeps offering a reconnect while any is down", () => {
+    const mixed = projection({ feishu_profile: "team-a", feishu_running: true, feishu_bindings: [{ profile: "team-a", running: true, error: null }, { profile: "team-b", running: false, error: null }] });
+    expect(feishuState(mixed)).toBe("listening");
+    expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-a", "team-b"] }, mixed)).toEqual({ edited: false, reconnect: true });
+    expect(runningSplit(mixed)).toEqual({ saved: 2, running: 1 });
   });
 });
 
