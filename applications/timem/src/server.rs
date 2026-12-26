@@ -198,6 +198,12 @@ const MAX_PROMPT_CONTEXT_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
 pub const SHUTDOWN_PHASE_ERROR_PREFIX: &str = "graceful_shutdown_error:";
 const MAX_SESSION_UPLOADS: usize = 20;
 const MAX_BROWSER_COMMAND_BYTES: usize = 1024 * 1024;
+/// Settings PUT body: the previous list and the new list, each within the
+/// binding byte budget, plus field names and the epoch. Larger bodies are
+/// refused before parsing; a legitimate list never reaches this.
+fn external_access_settings_body_limit() -> usize {
+    2 * agent_core::session_store::MAX_FEISHU_BINDINGS_BYTES + 1024
+}
 const BROWSER_COMMAND_QUEUE_CAPACITY: usize = 32;
 const MAX_COMMAND_ID_BYTES: usize = 256;
 const MAX_MODEL_ENDPOINT_DELETE_IDS: usize = 100;
@@ -4220,6 +4226,7 @@ fn build_router(state: AppState, port: u16) -> Router {
         MAX_UPLOAD_BYTES + 64 * 1024,
         4 * 1024,
         64 * 1024,
+        external_access_settings_body_limit(),
     )
 }
 

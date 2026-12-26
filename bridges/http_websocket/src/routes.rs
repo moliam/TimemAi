@@ -56,6 +56,7 @@ pub fn build_browser_router<S>(
     max_request_bytes: usize,
     max_performance_trace_bytes: usize,
     max_agent_request_bytes: usize,
+    max_external_access_bytes: usize,
 ) -> Router
 where
     S: Clone + Send + Sync + 'static,
@@ -89,7 +90,9 @@ where
         )
         .route(
             "/api/external-access/:session_id",
-            handlers.external_access.layer(DefaultBodyLimit::max(4096)),
+            handlers
+                .external_access
+                .layer(DefaultBodyLimit::max(max_external_access_bytes)),
         )
         .route(
             "/api/external-access/:session_id/feishu/probe",
@@ -156,8 +159,10 @@ mod tests {
             upgrade_check: post(|| async { "upgrade_check" }),
             upgrade_apply: post(|| async { "upgrade_apply" }),
             upgrade_restart: post(|| async { "upgrade_restart" }),
+            // Reads the body so the route's own DefaultBodyLimit is enforced,
+            // as the real Json extractor does.
             external_access: get(|| async { "external_access" })
-                .put(|| async { "external_access" }),
+                .put(|_: Bytes| async { "external_access" }),
             external_access_recovery: post(|_: Bytes| async { "external_access_recovery" }),
             external_access_probe: post(|_: Bytes| async { "external_access_probe" }),
             agent_status: get(|| async { "agent_status" }),
@@ -183,7 +188,7 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_routes_dispatch_only_the_expected_http_methods() {
-        let router = build_browser_router((), handlers(), 1024, 64, 64);
+        let router = build_browser_router((), handlers(), 1024, 64, 64, 4096);
 
         for (path, expected) in [
             ("/api/health", "health"),
@@ -275,8 +280,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_access_put_uses_its_own_binding_budget_bound() {
+        // The settings PUT carries `previous` and the new list, each up to the
+        // binding byte budget, so its bound is derived from that budget rather
+        // than the small fixed limit of the probe and recovery routes.
+        // The global request bound is the ceiling every route lives under;
+        // the settings route's own bound may be at most that.
+        let router = build_browser_router((), handlers(), 64 * 1024, 4, 8, 64 * 1024);
+        let ok = router
+            .clone()
+            .oneshot(
+                Request::put("/api/external-access/s1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("x".repeat(4097)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            ok.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a multi-binding settings body above 4096 bytes is accepted"
+        );
+        let oversized = router
+            .oneshot(
+                Request::put("/api/external-access/s1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("x".repeat(64 * 1024 + 1)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // The route's own limit replaces the router-wide default for this
+        // route (axum keeps the innermost DefaultBodyLimit), so the value
+        // the Host passes must be bounded by itself: the caller derives it
+        // from the binding byte budget, never from an unbounded request cap.
+        let exact = build_browser_router((), handlers(), 64 * 1024, 4, 8, 64 * 1024)
+            .oneshot(
+                Request::put("/api/external-access/s1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("x".repeat(64 * 1024)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            exact.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a body exactly at the bound is accepted"
+        );
+        let probe = build_browser_router((), handlers(), 64 * 1024, 4, 8, 64 * 1024)
+            .oneshot(
+                Request::post("/api/external-access/s1/feishu/probe")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("x".repeat(4097)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            probe.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "probe stays at its small fixed bound"
+        );
+    }
+
+    #[tokio::test]
     async fn route_composition_applies_bounds_and_browser_security_headers() {
-        let router = build_browser_router((), handlers(), 8, 4, 8);
+        let router = build_browser_router((), handlers(), 8, 4, 8, 32);
         let oversized = router
             .clone()
             .oneshot(

@@ -86,17 +86,132 @@ pub struct StoredSession {
     pub work_instruction_selected_files: Option<Vec<String>>,
 }
 
+/// One managed Feishu binding of an Agent: a local `lark-cli` profile and the
+/// App ID it was verified to be. A profile names the binding; the App ID is
+/// what `feishu_app_in_use` compares across Agents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeishuBinding {
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+}
+
+impl FeishuBinding {
+    pub fn profile_valid(&self) -> bool {
+        !self.profile.is_empty()
+            && self.profile.len() <= 128
+            && self.profile.trim() == self.profile
+            && !self.profile.chars().any(char::is_control)
+    }
+}
+
+/// Byte budget of the whole binding list of one Agent. Saved settings are
+/// bounded by structure, not by a business count: the Host caps running
+/// gateways separately and reports every binding that does not run.
+pub const MAX_FEISHU_BINDINGS_BYTES: usize = 16 * 1024;
+
+/// External request access of one Agent. `feishu_profile`/`feishu_app_id` are
+/// the single-binding fields every Host understands; `feishu_bindings` lists
+/// additional bindings beyond the first so older Hosts still see the primary
+/// one. The Host reads both and treats the legacy pair as binding zero.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ExternalAccessSettings {
     pub general_enabled: Option<bool>,
     pub feishu_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feishu_app_id: Option<String>,
+    /// Additional bindings; empty or absent means single-binding data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feishu_bindings: Vec<FeishuBinding>,
 }
 
 impl ExternalAccessSettings {
     fn is_default(&self) -> bool {
         self == &Self::default()
+    }
+
+    /// Every saved Feishu binding in a stable order: the legacy pair first,
+    /// then the additional list. Duplicates (corrupt data) collapse to the
+    /// first occurrence so a profile never maps to two gateways.
+    pub fn feishu_bindings(&self) -> Vec<FeishuBinding> {
+        let mut all: Vec<FeishuBinding> = Vec::with_capacity(1 + self.feishu_bindings.len());
+        if self.feishu_profile.is_some() || self.feishu_app_id.is_some() {
+            all.push(FeishuBinding {
+                profile: self.feishu_profile.clone().unwrap_or_default(),
+                app_id: self.feishu_app_id.clone(),
+            });
+        }
+        for binding in &self.feishu_bindings {
+            if !all.iter().any(|b| b.profile == binding.profile) {
+                all.push(binding.clone());
+            }
+        }
+        all
+    }
+
+    /// Normalize a binding list into the stored shape: the first binding goes
+    /// to the legacy pair, the rest to `feishu_bindings`. Empty input clears
+    /// both. Returns `Err` on an invalid, duplicated or over-limit list.
+    pub fn from_feishu_bindings<I>(bindings: I) -> Result<Self, &'static str>
+    where
+        I: IntoIterator<Item = FeishuBinding>,
+    {
+        let mut settings = Self::default();
+        // One serialized entry per binding is what `feishu_bindings_bytes`
+        // counts; accumulate instead of re-serializing the growing list.
+        let mut bytes = 0usize;
+        for binding in bindings {
+            if !binding.profile_valid() {
+                return Err("feishu_profile_invalid");
+            }
+            if settings.feishu_binding(&binding.profile).is_some() {
+                return Err("feishu_duplicate_binding");
+            }
+            bytes =
+                bytes.saturating_add(serde_json::to_vec(&binding).map_or(usize::MAX, |v| v.len()));
+            if bytes > MAX_FEISHU_BINDINGS_BYTES {
+                return Err("feishu_bindings_limit");
+            }
+            if settings.feishu_profile.is_none() {
+                settings.feishu_profile = Some(binding.profile);
+                settings.feishu_app_id = binding.app_id;
+            } else {
+                settings.feishu_bindings.push(binding);
+            }
+        }
+        settings.feishu_bindings.shrink_to_fit();
+        Ok(settings)
+    }
+
+    /// Serialized size of every binding, `None` when it exceeds the budget.
+    /// Pure Core bound: a corrupt or hostile record never grows the Session
+    /// index record without limit. Reads use this; writers accumulate.
+    pub fn feishu_bindings_bytes(&self) -> Option<usize> {
+        let mut bytes = 0usize;
+        for binding in self.feishu_bindings() {
+            bytes =
+                bytes.saturating_add(serde_json::to_vec(&binding).map_or(usize::MAX, |v| v.len()));
+        }
+        (bytes <= MAX_FEISHU_BINDINGS_BYTES).then_some(bytes)
+    }
+
+    /// The number of saved bindings, legacy pair included.
+    pub fn feishu_binding_count(&self) -> usize {
+        usize::from(self.feishu_profile.is_some()) + self.feishu_bindings.len()
+    }
+
+    /// The saved binding whose profile is `profile`, legacy shape or not.
+    pub fn feishu_binding(&self, profile: &str) -> Option<FeishuBinding> {
+        if self.feishu_profile.as_deref() == Some(profile) {
+            return Some(FeishuBinding {
+                profile: profile.to_owned(),
+                app_id: self.feishu_app_id.clone(),
+            });
+        }
+        self.feishu_bindings
+            .iter()
+            .find(|b| b.profile == profile)
+            .cloned()
     }
 }
 
@@ -2135,3 +2250,7 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/external_access_settings_tests.rs"]
+mod external_access_settings_tests;

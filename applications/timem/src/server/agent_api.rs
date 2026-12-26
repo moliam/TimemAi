@@ -64,8 +64,10 @@ pub(super) struct AgentApi {
     scoped: Mutex<HashMap<String, ScopedRequest>>,
 }
 
-const MAX_SCOPED_REQUESTS: usize = 256;
-const MAX_SCOPED_PER_TURN: usize = 8;
+/// Host-wide retained scoped requests. Same bound as Core's answerable-key
+/// list, so every admitted request keeps its right to be answered; there is
+/// no per-turn, per-source or per-message quota on top of it.
+const MAX_SCOPED_REQUESTS: usize = agent_core::MAX_PENDING_EXTERNAL_REPLY_KEYS;
 const MAX_REPLIES: usize = 4;
 const RESULT_RETENTION: Duration = Duration::from_secs(600);
 
@@ -243,17 +245,59 @@ impl AgentApi {
         }
     }
 
-    pub(super) fn revoke(&self, session: &str, general: bool, feishu: bool) {
+    /// Drop the scoped requests of a channel. Returns the request keys that
+    /// were still answerable, so the caller can have the worker forget them
+    /// outside every lock; closed requests hold no key.
+    /// Returns `(request key, owner worker)` for every still-answerable
+    /// request that was dropped, so the release reaches only the worker
+    /// that owns the request instead of every worker of the Agent.
+    pub(super) fn revoke(
+        &self,
+        session: &str,
+        general: bool,
+        feishu: bool,
+    ) -> Vec<(String, String)> {
+        let mut released = Vec::new();
         if let Ok(mut requests) = self.scoped.lock() {
-            requests.retain(|_, r| {
-                r.session != session
-                    || if r.permit.gateway_token.is_some() {
-                        !feishu
+            requests.retain(|key, r| {
+                let drop = r.session == session
+                    && if r.permit.gateway_token.is_some() {
+                        feishu
                     } else {
-                        !general
-                    }
+                        general
+                    };
+                if drop && !r.done() && r.closed_at.is_none() {
+                    released.push((key.clone(), r.worker.clone()));
+                }
+                !drop
             });
         }
+        released
+    }
+
+    /// Drop the scoped requests admitted through the given gateway tokens.
+    /// Requests of the Agent's other bindings and of the general API keep
+    /// their reply right; a revoked token can no longer read them. Returns
+    /// the still-answerable request keys that were dropped.
+    pub(super) fn revoke_bindings(&self, session: &str, tokens: &[&str]) -> Vec<(String, String)> {
+        let mut released = Vec::new();
+        if tokens.is_empty() {
+            return released;
+        }
+        if let Ok(mut requests) = self.scoped.lock() {
+            requests.retain(|key, r| {
+                let drop = r.session == session
+                    && r.permit
+                        .gateway_token
+                        .as_deref()
+                        .is_some_and(|token| tokens.contains(&token));
+                if drop && !r.done() && r.closed_at.is_none() {
+                    released.push((key.clone(), r.worker.clone()));
+                }
+                !drop
+            });
+        }
+        released
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -410,15 +454,7 @@ pub(super) fn submit_scoped(
         {
             return Err("external_request_already_admitted".into());
         }
-        if scoped.len() >= MAX_SCOPED_REQUESTS
-            || current.as_ref().is_some_and(|id| {
-                scoped
-                    .values()
-                    .filter(|r| r.session == session_id && r.turn == *id)
-                    .count()
-                    >= MAX_SCOPED_PER_TURN
-            })
-        {
+        if scoped.len() >= MAX_SCOPED_REQUESTS {
             return Err("external_request_capacity".into());
         }
         if scoped.contains_key(&key) {
