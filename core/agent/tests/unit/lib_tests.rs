@@ -4719,6 +4719,11 @@ fn external_request_renders_as_framed_runtime_input_not_user_text() {
     assert!(!runtime_section.contains("external_replies"));
     // Seeing the request is what makes it answerable.
     assert!(core.capabilities.contains_tool("external_reply"));
+    // Delegation must not grant the child the entry worker's reply capability.
+    let fork = core.fork_ephemeral_context(&audit_dir);
+    assert!(!fork.external_reply_key_is_pending("req_frame_1"));
+    assert!(!fork.capabilities.contains_tool("external_reply"));
+    assert!(core.external_reply_key_is_pending("req_frame_1"));
     // Same rendered origin as mailbox/timer input: never a user question.
     assert!(
         !prompt.contains("(supplement)"),
@@ -4729,13 +4734,14 @@ fn external_request_renders_as_framed_runtime_input_not_user_text() {
 #[test]
 fn external_reply_guidance_is_a_separate_optional_section_beside_the_user_prompt() {
     let mut core = test_core("external_reply_guidance");
+    let reminder = "无论工作是转交出去还是自己做的，工作完成后都需要按需回复。";
     let base = core.render_prompt();
     assert!(!base.contains(EXTERNAL_REPLY_GUIDANCE_HEADING));
+    assert!(!base.contains(reminder));
     assert!(!base.contains(EXTERNAL_REPLY_FEISHU_GUIDANCE));
     core.set_user_system_prompt("USER_PROMPT_SENTINEL".to_string())
         .unwrap();
-    // Enabling adds exactly one section, before the user's own prompt, and
-    // never edits or wraps the user text.
+    // Guidance is visible before any request arrives, without exposing a reply key.
     assert!(core.set_external_reply_guidance(ExternalReplyGuidance {
         external: true,
         feishu: false
@@ -4744,6 +4750,14 @@ fn external_reply_guidance_is_a_separate_optional_section_beside_the_user_prompt
     assert_eq!(prompt.matches(EXTERNAL_REPLY_GUIDANCE_HEADING).count(), 1);
     assert!(prompt.contains(EXTERNAL_REPLY_GUIDANCE));
     assert!(!prompt.contains(EXTERNAL_REPLY_FEISHU_GUIDANCE));
+    assert!(core.pending_external_reply_keys().is_empty());
+    assert_eq!(prompt.matches(reminder).count(), 1);
+    assert!(core
+        .residents
+        .runtime_guidance
+        .as_deref()
+        .unwrap()
+        .contains(reminder));
     let guidance_at = prompt.find(EXTERNAL_REPLY_GUIDANCE_HEADING).unwrap();
     let user_at = prompt.find("USER_PROMPT_SENTINEL").unwrap();
     assert!(
@@ -4794,7 +4808,9 @@ fn external_reply_guidance_is_a_separate_optional_section_beside_the_user_prompt
     assert!(core
         .render_prompt()
         .contains(EXTERNAL_REPLY_GUIDANCE_HEADING));
+    assert_eq!(core.render_prompt().matches(reminder).count(), 1);
     assert!(core.set_external_reply_guidance(ExternalReplyGuidance::default()));
+    assert!(!core.render_prompt().contains(reminder));
     let prompt = core.render_prompt();
     assert!(!prompt.contains(EXTERNAL_REPLY_GUIDANCE_HEADING));
     assert!(prompt.contains("USER_PROMPT_SENTINEL"));
@@ -5778,7 +5794,7 @@ fn resident_skills_survive_compression_without_changing_system_or_replaying_file
     let verify = |prompt: &str| {
         let (system, dynamic) = split_prompt(prompt);
         assert_eq!(before, system);
-        assert!(dynamic.starts_with("[BEGIN DELTA delta_id: resident_skills]"));
+        assert!(dynamic.starts_with("RESIDENT DELTA: skills"));
         assert_eq!(dynamic.matches("## Current Session Skills").count(), 1);
         assert!(dynamic.contains("Draft notes") && dynamic.contains("SKILL.md"));
         assert!(!dynamic.contains("UNLOADED-SECRET-BODY") && !dynamic.contains("long-tail-marker"));
@@ -5793,7 +5809,7 @@ fn resident_skills_survive_compression_without_changing_system_or_replaying_file
         assert_eq!(path, entry.path);
         assert!(plan_prompt_cache(prompt)[1]
             .text
-            .contains("resident_skills"));
+            .starts_with("RESIDENT DELTA: skills"));
     };
     verify(&core.render_prompt());
     assert_eq!(
@@ -5813,16 +5829,14 @@ fn resident_skills_survive_compression_without_changing_system_or_replaying_file
     let snapshot = core.export_dynamic_context();
     assert!(!serde_json::to_string(&snapshot)
         .unwrap()
-        .contains("resident_skills"));
+        .contains("\nRESIDENT DELTA: skills"));
     core.clear_dynamic_context();
     verify(&core.render_prompt());
     core.import_dynamic_context(snapshot);
     verify(&core.render_prompt());
     core.set_response_protocol(ResponseProtocolKind::Xml);
     let xml = core.render_prompt();
-    assert!(split_prompt(&xml)
-        .1
-        .starts_with("<prompt_delta id=\"resident_skills\">"));
+    assert!(split_prompt(&xml).1.starts_with("RESIDENT DELTA: skills"));
     assert!(
         plan_prompt_cache(&xml)[1].text.contains("write/SKILL.md")
             || plan_prompt_cache(&xml)[1]
@@ -5830,13 +5844,13 @@ fn resident_skills_survive_compression_without_changing_system_or_replaying_file
                 .contains("write\\\\SKILL.md")
     );
     core.change_prompt_cwd(root.display().to_string()).unwrap();
-    assert!(!core.render_prompt().contains("resident_skills"));
+    assert!(!core.render_prompt().contains("\nRESIDENT DELTA: skills"));
     core.change_prompt_cwd(project.display().to_string())
         .unwrap();
-    assert!(core.render_prompt().contains("resident_skills"));
+    assert!(core.render_prompt().contains("\nRESIDENT DELTA: skills"));
     library.toggle(&project, &entry.id, false).unwrap();
     let _ = core.begin_turn("next", None);
-    assert!(!core.render_prompt().contains("resident_skills"));
+    assert!(!core.render_prompt().contains("\nRESIDENT DELTA: skills"));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -5942,7 +5956,10 @@ fn old_snapshot_strips_only_structured_work_anchors_across_slices() {
     assert_eq!(prompt.matches("quoted-example").count(), 2);
     assert!(!prompt.contains("resident_work"));
     let upload = format!("Files explicitly uploaded by the user for this session:\n{quoted}");
-    assert_eq!(core.filter_supplement_context(&upload), upload);
+    assert_eq!(
+        core.filter_supplement_context(&upload),
+        (upload, String::new())
+    );
     assert!(core.residents.work_instructions.is_none());
 }
 

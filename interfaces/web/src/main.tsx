@@ -20,7 +20,7 @@ import type { CatalogModel } from "./model_endpoints";
 import { applyBetaDebugDefault, setBetaPreference, useBetaPreference } from "./beta_preferences";
 import { FileEditsDuringWorkSetting, StreamUiModeSetting, ToolPreviewDuringWorkSetting, useStreamArchive, useStreamUiMode, useToolPreviewDuringWork, ToolResultStatusSetting, useToolResultStatus } from "./stream_ui_mode";
 import { StreamWorkProvider } from "./stream_work_context";
-import { SelfUpgradeSetting } from "./self_upgrade";
+import { SelfUpgradeSetting, UpgradeContext, hasConfirmedUpdate, useUpgradeStatus } from "./self_upgrade";
 import { StreamText } from "./stream_reveal";
 import { FlippingTime } from "./flipping_time";
 import { UserText } from "./user_text";
@@ -4490,11 +4490,13 @@ function TimemApp() {
     runtimeEverConnected,
     reconnectAttempt,
   );
+  const upgrade = useUpgradeStatus(runtimeReady, showAppearance && settingsSection === "about", queryToken());
+  const showUpdate = !pendingMemSwitch && hasConfirmedUpdate(upgrade.status);
   const settingsTitle = !runtimeReady
     ? t("nav.settingsLocked")
     : pendingMemSwitch
       ? t("nav.settingsMemSwitch")
-      : t("nav.settingsOpen");
+      : showUpdate ? t("system.upgradeHint") : t("nav.settingsOpen");
   const modelEndpointsUnavailable =
     !!server && server.model_endpoints.length === 0;
   const activeEndpointId = activeSession?.runtime_profile?.active_model_endpoint_id
@@ -5841,7 +5843,7 @@ function TimemApp() {
               ref={settingsButtonRef}
               className={`sidebar-settings-button ${showAppearance ? "active" : ""}`}
               title={settingsTitle}
-              aria-label={settingsTitle}
+              aria-label={showUpdate ? `${t("nav.settings")}: ${settingsTitle}` : settingsTitle}
               aria-expanded={showAppearance}
               aria-controls="settings-center"
               disabled={!runtimeReady || pendingMemSwitch}
@@ -5851,7 +5853,10 @@ function TimemApp() {
                 setShowAppearance(true);
               }}
             >
-              <Settings size={17} aria-hidden="true" />
+              <span className="settings-gear" aria-hidden="true">
+                <Settings size={17} />
+                {showUpdate && <span className="settings-update-dot" />}
+              </span>
               {!leftSidebarCollapsed && <span>{t("nav.settings")}</span>}
             </button>
           </div>
@@ -6298,6 +6303,7 @@ function TimemApp() {
             />
           )}
           {showAppearance && (
+            <UpgradeContext.Provider value={upgrade}>
             <SettingsCenter
               defaultSkillsSupported={server?.supports_default_skills === true}
               mcpServers={server?.mcp_servers ?? []}
@@ -6411,6 +6417,7 @@ function TimemApp() {
               onSaveFavoriteCapacity={saveMemFavoriteCapacity}
               onSwitchMemory={switchMemWorkspace}
             />
+            </UpgradeContext.Provider>
           )}
           {showMcp && (
             <McpPanel

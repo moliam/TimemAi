@@ -100,11 +100,27 @@ pub fn run_web(args: Vec<String>) {
         server::print_version();
         exit_with_process_cleanup(0);
     }
+    // Consume inherited credentials before any threads or subprocesses exist.
+    let restarted = std::env::var_os("TIMEM_WEB_RESTARTED").is_some();
+    let inherited = std::env::var("TIMEM_WEB_RESTART_TOKEN").ok();
+    std::env::remove_var("TIMEM_WEB_RESTART_TOKEN");
+    std::env::remove_var("TIMEM_WEB_RESTARTED");
+    let ready = std::env::var_os("TIMEM_UPGRADE_READY_FILE");
+    std::env::remove_var("TIMEM_UPGRADE_READY_FILE");
+    let restart = match server::prepare_restart(&args, restarted, inherited, ready.as_deref()) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[timem_upgrade_restart] {error}");
+            std::process::exit(2);
+        }
+    };
     // A login session cgroup is shared with unrelated processes, which makes
     // memory controllers structurally unusable. Relaunch into a private user
     // scope before any process-wide state is touched; a failed relaunch falls
     // back to the current scope with a visible warning.
-    scope_isolation::relaunch_if_needed(&args);
+    if !restarted {
+        scope_isolation::relaunch_if_needed(&args);
+    }
     // Best-effort orphan safety net. Exact ownership still requires a writable,
     // delegated resource-control subtree (cgroup v2 on Linux); unsupported
     // environments use process groups.
@@ -153,7 +169,6 @@ pub fn run_web(args: Vec<String>) {
             }
         }
     };
-    let _workspace_lock = workspace_lock;
     let diagnostics = lifecycle_diagnostics::LifecycleDiagnostics::install_for(&memory_root, &args)
         .unwrap_or_else(|error| {
             eprintln!("[timem_web_diagnostics_unavailable] {error}");
@@ -184,8 +199,28 @@ pub fn run_web(args: Vec<String>) {
         }
     };
 
-    match runtime.block_on(server::run(&args, &diagnostics)) {
-        Ok(reason) => diagnostics.finish(reason.label(), true, None),
+    match runtime.block_on(server::run(&args, &diagnostics, restart)) {
+        Ok((reason, successor)) => {
+            diagnostics.finish(reason.label(), true, None);
+            if let Some(mut child) = successor {
+                // Drop every task holding an AppState/instance lease before the
+                // outer workspace lock. Slow teardown cannot consume the child's
+                // short workspace acquisition budget.
+                drop(runtime);
+                drop(workspace_lock);
+                use std::io::Write;
+                if child
+                    .stdin
+                    .take()
+                    .is_none_or(|mut pipe| pipe.write_all(&[1]).is_err())
+                {
+                    eprintln!(
+                        "[timem_upgrade_restart] handoff failed after shutdown; restart manually"
+                    );
+                    exit_with_process_cleanup(2);
+                }
+            }
+        }
         Err(error) => {
             diagnostics.finish("startup_or_runtime_error", false, Some(&error));
             eprintln!("{}", web_failure_banner(&error));

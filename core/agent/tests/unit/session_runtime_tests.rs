@@ -10340,13 +10340,13 @@ fn static_runtime_context_is_one_anchor_per_visible_context() {
     );
     assert_eq!(
         second.matches(STATIC_WORKER_ROLE_MARKER).count(),
-        1,
-        "the full worker-role instruction must appear once: {second}"
+        2,
+        "each submission owns its full role: {second}"
     );
     assert_eq!(
         second.matches("(also used in the above)").count(),
-        1,
-        "the worker role must be referenced once for the new turn: {second}"
+        0,
+        "roles cannot depend on earlier history: {second}"
     );
     assert_eq!(
         second.matches(DYNAMIC_UPLOAD_MARKER).count(),
@@ -10474,12 +10474,12 @@ fn static_runtime_context_survives_restore_without_duplicates() {
     );
     assert_eq!(
         prompt.matches(STATIC_WORKER_ROLE_MARKER).count(),
-        1,
+        2,
         "{prompt}"
     );
     assert_eq!(
         prompt.matches("(also used in the above)").count(),
-        1,
+        0,
         "{prompt}"
     );
     // Restored context still carries the first turn's per-turn notes; the
@@ -10735,8 +10735,8 @@ fn partial_supplement_context_keeps_turn_start_anchors_across_compaction() {
     );
     assert_eq!(
         prompt.matches(STATIC_WORKER_ROLE_MARKER).count(),
-        1,
-        "the turn-start worker role must be re-injected after compaction: {prompt}"
+        0,
+        "the discarded submission owns its role: {prompt}"
     );
     assert_eq!(
         prompt.matches(STATIC_WORK_FILE_MARKER).count(),
@@ -10746,8 +10746,7 @@ fn partial_supplement_context_keeps_turn_start_anchors_across_compaction() {
     // The supplement's own text is ordinary history: a compaction that does
     // not keep it may discard it, which is unrelated to the anchors.
 
-    // A supplement that names a role adds it for the rest of the turn without
-    // erasing the turn-start role.
+    // A supplement owns its role until that supplement is discarded.
     let step = core.append_user_supplements_with_context_and_audit(
         [crate::UserSupplement::new(
             "spawn a reviewer",
@@ -10768,12 +10767,12 @@ fn partial_supplement_context_keeps_turn_start_anchors_across_compaction() {
     };
     assert_eq!(
         prompt.matches(STATIC_WORKER_ROLE_MARKER).count(),
-        1,
+        0,
         "{prompt}"
     );
     assert_eq!(
         prompt.matches("unique_second_role_marker_7c1d").count(),
-        1,
+        0,
         "{prompt}"
     );
     assert_eq!(

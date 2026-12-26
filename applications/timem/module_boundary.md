@@ -385,3 +385,18 @@ The Host retains a rolling 2,000-event window per live Web turn, including
 transient output. Published diagram evidence shares that budget. Trimming
 follows summary folding and never replaces history persistence or changes
 Core state. Detached terminal snapshots retain the smaller 40-event window.
+
+### Web Host self-upgrade
+
+`server/self_upgrade.rs` owns one process-local operation. Before binding, the Host
+claims Checking and schedules a read-only release lookup. Explicit check/apply
+requests reuse the same gate (202 claimed, 409 busy). Only authenticated apply
+can install; it verifies the archive digest and staged executable, then starts
+the replacement with the original launch flags and bound port. The child
+consumes restart credentials before starting threads, validates public access,
+and reports its PID and version before opening MEM. A failed launch or handshake
+restores the backup and leaves the old listener active; rollback errors are explicit.
+`pending_restart` is transient: the Host signals `restart_notify` without a second
+click. After graceful shutdown, `lib.rs` drops the runtime and workspace lock
+before releasing the waiting child. A later bind or MEM failure is not covered
+by automatic rollback. The old `/restart` route remains gated on pending restart.

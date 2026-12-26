@@ -122,9 +122,20 @@ fn static_prompt_uses_full_shared_v1_resource() {
     assert!(!STATIC_PROMPT.contains("foreground|background"));
     assert!(!STATIC_PROMPT.contains("\"durable_ctx_score\""));
     assert!(!STATIC_PROMPT.contains("Every model response must score"));
-    assert!(STATIC_PROMPT.contains("## Prompt context"));
-    assert!(STATIC_PROMPT.contains("Each dynamic delta has a `delta_id`"));
-    assert!(STATIC_PROMPT.contains("context maintenance"));
+    let (_, context) = STATIC_PROMPT.split_once("## Prompt context").unwrap();
+    let context = context.split("Example:").next().unwrap();
+    let ids = context
+        .lines()
+        .find(|line| line.contains("`delta_id`"))
+        .unwrap();
+    assert!(ids.contains("History") && ids.contains("temporary"));
+    let maintenance = context
+        .lines()
+        .find(|line| line.contains("`keep`"))
+        .unwrap();
+    assert!(maintenance.contains("Only history") && maintenance.contains("`pd_*`"));
+    assert!(maintenance.contains("`offload`") && !maintenance.contains("RESIDENT DELTA:"));
+    assert!(context.contains("`RESIDENT DELTA: <name>`") && context.contains("`temp_*`"));
     assert!(!STATIC_PROMPT.contains("\"json_protocol\""));
     assert!(!STATIC_PROMPT.contains("\"evidence_guard\""));
     assert!(!STATIC_PROMPT.contains("\"action_result_guard\""));

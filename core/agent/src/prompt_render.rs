@@ -336,7 +336,7 @@ pub(crate) fn render_static_prompt_for_mode_with_preferences(
     };
     let diagram_guidance = match interface_preferences.assistant_response_format {
         AssistantResponseFormat::Markdown => {
-            "\n- Use a `mermaid` fence directly for simple diagrams, or use a relevant skill if one is listed in `resident_skills` for complex expression. Use diagrams when needed to make information better understood."
+            "\n- Use a `mermaid` fence directly for simple diagrams, or use a relevant skill if one is listed in `RESIDENT DELTA: skills` for complex expression. Use diagrams when needed to make information better understood."
         }
         _ => "",
     };
@@ -474,7 +474,6 @@ pub(crate) struct ResidentDeltas {
 /// Runtime-owned restatements, independent of the checkpoint's wire format.
 #[derive(Debug, Default)]
 pub(crate) struct CheckpointResidents {
-    pub roles: Vec<String>,
     pub tool_repo: Option<String>,
     pub scopes: Option<String>,
     pub restart: Option<String>,
@@ -483,9 +482,6 @@ pub(crate) struct CheckpointResidents {
 
 impl CheckpointResidents {
     fn append(&self, out: &mut String, boundaries: &PromptBoundarySpec) {
-        if !self.roles.is_empty() {
-            append_runtime_delta(out, boundaries, "resident_roles", &self.roles.join("\n\n"));
-        }
         for (id, text) in [
             ("resident_tool_repo", self.tool_repo.as_deref()),
             ("resident_scopes", self.scopes.as_deref()),
@@ -505,7 +501,7 @@ pub(crate) const RESIDENT_PREFIX: &str = "resident_";
 /// them. Mirrors the append order of `ResidentDeltas::append` followed by
 /// `CheckpointResidents::append`, so a slot is measured exactly where the
 /// prompt carries it.
-pub(crate) const RESIDENT_SLOTS: [&str; 12] = [
+pub(crate) const RESIDENT_SLOTS: [&str; 11] = [
     "resident_user_prompt",
     "resident_team_prompt",
     "resident_runtime_guidance",
@@ -513,7 +509,6 @@ pub(crate) const RESIDENT_SLOTS: [&str; 12] = [
     "resident_skills",
     "resident_work_file",
     "resident_team",
-    "resident_roles",
     "resident_tool_repo",
     "resident_scopes",
     "resident_restart",
@@ -639,11 +634,6 @@ impl PromptComposition {
                 .as_deref()
                 .map(|t| slot("resident_team", t))
                 .unwrap_or_default(),
-            if residents.checkpoint.roles.is_empty() {
-                CharCounts::default()
-            } else {
-                slot("resident_roles", &residents.checkpoint.roles.join("\n\n"))
-            },
             residents
                 .checkpoint
                 .tool_repo
@@ -764,23 +754,31 @@ pub(crate) fn append_runtime_delta(
     out.push_str(&boundaries.render_delta_open(id, 0));
     out.push_str(&boundaries.render_role_open(boundaries.runtime_role));
     out.push('\n');
-    if boundaries.uses_xml_role_elements() {
-        out.push_str(&escape_xml_text(text));
+    // Literal boundary examples in a file must stay inside its slot.
+    let escaped;
+    let body = if boundaries.uses_xml_role_elements() {
+        escaped = escape_xml_text(text);
+        escaped.as_str()
     } else {
-        // A file may contain a literal delta example; keep it inside its slot.
-        for line in text.split_inclusive('\n') {
-            if line.starts_with("[BEGIN DELTA") || line.starts_with("<prompt_delta ") {
-                out.push(' ');
-            }
-            out.push_str(line);
+        text
+    };
+    for line in body.split_inclusive('\n') {
+        if line.starts_with(crate::response_protocol::RESIDENT_HEADER)
+            || line.starts_with("[BEGIN DELTA")
+            || line.starts_with("<prompt_delta ")
+        {
+            out.push(' ');
         }
+        out.push_str(line);
     }
     out.push('\n');
     if let Some(close) = boundaries.render_role_close(boundaries.runtime_role) {
         out.push_str(&close);
         out.push('\n');
     }
-    out.push_str(boundaries.delta_close());
+    if !id.starts_with(RESIDENT_PREFIX) {
+        out.push_str(boundaries.delta_close());
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

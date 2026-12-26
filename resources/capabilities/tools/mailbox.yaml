@@ -10,7 +10,7 @@ description: |
 
   Send with `msg` and choose `action`:
   - `send` (default): one `to` ID; always wakes the recipient.
-  - `send_team`: all teammates in `resident_team`; omit `to`.
+  - `send_team`: all teammates in `RESIDENT DELTA: team members`; omit `to`.
   - `send_multi`: a nonempty `to` array of IDs.
   - `reply`: use `mail_id` to reach the original sender and other recipients, excluding yourself.
 

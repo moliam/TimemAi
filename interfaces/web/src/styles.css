@@ -4182,6 +4182,9 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 
 /* The session sidebar exposes one Settings entry; MEM details live inside Settings. */
 .sidebar-footer { padding-inline: 4px; }
+.settings-gear { position: relative; display: inline-flex; flex: none; }
+.settings-update-dot { position: absolute; top: -2px; right: -3px; width: 7px; height: 7px; border-radius: 50%; background: #ffad55; box-shadow: 0 0 0 1.5px #19201e; }
+:root[data-theme="light"] .settings-update-dot { background: #c14d08; box-shadow: 0 0 0 1.5px #fff; }
 .sidebar-settings-button { width: 100%; min-width: 0; min-height: 38px; display: flex; align-items: center; justify-content: flex-start; gap: 9px; border: 0; border-radius: 9px; padding: 8px 10px; background: transparent; color: #87958f; font-size: 11px; font-weight: 650; text-align: left; transition: background-color .15s, color .15s; }
 .sidebar-settings-button:hover:not(:disabled) { background: #ffffff09; color: #d7e4df; }
 .sidebar-settings-button:focus-visible { outline: 2px solid #68b8a74a; outline-offset: 1px; }

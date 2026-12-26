@@ -4,14 +4,15 @@
 //! credentials, and user configuration are never touched.
 //!
 //! Flow: check -> apply (download -> verify -> stage -> validate -> replace)
-//! -> pending_restart. The restart spawns the replaced executable and
-//! gracefully stops the old process (see the restart wiring in `server::run`).
+//! -> prelaunch -> pending_restart. The verified child waits on a private
+//! pipe until the previous Host finishes graceful shutdown.
 
 use serde::Serialize;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 const DEFAULT_REPOSITORY: &str = "moliam/TimemAi";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -83,12 +84,14 @@ pub(crate) struct UpgradeRuntime {
 #[derive(Debug)]
 struct UpgradeShared {
     phase: UpgradePhase,
+    successor: Option<std::process::Child>,
 }
 
 impl Default for UpgradeShared {
     fn default() -> Self {
         Self {
             phase: UpgradePhase::Idle,
+            successor: None,
         }
     }
 }
@@ -99,6 +102,7 @@ pub(crate) fn new_upgrade_runtime(executable_path: Option<PathBuf>) -> SharedUpg
     Arc::new(UpgradeRuntime {
         shared: Mutex::new(UpgradeShared {
             phase: UpgradePhase::Idle,
+            successor: None,
         }),
         executable_path,
     })
@@ -246,20 +250,50 @@ pub(crate) async fn resolve_latest_tag(base_url: &str) -> Result<String, String>
         .get(latest_redirect_url(base_url))
         .send()
         .await
-        .map_err(|error| format!("latest_release_request_failed:{error}"))?;
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| format!("latest_release_request_failed:{}", error.without_url()))?;
     let final_url = response.url().as_str().trim_end_matches('/');
     let tag = final_url.rsplit('/').next().unwrap_or("");
     if tag.starts_with('v') && parse_release_version(tag).is_some() {
         Ok(tag.to_string())
     } else {
-        Err(format!("latest_release_tag_unresolved:{final_url}"))
+        Err("latest_release_tag_unresolved".into())
     }
 }
 
-pub(crate) async fn run_check(runtime: &UpgradeRuntime) {
-    if try_begin(runtime, UpgradePhase::Checking).is_none() {
-        return;
+// A detached task has no caller to observe a panic. Report it through the
+// same state as ordinary failures instead of leaving all later requests busy.
+pub(super) async fn supervise_operation(
+    runtime: &UpgradeRuntime,
+    operation: impl std::future::Future<Output = ()>,
+) {
+    use futures_util::FutureExt;
+    if std::panic::AssertUnwindSafe(operation)
+        .catch_unwind()
+        .await
+        .is_err()
+    {
+        let mut shared = lock_shared(runtime);
+        if shared.phase.is_busy() && shared.successor.is_none() {
+            shared.phase = UpgradePhase::Failed {
+                error: "upgrade_task_panicked".into(),
+            };
+        }
     }
+}
+
+pub(super) fn start_check(shared: &SharedUpgradeRuntime) -> bool {
+    if try_begin(shared, UpgradePhase::Checking).is_none() {
+        return false;
+    }
+    let runtime = shared.clone();
+    tokio::spawn(async move {
+        supervise_operation(&runtime, run_check(&runtime)).await;
+    });
+    true
+}
+
+async fn run_check(runtime: &UpgradeRuntime) {
     let current = current_workspace_version().to_string();
     match resolve_latest_tag(&upgrade_base_url()).await {
         Ok(tag) if remote_is_newer(&tag, &current) => set_phase(
@@ -279,21 +313,48 @@ pub(crate) async fn run_check(runtime: &UpgradeRuntime) {
     }
 }
 
-pub(crate) async fn run_apply(shared: &SharedUpgradeRuntime) {
-    let current = current_workspace_version().to_string();
+pub(super) fn start_apply(state: &super::AppState) -> bool {
     let initial = UpgradePhase::Downloading {
         remote_version: String::new(),
         percent: 0,
     };
-    if try_begin(shared, initial).is_none() {
-        return;
+    if try_begin(&state.upgrade, initial).is_none() {
+        return false;
     }
-    if let Err(error) = apply_flow(shared, &current).await {
-        set_phase(shared, UpgradePhase::Failed { error });
+    let state = state.clone();
+    tokio::spawn(async move {
+        supervise_operation(&state.upgrade, run_apply(&state)).await;
+    });
+    true
+}
+
+async fn run_apply(state: &super::AppState) {
+    let shared = &state.upgrade;
+    match apply_flow(state).await {
+        Ok((tag, child)) => {
+            let mut guard = lock_shared(shared);
+            guard.successor = Some(child);
+            guard.phase = UpgradePhase::PendingRestart {
+                current_version: current_workspace_version().into(),
+                pending_version: tag,
+            };
+            drop(guard);
+            state.restart_notify.notify_one();
+        }
+        Err(error) => set_phase(shared, UpgradePhase::Failed { error }),
     }
 }
 
-async fn apply_flow(shared: &SharedUpgradeRuntime, current_version: &str) -> Result<(), String> {
+pub(super) fn take_successor(runtime: &UpgradeRuntime) -> Result<std::process::Child, String> {
+    lock_shared(runtime)
+        .successor
+        .take()
+        .ok_or_else(|| "upgrade_successor_missing".to_string())
+}
+
+async fn apply_flow(state: &super::AppState) -> Result<(String, std::process::Child), String> {
+    let shared = &state.upgrade;
+    let current_version = current_workspace_version();
     let Some(executable) = shared.executable_path.clone() else {
         return Err("executable_path_unavailable".to_string());
     };
@@ -314,34 +375,35 @@ async fn apply_flow(shared: &SharedUpgradeRuntime, current_version: &str) -> Res
     );
     let (archive_name, sidecar_name) = asset_names(&tag);
     let stage_dir = stage_directory(&executable);
-    std::fs::create_dir_all(&stage_dir)
+    tokio::fs::create_dir(&stage_dir)
+        .await
         .map_err(|error| format!("stage_dir_create_failed:{error}"))?;
     let result = staged_apply(
-        shared,
+        state,
         &base,
         &tag,
         &stage_dir,
         &archive_name,
         &sidecar_name,
         &executable,
-        current_version,
     )
     .await;
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    result
+    if let Err(error) = tokio::fs::remove_dir_all(&stage_dir).await {
+        eprintln!("[timem_upgrade] stage_cleanup_failed:{error}");
+    }
+    result.map(|child| (tag, child))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn staged_apply(
-    shared: &SharedUpgradeRuntime,
+    state: &super::AppState,
     base: &str,
     tag: &str,
     stage_dir: &Path,
     archive_name: &str,
     sidecar_name: &str,
     executable: &Path,
-    current_version: &str,
-) -> Result<(), String> {
+) -> Result<std::process::Child, String> {
+    let shared = &state.upgrade;
     let sidecar_url = asset_download_url(base, tag, sidecar_name);
     let sidecar_text = download_text(&sidecar_url, MAX_SIDECAR_BYTES).await?;
     let expected = parse_sha256_sidecar(&sidecar_text)
@@ -366,35 +428,44 @@ async fn staged_apply(
             remote_version: tag.to_string(),
         },
     );
-    let actual = sha256_file(&archive_path)?;
-    if actual != expected {
-        return Err(format!(
-            "checksum_mismatch:expected={expected}:actual={actual}"
-        ));
+    let runtime = shared.clone();
+    let tag = tag.to_owned();
+    let stage_dir = stage_dir.to_owned();
+    let executable = executable.to_owned();
+    let mut args = state.restart_args.as_ref().clone();
+    let port = state.listen_port.load(std::sync::atomic::Ordering::SeqCst);
+    if port == 0 {
+        return Err("upgrade_listener_unavailable".into());
     }
-    set_phase(
-        shared,
-        UpgradePhase::Staging {
-            remote_version: tag.to_string(),
-        },
-    );
-    let staged = extract_staged_binary(&archive_path, stage_dir)?;
-    verify_staged_binary(&staged)?;
-    set_phase(
-        shared,
-        UpgradePhase::Applying {
-            remote_version: tag.to_string(),
-        },
-    );
-    replace_executable(&staged, executable)?;
-    set_phase(
-        shared,
-        UpgradePhase::PendingRestart {
-            current_version: current_version.to_string(),
-            pending_version: tag.to_string(),
-        },
-    );
-    Ok(())
+    if super::WebLaunchOptions::parse(&args)?.port.is_none() {
+        args.extend(["--port".to_string(), port.to_string()]);
+    }
+    let token = state.restart_public_token.clone();
+    tokio::task::spawn_blocking(move || {
+        let actual = sha256_file(&archive_path)?;
+        if actual != expected {
+            return Err(format!(
+                "checksum_mismatch:expected={expected}:actual={actual}"
+            ));
+        }
+        set_phase(
+            &runtime,
+            UpgradePhase::Staging {
+                remote_version: tag.clone(),
+            },
+        );
+        let staged = extract_staged_binary(&archive_path, &stage_dir)?;
+        verify_staged_binary(&staged)?;
+        set_phase(
+            &runtime,
+            UpgradePhase::Applying {
+                remote_version: tag.clone(),
+            },
+        );
+        install_and_launch(&staged, &executable, &args, token.as_deref(), &tag)
+    })
+    .await
+    .map_err(|_| "upgrade_worker_failed")?
 }
 
 pub(crate) fn stage_directory(executable: &Path) -> PathBuf {
@@ -458,29 +529,26 @@ pub(crate) async fn download_to_file(
         .get(url)
         .send()
         .await
-        .map_err(|error| format!("download_request_failed:{error}"))?
+        .map_err(|error| format!("download_request_failed:{}", error.without_url()))?
         .error_for_status()
-        .map_err(|error| format!("download_http_status:{error}"))?;
+        .map_err(|error| format!("download_http_status:{}", error.without_url()))?;
     let total = response.content_length();
     if let Some(total) = total {
         if total > MAX_ARCHIVE_BYTES {
             return Err(format!("archive_too_large:{total}>{}", MAX_ARCHIVE_BYTES));
         }
     }
-    let parent = destination
-        .parent()
-        .ok_or_else(|| "download_destination_missing_parent".to_string())?;
-    std::fs::create_dir_all(parent).map_err(|error| format!("stage_dir_create_failed:{error}"))?;
-    let file = std::fs::File::create(destination)
+    let file = tokio::fs::File::create_new(destination)
+        .await
         .map_err(|error| format!("download_file_create_failed:{error}"))?;
-    let mut writer = std::io::BufWriter::new(file);
+    let mut writer = tokio::io::BufWriter::new(file);
     let mut downloaded: u64 = 0;
     let mut last_percent = 0_u64;
     let mut response = response;
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| format!("download_read_failed:{error}"))?
+        .map_err(|error| format!("download_read_failed:{}", error.without_url()))?
     {
         downloaded += chunk.len() as u64;
         if downloaded > MAX_ARCHIVE_BYTES {
@@ -491,6 +559,7 @@ pub(crate) async fn download_to_file(
         }
         writer
             .write_all(&chunk)
+            .await
             .map_err(|error| format!("download_write_failed:{error}"))?;
         if let Some(total) = total.filter(|total| *total > 0) {
             let percent = (downloaded * 100 / total).min(100);
@@ -502,10 +571,12 @@ pub(crate) async fn download_to_file(
     }
     writer
         .flush()
+        .await
         .map_err(|error| format!("download_flush_failed:{error}"))?;
     writer
         .get_ref()
         .sync_all()
+        .await
         .map_err(|error| format!("download_sync_failed:{error}"))?;
     if downloaded == 0 {
         return Err("download_empty_body".to_string());
@@ -519,17 +590,22 @@ pub(crate) async fn download_text(url: &str, max_bytes: u64) -> Result<String, S
         .get(url)
         .send()
         .await
-        .map_err(|error| format!("request_failed:{error}"))?
+        .map_err(|error| format!("request_failed:{}", error.without_url()))?
         .error_for_status()
-        .map_err(|error| format!("http_status:{error}"))?;
-    let bytes = response
-        .bytes()
+        .map_err(|error| format!("http_status:{}", error.without_url()))?;
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| format!("read_failed:{error}"))?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!("response_too_large:{}>{max_bytes}", bytes.len()));
+        .map_err(|error| format!("read_failed:{}", error.without_url()))?
+    {
+        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(format!("response_too_large:limit={max_bytes}"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    String::from_utf8(bytes.to_vec()).map_err(|_| "response_not_utf8".to_string())
+    String::from_utf8(bytes).map_err(|_| "response_not_utf8".to_string())
 }
 
 /// Extracts only the expected binary member from the release tar.gz into
@@ -599,32 +675,133 @@ pub(crate) fn extract_staged_binary(
 /// truncated or wrong-platform archive is never swapped in. The child is
 /// bounded by a timeout so a hostile staged binary cannot hang the server.
 pub(crate) fn verify_staged_binary(staged: &Path) -> Result<(), String> {
-    let staged = staged.to_path_buf();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let output = std::process::Command::new(&staged)
-            .arg("--help")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let _ = sender.send(match output {
-            Ok(output) if output.status.success() => Ok(()),
-            Ok(output) => Err(format!(
-                "staged_binary_verify_failed:exit_code:{}",
-                output
-                    .status
-                    .code()
-                    .map(|code| code.to_string())
-                    .unwrap_or_else(|| "signal".to_string())
-            )),
-            Err(error) => Err(format!("staged_binary_spawn_failed:{error}")),
-        });
-    });
-    match receiver.recv_timeout(STAGED_VERIFY_TIMEOUT) {
-        Ok(result) => result,
-        Err(_) => Err("staged_binary_verify_timeout".to_string()),
+    let mut child = std::process::Command::new(staged)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("staged_binary_spawn_failed:{error}"))?;
+    let deadline = std::time::Instant::now() + STAGED_VERIFY_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("staged_binary_verify_failed:{status}")),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            result => {
+                stop_child(&mut child)?;
+                return Err(if result.is_err() {
+                    "staged_binary_wait_failed"
+                } else {
+                    "staged_binary_verify_timeout"
+                }
+                .into());
+            }
+        }
     }
+}
+
+fn stop_child(child: &mut std::process::Child) -> Result<(), String> {
+    drop(child.stdin.take());
+    if child
+        .try_wait()
+        .map_err(|_| "successor_wait_failed")?
+        .is_none()
+    {
+        child.kill().map_err(|_| "successor_stop_failed")?;
+        child.wait().map_err(|_| "successor_wait_failed")?;
+    }
+    Ok(())
+}
+
+fn install_and_launch(
+    staged: &Path,
+    executable: &Path,
+    args: &[String],
+    token: Option<&str>,
+    tag: &str,
+) -> Result<std::process::Child, String> {
+    let ready = staged.with_file_name("successor.ready");
+    let backup = replace_executable(staged, executable)?;
+    match launch_successor(executable, args, token, tag, &ready) {
+        Ok(child) => Ok(child),
+        Err(error) => {
+            std::fs::rename(&backup, executable)
+                .map_err(|rollback| format!("{error}:rollback_failed:{rollback}"))?;
+            Err(error)
+        }
+    }
+}
+
+fn launch_successor(
+    executable: &Path,
+    args: &[String],
+    token: Option<&str>,
+    tag: &str,
+    ready: &Path,
+) -> Result<std::process::Child, String> {
+    use std::process::{Command, Stdio};
+    let log = executable.with_file_name(".timem-restart.log");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let stderr = options.open(log).map_err(|_| "successor_log_open_failed")?;
+    let mut command = Command::new(executable);
+    command
+        .args(args)
+        .env("TIMEM_WEB_RESTARTED", "1")
+        .env("TIMEM_UPGRADE_READY_FILE", ready)
+        .env_remove("TIMEM_WEB_RESTART_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(stderr);
+    if let Some(token) = token {
+        command.env("TIMEM_WEB_RESTART_TOKEN", token);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("successor_launch_failed:{error}"))?;
+    let deadline = std::time::Instant::now() + STAGED_VERIFY_TIMEOUT;
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Err(format!("successor_start_failed:{status}")),
+            Err(_) => break "successor_wait_failed",
+            Ok(None) => (),
+        }
+        if std::time::Instant::now() >= deadline {
+            break "successor_handshake_timeout";
+        }
+        match std::fs::File::open(ready) {
+            Ok(file) => {
+                let mut message = String::new();
+                if file.take(128).read_to_string(&mut message).is_err() {
+                    break "successor_handshake_invalid";
+                }
+                if message.ends_with('\n') {
+                    let Some((pid, version)) = message.trim_end().split_once(' ') else {
+                        break "successor_handshake_invalid";
+                    };
+                    if pid.parse::<u32>().ok() != Some(child.id())
+                        || parse_release_version(version) != parse_release_version(tag)
+                    {
+                        break "successor_handshake_mismatch";
+                    }
+                    return Ok(child);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => break "successor_handshake_failed",
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    stop_child(&mut child)?;
+    Err(error.into())
 }
 
 fn timestamp_label() -> String {
@@ -647,7 +824,7 @@ fn backup_path(executable: &Path, kind: &str) -> PathBuf {
 /// Windows: the running `.exe` cannot be replaced but can be renamed; the
 /// old file is renamed to `<name>.old.<timestamp>` first and restored if
 /// moving the staged file in fails.
-pub(crate) fn replace_executable(staged: &Path, executable: &Path) -> Result<(), String> {
+pub(crate) fn replace_executable(staged: &Path, executable: &Path) -> Result<PathBuf, String> {
     let backup = backup_path(executable, "bak");
     std::fs::copy(executable, &backup).map_err(|error| format!("backup_failed:{error}"))?;
     #[cfg(unix)]
@@ -659,7 +836,9 @@ pub(crate) fn replace_executable(staged: &Path, executable: &Path) -> Result<(),
             Ok(()) => match std::fs::rename(staged, executable) {
                 Ok(()) => Ok(()),
                 Err(error) => {
-                    let _ = std::fs::rename(&old, executable);
+                    std::fs::rename(&old, executable).map_err(|rollback| {
+                        format!("replace_failed:{error}:rollback_failed:{rollback}")
+                    })?;
                     Err(error)
                 }
             },
@@ -667,7 +846,7 @@ pub(crate) fn replace_executable(staged: &Path, executable: &Path) -> Result<(),
         }
     };
     match move_result {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(backup),
         Err(error) => {
             let _ = std::fs::remove_file(&backup);
             Err(format!("replace_failed:{error}"))
@@ -946,6 +1125,81 @@ mod tests {
             .unwrap_err()
             .starts_with("staged_binary_verify_failed"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upgrade_bad_download_and_checksum_never_replace_or_restart() {
+        use axum::{http::StatusCode, routing::get, Router};
+        let app = Router::new()
+            .route(
+                "/releases/download/v999.0.0/check",
+                get(|| async { "0".repeat(64) }),
+            )
+            .route(
+                "/releases/download/v999.0.0/large",
+                get(|| async { "x".repeat(4097) }),
+            )
+            .route(
+                "/releases/download/v999.0.0/archive",
+                get(|| async { "invalid" }),
+            )
+            .fallback(|| async { StatusCode::NOT_FOUND });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = crate::server::tests::routing_test_state();
+        state
+            .listen_port
+            .store(18080, std::sync::atomic::Ordering::SeqCst);
+        let dir = temp_dir("download");
+        let exe = dir.join("installed");
+        std::fs::write(&exe, b"original").unwrap();
+        for (name, sidecar, reason) in [
+            ("missing", "check", "download_http_status"),
+            ("archive", "large", "response_too_large"),
+            ("archive", "check", "checksum_mismatch"),
+        ] {
+            let error = staged_apply(&state, &base, "v999.0.0", &dir, name, sidecar, &exe)
+                .await
+                .unwrap_err();
+            assert!(error.starts_with(reason), "{error}");
+            assert_eq!(std::fs::read(&exe).unwrap(), b"original");
+            assert!(take_successor(&state.upgrade).is_err());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), state.restart_notify.notified())
+                .await
+                .is_err()
+        );
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_failed_successor_restores_installed_binary() {
+        for (script, reason) in [
+            (
+                "#!/bin/sh\nif [ \"$1\" = --help ]; then exit 0; fi\nexit 17\n",
+                "successor_start_failed",
+            ),
+            (
+                "#!/bin/sh\necho \"$$ 1.0.0\" > \"$TIMEM_UPGRADE_READY_FILE\"\nread value\n",
+                "successor_handshake_mismatch",
+            ),
+            ("not an executable", "successor_launch_failed"),
+        ] {
+            let dir = temp_dir("rollback");
+            let installed = executable_script(&dir, "timem", "original");
+            let staged = executable_script(&dir, "candidate", script);
+            if reason == "successor_start_failed" {
+                verify_staged_binary(&staged).unwrap();
+            }
+            let error = install_and_launch(&staged, &installed, &[], None, "v2.0.0").unwrap_err();
+            assert!(error.starts_with(reason), "{error}");
+            assert_eq!(std::fs::read(&installed).unwrap(), b"original");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[cfg(unix)]

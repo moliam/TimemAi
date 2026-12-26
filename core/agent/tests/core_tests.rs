@@ -2418,7 +2418,7 @@ fn user_supplement_builds_the_next_delta() {
 }
 
 #[test]
-fn repeated_worker_role_references_the_visible_description_instead_of_repeating_it() {
+fn each_submission_carries_its_own_worker_role() {
     let mut core = test_core(
         "STATIC",
         profile("qwen-plus"),
@@ -2440,8 +2440,20 @@ fn repeated_worker_role_references_the_visible_description_instead_of_repeating_
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
-    assert_eq!(second.matches(full).count(), 1);
-    assert_eq!(second.matches(reference).count(), 1);
+    assert_eq!(second.matches(full).count(), 2);
+    let selected = second.split_once("second task").unwrap().1;
+    let before_role = selected.split_once(full).unwrap().0;
+    assert!(before_role.contains("## RUNTIME"));
+    assert!(!before_role.contains("[BEGIN DELTA"));
+    let CoreStep::NeedModel { prompt, .. } = core.begin_turn("unselected task", None) else {
+        panic!()
+    };
+    assert!(!prompt
+        .split_once("unselected task")
+        .unwrap()
+        .1
+        .contains("worker role"));
+    assert_eq!(second.matches(reference).count(), 0);
     assert!(!second.contains(WORKER_ROLE_CONTEXT_PREFIX));
 }
 
@@ -2491,7 +2503,7 @@ fn shorter_worker_role_description_is_not_mistaken_for_a_repeated_prefix() {
 }
 
 #[test]
-fn worker_role_description_is_reinjected_after_compression() {
+fn worker_role_is_discarded_with_its_submission() {
     let mut core = test_core(
         "STATIC",
         profile("qwen-plus"),
@@ -2519,8 +2531,8 @@ fn worker_role_description_is_reinjected_after_compression() {
         compacted_prompt
             .matches("comply this worker's methodology: Inspect evidence.")
             .count(),
-        1,
-        "compaction must re-anchor the role description: {compacted_prompt}"
+        0,
+        "compaction must not re-anchor the role description: {compacted_prompt}"
     );
 
     let prompt = match core.begin_turn("second task", Some(&role)) {
@@ -2535,14 +2547,14 @@ fn worker_role_description_is_reinjected_after_compression() {
     );
     assert_eq!(
         prompt.matches("(also used in the above)").count(),
-        1,
-        "the next turn must reference the visible description: {prompt}"
+        0,
+        "the next turn must not reference the visible description: {prompt}"
     );
     assert!(!prompt.contains(WORKER_ROLE_CONTEXT_PREFIX));
 }
 
 #[test]
-fn worker_role_name_is_escaped_in_full_and_reference_instructions() {
+fn worker_role_name_is_escaped_in_each_submission() {
     let mut core = test_core(
         "STATIC",
         profile("qwen-plus"),
@@ -2576,7 +2588,7 @@ fn worker_role_name_is_escaped_in_full_and_reference_instructions() {
             .count(),
         2
     );
-    assert_eq!(second.matches("(also used in the above)").count(), 1);
+    assert_eq!(second.matches("(also used in the above)").count(), 0);
     assert!(!second.contains(WORKER_ROLE_CONTEXT_PREFIX));
 }
 
@@ -2602,7 +2614,7 @@ fn worker_role_is_expanded_again_after_dynamic_context_is_cleared() {
 }
 
 #[test]
-fn duplicate_worker_roles_in_one_context_expand_once_then_reference() {
+fn duplicate_worker_roles_in_one_context_expand_only_once() {
     let mut core = test_core(
         "STATIC",
         profile("qwen-plus"),
@@ -2622,7 +2634,7 @@ fn duplicate_worker_roles_in_one_context_expand_once_then_reference() {
             .count(),
         1
     );
-    assert_eq!(prompt.matches("(also used in the above)").count(), 1);
+    assert_eq!(prompt.matches("(also used in the above)").count(), 0);
     assert!(!prompt.contains(WORKER_ROLE_CONTEXT_PREFIX));
 }
 
@@ -2652,14 +2664,14 @@ fn repeated_worker_role_is_found_across_prompt_slice_boundaries() {
     };
     assert_eq!(
         second.matches("Inspect this evidence carefully: ").count(),
-        1
+        2
     );
-    assert_eq!(second.matches("(also used in the above)").count(), 1);
+    assert_eq!(second.matches("(also used in the above)").count(), 0);
     assert!(!second.contains(WORKER_ROLE_CONTEXT_PREFIX));
 }
 
 #[test]
-fn repeated_worker_role_in_supplement_context_uses_a_reference() {
+fn supplement_has_its_own_worker_role() {
     let dir = tmp_dir("worker_role_supplement_reference");
     let audit_file = dir.join("audit/action_audit.json");
     let mut core = test_core("STATIC", profile("qwen-plus"), &dir);
@@ -2683,13 +2695,15 @@ fn repeated_worker_role_in_supplement_context_uses_a_reference() {
         prompt
             .matches("comply this worker's methodology: Inspect evidence.")
             .count(),
-        1
+        2
     );
-    assert_eq!(prompt.matches("(also used in the above)").count(), 1);
+    assert_eq!(prompt.matches("(also used in the above)").count(), 0);
     assert!(!prompt.contains(WORKER_ROLE_CONTEXT_PREFIX));
-    let reference = prompt.find("(also used in the above)").unwrap();
+    let role = prompt.rfind("Inspect evidence.").unwrap();
     let user = prompt.find("also inspect the logs").unwrap();
-    assert!(reference < user);
+    assert!(user < role);
+    assert!(prompt[user..role].contains("## RUNTIME"));
+    assert!(!prompt[user..role].contains("[BEGIN DELTA"));
 }
 
 #[test]
@@ -3473,7 +3487,9 @@ fn prompt_delta_ids_are_simple_global_sequence_and_not_reused_after_compression(
         truncated: false,
     });
     assert!(matches!(step, CoreStep::Final(_)));
-    let prompt = match core.begin_turn("second delta", None) {
+    let role =
+        worker_role_supporting_context("Reviewer", "Keep the evidence with this submission.");
+    let prompt = match core.begin_turn("second delta", Some(&role)) {
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
@@ -3490,12 +3506,18 @@ fn prompt_delta_ids_are_simple_global_sequence_and_not_reused_after_compression(
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
-    assert_eq!(
-        field_values(&prompt, "delta_id"),
-        vec!["pd_2", "pd_3", "resident_runtime"]
-    );
+    assert_eq!(field_values(&prompt, "delta_id"), vec!["pd_2", "pd_3"]);
     assert!(!prompt.contains("delta_id: pd_1"));
-    assert!(prompt.find("drop first delta").unwrap() < prompt.find("resident_runtime").unwrap());
+    assert_eq!(
+        prompt
+            .matches("Keep the evidence with this submission.")
+            .count(),
+        1
+    );
+    assert!(
+        prompt.find("drop first delta").unwrap()
+            < prompt.find("RESIDENT DELTA: runtime state").unwrap()
+    );
     let snapshot = serde_json::to_string(&core.export_dynamic_context()).unwrap();
     assert!(!snapshot.contains("context compressed successfully."));
 }

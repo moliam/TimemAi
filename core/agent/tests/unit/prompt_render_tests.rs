@@ -617,20 +617,26 @@ fn fixed_prompt_guidance_fits_one_page_in_every_mode() {
             "fixed guidance grew to {} bytes",
             prompt.len()
         );
-        for marker in ["unattended", "timer", "mailbox", "sending Agent"] {
-            assert!(
-                prompt.contains(marker),
-                "missing trigger guidance: {marker}"
-            );
-        }
+        // The same routing example must survive every renderer, exactly once.
+        let routing = guide
+            .lines()
+            .find(|line| line.contains("mailbox") && line.contains("timer"))
+            .expect("trigger routing in the source Guide");
+        assert_eq!(prompt.matches(routing).count(), 1);
         assert_eq!(prompt.matches("enabled skill's scope").count(), 1);
         assert!(!prompt.contains("## Capability exploration"));
-        assert!(prompt.contains("Use a `mermaid` fence directly for simple diagrams, or use a relevant skill if one is listed in `resident_skills` for complex expression. Use diagrams when needed to make information better understood."));
+        assert!(prompt.contains("Use a `mermaid` fence directly for simple diagrams, or use a relevant skill if one is listed in `RESIDENT DELTA: skills` for complex expression. Use diagrams when needed to make information better understood."));
         assert!(prompt.contains("`mermaid`"));
-        assert!(prompt.contains("`resident_skills`"));
+        assert!(prompt.contains("`RESIDENT DELTA: skills`"));
         assert!(!prompt.contains("timem_diagram"));
         assert!(!prompt.contains("TIMEM_CLI") && !prompt.contains("timem-artifact"));
-        for marker in ["pd_*", "resident_*", "temp_*", "keep", "offload"] {
+        for marker in [
+            "pd_*",
+            "RESIDENT DELTA: <name>",
+            "temp_*",
+            "keep",
+            "offload",
+        ] {
             assert!(prompt.contains(marker), "missing context rule for {marker}");
         }
     }

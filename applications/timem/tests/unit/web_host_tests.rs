@@ -3367,6 +3367,75 @@ async fn upgrade_endpoints_report_idle_status_and_gate_restart_on_pending() {
     assert_eq!(response.status(), StatusCode::ACCEPTED);
 }
 
+#[test]
+fn upgrade_public_restart_requires_the_original_token_before_ready() {
+    let args = vec!["--public".to_string()];
+    for token in [None, Some("".into()), Some("invalid".into())] {
+        assert!(prepare_restart(&args, true, token, None).is_err());
+    }
+    let token = generate_token().unwrap();
+    let restart = prepare_restart(&args, true, Some(token.clone()), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restart.token, Some(token));
+}
+
+#[tokio::test]
+async fn upgrade_task_panic_does_not_permanently_block_retries() {
+    let runtime = self_upgrade::new_upgrade_runtime(None);
+    self_upgrade::try_begin(&runtime, UpgradePhase::Checking).unwrap();
+    self_upgrade::supervise_operation(&runtime, async { panic!("fixture") }).await;
+    assert!(matches!(
+        self_upgrade::snapshot_phase(&runtime),
+        UpgradePhase::Failed { .. }
+    ));
+    assert!(self_upgrade::try_begin(&runtime, UpgradePhase::Checking).is_some());
+}
+
+#[tokio::test]
+async fn upgrade_claims_before_ack_and_rejects_overlapping_operations() {
+    let state = routing_test_state();
+    // No yield: neither background task can have made a network request.
+    let check = || {
+        upgrade_check(
+            State((state.clone(), TEST_PORT)),
+            Query(AuthQuery { token: None }),
+            HeaderMap::new(),
+            loopback_client(),
+        )
+    };
+    let apply = || {
+        upgrade_apply(
+            State((state.clone(), TEST_PORT)),
+            Query(AuthQuery { token: None }),
+            HeaderMap::new(),
+            loopback_client(),
+        )
+    };
+    assert_eq!(check().await.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        self_upgrade::snapshot_phase(&state.upgrade),
+        UpgradePhase::Checking
+    );
+    assert_eq!(check().await.status(), StatusCode::CONFLICT);
+    assert_eq!(apply().await.status(), StatusCode::CONFLICT);
+    let other = routing_test_state();
+    let trigger = || {
+        upgrade_apply(
+            State((other.clone(), TEST_PORT)),
+            Query(AuthQuery { token: None }),
+            HeaderMap::new(),
+            loopback_client(),
+        )
+    };
+    assert_eq!(trigger().await.status(), StatusCode::ACCEPTED);
+    assert_eq!(trigger().await.status(), StatusCode::CONFLICT);
+    assert!(matches!(
+        self_upgrade::snapshot_phase(&other.upgrade),
+        UpgradePhase::Downloading { .. }
+    ));
+}
+
 #[tokio::test]
 async fn public_mode_upgrade_endpoints_require_the_access_token() {
     let mut state = routing_test_state();
@@ -8468,7 +8537,7 @@ fn resident_team_block_follows_membership_renames_and_leaving() {
     submit_and_drive_direct_resume(&state, &alice, &prompts);
     let prompt = prompts.lock().unwrap().last().unwrap().clone();
     let roster_at = prompt
-        .find("id=\"resident_team\"")
+        .find("\nRESIDENT DELTA: team members\n")
         .expect("resident_team slot");
     let roster = &prompt[roster_at..];
     assert!(
@@ -8529,7 +8598,7 @@ fn resident_team_block_follows_membership_renames_and_leaving() {
     // The tool manifest mentions the slot id in prose; only the slot
     // boundary itself must be gone.
     assert!(
-        !prompt.contains("id=\"resident_team\"") && !prompt.contains("Other members:"),
+        !prompt.contains("\nRESIDENT DELTA: team members\n") && !prompt.contains("Other members:"),
         "leaving removes the slot: {prompt}"
     );
 }

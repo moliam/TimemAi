@@ -87,4 +87,19 @@ case "$LOGICAL_OUTPUT" in
     ;;
 esac
 
+PYTHONPATH=scripts python3 -B - <<'PY'
+from kvc_replay import split_segments
+blocks = split_segments("""RESIDENT DELTA: compatible work file
+## RUNTIME
+instructions
+RESIDENT DELTA: skills
+## RUNTIME
+index
+[BEGIN DELTA delta_id: pd_1]
+## USER
+RESIDENT DELTA: workfile
+quoted""")
+assert [block["delta_id"] for block in blocks] == ["resident_work", "resident_skills", "pd_1"]
+assert "quoted" in blocks[-1]["text"]
+PY
 echo "kvc_replay_test: ok"

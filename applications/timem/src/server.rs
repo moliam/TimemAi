@@ -2822,21 +2822,22 @@ impl WebExitReason {
 pub async fn run(
     args: &[String],
     diagnostics: &LifecycleDiagnostics,
-) -> Result<WebExitReason, String> {
+    restart: Option<UpgradeRestart>,
+) -> Result<(WebExitReason, Option<std::process::Child>), String> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_help();
-        return Ok(WebExitReason::HelpRequested);
+        return Ok((WebExitReason::HelpRequested, None));
     }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         print_version();
-        return Ok(WebExitReason::VersionRequested);
+        return Ok((WebExitReason::VersionRequested, None));
     }
 
     let launch = WebLaunchOptions::parse(args)?;
     // A replacement process spawned by the in-app upgrade must not watch its
     // launcher (the old process exits immediately) and must not reopen a
     // browser tab; it inherits the user's existing browser session.
-    let restarted_by_upgrade = std::env::var_os("TIMEM_WEB_RESTARTED").is_some();
+    let restarted_by_upgrade = restart.is_some();
     agent_core::configure_audit_storage(launch.debug);
     if std::env::var_os("TIMEM_DATA_DIR").is_some() {
         return Err("unsupported_env:TIMEM_DATA_DIR; MEM is the complete workspace".to_string());
@@ -2851,10 +2852,10 @@ pub async fn run(
     let agent_api = Arc::new(agent_api::AgentApi::new(launch.agent_api));
     let preferred_web_port = preferred_web_port(&template.initial_space);
     println!("Starting Timem Web and restoring the selected workspace...");
-    let token = launch
-        .public_access
-        .then(restart_inherited_token)
-        .transpose()?;
+    let token = match restart {
+        Some(restart) => restart.token,
+        None => launch.public_access.then(generate_token).transpose()?,
+    };
     let manager = Arc::new(Mutex::new(CoreSessionWorkerManager::new()));
     let sessions = Arc::new(Mutex::new(BTreeMap::new()));
     let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
@@ -2998,6 +2999,8 @@ pub async fn run(
     choice::spawn_scheduler(state.clone());
     spawn_conversation_rolling_loop(state.clone());
 
+    // Claim Checking before clients can observe an idle startup snapshot.
+    self_upgrade::start_check(&state.upgrade);
     let listener = bind_web_listener(launch.port, launch.public_access, preferred_web_port)
         .await
         .map_err(|error| friendly_bind_error(error, launch.port))?;
@@ -3110,89 +3113,64 @@ pub async fn run(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .unwrap_or(WebExitReason::ServerCompleted);
-    if reason == WebExitReason::RestartRequested {
-        spawn_replacement_process(&state);
-    }
-    Ok(reason)
+    let successor = if reason == WebExitReason::RestartRequested {
+        Some(self_upgrade::take_successor(&state.upgrade)?)
+    } else {
+        None
+    };
+    Ok((reason, successor))
 }
 
-/// Reuses the public access token handed over by an upgrade restart so the
-/// browser URL keeps working after the replacement process binds.
-fn restart_inherited_token() -> Result<String, String> {
-    match std::env::var("TIMEM_WEB_RESTART_TOKEN") {
-        Ok(token) if !token.trim().is_empty() => Ok(token),
-        _ => generate_token(),
-    }
+pub(crate) struct UpgradeRestart {
+    token: Option<String>,
 }
 
-/// Spawns the replaced executable as the successor of this process. Called
-/// only after graceful shutdown released the listener and workspace lease,
-/// so the successor can bind the same port and take over cleanly.
-fn spawn_replacement_process(state: &AppState) {
-    let Some(executable) = state
-        .upgrade
-        .executable_path
-        .clone()
-        .or_else(|| std::env::current_exe().ok())
-    else {
-        eprintln!("[timem_upgrade_restart] replacement executable path unavailable");
-        return;
-    };
-    let mut args: Vec<String> = state.restart_args.as_ref().clone();
-    let has_explicit_port = args
-        .windows(2)
-        .any(|pair| pair.first().map(String::as_str) == Some("--port"));
-    if !has_explicit_port {
-        let port = state.listen_port.load(std::sync::atomic::Ordering::SeqCst);
-        if port != 0 {
-            args.push("--port".to_string());
-            args.push(port.to_string());
-        }
+pub(crate) fn prepare_restart(
+    args: &[String],
+    restarted: bool,
+    token: Option<String>,
+    ready: Option<&std::ffi::OsStr>,
+) -> Result<Option<UpgradeRestart>, String> {
+    if !restarted {
+        return if ready.is_some() {
+            Err("upgrade_handoff_missing_parent".into())
+        } else {
+            Ok(None)
+        };
     }
-    // The old process exits right after spawn; the replacement must not hold
-    // its stdout/stderr pipes or a closed-terminal write could take it down.
-    // Console output is preserved in a restart log next to the executable so
-    // upgrade problems stay diagnosable for users who ran Timem from a
-    // terminal that has since closed.
-    let restart_log = executable
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(".timem-restart.log");
-    let open_restart_log = || {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&restart_log)
-            .map(std::process::Stdio::from)
-            .unwrap_or(std::process::Stdio::null())
-    };
-    let mut command = std::process::Command::new(&executable);
-    command
-        .args(&args)
-        .env("TIMEM_WEB_RESTARTED", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(open_restart_log())
-        .stderr(open_restart_log());
-    if let Some(token) = state.restart_public_token.as_deref() {
-        command.env("TIMEM_WEB_RESTART_TOKEN", token);
+    let launch = WebLaunchOptions::parse(args)?;
+    if launch.public_access
+        && !token.as_ref().is_some_and(|t| {
+            t.len() == ACCESS_TOKEN_BYTES * 2 && t.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    {
+        return Err("upgrade_handoff_invalid_token".into());
     }
-    match command.spawn() {
-        Ok(child) => {
-            println!(
-                "Timem upgrade restart: replacement process started (pid {}).",
-                child.id()
-            );
-            println!(
-                "Timem upgrade restart: replacement output is appended to {}",
-                restart_log.display()
-            );
-        }
-        Err(error) => {
-            eprintln!(
-                "[timem_upgrade_restart] failed to start the replacement process: {error}. Restart Timem manually; the upgraded executable is already in place."
-            );
-        }
+    // Older hosts send only the restart marker and optional public token.
+    if let Some(ready) = ready {
+        await_upgrade_handoff(ready)?;
     }
+    Ok(Some(UpgradeRestart {
+        token: token.filter(|_| launch.public_access),
+    }))
+}
+
+fn await_upgrade_handoff(ready: &std::ffi::OsStr) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let mut file = std::fs::File::create_new(ready).map_err(|_| "upgrade_ready_create_failed")?;
+    writeln!(
+        file,
+        "{} {}",
+        std::process::id(),
+        self_upgrade::current_workspace_version()
+    )
+    .map_err(|_| "upgrade_ready_write_failed")?;
+    drop(file);
+    let mut signal = [0];
+    if std::io::stdin().read_exact(&mut signal).is_err() || signal != [1] {
+        return Err("upgrade_handoff_aborted".into());
+    }
+    Ok(())
 }
 
 fn shutdown_trigger_exit_reason(trigger: crate::os::ShutdownTrigger) -> WebExitReason {
@@ -3885,10 +3863,9 @@ async fn upgrade_check(
     if !authorized_api_request(&state, auth.token.as_deref(), &headers, *connect_info) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let runtime = state.upgrade.clone();
-    tokio::spawn(async move {
-        self_upgrade::run_check(&runtime).await;
-    });
+    if !self_upgrade::start_check(&state.upgrade) {
+        return (StatusCode::CONFLICT, Json(json!({"error":"upgrade_busy"}))).into_response();
+    }
     StatusCode::ACCEPTED.into_response()
 }
 
@@ -3901,10 +3878,9 @@ async fn upgrade_apply(
     if !authorized_api_request(&state, auth.token.as_deref(), &headers, *connect_info) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let runtime = state.upgrade.clone();
-    tokio::spawn(async move {
-        self_upgrade::run_apply(&runtime).await;
-    });
+    if !self_upgrade::start_apply(&state) {
+        return (StatusCode::CONFLICT, Json(json!({"error":"upgrade_busy"}))).into_response();
+    }
     StatusCode::ACCEPTED.into_response()
 }
 
