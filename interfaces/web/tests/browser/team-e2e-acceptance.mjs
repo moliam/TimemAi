@@ -45,6 +45,7 @@ async function main() {
   // native `task_finished` tool in the catalog the turn ends on that call,
   // otherwise an XML root with the exact finish_confirm prefix ends it.
   let nextToolCall = null;
+  let repliedToOwner = false;
   const lastUser = (body) => [...body.messages].reverse().find((m) => m.role === "user")?.content ?? "";
   const model = createServer(async (req, res) => {
     let body = ""; for await (const chunk of req) body += chunk;
@@ -55,6 +56,18 @@ async function main() {
     if (nextToolCall && JSON.stringify(lastUser(parsed)).includes(nextToolCall.probe)) {
       const { name, args } = nextToolCall; nextToolCall = null;
       return sse({ tool_calls: [{ index: 0, id: "call_scripted", type: "function", function: { name, arguments: JSON.stringify(args) } }] }, "tool_call");
+    }
+    // A local final answer is not a reply to a scoped Feishu request.
+    if (!repliedToOwner && parsed.tools?.some((tool) => tool.function?.name === "external_reply")) {
+      const frames = JSON.stringify(parsed.messages.filter((m) => m.role === "user"));
+      const owner = frames.split("EXTERNAL_REQUEST_WHILE_WORKING request_id=").slice(1)
+        .find((frame) => frame.includes("om_managed_owner") && frame.includes("hello from managed feishu"));
+      const request_id = owner?.match(/^req_[0-9a-f]{32}/)?.[0];
+      if (request_id) {
+        repliedToOwner = true;
+        const args = { request_id, reply: "ok", final: true };
+        return sse({ tool_calls: [{ index: 0, id: "call_owner", type: "function", function: { name: "external_reply", arguments: JSON.stringify(args) } }] }, "tool_call");
+      }
     }
     if (parsed.tools?.some((tool) => tool.function?.name === "task_finished")) {
       return sse({ tool_calls: [{ index: 0, id: "call_finish", type: "function", function: { name: "task_finished", arguments: JSON.stringify({ summary: "ok" }) } }] }, "tool_call");
@@ -448,7 +461,11 @@ async function main() {
     assert(await checked("external-access-general", "on"), "General saved setting reads back after page refresh");
     await choose("external-access-general", "off");
     await tab(2);
-    assert(await checked("external-access-feishu", ""), "Feishu initially off");
+    const feishuOff = () => browser.evaluate(`(() => {
+      const inputs = [...document.querySelectorAll('dialog.external-access input[name="external-access-feishu"]')];
+      return inputs.some(input => input.value === "smoke-profile") && inputs.every(input => !input.checked);
+    })()`);
+    assert(await feishuOff(), "Feishu initially off");
     await browser.evaluate(`(() => { const el = document.querySelector('dialog.external-access .external-access-appid input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'cli_smoke'); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await waitFor(() => checked("external-access-feishu", "smoke-profile"), "CLI application ID selects local profile");
     await save();
@@ -461,9 +478,14 @@ async function main() {
     assert(await checked("external-access-general", "off"), "General off read back");
     await tab(2);
     assert(await checked("external-access-feishu", "smoke-profile") && await exists("dialog.external-access .external-access-dot.listening"), "saved Feishu profile and running state read back after refresh");
-    await choose("external-access-feishu", "");
+    await choose("external-access-feishu", "smoke-profile");
     await save();
-    await waitFor(async () => !(await exists("dialog.external-access .external-access-dot.listening")) && await checked("external-access-feishu", ""), "Feishu disabled through panel");
+    await waitFor(async () => !(await exists("dialog.external-access .external-access-dot.listening")) && await feishuOff() && !(await exists("dialog.external-access .external-access-binding")), "Feishu disabled through panel");
+    const ownerReplies = (await readFile(replies, "utf8")).split("\n").filter(Boolean).map(JSON.parse)
+      .filter((r) => r.text === "ok" || r.message_id === "om_managed_owner");
+    assert(repliedToOwner && ownerReplies.length === 1 && ownerReplies[0].message_id === "om_managed_owner"
+      && ownerReplies[0].profile === "smoke-profile" && ownerReplies[0].text === "ok" && ownerReplies[0].key.endsWith(":seq1"),
+      "one scoped reply reaches only the owner message on its original profile");
     console.log("PASS external access in Chrome vs real Host: menu target, no setup Turn, both tabs save and refresh, owner Feishu mock reply, disable");
     console.log("PASS edge cases: one default Session (never on reload), guide Later, rename Escape/Enter, two-step delete, non-empty delete disabled, delete mode, Space/blur, narrow screen, light contrast, 4-member fold both ways, teamless row on its own");
     console.log("unused-marker( guide Later + reload, rename Escape/Enter, two-step delete, non-empty delete disabled, delete mode, Space/blur, narrow screen, light contrast, 4-member fold, block follows activity");

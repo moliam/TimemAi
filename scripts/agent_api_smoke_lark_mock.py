@@ -12,30 +12,36 @@ import time
 
 args = sys.argv[1:]
 profile = None
-name = os.environ.get("LARK_MOCK_PROFILE", "smoke-profile")
-app_id = "cli_smoke"
-owner = "ou_owner"
+# Every local profile the mock knows: name -> App ID, bot, owner. The second
+# one exists only when LARK_MOCK_SECOND_PROFILE is set, so older scenarios
+# keep listing exactly one bot.
+PROFILES = {"smoke-profile": ("cli_smoke", "ou_bot", "Mock Bot", "ou_owner", "Mock Owner")}
+second = os.environ.get("LARK_MOCK_SECOND_PROFILE")
+if second:
+    PROFILES[second] = ("cli_second", "ou_bot2", "Second Bot", "ou_owner2", "Second Owner")
 if args[:1] == ["--profile"]:
     profile = args[1]
     args = args[2:]
-    if profile != name:
+    if profile not in PROFILES:
         sys.exit(2)
+name = profile or "smoke-profile"
+app_id, bot_open_id, bot_name, owner, owner_name = PROFILES[name]
 
 def emit(value):
     print(json.dumps(value), flush=True)
 
 if args == ["profile", "list"]:
-    emit([{"name": name, "appId": app_id, "user": "Mock Owner", "tokenStatus": "valid"}])
+    emit([{"name": n, "appId": v[0], "user": v[4], "tokenStatus": "valid"} for n, v in PROFILES.items()])
     sys.exit(0)
 if args == ["whoami", "--as", "bot"]:
     emit({"profile": name, "appId": app_id, "brand": "feishu", "identity": "bot", "available": True})
     sys.exit(0)
 if profile and args == ["api", "GET", "/open-apis/bot/v3/info", "--as", "bot"]:
-    emit({"ok": True, "identity": "bot", "data": {"app_name": "Mock Bot", "open_id": "ou_bot"}})
+    emit({"ok": True, "identity": "bot", "data": {"app_name": bot_name, "open_id": bot_open_id}})
     sys.exit(0)
 if profile and args == ["whoami", "--as", "user"]:
     emit({"profile": name, "appId": app_id, "brand": "feishu", "identity": "user",
-          "available": True, "onBehalfOf": {"openId": owner, "userName": "Mock Owner"}})
+          "available": True, "onBehalfOf": {"openId": owner, "userName": owner_name}})
     sys.exit(0)
 if profile and args == ["auth", "status", "--json"]:
     emit({"appId": app_id, "identities": {"user": {"available": True, "openId": owner},
@@ -66,15 +72,21 @@ if args[:2] == ["event", "consume"]:
                     if line.strip():
                         emit(json.loads(line))
         else:
-            for message_id, sender, chat, sender_type, content in [
-                ("om_managed_stranger", "ou_stranger", "p2p", "user", "ignored"),
-                ("om_managed_group", owner, "group", "user", "ignored"),
-                ("om_managed_app", owner, "p2p", "app", "ignored"),
-                ("om_managed_owner", owner, "p2p", "user", "hello from managed feishu"),
-                ("om_managed_outputs", owner, "p2p", "user", "/outputs"),
-            ]:
+            if name == "smoke-profile":
+                rows = [
+                    ("om_managed_stranger", "ou_stranger", "p2p", "user", "ignored"),
+                    ("om_managed_group", owner, "group", "user", "ignored"),
+                    ("om_managed_app", owner, "p2p", "app", "ignored"),
+                    ("om_managed_owner", owner, "p2p", "user", "hello from managed feishu"),
+                    ("om_managed_outputs", owner, "p2p", "user", "/outputs"),
+                ]
+            else:
+                # The second bot's owner asks one question; its reply must come
+                # back through this bot only.
+                rows = [("om_second_owner", owner, "p2p", "user", "hello from second feishu")]
+            for message_id, sender, chat, sender_type, content in rows:
                 emit(dict(type="im.message.receive_v1", message_type="text", message_id=message_id,
-                          sender_id=sender, chat_type=chat, chat_id="oc_managed", sender_type=sender_type, content=content))
+                          sender_id=sender, chat_type=chat, chat_id="oc_managed" if name == "smoke-profile" else "oc_second", sender_type=sender_type, content=content))
         # Remain alive until the test's stop marker or the Host terminates us.
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline and not (stop and os.path.exists(stop)):

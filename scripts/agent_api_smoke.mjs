@@ -10,7 +10,7 @@
 import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { readdirSync, statSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -37,6 +37,16 @@ const confirm = "Now let me think seriously twice before I announce stop. Review
 // answered immediately.
 let holdFirst = true;
 const sentScoped = new Set();
+// Real-gateway fairness: the first four bulk requests are held by the model
+// until released; later ones answer at once. Bulk requests answer one per round.
+let releaseBulkHold;
+const bulkHold = new Promise((done) => { releaseBulkHold = done; });
+const bulkReplies = new Set();
+const bulkAnswerOrder = [];
+const bulkRounds = [];
+// The 33-burst scenario answers in this fixed shuffled order (set by the
+// scenario before the Host starts), never in admission order.
+let bulkOneOrder = [];
 const scopedPrompts = [];
 let legacyHttpMessages;
 let localUserMessages;
@@ -66,10 +76,41 @@ const model = createServer(async (req, res) => {
       if (frames.includes("first-scoped-marker") && keys.length === 1 && !sentScoped.has(keys[0] + ":final")) {
         await holdFirstScoped;
       }
-      const key = keys.find((id) => !sentScoped.has(id + ":final"));
+      const bulkTags = (text) => text.match(/bulk-(hold|fast|one)-marker-[0-9]+/g) ?? [];
+      // Answer fast requests first; held ones only once nothing fast remains
+      // (the Turn loop is serial, so a held await must not block the fast ones).
+      const bulkTagOf = (id) => bulkTags(frames.split(`request_id=${id}`)[1] ?? "")[0];
+      if (keys.some((id) => bulkTagOf(id)?.startsWith("bulk-one"))) {
+        const oneKeys = keys.filter((id) => bulkTagOf(id)?.startsWith("bulk-one"));
+        // Every round of the burst, in order: the prompt is cumulative within
+        // one Turn, so the last round must carry all 33 request texts.
+        bulkRounds.push(oneKeys);
+        // A read-only tool round lets the Host drain supplements without
+        // answering any request or ending this Turn. Never wait inside SSE.
+        if (!bulkAnswerOrder.length && oneKeys.length < 33) {
+          assert(bulkRounds.length < 10, `pending barrier stalled at ${oneKeys.length}/33`);
+          return sse({ tool_calls: [{ index: 0, id: `call_probe_${bulkRounds.length}`, type: "function",
+            function: { name: "self_tool", arguments: JSON.stringify({ type: "cwd" }) } }] }, "tool_call");
+        }
+      }
+      const bulkOpen = keys.filter((id) => !bulkReplies.has(id) && !sentScoped.has(id + ":final") && bulkTagOf(id));
+      if (bulkOpen.some(id => bulkTagOf(id).startsWith("bulk-one")) && !bulkAnswerOrder.length) {
+        assert(bulkOpen.length === 33, "all 33 keys visible before the first answer");
+      }
+      const bulkOneNext = bulkOpen.find((id) => Number(bulkTagOf(id).match(/bulk-one-marker-([0-9]+)/)?.[1]) === bulkOneOrder[bulkAnswerOrder.length]);
+      const bulkKey = bulkOpen.find((id) => bulkTagOf(id).startsWith("bulk-fast")) ?? bulkOneNext ?? bulkOpen.find((id) => bulkTagOf(id).startsWith("bulk-one")) ?? bulkOpen[0];
+      if (bulkKey) {
+        const tag = bulkTagOf(bulkKey);
+        assert(tag, `expected a bulk marker for ${bulkKey}`);
+        if (tag.startsWith("bulk-hold-marker")) await bulkHold;
+        bulkReplies.add(bulkKey);
+        if (tag.startsWith("bulk-one")) bulkAnswerOrder.push(Number(tag.match(/bulk-one-marker-([0-9]+)/)[1]));
+        return sse({ tool_calls: [{ index: 0, id: `call_${bulkKey}`, type: "function", function: { name: "external_reply", arguments: JSON.stringify({ request_id: bulkKey, reply: `${tag}:answer`, final: true }) } }] }, "tool_call");
+      }
+      const key = keys.find((id) => !sentScoped.has(id + ":final") && !bulkReplies.has(id));
       if (key) {
         const part = frames.split(`request_id=${key}`)[1];
-        const tag = part.split("EXTERNAL_REQUEST_WHILE_WORKING")[0].match(/first-scoped-marker|second-scoped-marker|hello from managed feishu/)?.[0];
+        const tag = part.split("EXTERNAL_REQUEST_WHILE_WORKING")[0].match(/first-scoped-marker|second-scoped-marker|hello from managed feishu|hello from second feishu|multi-http-marker/)?.[0];
         assert(tag, `expected known scoped text for ${key}`);
         const final = tag !== "first-scoped-marker" || sentScoped.has(key + ":progress");
         sentScoped.add(key + (final ? ":final" : ":progress"));
@@ -108,7 +149,7 @@ const run = async (args, base = localBase, token) => {
 };
 const endpoint = (id) => ({ id, name: id, model: "agent-api-smoke", api_protocol: "openai-compatible", response_protocol: "xml", base_url: `http://127.0.0.1:${model.address().port}/v1`, api_key: "dummy", max_llm_input_tokens: 100000, max_llm_output_tokens: 2000, stream: true });
 
-async function startHost({ reuseMem, publicMode = false, enabled = true, sessionCount = 1, managed = false, advertisedHost = publicHost } = {}) {
+async function startHost({ reuseMem, publicMode = false, enabled = true, sessionCount = 1, managed = false, advertisedHost = publicHost, secondProfile = false, managedEvents = null } = {}) {
   const mem = reuseMem ?? await mkdtemp(join(tmpdir(), "timem-agent-api-"));
   const args = ["--no-open", "--space", mem, "--port", String(PORT)];
   if (enabled) args.push("--agent-api");
@@ -120,7 +161,9 @@ async function startHost({ reuseMem, publicMode = false, enabled = true, session
   }
   const host = spawn(binary, args, {
     cwd: mem,
-    env: { PATH: managed ? `${join(mem, "bin")}:${process.env.PATH}` : process.env.PATH, ...(managed ? { LARK_MOCK_REPLIES: managedReplies, LARK_MOCK_MANAGED_STOP: `${managedReplies}.stop` } : {}), HOME: mem, USERPROFILE: mem, XDG_RUNTIME_DIR: mem, TIMEM_NO_INDEPENDENT_SCOPE: "1", TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native", TIMEM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, TIMEM_MODEL: "agent-api-smoke", TIMEM_WORK_INSTRUCTIONS: "off" },
+    env: { PATH: managed ? `${join(mem, "bin")}:${process.env.PATH}` : process.env.PATH, ...(managed ? { LARK_MOCK_REPLIES: managedReplies, LARK_MOCK_MANAGED_STOP: `${managedReplies}.stop` } : {}),
+        ...(secondProfile ? { LARK_MOCK_SECOND_PROFILE: "second-profile" } : {}),
+        ...(managedEvents ? { LARK_MOCK_MANAGED_EVENTS: managedEvents } : {}), HOME: mem, USERPROFILE: mem, XDG_RUNTIME_DIR: mem, TIMEM_NO_INDEPENDENT_SCOPE: "1", TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native", TIMEM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, TIMEM_MODEL: "agent-api-smoke", TIMEM_WORK_INSTRUCTIONS: "off" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let logs = "";
@@ -171,7 +214,7 @@ async function startHost({ reuseMem, publicMode = false, enabled = true, session
       assert(created.accepts_external_input === enabled, "new Agent inherits the Host's external access policy");
     }
     const inputEvents = id => inbox.filter(e => e.type === "session_external_input_changed" && e.session_id === id);
-    return { pid: host.pid, mem, sessionId: sessionIds[0], sessionIds, token, waitFor, stop, managedReplies, send, inputEvents, topics: () => inbox.filter((e) => e.type === "core_topic") };
+    return { pid: host.pid, turnStarts: id => inbox.filter(e => e.type === "turn_started" && e.session_id === id), mem, sessionId: sessionIds[0], sessionIds, token, waitFor, stop, managedReplies, send, inputEvents, topics: () => inbox.filter((e) => e.type === "core_topic") };
   } catch (error) {
     await stop();
     throw error;
@@ -558,6 +601,184 @@ try {
       summary.externalAccess = ["sidebar-events", "listener-auto-restart", "disable-cancels-restart", "default-off", "general-per-Agent", "cross-origin", "stale-conflict", "app-id-resolution", "Feishu-only", "duplicate-app-refused", "owner-only", "no-shared-output", "readback", "disable"];
     } finally { await stop(); }
   }
+  // One Agent, two bots and the General API at once: every request answers back to its own source.
+  {
+    const { pid, sessionId: a, managedReplies, waitFor, stop, send } = await startHost({ enabled: false, managed: true, secondProfile: true });
+    const settings = async (id, changes) => {
+      const r = await fetch(`${localBase}/api/external-access/${id}`, { signal: AbortSignal.timeout(25000),
+        headers: { "content-type": "application/json" }, ...(changes ? { method: "PUT", body: JSON.stringify(changes) } : {}) });
+      return { status: r.status, body: await r.json() };
+    };
+    const multi = (old, general_enabled, feishu_profiles) => ({ mem_epoch: old.mem_epoch, previous: {
+      general_enabled: old.general_enabled, feishu_profiles: old.feishu_bindings?.map((b) => b.profile) ?? (old.feishu_profile ? [old.feishu_profile] : []),
+    }, general_enabled, feishu_profiles });
+    const replies = () => { try { return readFileSync(managedReplies, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse); } catch { return []; } };
+    const binding = (body, profile) => body.feishu_bindings?.find((b) => b.profile === profile);
+    try {
+      const initial = await settings(a);
+      assert(initial.body.profiles.length === 2 && initial.body.feishu_bindings.length === 0, `two local bots discovered: ${JSON.stringify(initial.body.profiles)}`);
+      // Same request text reaches the Agent from the first bot and from the second bot; the
+      // model sees them as two requests and answers each under its own key.
+      const both = await settings(a, multi(initial.body, true, ["smoke-profile", "second-profile"]));
+      assert(both.status === 200 && both.body.feishu_bindings.length === 2 && binding(both.body, "smoke-profile")?.running && binding(both.body, "second-profile")?.running && both.body.general_enabled === true && both.body.feishu_running,
+        `both bots listen next to General API: ${JSON.stringify(both.body.feishu_bindings)}`);
+      const list = (old) => multi(old, true, ["smoke-profile", "second-profile"]);
+      // A duplicate profile and a second profile with the same App ID are refused as invalid input, nothing saved.
+      assert((await settings(a, multi(both.body, true, ["smoke-profile", "smoke-profile"]))).status === 422, "duplicate profile refused");
+      assert(binding((await settings(a)).body, "smoke-profile")?.running, "refused input changes nothing");
+      // Legacy single-field PUT against a multi-binding Agent: refused, not silently dropping the second bot.
+      const legacy = await fetch(`${localBase}/api/external-access/${a}`, { method: "PUT", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mem_epoch: both.body.mem_epoch, previous: { general_enabled: true, feishu_profile: "smoke-profile" }, general_enabled: true, feishu_profile: "smoke-profile" }) });
+      assert(legacy.status === 409, `legacy client cannot overwrite two bindings: ${legacy.status}`);
+      // General-only PUT: complete `previous` and epoch, only `general_enabled` on top.
+      // The flag must take effect in both directions (GET readback and the
+      // Agent API's authorization), while both bindings stay exactly as saved.
+      const generalOnly = async (desired) => {
+        const current = (await settings(a)).body;
+        const before = JSON.stringify(current.feishu_bindings.map((b) => [b.profile, b.app_id, b.running]));
+        const put = await settings(a, { mem_epoch: current.mem_epoch, previous: { general_enabled: current.general_enabled,
+          feishu_profiles: current.feishu_bindings.map((b) => b.profile) }, general_enabled: desired });
+        const read = (await settings(a)).body;
+        const authorization = await api(`/sessions/${a}/status`);
+        const same = JSON.stringify(read.feishu_bindings.map((b) => [b.profile, b.app_id, b.running])) === before;
+        assert(put.status === 200 && read.general_enabled === desired && authorization.status === (desired ? 200 : 404) && same && read.feishu_bindings.length === 2,
+          `General-only PUT ${desired}: put=${put.status} read=${read.general_enabled} status=${authorization.status} bindingsUnchanged=${same} ${JSON.stringify(read.feishu_bindings)}`);
+      };
+      await generalOnly(false);
+      await generalOnly(true);
+      // Feishu: each bot's owner question is answered through that bot only.
+      // The model answers one request per round; the second bot's reply lands in the next round.
+      await waitFor(() => replies().filter((r) => r.key.endsWith(":seq1")).length >= 2, "both bots answered");
+      const answered = replies().filter((r) => r.key.endsWith(":seq1"));
+      assert(answered.some((r) => r.profile === "smoke-profile" && r.message_id === "om_managed_owner" && r.text === finished)
+        && answered.some((r) => r.profile === "second-profile" && r.message_id === "om_second_owner" && r.text === "hello from second feishu:answer")
+        && answered.every((r) => (r.profile === "smoke-profile") === (r.message_id === "om_managed_owner")),
+        `each bot carries only its own reply: ${JSON.stringify(answered)}`);
+      // HTTP: two requests while the Turn works; the first one is held by the model so the
+      // second lands in the same Turn. Each reads only its own replies.
+      await waitFor(async () => (await api(`/sessions/${a}/status`)).body.busy === false, "Agent idle before HTTP pair");
+      const first = await api(`/sessions/${a}/requests`, { method: "POST", body: JSON.stringify({ request_id: "multi_http_1", text: "first-scoped-marker multi" }) });
+      await waitFor(() => scopedPrompts.some((f) => f.includes("first-scoped-marker multi")), "first HTTP request held by the model");
+      const second = await api(`/sessions/${a}/requests`, { method: "POST", body: JSON.stringify({ request_id: "multi_http_2", text: "multi-http-marker two" }) });
+      assert(first.status === 202 && second.status === 202 && first.body.turn_id === second.body.turn_id, `two HTTP requests share the busy Turn: ${JSON.stringify({ first, second })}`);
+      unblockFirstScoped();
+      // The held request first gets a progress receipt, then its final; the other one a single final.
+      const firstDone = await waitFor(async () => {
+        const r = await api(`/sessions/${a}/requests/multi_http_1?wait_ms=6000&after_reply_seq=0`);
+        return r.body.outcome === "completed" && r.body;
+      }, "first HTTP request completes with receipt and final");
+      const secondDone = await (await api(`/sessions/${a}/requests/multi_http_2?wait_ms=10000&after_reply_seq=0`)).body;
+      assert(firstDone.replies.map((r) => r.text).join("|") === "first-scoped-marker:receipt|first-scoped-marker:answer"
+        && secondDone.outcome === "completed" && secondDone.replies.length === 1 && secondDone.replies[0].text === "multi-http-marker:answer",
+        `each HTTP request reads only its own replies: ${JSON.stringify({ firstDone, secondDone })}`);
+      // Revoke the second bot only: the first bot keeps listening, HTTP keeps answering, the second token is dead.
+      const secondBefore = replies().filter((r) => r.profile === "second-profile").length;
+      const before = await settings(a);
+      const revoked = await settings(a, multi(before.body, true, ["smoke-profile"]));
+      assert(revoked.status === 200 && revoked.body.feishu_bindings.length === 1 && binding(revoked.body, "smoke-profile")?.running && revoked.body.general_enabled === true, `one binding removed, the other and the API stay: ${JSON.stringify(revoked.body.feishu_bindings)}`);
+      const httpAfter = await api(`/sessions/${a}/requests/multi_http_1?wait_ms=1000&after_reply_seq=0`);
+      assert(httpAfter.status === 200 && httpAfter.body.outcome === "completed", "revoking a bot does not touch HTTP results");
+      const snapshot = await (await fetch(`${localBase}/api/snapshot`)).json();
+      assert(snapshot.sessions.find((s) => s.session_id === a).accepts_external_input === true, "still accepting: one bot and the API remain");
+      // The second bot's listener is gone: its child exited, and nothing else replies through it.
+      const children = execFileSync("ps", ["-axo", "ppid=,args="], { encoding: "utf8" }).trim().split("\n")
+        .map(line => line.trim().split(/\s+/))
+        .filter(args => Number(args[0]) === pid && args.includes("--managed") && args.some(arg => arg.startsWith("--binding-app-id=")));
+      const profiles = children.map(args => args[args.lastIndexOf("--profile") + 1]);
+      assert(profiles.length === 1 && profiles[0] === "smoke-profile", "only this Host's first gateway remains after revoke");
+      await sleep(1500);
+      assert(replies().filter((r) => r.profile === "second-profile").length === secondBefore, "second bot writes nothing after revoke");
+      assert(replies().some((r) => r.profile === "smoke-profile"), "first bot's records untouched");
+      summary.multiSource = "two-bots+http-same-turn, per-source-replies, legacy-put-refused, general-only-put-both-ways, revoke-isolated";
+    } finally { await stop(); }
+  }
+  // Real gateway, one bot: four requests are held by the model, two later
+  // ones are answered first through the round-robin wait slices; then 33
+  // requests in a row are each answered back to their own message.
+  {
+    const event = (index, tag) => ({ type: "im.message.receive_v1", message_type: "text", message_id: `om_bulk_${index}`,
+      sender_id: "ou_owner", chat_type: "p2p", chat_id: "oc_managed", sender_type: "user", content: `${tag} question ${index}` });
+    const holdTags = [1, 2, 3, 4].map((i) => `bulk-hold-marker-${i}`);
+    const fastTags = [5, 9].map((i) => `bulk-fast-marker-${i}`);
+    const eventsFile = join(tmpdir(), `timem-agent-api-bulk-events-${process.pid}.ndjson`);
+    writeFileSync(eventsFile, [...holdTags.map((t, i) => event(i + 1, t)), ...fastTags.map((t, i) => event([5, 9][i], t))]
+      .map((e) => JSON.stringify(e)).join("\n") + "\n");
+    const { sessionId: a, managedReplies, waitFor, stop } = await startHost({ enabled: false, managed: true, managedEvents: eventsFile });
+    const settings = async (id, changes) => {
+      const r = await fetch(`${localBase}/api/external-access/${id}`, { signal: AbortSignal.timeout(25000),
+        headers: { "content-type": "application/json" }, ...(changes ? { method: "PUT", body: JSON.stringify(changes) } : {}) });
+      return { status: r.status, body: await r.json() };
+    };
+    const replies = () => { try { return readFileSync(managedReplies, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse); } catch { return []; } };
+    const answered = () => replies().filter((r) => r.key.endsWith(":seq1"));
+    try {
+      const initial = await settings(a);
+      const saved = await settings(a, { mem_epoch: initial.body.mem_epoch, previous: { general_enabled: initial.body.general_enabled, feishu_profiles: [] },
+        general_enabled: false, feishu_profiles: ["smoke-profile"] });
+      assert(saved.status === 200 && saved.body.feishu_bindings?.[0]?.running, `bulk bot listens: ${JSON.stringify(saved.body.feishu_bindings)}`);
+      // Six messages arrive in event order; the gateway submits all six without
+      // waiting for a free waiter (4 slots + queue), the model holds 1-4.
+      await waitFor(() => scopedPrompts.filter((f) => f.includes("bulk-hold-marker-4")).length > 0 && scopedPrompts.some((f) => f.includes("bulk-fast-marker-9")), "all six bulk requests reached the model");
+      // 5 and 9 answer while 1-4 are still held.
+      await waitFor(() => ["om_bulk_5", "om_bulk_9"].every((id) => answered().some((r) => r.message_id === id)), "fast bulk requests answered first");
+      assert(answered().filter((r) => /^om_bulk_[1-4]$/.test(r.message_id)).length === 0, `held requests did not answer: ${JSON.stringify(answered())}`);
+      const fast = answered().filter((r) => ["om_bulk_5", "om_bulk_9"].includes(r.message_id));
+      const fastByMessage = new Map(fast.map((r) => [r.message_id, r.text]));
+      assert(fastByMessage.get("om_bulk_5") === "bulk-fast-marker-5:answer" && fastByMessage.get("om_bulk_9") === "bulk-fast-marker-9:answer", `fast replies map exactly to their own messages: ${JSON.stringify(fast)}`);
+      assert(fast.every((r) => r.profile === "smoke-profile"), "fast replies go through their own bot");
+      // Release the hold: 1-4 answer, one per model round, each to its own message.
+      releaseBulkHold();
+      await waitFor(() => [1, 2, 3, 4].every((i) => answered().some((r) => r.message_id === `om_bulk_${i}` && r.text === `bulk-hold-marker-${i}:answer`)), "held requests answered after release");
+      assert(answered().length === 6, `exactly six replies: ${JSON.stringify(answered())}`);
+      summary.realGatewayFairness = "4-held-5/9-first, per-message-replies";
+      await stop();
+    } finally { await stop(); }
+  }
+  {
+    // 33 requests through the real gateway in one burst; the model answers one
+    // per round in a fixed shuffled order; every reply lands on its own message.
+    const shuffled = [1, 33, 17, 3, 29, 8, 22, 12, 30, 5, 19, 25, 9, 14, 2, 27, 11, 6, 21, 16, 4, 24, 10, 31, 7, 18, 26, 13, 32, 15, 23, 28, 20];
+    assert(new Set(shuffled).size === 33 && shuffled.every((i) => i >= 1 && i <= 33), "shuffled order covers 1..33");
+    bulkOneOrder = shuffled;
+    bulkAnswerOrder.length = 0;
+    bulkRounds.length = 0;
+    const event = (index) => ({ type: "im.message.receive_v1", message_type: "text", message_id: `om_bulk_${index}`,
+      sender_id: "ou_owner", chat_type: "p2p", chat_id: "oc_managed", sender_type: "user", content: `bulk-one-marker-${index} question ${index}` });
+    const eventsFile = join(tmpdir(), `timem-agent-api-33-events-${process.pid}.ndjson`);
+    writeFileSync(eventsFile, Array.from({ length: 33 }, (_, i) => event(i + 1)).map((e) => JSON.stringify(e)).join("\n") + "\n");
+    const { turnStarts, sessionId: a, managedReplies, waitFor, stop } = await startHost({ enabled: false, managed: true, managedEvents: eventsFile });
+    const settings = async (id, changes) => {
+      const r = await fetch(`${localBase}/api/external-access/${id}`, { signal: AbortSignal.timeout(25000),
+        headers: { "content-type": "application/json" }, ...(changes ? { method: "PUT", body: JSON.stringify(changes) } : {}) });
+      return { status: r.status, body: await r.json() };
+    };
+    const rows = () => { try { return readFileSync(managedReplies, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse); } catch { return []; } };
+    const answered = () => rows().filter((r) => r.key.endsWith(":seq1"));
+    const repliesBusy = () => rows().filter((r) => r.key.endsWith(":busy"));
+    try {
+      const initial = await settings(a);
+      const saved = await settings(a, { mem_epoch: initial.body.mem_epoch, previous: { general_enabled: initial.body.general_enabled, feishu_profiles: [] },
+        general_enabled: false, feishu_profiles: ["smoke-profile"] });
+      assert(saved.status === 200 && saved.body.feishu_bindings?.[0]?.running, `33-burst bot listens: ${JSON.stringify(saved.body.feishu_bindings)}`);
+      // The gateway's bound is 4 waiters + 32 queued = 36 in flight, so all 33
+      // are admitted without a busy refusal; the model sees them in rounds.
+      await waitFor(() => answered().length === 33, "all 33 requests answered", 120000);
+      assert(turnStarts(a).length === 1, "all 33 requests belong to one Host Turn");
+      assert(bulkRounds.some(round => new Set(round).size === 33), "33 distinct request keys reached the model together");
+      // The answers came in the fixed shuffled order, not admission order.
+      assert(!bulkAnswerOrder.every((v, i) => v === i + 1) && bulkAnswerOrder.length === 33, `answers are shuffled: ${JSON.stringify(bulkAnswerOrder)}`);
+      assert(JSON.stringify(bulkAnswerOrder) === JSON.stringify(shuffled), `answers follow the model's shuffled order: ${JSON.stringify(bulkAnswerOrder)}`);
+      const byMessage = new Map(answered().map((r) => [r.message_id, r.text]));
+      for (let i = 1; i <= 33; i++) {
+        assert(byMessage.get(`om_bulk_${i}`) === `bulk-one-marker-${i}:answer`, `message ${i} got its own answer: ${byMessage.get(`om_bulk_${i}`)}`);
+      }
+      assert(answered().every((r) => r.profile === "smoke-profile"), "every reply went through its own bot");
+      assert(answered().length === 33 && new Set(answered().map((r) => r.message_id)).size === 33, "exactly one reply per message");
+      assert(!repliesBusy().length, `no busy refusal for 33 in flight: ${JSON.stringify(repliesBusy())}`);
+      summary.realGatewayThirtyThree = "one-turn, 33-pending-before-first-reply, shuffled, each-to-own-message";
+      await stop();
+    } finally { await stop(); }
+  }
   // A fresh Host must not start saved listeners until a Web client opts in.
   {
     let host = await startHost({ enabled: false, managed: true, sessionCount: 2 });
@@ -583,10 +804,14 @@ try {
       assert(offers.filter(o => !o.items.length).length === 1 && items.length === 2, "only one browser receives recovery");
       assert(items.some(i => i.session_id === a && i.feishu && !i.general) && items.some(i => i.session_id === b && i.general && !i.feishu), "distinguish saved listener and live API");
       assert(!(await (await fetch(settings(a))).json()).feishu_running, "claim does not connect");
-      const start = { session_id: a, ticket, mem_epoch };
-      for (const invalid of [{ ticket: "invalid" }, { mem_epoch: mem_epoch + 1 }, { session_id: b }]) {
+      // Recovery rows are per binding: a start names the Agent and the local profile.
+      const start = { session_id: a, profile: "smoke-profile", ticket, mem_epoch };
+      assert(items.find(i => i.session_id === a)?.profile === "smoke-profile", "a saved binding is listed with its profile");
+      for (const invalid of [{ ticket: "invalid" }, { mem_epoch: mem_epoch + 1 }, { session_id: b }, { profile: "unlisted-profile" }]) {
         assert((await claim({ ...start, ...invalid })).status === 409, "only listed, current Feishu bindings can start");
       }
+      // A row that is only informational (General API already on) has no profile and never starts anything.
+      assert((await claim({ session_id: b, profile: null, ticket, mem_epoch })).status === 409 || (await claim({ session_id: b, profile: null, ticket, mem_epoch })).status === 422, "a General-only row is not startable");
       assert((await (await claim(start)).json()).feishu_running, "selected gateway starts");
       assert((await claim(start)).status === 409, "replay rejected");
       assert((await (await fetch(settings(a))).json()).feishu_running, "Host reports listener");
