@@ -73,6 +73,7 @@ const RESULT_RETENTION: Duration = Duration::from_secs(600);
 
 // Content is deliberately excluded from Debug and never published as a topic.
 struct ScopedRequest {
+    revoked: agent_core::ExternalRequestRevocation,
     permit: Access,
     session: String,
     context: String,
@@ -81,6 +82,12 @@ struct ScopedRequest {
     command: String,
     replies: Vec<ScopedReply>,
     closed_at: Option<Instant>,
+}
+
+impl Drop for ScopedRequest {
+    fn drop(&mut self) {
+        self.revoked.revoke();
+    }
 }
 
 impl std::fmt::Debug for ScopedRequest {
@@ -120,6 +127,7 @@ impl ScopedRequest {
             final_reply,
         });
         if final_reply {
+            self.revoked.revoke();
             self.closed_at = Some(Instant::now());
         }
         "recorded"
@@ -132,6 +140,7 @@ pub(super) fn close_turn(state: &AppState, session: &str, turn: Option<&str>) {
             .values_mut()
             .filter(|r| r.session == session && turn.is_none_or(|t| r.turn == t))
         {
+            request.revoked.revoke();
             request.closed_at.get_or_insert_with(Instant::now);
         }
     }
@@ -245,59 +254,23 @@ impl AgentApi {
         }
     }
 
-    /// Drop the scoped requests of a channel. Returns the request keys that
-    /// were still answerable, so the caller can have the worker forget them
-    /// outside every lock; closed requests hold no key.
-    /// Returns `(request key, owner worker)` for every still-answerable
-    /// request that was dropped, so the release reaches only the worker
-    /// that owns the request instead of every worker of the Agent.
-    pub(super) fn revoke(
+    /// Revoke by saved identity even if a gateway has already stopped.
+    pub(super) fn revoke_removed(
         &self,
         session: &str,
-        general: bool,
-        feishu: bool,
-    ) -> Vec<(String, String)> {
-        let mut released = Vec::new();
-        if let Ok(mut requests) = self.scoped.lock() {
-            requests.retain(|key, r| {
-                let drop = r.session == session
-                    && if r.permit.gateway_token.is_some() {
-                        feishu
-                    } else {
-                        general
-                    };
-                if drop && !r.done() && r.closed_at.is_none() {
-                    released.push((key.clone(), r.worker.clone()));
-                }
-                !drop
+        next: &agent_core::session_store::ExternalAccessSettings,
+    ) {
+        let bindings = next.feishu_bindings();
+        self.scoped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, r| {
+                r.session != session
+                    || match &r.permit.binding {
+                        Some(binding) => bindings.contains(binding),
+                        None => next.general_enabled == Some(true),
+                    }
             });
-        }
-        released
-    }
-
-    /// Drop the scoped requests admitted through the given gateway tokens.
-    /// Requests of the Agent's other bindings and of the general API keep
-    /// their reply right; a revoked token can no longer read them. Returns
-    /// the still-answerable request keys that were dropped.
-    pub(super) fn revoke_bindings(&self, session: &str, tokens: &[&str]) -> Vec<(String, String)> {
-        let mut released = Vec::new();
-        if tokens.is_empty() {
-            return released;
-        }
-        if let Ok(mut requests) = self.scoped.lock() {
-            requests.retain(|key, r| {
-                let drop = r.session == session
-                    && r.permit
-                        .gateway_token
-                        .as_deref()
-                        .is_some_and(|token| tokens.contains(&token));
-                if drop && !r.done() && r.closed_at.is_none() {
-                    released.push((key.clone(), r.worker.clone()));
-                }
-                !drop
-            });
-        }
-        released
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -369,6 +342,7 @@ fn request_id_for(command_id: &str) -> Option<&str> {
 pub(super) struct Access {
     epoch: u64,
     gateway_token: Option<String>,
+    binding: Option<agent_core::session_store::FeishuBinding>,
     result_scope: Option<String>,
 }
 
@@ -463,6 +437,7 @@ pub(super) fn submit_scoped(
         scoped.insert(
             key.clone(),
             ScopedRequest {
+                revoked: agent_core::ExternalRequestRevocation::new(),
                 permit: permit.clone(),
                 session: session_id.to_owned(),
                 context,
@@ -478,23 +453,27 @@ pub(super) fn submit_scoped(
         if current.is_some() {
             let worker = super::refresh_worker_residents(state, session_id)?;
             let mut turn = None;
-            let queued = worker.try_add_external_request_with_command_id_after(
-                &key,
-                &text,
-                Some(command.into()),
-                || {
-                    turn = Some(super::append_turn_supplement_with_selected_attachments(
-                        state,
-                        session_id,
-                        text.clone(),
-                        Some(&[]),
-                        Some(command),
-                        Vec::new(),
-                        EXTERNAL_SUPPLEMENT_KIND,
-                    )?);
-                    Ok(())
-                },
-            )?;
+            let queued = worker
+                .try_add_external_request_with_images_context_command_id_and_revocation_after(
+                    &key,
+                    &text,
+                    None,
+                    Vec::new(),
+                    Some(command.into()),
+                    revocation_token(state, session_id, &key)?.1,
+                    || {
+                        turn = Some(super::append_turn_supplement_with_selected_attachments(
+                            state,
+                            session_id,
+                            text.clone(),
+                            Some(&[]),
+                            Some(command),
+                            Vec::new(),
+                            EXTERNAL_SUPPLEMENT_KIND,
+                        )?);
+                        Ok(())
+                    },
+                )?;
             if queued {
                 let turn = turn.ok_or("external_request_already_admitted")?;
                 super::publish_semantic(
@@ -532,13 +511,29 @@ pub(super) fn bind_turn(
         .map_err(|_| "external_requests_unavailable")?;
     let request = scoped
         .get_mut(key)
-        .filter(|r| r.session == session)
+        .filter(|r| r.session == session && r.closed_at.is_none())
         .ok_or("external_request_closed")?;
     request.turn = turn.into();
     request.context = context;
     request.worker = worker;
-    request.closed_at = None;
+
     Ok(())
+}
+
+pub(super) fn revocation_token(
+    state: &AppState,
+    session: &str,
+    key: &str,
+) -> Result<(String, agent_core::ExternalRequestRevocation), String> {
+    state
+        .agent_api
+        .scoped
+        .lock()
+        .map_err(|_| "external_requests_unavailable")?
+        .get(key)
+        .filter(|r| r.session == session && r.closed_at.is_none())
+        .map(|r| (key.to_owned(), r.revoked.clone()))
+        .ok_or_else(|| "external_request_closed".into())
 }
 
 pub(super) fn can_handoff(state: &AppState, session_id: &str, key: &str) -> bool {
@@ -598,15 +593,17 @@ fn access(
         authorize(state, query_token, headers, peer)?;
     }
     let epoch = state.mem_epoch.read().map_err(|_| not_found())?;
-    let result_scope = gateway_token
+    let identity = gateway_token
         .map(|token| {
             state
                 .external_access
-                .result_scope(id, token, *epoch)
+                .binding_identity(id, token, *epoch)
                 .ok_or_else(not_found)
         })
         .transpose()?;
+    let (result_scope, binding) = identity.unzip();
     let permit = Access {
+        binding,
         epoch: *epoch,
         result_scope,
         gateway_token: gateway_token.map(str::to_owned),
@@ -1223,9 +1220,11 @@ mod tests {
     #[test]
     fn scoped_progress_preserves_capacity_for_final_reply() {
         let mut request = ScopedRequest {
+            revoked: agent_core::ExternalRequestRevocation::new(),
             permit: Access {
                 epoch: 1,
                 gateway_token: None,
+                binding: None,
                 result_scope: None,
             },
             session: "a".into(),
@@ -1242,8 +1241,10 @@ mod tests {
         }
         assert_eq!(request.record("overflow", false), "reply_capacity");
         assert!(!request.done());
+        assert!(!request.revoked.is_revoked());
         assert_eq!(request.record("final", true), "recorded");
         assert!(request.done() && request.retained());
+        assert!(request.revoked.is_revoked());
         assert_eq!(request.replies.last().unwrap().seq, MAX_REPLIES);
         assert_eq!(request.record("duplicate", true), "request_closed");
         request.closed_at = Instant::now().checked_sub(RESULT_RETENTION);

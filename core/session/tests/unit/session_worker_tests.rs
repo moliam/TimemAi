@@ -105,6 +105,7 @@ fn manual_compact_marker_drains_into_flag_not_prompt_text() {
         command_id: None,
         system_input: false,
         external_request_id: None,
+        revoked: None,
         queued_at: Instant::now(),
         manual_context_compress: false,
     });
@@ -115,6 +116,7 @@ fn manual_compact_marker_drains_into_flag_not_prompt_text() {
         command_id: None,
         system_input: false,
         external_request_id: None,
+        revoked: None,
         queued_at: Instant::now(),
         manual_context_compress: true,
     });
@@ -139,6 +141,7 @@ fn manual_compact_marker_uses_short_dispatch_timeout() {
         command_id: None,
         system_input: false,
         external_request_id: None,
+        revoked: None,
         queued_at: Instant::now() - Duration::from_secs(11),
         manual_context_compress: true,
     });
@@ -1481,6 +1484,7 @@ fn external_request_rides_the_supplement_shuttle_and_keeps_its_origin() {
         command_id: Some("agent_req_ext_1".to_string()),
         system_input: false,
         external_request_id: Some("req_ext_1".to_string()),
+        revoked: None,
         queued_at: Instant::now(),
         manual_context_compress: false,
     });
@@ -6710,6 +6714,7 @@ fn manual_compact_at_finish_is_handed_off_without_waiting_for_user_input() {
                 command_id: None,
                 system_input: false,
                 external_request_id: None,
+                revoked: None,
                 queued_at: Instant::now(),
                 manual_context_compress: true,
             });
@@ -6818,107 +6823,372 @@ fn resident_refresh_is_consumed_once_and_never_triggers_a_followup_turn() {
     assert!(ui.take_resident_work_refresh().is_none());
 }
 
-#[test]
-fn release_updates_coalesce_into_bounded_batches() {
-    use agent_core::MAX_PENDING_EXTERNAL_REPLY_KEYS;
-    // Revocations are carried in batches of at most the admission bound of
-    // distinct keys, at most MAX_PENDING_RELEASES of them, with one worker
-    // notification per call: no update per revocation, no unbounded list,
-    // and no distinct key dropped below the ceiling.
-    let (command_tx, command_rx) = std::sync::mpsc::channel();
-    let pending_runtime_updates = Arc::new(Mutex::new(Vec::new()));
-    let handle = CoreSessionWorkerHandle {
-        command_tx,
-        supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
-            resident_work_refresh: None,
-            accepting: false,
-            queue: Vec::new(),
-        })),
-        cancel_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        manual_compact_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        cancel_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        shutdown_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        reply_tx: std::sync::mpsc::channel().0,
-        command_ids: Arc::new(Mutex::new(CoreCommandIdTracker::default())),
-        pending_runtime_updates: Arc::clone(&pending_runtime_updates),
-        background_cancel: Arc::new(|| {}),
-    };
-    let batches = || {
-        pending_runtime_updates
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|update| match update {
-                PendingRuntimeUpdate::ReleaseExternalReplyKeys(keys) => Some(keys.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    // Three revocations of one hundred distinct keys each: three hundred keys,
-    // above one admission bound, all kept in batches of at most the bound.
-    for round in 0..3 {
-        handle
-            .release_external_reply_keys((0..100).map(|i| format!("req_{round}_{i}")).collect())
-            .unwrap();
-    }
-    let current = batches();
-    assert!(
-        current
-            .iter()
-            .all(|keys| keys.len() <= MAX_PENDING_EXTERNAL_REPLY_KEYS),
-        "every batch is within the admission bound: {current:?}"
-    );
-    let all: Vec<String> = current.iter().flatten().cloned().collect();
-    let distinct: std::collections::HashSet<&str> = all.iter().map(String::as_str).collect();
-    assert_eq!(distinct.len(), 300, "no distinct revocation is dropped");
-    assert_eq!(all.len(), 300, "no duplicate either");
-    // A duplicate release adds nothing and sends nothing.
-    let notifications_before = {
-        let mut n = 0;
-        while command_rx.try_recv().is_ok() {
-            n += 1;
+/// Model for the mailbox-tail test: the first call parks on the barrier until
+/// released; every other call finishes immediately.
+struct RevocationTailModel {
+    entered: Arc<Barrier>,
+    release: Arc<std::sync::atomic::AtomicBool>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl ModelClient for RevocationTailModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &std::path::Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        let call_no = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(prompt.to_string());
+            calls.len()
+        };
+        if call_no == 1 {
+            self.entered.wait();
+            while !self.release.load(Ordering::SeqCst) {
+                if should_cancel() {
+                    return Err("cancelled_by_user".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
-        n
-    };
-    assert_eq!(
-        notifications_before, 3,
-        "one notification per revocation call"
-    );
-    handle
-        .release_external_reply_keys(vec!["req_0_0".to_string()])
-        .unwrap();
-    assert_eq!(
-        batches().iter().map(Vec::len).sum::<usize>(),
-        300,
-        "duplicate changed nothing"
-    );
-    assert!(command_rx.try_recv().is_err(), "duplicate sent nothing");
-    // The ceiling: many full batches beyond MAX_PENDING_RELEASES keep only
-    // the newest ones, so the keys waiting here have a hard ceiling.
-    let ceiling_keys = MAX_PENDING_EXTERNAL_REPLY_KEYS * MAX_PENDING_RELEASES;
-    for round in 0..MAX_PENDING_RELEASES + 4 {
-        handle
-            .release_external_reply_keys(
-                (0..MAX_PENDING_EXTERNAL_REPLY_KEYS)
-                    .map(|i| format!("full_{round}_{i}"))
-                    .collect(),
-            )
-            .unwrap();
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            content: r#"{"status":"ALL_FINISHED","final_answer":"TAIL_DONE"}"#.to_string(),
+            model_name: "test-model".to_string(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        })
     }
-    let current = batches();
-    let total: usize = current.iter().map(Vec::len).sum();
-    assert!(
-        total <= ceiling_keys + 300,
-        "hard ceiling on keys waiting for a boundary: {total} <= {ceiling_keys}+300"
+}
+
+/// A turn that ends because every queued supplement was revoked must leave the
+/// supplement mailbox closed, exactly like a turn that ended on an empty
+/// queue. Otherwise the Host, which still sees the turn as current until it
+/// processes `TurnFinished`, could enqueue a live external request into a
+/// queue nobody will drain again. Covered in both worker modes because the
+/// path to the tail differs: in the default mode Core drains the queue at the
+/// final answer before Session looks at it; in the separate-turn mode (the
+/// Host's) Core leaves the queue alone and Session closes it for the Host
+/// handoff.
+#[test]
+fn a_turn_ended_by_only_revoked_supplements_closes_the_supplement_mailbox() {
+    for separate_turn in [false, true] {
+        let dir = tmp_dir("external_request_token_mailbox_tail");
+        let core = AgentCore::new(
+            "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+            CoreProfile {
+                model: "test-model".to_string(),
+            },
+            &dir,
+        );
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut worker_config = test_worker_config(&dir, "external_request_token_mailbox_tail", 1);
+        if separate_turn {
+            worker_config = worker_config.with_separate_turn_for_supplements_after_final_answer();
+        }
+        let worker = CoreSessionWorker::spawn_with_model_client(
+            core,
+            test_config(),
+            worker_config,
+            RevocationTailModel {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                calls: Arc::clone(&calls),
+            },
+        );
+        let handle = worker.handle();
+        handle
+            .run_turn("USER_TURN_BASE_TAIL", None)
+            .expect("worker should accept the user turn");
+        entered.wait();
+        let revoked = agent_core::ExternalRequestRevocation::new();
+        assert!(handle
+            .try_add_external_request_with_images_context_command_id_and_revocation_after(
+                "rev_tail_0",
+                "TAIL_REVOKED",
+                None,
+                Vec::new(),
+                Some("cmd_rev_tail_0".to_string()),
+                revoked.clone(),
+                || Ok(()),
+            )
+            .expect("busy external enqueue should not fail"));
+        revoked.revoke();
+        release.store(true, Ordering::SeqCst);
+        let mut accepted_ids = Vec::new();
+        let mut handoff_batches = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "turn did not finish in time (separate_turn={separate_turn}); accepted so far: {accepted_ids:?}"
+            );
+            match worker
+                .events()
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("worker event stream must stay open until the turn ends")
+            {
+                CoreSessionWorkerEvent::CommandAccepted { command_id } => {
+                    accepted_ids.push(command_id);
+                }
+                CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => {
+                    // The separate-turn mode hands the queue to the Host; the
+                    // revoked item must not be in it.
+                    handoff_batches += 1;
+                    assert!(
+                        supplements
+                            .iter()
+                            .all(|item| item.external_request_id.as_deref() != Some("rev_tail_0")),
+                        "a revoked request is never handed back to the Host: {supplements:?}"
+                    );
+                }
+                CoreSessionWorkerEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(
+            !accepted_ids.iter().any(|id| id == "cmd_rev_tail_0"),
+            "a revoked request is never accepted (separate_turn={separate_turn}): {accepted_ids:?}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "a revoked-only queue ends the turn without another model request (separate_turn={separate_turn})"
+        );
+        assert_eq!(
+            handoff_batches, 0,
+            "a revoked-only queue produces no Host handoff batch (separate_turn={separate_turn})"
+        );
+        // The invariant this test guards: idle means closed, regardless of why
+        // the previous turn ended.
+        assert!(
+            !handle.is_accepting_user_supplements(),
+            "a turn ended by revoked-only supplements must close the mailbox (separate_turn={separate_turn})"
+        );
+        // A live request arriving after that turn must take the idle path (a new
+        // turn), never be parked in the stale queue.
+        let live = agent_core::ExternalRequestRevocation::new();
+        assert!(
+            !handle
+                .try_add_external_request_with_images_context_command_id_and_revocation_after(
+                    "live_tail_0",
+                    "TAIL_LIVE",
+                    None,
+                    Vec::new(),
+                    Some("cmd_live_tail_0".to_string()),
+                    live,
+                    || Ok(()),
+                )
+                .unwrap_or(false),
+            "a closed mailbox rejects the busy-path enqueue so the Host starts a new turn instead (separate_turn={separate_turn})"
+        );
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Revocation is per request and one-way (D): the Host creates a token per
+/// request and revokes by setting it. A busy request whose token is set
+/// before it drains is skipped at the drain (never accepted, its command id
+/// released), so it never reaches the model and never takes a slot in Core's
+/// answerable list. The live request in the same batch keeps its right to be
+/// answered. Observable through the worker's own `core.action` finish topics:
+/// the `external_reply` tool refuses a revoked key with `unknown_request_id`
+/// and answers the live key. Exactly one revoked request is queued so the two
+/// results are attributable without generated tool-call ids.
+struct RevocationBacklogModel {
+    /// The first call announces itself on `entered`, then parks until the
+    /// test thread raises `release` (checked while honouring cancellation).
+    entered: Arc<Barrier>,
+    release: Arc<std::sync::atomic::AtomicBool>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl ModelClient for RevocationBacklogModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &std::path::Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        let call_no = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(prompt.to_string());
+            calls.len()
+        };
+        if call_no == 1 {
+            self.entered.wait();
+            // Park until released; honour cancellation so a failing test
+            // still shuts the worker down instead of hanging. The poll
+            // interval is not a correctness dependency: the flag is the
+            // only thing that lets the call return.
+            while !self.release.load(Ordering::SeqCst) {
+                if should_cancel() {
+                    return Err("cancelled_by_user".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return Ok(LlmResponse {
+                tool_calls: Vec::new(),
+                content: r#"{"status":"ALL_FINISHED","final_answer":"BASE_DONE"}"#.to_string(),
+                model_name: "test-model".to_string(),
+                usage: UsageStats::zero(),
+                truncated: false,
+            });
+        }
+        // The request after the drain: answer one revoked key and one live
+        // key through the real tool; the next round finishes.
+        let content = if prompt.contains("REVKIT_LIVE") && call_no == 2 {
+            r#"{"status":"working","free_talk":"reply.","working_still_action":[{"external_reply":{"request_id":"rev_0_0","reply":"r","final":true}},{"external_reply":{"request_id":"live_0","reply":"r","final":true}}]}"#
+        } else {
+            r#"{"status":"ALL_FINISHED","final_answer":"REVKIT_DONE"}"#
+        };
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            content: content.to_string(),
+            model_name: "test-model".to_string(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        })
+    }
+}
+
+#[test]
+fn a_revoked_busy_request_is_skipped_at_drain_and_the_live_one_is_answered() {
+    let dir = tmp_dir("external_request_token_drain");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
     );
-    assert!(current
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "external_request_token_drain", 1),
+        RevocationBacklogModel {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::clone(&calls),
+        },
+    );
+    let handle = worker.handle();
+    handle
+        .run_turn("USER_TURN_BASE_REVKIT", None)
+        .expect("worker should accept the user turn");
+    // Hold the first model request; everything below happens while the
+    // worker is inside that call, so nothing drains yet.
+    entered.wait();
+    let revoked = agent_core::ExternalRequestRevocation::new();
+    let live = agent_core::ExternalRequestRevocation::new();
+    assert!(
+        handle
+            .try_add_external_request_with_images_context_command_id_and_revocation_after(
+                "rev_0_0",
+                "REVKIT_REVOKED_0",
+                None,
+                Vec::new(),
+                Some("cmd_rev_0_0".to_string()),
+                revoked.clone(),
+                || Ok(()),
+            )
+            .expect("busy external enqueue should not fail"),
+        "an open mailbox accepts the request that will be revoked"
+    );
+    assert!(
+        handle
+            .try_add_external_request_with_images_context_command_id_and_revocation_after(
+                "live_0",
+                "REVKIT_LIVE",
+                None,
+                Vec::new(),
+                Some("cmd_live_0".to_string()),
+                live,
+                || Ok(()),
+            )
+            .expect("live external enqueue should not fail"),
+        "an open mailbox accepts the live request"
+    );
+    // The Host revokes exactly one request, the way it does for a closed
+    // binding: by setting the token. Nothing is searched, nothing is queued.
+    revoked.revoke();
+    assert!(revoked.is_revoked(), "revocation is one-way and visible");
+    // Release the first request; the worker drains the supplements, skips the
+    // revoked one and runs the tool round. Collect the tool results from the
+    // worker's own event stream until the turn ends.
+    release.store(true, Ordering::SeqCst);
+    let mut tool_results = Vec::new();
+    let mut accepted_ids = Vec::new();
+    // The live key's reply waits for a Host receipt the fixture never sends
+    // (5s bound in the worker UI); leave room for that and the drain.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "turn did not finish in time; tool results so far: {tool_results:?}"
+        );
+        match worker
+            .events()
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("worker event stream must stay open until the turn ends")
+        {
+            CoreSessionWorkerEvent::CommandAccepted { command_id } => {
+                accepted_ids.push(command_id);
+            }
+            CoreSessionWorkerEvent::Topics(topics) => {
+                for topic in topics {
+                    if topic.payload["action"] == "external_reply"
+                        && topic.payload["event"] == "finish"
+                    {
+                        if let Some(preview) = topic.payload["tool_output_preview"].as_str() {
+                            tool_results.push(preview.to_string());
+                        }
+                    }
+                }
+            }
+            CoreSessionWorkerEvent::TurnFinished { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        !accepted_ids.iter().any(|id| id == "cmd_rev_0_0"),
+        "a revoked request is never accepted: {accepted_ids:?}"
+    );
+    assert!(
+        accepted_ids.iter().any(|id| id == "cmd_live_0"),
+        "the live request is accepted on dispatch: {accepted_ids:?}"
+    );
+    let second = calls.lock().unwrap().get(1).cloned();
+    assert!(
+        second
+            .as_deref()
+            .is_some_and(|prompt| !prompt.contains("REVKIT_REVOKED_0")),
+        "a revoked request never reaches the model"
+    );
+    assert_eq!(
+        tool_results.len(),
+        2,
+        "both external_reply calls produced a result: {tool_results:?}"
+    );
+    let refused = tool_results
         .iter()
-        .all(|keys| keys.len() <= MAX_PENDING_EXTERNAL_REPLY_KEYS));
-    assert!(
-        current.iter().flatten().any(|k| k.starts_with("full_19_")),
-        "the newest batch is kept: {:?}",
-        current.iter().map(Vec::len).collect::<Vec<_>>()
+        .filter(|result| result.contains("unknown_request_id"))
+        .count();
+    assert_eq!(
+        refused, 1,
+        "exactly the revoked key is refused and the live key keeps its right to be answered; got {tool_results:?}"
     );
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

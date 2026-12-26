@@ -2383,6 +2383,47 @@ pub trait TurnUi {
     }
 }
 
+/// One-way revocation handle for an external request. The Host creates one
+/// per admitted request and hands the same handle to Core with the request's
+/// supplement; revoking is a single atomic store that every holder observes.
+/// There is no release channel and no revocation history: a revoked request
+/// is never answerable again in this turn, and Core never keeps a list of
+/// closed keys that could be crowded out. Equality is handle identity: two
+/// different requests hold different tokens even when both are live.
+#[derive(Clone, Default)]
+pub struct ExternalRequestRevocation(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ExternalRequestRevocation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Irreversible for this token.
+    pub fn revoke(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Debug for ExternalRequestRevocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalRequestRevocation")
+            .field("state", &if self.is_revoked() { "revoked" } else { "live" })
+            .finish()
+    }
+}
+
+impl PartialEq for ExternalRequestRevocation {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ExternalRequestRevocation {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserSupplement {
     pub text: String,
@@ -2401,6 +2442,11 @@ pub struct UserSupplement {
     /// observation so the model addresses it on its own; the id lets the
     /// model route a structured reply back to exactly that requester.
     pub external_request_id: Option<String>,
+    /// The Host's one-way revocation handle for `external_request_id`. Core
+    /// consults it when the supplement drains and before every reply, so a
+    /// request revoked while queued never becomes answerable. `None` means
+    /// the caller carries no handle (local user input, legacy API).
+    pub revoked: Option<ExternalRequestRevocation>,
 }
 
 impl UserSupplement {
@@ -2411,6 +2457,7 @@ impl UserSupplement {
             system_input: false,
             images: Vec::new(),
             external_request_id: None,
+            revoked: None,
         }
     }
 
@@ -2423,6 +2470,7 @@ impl UserSupplement {
             system_input: true,
             images: Vec::new(),
             external_request_id: None,
+            revoked: None,
         }
     }
 
@@ -2436,7 +2484,14 @@ impl UserSupplement {
             system_input: true,
             images: Vec::new(),
             external_request_id: Some(request_id.into()),
+            revoked: None,
         }
+    }
+
+    /// Attaches the Host's revocation handle for this external request.
+    pub fn with_revocation(mut self, revoked: ExternalRequestRevocation) -> Self {
+        self.revoked = Some(revoked);
+        self
     }
 
     pub fn with_system_input(mut self, system_input: bool) -> Self {

@@ -5,7 +5,8 @@ use crate::external_reply::{execute_action, parse};
 use crate::host::{external_reply_topic_event, CORE_TOPIC_EXTERNAL_REPLY};
 use crate::response_protocol::ParsedAction;
 use crate::{
-    ActionExecution, ActionOutcome, ActionRuntime, AgentCore, ExternalReplyReceipt, UserSupplement,
+    ActionExecution, ActionOutcome, ActionRuntime, AgentCore, ExternalReplyReceipt,
+    ExternalRequestRevocation, UserSupplement,
 };
 use serde_json::json;
 use std::cell::RefCell;
@@ -116,10 +117,20 @@ impl ActionRuntime for HostRuntime {
 /// The model only sees a key once its request has been drained into the
 /// prompt; that is also when the tool appears.
 fn seen(core: &mut AgentCore, key: &str) {
+    seen_with(core, key, None);
+}
+
+/// Drains `key` into the prompt carrying the Host's revocation handle, exactly
+/// as the Session does for a queued external request.
+fn seen_with(core: &mut AgentCore, key: &str, revoked: Option<ExternalRequestRevocation>) {
     let audit =
         std::env::temp_dir().join(format!("ext_reply_audit_{}_{}.jsonl", key, crate::now_ms()));
+    let mut supplement = UserSupplement::external(key, format!("body for {key}"));
+    if let Some(revoked) = revoked {
+        supplement = supplement.with_revocation(revoked);
+    }
     let _ = core.append_user_supplements_with_context_and_audit(
-        vec![UserSupplement::external(key, format!("body for {key}"))],
+        vec![supplement],
         &audit,
         "session",
         "turn",
@@ -557,20 +568,21 @@ fn thirty_three_requests_each_answered_out_of_order_one_by_one() {
 }
 
 #[test]
-fn a_key_closed_before_its_supplement_drains_never_takes_a_slot() {
-    // The Host revokes a binding while the request's supplement is still
-    // queued for this turn. The release arrives first: the key is not in the
-    // list yet, and when the supplement drains it must not register either.
-    // The slot stays free for a live request; after the turn a fresh request
-    // with the same key is admitted normally.
-    let (mut core, dir) = setup("closed_before_drain");
+fn a_key_revoked_before_its_supplement_drains_never_takes_a_slot() {
+    // The Host revokes the request's handle while its supplement is still
+    // queued for this turn. The revocation is one-way: when the supplement
+    // drains it must not register, so the slot stays free for a live request.
+    // After the turn a fresh request with the same key is admitted normally:
+    // Core keeps no revocation history.
+    let (mut core, dir) = setup("revoked_before_drain");
     seen(&mut core, "ext_live");
-    core.close_external_reply_keys(["ext_revoked"]);
+    let revoked = ExternalRequestRevocation::new();
+    revoked.revoke();
     assert!(!core.external_reply_key_is_pending("ext_revoked"));
-    seen(&mut core, "ext_revoked");
+    seen_with(&mut core, "ext_revoked", Some(revoked.clone()));
     assert!(
         !core.external_reply_key_is_pending("ext_revoked"),
-        "a closed key does not register when its supplement drains"
+        "a revoked handle does not register when its supplement drains"
     );
     assert_eq!(core.pending_external_reply_keys(), ["ext_live"]);
     assert!(core.external_reply_key_is_pending("ext_live"));
@@ -581,62 +593,73 @@ fn a_key_closed_before_its_supplement_drains_never_takes_a_slot() {
         &mut runtime
     ))
     .contains("unknown_request_id"));
-    // Closing again is idempotent and closing an unknown key is harmless.
-    core.close_external_reply_keys(["ext_revoked", "ext_never_seen"]);
-    assert_eq!(core.pending_external_reply_keys(), ["ext_live"]);
-    // The turn ends: the closed set is forgotten with the pending list.
+    // The handle is shared: every clone observes the same revocation, and
+    // a live handle for a different request is never equal to it.
+    assert!(revoked.is_revoked());
+    assert_ne!(revoked, ExternalRequestRevocation::new());
+    // The turn ends: the pending list goes with its handles, so the next
+    // turn admits the same key as if nothing had happened.
     core.clear_pending_external_reply_keys();
     seen(&mut core, "ext_revoked");
     assert!(
         core.external_reply_key_is_pending("ext_revoked"),
         "a new turn may admit the same key again"
     );
-    // The closed list is not a history. Each mark is consumed when its
-    // supplement drains; a key that was already registered is simply
-    // forgotten and never takes a mark (no drain will consume it). So the
-    // list only ever holds keys still waiting to drain, and revocations
-    // interleaved with drains and registrations, well past the key bound,
-    // never crowd out a mark that is still needed.
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn revocations_interleaved_with_drains_well_past_the_bound_keep_every_invariant() {
+    // Six batches, each well past a third of the bound: registered keys are
+    // revoked after the model saw them (they leave the list at once), other
+    // keys are revoked before they drain (their drains are refused), only
+    // some of the undrained ones drain per batch, and a fresh live request is
+    // admitted after every batch. The cumulative number of distinct revoked
+    // keys is far above the bound; nothing is ever crowded out and nothing
+    // that was revoked ever comes back.
+    let (mut core, dir) = setup("revoked_interleaved");
     let cap = crate::MAX_PENDING_EXTERNAL_REPLY_KEYS;
     seen(&mut core, "ext_live_before");
+    let mut undrained: Vec<(String, ExternalRequestRevocation)> = Vec::new();
     for batch in 0..6 {
-        // Registered keys: closed after the model saw them. They leave the
-        // pending list at once and take no closed mark.
+        // Registered keys: revoked after the model saw them. They leave the
+        // pending list at once and never come back.
         for i in 0..cap / 3 {
             let key = format!("reg_{batch}_{i}");
-            seen(&mut core, &key);
+            let token = ExternalRequestRevocation::new();
+            seen_with(&mut core, &key, Some(token.clone()));
             assert!(core.external_reply_key_is_pending(&key), "{key} registered");
+            token.revoke();
+            assert!(!core.external_reply_key_is_pending(&key), "{key} revoked");
+            let mut runtime = HostRuntime::new(vec![(key.as_str(), true, "recorded")]);
+            assert!(text_of(execute_action(
+                &mut core,
+                &action(&key, "late"),
+                &mut runtime
+            ))
+            .contains("unknown_request_id"));
         }
-        core.close_external_reply_keys((0..cap / 3).map(|i| format!("reg_{batch}_{i}")));
-        assert!(
-            core.pending_external_reply_keys()
-                .iter()
-                .all(|k| !k.starts_with("reg_")),
-            "registered keys are forgotten when closed"
-        );
-        assert!(
-            core.external_reply_key_is_pending("ext_live_before"),
-            "the live key survives every batch"
-        );
-        // Unregistered keys: closed before their supplements drain. Their
-        // marks wait, and a drain consumes exactly one mark each.
-        core.close_external_reply_keys((0..cap / 3).map(|i| format!("undrained_{batch}_{i}")));
-        // Only some of them drain in this batch; the rest stay marked.
-        for i in 0..cap / 6 {
-            let key = format!("undrained_{batch}_{i}");
-            seen(&mut core, &key);
+        // Unregistered keys: revoked before their supplements drain.
+        for i in 0..cap / 3 {
+            let token = ExternalRequestRevocation::new();
+            token.revoke();
+            undrained.push((format!("undrained_{batch}_{i}"), token));
+        }
+        // Only some of them drain in this batch; the rest stay queued.
+        let drain_now = (cap / 6).min(undrained.len());
+        for (key, token) in undrained.drain(..drain_now) {
+            seen_with(&mut core, &key, Some(token));
             assert!(
                 !core.external_reply_key_is_pending(&key),
-                "{key} refused after close"
+                "{key} refused after revoke"
             );
         }
-        // A newly admitted request is answerable after every batch, and
-        // the marks of the keys that did not drain still hold.
+        // A newly admitted request is answerable after every batch.
         let live = format!("live_{batch}");
         seen(&mut core, &live);
         assert!(
             core.external_reply_key_is_pending(&live),
-            "{live} admitted while marks are pending"
+            "{live} admitted while revoked handles are pending"
         );
         let mut runtime = HostRuntime::new(vec![(live.as_str(), true, "recorded")]);
         assert!(text_of(execute_action(
@@ -646,28 +669,146 @@ fn a_key_closed_before_its_supplement_drains_never_takes_a_slot() {
         ))
         .contains("recorded"));
         assert!(!core.external_reply_key_is_pending(&live));
-        let held = format!("undrained_{batch}_{}", cap / 3 - 1);
-        seen(&mut core, &held);
         assert!(
-            !core.external_reply_key_is_pending(&held),
-            "{held} still refused: its mark was not crowded out"
+            core.external_reply_key_is_pending("ext_live_before"),
+            "the live key survives every batch"
+        );
+        // Draining every remaining revoked handle leaves nothing behind.
+        for (key, token) in undrained.drain(..) {
+            seen_with(&mut core, &key, Some(token));
+            assert!(
+                !core.external_reply_key_is_pending(&key),
+                "{key} refused after revoke"
+            );
+        }
+        assert_eq!(core.pending_external_reply_keys(), ["ext_live_before"]);
+        assert!(
+            core.capabilities.contains_tool("external_reply"),
+            "the tool stays visible while a live key remains"
         );
     }
-    assert!(
-        core.external_reply_key_is_pending("ext_live_before"),
-        "admitted before all revocations, still answerable"
-    );
-    let pending = core.pending_external_reply_keys();
-    assert!(
-        pending.iter().all(|k| !k.starts_with("reg_")
-            && !k.starts_with("undrained_")
-            && !k.starts_with("live_")),
-        "only live keys remain: {pending:?}"
-    );
-    // The turn ends: every mark is forgotten, and the next turn admits keys
-    // that were closed here as if nothing had happened.
+    // The turn ends: no revocation survives, and the next turn admits keys
+    // that were revoked here as if nothing had happened.
     core.clear_pending_external_reply_keys();
-    seen(&mut core, "undrained_0_0");
-    assert!(core.external_reply_key_is_pending("undrained_0_0"));
+    seen(&mut core, "reg_0_0");
+    assert!(core.external_reply_key_is_pending("reg_0_0"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_revoked_key_never_registers_when_its_supplement_drains_late() {
+    // More distinct keys than the bound are revoked in one turn, as the Host
+    // does when it queues several release rounds while the model is busy.
+    // Each one that drains afterwards must not come back as answerable and
+    // must not take a slot from a request admitted later. Core has no closed
+    // list to overflow: the handle itself is the verdict.
+    let (mut core, dir) = setup("revoked_late_drain");
+    let cap = crate::MAX_PENDING_EXTERNAL_REPLY_KEYS;
+    seen(&mut core, "ext_live_before");
+    let mut tokens: Vec<(String, ExternalRequestRevocation)> = (0..cap + 1)
+        .map(|i| {
+            (
+                format!("undrained_{i:04}"),
+                ExternalRequestRevocation::new(),
+            )
+        })
+        .collect();
+    for (_, token) in &tokens {
+        token.revoke();
+    }
+    // The first revoked key drains late: it stays refused.
+    let (first, first_token) = tokens.remove(0);
+    seen_with(&mut core, &first, Some(first_token));
+    assert!(
+        !core.external_reply_key_is_pending(&first),
+        "a revoked key does not register when its supplement drains late"
+    );
+    assert_eq!(
+        core.pending_external_reply_keys(),
+        ["ext_live_before"],
+        "the refused late drain takes no slot"
+    );
+    // Every other revoked key drains late too: all refused, no capacity taken.
+    for (key, token) in tokens {
+        seen_with(&mut core, &key, Some(token));
+        assert!(!core.external_reply_key_is_pending(&key), "{key} refused");
+    }
+    assert_eq!(core.pending_external_reply_keys(), ["ext_live_before"]);
+    // A guessed reply to a revoked key is refused like any unknown key.
+    let mut runtime = HostRuntime::new(vec![("ext_live_after", true, "recorded")]);
+    assert!(text_of(execute_action(
+        &mut core,
+        &action(&first, "late"),
+        &mut runtime
+    ))
+    .contains("unknown_request_id"));
+    // A request admitted afterwards is answerable.
+    seen(&mut core, "ext_live_after");
+    assert!(core.external_reply_key_is_pending("ext_live_after"));
+    assert!(core.external_reply_key_is_pending("ext_live_before"));
+    assert!(text_of(execute_action(
+        &mut core,
+        &action("ext_live_after", "answer"),
+        &mut runtime
+    ))
+    .contains("recorded"));
+    // The turn ends: no revocation history survives, so a new turn may admit
+    // the same key again.
+    core.clear_pending_external_reply_keys();
+    seen(&mut core, &first);
+    assert!(
+        core.external_reply_key_is_pending(&first),
+        "a new turn may admit the same key again"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_live_key_registers_while_full_because_revoked_entries_are_cleared_first() {
+    // The list is at the bound, but some of its entries were revoked after
+    // they drained. A new live request must still register: the dead entries
+    // are cleared before capacity is judged, and the list never exceeds the
+    // bound.
+    let (mut core, dir) = setup("full_with_revoked");
+    let cap = crate::MAX_PENDING_EXTERNAL_REPLY_KEYS;
+    let mut handles: Vec<(String, ExternalRequestRevocation)> = Vec::new();
+    for i in 0..cap {
+        let key = format!("ext_{i:03}");
+        let token = ExternalRequestRevocation::new();
+        seen_with(&mut core, &key, Some(token.clone()));
+        assert!(core.external_reply_key_is_pending(&key), "{key} registered");
+        handles.push((key, token));
+    }
+    assert_eq!(core.pending_external_reply_keys().len(), cap);
+    // Full: a further live key is refused for capacity, nothing is evicted.
+    seen(&mut core, "ext_over");
+    assert!(!core.external_reply_key_is_pending("ext_over"));
+    assert_eq!(core.pending_external_reply_keys().len(), cap);
+    // Revoke a third of the registered keys after the model saw them. They
+    // stop being answerable at once; the list still holds them until the next
+    // mutating pass.
+    for (key, token) in handles.iter().take(cap / 3) {
+        token.revoke();
+        assert!(!core.external_reply_key_is_pending(key), "{key} revoked");
+    }
+    assert_eq!(core.pending_external_reply_keys().len(), cap - cap / 3);
+    // A new live key registers although the raw list was full: dead entries
+    // are cleared first, and the live ones are never evicted.
+    seen(&mut core, "ext_live_late");
+    assert!(
+        core.external_reply_key_is_pending("ext_live_late"),
+        "a live key registers while the list is full of revoked entries"
+    );
+    assert_eq!(core.pending_external_reply_keys().len(), cap - cap / 3 + 1);
+    assert!(core.external_reply_key_is_pending(&handles[cap - 1].0.clone()));
+    // Filling up to the bound again refuses the next one for capacity.
+    let mut extra = 0;
+    while core.pending_external_reply_keys().len() < cap {
+        seen(&mut core, &format!("ext_fill_{extra:03}"));
+        extra += 1;
+    }
+    seen(&mut core, "ext_over_again");
+    assert!(!core.external_reply_key_is_pending("ext_over_again"));
+    assert!(core.external_reply_key_is_pending("ext_live_late"));
     std::fs::remove_dir_all(dir).ok();
 }

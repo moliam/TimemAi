@@ -109,7 +109,10 @@ fn external_requires_live_key_and_respects_byte_budget_and_final() {
         run(&mut core, &mut sink, plan("denied", false)).status,
         ActionStatus::Failed
     );
-    core.register_pending_external_reply_key("req_test".into());
+    core.register_pending_external_reply_key(
+        "req_test".into(),
+        crate::ExternalRequestRevocation::new(),
+    );
     assert_eq!(
         run(&mut core, &mut sink, plan(&"汉".repeat(3000), true)).status,
         ActionStatus::Failed
@@ -288,7 +291,10 @@ fn confirmed_transfer_only_finishes_once_with_safe_label() {
         json!({"external_reply":{"request_id":"req_test"}}),
     ] {
         let (mut core, mut sink, root) = fixture("delivery");
-        core.register_pending_external_reply_key("req_test".into());
+        core.register_pending_external_reply_key(
+            "req_test".into(),
+            crate::ExternalRequestRevocation::new(),
+        );
         let mut args = target.clone();
         args["parts"] = json!([{"text":"private```"}]);
         args["as_final_answer"] = json!(true);

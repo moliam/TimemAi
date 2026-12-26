@@ -386,7 +386,6 @@ enum CoreSessionWorkerCommand {
     },
     RuntimeConfigUpdated,
     MaxRoundsUpdated,
-    ExternalReplyKeysReleased,
     ModelToolResultBytesUpdated,
     UpdateApiKey {
         api_key: String,
@@ -512,6 +511,12 @@ struct QueuedSupplement {
     /// deadline, but keeps its own origin (the requester's id) so the Host
     /// can resolve its reply.
     external_request_id: Option<String>,
+    /// Host-owned one-way revocation for this external request. The Host
+    /// creates one token per request and revokes by setting it; Core Session
+    /// only reads it when the item leaves the queue (drain or Host handoff),
+    /// rolls back the command-id reservation and skips the item. There is no
+    /// revocation history, table or batch: the token dies with the item.
+    revoked: Option<agent_core::ExternalRequestRevocation>,
     queued_at: Instant,
     /// Manual context-compression request normalized onto the supplement
     /// shuttle: it rides the dispatch timeout to force the next model
@@ -533,10 +538,6 @@ enum PendingRuntimeUpdate {
     UserSystemPrompt(String),
     TeamSystemPrompt(String),
     ExternalReplyGuidance(agent_core::ExternalReplyGuidance),
-    /// Request keys the Host closed (revoked binding, closed or expired
-    /// request) that the model must no longer answer. Bounded per update by
-    /// the caller; applied at the next request boundary like the guidance.
-    ReleaseExternalReplyKeys(Vec<String>),
     ModelToolResultBytes(usize),
     ContextCompressThresholdPercent(u8),
     ModelServiceRoute {
@@ -545,10 +546,6 @@ enum PendingRuntimeUpdate {
     },
 }
 
-/// Bounded number of pending key-release batches (each at most the Host's
-/// admission bound of distinct keys), so the keys waiting for a request
-/// boundary have a hard ceiling.
-const MAX_PENDING_RELEASES: usize = 16;
 const CORE_COMMAND_ID_CAPACITY: usize = 1_024;
 
 #[derive(Default)]
@@ -743,6 +740,32 @@ impl CoreSessionWorkerHandle {
         )
     }
 
+    /// `run_turn_batch_with_supplements_and_images` for a mixed Host handoff
+    /// whose external requests carry Host-owned revocation tokens (looked up
+    /// by `external_request_id`). Local input and images are unaffected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_turn_batch_with_supplements_images_and_revocation_tokens(
+        &self,
+        input: impl Into<String>,
+        additional_context: Option<String>,
+        command_id: Option<String>,
+        supplements: Vec<(agent_core::UserSupplement, Option<String>)>,
+        images: Vec<agent_core::ModelImagePart>,
+        revocation_tokens: &[(String, agent_core::ExternalRequestRevocation)],
+    ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_kind_and_tokens(
+            input,
+            additional_context,
+            command_id,
+            supplements,
+            false,
+            false,
+            images,
+            revocation_tokens,
+            true,
+        )
+    }
+
     /// Starts a Turn scoped to one or more external requests the Host admitted
     /// while the Agent was idle. The Turn's own input is a runtime observation
     /// (never a user question) and each request rides as an initial supplement
@@ -761,6 +784,30 @@ impl CoreSessionWorkerHandle {
             false,
             true,
             Vec::new(),
+        )
+    }
+
+    /// `run_external_request_turn` whose external requests carry Host-owned
+    /// revocation tokens, looked up by request key (`external_request_id`).
+    /// A token set before the worker takes the initial batch makes that
+    /// request skipped (command-id reservation rolled back) exactly like a
+    /// busy one: the Host revokes by setting its token, never by searching
+    /// the queue.
+    pub fn run_external_request_turn_with_revocation_tokens(
+        &self,
+        requests: Vec<(agent_core::UserSupplement, Option<String>)>,
+        revocation_tokens: &[(String, agent_core::ExternalRequestRevocation)],
+    ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_kind_and_tokens(
+            agent_core::EXTERNAL_REQUEST_TURN_INPUT.to_string(),
+            None,
+            None,
+            requests,
+            false,
+            true,
+            Vec::new(),
+            revocation_tokens,
+            true,
         )
     }
 
@@ -794,6 +841,46 @@ impl CoreSessionWorkerHandle {
         system_input: bool,
         turn_images: Vec<agent_core::ModelImagePart>,
     ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_kind_and_tokens(
+            input,
+            additional_context,
+            command_id,
+            supplements,
+            direct_resume,
+            system_input,
+            turn_images,
+            &[],
+            false,
+        )
+    }
+
+    /// `require_tokens` is set only by the revocable entries: there every
+    /// external request must be bound to a token (fail closed). The legacy
+    /// entries pass `false` and keep their contract: no token, never skipped.
+    #[allow(clippy::too_many_arguments)]
+    fn run_turn_batch_with_supplements_kind_and_tokens(
+        &self,
+        input: impl Into<String>,
+        additional_context: Option<String>,
+        command_id: Option<String>,
+        supplements: Vec<(agent_core::UserSupplement, Option<String>)>,
+        direct_resume: bool,
+        system_input: bool,
+        turn_images: Vec<agent_core::ModelImagePart>,
+        revocation_tokens: &[(String, agent_core::ExternalRequestRevocation)],
+        require_tokens: bool,
+    ) -> Result<(), String> {
+        if require_tokens {
+            if let Some(key) = supplements.iter().find_map(|(supplement, _)| {
+                supplement.external_request_id.as_deref().filter(|key| {
+                    !revocation_tokens
+                        .iter()
+                        .any(|(token_key, _)| token_key == key)
+                })
+            }) {
+                return Err(format!("external_request_revocation_token_missing:{key}"));
+            }
+        }
         if self.shutdown_requested.load(Ordering::SeqCst) {
             return Err("core_session_worker_stopped".to_string());
         }
@@ -846,6 +933,12 @@ impl CoreSessionWorkerHandle {
                 initial_supplements: supplements
                     .into_iter()
                     .map(|(supplement, command_id)| QueuedSupplement {
+                        revoked: supplement.external_request_id.as_deref().and_then(|key| {
+                            revocation_tokens
+                                .iter()
+                                .find(|(token_key, _)| token_key == key)
+                                .map(|(_, token)| token.clone())
+                        }),
                         text: supplement.text,
                         additional_context: supplement.additional_context,
                         images: Vec::new(),
@@ -929,6 +1022,7 @@ impl CoreSessionWorkerHandle {
                     command_id: None,
                     system_input: false,
                     external_request_id: None,
+                    revoked: None,
                     queued_at: Instant::now(),
                     manual_context_compress: false,
                 });
@@ -963,6 +1057,7 @@ impl CoreSessionWorkerHandle {
             command_id: None,
             system_input: false,
             external_request_id: None,
+            revoked: None,
             queued_at: Instant::now(),
             manual_context_compress: false,
         });
@@ -1026,6 +1121,7 @@ impl CoreSessionWorkerHandle {
             command_id,
             false,
             None,
+            None,
             before_enqueue,
         )
     }
@@ -1053,6 +1149,37 @@ impl CoreSessionWorkerHandle {
             command_id,
             false,
             Some(request_id.into()),
+            None,
+            before_enqueue,
+        )
+    }
+
+    /// Busy external request with its Host-owned revocation token (and the
+    /// unified context/images parameters every admission path shares). The
+    /// token travels with the queue item; setting it later skips the item at
+    /// drain (or Host handoff) and rolls back its command-id reservation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_add_external_request_with_images_context_command_id_and_revocation_after<F>(
+        &self,
+        request_id: impl Into<String>,
+        text: impl Into<String>,
+        additional_context: Option<String>,
+        images: Vec<agent_core::ModelImagePart>,
+        command_id: Option<String>,
+        revoked: agent_core::ExternalRequestRevocation,
+        before_enqueue: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        self.enqueue_supplement_with_context_and_command_id_after(
+            text,
+            additional_context,
+            images,
+            command_id,
+            false,
+            Some(request_id.into()),
+            Some(revoked),
             before_enqueue,
         )
     }
@@ -1077,6 +1204,7 @@ impl CoreSessionWorkerHandle {
             command_id,
             true,
             None,
+            None,
             before_enqueue,
         )
     }
@@ -1090,6 +1218,7 @@ impl CoreSessionWorkerHandle {
         command_id: Option<String>,
         system_input: bool,
         external_request_id: Option<String>,
+        revoked: Option<agent_core::ExternalRequestRevocation>,
         before_enqueue: F,
     ) -> Result<bool, String>
     where
@@ -1126,6 +1255,7 @@ impl CoreSessionWorkerHandle {
             command_id,
             system_input,
             external_request_id,
+            revoked,
             queued_at: Instant::now(),
             manual_context_compress: false,
         });
@@ -1161,6 +1291,7 @@ impl CoreSessionWorkerHandle {
             command_id: None,
             system_input: false,
             external_request_id: None,
+            revoked: None,
             queued_at: Instant::now(),
             manual_context_compress: true,
         });
@@ -1400,81 +1531,6 @@ impl CoreSessionWorkerHandle {
         pending.retain(|update| !matches!(update, PendingRuntimeUpdate::TeamSystemPrompt(_)));
         pending.push(PendingRuntimeUpdate::TeamSystemPrompt(text));
         Ok(())
-    }
-
-    /// Selects which external-reply runtime guidance the next request renders.
-    /// Forget external request keys the Host closed, so a revoked request
-    /// stops occupying the answerable list before the turn ends. Idempotent;
-    /// a key the model never saw is simply unknown. Applied at the next
-    /// request boundary, never persisted, never projected.
-    pub fn release_external_reply_keys(&self, keys: Vec<String>) -> Result<(), String> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        if self.shutdown_requested.load(Ordering::SeqCst) {
-            return Err("core_session_worker_stopped".to_string());
-        }
-        // Revocations are carried to the worker in bounded batches, not
-        // one update per revocation (the pending queue would grow with every
-        // PUT) and not one unbounded list. A batch holds at most the Host's
-        // admission bound of distinct keys; a full batch is left for the next
-        // boundary and a new one is opened. At most MAX_PENDING_RELEASES
-        // batches wait, so the keys in flight here have a hard ceiling; past
-        // it the oldest batch makes room (only reachable after that many
-        // full admission-and-revoke cycles between two model rounds, and
-        // the Core still refuses any reply to a key the Host closed).
-        let mut keys = keys;
-        keys.sort();
-        keys.dedup();
-        let mut pending = self
-            .pending_runtime_updates
-            .lock()
-            .map_err(|_| "core_runtime_update_poisoned")?;
-        let bound = agent_core::MAX_PENDING_EXTERNAL_REPLY_KEYS;
-        let mut batches: Vec<usize> = pending
-            .iter()
-            .enumerate()
-            .filter_map(|(index, update)| {
-                matches!(update, PendingRuntimeUpdate::ReleaseExternalReplyKeys(_)).then_some(index)
-            })
-            .collect();
-        while batches.len() >= MAX_PENDING_RELEASES {
-            pending.remove(batches.remove(0));
-            for index in &mut batches {
-                *index -= 1;
-            }
-        }
-        let mut added = false;
-        for key in keys {
-            let mut placed = false;
-            for &index in &batches {
-                if let PendingRuntimeUpdate::ReleaseExternalReplyKeys(waiting) = &mut pending[index]
-                {
-                    if waiting.contains(&key) {
-                        placed = true;
-                        break;
-                    }
-                    if waiting.len() < bound {
-                        waiting.push(key.clone());
-                        placed = true;
-                        added = true;
-                        break;
-                    }
-                }
-            }
-            if !placed {
-                pending.push(PendingRuntimeUpdate::ReleaseExternalReplyKeys(vec![key]));
-                batches.push(pending.len() - 1);
-                added = true;
-            }
-        }
-        drop(pending);
-        if !added {
-            return Ok(());
-        }
-        self.command_tx
-            .send(CoreSessionWorkerCommand::ExternalReplyKeysReleased)
-            .map_err(|_| "core_session_worker_stopped".to_string())
     }
 
     /// Coalesced like the user prompt; applied at the next request boundary
@@ -2569,8 +2625,7 @@ impl CoreSessionWorker {
                         core.notify_runtime_config_changed();
                     }
                     CoreSessionWorkerCommand::RuntimeConfigUpdated
-                    | CoreSessionWorkerCommand::MaxRoundsUpdated
-                    | CoreSessionWorkerCommand::ExternalReplyKeysReleased => {
+                    | CoreSessionWorkerCommand::MaxRoundsUpdated => {
                         ui.apply_pending_runtime_updates(&mut core, &mut config);
                     }
                     CoreSessionWorkerCommand::ModelToolResultBytesUpdated => {
@@ -2992,12 +3047,6 @@ fn apply_worker_runtime_update(
     use agent_core::RuntimeConfigField;
 
     match update {
-        PendingRuntimeUpdate::ReleaseExternalReplyKeys(keys) => {
-            // Also blocks a supplement still queued for this turn from
-            // registering the same key afterwards; a plain forget would let
-            // it take a slot again at the next drain.
-            core.close_external_reply_keys(keys);
-        }
         PendingRuntimeUpdate::Config { field, value } => match field {
             RuntimeConfigField::Model => {
                 config.model = value;
@@ -3719,6 +3768,21 @@ impl WorkerTurnUi {
     ) -> Vec<agent_core::UserSupplement> {
         let mut supplements = Vec::new();
         for queued in queued {
+            if queued
+                .revoked
+                .as_ref()
+                .is_some_and(|token| token.is_revoked())
+            {
+                // Revoked by the Host before it reached the model: never
+                // accepted, so no ack; the reservation is released so the
+                // same command id can be resubmitted.
+                if let Some(command_id) = queued.command_id.as_deref() {
+                    if let Ok(mut command_ids) = self.command_ids.lock() {
+                        command_ids.rollback(command_id);
+                    }
+                }
+                continue;
+            }
             if let Some(command_id) = queued.command_id {
                 publish_command_accepted(&self.event_tx, &self.command_ids, command_id);
             }
@@ -3727,6 +3791,7 @@ impl WorkerTurnUi {
                 continue;
             }
             let images = queued.images;
+            let revoked = queued.revoked;
             supplements.push(
                 if queued.system_input {
                     agent_core::UserSupplement::runtime(queued.text, queued.additional_context)
@@ -3737,6 +3802,9 @@ impl WorkerTurnUi {
             );
             if let Some(last) = supplements.last_mut() {
                 last.external_request_id = queued.external_request_id;
+                // Core decides answerability from the token at registration;
+                // Session never keeps a closed-key history.
+                last.revoked = revoked;
             }
         }
         supplements
@@ -3771,6 +3839,18 @@ impl WorkerTurnUi {
         let mut supplements = Vec::new();
         let mut compact = self.manual_compact_requested.swap(false, Ordering::SeqCst);
         for queued in queued {
+            if queued
+                .revoked
+                .as_ref()
+                .is_some_and(|token| token.is_revoked())
+            {
+                if let Some(command_id) = queued.command_id.as_deref() {
+                    if let Ok(mut command_ids) = self.command_ids.lock() {
+                        command_ids.rollback(command_id);
+                    }
+                }
+                continue;
+            }
             if let Some(command_id) = queued.command_id.as_ref() {
                 publish_command_accepted(&self.event_tx, &self.command_ids, command_id.clone());
             }

@@ -266,8 +266,21 @@ impl Runtime {
         self.with_token(id, token, epoch, |_| ()).is_some()
     }
 
-    pub(super) fn result_scope(&self, id: &str, token: &str, epoch: u64) -> Option<String> {
-        self.with_token(id, token, epoch, |b| b.result_scope.clone())
+    pub(super) fn binding_identity(
+        &self,
+        id: &str,
+        token: &str,
+        epoch: u64,
+    ) -> Option<(String, FeishuBinding)> {
+        self.with_token(id, token, epoch, |b| {
+            (
+                b.result_scope.clone(),
+                FeishuBinding {
+                    profile: b.profile.clone(),
+                    app_id: Some(b.app_id.clone()),
+                },
+            )
+        })
     }
 }
 
@@ -967,16 +980,13 @@ fn revoked_profiles(saved: &ExternalAccessSettings, next: &ExternalAccessSetting
 /// Persist `next` under the Web command lock order. Every binding the update
 /// removes or re-identifies is revoked; the others keep running. Returns the
 /// revoked gateways so the caller can stop them outside the lock.
-/// Persist `next` and revoke what it removes. Returns the gateways to stop
-/// and the request keys the worker must forget; the caller does both after
-/// every lock here is released.
 fn persist(
     state: &AppState,
     id: &str,
     epoch: u64,
     previous: &Previous,
     next: &ExternalAccessSettings,
-) -> Result<(Vec<Binding>, Vec<(String, String)>), Failure> {
+) -> Result<Vec<Binding>, Failure> {
     // Same lock order as Web commands; write barrier serializes with Agent API admission.
     let _barrier = state
         .command_global_barrier
@@ -994,16 +1004,12 @@ fn persist(
     let mut sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
     let session = sessions.get_mut(id).ok_or(NOT_FOUND)?;
     saved_matches(session, previous)?;
-    let revoke_all_feishu = next.feishu_binding_count() == 0;
-    let revoke_general =
-        previous.general_enabled == Some(true) && next.general_enabled != Some(true);
     let mut bindings = state
         .external_access
         .bindings
         .lock()
         .map_err(|_| UNAVAILABLE)?;
     let saved_before = session.external_access.clone();
-    let mut released = Vec::new();
     if &session.external_access != next {
         let mut stored = stored_session_from_web_session_with_store(&store, session);
         stored.external_access.clone_from(next);
@@ -1016,11 +1022,7 @@ fn persist(
         // Scoped requests of a revoked binding lose their permit with the
         // binding itself; the general API and every other binding are
         // untouched unless they are the ones being changed.
-        released.extend(
-            state
-                .agent_api
-                .revoke(id, revoke_general, revoke_all_feishu),
-        );
+        state.agent_api.revoke_removed(id, next);
         session.external_access.clone_from(next);
         if let Ok(manager) = state.manager.lock() {
             for worker in &session.workers {
@@ -1050,23 +1052,13 @@ fn persist(
             bindings.remove(&key)
         })
         .collect();
-    if !revoked.is_empty() {
-        // Only requests of the revoked bindings go; `revoke` above is
-        // all-or-nothing per channel, so drop the per-binding ones precisely.
-        released.extend(state.agent_api.revoke_bindings(
-            id,
-            &revoked.iter().map(|b| b.token.as_str()).collect::<Vec<_>>(),
-        ));
-    }
     // Only this Agent's own children count; another Agent's listener never
     // makes this one accept external input.
     let listening = bindings
         .iter()
         .any(|(key, b)| key.session == id && b.epoch == epoch && b.listening());
     project_input(state, session, listening);
-    released.sort();
-    released.dedup();
-    Ok((revoked, released))
+    Ok(revoked)
 }
 
 fn token(prefix: &str) -> Result<String, &'static str> {
@@ -1370,7 +1362,7 @@ pub(super) async fn put(
     let key = id.clone();
     let candidate = next.clone();
     let previous = update.previous;
-    let (revoked, released) = match tokio::task::spawn_blocking(move || {
+    let revoked = match tokio::task::spawn_blocking(move || {
         persist(&worker, &key, epoch, &previous, &candidate)
     })
     .await
@@ -1384,11 +1376,6 @@ pub(super) async fn put(
             gateway.stop().await;
         }
     }
-    // Now that no lock is held: the owning worker forgets the closed keys so
-    // they stop occupying the answerable list, and refuses to register the
-    // same key again if its supplement was still queued for this turn (the
-    // Host refuses any reply to it either way).
-    release_external_reply_keys(&state, &id, &released);
     // Start every binding that is not running yet (new ones, and ones the
     // user re-saved to reconnect). A binding that cannot start records its
     // own failure code in the binding table; it never starts a child.
@@ -1405,49 +1392,6 @@ pub(super) async fn put(
         Err(failure) => (Vec::new(), Some(failure)),
     };
     projection(&state, &id, epoch, profiles.0, profiles.1)
-}
-
-/// Tell the worker that owns each closed request to forget its key. Only the
-/// owner is told: another worker never holds this key, and a broadcast would
-/// grow every worker's pending queue for nothing. Outside all locks; a
-/// stopped worker has nothing to forget. Bounded per worker by the Core's
-/// own key bound.
-fn release_external_reply_keys(state: &AppState, id: &str, keys: &[(String, String)]) {
-    if keys.is_empty() {
-        return;
-    }
-    let live: Vec<String> = state
-        .sessions
-        .lock()
-        .ok()
-        .and_then(|sessions| {
-            sessions
-                .get(id)
-                .map(|s| s.workers.iter().map(|w| w.worker_id.clone()).collect())
-        })
-        .unwrap_or_default();
-    let mut per_worker: HashMap<String, Vec<String>> = HashMap::new();
-    for (key, worker) in keys {
-        if live.contains(worker) {
-            per_worker
-                .entry(worker.clone())
-                .or_default()
-                .push(key.clone());
-        }
-    }
-    let Ok(manager) = state.manager.lock() else {
-        return;
-    };
-    for (worker, keys) in per_worker {
-        if let Some(handle) = manager.handle(&worker) {
-            if let Err(error) = handle.release_external_reply_keys(keys) {
-                state.runtime_log.record(
-                    "external_reply_key_release_failed",
-                    json!({"reason": error}),
-                );
-            }
-        }
-    }
 }
 
 /// Keep the reason a binding did not start so the projection can show it per

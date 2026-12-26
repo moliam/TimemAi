@@ -16290,10 +16290,13 @@ fn submit_turn_with_kind_and_scope(
     let additional_context =
         session_context_with_roles(state, session_id, &attachments, &worker_roles)?;
     let enqueue_result = if let Some(key) = external_key {
-        worker.run_external_request_turn(vec![(
-            agent_core::UserSupplement::external(key, text),
-            command_id.map(str::to_owned),
-        )])
+        worker.run_external_request_turn_with_revocation_tokens(
+            vec![(
+                agent_core::UserSupplement::external(key, text),
+                command_id.map(str::to_owned),
+            )],
+            &[agent_api::revocation_token(state, session_id, key)?],
+        )
     } else if legacy_external {
         worker.run_system_turn_with_command_id(
             format!("{}\n{text}", agent_core::EXTERNAL_LEGACY_REQUEST_FRAME),
@@ -16474,10 +16477,13 @@ fn resolve_work_instruction_decision(
             }
             return Err("external_access_disabled".into());
         }
-        worker.run_external_request_turn(vec![(
-            agent_core::UserSupplement::external(key, pending.text),
-            pending.command_id,
-        )])?;
+        worker.run_external_request_turn_with_revocation_tokens(
+            vec![(
+                agent_core::UserSupplement::external(&key, pending.text),
+                pending.command_id,
+            )],
+            &[agent_api::revocation_token(state, session_id, &key)?],
+        )?;
     } else if pending.legacy_external {
         worker.run_system_turn_with_command_id(
             format!(
@@ -22913,6 +22919,22 @@ fn resubmit_unconsumed_supplements(
                 .map(|session| std::mem::take(&mut session.pending_unconsumed_supplements))
         })
         .unwrap_or_default();
+    // A settings change must see either the old turn or the whole rebound
+    // batch. Use the same admission barrier as POST, before any session lock.
+    let _admission = if supplements.iter().any(|s| s.external_request_id.is_some()) {
+        match state.command_global_barrier.read() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                state
+                    .runtime_log
+                    .record("external_handoff_barrier_poisoned", json!({}));
+                supplements.retain(|item| item.external_request_id.is_none());
+                None
+            }
+        }
+    } else {
+        None
+    };
     supplements.retain(|item| {
         item.external_request_id
             .as_deref()
@@ -22923,10 +22945,13 @@ fn resubmit_unconsumed_supplements(
     }
     let text = supplements
         .iter()
+        .filter(|item| item.external_request_id.is_none())
         .map(|supplement| supplement.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
-    match submit_unconsumed_supplement_handoff(state, session_id, &supplements) {
+    let result = submit_unconsumed_supplement_handoff(state, session_id, &supplements);
+    drop(_admission);
+    match result {
         Ok(turn) => {
             publish_core_semantic(
                 state,
@@ -23158,22 +23183,25 @@ fn submit_unconsumed_supplement_handoff(
                     .map(|key| (agent_core::UserSupplement::external(key, &item.text), None))
             })
             .collect::<Vec<_>>();
+        let mut tokens = Vec::with_capacity(external.len());
         for item in supplements
             .iter()
             .filter_map(|item| item.external_request_id.as_deref())
         {
             agent_api::bind_turn(state, session_id, &turn.turn_id, item)?;
+            tokens.push(agent_api::revocation_token(state, session_id, item)?);
         }
         if !external.is_empty() {
             if input.is_empty() {
-                worker.run_external_request_turn(external)
+                worker.run_external_request_turn_with_revocation_tokens(external, &tokens)
             } else {
-                worker.run_turn_batch_with_supplements_and_images(
+                worker.run_turn_batch_with_supplements_images_and_revocation_tokens(
                     input,
                     additional_context,
                     None,
                     external,
                     turn_image_parts(&attachments)?,
+                    &tokens,
                 )
             }
         } else if system_handoff {

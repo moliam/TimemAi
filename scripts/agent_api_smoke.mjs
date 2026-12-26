@@ -50,6 +50,8 @@ let bulkOneOrder = [];
 const scopedPrompts = [];
 let legacyHttpMessages;
 let localUserMessages;
+let releaseRevocation;
+const revocationGate = new Promise((done) => { releaseRevocation = done; });
 let unblockFirstScoped;
 const holdFirstScoped = new Promise((done) => { unblockFirstScoped = done; });
 let release = () => {};
@@ -110,8 +112,9 @@ const model = createServer(async (req, res) => {
       const key = keys.find((id) => !sentScoped.has(id + ":final") && !bulkReplies.has(id));
       if (key) {
         const part = frames.split(`request_id=${key}`)[1];
-        const tag = part.split("EXTERNAL_REQUEST_WHILE_WORKING")[0].match(/first-scoped-marker|second-scoped-marker|hello from managed feishu|hello from second feishu|multi-http-marker/)?.[0];
+        const tag = part.split("EXTERNAL_REQUEST_WHILE_WORKING")[0].match(/first-scoped-marker|second-scoped-marker|hello from managed feishu|hello from second feishu|multi-http-marker|held-before-revoke|queued-before-revoke|fresh-after-regrant/)?.[0];
         assert(tag, `expected known scoped text for ${key}`);
+        if (tag === "held-before-revoke") await revocationGate;
         const final = tag !== "first-scoped-marker" || sentScoped.has(key + ":progress");
         sentScoped.add(key + (final ? ":final" : ":progress"));
         const reply = tag === "hello from managed feishu" ? finished : `${tag}:${final ? "answer" : "receipt"}`;
@@ -539,6 +542,31 @@ try {
       assert(!topics().some((e) => e.type === "core_topic" && e.event?.topic?.name === "core.external.reply"), "private external reply topic is not broadcast");
       assert(!topics().some((e) => e.type === "core_topic" && e.event?.topic?.name === "core.action" && e.event?.payload?.action === "external_reply"), "external_reply tool row is not broadcast");
       assert(!JSON.stringify(topics().filter((e) => e.type === "core_topic" && e.event?.topic?.name === "core.external.reply.recorded")).includes("scoped-marker:answer"), "recorded notice carries no reply body");
+      // Hold a live key inside the model, enqueue another, then revoke both before drain.
+      const checkpoint = scopedPrompts.length;
+      const held = await submitScoped("held_old", "held-before-revoke");
+      try {
+        assert(held.status === 202, "held key admitted");
+        await waitFor(() => scopedPrompts.slice(checkpoint).some((p) => p.includes("held-before-revoke")), "model held on old key");
+        const queued = await submitScoped("queued_old", "queued-before-revoke");
+        assert(queued.status === 202 && queued.body.turn_id === held.body.turn_id, "old supplement admitted on held turn");
+        const off = await settings(a, changes(general.body, false, null));
+        assert(off.status === 200 && (await settings(a, changes(off.body, true, null))).status === 200, "regrant before drain");
+        const fresh = await submitScoped("fresh_new", "fresh-after-regrant");
+        assert(fresh.status === 202 && fresh.body.turn_id === held.body.turn_id, "new key joins same turn");
+      } finally { releaseRevocation(); }
+      const freshReply = await getScoped("fresh_new", 0);
+      assert(freshReply.body.replies?.[0]?.text === "fresh-after-regrant:answer", `fresh key answered ${JSON.stringify(freshReply)}`);
+      await waitFor(async () => (await api(`/sessions/${a}/status`)).body.busy === false, "regrant turn finished");
+      for (const id of ["held_old", "queued_old"]) {
+        const old = await getScoped(id, 0);
+        assert(old.status === 200 && old.body.outcome === "unanswered" && old.body.replies?.length === 0 && old.body.final_answer === undefined, `old key cannot inherit replies ${JSON.stringify(old)}`);
+      }
+      assert(!scopedPrompts.slice(checkpoint).some((p) => p.includes("queued-before-revoke")), "revoked supplement never reaches model");
+      const notices = topics().filter((e) => e.turn_id === held.body.turn_id && e.event?.topic?.name === "core.external.reply.recorded");
+      assert(notices.length === 1 && notices[0].event.payload.phase === "final", "only fresh key recorded");
+      summary.busyRevocation = "held reply rejected, queued input absent, same-turn fresh reply recorded";
+      console.error("PASS busyRevocation:", summary.busyRevocation);
       send({ type: "turn_submit", command_id: "local-input-origin", session_id: a, text: "local-input-origin-marker", attachment_ids: [] });
       await waitFor(() => localUserMessages, "local WebUI input reached model");
       assert(localUserMessages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("local-input-origin-marker")), "WebUI input retains the local user role even while HTTP access is enabled");
@@ -603,6 +631,7 @@ try {
   }
   // One Agent, two bots and the General API at once: every request answers back to its own source.
   {
+    const multiStart = scopedPrompts.length;
     const { pid, sessionId: a, managedReplies, waitFor, stop, send } = await startHost({ enabled: false, managed: true, secondProfile: true });
     const settings = async (id, changes) => {
       const r = await fetch(`${localBase}/api/external-access/${id}`, { signal: AbortSignal.timeout(25000),
@@ -648,7 +677,10 @@ try {
       await generalOnly(true);
       // Feishu: each bot's owner question is answered through that bot only.
       // The model answers one request per round; the second bot's reply lands in the next round.
-      await waitFor(() => replies().filter((r) => r.key.endsWith(":seq1")).length >= 2, "both bots answered");
+      await waitFor(() => replies().filter((r) => r.key.endsWith(":seq1")).length >= 2, "both bots answered").catch((err) => {
+        console.error({ profiles: replies().map((r) => r.profile), frames: scopedPrompts.slice(multiStart).map((p) => p.match(/hello from (?:managed|second) feishu|unknown_request_id|request_closed|host_unavailable/g)) });
+        throw err;
+      });
       const answered = replies().filter((r) => r.key.endsWith(":seq1"));
       assert(answered.some((r) => r.profile === "smoke-profile" && r.message_id === "om_managed_owner" && r.text === finished)
         && answered.some((r) => r.profile === "second-profile" && r.message_id === "om_second_owner" && r.text === "hello from second feishu:answer")
