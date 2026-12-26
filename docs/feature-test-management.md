@@ -1775,6 +1775,26 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 测试看护：新增 `resident_team_block_follows_a_teammate_minting_its_mailbox`（提交路径）、`queued_dispatch_refreshes_the_roster_before_the_model_request`（队列路径）；既有 `resident_team_block_follows_membership_renames_and_leaving`、`session_teams_tests`、Core `mailbox_resident_team_delta_is_rendered_on_every_request_and_follows_the_host` 不变。
 - 验证：`cargo test -p timem --lib`（611）、`mailbox`（50）、`message_queue`（4）、`timer`（25）、`scripts/clippy_check.sh`、`cargo fmt --check`、架构/模块/测试契约守卫。
 
+## 2026-12-26 应用内自升级一键隔离验收（`scripts/self_upgrade_smoke.sh`）
+
+- 目标：用真实二进制 + 真实 Host + 假发布源，在临时安装副本/临时 MEM/临时端口上证明一次「升级」动作的完整链路；不触碰任何现有服务或真实安装，不降低校验，不 POST `/api/upgrade/restart`。
+- 后继版本：脚本默认从**工作树副本**（rsync 排除 `.git`/`target`/`node_modules`/`.claude`，含未提交源码与新 dist）在独立 `CARGO_TARGET_DIR` 构建，只把副本 `applications/timem/Cargo.toml` 的 `version.workspace = true` 改为 `version = "999.0.0"` 并同步 Cargo.lock 的 `timem` 包（其他 7 个 workspace crate 不动）；启动前校验 `successor --version == 999.0.0`，所以**版本切换是实证**而非只看 PID。也可用第 2 参数指定现成后继二进制。
+- 假发布源：`/releases/latest` 302 → `/releases/tag/<tag>`，tag 页必须 200（Host 跟随重定向后 `error_for_status`）；`publish_release <tag> <bin> [corrupt]` 生成 tar.gz + `.sha256`，`LATEST` 文件切换当前发布件；`.tar.gz` 以 64 KiB/20ms 节流（约 12s），让「下载期重复 apply」在任何机器上都可观察。
+- 场景与断言：
+  - **A 成功**：Host 启动自行检查到 `update_available`（smoke 不调 `/check`）→ Chrome 同页脚本 `ready` 后才触发 apply（默认由 shell POST `/apply`；`TIMEM_UPGRADE_SMOKE_CLICK=1` 时由 Chrome 点击真实升级按钮一次并自证 1 apply / 0 restart，shell 不发 apply）→ 旧 PID 退出 → 安装副本 sha256 == 后继 → 新 PID 在**同端口**提供 `/api/health`、新 Host 自身启动检查收敛到 `no_update` 且 `current_version == 999.0.0`、同 MEM 仍可服务、同 URL 仍出 `<div id="root">`、WS 可握手；Chrome 脚本报告 `reconnected`（同文档内 WS 重开、设置里版本为 `v999.0.0`、无刷新）。
+  - **异常恢复**：`upgrade_task_panic_does_not_permanently_block_retries` 验证后台操作异常退出后可重新发起。浏览器 `global-title-tip-scroll-acceptance.mjs` 覆盖检查中短暂 503 后恢复、断线前 POST 迟到不污染新连接且不重发。
+  - **D 重复**：首个 apply 后立即二次 apply → **必须 409 `upgrade_busy`**（不放宽），且此时状态处于 downloading/verifying/staging/applying/pending_restart；升级到最新版后再 apply → `failed:remote_not_newer`，旧进程不死、二进制不变。
+  - **B 校验失败**：篡改 sidecar（按原末位翻转，保证不同）→ `failed:checksum_mismatch`，旧进程存活、`/api/health` 正常、二进制 sha256 与原件一致、状态仍含旧版本。
+  - **C 预检失败**：archive 内二进制 `--help` 非零 → `failed:staged_binary_verify_failed`，同 B 不变量。
+  - **E 后继启动失败**：`--help` 通过但正常启动即退出的假后继 → Host 预启动握手失败 `successor_start_failed`，**回滚**：可执行文件 sha256 复原、旧进程存活且仍为旧版本；若 Host 实际已交接而新进程未绑定端口，smoke **如实失败**（不宣称自动回滚）。
+  - **F 启动检查静默失败**：发布源不可达 → 状态 `failed`，服务可达、无更新提示、二进制不变。
+- 回环与公开模式：默认 Host 为 loopback-only，脚本用 `ss -ltn` 断言未出现 `0.0.0.0:<port>`。`TIMEM_UPGRADE_SMOKE_NETNS=1` 时脚本 `exec unshare -Urn` 并拉起 lo；`unshare` 不可用时**拒绝运行**（不回落到共享网络），进入后用 awk 枚举接口、非 lo 即失败。**仅在该模式**下用 `--public --public-host 127.0.0.1` 实证 token 交接：切换**前后**各一次，经非 lo 地址（无则用非 lo `Host:` 头，Host 视为远端）访问页面与 `/api/upgrade/status`，错 token → 401、原 token → 200。token 只经 `TIMEM_UPGRADE_SMOKE_TOKEN` 传给 Chrome 脚本，不打印。
+- Host 启动方式：所有场景的 Host 都由脚本在**当前 shell**直接拉起并记 `host_pid`/`host_api`（不在命令替换子 shell 里启动，否则父进程退出会连带 Host 停服且 pid 丢失）；`stop_host` 等待进程退出并等端口真正释放；apply 前先等 Host 自身启动检查收敛（`update_available`/`no_update`/`failed`）。
+- 清理按**身份**而非路径子串：`/proc/<pid>/exe` 必须等于 `$test_root/install/timem` 且 cmdline 含精确 `--space $test_root/smoke-mem`，两者同时满足才 kill。
+- 工作区锁交接：`cargo test --locked -p timem --test lifecycle_process_tests upgrade_successor_waits_out_slow_workspace_release_before_binding -- --exact`。持有临时 MEM 锁 3.3 秒，后继完成 PID/版本握手后仍存活但不发布实例；先释放锁再放行，确认注册 PID 属于后继。
+- Linux x86_64 实跑：`scripts/self_upgrade_smoke.sh`（默认自建后继）、`TIMEM_UPGRADE_SMOKE_NETNS=1 TIMEM_UPGRADE_SMOKE_CLICK=1 scripts/self_upgrade_smoke.sh`（浏览器单击）、`TIMEM_UPGRADE_SMOKE_NETNS=1 scripts/self_upgrade_smoke.sh`（重复请求 409）三个模式均通过。两次网络隔离验收复用了第 2 参数指定的独立构建后继。
+- 入口：`scripts/ci.sh` 末尾直接调用；Chrome 脚本 `interfaces/web/tests/browser/upgrade-reconnect.mjs` 存在且 `TIMEM_UPGRADE_SMOKE_BROWSER!=0`（或 CLICK=1）时挂入场景 A，否则标注 `same-page reconnect skip`。
+
 ## 2026-12-22 验收者视角端到端：真实二进制 + 真实 Host + Chrome 的 Team 验收
 
 - 新增 `interfaces/web/tests/browser/team-e2e-acceptance.mjs`：启动真实 `timem`（内嵌 dist，隔离 `--space`/`HOME`）+ 本地假模型（记录每个请求体，按 Session 的活动协议回答：native `task_finished` 工具调用或 XML `finish_confirm`），通过真实 WebSocket 协议创建团队/Agent/移动/删除，再用真实 Chrome 验收 UI。

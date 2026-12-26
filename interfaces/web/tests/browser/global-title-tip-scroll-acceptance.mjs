@@ -7,40 +7,16 @@
 // re-anchors the tip on scroll/resize: it follows the hovered element while
 // the element stays under the pointer, hides when the element scrolls away,
 // and keeps the plain pointerout and focusin paths intact.
-import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { startBrowser, sleep, waitFor } from "./isolated-chrome.mjs";
+import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { existsSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createStartupDiagnostics } from "./browser-startup.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
-const chromeCandidates = [
-  process.env.CHROME_BIN,
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/usr/bin/google-chrome",
-  "/usr/bin/google-chrome-stable",
-  "/usr/bin/chromium",
-  "/usr/bin/chromium-browser",
-].filter(Boolean);
-const chrome = chromeCandidates.find((candidate) => existsSync(candidate));
-if (!chrome) {
-  throw new Error(`Chrome/Chromium not found; checked: ${chromeCandidates.join(", ")}`);
-}
-const sleep = (ms) => new Promise((settle) => setTimeout(settle, ms));
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
-async function waitFor(check, message, timeout = 12000) {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    try { if (await check()) return; } catch {}
-    await sleep(40);
-  }
-  throw new Error("TIMEOUT: " + message);
-}
-
+const pageErrors = [];
 const SESSION_NAME = "Scroll tip acceptance";
 const SINGLE_TIP = `${SESSION_NAME}\nNo team\nID: session-1`;
 
@@ -109,12 +85,13 @@ function makePeer(socket, onJson) {
       if (opcode === 0x1) onJson(JSON.parse(payload.toString("utf8")));
     }
   });
-  return { send: (event) => socket.write(encodeFrame(event)) };
+  return { disconnect: () => socket.destroy(), send: (event) => socket.write(encodeFrame(event)) };
 }
 
 async function startHost() {
   const peers = new Set();
   let cursor = 40;
+  const upgrade = { phase: { phase: "checking" }, posts: [], reads: 0 };
   const mime = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2",
@@ -123,6 +100,18 @@ async function startHost() {
   const server = createServer(async (request, response) => {
     try {
       const pathname = new URL(request.url, "http://localhost").pathname;
+      if (pathname.startsWith("/api/upgrade/")) {
+        if (request.method === "POST") {
+          upgrade.posts.push(pathname);
+          upgrade.phase = { phase: "pending_restart", current_version: "1.0.0", pending_version: "v2.0.0" };
+          response.writeHead(202).end();
+        } else {
+          upgrade.reads++;
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(JSON.stringify({ current_version: upgrade.phase.current_version ?? "1.0.0", phase: upgrade.phase }));
+        }
+        return;
+      }
       const file = resolve(root, "dist", pathname === "/" ? "index.html" : pathname.slice(1));
       assert(file.startsWith(resolve(root, "dist")), "unsafe asset path");
       const body = await readFile(file);
@@ -155,119 +144,14 @@ async function startHost() {
   await new Promise((settle) => server.listen(0, "127.0.0.1", settle));
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
+    upgrade,
+    disconnect() { for (const peer of peers) peer.disconnect(); },
     publish(event) {
       const frame = { type: "semantic_event", event_seq: ++cursor, event };
       for (const peer of peers) peer.send(frame);
     },
     close() { return new Promise((settle) => server.close(settle)); },
   };
-}
-
-const pageErrors = [];
-
-async function waitForProcessExit(child, timeoutMs) {
-  if (child.exitCode !== null) return true;
-  return Promise.race([
-    new Promise((settle) => child.once("exit", () => settle(true))),
-    sleep(timeoutMs).then(() => false),
-  ]);
-}
-async function removeBrowserProfile(profile) {
-  const deadline = Date.now() + 5000;
-  while (true) {
-    try {
-      await rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-      return;
-    } catch (error) {
-      if (Date.now() >= deadline || !["EBUSY", "ENOTEMPTY", "EPERM"].includes(error?.code)) throw error;
-      await sleep(100);
-    }
-  }
-}
-async function stopBrowserProcess(child, profile) {
-  if (child.exitCode === null) child.kill("SIGTERM");
-  if (!(await waitForProcessExit(child, 2500)) && child.exitCode === null) {
-    child.kill("SIGKILL");
-    await waitForProcessExit(child, 2500);
-  }
-  await removeBrowserProfile(profile);
-}
-async function readDevToolsPort(profile) {
-  try {
-    const [portLine] = (await readFile(join(profile, "DevToolsActivePort"), "utf8")).trim().split("\n");
-    const port = Number(portLine);
-    return Number.isInteger(port) && port > 0 ? port : null;
-  } catch {
-    return null;
-  }
-}
-
-async function startBrowser(url) {
-  const profile = await mkdtemp(join(tmpdir(), "timem-title-tip-"));
-  const child = spawn(chrome, [
-    "--remote-debugging-port=0", `--user-data-dir=${profile}`,
-    "--headless=new", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",  "--no-sandbox", "--disable-dev-shm-usage",
-    "--no-first-run", "--no-default-browser-check",
-    "--disable-background-networking", "--disable-component-update", "--disable-sync",
-    "--window-size=1440,1000", "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"] });
-  const startup = createStartupDiagnostics(child, chrome);
-  try {
-    let port = null;
-    await waitFor(async () => {
-      if (startup.stopped()) return false;
-      port = await readDevToolsPort(profile);
-      startup.port(port);
-      if (port === null) return false;
-      return startup.probe(`http://127.0.0.1:${port}/json/version`);
-    }, () => startup.failure(), 30000);
-    const target = await (await fetch(
-      `http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`,
-      { method: "PUT" },
-    )).json();
-    const socket = new WebSocket(target.webSocketDebuggerUrl);
-    await new Promise((settle, reject) => {
-      socket.addEventListener("open", settle, { once: true });
-      socket.addEventListener("error", reject, { once: true });
-    });
-    let sequence = 0;
-    const requests = new Map();
-    socket.addEventListener("message", ({ data }) => {
-      const message = JSON.parse(String(data));
-      if (message.method === "Runtime.exceptionThrown") {
-        pageErrors.push(message.params?.exceptionDetails?.text ?? "exception");
-      }
-      if (message.method === "Log.entryAdded" && message.params?.entry?.level === "error") {
-        pageErrors.push(String(message.params.entry.text).slice(0, 200));
-      }
-      if (!message.id || !requests.has(message.id)) return;
-      const { resolve: settle, reject } = requests.get(message.id);
-      requests.delete(message.id);
-      if (message.error) reject(new Error(message.error.message));
-      else settle(message.result);
-    });
-    const call = (method, params = {}) => new Promise((settle, reject) => {
-      const id = ++sequence;
-      requests.set(id, { resolve: settle, reject });
-      socket.send(JSON.stringify({ id, method, params }));
-    });
-    await call("Runtime.enable"); await call("Page.enable"); await call("Log.enable");
-    const evaluate = async (expression) => {
-      const result = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
-      if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
-      return result.result.value;
-    };
-    return {
-      call, evaluate,
-      async close() {
-        socket.close();
-        await stopBrowserProcess(child, profile);
-      },
-    };
-  } catch (error) {
-    await stopBrowserProcess(child, profile);
-    throw error;
-  }
 }
 
 const centerOf = (browser, selector) => browser.evaluate(`(() => {
@@ -286,7 +170,7 @@ const tip = (browser) => browser.evaluate(`(() => {
 
 async function main() {
   const host = await startHost();
-  const browser = await startBrowser(host.url);
+  const browser = await startBrowser(host.url, pageErrors);
   try {
     await waitFor(() => browser.evaluate(`Boolean(document.querySelector(".session-name"))`), "session row rendered");
 
@@ -310,6 +194,69 @@ async function main() {
       window.dispatchEvent(new StorageEvent('storage', { key }));
     })()`);
     await switchLanguage("en");
+
+    const settings = `document.querySelector('.sidebar-settings-button')`;
+    const hasDot = () => browser.evaluate(`!!${settings}.querySelector('.settings-update-dot')`);
+    assert(!await hasDot(), "checking is not an available update");
+    // Return a synthetic 503 once, without generating a browser network log error.
+    await browser.evaluate(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, init) => {
+        if (String(url).includes('/api/upgrade/status')) {
+          window.fetch = original;
+          window.failedRead = true;
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
+        return original(url, init);
+      };
+    })()`);
+    await waitFor(() => browser.evaluate(`window.failedRead`), "transient status failure during checking");
+    assert(!await hasDot(), "unknown status has no badge");
+    host.upgrade.phase = { phase: "update_available", current_version: "1.0.0", remote_version: "v2.0.0" };
+    await waitFor(hasDot, "update visible without opening settings");
+    assert(!host.upgrade.posts.length, "viewing the sidebar never initiates a check or an upgrade");
+    await browser.evaluate(`${settings}.focus()`);
+    await waitFor(async () => (await tip(browser))?.text === "System update available: a new version is ready", "keyboard update hint");
+    await switchLanguage("zh");
+    await waitFor(async () => (await tip(browser))?.text === "有系统更新，有新版本", "localized update hint");
+    await browser.evaluate(`${settings}.blur()`);
+    await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...await centerOf(browser, ".settings-gear"), button: "none", buttons: 0 });
+    await waitFor(async () => (await tip(browser))?.text === "有系统更新，有新版本", "hover update hint");
+    await browser.evaluate(`${settings}.click()`);
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.settings-center-nav')`), "settings opens normally");
+    await browser.evaluate(`document.querySelector('.settings-center-nav button:last-child').click()`);
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.system-upgrade-button.primary')`), "upgrade action");
+    await browser.evaluate(`document.querySelector('.system-upgrade-button.primary').click()`);
+    await waitFor(() => browser.evaluate(`document.querySelector('.system-upgrade-card')?.textContent.includes('正在自动重启')`), "automatic restart status");
+    assert(!await hasDot() && host.upgrade.posts.join() === "/api/upgrade/apply", "one apply, no second action or restart POST");
+    assert(!await browser.evaluate(`!!document.querySelector('.system-upgrade-card button')`), "no restart button");
+    host.upgrade.phase = { phase: "no_update", current_version: "2.0.0" };
+    await browser.evaluate(`document.dispatchEvent(new Event('visibilitychange'))`);
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.system-upgrade-button')`), "recheck after restart");
+    // Simulate an old Host response that ignores cancellation and arrives after reconnect.
+    await browser.evaluate(`(() => {
+      const original = window.fetch;
+      window.checkPosts = 0;
+      window.fetch = (url, init) => {
+        if (String(url).includes('/api/upgrade/check')) {
+          window.checkPosts++;
+          return new Promise((_, reject) => { window.failOldPost = () => reject(new Error('old Host')); });
+        }
+        return original(url, init);
+      };
+      document.querySelector('.system-upgrade-button').click();
+    })()`);
+    await waitFor(() => browser.evaluate(`window.checkPosts === 1`), "check submitted once");
+    host.upgrade.phase = { phase: "no_update", current_version: "3.0.0" };
+    host.disconnect();
+    await waitFor(() => browser.evaluate(`document.querySelector('.system-upgrade-version')?.textContent === 'v3.0.0'`), "fresh status before stale POST settles", 8000);
+    await browser.evaluate(`window.failOldPost()`);
+    await browser.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
+    assert(await browser.evaluate(`window.checkPosts === 1 && !document.querySelector('.system-upgrade-card [role=alert]') &&
+      document.querySelector('.system-upgrade-version')?.textContent === 'v3.0.0'`), "old failure neither pollutes successor nor replays POST");
+    await browser.evaluate(`document.querySelector('.settings-center-header button').click()`);
+    await switchLanguage("en");
+    console.log("PASS upgrade: Host-only badge before settings, bilingual focus/hover and one-click apply");
 
     // 1. A pointer that lands directly on a titled element shows the tip at once.
     const center = await centerOf(browser, ".session-name");

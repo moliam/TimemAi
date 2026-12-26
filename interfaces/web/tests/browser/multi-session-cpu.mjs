@@ -215,6 +215,11 @@ let peers = new Set();
 const server = createServer(async (request, response) => {
   try {
     const pathname = new URL(request.url, "http://localhost").pathname;
+    if (request.method === "GET" && pathname === "/api/upgrade/status") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ phase: { phase: "idle" }, current_version: "1.0.0" }));
+      return;
+    }
     const file = resolve(dist, pathname === "/" ? "index.html" : pathname.slice(1));
     if (!file.startsWith(resolve(dist))) throw new Error("unsafe");
     const body = await readFile(file);
