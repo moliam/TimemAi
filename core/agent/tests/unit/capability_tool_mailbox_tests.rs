@@ -491,7 +491,7 @@ fn mailbox_resident_team_delta_is_rendered_on_every_request_and_follows_the_host
     let mut core = mailbox_test_core("team_delta");
     let render = |core: &mut AgentCore| core.build_next_prompt();
     assert!(
-        !render(&mut core).contains("resident_team"),
+        !render(&mut core).contains("\nRESIDENT DELTA: team members"),
         "no team, no slot"
     );
     assert!(core.update_session_team(Some("  You are in team Core. Others: id_a (A)  ".into())));
@@ -500,9 +500,9 @@ fn mailbox_resident_team_delta_is_rendered_on_every_request_and_follows_the_host
         "trimmed-equal roster is not a change"
     );
     let prompt = render(&mut core);
-    // Boundary syntax depends on the response protocol; only the slot id and
-    // its text are contractual.
-    let at = prompt.find("resident_team").expect("resident_team slot id");
+    let at = prompt
+        .find("\nRESIDENT DELTA: team members")
+        .expect("resident_team slot id");
     let slot = &prompt[at..];
     assert!(
         slot.contains("You are in team Core. Others: id_a (A)"),
@@ -514,7 +514,7 @@ fn mailbox_resident_team_delta_is_rendered_on_every_request_and_follows_the_host
     );
     assert!(core.update_session_team(None));
     assert!(
-        !render(&mut core).contains("resident_team"),
+        !render(&mut core).contains("\nRESIDENT DELTA: team members"),
         "leaving the team removes the slot"
     );
 }

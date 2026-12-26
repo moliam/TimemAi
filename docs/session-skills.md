@@ -114,13 +114,15 @@ DIAGRAM
 
 ## 模型上下文
 
-Markdown 的 System 提示建议在图表能帮助读者更快、更容易理解信息时按需使用。简单图直接写 `mermaid` 围栏；复杂表达可选用 `resident_skills` 中列出的相关 Skill（如有）。提示本身不随 Skill 开关变化，不预设 `timem_diagram` 已启用。试画、发布和原位引用的具体用法只放在 `timem_diagram` 文档里。纯文本和未指定格式不添加这条提示。Skill 正文不写入 System。随后是 Runtime 按键覆盖的常驻 Delta，空槽省略，最后才是可压缩的 `pd_*` 时间线。常驻不是把旧历史标为永久保留：运行时可以替换或清空，但模型的压缩、保留、卸载都不操作它们。它们不作为历史快照重放，恢复后根据当前会话重建。内容仍占用上下文窗口，变化可能使其之后的前缀缓存失效。
+Markdown 的 System 提示建议在图表能帮助读者更快、更容易理解信息时按需使用。简单图直接写 `mermaid` 围栏；复杂表达可选用 `RESIDENT DELTA: skills` 中列出的相关 Skill（如有）。提示本身不随 Skill 开关变化，不预设 `timem_diagram` 已启用。试画、发布和原位引用的具体用法只放在 `timem_diagram` 文档里。纯文本和未指定格式不添加这条提示。Skill 正文不写入 System。随后是 Runtime 按键覆盖的常驻 Delta，空槽省略，最后才是可压缩的 `pd_*` 时间线。常驻不是把旧历史标为永久保留：运行时可以替换或清空，但模型的压缩、保留、卸载都不操作它们。它们不作为历史快照重放，恢复后根据当前会话重建。内容仍占用上下文窗口，变化可能使其之后的前缀缓存失效。
 
-| 顺序 | 槽位 | 权威来源 |
+常驻标题采用 `RESIDENT DELTA: <name>`，不向模型展示内部 ID。以下为三个相邻槽位的相对顺序：
+
+| 顺序 | 名称（内部 ID） | 权威来源 |
 | --- | --- | --- |
-| 1 | `resident_work` | 当前选中的工作指导（如 `AGENTS.md`、`CLAUDE.md`） |
-| 2 | `resident_skills` | 已启用且版本校验通过的索引；每行一个 JSON 数组 `[名称, 简介, 路径]`，简介取前 160 字符，普通 Skill 索引最多 12 KiB，另加固定数量的内置条目 |
-| 3 | `resident_work_file` | 当前会话 `Timem.md` 指引和最新装配的内容，变化较频繁，放在常驻区末尾 |
+| 1 | compatible work file (`resident_work`) | 当前选中的工作指导（如 `AGENTS.md`、`CLAUDE.md`） |
+| 2 | skills (`resident_skills`) | 已启用且版本校验通过的索引；每行一个 JSON 数组 `[名称, 简介, 路径]`，简介取前 160 字符，普通 Skill 索引最多 12 KiB，另加固定数量的内置条目 |
+| 3 | workfile (`resident_work_file`) | 当前会话 `Timem.md` 指引和最新装配的内容，变化较频繁 |
 
 压缩完成后 Host 可刷新工作指导和 `Timem.md`。刷新只替换当前工作槽，未消费的刷新在本次 Turn 关闭时丢弃；不会排成新消息或触发额外的模型请求。
 

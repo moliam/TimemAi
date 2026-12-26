@@ -54,6 +54,21 @@ pub const XML_PROMPT_BOUNDARIES: PromptBoundarySpec = PromptBoundarySpec {
 pub const KNOWN_PROMPT_BOUNDARIES: &[PromptBoundarySpec] =
     &[BRACKETED_PROMPT_BOUNDARIES, XML_PROMPT_BOUNDARIES];
 
+pub(crate) const RESIDENT_HEADER: &str = "RESIDENT DELTA: ";
+const RESIDENT_NAMES: [&str; crate::PROMPT_RESIDENT_SLOT_IDS.len()] = [
+    "user's additional system prompt",
+    "team's additional system prompt",
+    "runtime's additional system prompt",
+    "compatible work file",
+    "skills",
+    "workfile",
+    "team members",
+    "reusable scripts location",
+    "process scopes",
+    "restart notice",
+    "runtime state",
+];
+
 impl PromptBoundarySpec {
     pub fn wrap_static_prompt(self, prompt: &str) -> String {
         format!("{}\n{}\n{}", self.static_begin, prompt, self.static_end)
@@ -86,6 +101,12 @@ impl PromptBoundarySpec {
     }
 
     pub fn render_delta_open(self, delta_id: &str, _time_ms: i64) -> String {
+        if let Some(index) = crate::PROMPT_RESIDENT_SLOT_IDS
+            .iter()
+            .position(|id| *id == delta_id)
+        {
+            return format!("{RESIDENT_HEADER}{}\n", RESIDENT_NAMES[index]);
+        }
         match self.delta_boundary {
             PromptDeltaBoundary::Bracketed => {
                 format!("[BEGIN DELTA delta_id: {delta_id}]\n")
@@ -111,6 +132,12 @@ impl PromptBoundarySpec {
     }
 
     pub fn parse_delta_id(self, segment: &str) -> Option<String> {
+        if let Some(name) = segment.lines().next()?.strip_prefix(RESIDENT_HEADER) {
+            return RESIDENT_NAMES
+                .iter()
+                .position(|n| *n == name)
+                .map(|i| crate::PROMPT_RESIDENT_SLOT_IDS[i].to_owned());
+        }
         match self.delta_boundary {
             PromptDeltaBoundary::Bracketed => {
                 let first_line = segment.lines().next().unwrap_or_default();

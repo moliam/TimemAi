@@ -287,7 +287,6 @@ fn native_compaction_folds_tool_only_deltas_but_keeps_residents_and_new_work() {
     };
     core.update_session_mailbox_name(Some("id_test".into()));
     core.set_active_memo("RESIDENT_MEMO".into());
-    core.last_worker_role_contexts = vec!["RESIDENT_ROLE".into()];
     core.last_tool_repo_hint_context = Some("RESIDENT_REPO".into());
     core.restart_notice_restate = Some("RESIDENT_RESTART".into());
     let old = core.append_native_interaction_delta(vec![]);
@@ -307,8 +306,7 @@ fn native_compaction_folds_tool_only_deltas_but_keeps_residents_and_new_work() {
     assert!(!dynamic.contains("context_compression_summary"));
     assert!(!input.contains("prompt context compressed"));
     for marker in [
-        "resident_runtime",
-        "RESIDENT_ROLE",
+        "RESIDENT DELTA: runtime state",
         "RESIDENT_REPO",
         "RESIDENT_RESTART",
         "RESIDENT_MEMO",
@@ -321,8 +319,11 @@ fn native_compaction_folds_tool_only_deltas_but_keeps_residents_and_new_work() {
             .flat_map(|d| &d.slices)
             .any(|s| s.text.contains(marker)));
     }
-    assert!(input.find("encrypted_content").unwrap() < input.find("resident_runtime").unwrap());
-    assert!(input.find("resident_runtime").unwrap() < input.find("call_new").unwrap());
+    assert!(
+        input.find("encrypted_content").unwrap()
+            < input.find("RESIDENT DELTA: runtime state").unwrap()
+    );
+    assert!(input.find("RESIDENT DELTA: runtime state").unwrap() < input.find("call_new").unwrap());
     assert_eq!(report.estimated_native_after_tokens, 0);
     assert!(input.contains("NEW_OUTPUT") && input.contains("call_new"));
     assert_eq!(input.matches("encrypted_content").count(), 1);
@@ -335,7 +336,7 @@ fn native_compaction_folds_tool_only_deltas_but_keeps_residents_and_new_work() {
     core.record_native_compaction(&identity, compaction_item(100), 20);
     let input = wire(&mut core);
     assert!(!input.contains("OLD_OUTPUT") && !input.contains("NEW_OUTPUT"));
-    assert_eq!(input.matches("resident_runtime").count(), 1);
+    assert_eq!(input.matches("RESIDENT DELTA: runtime state").count(), 1);
     assert_eq!(input.matches("RESIDENT_MEMO").count(), 1);
     assert!(!input.contains("prompt context compressed"));
     assert!(core.sync_native_compaction_view("other"));
@@ -367,7 +368,9 @@ fn long_native_coverage_remains_readable_across_snapshot_restore() {
             .count(),
         1
     );
-    assert!(!core.render_prompt().contains("resident_runtime"));
+    assert!(!core
+        .render_prompt()
+        .contains("RESIDENT DELTA: runtime state"));
     std::fs::remove_dir_all(root).ok();
 }
 

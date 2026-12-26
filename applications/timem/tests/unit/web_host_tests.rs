@@ -8468,7 +8468,7 @@ fn resident_team_block_follows_membership_renames_and_leaving() {
     submit_and_drive_direct_resume(&state, &alice, &prompts);
     let prompt = prompts.lock().unwrap().last().unwrap().clone();
     let roster_at = prompt
-        .find("id=\"resident_team\"")
+        .find("\nRESIDENT DELTA: team members\n")
         .expect("resident_team slot");
     let roster = &prompt[roster_at..];
     assert!(
@@ -8529,7 +8529,7 @@ fn resident_team_block_follows_membership_renames_and_leaving() {
     // The tool manifest mentions the slot id in prose; only the slot
     // boundary itself must be gone.
     assert!(
-        !prompt.contains("id=\"resident_team\"") && !prompt.contains("Other members:"),
+        !prompt.contains("\nRESIDENT DELTA: team members\n") && !prompt.contains("Other members:"),
         "leaving removes the slot: {prompt}"
     );
 }

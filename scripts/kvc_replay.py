@@ -141,17 +141,53 @@ def extract_prompt(body: Any) -> tuple[str, str] | None:
     return "\n".join(system_parts).strip(), "\n".join(dynamic_parts).strip()
 
 
+RESIDENT_IDS = {
+    "user's additional system prompt": "resident_user_prompt",
+    "team's additional system prompt": "resident_team_prompt",
+    "runtime's additional system prompt": "resident_runtime_guidance",
+    "compatible work file": "resident_work",
+    "skills": "resident_skills",
+    "workfile": "resident_work_file",
+    "team members": "resident_team",
+    "reusable scripts location": "resident_tool_repo",
+    "process scopes": "resident_scopes",
+    "restart notice": "resident_restart",
+    "runtime state": "resident_runtime",
+}
+RESIDENT_HEADER = "RESIDENT DELTA: "
 PROMPT_SEGMENT_START_RE = re.compile(
-    r"(?m)^(?:\[BEGIN DELTA(?:\]|[ \t])|\[BEGIN SEGMENT[ \t]|<prompt_delta[ \t])"
+    r"(?m)^(?:RESIDENT DELTA: |\[BEGIN DELTA(?:\]|[ \t])|\[BEGIN SEGMENT[ \t]|<prompt_delta[ \t])"
 )
 INLINE_DELTA_ID_RE = re.compile(r"^\[BEGIN DELTA[ \t]+delta_id:[ \t]*([^]\s]+)")
 
 
 def prompt_segment_starts(text: str) -> list[int]:
-    return [match.start() for match in PROMPT_SEGMENT_START_RE.finditer(text)]
+    starts = []
+    residents = set()
+    history = False
+    for match in PROMPT_SEGMENT_START_RE.finditer(text):
+        start = match.start()
+        end = text.find("\n", start)
+        line = text[start:end if end >= 0 else None]
+        key = segment_delta_id(line)
+        if key and key.startswith("resident_"):
+            if history or key in residents:
+                continue
+            residents.add(key)
+        elif line.startswith(RESIDENT_HEADER):
+            continue
+        else:
+            history = True
+        starts.append(start)
+    return starts
 
 
 def segment_delta_id(segment: str) -> str | None:
+    if segment.startswith(RESIDENT_HEADER):
+        return RESIDENT_IDS.get(segment.partition("\n")[0][len(RESIDENT_HEADER):])
+    xml = re.match(r'^<prompt_delta id="([^"]+)"', segment)
+    if xml:
+        return xml.group(1)
     inline = INLINE_DELTA_ID_RE.match(segment)
     if inline:
         return inline.group(1)

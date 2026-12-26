@@ -2,7 +2,7 @@
 // local fake model that records every request body, driven through the real
 // WebSocket protocol and a real Chrome. Verifies the recent view with team
 // blocks, the split button and first-Agent guide against the real Host, and
-// that every model request carries a current `resident_team` roster
+// that every model request carries a current `RESIDENT DELTA: team members` roster
 // (including a teammate's mailbox minted after the last membership event).
 import { createStartupDiagnostics } from "./browser-startup.mjs";
 import { createServer } from "node:http";
@@ -100,7 +100,7 @@ async function main() {
     // last user message (unique per probe).
     // The resident slots ride along the user message; the roster text is the
     // slice after the slot boundary. Empty string = no slot at all.
-    const rosterFor = (probe) => { const hit = requests.filter((b) => JSON.stringify(lastUser(b)).includes(probe)).at(-1); if (!hit) return null; const whole = JSON.stringify(hit.messages); const at = whole.indexOf("resident_team"); return at < 0 ? "" : whole.slice(at, at + 700); };
+    const rosterFor = (probe) => { const hit = requests.filter((b) => JSON.stringify(lastUser(b)).includes(probe)).at(-1); if (!hit) return null; const whole = JSON.stringify(hit.messages.filter(m => m.role !== "system")); const at = whole.indexOf("RESIDENT DELTA: team members"); return at < 0 ? "" : whole.slice(at, at + 700); };
     const probe = async (sessionId, text) => {
       const before = requests.length;
       const ackBefore = client.inbox.length;

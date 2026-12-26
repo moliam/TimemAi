@@ -180,6 +180,8 @@ fn prompt_delta_segment_starts(text: &str) -> Vec<usize> {
         .iter()
         .map(|boundaries| boundaries.delta_start_marker())
         .collect::<Vec<_>>();
+    use crate::response_protocol::RESIDENT_HEADER;
+    markers.push(RESIDENT_HEADER);
     markers.push("[BEGIN DELTA]");
     for marker in markers {
         if text.starts_with(marker) {
@@ -199,13 +201,16 @@ fn prompt_delta_segment_starts(text: &str) -> Vec<usize> {
     // Resident slots are only legal in the initial run, once per key. A user,
     // tool result, or compression summary quoting a marker is still history.
     // Do not split that payload or let it create another addressable slot.
-    if text.contains(crate::prompt_render::RESIDENT_PREFIX) {
+    if text.contains(RESIDENT_HEADER) || text.contains(crate::prompt_render::RESIDENT_PREFIX) {
         let mut history = false;
         let mut residents = std::collections::BTreeSet::new();
         starts.retain(|&start| {
             let line = text[start..]
                 .split_once('\n')
                 .map_or(&text[start..], |(line, _)| line);
+            if line.starts_with(RESIDENT_HEADER) {
+                return !history && segment_delta_id(line).is_some_and(|id| residents.insert(id));
+            }
             if line.contains(crate::prompt_render::RESIDENT_PREFIX) {
                 if let Some(id) = segment_delta_id(line)
                     .filter(|id| id.starts_with(crate::prompt_render::RESIDENT_PREFIX))
