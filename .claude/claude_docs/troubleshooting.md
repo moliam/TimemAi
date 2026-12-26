@@ -1,6 +1,6 @@
 # 排错记录：症状、证据与回归边界
-<!-- Topic: troubleshooting | Created: 2026-12-21 | Updated: 2026-12-25 -->
-<!-- Size: ~223 lines | Archive at: 600 lines -->
+<!-- Topic: troubleshooting | Created: 2026-12-21 | Updated: 2026-12-26 -->
+<!-- Size: ~241 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
 - 先记录失败目标、实际命中数、二进制来源及复现条件；只保留脱敏证据。历史案例按提交定位，不预设当前仍有同一缺陷。
@@ -25,6 +25,21 @@ Related files: [testing.md §专项门禁] [build_system.md §构建顺序] [har
 - **静态快照绿但 Markdown 不符**：静态展开默认不走指定 Markdown 分支。对照 `prompt_render_tests.rs` 的格式组合和产品首请求，不用索引名称的全文出现次数判断重复注入。
 
 Related: [build_system.md §构建顺序] [testing.md §Rust 定位] [testing.md §协议验收]
+- **测试二进制 0 CPU、全线程 futex、无子进程、`--test-threads=1` 永不结束**：是 std Mutex 自死锁，不是在等子进程。`ptrace_scope=1` 下 gdb 不能附加非子进程，改用 `ps --ppid <cargo>` 找测试进程、`cat /proc/<pid>/task/*/comm` 看线程名定位模块，再 `<test-bin> <name> --test-threads=1` 配 `timeout 45` 逐测试定位。实例：`claim_recovery` 持 `bindings.lock()` 时在 `retain` 闭包调 `known()`，后者再次 `bindings.lock()`。规则：Runtime 表的每个方法都自己加锁，外层调用者不得跨调用持同表 guard；`retire`/`binding_failure` 一律先 `drop(bindings)` 再调。
+- **Python 脚本 `include_str!` 编进二进制**：改了 `docs/agent-api/feishu_gateway.py` 必须 `cargo build -p timem --bin timem` 重建，否则 smoke 跑的是旧脚本（本轮 `main()` 缺 `import queue` 的 NameError 只在真实 managed 网关暴露）。`runpy` 加载的单元测试不跑 `main()`，入口函数的 NameError 要靠一个把 `main()` 驱动到主循环的测试（patch `consume`/`wait_for_binding`/`sys.stdin` token 帧）来抓，并临时删 import 验证该测试确实变红。
+- **设置 PUT 的 `Option<bool>` 字段**：省略 = 不改（`update.general.or(saved)`），绝不能把 `None` 当值写入；上一版 `Requested::Unchanged => saved.clone()` 整体忽略顶层 flag、`List` 分支又把省略写成 `None`，两处同源。回归要双向（开/关）+ 省略 + 真实 PUT→GET→授权端点，单看函数返回值抓不到授权不生效。
+- **"撤销释放 key" 与 supplement drain 竞态**：Core 只 `retain` 已登记 key 时，还在队列里的 supplement 之后会再登记占位。解法：Core 记住 Host 关闭的 key（有界、Turn 结束清空），`register` 命中拒绝；Host 只发给 owner worker（`ScopedRequest.worker`），不广播。
+- **Python 测试时序依赖**：满队列测试要用"无限流 + 慢 handler"，有限流会被消费完永不触发；主循环在 stall 标志后可能只再处理极少事件，断言应为"连续前缀 + main 退出码"，不是"处理了 N 个"。
+- **可空布尔字段的"继承"语义**：`Option<bool>` + `.or(saved)` 只能区分"省略/有值"，Web 的"继承"（显式 `null`）需要 `Option<Option<bool>>` + `present_option` 三态（省略=保留、null=写 None、bool=显式），否则 `.or` 会把 null 当省略吞掉。回归必须含 null 与省略两种对照，并走真实 PUT→GET→授权端点。
+- **"关闭集合"绝不能淘汰**：用有界 Vec 记录 Host 关闭的 key 以阻止队列里的 supplement 之后登记，若满时淘汰最旧，被淘汰的 key 恰好可能在 drain 时复活。正确做法：满则 overflow，本 Turn 内拒绝一切新登记（fail-closed），Turn 结束重置。
+- **串行 Turn 循环下 mock 模型的 hold**：模型 handler 对某个 key `await gate` 会挡住同一 Turn 的后续轮次，要让"稍后到达但立即可答"的请求先回，mock 必须在同一次调用里优先选可答的 key，再考虑 hold 的。Python 侧同理：制造"前 N 条永不终态"用每 slice 返回 pending，而非手工放行某一条。
+- **队列字节预算的记账**：入队/出队必须用**同一份原始字节长度**（reader 读到的 `len(line.strip())`，随元素一起携带），绝不能一边加原始字节、一边减 `json.dumps` 重序列化长度（中文/紧凑分隔符会虚增或缩水，队列空也能假满）；两个线程改同一计数要加锁。满退出前先把已排队项处理完再退出，不遗弃已受理项。
+- **"关闭标记"要消费而非累计**：阻止队列里 supplement 事后登记的 closed 集合，若只增不减会撞上界；撞上界后"全拒新登记"会让已受理的新请求不可答（评审人叫停）。正确做法：drain 命中标记即 `remove`（该 key 不会再登记），集合只含待 drain 的 key，天然有界。
+- **Host 只在模型轮次间 drain supplement**：所以"N 条请求同轮全部待答"在当前架构下不可达（第一轮 hold 会让后面的堆在队列）。要证明同一 Turn，用累积 prompt（最后一轮含全部 N 条请求文本）+ 每轮 key 数单调不减；要证明乱序，mock 模型必须按预定义序列选 key，"第一个未答"实际就是受理序。
+- **"转发撤销"要有分批硬界，不能单条 truncate 也不能无界 Vec**：Session 侧转发给 worker 的 Release 列表，单条 truncate 会丢不同 key（Host 撤销归还容量后累计可超一批）；无界 Vec 违反硬界原则。正确做法：每批 ≤ 受理上界（去重），最多 N 批（16×256=4096 可证上限），超则淘汰最旧批（极端情况 Core 仍拒绝回复）；无新 key 不发通知。
+- **关闭标记只给"还会 drain"的 key**：已登记（已 drain）的 key 关闭时只移除、不入 closed 集，否则它永远占一个标记位、挤出真正待 drain 的 key。测试要用"多批交错（已登记/未登记混合）"而非"每次 close 立即 seen"。
+- **队列字节预留顺序**：reader 必须**先锁内预留再加**、put 失败回滚；若 put 后才加，消费者可先扣成负数。
+- **不要堆 waiter**：等后台 job 用单个前台 `while ps -p <pid>; do sleep 5; done`，不要再起第二个轮询（本轮又犯一次，被 signal 15 杀）。
 
 ## §图件路径
 - **案例 `07415c22`**：合法 MEM 通过链接祖先到达时无法打开 `artifacts.sqlite`。macOS 的临时目录是典型场景。
