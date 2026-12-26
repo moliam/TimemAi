@@ -1,6 +1,7 @@
 //! General HTTP file staging and admission compensation.
 use super::*;
 use agent_core::session_store::{ExternalAccessSettings, FeishuBinding};
+use external_access::Key;
 use std::sync::Arc;
 
 #[test]
@@ -79,7 +80,7 @@ fn ask_failure(fault: &str) {
     let permit = Access {
         epoch: *state.mem_epoch.read().unwrap(),
         binding: None,
-        gateway_token: None,
+        key: None,
         file_generation: state.sessions.lock().unwrap()[&id].file_generation.clone(),
         result_scope: None,
         requires_files: true,
@@ -216,9 +217,11 @@ fn files_follow_the_authority_that_admits_the_text() {
     session.external_access =
         ExternalAccessSettings::from_feishu_bindings([saved.clone()]).unwrap();
     let generation = session.file_generation.clone();
-    let permit = |gateway_token: Option<&str>, binding: Option<FeishuBinding>| Access {
+    // A managed permit is one that names a binding key; the key itself is
+    // checked against the live table only by `allows`, not by the file rule.
+    let permit = |managed: bool, binding: Option<FeishuBinding>| Access {
         epoch: 1,
-        gateway_token: gateway_token.map(str::to_owned),
+        key: managed.then(|| Key::new("s", "team-a")),
         binding,
         file_generation: generation.clone(),
         result_scope: None,
@@ -228,11 +231,11 @@ fn files_follow_the_authority_that_admits_the_text() {
     // Managed: the saved binding under the same App admits files as it
     // admits text, with no attachment flag anywhere.
     assert!(
-        permit(Some("timem-feishu-cli_a"), Some(saved.clone())).files_allowed(session),
+        permit(true, Some(saved.clone())).files_allowed(session),
         "a saved binding carries files with its text"
     );
     assert!(
-        !permit(Some("timem-feishu-cli_a"), None).files_allowed(session),
+        !permit(true, None).files_allowed(session),
         "no attachment flag: the General switch does not stand in for a binding"
     );
     let removed = ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
@@ -241,7 +244,7 @@ fn files_follow_the_authority_that_admits_the_text() {
     }])
     .unwrap();
     assert!(
-        !permit(Some("timem-feishu-cli_a"), Some(saved.clone())).files_allowed_by(&removed),
+        !permit(true, Some(saved.clone())).files_allowed_by(&removed),
         "a binding the user removed or re-bound to another App admits nothing"
     );
     // General: the explicit flag, and a stale generation retracts it.
@@ -250,13 +253,13 @@ fn files_follow_the_authority_that_admits_the_text() {
         general_attachments_enabled: false,
         ..Default::default()
     };
-    assert!(!permit(None, None).files_allowed(session));
+    assert!(!permit(false, None).files_allowed(session));
     session.external_access.general_attachments_enabled = true;
-    assert!(permit(None, None).files_allowed(session));
+    assert!(permit(false, None).files_allowed(session));
     session.file_generation = Default::default();
-    assert!(!permit(None, None).files_allowed(session));
-    assert!(!permit(None, None).allows(&state, &session.session_id, session));
-    let mut text_only = permit(None, None);
+    assert!(!permit(false, None).files_allowed(session));
+    assert!(!permit(false, None).allows(&state, &session.session_id, session));
+    let mut text_only = permit(false, None);
     text_only.requires_files = false;
     assert!(text_only.allows(&state, &session.session_id, session));
 }

@@ -34541,14 +34541,12 @@ async fn session_delete_closes_the_gate_before_any_irreversible_step() {
             },
         ])
         .unwrap();
-    let (token, child_pid) = external_access::test_api::insert_live_binding(
-        &state,
-        &id,
-        "team-a",
-        "cli_a",
-        epoch,
-        external_access::test_api::live_gateway(),
-    );
+    let child_pid = {
+        let link =
+            external_access::test_api::live_link(&state, &id, "team-a", "cli_a", epoch).await;
+        external_access::test_api::insert_live_binding(&state, &id, "team-a", "cli_a", epoch, link)
+    };
+    let key = external_access::Key::new(&id, "team-a");
     // The observer is checked against a process known to be alive first,
     // so a "gone" later is a real exit and not a blind observer.
     assert!(
@@ -34557,7 +34555,7 @@ async fn session_delete_closes_the_gate_before_any_irreversible_step() {
     );
     let body = external_access::test_api::claim(&state).await;
     let ticket = body["ticket"].as_str().unwrap().to_owned();
-    assert!(state.external_access.allows(&id, &token, epoch));
+    assert!(state.external_access.allows_key(&key, epoch));
 
     // Make the store deletion fail at its first disk step (the rename): the
     // command returns an error after the workers were shut down, and the
@@ -34582,8 +34580,8 @@ async fn session_delete_closes_the_gate_before_any_irreversible_step() {
     // With the row still present but the gate closed: nothing is offered or
     // startable for it, its child is gone, and no late failure is written.
     assert!(
-        !state.external_access.allows(&id, &token, epoch),
-        "the bearer is cut"
+        !state.external_access.allows_key(&key, epoch),
+        "the connection admits nothing once the gate is closed"
     );
     assert_dead(child_pid).await;
     let listed = external_access::test_api::claim(&state).await;

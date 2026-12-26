@@ -74,14 +74,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 OPENER = urllib.request.build_opener(NoRedirect())
-LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
 class TimemApi:
-    def __init__(self, base, token=None, managed=False):
+    def __init__(self, base, token=None):
         self.base = base.rstrip("/")
         self.token = token
-        self.opener = LOCAL_OPENER if managed else OPENER
+        self.opener = OPENER
 
     def call(self, method, path, body=None, timeout=10.0):
         headers = {"Accept": "application/json"}
@@ -171,22 +170,6 @@ def scoped_replies(payload, after_seq=0):
     return [fresh[seq] for seq in sorted(fresh)]
 
 
-def wait_for_binding(api, session_id):
-    """Wait only for admission, before reading or submitting any events."""
-    deadline = time.monotonic() + 4.0
-    while (remaining := deadline - time.monotonic()) > 0:
-        try:
-            api.status(session_id, timeout=min(remaining, 0.5))
-            return True
-        except TimemApiError as error:
-            if error.status != 404:
-                return False
-        except (OSError, ValueError):
-            return False
-        time.sleep(min(max(0, deadline - time.monotonic()), 0.1))
-    return False
-
-
 def lark(args, stdin=None, timeout=30.0, profile=None):
     """Run one lark-cli call; returns parsed stdout JSON, raises on failure."""
     proc = subprocess.run(lark_command(profile, args), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout)
@@ -238,7 +221,7 @@ def event_id(value, prefix):
 
 
 class Gateway:
-    def __init__(self, api, session_id, allow, sender_names, wait_timeout, reply_cap, group=None, group_name=None, bot_id=None, profile=None, managed=False, bot=None):
+    def __init__(self, api, session_id, allow, sender_names, wait_timeout, reply_cap, group=None, group_name=None, bot_id=None, profile=None, bot=None):
         self.api = api
         self.session_id = session_id
         self.allow = set(allow)
@@ -248,7 +231,6 @@ class Gateway:
         self.bot_id = bot_id
         self.bot = bot
         self.profile = profile
-        self.managed = managed
         self.wait_timeout = wait_timeout
         self.reply_cap = reply_cap
         self.seen = OrderedDict()
@@ -370,8 +352,6 @@ class Gateway:
             event.get("type"), event.get("message_type")
         ) != ("im.message.receive_v1", "text"):
             return
-        if self.managed and (event.get("sender_type") != "user" or event.get("chat_type") != "p2p"):
-            return
         message_id = event.get("message_id") or event.get("id")
         sender = event.get("sender_id")
         content = event.get("content")
@@ -435,8 +415,8 @@ class Gateway:
                 state = "忙碌" if busy is True else "空闲" if busy is False else "未知"
                 send_reply(f"Agent {self.session_id}：{state}", "status")
             elif text == "/outputs":
-                if self.group or self.managed:
-                    scope = "群聊" if self.group else "此连接"
+                if self.group:
+                    scope = "群聊"
                     send_reply(f"{scope}不提供 /outputs；请查看原消息下的回复。", "outputs-disabled")
                 else:
                     out = self.api.outputs(self.session_id)
@@ -517,7 +497,7 @@ class Gateway:
             if scoped:
                 return
             body = (result.get("partial_output") or "").strip()
-            hint = "⏳ 还在处理中，请在 Timem 查看结果。" if self.group or self.managed else "⏳ 还在处理中，稍后发送 `/outputs` 查看结果。"
+            hint = "⏳ 还在处理中，请在 Timem 查看结果。" if self.group else "⏳ 还在处理中，稍后发送 `/outputs` 查看结果。"
             send_reply(clip(hint + (("\n\n" + body) if body else ""), self.reply_cap), "pending", markdown=bool(body))
             return
         if scoped:
@@ -546,26 +526,19 @@ def lark_command(profile, args):
     return [os.environ.get("TIMEM_FEISHU_CLI_PATH") or "lark-cli", *(["--profile", profile] if profile else []), *args]
 
 
-def consume(args, profile, managed):
+def consume(args, profile):
     proc = subprocess.Popen(lark_command(profile, ["event", "consume", "im.message.receive_v1", "--as", "bot", *args]),
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    ready = threading.Event()
 
     def drain_stderr():
         while line := proc.stderr.readline(8193):
             if len(line) > 8192 or not line.endswith(b"\n"):
                 proc.terminate()
                 break
-            if managed:
-                if not ready.is_set() and re.fullmatch(rb"\[event\] ready event_key=im\.message\.receive_v1(?: [^\r\n]*)?", line.rstrip(b"\r\n")):
-                    print('{"version":1,"status":"ready"}', flush=True)
-                    ready.set()
-            else:
-                print(line.decode(errors="replace").rstrip()[:500], file=sys.stderr, flush=True)
+            print(line.decode(errors="replace").rstrip()[:500], file=sys.stderr, flush=True)
 
     threading.Thread(target=drain_stderr, daemon=True).start()
-    return proc, ready
+    return proc
 
 
 def bot_identity(app_id, open_id, name):
@@ -601,10 +574,6 @@ def main(argv=None):
     p.add_argument("--base", default=os.environ.get("TIMEM_BASE", "http://127.0.0.1:13764"))
     p.add_argument("--token")
     p.add_argument("--profile", help="exact lark-cli profile")
-    p.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--binding-app-id", help=argparse.SUPPRESS)
-    p.add_argument("--binding-bot-open-id", help=argparse.SUPPRESS)
-    p.add_argument("--binding-bot-name", help=argparse.SUPPRESS)
     p.add_argument("--session", required=True, help="Timem Session id the chat talks to")
     p.add_argument("--allow", action="append", default=[], help="Feishu open_id allowed to talk (repeatable); env FEISHU_ALLOW (comma)")
     p.add_argument("--allowed-only", action="store_true",
@@ -624,15 +593,6 @@ def main(argv=None):
     if not a.allowed_only:
         allow.update(filter(None, os.environ.get("FEISHU_ALLOW", "").split(",")))
     token = a.token if a.allowed_only else a.token or os.environ.get("TIMEM_TOKEN")
-    if a.managed:
-        if not a.allowed_only or not a.profile or a.token or a.group or a.lark_consume_arg or len(allow) != 1:
-            p.error("invalid managed gateway arguments")
-        if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", a.base):
-            p.error("managed gateway requires an explicit loopback origin")
-        frame = sys.stdin.buffer.readline(1026)
-        if not re.fullmatch(rb"[!-~]{1,1024}\n", frame) or sys.stdin.buffer.read(1):
-            p.error("invalid managed gateway authorization")
-        token = frame[:-1].decode("ascii")
     if not allow or any(not event_id(value, "ou_") for value in allow):
         p.error("provide a valid allowed human ou_ ID via --allow")
     if a.group:
@@ -652,24 +612,16 @@ def main(argv=None):
             p.error("--sender-name may be set only once per sender")
         sender_names[sender] = name
     try:
-        if a.managed:
-            bot = bot_identity(a.binding_app_id, a.binding_bot_open_id, a.binding_bot_name)
-        else:
-            if any(value is not None for value in (a.binding_app_id, a.binding_bot_open_id, a.binding_bot_name)):
-                p.error("binding identity arguments require a managed gateway")
-            a.profile, bot = discover_bot(a.profile)
+        a.profile, bot = discover_bot(a.profile)
         if a.bot_open_id is not None and a.bot_open_id != bot["open_id"]:
             p.error("--bot-open-id does not match the selected Feishu bot")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         p.error("could not verify Feishu bot name and open_id for the selected profile")
-    gateway = Gateway(TimemApi(a.base, token, a.managed), a.session, allow, sender_names, a.wait, a.reply_cap, a.group,
-                      a.group_name.strip() if a.group_name else None, a.bot_open_id, a.profile, a.managed, bot)
-    if not a.managed:
-        print(f"[gateway] feishu -> timem {a.base} session={a.session} allow={len(allow)}", flush=True)
-    proc, ready = consume(a.lark_consume_arg, a.profile, a.managed)
+    gateway = Gateway(TimemApi(a.base, token), a.session, allow, sender_names, a.wait, a.reply_cap, a.group,
+                      a.group_name.strip() if a.group_name else None, a.bot_open_id, a.profile, bot)
+    print(f"[gateway] feishu -> timem {a.base} session={a.session} allow={len(allow)}", flush=True)
+    proc = consume(a.lark_consume_arg, a.profile)
     try:
-        if a.managed and (not ready.wait(timeout=11.0) or not wait_for_binding(gateway.api, a.session)):
-            return 1
         # Bounded in entries AND in raw bytes: the reader stops reading while
         # the queue holds MAX_SEEN events or MAX_EVENT_QUEUE_BYTES of raw
         # line bytes, so the parsed objects in memory have a hard ceiling.

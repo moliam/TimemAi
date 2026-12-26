@@ -575,11 +575,9 @@ class ExpiryAndDrainTest(unittest.TestCase):
             def terminate(self):
                 self.returncode = 0
 
-        def consume(args, profile, managed):
+        def consume(args, profile):
             consumed["ok"] = True
-            ready = threading.Event()
-            ready.set()
-            return FakeProc(), ready
+            return FakeProc()
 
         def handle(self, event, executor, reaction_executor=None):
             seen.append(event["message_id"])
@@ -587,15 +585,13 @@ class ExpiryAndDrainTest(unittest.TestCase):
             # reading after the timeout instead of dropping an event.
             time.sleep(0.1)
 
-        stdin = __import__("io").TextIOWrapper(__import__("io").BytesIO(b"timem-feishu-test-token\n"))
-        argv = ["feishu_gateway.py", "--managed", "--allowed-only", "--profile", "demo", "--base",
-                "http://127.0.0.1:9", "--session", "agent", "--allow", "ou_owner", "--binding-app-id", "cli_app",
-                "--binding-bot-open-id", "ou_bot", "--binding-bot-name", "接入机器人"]
-        with patch.dict(main.__globals__, {"consume": consume, "wait_for_binding": lambda api, session: True,
+        argv = ["feishu_gateway.py", "--profile", "demo", "--base", "http://127.0.0.1:9",
+                "--session", "agent", "--allow", "ou_owner", "--token", "timem-test-token"]
+        bot = ("demo", {"app_id": "cli_app", "open_id": "ou_bot", "name": "接入机器人"})
+        with patch.dict(main.__globals__, {"consume": consume, "discover_bot": lambda profile: bot,
                                            "EVENT_QUEUE_TIMEOUT": 0.05, "MAX_SEEN": 8}), \
                 patch.dict(Gateway.handle.__globals__, {"MAX_SEEN": 8, "MAX_WAITING_REPLIES": 8}), \
-                patch.object(Gateway, "handle", handle), patch.object(module["sys"], "argv", argv), \
-                patch.object(module["sys"], "stdin", stdin):
+                patch.object(Gateway, "handle", handle), patch.object(module["sys"], "argv", argv):
             self.assertEqual(main(), 1, "a stalled full queue ends the gateway with a diagnostic exit")
         # The reader stopped at the first full put (after the timeout), the
         # loop handled what was queued in order, and the gateway exited with
@@ -642,24 +638,20 @@ class ExpiryAndDrainTest(unittest.TestCase):
             def terminate(self):
                 self.returncode = 0
 
-        def consume(args, profile, managed):
-            ready = threading.Event()
-            ready.set()
-            return FakeProc(), ready
+        def consume(args, profile):
+            return FakeProc()
 
         def handle(self, event, executor, reaction_executor=None):
             seen.append(len(event.get("content", "")))
             time.sleep(0.1)
 
-        stdin = __import__("io").TextIOWrapper(__import__("io").BytesIO(b"timem-feishu-test-token\n"))
-        argv = ["feishu_gateway.py", "--managed", "--allowed-only", "--profile", "demo", "--base",
-                "http://127.0.0.1:9", "--session", "agent", "--allow", "ou_owner", "--binding-app-id", "cli_app",
-                "--binding-bot-open-id", "ou_bot", "--binding-bot-name", "接入机器人"]
-        with patch.dict(main.__globals__, {"consume": consume, "wait_for_binding": lambda api, session: True,
+        argv = ["feishu_gateway.py", "--profile", "demo", "--base", "http://127.0.0.1:9",
+                "--session", "agent", "--allow", "ou_owner", "--token", "timem-test-token"]
+        bot = ("demo", {"app_id": "cli_app", "open_id": "ou_bot", "name": "接入机器人"})
+        with patch.dict(main.__globals__, {"consume": consume, "discover_bot": lambda profile: bot,
                                            "EVENT_QUEUE_TIMEOUT": 0.05, "MAX_SEEN": 4096,
                                            "MAX_EVENT_QUEUE_BYTES": 256 * 1024}), \
-                patch.object(Gateway, "handle", handle), patch.object(module["sys"], "argv", argv), \
-                patch.object(module["sys"], "stdin", stdin):
+                patch.object(Gateway, "handle", handle), patch.object(module["sys"], "argv", argv):
             self.assertEqual(main(), 1, "the byte budget alone ends the gateway when it stays exceeded")
         # Far fewer than the entry cap were read: the byte bound stopped the
         # reader, not the entry count.
@@ -704,10 +696,8 @@ class ExpiryAndDrainTest(unittest.TestCase):
         ]
         expected = [len(line.strip()) for line in raw]
 
-        def consume(args, profile, managed):
-            ready = threading.Event()
-            ready.set()
-            return FakeProc(raw), ready
+        def consume(args, profile):
+            return FakeProc(raw)
 
         def handle(self, event, executor, reaction_executor=None):
             pass  # the test only observes the queued byte lengths
@@ -720,13 +710,12 @@ class ExpiryAndDrainTest(unittest.TestCase):
             observed.append(item[1])
             return item
 
-        stdin = __import__("io").TextIOWrapper(__import__("io").BytesIO(b"timem-feishu-test-token\n"))
-        argv = ["feishu_gateway.py", "--managed", "--allowed-only", "--profile", "demo", "--base",
-                "http://127.0.0.1:9", "--session", "agent", "--allow", "ou_owner", "--binding-app-id", "cli_app",
-                "--binding-bot-open-id", "ou_bot", "--binding-bot-name", "接入机器人"]
-        with patch.dict(main.__globals__, {"consume": consume, "wait_for_binding": lambda api, session: True}), \
+        argv = ["feishu_gateway.py", "--profile", "demo", "--base", "http://127.0.0.1:9",
+                "--session", "agent", "--allow", "ou_owner", "--token", "timem-test-token"]
+        bot = ("demo", {"app_id": "cli_app", "open_id": "ou_bot", "name": "接入机器人"})
+        with patch.dict(main.__globals__, {"consume": consume, "discover_bot": lambda profile: bot}), \
                 patch.object(Gateway, "handle", handle), patch.object(module["queue"].Queue, "get", spy_get), \
-                patch.object(module["sys"], "argv", argv), patch.object(module["sys"], "stdin", stdin):
+                patch.object(module["sys"], "argv", argv):
             self.assertEqual(main(), 0)
         # Each event carried exactly its raw line length as queued.
         self.assertEqual(observed, expected, f"raw lengths only: {observed} vs {expected}")
@@ -764,10 +753,8 @@ class ExpiryAndDrainTest(unittest.TestCase):
 
         raw = [json.dumps(dict(question(i), content="z" * 300)).encode() + b"\n" for i in range(20)]
 
-        def consume(args, profile, managed):
-            ready = threading.Event()
-            ready.set()
-            return FakeProc(raw), ready
+        def consume(args, profile):
+            return FakeProc(raw)
 
         samples = []
         original_get = module["queue"].Queue.get
@@ -783,20 +770,19 @@ class ExpiryAndDrainTest(unittest.TestCase):
             samples.append(item[1])
             return original_put(self, item, block=block, timeout=timeout)
 
-        stdin = __import__("io").TextIOWrapper(__import__("io").BytesIO(b"timem-feishu-test-token\n"))
-        argv = ["feishu_gateway.py", "--managed", "--allowed-only", "--profile", "demo", "--base",
-                "http://127.0.0.1:9", "--session", "agent", "--allow", "ou_owner", "--binding-app-id", "cli_app",
-                "--binding-bot-open-id", "ou_bot", "--binding-bot-name", "接入机器人"]
-        with patch.dict(main.__globals__, {"consume": consume, "wait_for_binding": lambda api, session: True}), \
+        argv = ["feishu_gateway.py", "--profile", "demo", "--base", "http://127.0.0.1:9",
+                "--session", "agent", "--allow", "ou_owner", "--token", "timem-test-token"]
+        bot = ("demo", {"app_id": "cli_app", "open_id": "ou_bot", "name": "接入机器人"})
+        with patch.dict(main.__globals__, {"consume": consume, "discover_bot": lambda profile: bot}), \
                 patch.object(Gateway, "handle", lambda self, event, executor, reaction_executor=None: None), \
                 patch.object(module["queue"].Queue, "get", spy_get), patch.object(module["queue"].Queue, "put", spy_put), \
-                patch.object(module["sys"], "argv", argv), patch.object(module["sys"], "stdin", stdin):
+                patch.object(module["sys"], "argv", argv):
             self.assertEqual(main(), 0)
         self.assertEqual(samples, [len(line.strip()) for line in raw], "every put carried its reserved raw length")
 
 
 class MainLoopTest(unittest.TestCase):
-    def test_managed_main_runs_its_event_loop_without_a_name_error(self):
+    def test_main_runs_its_event_loop_without_a_name_error(self):
         """The unit tests above drive `Gateway` directly; this one runs `main()`
         far enough to build the event queue and idle loop, so a missing import
         in the entry point cannot hide behind them."""
@@ -820,20 +806,17 @@ class MainLoopTest(unittest.TestCase):
             def terminate(self):
                 self.returncode = 0
 
-        def consume(args, profile, managed):
-            consumed["args"] = (args, profile, managed)
-            ready = threading.Event()
-            ready.set()
-            return FakeProc(), ready
+        def consume(args, profile):
+            consumed["args"] = (args, profile)
+            return FakeProc()
 
-        stdin = io.TextIOWrapper(io.BytesIO(b"timem-feishu-test-token\n"))
-        argv = ["feishu_gateway.py", "--managed", "--allowed-only", "--profile", "demo", "--base",
-                "http://127.0.0.1:9", "--session", "agent", "--allow", "ou_owner", "--binding-app-id", "cli_app",
-                "--binding-bot-open-id", "ou_bot", "--binding-bot-name", "接入机器人"]
-        with patch.dict(main.__globals__, {"consume": consume, "wait_for_binding": lambda api, session: True}), \
-                patch.object(module["sys"], "argv", argv), patch.object(module["sys"], "stdin", stdin):
+        argv = ["feishu_gateway.py", "--profile", "demo", "--base", "http://127.0.0.1:9",
+                "--session", "agent", "--allow", "ou_owner", "--token", "timem-test-token"]
+        bot = ("demo", {"app_id": "cli_app", "open_id": "ou_bot", "name": "接入机器人"})
+        with patch.dict(main.__globals__, {"consume": consume, "discover_bot": lambda profile: bot}), \
+                patch.object(module["sys"], "argv", argv):
             self.assertEqual(main(), 0)
-        self.assertEqual(consumed["args"][1:], ("demo", True))
+        self.assertEqual(consumed["args"], ([], "demo"))
 
 
 if __name__ == "__main__":

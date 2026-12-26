@@ -77,7 +77,7 @@ impl Drop for NoCli {
 /// line from `$FAKE_DIR/users` switches its signed-in user to `ou_other`.
 #[cfg(unix)]
 pub(in crate::server) struct FakeCli {
-    root: std::path::PathBuf,
+    pub(in crate::server) root: std::path::PathBuf,
     previous_cli: Option<std::ffi::OsString>,
     _env: std::sync::MutexGuard<'static, ()>,
 }
@@ -98,16 +98,93 @@ case "$1" in
     case "$2" in
       consume)
         # dry-run (resolve's probe) answers a decision; a real consume does
-        # what lark-cli does: the ready marker on stderr, then events on
-        # stdout until stdin closes (none in tests, so it just waits).
+        # what lark-cli does: the ready marker on stderr, then the lines of
+        # $FAKE_DIR/events.ndjson on stdout (none in most tests), then it
+        # waits until stdin closes. $FAKE_DIR/exit_after N ends it after N
+        # events; $FAKE_DIR/consume_fail ends it at once, never ready.
         case "$*" in
           *--dry-run*) echo "{\"ok\":true,\"dry_run\":true,\"data\":{\"decision\":{\"status\":\"ready\",\"event_key\":\"$3\",\"identity\":\"bot\"}}}" ;;
-          *) echo "[event] ready event_key=$3" >&2; echo "$$" > "$FAKE_DIR/consume_pid.$P"; cat >/dev/null ;;
+          *) if [ -f "$FAKE_DIR/consume_fail" ]; then echo "consumer refused" >&2; exit 1; fi
+             echo "[event] ready event_key=$3" >&2; echo "$$" > "$FAKE_DIR/consume_pid.$P"
+             # Like the real consumer, end when stdin closes.
+             # (`&` gives a background job /dev/null as stdin, so the
+             # consumer's own stdin is duplicated first.)
+             exec 3<&0
+             ( cat <&3 >/dev/null; kill $$ 2>/dev/null ) >/dev/null 2>&1 &
+             # stderr_flood: diagnostics keep coming for the whole life of
+             # the consumer (the Host must drain them without keeping them).
+             if [ -f "$FAKE_DIR/stderr_flood" ]; then
+               ( while :; do echo "diagnostic line that never ends" >&2; sleep 0.01; done ) &
+             fi
+             # overlong_no_newline: one stdout "line" past the Host's bound,
+             # without a newline, then silence until stdin closes.
+             if [ -f "$FAKE_DIR/overlong_no_newline" ]; then
+               head -c 131072 /dev/zero | tr '\0' x
+               cat <&3 >/dev/null
+               exit 0
+             fi
+             # Events stream as the test appends them: the file is followed
+             # from its first line, so a test may write it before or after
+             # the consumer starts. exit_after N ends the stream after N lines.
+             while [ ! -f "$FAKE_DIR/events.ndjson" ]; do sleep 0.05; done
+             # events_raw: the stream is passed through byte for byte (a
+             # line split across writes must reach the Host as two reads).
+             if [ -f "$FAKE_DIR/events_raw" ]; then exec tail -c +1 -f "$FAKE_DIR/events.ndjson"; fi
+             n=0; limit=-1
+             [ -f "$FAKE_DIR/exit_after" ] && limit="$(cat "$FAKE_DIR/exit_after")"
+             tail -n +1 -f "$FAKE_DIR/events.ndjson" | while IFS= read -r line; do
+               printf '%s\n' "$line"
+               n=$((n + 1))
+               if [ "$limit" -ge 0 ] && [ "$n" -ge "$limit" ]; then exit 0; fi
+             done
+             exit 0 ;;
         esac ;;
       status) if [ -f "$FAKE_DIR/no_consumer" ]; then echo "{\"apps\":[{\"app_id\":\"$(app_id "$P")\",\"active_consumers\":1}]}" ; else echo "{\"apps\":[{\"app_id\":\"$(app_id "$P")\",\"active_consumers\":0}]}" ; fi ;;
       *) exit 1 ;;
     esac ;;
   api) echo "{\"ok\":true,\"identity\":\"bot\",\"data\":{\"open_id\":\"ou_bota\",\"app_name\":\"Bot A\"}}" ;;
+  im)
+    # The connection's short-lived calls. +messages-reply appends its
+    # arguments and the stdin text to replies.log; mget prints mget.json;
+    # the download writes payload.bin to --output (or 2 MiB + 1 bytes when
+    # `oversize` exists).
+    case "$2" in
+      +messages-reply)
+        printf -- '--- reply\n' >> "$FAKE_DIR/replies.log"
+        printf '%s\n' "$P $*" >> "$FAKE_DIR/replies.log"
+        printf -- '--- text\n' >> "$FAKE_DIR/replies.log"
+        # reply_hold: the first reply hangs before it answers until the test
+        # writes $FAKE_DIR/reply_release, so later replies queue behind it.
+        if [ -f "$FAKE_DIR/reply_hold" ] && [ "$(grep -c '^--- reply$' "$FAKE_DIR/replies.log")" -eq 1 ]; then
+          while [ ! -f "$FAKE_DIR/reply_release" ]; do sleep 0.02; done
+        fi
+        # The text may arrive without a trailing newline; the log stays
+        # line-oriented so the marker of the next reply starts on its own line.
+        cat >> "$FAKE_DIR/replies.log"
+        printf '\n' >> "$FAKE_DIR/replies.log"
+        # reply_fail N: the Nth reply fails like a CLI that lost the token
+        # (non-zero exit, diagnostics on stderr, no envelope).
+        if [ -f "$FAKE_DIR/reply_fail" ]; then
+          n=$(cat "$FAKE_DIR/reply_fail")
+          c=$(grep -c '^--- reply$' "$FAKE_DIR/replies.log")
+          if [ "$c" -ge "$n" ]; then echo "reply refused: token expired" >&2; exit 1; fi
+        fi
+        echo '{"ok":true}' ;;
+      +messages-mget) cat "$FAKE_DIR/mget.json" ;;
+      +messages-resources-download)
+        out=""; prev=""
+        for arg in "$@"; do [ "$prev" = "--output" ] && out="$arg"; prev="$arg"; done
+        # Like the CLI under RLIMIT_FSIZE, a write past the limit fails the
+        # child; a missing payload fails too (never a silent empty file).
+        if [ -f "$FAKE_DIR/oversize" ]; then
+          head -c 2097153 /dev/zero > "$out" 2>/dev/null
+          [ "$(stat -c %s "$out" 2>/dev/null || echo 0)" -le 2097152 ] || { rm -f "$out"; echo "write failed: file too large" >&2; exit 1; }
+        else
+          cp "$FAKE_DIR/payload.bin" "$out" || exit 1
+        fi
+        echo '{"ok":true}' ;;
+      *) exit 1 ;;
+    esac ;;
   *) exit 1 ;;
 esac
 "##;
@@ -143,6 +220,56 @@ impl FakeCli {
         }
     }
 
+    /// Hand one event to the running consumer: it reads the file line by
+    /// line, so appending is enough.
+    /// Append raw bytes to the event stream (a partial line, or a tail).
+    pub(in crate::server) fn push_raw(&self, bytes: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join("events.ndjson"))
+            .unwrap();
+        file.write_all(bytes.as_bytes()).unwrap();
+    }
+
+    pub(in crate::server) fn push_event(&self, event: &serde_json::Value) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join("events.ndjson"))
+            .unwrap();
+        writeln!(file, "{event}").unwrap();
+    }
+
+    /// Every reply the connection sent: (arguments, text) in order.
+    pub(in crate::server) fn replies(&self) -> Vec<(String, String)> {
+        let log = std::fs::read_to_string(self.root.join("replies.log")).unwrap_or_default();
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut args: Option<String> = None;
+        let mut text = String::new();
+        for line in log.lines() {
+            if line == "--- reply" {
+                if let Some(args) = args.take() {
+                    out.push((args, std::mem::take(&mut text).trim_end().to_owned()));
+                }
+                args = Some(String::new());
+            } else if line == "--- text" {
+                // The text follows; the arguments line is complete.
+            } else if args.as_ref().is_some_and(|a| a.is_empty()) {
+                args = Some(line.to_owned());
+            } else if args.is_some() {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        if let Some(args) = args {
+            out.push((args, text.trim_end().to_owned()));
+        }
+        out
+    }
+
     #[allow(dead_code)]
     pub(in crate::server) fn calls(&self, tail: &str) -> usize {
         std::fs::read_to_string(self.root.join("log"))
@@ -160,15 +287,20 @@ impl Drop for FakeCli {
             Some(value) => std::env::set_var("TIMEM_FEISHU_CLI_PATH", value),
             None => std::env::remove_var("TIMEM_FEISHU_CLI_PATH"),
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        if std::env::var_os("TIMEM_FAKE_KEEP").is_none() {
+            let _ = std::fs::remove_dir_all(&self.root);
+        } else {
+            eprintln!("fake cli kept at {}", self.root.display());
+        }
     }
 }
 
-/// A gateway child that stays alive until dropped, for tests that need a
-/// binding with a live listener. Tokio owns the child, so it is spawned on
-/// a runtime of its own; the child is killed when the binding is dropped.
+/// A connection that stays alive until dropped, for tests that need a
+/// binding that is listening and running without an event stream: a child
+/// the Host really owns and a task that waits. Spawned on a runtime of its
+/// own; the child is killed when the binding is dropped.
 #[cfg(unix)]
-pub(in crate::server) fn live_gateway() -> feishu_process::Gateway {
+pub(in crate::server) fn live_link_stub() -> feishu_link::Link {
     static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     let runtime = RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_current_thread()
@@ -183,7 +315,9 @@ pub(in crate::server) fn live_gateway() -> feishu_process::Gateway {
             command.args(["30"]).kill_on_drop(true);
             #[cfg(unix)]
             command.process_group(0);
-            feishu_process::Gateway::from_child_for_test(command.spawn().expect("sleep spawns"))
+            feishu_link::Link::stub_for_test(feishu_process::Gateway::from_child(
+                command.spawn().expect("sleep spawns"),
+            ))
         })
     })
     .join()
@@ -449,12 +583,9 @@ async fn recovery_ticket_is_bound_to_the_claimed_plan_and_rows_stay_retryable() 
     state.external_access.locked().unwrap().bindings.insert(
         Key::new("session-0", "team-a"),
         Binding {
-            token: "timem-feishu-cli_a".into(),
             app_id: "cli_a".into(),
             epoch,
-            result_scope: String::new(),
-            profile: "team-a".into(),
-            gateway: Some(live_gateway()),
+            link: Some(live_link_stub()),
         },
     );
     let after = claim_recovery(&state).await.unwrap();
@@ -526,18 +657,15 @@ fn legacy_single_field_update_cannot_overwrite_a_multi_binding_agent() {
 #[test]
 fn admission_refuses_duplicate_identity_in_use_apps_and_a_full_host() {
     let mut bindings: HashMap<Key, Binding> = HashMap::new();
-    let stub = |profile: &str, app_id: &str| Binding {
-        token: format!("timem-feishu-{app_id}"),
+    let stub = |app_id: &str| Binding {
         app_id: app_id.to_owned(),
         epoch: 1,
-        result_scope: String::new(),
-        profile: profile.to_owned(),
-        gateway: None,
+        link: None,
     };
     // A binding whose child exited (or that never started) holds neither its
     // App ID nor capacity: the same App ID may be bound elsewhere, or
     // re-saved here, and the entry is replaced.
-    let exited = stub("team-a", "cli_same");
+    let exited = stub("cli_same");
     assert!(!exited.listening());
     assert_eq!(
         identity_conflict(
@@ -558,8 +686,8 @@ fn admission_refuses_duplicate_identity_in_use_apps_and_a_full_host() {
         None
     );
     // A binding with a live child holds its App ID.
-    let mut listening = stub("team-a", "cli_same");
-    listening.gateway = Some(live_gateway());
+    let mut listening = stub("cli_same");
+    listening.link = Some(live_link_stub());
     assert!(listening.listening());
     // Same App ID under another profile of the same Agent: duplicate identity.
     assert_eq!(
@@ -679,12 +807,9 @@ async fn recovery_rows_report_the_general_api_truthfully_for_dual_agents() {
 fn recorded_failures_are_bounded_host_wide_and_never_claim_identity() {
     let runtime = Runtime::default();
     let stub = |app_id: &str| Binding {
-        token: format!("timem-feishu-{app_id}"),
         app_id: app_id.to_owned(),
         epoch: 7,
-        result_scope: String::new(),
-        profile: "team-a".to_owned(),
-        gateway: None,
+        link: None,
     };
     for index in 0..=MAX_RECORDED_FAILURES {
         let record_at = Instant::now()
@@ -737,7 +862,7 @@ fn recorded_failures_are_bounded_host_wide_and_never_claim_identity() {
     );
     // A binding with a live child elsewhere does hold its App ID, as before.
     let mut live = stub("cli_x");
-    live.gateway = Some(live_gateway());
+    live.link = Some(live_link_stub());
     bindings.insert(Key::new("other", "team-z"), live);
     assert_eq!(
         admission_failure(&bindings, &Key::new("session-1", "team-a"), "cli_x"),
@@ -977,59 +1102,55 @@ fn stored_binding(
     profile: &str,
     app_id: &str,
     epoch: u64,
-    gateway: Option<feishu_process::Gateway>,
+    link: Option<feishu_link::Link>,
 ) -> (Key, Binding) {
     (
         Key::new(session, profile),
         Binding {
-            token: format!("timem-feishu-{app_id}"),
             app_id: app_id.to_owned(),
             epoch,
-            result_scope: result_scope(app_id, "ou_usera"),
-            profile: profile.to_owned(),
-            gateway,
+            link,
         },
     )
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn an_exited_gateway_keeps_its_row_and_cuts_its_bearer() {
-    let _cli = NoCli::install();
+async fn an_exited_connection_keeps_its_row_and_admits_nothing() {
+    let _cli = FakeCli::install();
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
     let epoch = *state.mem_epoch.read().unwrap();
-    let (key, binding) =
-        stored_binding("session-0", "team-a", "cli_a", epoch, Some(live_gateway()));
-    let token = binding.token.clone();
+    // A real connection through the start path: the task serves the fake
+    // consumer, so the binding is running and admits by its key.
+    let link = test_api::live_link(&state, "session-0", "team-a", "cli_a", epoch).await;
+    let (key, binding) = stored_binding("session-0", "team-a", "cli_a", epoch, Some(link));
     state
         .external_access
         .locked()
         .unwrap()
         .bindings
         .insert(key, binding);
-    assert!(state.external_access.allows("session-0", &token, epoch));
+    let key = Key::new("session-0", "team-a");
+    assert!(state.external_access.allows_key(&key, epoch));
     assert!(state
         .external_access
         .running_binding("session-0", "team-a", epoch));
 
-    // The child dies on its own (crash, kill, logout): the next tick takes
-    // the child out and keeps the row. The kill is synchronous, as the
-    // tick's own `try_wait` is, so the test does not wait across runtimes.
+    // The child dies on its own (crash, kill, logout). The task sees its
+    // output end, takes the connection out itself and keeps the row.
     {
         let mut table = state.external_access.locked().unwrap();
-        let binding = table
-            .bindings
-            .get_mut(&Key::new("session-0", "team-a"))
-            .unwrap();
-        let gateway = binding.gateway.as_mut().unwrap();
-        gateway.kill_for_test();
-        gateway.wait_reaped_for_test();
+        let binding = table.bindings.get_mut(&key).unwrap();
+        binding.link.as_ref().unwrap().kill_for_test();
     }
-    supervise_gateways(&state);
     assert!(
-        !state.external_access.allows("session-0", &token, epoch),
-        "the bearer of an exited gateway admits nothing"
+        test_api::wait_retired(&state, "session-0", "team-a", epoch).await,
+        "the task retired its own exit"
+    );
+    assert!(
+        !state.external_access.allows_key(&key, epoch),
+        "an exited connection admits nothing"
     );
     assert!(!state
         .external_access
@@ -1049,12 +1170,8 @@ async fn an_exited_gateway_keeps_its_row_and_cuts_its_bearer() {
         1,
         "the saved binding is untouched"
     );
-    // Nothing restarts by itself: the tick stays idle and the row is
-    // offered to the user again through a fresh claim.
-    supervise_gateways(&state);
-    assert!(!state
-        .external_access
-        .running_binding("session-0", "team-a", epoch));
+    // Nothing restarts by itself: the row is offered to the user again
+    // through a fresh claim.
     let body = claim_recovery(&state).await.unwrap();
     assert!(claimed_items(&body)
         .iter()
@@ -1161,7 +1278,7 @@ async fn a_deleted_agent_cannot_have_a_connection_land_for_it() {
     // Deletion begins: the gate closes before any irreversible step.
     state.external_access.remove("session-0");
     // A landing that was already in flight is refused and its child killed.
-    let result = activate(&state, "session-0", 0, epoch, "team-a", "cli_a", None).await;
+    let result = activate(&state, "session-0", epoch, "team-a", "cli_a", None).await;
     assert_eq!(result, Err("external_access_conflict"));
     assert!(
         state.external_access.locked().unwrap().bindings.is_empty(),
@@ -1176,18 +1293,22 @@ async fn a_deleted_agent_cannot_have_a_connection_land_for_it() {
     let body = claim_recovery(&state).await.unwrap();
     let ticket = body["ticket"].as_str().unwrap().to_owned();
     assert!(take_recovery(&state, "session-0", "team-a", epoch, &ticket).is_ok());
-    let (key, binding) =
-        stored_binding("session-0", "team-a", "cli_a", epoch, Some(live_gateway()));
-    let token = binding.token.clone();
+    let (key, binding) = stored_binding(
+        "session-0",
+        "team-a",
+        "cli_a",
+        epoch,
+        Some(live_link_stub()),
+    );
     state
         .external_access
         .locked()
         .unwrap()
         .bindings
-        .insert(key, binding);
+        .insert(key.clone(), binding);
     state.external_access.remove("session-0");
     assert!(state.external_access.locked().unwrap().bindings.is_empty());
-    assert!(!state.external_access.allows("session-0", &token, epoch));
+    assert!(!state.external_access.allows_key(&key, epoch));
     assert!(state
         .external_access
         .binding_failure("session-0", "team-a", epoch)
@@ -1210,39 +1331,6 @@ fn start_request(ticket: &str, epoch: u64, id: &str, profile: &str) -> RecoveryR
     }
 }
 
-/// A loopback listener that answers every HTTP request with a minimal 200,
-/// so a managed gateway's binding wait (`GET …/status`, any non-404) passes
-/// and the child reaches its ready frame. Returns the port it listens on.
-#[cfg(unix)]
-async fn any_request_ok_listener() -> u16 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                return;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                let body = "{\"ok\":true}";
-                let _ = socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await;
-                let _ = socket.shutdown().await;
-            });
-        }
-    });
-    port
-}
-
 /// Number of real `lark-cli event consume` children the fake CLI started
 /// (the dry-run probe of `resolve` is not one).
 #[cfg(unix)]
@@ -1261,12 +1349,11 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
     let epoch = *state.mem_epoch.read().unwrap();
-    let port = any_request_ok_listener().await;
     let body = claim_recovery(&state).await.unwrap();
     let ticket = body["ticket"].as_str().unwrap().to_owned();
     // The user approves once: the start lands and the child runs.
     let first = recover(
-        State((state.clone(), port)),
+        State((state.clone(), 0)),
         ConnectInfo(loopback()),
         web_headers(),
         Json(start_request(&ticket, epoch, "session-0", "team-a")),
@@ -1295,33 +1382,20 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
             .bindings
             .get_mut(&Key::new("session-0", "team-a"))
             .unwrap()
-            .gateway
-            .as_mut()
+            .link
+            .as_ref()
             .unwrap()
             .kill_for_test();
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while state
-        .external_access
-        .running_binding("session-0", "team-a", epoch)
-        && std::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    supervise_gateways(&state);
-    assert!(!state
-        .external_access
-        .running_binding("session-0", "team-a", epoch));
-    assert_eq!(
-        state
-            .external_access
-            .binding_failure("session-0", "team-a", epoch),
-        Some("feishu_gateway_exited")
+    // The task, not a tick, takes the connection out and records why.
+    assert!(
+        test_api::wait_retired(&state, "session-0", "team-a", epoch).await,
+        "the task retired the exit on its own"
     );
     // The same approved Start arrives again (replay, retry, double click):
     // that approval was spent on the first connection, so nothing starts.
     let replay = recover(
-        State((state.clone(), port)),
+        State((state.clone(), 0)),
         ConnectInfo(loopback()),
         web_headers(),
         Json(start_request(&ticket, epoch, "session-0", "team-a")),
@@ -1340,7 +1414,7 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
     let next = claim_recovery(&state).await.unwrap();
     let next_ticket = next["ticket"].as_str().unwrap().to_owned();
     let again = recover(
-        State((state.clone(), port)),
+        State((state.clone(), 0)),
         ConnectInfo(loopback()),
         web_headers(),
         Json(start_request(&next_ticket, epoch, "session-0", "team-a")),
@@ -1353,7 +1427,7 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
     assert_eq!(consume_children(&cli), 2);
     // The spent row is gone from the new claim too: no third start.
     let third = recover(
-        State((state.clone(), port)),
+        State((state.clone(), 0)),
         ConnectInfo(loopback()),
         web_headers(),
         Json(start_request(&next_ticket, epoch, "session-0", "team-a")),
@@ -1371,17 +1445,16 @@ async fn a_start_overtaken_by_a_delete_while_resolving_lands_nothing() {
     let epoch = *state.mem_epoch.read().unwrap();
     let body = claim_recovery(&state).await.unwrap();
     let ticket = body["ticket"].as_str().unwrap().to_owned();
-    // A real port, so the start would be valid and the refusal below can
-    // only come from the last check under the gate, not an earlier one.
-    let port = any_request_ok_listener().await;
     // Hold the start after the CLI answered and before anything is spawned.
+    // The start needs no port: the connection is a Host task, so the refusal
+    // below can only come from the last check under the gate.
     let release = test_api::pause_before_spawn(&state);
     let start = tokio::spawn({
         let state = state.clone();
         let request = start_request(&ticket, epoch, "session-0", "team-a");
         async move {
             recover(
-                State((state, port)),
+                State((state, 0)),
                 ConnectInfo(loopback()),
                 web_headers(),
                 Json(request),
@@ -1538,9 +1611,8 @@ async fn an_ordinary_start_failure_is_written_back_for_its_row() {
     assert_eq!(consume_children(&cli), 0, "no gateway was started");
     // The failed start consumed nothing: the same approval still starts.
     std::fs::write(cli.root.join("users"), "team-a ou_usera\n").unwrap();
-    let port = any_request_ok_listener().await;
     let retry = recover(
-        State((state.clone(), port)),
+        State((state.clone(), 0)),
         ConnectInfo(loopback()),
         web_headers(),
         Json(start_request(&ticket, epoch, "session-0", "team-a")),
@@ -1553,13 +1625,14 @@ async fn an_ordinary_start_failure_is_written_back_for_its_row() {
 /// A claim that overlaps a refused start's write-back must not deadlock:
 /// both take the same locks in the same order, so each finishes. The start
 /// is held past the CLI probes and fails for an ordinary reason right after
-/// its release (no port to bind the child to); the claim, which awaits the
-/// CLI, runs meanwhile. Bounded by deadlines, since a lock cycle would hang
-/// forever.
+/// its release (its consumer never becomes ready); the claim, which awaits
+/// the CLI, runs meanwhile. Bounded by deadlines, since a lock cycle would
+/// hang forever.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_claim_during_a_failed_start_write_back_completes() {
     let cli = FakeCli::install();
+    std::fs::write(cli.root.join("consume_fail"), "").unwrap();
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
     let epoch = *state.mem_epoch.read().unwrap();
@@ -1605,7 +1678,7 @@ async fn a_claim_during_a_failed_start_write_back_completes() {
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
     };
-    assert_eq!(body["error"], "feishu_gateway_invalid_binding", "{body}");
+    assert_eq!(body["error"], "feishu_gateway_start_failed", "{body}");
     let next = tokio::time::timeout(std::time::Duration::from_secs(20), claim)
         .await
         .expect("a concurrent claim is not blocked by the write-back")
@@ -1615,9 +1688,27 @@ async fn a_claim_during_a_failed_start_write_back_completes() {
         state
             .external_access
             .binding_failure("session-0", "team-a", epoch),
-        Some("feishu_gateway_invalid_binding")
+        Some("feishu_gateway_start_failed")
     );
-    assert_eq!(consume_children(&cli), 0);
+    // The consumer was started and killed with the failed start.
+    assert_eq!(consume_children(&cli), 1);
+    assert!(
+        !state
+            .external_access
+            .running_binding("session-0", "team-a", epoch),
+        "nothing landed"
+    );
+}
+
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("State:"))
+                .is_some_and(|line| !line.contains('Z'))
+        })
+        .unwrap_or(false)
 }
 
 /// A child that already exists (the fixture spawns it, standing in for one
@@ -1626,15 +1717,17 @@ async fn a_claim_during_a_failed_start_write_back_completes() {
 /// adoption refuses and the child is killed outside the lock. Linux only:
 /// the exit is observed through `/proc`.
 #[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
 async fn a_child_whose_gate_closed_before_its_landing_is_not_registered_and_dies() {
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
     let epoch = *state.mem_epoch.read().unwrap();
-    let gateway = live_gateway();
-    let pid = gateway.pid_for_test();
-    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
-    // The deletion closes the gate after the child exists, before landing.
+    let cli = FakeCli::install();
+    let link = test_api::live_link(&state, "session-0", "team-a", "cli_a", epoch).await;
+    let pid = link.pid_for_test();
+    assert!(alive(pid));
+    // The deletion closes the gate after the link exists, before landing.
     state.external_access.remove("session-0");
     let refused = adopt(
         &state,
@@ -1644,10 +1737,9 @@ async fn a_child_whose_gate_closed_before_its_landing_is_not_registered_and_dies
         "team-a",
         "cli_a",
         "cli_a",
-        result_scope("cli_a", "ou_usera"),
-        "timem-feishu-cli_a".into(),
-        gateway,
+        link,
     );
+    drop(cli);
     assert_eq!(refused, Err("external_access_conflict"));
     assert!(state.external_access.locked().unwrap().bindings.is_empty());
     // Dropping the refused child kills its process group; the reaper of the

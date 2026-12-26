@@ -1,17 +1,18 @@
-//! Local lark-cli probes and the single owned managed gateway process.
+//! Local lark-cli probes (profiles, identity, consumer gate) and the child
+//! process primitive every `lark-cli` child of the Host is held in. The
+//! managed connection itself is `feishu_link.rs`.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{io, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
     time::timeout,
 };
 
 const PROBE_LIMIT: usize = 128 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const START_TIMEOUT: Duration = Duration::from_secs(12);
-const EVENT: &str = "im.message.receive_v1";
+pub(super) const EVENT: &str = "im.message.receive_v1";
 /// The one user-identity call lark-cli refreshes a lapsed user access token
 /// for; `profile list`, `auth status` and `whoami` only report the status.
 const USER_INFO: &str = "/open-apis/authen/v1/user_info";
@@ -38,8 +39,8 @@ pub(super) struct Identity {
     pub app_id: String,
     pub user_open_id: String,
     pub user_name: Option<String>,
-    bot_open_id: String,
-    bot_name: String,
+    pub(super) bot_open_id: String,
+    pub(super) bot_name: String,
 }
 
 async fn limited(input: impl AsyncRead + Unpin, limit: usize) -> io::Result<Vec<u8>> {
@@ -56,12 +57,14 @@ async fn limited(input: impl AsyncRead + Unpin, limit: usize) -> io::Result<Vec<
 
 /// `lark-cli` from `PATH`, or the configured absolute path: desktop launches
 /// often inherit a `PATH` without the package manager's bin directory.
-fn cli() -> String {
+/// `lark-cli` from `PATH`, or the configured absolute path: desktop launches
+/// often inherit a `PATH` without the package manager's bin directory.
+pub(super) fn cli_path() -> String {
     std::env::var("TIMEM_FEISHU_CLI_PATH").unwrap_or_else(|_| "lark-cli".to_owned())
 }
 
 async fn probe(profile: Option<&str>, args: &[&str]) -> Result<Value, &'static str> {
-    let mut command = Command::new(cli());
+    let mut command = Command::new(cli_path());
     if let Some(name) = profile {
         command.args(["--profile", name]);
     }
@@ -232,7 +235,7 @@ fn display_name(value: &str) -> Option<&str> {
         .then_some(value)
 }
 
-async fn require_no_consumer(identity: &Identity) -> Result<(), &'static str> {
+pub(super) async fn require_no_consumer(identity: &Identity) -> Result<(), &'static str> {
     let status = probe(
         Some(&identity.profile),
         &["event", "status", "--json", "--current"],
@@ -270,6 +273,8 @@ fn check_no_consumer(status: &Value, app_id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// One owned `lark-cli` child in its own process group: the handle every
+/// probe and the managed consumer share. Dropping it kills the group.
 pub(super) struct Gateway {
     child: Child,
 }
@@ -284,10 +289,27 @@ impl Gateway {
         let _ = self.child.wait().await;
     }
 
-    /// Wrap a child the test spawned itself (see the test fixture).
-    #[cfg(test)]
-    pub(super) fn from_child_for_test(child: Child) -> Gateway {
+    /// Take the pipes of a just-spawned child for the caller that reads them.
+    pub(super) fn from_child(child: Child) -> Gateway {
         Gateway { child }
+    }
+
+    pub(super) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub(super) fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub(super) fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// Kill the process group now, without waiting: for a row the Host is
+    /// taking away under a lock.
+    pub(super) fn kill(&mut self) {
+        self.terminate();
     }
 
     /// The child's pid, for tests that must observe the process from outside.
@@ -309,17 +331,6 @@ impl Gateway {
         }
     }
 
-    /// Block until the child is gone (busy-wait on the same liveness check
-    /// the tick uses, then reap it so the runtime's reaper finds it done).
-    #[cfg(test)]
-    pub(super) fn wait_reaped_for_test(&mut self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while self.is_running() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = self.child.try_wait();
-    }
-
     fn terminate(&mut self) {
         // Private process group, still inside the original process cgroup.
         // Never signal an id once Tokio has reaped the leader.
@@ -337,115 +348,6 @@ impl Gateway {
 impl Drop for Gateway {
     fn drop(&mut self) {
         self.terminate();
-    }
-}
-
-/// Start the managed gateway child. The command is built here, after this
-/// function's last await; `spawn_guarded` is what actually spawns it: the
-/// caller takes its locks, re-checks that the start is still allowed and
-/// calls `spawn()` on the command while still holding them, returning the
-/// child. So the process is created under the same gate a delete closes,
-/// with no await in between, and a start that was refused spawns nothing.
-pub(super) async fn start(
-    identity: &Identity,
-    port: u16,
-    session: &str,
-    bearer: &str,
-    spawn_guarded: impl FnOnce(&mut Command) -> Result<Child, &'static str>,
-) -> Result<Gateway, &'static str> {
-    if !cfg!(unix) {
-        return Err("feishu_managed_platform_unavailable");
-    }
-    if port == 0
-        || bearer.is_empty()
-        || bearer.len() > 1024
-        || !bearer.bytes().all(|c| (b'!'..=b'~').contains(&c))
-    {
-        return Err("feishu_gateway_invalid_binding");
-    }
-    let verified = resolve(&identity.profile).await?;
-    if verified.app_id != identity.app_id
-        || verified.user_open_id != identity.user_open_id
-        || verified.bot_open_id != identity.bot_open_id
-    {
-        return Err("feishu_profile_mismatch");
-    }
-    require_no_consumer(&verified).await?;
-    let mut command = Command::new("python3");
-    command.args([
-        "-I",
-        "-c",
-        include_str!("../../../../docs/agent-api/feishu_gateway.py"),
-        "--managed",
-        "--allowed-only",
-        "--profile",
-        &identity.profile,
-        "--base",
-        &format!("http://127.0.0.1:{port}"),
-        "--session",
-        session,
-        "--allow",
-        &verified.user_open_id,
-        &format!("--binding-app-id={}", verified.app_id),
-        &format!("--binding-bot-open-id={}", verified.bot_open_id),
-        &format!("--binding-bot-name={}", verified.bot_name),
-    ]);
-    if let Some(name) = verified.user_name {
-        command.arg(format!("--sender-name={}={name}", verified.user_open_id));
-    }
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut gateway = Gateway {
-        child: spawn_guarded(&mut command)?,
-    };
-    let result = timeout(START_TIMEOUT, async {
-        let mut input = gateway
-            .child
-            .stdin
-            .take()
-            .ok_or("feishu_gateway_start_failed")?;
-        input
-            .write_all(bearer.as_bytes())
-            .await
-            .map_err(|_| "feishu_gateway_start_failed")?;
-        input
-            .write_all(b"\n")
-            .await
-            .map_err(|_| "feishu_gateway_start_failed")?;
-        drop(input);
-        let out = gateway
-            .child
-            .stdout
-            .take()
-            .ok_or("feishu_gateway_start_failed")?;
-        let mut out = tokio::io::BufReader::new(out);
-        use tokio::io::AsyncBufReadExt;
-        let mut frame = Vec::new();
-        (&mut out)
-            .take(128)
-            .read_until(b'\n', &mut frame)
-            .await
-            .map_err(|_| "feishu_gateway_start_failed")?;
-        if frame != b"{\"version\":1,\"status\":\"ready\"}\n" || !gateway.is_running() {
-            return Err("feishu_gateway_start_failed");
-        }
-        Ok(())
-    })
-    .await;
-    match result {
-        Ok(Ok(())) => Ok(gateway),
-        other => {
-            gateway.stop().await;
-            Err(match other {
-                Ok(Err(error)) => error,
-                _ => "feishu_gateway_start_timeout",
-            })
-        }
     }
 }
 

@@ -11,7 +11,7 @@ use super::{
     authorized_api_request, nonempty_text, AppState, BrowserCommand, ClientCommand,
     CommandAckStatus, WebSession, WebTurn, WireEvent,
 };
-use super::{external_access, host_is_loopback, request_origin_allowed};
+use super::{external_access, host_is_loopback};
 use agent_core::{TurnActivity, TurnProjection, TurnProjectionOutcome};
 use axum::{
     body::Bytes,
@@ -57,6 +57,7 @@ const REQUEST_ID_MAX_BYTES: usize = 64;
 
 #[derive(Debug, Default)]
 pub(super) struct AgentApi {
+    /// (fields)
     /// When disabled, handlers hide the API from callers.
     enabled: bool,
     submitting: AtomicU64,
@@ -136,6 +137,30 @@ impl ScopedRequest {
     }
 }
 
+impl AgentApi {
+    /// One read for the managed connection that follows the request whose
+    /// command id is `command` (the same lookup the HTTP wait route makes by
+    /// request id): the replies after `cursor`, in seq order, and whether the
+    /// request is finished (final reply recorded, or closed by the Host).
+    /// `None` when the request is gone: pruned, closed past retention, or
+    /// admitted under another MEM epoch.
+    pub(super) fn follow(
+        &self,
+        command: &str,
+        cursor: usize,
+    ) -> Option<(Vec<(usize, String)>, bool)> {
+        let scoped = self.scoped.lock().ok()?;
+        let request = scoped.values().find(|r| r.command == command)?;
+        let fresh = request
+            .replies
+            .iter()
+            .filter(|r| r.seq > cursor && !r.text.trim().is_empty())
+            .map(|r| (r.seq, r.text.clone()))
+            .collect();
+        Some((fresh, request.done() || request.closed_at.is_some()))
+    }
+}
+
 pub(super) fn close_turn(state: &AppState, session: &str, turn: Option<&str>) {
     let mut released = Vec::new();
     if let Ok(mut scoped) = state.agent_api.scoped.lock() {
@@ -193,7 +218,7 @@ pub(super) fn record_topic(
         let is_final = event.payload["final"].as_bool().unwrap_or(true);
         let status = request.record(text, is_final);
         if status == "recorded" {
-            let channel = if request.permit.gateway_token.is_some() {
+            let channel = if request.permit.key.is_some() {
                 "feishu"
             } else {
                 "http"
@@ -348,7 +373,10 @@ fn request_id_for(command_id: &str) -> Option<&str> {
 #[derive(Clone)]
 pub(super) struct Access {
     epoch: u64,
-    gateway_token: Option<String>,
+    /// The managed binding this request comes through, when it does: the
+    /// Host-internal connection (never a wire token) names it by its key,
+    /// and admission checks the key against the live binding table.
+    key: Option<external_access::Key>,
     binding: Option<agent_core::session_store::FeishuBinding>,
     result_scope: Option<String>,
     incoming: Option<std::sync::Arc<Vec<Incoming>>>,
@@ -357,6 +385,28 @@ pub(super) struct Access {
 }
 
 impl Access {
+    /// The permit of one message the managed connection admits on behalf of
+    /// its binding. Built in-process by `feishu_link`; nothing on the wire
+    /// can produce it.
+    pub(super) fn for_binding(
+        key: external_access::Key,
+        binding: agent_core::session_store::FeishuBinding,
+        result_scope: String,
+        epoch: u64,
+        file_generation: std::sync::Arc<()>,
+        incoming: Vec<Incoming>,
+    ) -> Self {
+        Self {
+            key: Some(key),
+            binding: Some(binding),
+            result_scope: Some(result_scope),
+            epoch,
+            incoming: (!incoming.is_empty()).then(|| std::sync::Arc::new(incoming)),
+            requires_files: false,
+            file_generation,
+        }
+    }
+
     /// Whether this request may carry files under `settings`.
     ///
     /// A managed binding has no attachment switch of its own: a connection
@@ -367,11 +417,7 @@ impl Access {
         &self,
         settings: &agent_core::session_store::ExternalAccessSettings,
     ) -> bool {
-        match self
-            .binding
-            .as_ref()
-            .filter(|_| self.gateway_token.is_some())
-        {
+        match self.binding.as_ref().filter(|_| self.key.is_some()) {
             // Managed: the saved binding under the same App is the authority
             // for its files, exactly as for its text.
             Some(binding) => settings.feishu_bindings().contains(binding),
@@ -386,16 +432,16 @@ impl Access {
         // off and on, or General was switched); managed files follow the
         // binding, which has no generation.
         allowed
-            && (self.gateway_token.is_some()
+            && (self.key.is_some()
                 || std::sync::Arc::ptr_eq(&self.file_generation, &session.file_generation))
     }
 
-    fn allows(&self, state: &AppState, id: &str, session: &WebSession) -> bool {
+    fn allows(&self, state: &AppState, _id: &str, session: &WebSession) -> bool {
         if self.requires_files && !self.files_allowed(session) {
             return false;
         }
-        match &self.gateway_token {
-            Some(token) => state.external_access.allows(id, token, self.epoch),
+        match &self.key {
+            Some(key) => state.external_access.allows_key(key, self.epoch),
             None => external_access::general_enabled(
                 &session.external_access,
                 state.agent_api.enabled(),
@@ -405,11 +451,17 @@ impl Access {
 
     fn command_id(&self, request_id: &str) -> String {
         if let Some(scope) = &self.result_scope {
-            format!("{COMMAND_PREFIX}managed:{scope}:{request_id}")
+            managed_command_id(scope, request_id)
         } else {
             command_id_for(request_id)
         }
     }
+}
+
+/// The command id of a managed request: scoped by the connection's result
+/// scope, so no other transport's retained result can be read under it.
+pub(super) fn managed_command_id(scope: &str, request_id: &str) -> String {
+    format!("{COMMAND_PREFIX}managed:{scope}:{request_id}")
 }
 
 pub(super) fn submit_scoped(
@@ -428,7 +480,7 @@ pub(super) fn submit_scoped(
         if !permit.allows(state, session_id, session) {
             return Err("external_access_disabled".into());
         }
-        if permit.gateway_token.is_none() && session.external_access.general_enabled != Some(true) {
+        if permit.key.is_none() && session.external_access.general_enabled != Some(true) {
             return Ok(None); // CLI compatibility does not authorize the scoped role.
         }
         let current = super::current_turn_id(session).map(str::to_owned);
@@ -670,45 +722,21 @@ fn access(
     headers: &HeaderMap,
     peer: SocketAddr,
 ) -> Result<Access, Response> {
-    let gateway_token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .filter(|token| token.starts_with(external_access::TOKEN_PREFIX));
-    if gateway_token.is_some() {
-        if query_token.is_some()
-            || !peer.ip().is_loopback()
-            || !host_is_loopback(headers)
-            || !request_origin_allowed(headers)
-        {
-            return Err(not_found());
-        }
-    } else {
-        if !state.public_access && (!peer.ip().is_loopback() || !host_is_loopback(headers)) {
-            return Err(not_found());
-        }
-        authorize(state, query_token, headers, peer)?;
+    if !state.public_access && (!peer.ip().is_loopback() || !host_is_loopback(headers)) {
+        return Err(not_found());
     }
+    authorize(state, query_token, headers, peer)?;
     let epoch = state.mem_epoch.read().map_err(|_| not_found())?;
-    let identity = gateway_token
-        .map(|token| {
-            state
-                .external_access
-                .binding_identity(id, token, *epoch)
-                .ok_or_else(not_found)
-        })
-        .transpose()?;
-    let (result_scope, binding) = identity.unzip();
     let sessions = state.sessions.lock().map_err(|_| not_found())?;
     let session = sessions.get(id).ok_or_else(not_found)?;
     let permit = Access {
         file_generation: session.file_generation.clone(),
-        binding,
+        binding: None,
         epoch: *epoch,
         incoming: None,
         requires_files: false,
-        result_scope,
-        gateway_token: gateway_token.map(str::to_owned),
+        result_scope: None,
+        key: None,
     };
     if !permit.allows(state, id, session) {
         return Err(not_found());
@@ -787,13 +815,7 @@ pub(super) async fn status(
         Ok(permit) => permit,
         Err(response) => return response,
     };
-    let Some(session) = read_session(&state, &session_id, &permit, |session| {
-        if permit.gateway_token.is_some() {
-            json!({"session_id": session_id, "busy": session_busy(session)})
-        } else {
-            session_status(session)
-        }
-    }) else {
+    let Some(session) = read_session(&state, &session_id, &permit, session_status) else {
         return not_found();
     };
     axum::Json(session).into_response()
@@ -807,12 +829,30 @@ pub(super) struct SubmitRequest {
     #[serde(default)]
     attachments: Vec<Incoming>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Incoming {
-    name: String,
-    media_type: String,
-    data_base64: String,
+pub(super) struct Incoming {
+    pub(super) name: String,
+    pub(super) media_type: String,
+    pub(super) data_base64: String,
+}
+
+/// The content rule of `stage` for one decoded attachment: what `stage`
+/// would refuse is refused before it is offered, with the text it came
+/// with still admitted (the Feishu link) rather than the whole request.
+pub(super) fn staging_accepts(media_type: &str, name: &str, data: &[u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    match media_type {
+        "image/png" => name.to_ascii_lowercase().ends_with(".png") && valid_png(data),
+        "text/plain" => {
+            name.to_ascii_lowercase().ends_with(".txt")
+                && !data.contains(&0)
+                && std::str::from_utf8(data).is_ok()
+        }
+        _ => false,
+    }
 }
 
 fn valid_png(bytes: &[u8]) -> bool {
@@ -867,17 +907,7 @@ fn stage(state: &AppState, id: &str, inputs: &[Incoming]) -> Result<NativeFiles,
             .decode(&item.data_base64)
             .map_err(|_| bad)?;
         remaining = remaining.checked_sub(data.len()).ok_or(bad)?;
-        if data.is_empty()
-            || !match item.media_type.as_str() {
-                "image/png" => name.to_ascii_lowercase().ends_with(".png") && valid_png(&data),
-                "text/plain" => {
-                    name.to_ascii_lowercase().ends_with(".txt")
-                        && !data.contains(&0)
-                        && std::str::from_utf8(&data).is_ok()
-                }
-                _ => false,
-            }
-        {
+        if !staging_accepts(&item.media_type, &name, &data) {
             return Err(bad.into());
         }
         files
@@ -1208,9 +1238,6 @@ pub(super) async fn recent(
         Ok(permit) => permit,
         Err(response) => return response,
     };
-    if permit.gateway_token.is_some() {
-        return not_found();
-    }
     let Some(session) = read_session(&state, &session_id, &permit, recent_outputs) else {
         return not_found();
     };
@@ -1256,7 +1283,7 @@ fn scoped_result(session_id: &str, request_id: &str, turn: &WebTurn, busy: bool)
     })
 }
 
-fn session_busy(session: &WebSession) -> bool {
+pub(super) fn session_busy(session: &WebSession) -> bool {
     session.active_turn_id.is_some()
         || session.pending_turn_id.is_some()
         || !session.message_queue.is_empty()
@@ -1433,7 +1460,7 @@ mod tests {
             revoked: agent_core::ExternalRequestRevocation::new(),
             permit: Access {
                 epoch: 1,
-                gateway_token: None,
+                key: None,
                 binding: None,
                 result_scope: None,
                 incoming: None,
@@ -1574,3 +1601,76 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/external_attachment_tests.rs"]
 mod external_attachment_tests;
+
+/// What the managed connection's tests read of the retained requests.
+#[cfg(test)]
+pub(super) mod test_api {
+    use super::*;
+
+    /// The requests admitted for `session`: (request key, Turn entry text,
+    /// attachment paths). Empty when nothing was admitted.
+    pub(in crate::server) fn admitted(
+        state: &AppState,
+        session: &str,
+    ) -> Vec<(String, String, Vec<String>)> {
+        let scoped = state.agent_api.scoped.lock().unwrap();
+        let sessions = state.sessions.lock().unwrap();
+        scoped
+            .iter()
+            .filter(|(_, r)| r.session == session)
+            .filter_map(|(key, r)| {
+                let entry = sessions.get(session)?.turns.iter().rev().find_map(|t| {
+                    t.user_entries
+                        .iter()
+                        .find(|e| e.command_id.as_deref() == Some(r.command.as_str()))
+                })?;
+                Some((
+                    key.clone(),
+                    entry.text.clone(),
+                    entry.attachments.iter().map(|a| a.path.clone()).collect(),
+                ))
+            })
+            .collect()
+    }
+
+    /// The (context, worker) a reply topic event for request `key` must
+    /// carry.
+    pub(in crate::server) fn request_scope(state: &AppState, key: &str) -> (String, String) {
+        let scoped = state.agent_api.scoped.lock().unwrap();
+        let request = scoped.get(key).expect("the request is retained");
+        (request.context.clone(), request.worker.clone())
+    }
+
+    /// Whether request `key` still holds a staged file.
+    pub(in crate::server) fn staged_files(state: &AppState, key: &str) -> usize {
+        state
+            .agent_api
+            .scoped
+            .lock()
+            .unwrap()
+            .get(key)
+            .map_or(0, |r| r.files.0.len())
+    }
+
+    /// The topic event the Core emits when the model answers request `key`
+    /// through `external_reply`, bound to the request's own worker.
+    pub(in crate::server) fn reply_event(
+        state: &AppState,
+        session: &str,
+        key: &str,
+        text: &str,
+        final_reply: bool,
+    ) -> agent_core::CoreTopicEvent {
+        let scoped = state.agent_api.scoped.lock().unwrap();
+        let request = scoped.get(key).expect("the request is retained");
+        let (context, worker) = (request.context.clone(), request.worker.clone());
+        drop(scoped);
+        agent_core::CoreTopicEvent::new(
+            session,
+            agent_core::CoreTopic::new(agent_core::CORE_TOPIC_MODEL_RESPONSE, json!({})),
+            agent_core::CoreSessionState::Finished,
+            json!({"request_id": key, "reply": text, "final": final_reply}),
+        )
+        .with_worker_scope(context, worker)
+    }
+}

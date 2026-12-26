@@ -1,6 +1,6 @@
 //! Host-owned external access settings and managed Feishu bindings.
 use super::{
-    authorized_api_request, current_session_store, feishu_process, host_is_loopback,
+    authorized_api_request, current_session_store, feishu_link, feishu_process, host_is_loopback,
     stored_session_from_web_session_with_store, AppState, AuthQuery,
 };
 use agent_core::session_store::{ExternalAccessSettings, FeishuBinding};
@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::SecureRandom;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -21,18 +21,17 @@ use std::{
 };
 
 const MAX_GATEWAYS: usize = 16;
-pub(super) const TOKEN_PREFIX: &str = "timem-feishu-";
 
 /// Key of one managed gateway: the Agent and the local profile it serves.
 /// Several bindings of one Agent coexist; one profile serves one Agent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Key {
-    session: String,
-    profile: String,
+pub(super) struct Key {
+    pub(super) session: String,
+    pub(super) profile: String,
 }
 
 impl Key {
-    fn new(session: &str, profile: &str) -> Self {
+    pub(super) fn new(session: &str, profile: &str) -> Self {
         Self {
             session: session.to_owned(),
             profile: profile.to_owned(),
@@ -40,34 +39,31 @@ impl Key {
     }
 }
 
-/// One managed connection. Its child is the authority: while the child
-/// runs, the binding's bearer admits requests; once the child exits the Host
-/// tick takes the child away and records why, and the entry stays in the
-/// table only so the Agent's own state (which bindings it has, which one
-/// exited) stays visible. A connection is never restarted in the background:
-/// the user approves a new one from the settings panel.
-struct Binding {
-    token: String,
-    app_id: String,
-    epoch: u64,
-    result_scope: String,
-    profile: String,
-    gateway: Option<feishu_process::Gateway>,
+/// One managed connection: the task and child the Host owns for it. The task
+/// is the authority: while it serves its child, the binding admits requests;
+/// when the child ends, the task takes itself out of the table and records
+/// why, and the entry stays only so the Agent's own state (which bindings it
+/// has, which one exited) stays visible. A connection is never restarted in
+/// the background: the user approves a new one from the settings panel.
+pub(in crate::server) struct Binding {
+    pub(in crate::server) app_id: String,
+    pub(in crate::server) epoch: u64,
+    pub(in crate::server) link: Option<feishu_link::Link>,
 }
 
 impl Binding {
-    /// Authoritative: asks the child whether it is still alive.
+    /// Authoritative: the task is still serving a live child.
     fn running(&mut self) -> bool {
-        self.gateway
+        self.link
             .as_mut()
-            .is_some_and(feishu_process::Gateway::is_running)
+            .is_some_and(feishu_link::Link::is_running)
     }
 
-    /// Whether this binding owns a child. The Host tick reaps exited children,
-    /// so a `true` here may lag an exit by at most one tick; admission and
-    /// authorization use `running()` instead.
+    /// Whether this binding owns a connection. The task retires its own
+    /// exit, so a `true` here may lag an exit by at most one read; admission
+    /// and authorization use `running()` instead.
     fn listening(&self) -> bool {
-        self.gateway.is_some()
+        self.link.is_some()
     }
 }
 
@@ -232,41 +228,73 @@ impl Runtime {
         })
     }
 
-    // A gateway token names exactly one binding: the caller passes the Agent
-    // from the URL, so a token issued for another Agent never matches.
-    fn with_token<T>(
-        &self,
-        id: &str,
-        token: &str,
-        epoch: u64,
-        f: impl FnOnce(&Binding) -> T,
-    ) -> Option<T> {
+    // A managed request names exactly one binding by its key; the epoch is
+    // the one it was admitted under.
+    fn with_key<T>(&self, key: &Key, epoch: u64, f: impl FnOnce(&Binding) -> T) -> Option<T> {
         let mut state = self.locked()?;
-        let (_, binding) = state.bindings.iter_mut().find(|(key, binding)| {
-            key.session == id && binding.epoch == epoch && binding.token == token
-        })?;
+        let binding = state.bindings.get_mut(key).filter(|b| b.epoch == epoch)?;
         binding.running().then(|| f(binding))
     }
 
-    pub(super) fn allows(&self, id: &str, token: &str, epoch: u64) -> bool {
-        self.with_token(id, token, epoch, |_| ()).is_some()
+    /// Whether the binding `key` is a live connection under `epoch`.
+    pub(super) fn allows_key(&self, key: &Key, epoch: u64) -> bool {
+        self.with_key(key, epoch, |_| ()).is_some()
     }
 
-    pub(super) fn binding_identity(
-        &self,
-        id: &str,
-        token: &str,
-        epoch: u64,
-    ) -> Option<(String, FeishuBinding)> {
-        self.with_token(id, token, epoch, |b| {
-            (
-                b.result_scope.clone(),
-                FeishuBinding {
-                    profile: b.profile.clone(),
-                    app_id: Some(b.app_id.clone()),
-                },
-            )
-        })
+    /// The task of `key` ended: take its connection out and record why,
+    /// unless the row is gone or now belongs to a newer connection. The
+    /// Agent's `accepts_external_input` is recomputed from its other
+    /// bindings and General API. Lock order MEM → sessions → bindings, the
+    /// one the adoption uses; the link is dropped outside every lock.
+    pub(super) fn retire_link(&self, state: &AppState, key: &Key, epoch: u64, link_id: u64) {
+        // Locks: MEM → sessions → table, the order every writer uses. The
+        // dead link is taken out under the table and dropped (which aborts
+        // its finished task and kills the process group) outside every lock.
+        let Ok(live_epoch) = state.mem_epoch.read() else {
+            return;
+        };
+        let Ok(mut sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(mut table) = self.locked() else {
+            return;
+        };
+        let dead = match table.bindings.get_mut(key) {
+            Some(binding)
+                if binding.epoch == epoch
+                    && binding.link.as_ref().is_some_and(|l| l.id() == link_id) =>
+            {
+                let link = binding.link.take();
+                Self::record_failure_in(
+                    &mut table,
+                    key.clone(),
+                    FailureRecord {
+                        epoch,
+                        reason: "feishu_gateway_exited",
+                        recorded_at: Instant::now(),
+                    },
+                );
+                link
+            }
+            _ => None,
+        };
+        let Some(dead) = dead else {
+            return;
+        };
+        if *live_epoch == epoch {
+            if let Some(session) = sessions.get_mut(&key.session) {
+                // Only this Agent's own connections under the live epoch count.
+                let listening = table.bindings.iter().any(|(k, b)| {
+                    k.session == key.session && b.epoch == *live_epoch && b.listening()
+                });
+                project_input(state, session, listening);
+            }
+        }
+        drop(table);
+        drop(sessions);
+        drop(live_epoch);
+        // Aborts the task (already finished) and kills the process group.
+        drop(dead);
     }
 }
 
@@ -623,73 +651,6 @@ fn project_input(state: &AppState, session: &mut super::WebSession, listening: b
     }
 }
 
-// The existing Host tick polls only owned children. A single activation may
-// run asynchronously, serialized with user updates and never under a sync lock.
-/// The Host tick: take away the children that exited and record why. An
-/// exited connection is not restarted in the background; the user approves
-/// a new one from the settings panel, and until then the Agent's own state
-/// shows which binding exited. The Agent's `accepts_external_input` is
-/// recomputed from its other bindings and General API. The tick takes no
-/// global barrier: it changes only the binding table and the input
-/// projection, under the regular MEM → sessions → table order, which
-/// serializes it with admission and settings writes.
-pub(super) fn supervise_gateways(state: &AppState) {
-    if state
-        .external_access
-        .locked()
-        .is_none_or(|table| table.bindings.is_empty())
-    {
-        return;
-    }
-    let Ok(epoch) = state.mem_epoch.read() else {
-        return;
-    };
-    let Ok(mut sessions) = state.sessions.lock() else {
-        return;
-    };
-    let Some(mut table) = state.external_access.locked() else {
-        return;
-    };
-    let now = Instant::now();
-    let mut changed: Vec<String> = Vec::new();
-    let mut dead: Vec<feishu_process::Gateway> = Vec::new();
-    let mut exited: Vec<(Key, FailureRecord)> = Vec::new();
-    for (key, binding) in table.bindings.iter_mut() {
-        if binding.gateway.is_some() && !binding.running() {
-            // Take the dead child out under the lock; it is dropped (which
-            // only signals its process group) outside every lock.
-            dead.extend(binding.gateway.take());
-            exited.push((
-                key.clone(),
-                FailureRecord {
-                    epoch: binding.epoch,
-                    reason: "feishu_gateway_exited",
-                    recorded_at: now,
-                },
-            ));
-            changed.push(key.session.clone());
-        }
-    }
-    for (key, record) in exited {
-        Runtime::record_failure_in(&mut table, key, record);
-    }
-    // Recompute per Agent from what is still listening: another binding of the
-    // same Agent, or its General API, keeps it accepting external input.
-    let epoch = *epoch;
-    for id in changed {
-        if let Some(session) = sessions.get_mut(&id) {
-            // Only this Agent's own children under the live epoch count.
-            let listening = table
-                .bindings
-                .iter()
-                .any(|(key, b)| key.session == id && b.epoch == epoch && b.listening());
-            project_input(state, session, listening);
-        }
-    }
-    drop(table);
-    drop(sessions);
-    drop(dead);
-}
 /// Compare the saved bindings with what the client saw. Returns the saved
 /// App ID of the first binding when the client's picture matches, so the
 /// caller can pass it to `activate`.
@@ -895,10 +856,13 @@ fn persist(
     Ok(revoked)
 }
 
+/// A fresh opaque ticket for one recovery claim. This is a claim ticket,
+/// not a credential of any connection: a connection admits nothing by
+/// ticket, only by its live binding.
 fn token(prefix: &str) -> Result<String, &'static str> {
     use std::fmt::Write;
     let mut bytes = [0u8; 32];
-    SystemRandom::new()
+    ring::rand::SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| "feishu_token_unavailable")?;
     let mut token = prefix.to_string();
@@ -983,7 +947,6 @@ fn admission_failure(
 async fn activate(
     state: &AppState,
     id: &str,
-    port: u16,
     epoch: u64,
     profile: &str,
     app_id: &str,
@@ -1043,7 +1006,6 @@ async fn activate(
     {
         release.recv().await;
     }
-    let token = token(TOKEN_PREFIX)?;
     // The child is spawned under the locks, after `start`'s own awaits and
     // with the command already built: the delete gate is held from the
     // last check through the process creation, so a delete that closed the
@@ -1077,7 +1039,8 @@ async fn activate(
         }
         command.spawn().map_err(|_| "feishu_gateway_unavailable")
     };
-    let gateway = feishu_process::start(&identity, port, id, &token, spawn_guarded).await?;
+    let link =
+        feishu_link::start(state, &identity, id, app_id, &scope, epoch, spawn_guarded).await?;
     adopt(
         state,
         &key,
@@ -1086,16 +1049,16 @@ async fn activate(
         profile,
         app_id,
         &identity.app_id,
-        scope,
-        token,
-        gateway,
+        link,
     )
 }
 
-/// Adopt a started child: the gate is held from the read through the insert
-/// and the projection, so a delete that closes the gate either lands before
-/// this (and the child is killed here) or after it (and removes the row).
-/// The child is dropped outside every lock, which kills its process group.
+/// Adopt a started connection: the gate is held from the read through the
+/// insert and the projection, so a delete that closes the gate either lands
+/// before this (and the child is killed here) or after it (and removes the
+/// row). A connection whose child already ended is retired at once, so its
+/// exit never depends on a later reader noticing it. The link is dropped
+/// outside every lock, which aborts its task and kills its process group.
 #[allow(clippy::too_many_arguments)]
 fn adopt(
     state: &AppState,
@@ -1105,9 +1068,7 @@ fn adopt(
     profile: &str,
     app_id: &str,
     identity_app_id: &str,
-    scope: String,
-    token: String,
-    gateway: feishu_process::Gateway,
+    mut link: feishu_link::Link,
 ) -> Result<(), &'static str> {
     let live_epoch = state
         .mem_epoch
@@ -1133,27 +1094,32 @@ fn adopt(
     };
     let Some(session) = sessions.get_mut(id) else {
         drop((table, sessions, live_epoch));
-        drop(gateway);
+        drop(link);
         return Err("external_access_conflict");
     };
     if let Some(reason) = refused {
         drop((table, sessions, live_epoch));
-        drop(gateway);
+        drop(link);
         return Err(reason);
     }
+    let link_id = link.id();
+    let exited = !link.is_running();
     table.bindings.insert(
         key.clone(),
         Binding {
-            token,
             app_id: identity_app_id.to_owned(),
             epoch,
-            result_scope: scope,
-            profile: profile.to_owned(),
-            gateway: Some(gateway),
+            link: Some(link),
         },
     );
     table.failures.remove(key);
-    project_input(state, session, true);
+    project_input(state, session, !exited);
+    drop((table, sessions, live_epoch));
+    if exited {
+        state
+            .external_access
+            .retire_link(state, key, epoch, link_id);
+    }
     Ok(())
 }
 
@@ -1309,11 +1275,8 @@ pub(super) async fn put(
         Ok(Err(failure)) => return error(failure),
         Err(_) => return error(UNAVAILABLE),
     };
-    for mut binding in revoked {
-        if let Some(gateway) = binding.gateway.as_mut() {
-            gateway.stop().await;
-        }
-    }
+    // Dropping a revoked binding aborts its task and kills its process group.
+    drop(revoked);
     // Saving settings never starts a connection. A binding the user just
     // added, and one whose child exited, both show as "saved, not running"
     // in the panel; the user connects it from there with an explicit action
@@ -1723,7 +1686,7 @@ fn consume_recovery(state: &AppState, id: &str, profile: &str, ticket: &str) {
 }
 
 pub(super) async fn recover(
-    State((state, port)): State<(AppState, u16)>,
+    State((state, _port)): State<(AppState, u16)>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(request): Json<RecoveryRequest>,
@@ -1762,7 +1725,6 @@ pub(super) async fn recover(
     match activate(
         &state,
         &session_id,
-        port,
         mem_epoch,
         &profile,
         &app_id,
@@ -1791,15 +1753,16 @@ pub(super) async fn recover(
 /// more: the same functions the routes call, without HTTP extractors.
 #[cfg(test)]
 pub(super) mod test_api {
-    // The fixtures spawn real Unix children (a shell CLI, a `sleep`); the
+    // The fixtures spawn real Unix children (a shell CLI); the
     // server-level test that uses them is Unix only too.
     #[cfg(unix)]
-    pub(in crate::server) use super::tests::{live_gateway, FakeCli};
-    pub(in crate::server) use super::RecoveryRequest;
+    pub(in crate::server) use super::tests::FakeCli;
     use super::*;
+    pub(in crate::server) use super::{Key, RecoveryRequest};
 
-    /// Insert a binding with a live child for `(id, profile)` under the
-    /// given App ID and epoch; returns its bearer token and child pid.
+    /// Insert a binding with a live connection for `(id, profile)` under
+    /// the given App ID and epoch; returns its child pid. The task serves
+    /// for real: when its child ends, it retires the row itself.
     #[cfg(unix)]
     pub(in crate::server) fn insert_live_binding(
         state: &AppState,
@@ -1807,22 +1770,65 @@ pub(super) mod test_api {
         profile: &str,
         app_id: &str,
         epoch: u64,
-        gateway: feishu_process::Gateway,
-    ) -> (String, u32) {
-        let pid = gateway.pid_for_test();
-        let token = format!("timem-feishu-{app_id}");
+        link: feishu_link::Link,
+    ) -> u32 {
+        let pid = link.pid_for_test();
         state.external_access.locked().unwrap().bindings.insert(
             Key::new(id, profile),
             Binding {
-                token: token.clone(),
                 app_id: app_id.to_owned(),
                 epoch,
-                result_scope: result_scope(app_id, "ou_usera"),
-                profile: profile.to_owned(),
-                gateway: Some(gateway),
+                link: Some(link),
             },
         );
-        (token, pid)
+        pid
+    }
+
+    /// Start a real connection for `(id, profile)` through the same start
+    /// path the Connect action uses, against the fake CLI the test installed.
+    pub(in crate::server) async fn live_link(
+        state: &AppState,
+        id: &str,
+        profile: &str,
+        app_id: &str,
+        epoch: u64,
+    ) -> feishu_link::Link {
+        let identity = feishu_process::resolve(profile).await.unwrap();
+        assert_eq!(identity.app_id, app_id);
+        let scope = result_scope(app_id, &identity.user_open_id);
+        feishu_link::start(
+            state,
+            &identity,
+            id,
+            app_id,
+            &scope,
+            epoch,
+            |command: &mut tokio::process::Command| {
+                command.spawn().map_err(|_| "feishu_gateway_unavailable")
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Whether the task of `(id, profile)` has retired its own row: the
+    /// connection is gone and the exit is recorded.
+    pub(in crate::server) async fn wait_retired(
+        state: &AppState,
+        id: &str,
+        profile: &str,
+        epoch: u64,
+    ) -> bool {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let gone = !state.external_access.running_binding(id, profile, epoch)
+                && state.external_access.binding_failure(id, profile, epoch)
+                    == Some("feishu_gateway_exited");
+            if gone || Instant::now() >= deadline {
+                return gone;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// Whether the Agent's deletion gate is closed, and whether the binding
@@ -1836,6 +1842,46 @@ pub(super) mod test_api {
             .external_access
             .locked()
             .is_none_or(|table| table.bindings.is_empty())
+    }
+
+    /// Land a started link in the table directly, as a test fixture.
+    pub(in crate::server) fn insert_binding(state: &AppState, key: Key, binding: Binding) {
+        state
+            .external_access
+            .locked()
+            .unwrap()
+            .bindings
+            .insert(key, binding);
+    }
+
+    /// The consumer pid of the live link under `key`.
+    pub(in crate::server) fn binding_pid(state: &AppState, key: &Key) -> Option<u32> {
+        state
+            .external_access
+            .locked()?
+            .bindings
+            .get(key)
+            .and_then(|b| b.link.as_ref().map(|link| link.pid_for_test()))
+    }
+
+    /// Kill the consumer of the live link under `key` from outside (as a
+    /// crash would), without reaping it.
+    pub(in crate::server) fn kill_binding(state: &AppState, key: &Key) {
+        if let Some(mut table) = state.external_access.locked() {
+            if let Some(link) = table.bindings.get_mut(key).and_then(|b| b.link.as_mut()) {
+                link.kill_for_test();
+            }
+        }
+    }
+
+    /// Take the row under `key` out (the settings PUT that removes a
+    /// binding does this) and drop it outside the lock, as production does.
+    pub(in crate::server) fn take_binding(state: &AppState, key: &Key) -> bool {
+        let taken = state
+            .external_access
+            .locked()
+            .and_then(|mut table| table.bindings.remove(key));
+        taken.is_some()
     }
 
     pub(in crate::server) async fn claim(state: &AppState) -> serde_json::Value {

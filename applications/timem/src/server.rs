@@ -6,6 +6,7 @@ mod context_composition;
 mod desktop_launch;
 mod endpoint_authoring;
 mod external_access;
+mod feishu_link;
 mod feishu_process;
 mod file_preview;
 mod mem_maintenance;
@@ -11363,7 +11364,6 @@ fn fire_trigger_timers(state: &AppState, session_id: &str, trigger: &str) {
 fn spawn_timer_scheduler(state: AppState) {
     tokio::spawn(async move {
         loop {
-            external_access::supervise_gateways(&state);
             fire_due_timers(&state);
             dispatch_timed_out_queue_intents(&state);
             sleep(TIMER_SCHEDULER_INTERVAL).await;
