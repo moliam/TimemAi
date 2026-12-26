@@ -261,3 +261,18 @@ fn every_part_is_listed_even_when_only_one_measured_text() {
     );
     assert_invariants(&anchored);
 }
+
+#[test]
+fn native_replay_weight_keeps_catalog_share_proportional() {
+    // Synthetic priced inputs: 9,900 catalog + 17,173 other + 120,000 replay.
+    // The provider total is authoritative, not a per-part tokenizer oracle.
+    let mut parts = composition_with(part(17_073 * 4, 0), part(0, 0), part(0, 0));
+    parts.tool_schema = part(9_700 * 4, 0);
+    let missing = anchor(&parts, 151_830).unwrap();
+    assert_eq!(tokens_of(&missing, ContextPart::ToolDescriptions), 55_521);
+    parts.interaction = part(120_000 * 4, 0);
+    let measured = anchor(&parts, 151_830).unwrap();
+    assert_invariants(&measured);
+    assert_eq!(tokens_of(&measured, ContextPart::ToolDescriptions), 10_220);
+    assert!(tokens_of(&measured, ContextPart::Interaction) > 120_000);
+}

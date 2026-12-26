@@ -520,6 +520,14 @@ fn responses_input_replays_the_item_in_place_and_skips_covered_exchanges() {
         text.contains("Q3") && text.contains("call_live") && text.contains("RESULT_LIVE"),
         "{text}"
     );
+    // Only the live exchange contributes to Session Insights, never the
+    // checkpoint bytes or the covered exchange still present in the store.
+    assert_eq!(
+        crate::model_api::native_history_chars(config.api_protocol, &body),
+        crate::prompt_render::CharCounts::of(
+            r#"work call_livecall_livedemo{"id":"call_live"}call_liveRESULT_LIVE"#,
+        ),
+    );
     let item_at = text.find("encrypted_content").unwrap();
     let live_at = text.find("call_live").unwrap();
     assert!(item_at < live_at, "item keeps the record's position");

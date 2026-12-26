@@ -919,6 +919,82 @@ fn apply_native_interaction(
     }
 }
 
+/// Session Insights only. Count the replay that survived request assembly, not
+/// the exchange store: an absent owner or a provider checkpoint can omit calls.
+/// Like tool_schema, price the fields, not JSON framing. Never scan user text,
+/// image data, opaque checkpoints or provider-only reasoning as tool history.
+pub(crate) fn native_history_chars(
+    protocol: ApiProtocol,
+    body: &Value,
+) -> crate::prompt_render::CharCounts {
+    use crate::prompt_render::CharCounts;
+    let mut chars = CharCounts::default();
+    let mut add = |field: &Value| {
+        if let Some(text) = field.as_str() {
+            chars.add(CharCounts::of(text));
+        }
+    };
+    let items = match protocol {
+        ApiProtocol::OpenAiResponses => &body["input"],
+        _ => &body["messages"],
+    };
+    for item in items.as_array().into_iter().flatten() {
+        let assistant = item["role"] == "assistant";
+        match protocol {
+            ApiProtocol::OpenAiCompatible if assistant => {
+                add(&item["content"]);
+                for call in item["tool_calls"].as_array().into_iter().flatten() {
+                    add(&call["id"]);
+                    add(&call["function"]["name"]);
+                    add(&call["function"]["arguments"]);
+                }
+            }
+            ApiProtocol::OpenAiCompatible => {
+                if item["role"] == "tool" {
+                    add(&item["tool_call_id"]);
+                    add(&item["content"]);
+                }
+            }
+            ApiProtocol::OpenAiResponses => match item["type"].as_str() {
+                Some("function_call") => {
+                    add(&item["call_id"]);
+                    add(&item["name"]);
+                    add(&item["arguments"]);
+                }
+                Some("function_call_output") => {
+                    add(&item["call_id"]);
+                    add(&item["output"]);
+                }
+                _ if assistant => {
+                    for part in item["content"].as_array().into_iter().flatten() {
+                        add(&part["text"]);
+                    }
+                }
+                _ => {}
+            },
+            ApiProtocol::Anthropic => {
+                for part in item["content"].as_array().into_iter().flatten() {
+                    match part["type"].as_str() {
+                        Some("text") if assistant => add(&part["text"]),
+                        Some("tool_use") => {
+                            add(&part["id"]);
+                            add(&part["name"]);
+                            // Anthropic sends a JSON value rather than raw_arguments.
+                            add(&Value::String(part["input"].to_string()));
+                        }
+                        Some("tool_result") => {
+                            add(&part["tool_use_id"]);
+                            add(&part["content"]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    chars
+}
+
 fn native_tool_choice_label(choice: crate::NativeToolChoice) -> &'static str {
     match choice {
         crate::NativeToolChoice::Auto => "auto",

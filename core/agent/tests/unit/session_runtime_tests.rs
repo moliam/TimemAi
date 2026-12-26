@@ -11759,3 +11759,103 @@ fn check_external_http(redirect: bool, revoke: bool, identical: bool) {
     }
     assert_eq!(outcome.text, "retried");
 }
+
+#[test]
+fn prompt_composition_tracks_only_sent_native_results_once() {
+    #[derive(Default)]
+    struct Trace {
+        parts: Option<crate::PromptCompositionBreakdown>,
+        sent: usize,
+    }
+    impl TurnUi for Trace {
+        fn on_prompt_composition(&mut self, parts: &crate::PromptCompositionBreakdown) {
+            self.parts = Some(parts.clone());
+        }
+        fn on_model_api_request(&mut self, _: u32, _: &ModelInteractionRequest, body: &Value) {
+            let wire = body.to_string();
+            assert!(!wire.contains("DROPPED_RESULT"));
+            self.sent = wire.matches("VISIBLE_RESULT").count();
+        }
+    }
+    let dir = tmp_dir("composition_native_results");
+    let measure = |protocol, suffix: &str| {
+        let mut core = test_core("STATIC", test_profile(), &dir);
+        let mut cfg = test_config();
+        cfg.api_protocol = protocol;
+        cfg.interaction.tool_call_mode = crate::ToolCallMode::Native;
+        let owner = core.append_native_interaction_delta(Vec::new());
+        for i in 0..=110 {
+            let id = format!("call_{i}");
+            let orphan = i == 110;
+            core.native_exchanges.push(crate::NativeExchange {
+                delta_id: if orphan {
+                    "pd_99999".into()
+                } else {
+                    owner.clone()
+                },
+                assistant_text: "reading".into(),
+                calls: vec![crate::NativeToolCall {
+                    assistant_continuation: None,
+                    id: id.clone(),
+                    name: "readfile".into(),
+                    arguments: serde_json::json!({"path":"test"}),
+                    raw_arguments: r#"{"path":"test"}"#.into(),
+                }],
+                results: vec![crate::NativeToolResult {
+                    call_id: id,
+                    name: "readfile".into(),
+                    is_error: false,
+                    content: format!(
+                        "{}{suffix}",
+                        if orphan {
+                            "DROPPED_RESULT"
+                        } else {
+                            "VISIBLE_RESULT"
+                        }
+                    ),
+                }],
+            });
+        }
+        let mut trace = Trace::default();
+        let outcome = run_session_turn_with_model_client(
+            &mut core,
+            &mut cfg,
+            TurnInput {
+                input: "question",
+                session: "test_session",
+                audit_file: &dir.join("audit.json"),
+                runtime: "test",
+                run_bash_target: "test_machine",
+                additional_context: None,
+                images: &[],
+            },
+            &mut trace,
+            None,
+            &mut NativeFinishModel,
+        );
+        assert_eq!(outcome.text, "Native summary delivered early.");
+        assert_eq!(trace.sent, 110, "{protocol:?}");
+        trace.parts.unwrap()
+    };
+    for protocol in [
+        crate::ApiProtocol::OpenAiCompatible,
+        crate::ApiProtocol::OpenAiResponses,
+        crate::ApiProtocol::Anthropic,
+    ] {
+        let small = measure(protocol, "");
+        let large = measure(protocol, &"abcd中".repeat(500));
+        assert_eq!(small.tool_schema, large.tool_schema);
+        assert_eq!(small.tool_catalog, large.tool_catalog);
+        assert_eq!(
+            large.interaction.ascii - small.interaction.ascii,
+            110 * 2000,
+            "{protocol:?}"
+        );
+        assert_eq!(
+            large.interaction.non_ascii - small.interaction.non_ascii,
+            110 * 500,
+            "{protocol:?}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

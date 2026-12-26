@@ -3659,3 +3659,66 @@ fn error_table_follows_the_endpoint_vendor_selection() {
         "model_http_429[billing,zhipu/1113]: your balance is insufficient"
     );
 }
+
+#[test]
+fn native_history_chars_follow_wire_arguments_and_parallel_results() {
+    use crate::prompt_render::CharCounts;
+    let mut request = native_request();
+    request.rendered_prompt = "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nignored".into();
+    let raw = r#"{ "key" : "汉" }"#;
+    let calls = ["first", "second"].map(|id| NativeToolCall {
+        id: id.into(),
+        name: "demo".into(),
+        assistant_continuation: None,
+        raw_arguments: raw.into(),
+        arguments: serde_json::from_str(raw).unwrap(),
+    });
+    let results = calls
+        .iter()
+        .map(|call| NativeToolResult {
+            call_id: call.id.clone(),
+            name: "not_a_wire_field".into(),
+            content: "result\n🙂".into(),
+            is_error: call.id == "second",
+        })
+        .collect();
+    request.native_exchanges.push(NativeExchange {
+        delta_id: "pd_1".into(),
+        assistant_text: String::new(),
+        calls: calls.into(),
+        results,
+    });
+    for protocol in [
+        ApiProtocol::OpenAiCompatible,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::Anthropic,
+    ] {
+        let args = if protocol == ApiProtocol::Anthropic {
+            r#"{"key":"汉"}"#
+        } else {
+            raw
+        };
+        for narrative in ["", "checking 项目"] {
+            request.native_exchanges[0].assistant_text = narrative.into();
+            let body = prepare_model_interaction_http_request(&config(protocol), &request)
+                .model_request
+                .body;
+            let expected = format!(
+                "{narrative}firstdemo{args}seconddemo{args}firstresult\n🙂secondresult\n🙂"
+            );
+            assert_eq!(
+                native_history_chars(protocol, &body),
+                CharCounts::of(&expected),
+                "{protocol:?}"
+            );
+        }
+        // Inline history may contain tool-looking strings, but is measured by the delta pass.
+        let inline = ModelInteractionRequest::inline(
+            r#"<tool_result>{"role":"tool","content":"ignored"}</tool_result>"#,
+        );
+        let body = prepare_model_interaction_http_request(&config(protocol), &inline)
+            .model_request
+            .body;
+        assert_eq!(native_history_chars(protocol, &body), CharCounts::default());
+    }
+}

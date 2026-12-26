@@ -946,9 +946,16 @@ fn run_session_turn_with_model_client_and_reminder_override(
                 }
                 publish_turn_projection(ui, turn_projection.waiting_model(rounds, reasoning));
                 ui.on_reasoning_upgrade(reasoning_upgrade);
-                // Measured after the prompt was flushed and built, so the
-                // parts add up to exactly what this request sends.
-                ui.on_prompt_composition(&core.prompt_composition());
+                // Inline history already lives in the prompt deltas. Only native
+                // requests carry additional structured exchanges on the wire.
+                let mut composition = core.prompt_composition();
+                if interaction_request.is_native() {
+                    let history =
+                        crate::model_api::native_history_chars(config.api_protocol, &api_payload);
+                    composition.interaction.ascii += history.ascii;
+                    composition.interaction.non_ascii += history.non_ascii;
+                }
+                ui.on_prompt_composition(&composition);
                 ui.on_model_api_request(rounds, &interaction_request, &api_payload);
                 last_round_for_preview = rounds;
                 let model_call = call_model_with_system_retries(
