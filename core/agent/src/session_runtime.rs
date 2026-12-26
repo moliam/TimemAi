@@ -2095,14 +2095,7 @@ mod external_reply_bridge_tests {
                 true
             }
         }
-        let event = crate::host::choice_topic_event(
-            "s",
-            "c1",
-            "Q?",
-            &["a".into(), "b".into()],
-            -1,
-            "working",
-        );
+        let event = crate::host::choice_topic_event("s", "c1", "Q?", &["a".into(), "b".into()], -1);
         let mut ui = ChoiceUi::default();
         assert!(TurnActionRuntime::new(&mut ui).post_choice(&event));
         let topics = ui.topics.borrow();

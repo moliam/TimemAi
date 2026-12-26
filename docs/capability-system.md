@@ -351,13 +351,18 @@ Expected shape:
 ## `choice`
 
 On Web, a model can post a question with 2–8 options. The chat card adds a
-custom response and requires explicit confirmation. `placement` controls layout only.
-For both `working` and `final`, confirmation immediately attempts supplement
-admission into the open originating Turn, without waiting for a scheduler tick.
-The model sees accepted input at its next request boundary. If the origin is
-closed, the Host starts a new Turn when idle, never appending to another Turn. Post a final question before finalizing;
-never wait for its response before finishing. Responses enter model context as
-user input, not as tool results.
+custom response and requires explicit confirmation. Where the card shows is
+not the model's decision: the Interface keeps it beside the running work while
+the owning Turn runs and moves it after the answer once the Turn ends, so a
+question may be posted at any point before `final_answer` (never after it).
+`ChoiceProjection.placement` stays on the wire for published clients, but the
+tool no longer accepts it and the Host always posts `working`.
+Confirmation immediately attempts supplement admission into the open
+originating Turn, without waiting for a scheduler tick. The model sees
+accepted input at its next request boundary. If the origin is closed, the
+Host starts a new Turn when idle, never appending to another Turn. Never wait
+for a response before finishing. Responses enter model context as user input,
+not as tool results.
 
 Cards are Host-local: reconnect uses a snapshot, but a Host restart or MEM
 switch drops the live cards. IDs include a random suffix so stale confirmations
@@ -462,24 +467,28 @@ Host) so the model never asks into a surface that cannot show the question.
 
 Core validates the shape and nothing else: `question` (1..=1024 bytes),
 `options` (2..=8 strings, each 1..=256 bytes, trimmed and de-duplicated, at
-least two distinct left), `timeout_secs` (absent or -1 keeps the question open
-until answered; otherwise 1..=86400) and `placement` (`working` default |
-`final`). It mints the `choice_id` and hands the question to the Host as a
-non-blocking `core.choice` topic (`choice_topic_event`: state `Running`, no
-`expects_reply`, payload `{choice_id, question, options, timeout_secs,
-placement}`); the tool returns `{"status":"posted","choice_id":...}` at once, or
-`host_unavailable` when no Host is attached.
+least two distinct left) and `timeout_secs` (absent or -1 keeps the question
+open until answered; otherwise 1..=86400). It mints the `choice_id` and hands
+the question to the Host as a non-blocking `core.choice` topic
+(`choice_topic_event`: state `Running`, no `expects_reply`, payload
+`{choice_id, question, options, timeout_secs}`); the tool returns
+`{"status":"posted","choice_id":...}` at once, or `host_unavailable` when no
+Host is attached.
+
+`placement` is no longer a tool argument: the Interface routes the card by
+turn state. A prompt cached from before the change may still send the key;
+`parse` drops it instead of refusing the call, and nothing forwards it.
 
 The pick is the user's and is not a tool result: the Interface submits it later
 as a new user message (a timeout is a system input instead), and the Host owns
 that submission, its dedup and its timing. Core never waits for the pick inside
 the action, never answers on the user's behalf and never treats a pick as a
 reply to the topic. Because an inline `ALL_FINISHED` response executes no
-actions, `placement=final` relies on the model calling `choice` before
-`final_answer`; the description says so.
+actions, the question must be posted before `final_answer`; the description
+says so.
 
 ```json
-{"choice":{"question":"Which database should the migration target?","options":["PostgreSQL","SQLite"],"placement":"final"}}
+{"choice":{"question":"Which database should the migration target?","options":["PostgreSQL","SQLite"]}}
 ```
 
 ## `self_tool`

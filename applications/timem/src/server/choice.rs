@@ -9,7 +9,6 @@ struct PostedChoice {
     question: String,
     options: Vec<String>,
     timeout_secs: i64,
-    placement: ChoicePlacement,
 }
 
 fn clock_ms() -> u64 {
@@ -74,7 +73,10 @@ pub(super) fn post_topic(
             turn_id: turn_id.to_owned(),
             question: payload.question,
             options: payload.options,
-            placement: payload.placement,
+            // The model no longer names a placement; the projection keeps the
+            // field for published clients and the Interface decides by turn
+            // state. A fresh card always starts beside the running work.
+            placement: ChoicePlacement::Working,
             deadline_ms,
             state: ChoiceState::Pending,
             answer: None,

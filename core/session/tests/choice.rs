@@ -26,6 +26,8 @@ fn option(index: usize) -> ChoiceSelection {
 #[test]
 fn choice_deadline_is_exclusive_and_delivers_timeout_once() {
     let mut choices = Choices::default();
+    // The projection still carries `placement` for published clients; the
+    // Session stores and returns whatever it was given and never rewrites it.
     let mut final_card = card("pick", "a", Some(500));
     final_card.placement = ChoicePlacement::Final;
     choices.post(final_card).unwrap();
@@ -41,7 +43,11 @@ fn choice_deadline_is_exclusive_and_delivers_timeout_once() {
     let delivery = choices.take("pick").unwrap();
     assert_eq!(delivery.text, "用户超时没有反馈");
     assert!(delivery.system_input);
-    assert_eq!(delivery.card.placement, ChoicePlacement::Final);
+    assert_eq!(
+        delivery.card.placement,
+        ChoicePlacement::Final,
+        "passed through"
+    );
     assert!(choices.take("pick").is_none());
     choices.settled(delivery, false);
     assert_eq!(

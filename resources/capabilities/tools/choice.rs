@@ -16,28 +16,13 @@ pub(crate) const TIMEOUT_UNLIMITED: i64 = -1;
 pub(crate) const TIMEOUT_MAX_SECS: i64 = 86_400;
 
 /// Validated question. `options` keeps the model's order with duplicates
-/// removed; `timeout_secs` is -1 or within 1..=86400.
+/// removed; `timeout_secs` is -1 or within 1..=86400. The Interface, not the
+/// model, decides where the card is shown, so the request carries no placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChoiceRequest {
     pub question: String,
     pub options: Vec<String>,
     pub timeout_secs: i64,
-    pub placement: ChoicePlacement,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChoicePlacement {
-    Working,
-    Final,
-}
-
-impl ChoicePlacement {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            ChoicePlacement::Working => "working",
-            ChoicePlacement::Final => "final",
-        }
-    }
 }
 
 pub(crate) fn parse(action: &ParsedAction) -> Result<ChoiceRequest, String> {
@@ -92,17 +77,13 @@ pub(crate) fn parse(action: &ParsedAction) -> Result<ChoiceRequest, String> {
         }
         Some(_) => return Err("choice_timeout_invalid".into()),
     };
-    let placement = match action.raw_input.get("placement") {
-        None | Some(serde_json::Value::Null) => ChoicePlacement::Working,
-        Some(serde_json::Value::String(value)) if value == "working" => ChoicePlacement::Working,
-        Some(serde_json::Value::String(value)) if value == "final" => ChoicePlacement::Final,
-        Some(_) => return Err("choice_placement_invalid".into()),
-    };
+    // `placement` used to be a model-facing argument. Prompts cached before
+    // the change may still send it; it no longer means anything, so it is
+    // dropped rather than refused, and nothing downstream reads it.
     Ok(ChoiceRequest {
         question: question.to_owned(),
         options,
         timeout_secs,
-        placement,
     })
 }
 
@@ -132,7 +113,6 @@ pub(crate) fn execute_action(
             &request.question,
             &request.options,
             request.timeout_secs,
-            request.placement.as_str(),
         );
         if !runtime.post_choice(&event) {
             return Ok(json!({ "status": "host_unavailable" }));

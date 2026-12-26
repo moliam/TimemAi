@@ -1767,7 +1767,6 @@ fn choice_topic_reaches_the_host_scoped_without_waiting_for_a_pick() {
         "Which database?",
         &["PostgreSQL".to_string(), "SQLite".to_string()],
         120,
-        "final",
     );
     // Non-blocking: the call returns as soon as the topic is queued, with no
     // Host reply involved.
@@ -1791,7 +1790,8 @@ fn choice_topic_reaches_the_host_scoped_without_waiting_for_a_pick() {
         serde_json::json!(["PostgreSQL", "SQLite"])
     );
     assert_eq!(event.payload["timeout_secs"], 120);
-    assert_eq!(event.payload["placement"], "final");
+    // The topic carries no placement: the Interface routes the card by turn state.
+    assert!(event.payload.get("placement").is_none(), "{event:?}");
     assert!(!event.expects_reply(), "the pick never answers this topic");
 }
 
@@ -1799,14 +1799,8 @@ fn choice_topic_reaches_the_host_scoped_without_waiting_for_a_pick() {
 fn choice_post_reports_no_host_once_the_worker_channel_is_closed() {
     let (mut ui, event_rx, _reply_tx) = external_reply_ui_fixture();
     drop(event_rx);
-    let event = agent_core::choice_topic_event(
-        "s",
-        "c",
-        "Q?",
-        &["a".to_string(), "b".to_string()],
-        -1,
-        "working",
-    );
+    let event =
+        agent_core::choice_topic_event("s", "c", "Q?", &["a".to_string(), "b".to_string()], -1);
     assert!(
         !ui.post_choice(&event),
         "a closed channel is not a posted question"

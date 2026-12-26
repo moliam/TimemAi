@@ -14582,19 +14582,22 @@ const TurnInteraction = memo(function TurnInteraction({
 
   const scope = useMemo(() => ({ sessionId, token: queryToken() }), [sessionId]);
   // 审批请求必须始终可见：stream 模式下工作面板默认收起，卡片不能跟着面板一起被折叠。
-  // Agent questions land in the turn that asked them: "working" beside the
-  // runtime request cards, "final" after the answer so the reply is the last word.
-  const choiceCards = (placement: "working" | "final") => turnChoices
-    .filter((choice) => (choice.placement ?? "working") === placement)
-    .map((choice) => (
-      <ChoiceCard
-        key={choice.id}
-        choice={choice}
-        pending={pendingChoiceIds.has(choice.id)}
-        locked={sessionInteractionLocked}
-        onReply={(reply) => onChoiceReply(choice, reply)}
-      />
-    ));
+  // Where an Agent question shows is decided by the turn, not by the model:
+  // while the turn runs it sits beside the runtime request cards; once the
+  // turn has ended it moves after the answer, so the reply is the last word.
+  // `placement` stays on the wire for published clients but no longer routes.
+  const choiceCards = (slot: "working" | "final") =>
+    (isWorking ? slot === "working" : slot === "final")
+      ? turnChoices.map((choice) => (
+          <ChoiceCard
+            key={choice.id}
+            choice={choice}
+            pending={pendingChoiceIds.has(choice.id)}
+            locked={sessionInteractionLocked}
+            onReply={(reply) => onChoiceReply(choice, reply)}
+          />
+        ))
+      : [];
   const decisionCards = decisions
     .filter((item) => item.event.topic.name !== SVG_REVIEW)
     .map((decision, index) => (

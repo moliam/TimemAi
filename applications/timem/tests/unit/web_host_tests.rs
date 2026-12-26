@@ -16610,7 +16610,6 @@ fn choice_accepted_stop_closes_card_before_worker_finishes() {
         "继续吗？",
         &["继续".into(), "停止".into()],
         -1,
-        "final",
     )
     .with_worker_scope(&context, &worker);
     choice::post_topic(&state, &session_id, &context, &worker, event);
@@ -16660,7 +16659,6 @@ fn choice_final_confirmation_after_origin_closes_starts_one_new_turn() {
         "继续吗？",
         &["继续".to_owned(), "停止".to_owned()],
         -1,
-        "final",
     )
     .with_worker_scope(&context_id, &worker_id);
     choice::post_topic(&state, &session_id, &context_id, &worker_id, event);
@@ -16715,7 +16713,6 @@ fn choice_final_confirmation_immediately_supplements_open_origin_once() {
         "继续吗？",
         &["继续".into(), "停止".into()],
         -1,
-        "final",
     )
     .with_worker_scope(&context_id, &worker_id);
     choice::post_topic(&state, &session_id, &context_id, &worker_id, event);
@@ -16759,7 +16756,6 @@ fn choice_working_delivers_user_input_and_timeout_to_the_origin() {
             "继续吗？",
             &["继续".to_owned(), "停止".to_owned()],
             seconds,
-            "working",
         )
         .with_worker_scope(&context_id, &worker_id);
         handle_scoped_worker_event(

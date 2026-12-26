@@ -1,7 +1,7 @@
 //! `choice`: only an Interface that declared `choice_support` gets the tool;
 //! a guessed call anywhere else fails closed. Core validates the shape,
 //! mints the id and hands the question over without waiting for the pick.
-use crate::choice::{execute_action, parse, ChoicePlacement, MAX_OPTIONS};
+use crate::choice::{execute_action, parse, MAX_OPTIONS};
 use crate::host::{choice_topic_event, CORE_TOPIC_CHOICE};
 use crate::response_protocol::ParsedAction;
 use crate::{ActionExecution, ActionOutcome, ActionRuntime, AgentCore, InterfacePreferences};
@@ -196,8 +196,7 @@ fn posted_question_carries_the_contract_payload_and_a_core_minted_id() {
         &action(json!({
             "question": "Which database?",
             "options": ["PostgreSQL", "SQLite"],
-            "timeout_secs": 120,
-            "placement": "final"
+            "timeout_secs": 120
         })),
         &mut runtime,
     ));
@@ -212,7 +211,8 @@ fn posted_question_carries_the_contract_payload_and_a_core_minted_id() {
     assert_eq!(payload["question"], "Which database?");
     assert_eq!(payload["options"], json!(["PostgreSQL", "SQLite"]));
     assert_eq!(payload["timeout_secs"], 120);
-    assert_eq!(payload["placement"], "final");
+    // The Interface decides where the card shows; Core forwards no placement.
+    assert!(payload.get("placement").is_none(), "{payload}");
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -289,7 +289,7 @@ fn no_host_is_reported_instead_of_pretending_the_question_was_posted() {
 }
 
 #[test]
-fn defaults_are_open_ended_and_beside_the_running_work() {
+fn defaults_are_open_ended() {
     let (mut core, dir) = setup("defaults", true);
     let mut runtime = HostRuntime::new(true);
     text_of(execute_action(
@@ -299,7 +299,7 @@ fn defaults_are_open_ended_and_beside_the_running_work() {
     ));
     let payload = posted_event(&runtime);
     assert_eq!(payload["timeout_secs"], -1);
-    assert_eq!(payload["placement"], "working");
+    assert!(payload.get("placement").is_none(), "{payload}");
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -396,22 +396,26 @@ fn timeout_accepts_minus_one_or_one_day_and_rejects_everything_else() {
 }
 
 #[test]
-fn placement_defaults_to_working_and_rejects_other_values() {
-    let parsed = parse(&action(
-        json!({ "question": "Pick", "options": ["A", "B"] }),
-    ))
-    .unwrap();
-    assert_eq!(parsed.placement, ChoicePlacement::Working);
-    let parsed = parse(&action(
-        json!({ "question": "Pick", "options": ["A", "B"], "placement": "final" }),
-    ))
-    .unwrap();
-    assert_eq!(parsed.placement, ChoicePlacement::Final);
-    let err = parse(&action(
-        json!({ "question": "Pick", "options": ["A", "B"], "placement": "later" }),
-    ))
-    .unwrap_err();
-    assert_eq!(err, "choice_placement_invalid");
+fn a_cached_prompt_may_still_send_placement_and_it_is_dropped_not_refused() {
+    // `placement` was a model-facing argument until the Interface took over the
+    // routing. A prompt cached from before then still sends it; the call stays
+    // valid and the value never reaches the Host.
+    for stale in [json!("final"), json!("working"), json!("later"), json!(7)] {
+        let parsed = parse(&action(
+            json!({ "question": "Pick", "options": ["A", "B"], "placement": stale }),
+        ))
+        .unwrap();
+        assert_eq!(parsed.question, "Pick");
+    }
+    let (mut core, dir) = setup("stale", true);
+    let mut runtime = HostRuntime::new(true);
+    text_of(execute_action(
+        &mut core,
+        &action(json!({ "question": "Pick", "options": ["A", "B"], "placement": "final" })),
+        &mut runtime,
+    ));
+    assert!(posted_event(&runtime).get("placement").is_none());
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -437,10 +441,14 @@ fn cancellation_never_posts() {
 
 #[test]
 fn topic_builder_emits_a_non_blocking_running_event() {
-    let event = choice_topic_event("s1", "c1", "Q?", &["a".into(), "b".into()], 5, "working");
+    let event = choice_topic_event("s1", "c1", "Q?", &["a".into(), "b".into()], 5);
     assert_eq!(event.topic.name, CORE_TOPIC_CHOICE);
     assert_eq!(event.session_id, "s1");
     assert!(!event.expects_reply(), "the pick never answers this topic");
     assert!(!event.is_blocking_request());
     assert_eq!(event.payload["options"], json!(["a", "b"]));
+    assert!(
+        event.payload.get("placement").is_none(),
+        "routing is not the model's"
+    );
 }

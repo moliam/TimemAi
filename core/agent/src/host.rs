@@ -62,7 +62,6 @@ pub fn choice_topic_event(
     question: &str,
     options: &[String],
     timeout_secs: i64,
-    placement: &str,
 ) -> CoreTopicEvent {
     CoreTopicEvent::new(
         session_id,
@@ -73,7 +72,6 @@ pub fn choice_topic_event(
             "question": question,
             "options": options,
             "timeout_secs": timeout_secs,
-            "placement": placement,
         }),
     )
 }
