@@ -540,7 +540,10 @@ class Gateway:
 
 
 def lark_command(profile, args):
-    return ["lark-cli", *(["--profile", profile] if profile else []), *args]
+    # Same lookup as the Host: a configured absolute path first (desktop
+    # launches often inherit a PATH without the package manager's bin), else
+    # `lark-cli` from PATH.
+    return [os.environ.get("TIMEM_FEISHU_CLI_PATH") or "lark-cli", *(["--profile", profile] if profile else []), *args]
 
 
 def consume(args, profile, managed):

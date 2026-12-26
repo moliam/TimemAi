@@ -20,7 +20,12 @@ async function requestProjection(sessionId: string, init: RequestInit): Promise<
 type Tab = "general" | "feishu";
 
 export type DiscoveredBots = { name: string; app_id: string; ready: boolean }[];
-type Props = { sessionId: string; sessionName: string; onClose: () => void; onAskAgent?: (sessionId: string, bots: DiscoveredBots) => void };
+type Props = {
+  sessionId: string; sessionName: string; onClose: () => void;
+  onAskAgent?: (sessionId: string, bots: DiscoveredBots) => void;
+  /** Opens the connection confirmation for one saved binding; nothing starts until confirmed there. */
+  onConnect?: (sessionId: string, profile: string) => void;
+};
 
 export function ExternalAccessPanel(props: Props) {
   const t = useT();
@@ -66,13 +71,11 @@ export function ExternalAccessPanel(props: Props) {
   };
   useEffect(() => { void load(); }, [props.sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // A saved profile that is not running (e.g. after a Host restart) is
-  // re-activated by sending the same settings again: the Host treats a same-value
-  // PUT as an explicit reconnect. Unchanged drafts therefore stay submittable.
-  const submit = draft && projection ? canSubmit(draft, projection) : { edited: false, reconnect: false };
-  const edited = submit.edited;
-  const reconnectable = submit.reconnect;
-  const canSave = edited || reconnectable;
+  // Saving only saves: a binding that is not running is connected with the
+  // row's Connect action, which opens the confirmation list. An unchanged
+  // draft has nothing to submit.
+  const edited = draft && projection ? canSubmit(draft, projection).edited : false;
+  const canSave = edited;
 
   const save = async () => {
     if (!draft || !projection || busy || !canSave) return;
@@ -94,7 +97,6 @@ export function ExternalAccessPanel(props: Props) {
         const split = runningSplit(body);
         if (split.saved > 0 && split.running === 0) setNotice("externalAccess.savedNotRunning");
         else if (split.running > 0 && split.running < split.saved) { setNoticeParam({ running: split.running, saved: split.saved }); setNotice("externalAccess.savedPartial"); }
-        else if (reconnectable && split.running > 0) setNotice("externalAccess.reconnected");
         else setNotice("externalAccess.saved");
       } else if (status === 409) {
         // Another client changed the settings: reload the Host's latest values
@@ -162,7 +164,7 @@ export function ExternalAccessPanel(props: Props) {
       </div>
       <div className="external-access-panel" role="tabpanel" id={`${titleId}-panel`} aria-labelledby={`${titleId}-${tab}`}>
         {tab === "general" ? <GeneralTab projection={projection} draft={draft} busy={busy !== undefined} setDraft={setDraft} /> : <FeishuTab projection={projection} draft={draft} busy={busy !== undefined} setDraft={setDraft} sessionId={props.sessionId} onAskAgent={props.onAskAgent}
-          probing={probing} probeResult={probeResult} onProbe={probe} />}
+          probing={probing} probeResult={probeResult} onProbe={probe} onConnect={props.onConnect ?? (() => {})} />}
       </div>
     </>}
     {!projection && !loadError && <p className="external-access-loading" role="status">{busy === "load" ? t("externalAccess.loading") : ""}</p>}
@@ -170,7 +172,7 @@ export function ExternalAccessPanel(props: Props) {
       <button type="button" className="secondary" onClick={close}>{t("common.close")}</button>
       <button type="button" className="primary" disabled={!canSave || busy !== undefined} onClick={() => { void save(); }}>
         {busy === "save" && <LoaderCircle className="spin" size={14} aria-hidden="true" />}
-        {busy === "save" ? t("externalAccess.saving") : !edited && reconnectable ? t("externalAccess.saveReconnect") : t("externalAccess.save")}
+        {busy === "save" ? t("externalAccess.saving") : t("externalAccess.save")}
       </button>
     </footer>
     {confirmClose && <div className="external-access-confirm" role="alertdialog" aria-modal="true" aria-labelledby={`${titleId}-confirm`}>
@@ -255,18 +257,18 @@ function GeneralConnection({ details }: { details: NonNullable<ReturnType<typeof
 
 function bindingErrorKey(error: string | null | undefined): StringKey | null {
   if (!error) return null;
-  if (error === "feishu_gateway_reconnecting") return "externalAccess.feishuRecovering";
-  if (error === "feishu_gateway_exited") return "externalAccess.feishuRecoveryFailed";
+  if (error === "feishu_gateway_exited") return "externalAccess.feishuExited";
   if (error === "feishu_consumer_conflict" || error === "feishu_app_in_use" || error === "feishu_duplicate_binding") return "externalAccess.feishuListenerConflict";
   if (error === "feishu_gateway_limit") return "externalAccess.feishuGatewayLimit";
   if (error === "feishu_cli_incompatible") return "externalAccess.feishuListenerUnknown";
   return "externalAccess.feishuError";
 }
 
-function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, probing, probeResult, onProbe }: {
+function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, probing, probeResult, onProbe, onConnect }: {
   projection: ExternalAccessProjection; draft: ExternalAccessSettings; busy: boolean; setDraft: (next: ExternalAccessSettings) => void;
   sessionId: string; onAskAgent?: (sessionId: string, bots: DiscoveredBots) => void;
   probing: boolean; probeResult: FeishuProbeResult | undefined; onProbe: (appId: string) => void;
+  onConnect: (sessionId: string, profile: string) => void;
 }) {
   const t = useT();
   const appIdInput = useId();
@@ -289,6 +291,7 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
     {state === "saved" && <p className="external-access-status" role="status"><span className="external-access-dot saved" aria-hidden="true" />{t("externalAccess.feishuSavedNotRunning")}</p>}
 
     {/* Saved bindings: every one with its own status, removable individually. */}
+    {bindings.some(binding => saved.has(binding.profile) && !binding.running) && <p className="external-access-hint">{t("externalAccess.feishuConnectHint")}</p>}
     {bindings.length > 0 && <ul className="external-access-bindings" id={listId} aria-label={t("externalAccess.feishuBindingsLabel")}>
       {bindings.map(binding => {
         const inDraft = saved.has(binding.profile);
@@ -310,6 +313,10 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
               : errorKey ? <span className="external-access-warning">{t(errorKey, errorKey === "externalAccess.feishuError" ? { error: binding.error ?? "" } : undefined)}</span>
               : profile && !profile.ready ? <span className="external-access-warning">{t(notReadyMessageKey(profile))}</span>
               : <><span className="external-access-dot saved" aria-hidden="true" />{t("externalAccess.feishuBindingSaved")}</>}
+            {inDraft && !binding.running && profile?.ready !== false
+              && <button type="button" className="secondary external-access-connect" disabled={disabled || !inDraft}
+                aria-label={t("externalAccess.feishuConnect") + " " + binding.profile}
+                onClick={() => onConnect(sessionId, binding.profile)}>{t("externalAccess.feishuConnect")}</button>}
           </span>
         </li>;
       })}

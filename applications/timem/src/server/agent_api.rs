@@ -357,19 +357,37 @@ pub(super) struct Access {
 }
 
 impl Access {
+    /// Whether this request may carry files under `settings`.
+    ///
+    /// A managed binding has no attachment switch of its own: a connection
+    /// the user approved carries text and supported files alike, so the
+    /// files follow the binding's text authorization. The General HTTP API
+    /// keeps its explicit flag, which the user must turn on.
     fn files_allowed_by(
         &self,
         settings: &agent_core::session_store::ExternalAccessSettings,
     ) -> bool {
-        self.binding.is_none()
-            && self.gateway_token.is_none()
-            && settings.general_enabled == Some(true)
-            && settings.general_attachments_enabled
+        match self
+            .binding
+            .as_ref()
+            .filter(|_| self.gateway_token.is_some())
+        {
+            // Managed: the saved binding under the same App is the authority
+            // for its files, exactly as for its text.
+            Some(binding) => settings.feishu_bindings().contains(binding),
+            // General API: the explicit attachment flag, nothing else.
+            None => settings.general_enabled == Some(true) && settings.general_attachments_enabled,
+        }
     }
 
     fn files_allowed(&self, session: &WebSession) -> bool {
-        self.files_allowed_by(&session.external_access)
-            && std::sync::Arc::ptr_eq(&self.file_generation, &session.file_generation)
+        let allowed = self.files_allowed_by(&session.external_access);
+        // General files are retracted by a new generation (the flag was turned
+        // off and on, or General was switched); managed files follow the
+        // binding, which has no generation.
+        allowed
+            && (self.gateway_token.is_some()
+                || std::sync::Arc::ptr_eq(&self.file_generation, &session.file_generation))
     }
 
     fn allows(&self, state: &AppState, id: &str, session: &WebSession) -> bool {

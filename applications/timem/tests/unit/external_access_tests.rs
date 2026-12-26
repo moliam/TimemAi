@@ -1,7 +1,194 @@
 //! Host-side external access boundaries that the browser acceptance cannot
-//! reach with a scripted Host: the startup recovery list cap and the managed
-//! gateway capacity.
+//! reach with a scripted Host: the connection list cap, the start gate and
+//! the managed gateway capacity.
 use super::*;
+
+/// Point the Host at a `lark-cli` that answers nothing, so no test here
+/// ever probes the real CLI installed on the machine (or the real Feishu
+/// sign-in behind it). Held for the test's lifetime. Cross-platform: the
+/// path is an empty file in a temporary directory this fixture created
+/// exclusively, runnable nowhere; the directory is removed on drop.
+struct NoCli {
+    dir: std::path::PathBuf,
+    previous_cli: Option<std::ffi::OsString>,
+    _env: std::sync::MutexGuard<'static, ()>,
+}
+
+/// One process-wide lock for every fixture that sets `TIMEM_FEISHU_CLI_PATH`.
+pub(in crate::server) fn cli_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    ENV_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap()
+}
+
+impl NoCli {
+    fn install() -> Self {
+        let env = cli_env_lock();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // The directory must be this fixture's own: created atomically, so
+        // a name that already exists is never reused, overwritten or later
+        // removed by someone else's drop. A few attempts, then fail.
+        let mut dir = None;
+        for _ in 0..16 {
+            let candidate = std::env::temp_dir().join(format!(
+                "timem-no-lark-cli-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    dir = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("cannot create the fixture directory: {err}"),
+            }
+        }
+        let dir = dir.expect("no free fixture directory name");
+        let path = dir.join("lark-cli");
+        std::fs::write(&path, "").unwrap();
+        let previous_cli = std::env::var_os("TIMEM_FEISHU_CLI_PATH");
+        std::env::set_var("TIMEM_FEISHU_CLI_PATH", &path);
+        Self {
+            dir,
+            previous_cli,
+            _env: env,
+        }
+    }
+}
+
+impl Drop for NoCli {
+    fn drop(&mut self) {
+        match &self.previous_cli {
+            Some(value) => std::env::set_var("TIMEM_FEISHU_CLI_PATH", value),
+            None => std::env::remove_var("TIMEM_FEISHU_CLI_PATH"),
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A `lark-cli` that knows `team-a` (`cli_a`, user `ou_usera` "Alice") and
+/// `team-b` (`cli_b`, user `ou_userb`, no name anywhere, so the row shows a
+/// short id), answers every probe `resolve`
+/// and `start` make, and reports no consumer. A file `$FAKE_DIR/no_consumer`
+/// switches `event status` to a conflicting consumer; removing a profile's
+/// line from `$FAKE_DIR/users` switches its signed-in user to `ou_other`.
+#[cfg(unix)]
+pub(in crate::server) struct FakeCli {
+    root: std::path::PathBuf,
+    previous_cli: Option<std::ffi::OsString>,
+    _env: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+const FAKE_SCRIPT: &str = r##"#!/bin/sh
+FAKE_DIR="$1"; shift
+if [ "$1" = "--profile" ]; then P="$2"; shift 2; else P=""; fi
+echo "$P $*" >> "$FAKE_DIR/log"
+app_id() { case "$1" in team-a) echo cli_a ;; team-b) echo cli_b ;; *) exit 1 ;; esac; }
+open_id() { if [ -f "$FAKE_DIR/users" ] && grep -q "^$1 " "$FAKE_DIR/users"; then grep "^$1 " "$FAKE_DIR/users" | cut -d' ' -f2; else case "$1" in team-a) echo ou_usera ;; team-b) echo ou_userb ;; esac; fi; }
+user_name() { if [ "$(open_id "$1")" = ou_usera ]; then echo '"userName":"Alice",' ; else echo '' ; fi; }
+case "$1" in
+  profile) echo "[{\"name\":\"team-a\",\"appId\":\"cli_a\",\"user\":\"A\",\"tokenStatus\":\"valid\"},{\"name\":\"team-b\",\"appId\":\"cli_b\",\"tokenStatus\":\"valid\"}]" ;;
+  whoami) echo "{\"profile\":\"$P\",\"appId\":\"$(app_id "$P")\",\"brand\":\"feishu\",\"identity\":\"user\",\"available\":true,\"onBehalfOf\":{\"openId\":\"$(open_id "$P")\",$(user_name "$P")\"available\":true}}" ;;
+  auth) echo "{\"appId\":\"$(app_id "$P")\",\"identities\":{\"user\":{\"openId\":\"$(open_id "$P")\",\"available\":true},\"bot\":{\"available\":true}}}" ;;
+  event)
+    case "$2" in
+      consume)
+        # dry-run (resolve's probe) answers a decision; a real consume does
+        # what lark-cli does: the ready marker on stderr, then events on
+        # stdout until stdin closes (none in tests, so it just waits).
+        case "$*" in
+          *--dry-run*) echo "{\"ok\":true,\"dry_run\":true,\"data\":{\"decision\":{\"status\":\"ready\",\"event_key\":\"$3\",\"identity\":\"bot\"}}}" ;;
+          *) echo "[event] ready event_key=$3" >&2; echo "$$" > "$FAKE_DIR/consume_pid.$P"; cat >/dev/null ;;
+        esac ;;
+      status) if [ -f "$FAKE_DIR/no_consumer" ]; then echo "{\"apps\":[{\"app_id\":\"$(app_id "$P")\",\"active_consumers\":1}]}" ; else echo "{\"apps\":[{\"app_id\":\"$(app_id "$P")\",\"active_consumers\":0}]}" ; fi ;;
+      *) exit 1 ;;
+    esac ;;
+  api) echo "{\"ok\":true,\"identity\":\"bot\",\"data\":{\"open_id\":\"ou_bota\",\"app_name\":\"Bot A\"}}" ;;
+  *) exit 1 ;;
+esac
+"##;
+
+#[cfg(unix)]
+impl FakeCli {
+    pub(in crate::server) fn install() -> Self {
+        let env = cli_env_lock();
+        let root = std::env::temp_dir().join(format!("timem-fake-lark-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("script"), FAKE_SCRIPT).unwrap();
+        let path = root.join("lark-cli");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nexec /bin/sh '{}' '{}' \"$@\"\n",
+                root.join("script").display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let previous_cli = std::env::var_os("TIMEM_FEISHU_CLI_PATH");
+        std::env::set_var("TIMEM_FEISHU_CLI_PATH", &path);
+        Self {
+            root,
+            previous_cli,
+            _env: env,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::server) fn calls(&self, tail: &str) -> usize {
+        std::fs::read_to_string(self.root.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.ends_with(tail))
+            .count()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FakeCli {
+    fn drop(&mut self) {
+        match &self.previous_cli {
+            Some(value) => std::env::set_var("TIMEM_FEISHU_CLI_PATH", value),
+            None => std::env::remove_var("TIMEM_FEISHU_CLI_PATH"),
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A gateway child that stays alive until dropped, for tests that need a
+/// binding with a live listener. Tokio owns the child, so it is spawned on
+/// a runtime of its own; the child is killed when the binding is dropped.
+#[cfg(unix)]
+pub(in crate::server) fn live_gateway() -> feishu_process::Gateway {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    let runtime = RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    });
+    // Own thread: the caller may itself be inside a Tokio runtime.
+    std::thread::spawn(move || {
+        runtime.block_on(async {
+            let mut command = tokio::process::Command::new("sleep");
+            command.args(["30"]).kill_on_drop(true);
+            #[cfg(unix)]
+            command.process_group(0);
+            feishu_process::Gateway::from_child_for_test(command.spawn().expect("sleep spawns"))
+        })
+    })
+    .join()
+    .unwrap()
+}
 
 fn saved_feishu(profile: &str, app_id: &str) -> ExternalAccessSettings {
     ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
@@ -55,8 +242,9 @@ fn claimed_items(body: &serde_json::Value) -> Vec<serde_json::Value> {
     body["items"].as_array().unwrap().clone()
 }
 
-#[test]
-fn recovery_list_keeps_4096_candidates_and_refuses_the_4097th_instead_of_guessing() {
+#[tokio::test]
+async fn recovery_list_keeps_4096_candidates_and_refuses_the_4097th_instead_of_guessing() {
+    let _cli = NoCli::install();
     let state = crate::server::tests::routing_test_state();
     // 4096 bindings exactly fill the plan: 2048 Agents with two bindings
     // each. Counting is per binding, so multi-binding Agents never hide a
@@ -72,8 +260,7 @@ fn recovery_list_keeps_4096_candidates_and_refuses_the_4097th_instead_of_guessin
         },
         2049,
     );
-    prepare_recovery(&state);
-    let body = claim_recovery(&state).unwrap();
+    let body = claim_recovery(&state).await.unwrap();
     let items = claimed_items(&body);
     assert_eq!(
         items.iter().filter(|item| item["feishu"] == true).count(),
@@ -81,7 +268,7 @@ fn recovery_list_keeps_4096_candidates_and_refuses_the_4097th_instead_of_guessin
         "4096 bindings are all offered"
     );
     assert_eq!(body["limit"], MAX_GATEWAYS);
-    assert_eq!(body["overflow"], serde_json::Value::Null);
+    assert_eq!(body["overflow"], false);
     assert!(
         items
             .iter()
@@ -114,23 +301,46 @@ fn recovery_list_keeps_4096_candidates_and_refuses_the_4097th_instead_of_guessin
         2050,
     );
     state.external_access.clear();
-    prepare_recovery(&state);
-    let body = claim_recovery(&state).unwrap();
-    assert_eq!(body["overflow"], true);
-    assert_eq!(claimed_items(&body).len(), 0);
-    assert!(body.get("ticket").is_none(), "overflow grants no ticket");
-    // The overflow answer is terminal: a second claim does not resurrect it.
-    let again = claim_recovery(&state).unwrap();
-    assert_eq!(again["items"].as_array().unwrap().len(), 0);
-    assert!(again.get("overflow").is_none());
+    let body = claim_recovery(&state).await.unwrap();
+    assert_eq!(
+        body["overflow"], true,
+        "one binding too many is refused as a whole"
+    );
+    assert_eq!(
+        claimed_items(&body).len(),
+        0,
+        "no partial list is presented"
+    );
+    // The overflow claim is replaced by the next one from the same live
+    // settings: nothing is remembered that a later claim could resurrect.
+    sessions_with(
+        &state,
+        |index| {
+            if index == 0 {
+                api_only()
+            } else {
+                saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")])
+            }
+        },
+        2049,
+    );
+    let again = claim_recovery(&state).await.unwrap();
+    assert_eq!(again["overflow"], false);
+    assert_eq!(
+        claimed_items(&again)
+            .iter()
+            .filter(|item| item["feishu"] == true)
+            .count(),
+        4096
+    );
 }
 
-#[test]
-fn recovery_plan_ignores_agents_without_any_saved_external_binding() {
+#[tokio::test]
+async fn recovery_plan_ignores_agents_without_any_saved_external_binding() {
+    let _cli = NoCli::install();
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| ExternalAccessSettings::default(), 3);
-    prepare_recovery(&state);
-    let body = claim_recovery(&state).unwrap();
+    let body = claim_recovery(&state).await.unwrap();
     assert!(claimed_items(&body).is_empty());
     // An empty plan still issues a ticket so the dialog can close cleanly.
     assert!(body["ticket"].is_string());
@@ -148,22 +358,39 @@ fn managed_gateway_capacity_is_sixteen_and_reuses_no_foreign_slot() {
     assert_eq!(MAX_GATEWAYS, 16);
 }
 
-#[test]
-fn recovery_ticket_is_single_use_and_bound_to_the_claimed_plan() {
+#[cfg(unix)]
+#[tokio::test]
+async fn recovery_ticket_is_bound_to_the_claimed_plan_and_rows_stay_retryable() {
+    let _cli = FakeCli::install();
     let state = crate::server::tests::routing_test_state();
     sessions_with(
         &state,
-        |index| saved_feishu_many(&[("team-a", &format!("cli_a_{index}")), ("team-b", "cli_b")]),
+        |_| saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")]),
         2,
     );
-    prepare_recovery(&state);
     let epoch = *state.mem_epoch.read().unwrap();
-    let body = claim_recovery(&state).unwrap();
+    let body = claim_recovery(&state).await.unwrap();
+    let items = claimed_items(&body);
     assert_eq!(
-        claimed_items(&body).len(),
+        items.len(),
         4,
         "one shared App ID across two Agents is still listed; the Host refuses it at start"
     );
+    assert!(
+        items.iter().all(|item| item.get("unavailable").is_none()),
+        "every row resolves: {items:?}"
+    );
+    // The owner label differs per profile (name when the CLI reports one,
+    // a short id otherwise), so the user sees which sign-in they approve.
+    let owner = |session: &str, profile: &str| {
+        items
+            .iter()
+            .find(|item| item["session_id"] == session && item["profile"] == profile)
+            .map(|item| item["owner"].as_str().unwrap().to_owned())
+            .unwrap()
+    };
+    assert_eq!(owner("session-0", "team-a"), "Alice");
+    assert_eq!(owner("session-0", "team-b"), "…_userb");
     let ticket = body["ticket"].as_str().unwrap().to_string();
     // A changed binding invalidates the pending entry: no listener starts for
     // a profile the user has since edited.
@@ -173,7 +400,7 @@ fn recovery_ticket_is_single_use_and_bound_to_the_claimed_plan() {
         .unwrap()
         .get_mut("session-1")
         .unwrap()
-        .external_access = saved_feishu_many(&[("team-a", "cli_a_1"), ("team-c", "cli_other")]);
+        .external_access = saved_feishu_many(&[("team-a", "cli_a"), ("team-c", "cli_other")]);
     let taken = take_recovery(&state, "session-1", "team-b", epoch, &ticket);
     assert!(matches!(taken, Err(CONFLICT)), "{taken:?}");
     // A stale epoch or unknown ticket never starts anything either.
@@ -182,14 +409,61 @@ fn recovery_ticket_is_single_use_and_bound_to_the_claimed_plan() {
         Err(CONFLICT)
     ));
     // Taking one binding leaves the Agent's other binding pending.
-    let (profile, app_id) = take_recovery(&state, "session-0", "team-a", epoch, &ticket).unwrap();
-    assert_eq!((profile.as_str(), app_id.as_str()), ("team-a", "cli_a_0"));
+    let (profile, app_id, owner) =
+        take_recovery(&state, "session-0", "team-a", epoch, &ticket).unwrap();
+    // The identity the user approved: the verified App ID, and the owner
+    // scope derived from the signed-in user the CLI reported.
+    assert_eq!(app_id, "cli_a", "the verified App ID, not the saved text");
+    assert_eq!(
+        owner.as_deref(),
+        Some(result_scope("cli_a", "ou_usera").as_str())
+    );
+    assert_eq!(profile, "team-a");
+    let items = claimed_items(&body);
+    let row = items
+        .iter()
+        .find(|item| item["session_id"] == "session-0" && item["profile"] == "team-a")
+        .unwrap();
+    assert_eq!(row["owner"], "Alice", "the row shows who is signed in");
+    assert_eq!(row["app_id"], "cli_a");
+    // The row stays in the claim: a start that failed can be retried from
+    // the same ticket without a new claim. Nothing has started for it yet,
+    // so the take is not a consumption.
+    assert_eq!(
+        take_recovery(&state, "session-0", "team-a", epoch, &ticket)
+            .unwrap()
+            .0,
+        "team-a"
+    );
+    let (profile, _, _) = take_recovery(&state, "session-0", "team-b", epoch, &ticket).unwrap();
+    assert_eq!(profile, "team-b");
+    // A new claim replaces the ticket: the old one starts nothing.
+    let next = claim_recovery(&state).await.unwrap();
+    assert_ne!(next["ticket"].as_str().unwrap(), ticket);
     assert!(matches!(
         take_recovery(&state, "session-0", "team-a", epoch, &ticket),
         Err(CONFLICT)
     ));
-    let (profile, _) = take_recovery(&state, "session-0", "team-b", epoch, &ticket).unwrap();
-    assert_eq!(profile, "team-b");
+    // A row whose child is running is no longer offered, so it cannot be
+    // started twice from a fresh claim.
+    state.external_access.locked().unwrap().bindings.insert(
+        Key::new("session-0", "team-a"),
+        Binding {
+            token: "timem-feishu-cli_a".into(),
+            app_id: "cli_a".into(),
+            epoch,
+            result_scope: String::new(),
+            profile: "team-a".into(),
+            gateway: Some(live_gateway()),
+        },
+    );
+    let after = claim_recovery(&state).await.unwrap();
+    assert!(
+        claimed_items(&after)
+            .iter()
+            .all(|item| !(item["session_id"] == "session-0" && item["profile"] == "team-a")),
+        "a running binding is not offered again"
+    );
 }
 
 #[test]
@@ -248,6 +522,7 @@ fn legacy_single_field_update_cannot_overwrite_a_multi_binding_agent() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn admission_refuses_duplicate_identity_in_use_apps_and_a_full_host() {
     let mut bindings: HashMap<Key, Binding> = HashMap::new();
@@ -258,20 +533,16 @@ fn admission_refuses_duplicate_identity_in_use_apps_and_a_full_host() {
         result_scope: String::new(),
         profile: profile.to_owned(),
         gateway: None,
-        started_at: Instant::now(),
-        restart_attempts: 0,
-        retry_at: None,
-        failure: None,
     };
-    // A binding that only records why it could not start holds neither its
-    // App ID nor capacity: the same App ID may be bound elsewhere, or re-saved
-    // here, and the failure entry is replaced.
-    let failed = stub("team-a", "cli_same");
-    assert!(!failed.claims_app_id());
+    // A binding whose child exited (or that never started) holds neither its
+    // App ID nor capacity: the same App ID may be bound elsewhere, or
+    // re-saved here, and the entry is replaced.
+    let exited = stub("team-a", "cli_same");
+    assert!(!exited.listening());
     assert_eq!(
         identity_conflict(
             &Key::new("s", "team-a"),
-            &failed,
+            &exited,
             &Key::new("s", "team-b"),
             "cli_same"
         ),
@@ -280,21 +551,21 @@ fn admission_refuses_duplicate_identity_in_use_apps_and_a_full_host() {
     assert_eq!(
         identity_conflict(
             &Key::new("s", "team-a"),
-            &failed,
+            &exited,
             &Key::new("other", "team-b"),
             "cli_same"
         ),
         None
     );
-    // A binding that is being restarted after an exit still holds its App ID.
-    let mut retrying = stub("team-a", "cli_same");
-    retrying.retry_at = Some(Instant::now());
-    assert!(retrying.claims_app_id());
+    // A binding with a live child holds its App ID.
+    let mut listening = stub("team-a", "cli_same");
+    listening.gateway = Some(live_gateway());
+    assert!(listening.listening());
     // Same App ID under another profile of the same Agent: duplicate identity.
     assert_eq!(
         identity_conflict(
             &Key::new("s", "team-a"),
-            &retrying,
+            &listening,
             &Key::new("s", "team-b"),
             "cli_same"
         ),
@@ -304,7 +575,7 @@ fn admission_refuses_duplicate_identity_in_use_apps_and_a_full_host() {
     assert_eq!(
         identity_conflict(
             &Key::new("s", "team-a"),
-            &retrying,
+            &listening,
             &Key::new("other", "team-b"),
             "cli_same"
         ),
@@ -314,7 +585,7 @@ fn admission_refuses_duplicate_identity_in_use_apps_and_a_full_host() {
     assert_eq!(
         identity_conflict(
             &Key::new("s", "team-a"),
-            &retrying,
+            &listening,
             &Key::new("s", "team-a"),
             "cli_same"
         ),
@@ -324,14 +595,14 @@ fn admission_refuses_duplicate_identity_in_use_apps_and_a_full_host() {
     assert_eq!(
         identity_conflict(
             &Key::new("s", "team-a"),
-            &retrying,
+            &listening,
             &Key::new("s", "team-b"),
             "cli_free"
         ),
         None
     );
     // admission_failure composes the rule with capacity over the whole table.
-    bindings.insert(Key::new("s", "team-a"), retrying);
+    bindings.insert(Key::new("s", "team-a"), listening);
     assert_eq!(
         admission_failure(&bindings, &Key::new("s", "team-b"), "cli_same"),
         Some("feishu_duplicate_binding")
@@ -346,8 +617,9 @@ fn admission_refuses_duplicate_identity_in_use_apps_and_a_full_host() {
     );
 }
 
-#[test]
-fn recovery_rows_report_the_general_api_truthfully_for_dual_agents() {
+#[tokio::test]
+async fn recovery_rows_report_the_general_api_truthfully_for_dual_agents() {
+    let _cli = NoCli::install();
     let mut state = crate::server::tests::routing_test_state();
     state.agent_api = std::sync::Arc::new(crate::server::agent_api::AgentApi::new(true));
     // Agent 0 has a bot and the API, Agent 1 has a bot and the API off,
@@ -364,8 +636,7 @@ fn recovery_rows_report_the_general_api_truthfully_for_dual_agents() {
         },
         4,
     );
-    prepare_recovery(&state);
-    let body = claim_recovery(&state).unwrap();
+    let body = claim_recovery(&state).await.unwrap();
     let items = claimed_items(&body);
     let row = |index: usize| {
         items
@@ -403,6 +674,7 @@ fn recovery_rows_report_the_general_api_truthfully_for_dual_agents() {
     assert_eq!(items.len(), 4);
 }
 
+#[cfg(unix)]
 #[test]
 fn recorded_failures_are_bounded_host_wide_and_never_claim_identity() {
     let runtime = Runtime::default();
@@ -413,15 +685,12 @@ fn recorded_failures_are_bounded_host_wide_and_never_claim_identity() {
         result_scope: String::new(),
         profile: "team-a".to_owned(),
         gateway: None,
-        started_at: Instant::now(),
-        restart_attempts: 0,
-        retry_at: None,
-        failure: None,
     };
     for index in 0..=MAX_RECORDED_FAILURES {
         let record_at = Instant::now()
             - std::time::Duration::from_secs(MAX_RECORDED_FAILURES as u64 - index as u64);
-        runtime.record_failure(
+        Runtime::record_failure_in(
+            &mut runtime.locked().unwrap(),
             Key::new(&format!("session-{index}"), "team-a"),
             FailureRecord {
                 epoch: 7,
@@ -431,7 +700,7 @@ fn recorded_failures_are_bounded_host_wide_and_never_claim_identity() {
         );
     }
     {
-        let failures = runtime.failures.lock().unwrap();
+        let failures = &runtime.locked().unwrap().failures;
         assert_eq!(
             failures.len(),
             MAX_RECORDED_FAILURES,
@@ -446,10 +715,10 @@ fn recorded_failures_are_bounded_host_wide_and_never_claim_identity() {
             "team-a"
         )));
     }
-    // A failure record is known (not offered again) but grants nothing: the
-    // App ID of a failed binding is free for any other Agent or profile, and
-    // a retrying entry elsewhere does not make it an identity conflict.
-    assert!(runtime.known(&Key::new("session-1", "team-a")));
+    // A failure record explains the state to the user but grants nothing:
+    // the App ID of a failed binding is free for any other Agent or profile,
+    // and a live entry elsewhere does not make it an identity conflict.
+    assert!(runtime.binding_failure("session-1", "team-a", 7).is_some());
     assert_eq!(
         runtime.binding_failure("session-1", "team-a", 7),
         Some("feishu_gateway_exit")
@@ -466,9 +735,9 @@ fn recorded_failures_are_bounded_host_wide_and_never_claim_identity() {
         admission_failure(&bindings, &Key::new("session-1", "team-a"), "cli_any"),
         None
     );
-    // A live (retrying) binding elsewhere does hold its App ID, as before.
+    // A binding with a live child elsewhere does hold its App ID, as before.
     let mut live = stub("cli_x");
-    live.retry_at = Some(Instant::now());
+    live.gateway = Some(live_gateway());
     bindings.insert(Key::new("other", "team-z"), live);
     assert_eq!(
         admission_failure(&bindings, &Key::new("session-1", "team-a"), "cli_x"),
@@ -479,8 +748,12 @@ fn recorded_failures_are_bounded_host_wide_and_never_claim_identity() {
         None
     );
     // Forgetting the record (re-save or revoke) is the only way back.
-    runtime.forget_failure(&Key::new("session-1", "team-a"));
-    assert!(!runtime.known(&Key::new("session-1", "team-a")));
+    runtime
+        .locked()
+        .unwrap()
+        .failures
+        .remove(&Key::new("session-1", "team-a"));
+    assert!(runtime.binding_failure("session-1", "team-a", 7).is_none());
 }
 
 #[test]
@@ -683,5 +956,722 @@ fn general_file_generation_tracks_real_settings_commit_and_regrant() {
         assert!(!off.external_access.general_attachments_enabled);
         let reopened = save(json!({"general_enabled":true}));
         assert!(!reopened.external_access.general_attachments_enabled);
+    }
+}
+
+// ---- E6: exit, explicit reconnect, owner re-check, deletion gate ----
+
+fn web_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "127.0.0.1:1".parse().unwrap());
+    headers.insert("origin", "http://127.0.0.1:1".parse().unwrap());
+    headers
+}
+
+fn loopback() -> SocketAddr {
+    "127.0.0.1:40000".parse().unwrap()
+}
+
+fn stored_binding(
+    session: &str,
+    profile: &str,
+    app_id: &str,
+    epoch: u64,
+    gateway: Option<feishu_process::Gateway>,
+) -> (Key, Binding) {
+    (
+        Key::new(session, profile),
+        Binding {
+            token: format!("timem-feishu-{app_id}"),
+            app_id: app_id.to_owned(),
+            epoch,
+            result_scope: result_scope(app_id, "ou_usera"),
+            profile: profile.to_owned(),
+            gateway,
+        },
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_exited_gateway_keeps_its_row_and_cuts_its_bearer() {
+    let _cli = NoCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let (key, binding) =
+        stored_binding("session-0", "team-a", "cli_a", epoch, Some(live_gateway()));
+    let token = binding.token.clone();
+    state
+        .external_access
+        .locked()
+        .unwrap()
+        .bindings
+        .insert(key, binding);
+    assert!(state.external_access.allows("session-0", &token, epoch));
+    assert!(state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+
+    // The child dies on its own (crash, kill, logout): the next tick takes
+    // the child out and keeps the row. The kill is synchronous, as the
+    // tick's own `try_wait` is, so the test does not wait across runtimes.
+    {
+        let mut table = state.external_access.locked().unwrap();
+        let binding = table
+            .bindings
+            .get_mut(&Key::new("session-0", "team-a"))
+            .unwrap();
+        let gateway = binding.gateway.as_mut().unwrap();
+        gateway.kill_for_test();
+        gateway.wait_reaped_for_test();
+    }
+    supervise_gateways(&state);
+    assert!(
+        !state.external_access.allows("session-0", &token, epoch),
+        "the bearer of an exited gateway admits nothing"
+    );
+    assert!(!state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    assert_eq!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-a", epoch),
+        Some("feishu_gateway_exited"),
+        "the row stays and says why"
+    );
+    let saved = state.sessions.lock().unwrap()["session-0"]
+        .external_access
+        .clone();
+    assert_eq!(
+        saved.feishu_bindings().len(),
+        1,
+        "the saved binding is untouched"
+    );
+    // Nothing restarts by itself: the tick stays idle and the row is
+    // offered to the user again through a fresh claim.
+    supervise_gateways(&state);
+    assert!(!state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    let body = claim_recovery(&state).await.unwrap();
+    assert!(claimed_items(&body)
+        .iter()
+        .any(|item| item["session_id"] == "session-0" && item["profile"] == "team-a"));
+    // The Agent no longer accepts external input from this binding.
+    assert!(!state.sessions.lock().unwrap()["session-0"].accepts_external_input);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saving_a_binding_never_starts_a_connection() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| ExternalAccessSettings::default(), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let before = cli.calls("auth status --json");
+    let update: Update = serde_json::from_value(json!({
+        "mem_epoch": epoch,
+        "previous": {"feishu_profiles": []},
+        "feishu_profiles": ["team-a"],
+    }))
+    .unwrap();
+    let response = put(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        Path("session-0".to_owned()),
+        Query(AuthQuery { token: None }),
+        web_headers(),
+        Json(update),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "the binding is saved");
+    let saved = state.sessions.lock().unwrap()["session-0"]
+        .external_access
+        .clone();
+    assert_eq!(saved.feishu_bindings()[0].app_id.as_deref(), Some("cli_a"));
+    assert!(
+        state.external_access.locked().unwrap().bindings.is_empty(),
+        "saving starts nothing"
+    );
+    assert_eq!(
+        cli.calls("event consume"),
+        before,
+        "no start probe was made"
+    );
+    let body = claim_recovery(&state).await.unwrap();
+    assert!(
+        claimed_items(&body)
+            .iter()
+            .any(|item| item["session_id"] == "session-0" && item["profile"] == "team-a"),
+        "the saved binding waits for the user's explicit connect"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn start_refuses_a_row_whose_sign_in_changed_after_the_list() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let body = claim_recovery(&state).await.unwrap();
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    let row = claimed_items(&body).remove(0);
+    assert_eq!(row["owner"], "Alice");
+    // The user switches the profile to another account between the list
+    // and the confirm: the identity resolved at start no longer matches
+    // the owner the user approved, so nothing starts.
+    std::fs::write(cli.root.join("users"), "team-a ou_other\n").unwrap();
+    let response = recover(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(RecoveryRequest::Start {
+            ticket,
+            mem_epoch: epoch,
+            session_id: "session-0".into(),
+            profile: "team-a".into(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    assert_eq!(body["error"], "feishu_profile_mismatch", "{body}");
+    assert!(
+        state.external_access.locked().unwrap().bindings.is_empty(),
+        "a changed identity never lands"
+    );
+    assert_eq!(cli.calls("event consume"), 0, "no gateway was started");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deleted_agent_cannot_have_a_connection_land_for_it() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    // Deletion begins: the gate closes before any irreversible step.
+    state.external_access.remove("session-0");
+    // A landing that was already in flight is refused and its child killed.
+    let result = activate(&state, "session-0", 0, epoch, "team-a", "cli_a", None).await;
+    assert_eq!(result, Err("external_access_conflict"));
+    assert!(
+        state.external_access.locked().unwrap().bindings.is_empty(),
+        "nothing lands for an Agent being deleted"
+    );
+    assert_eq!(cli.calls("event consume"), 0, "no gateway was started");
+    // A new Agent instance under the same id (deletion finished, row gone
+    // and recreated) starts with an open gate: the mark is dropped with the
+    // row, and nothing of the old instance survives.
+    state.external_access.forget_deleting("session-0");
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let body = claim_recovery(&state).await.unwrap();
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    assert!(take_recovery(&state, "session-0", "team-a", epoch, &ticket).is_ok());
+    let (key, binding) =
+        stored_binding("session-0", "team-a", "cli_a", epoch, Some(live_gateway()));
+    let token = binding.token.clone();
+    state
+        .external_access
+        .locked()
+        .unwrap()
+        .bindings
+        .insert(key, binding);
+    state.external_access.remove("session-0");
+    assert!(state.external_access.locked().unwrap().bindings.is_empty());
+    assert!(!state.external_access.allows("session-0", &token, epoch));
+    assert!(state
+        .external_access
+        .binding_failure("session-0", "team-a", epoch)
+        .is_none());
+    assert!(matches!(
+        take_recovery(&state, "session-0", "team-a", epoch, &ticket),
+        Err(CONFLICT)
+    ));
+}
+
+// ---- x8gcqd round 2: one approval = one connection; no window across awaits ----
+
+#[cfg(unix)]
+fn start_request(ticket: &str, epoch: u64, id: &str, profile: &str) -> RecoveryRequest {
+    RecoveryRequest::Start {
+        ticket: ticket.to_owned(),
+        mem_epoch: epoch,
+        session_id: id.to_owned(),
+        profile: profile.to_owned(),
+    }
+}
+
+/// A loopback listener that answers every HTTP request with a minimal 200,
+/// so a managed gateway's binding wait (`GET …/status`, any non-404) passes
+/// and the child reaches its ready frame. Returns the port it listens on.
+#[cfg(unix)]
+async fn any_request_ok_listener() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = "{\"ok\":true}";
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// Number of real `lark-cli event consume` children the fake CLI started
+/// (the dry-run probe of `resolve` is not one).
+#[cfg(unix)]
+fn consume_children(cli: &FakeCli) -> usize {
+    std::fs::read_to_string(cli.root.join("log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.ends_with("event consume im.message.receive_v1 --as bot"))
+        .count()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let port = any_request_ok_listener().await;
+    let body = claim_recovery(&state).await.unwrap();
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    // The user approves once: the start lands and the child runs.
+    let first = recover(
+        State((state.clone(), port)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    if first.status() != StatusCode::OK {
+        let body = axum::body::to_bytes(first.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let log = std::fs::read_to_string(cli.root.join("log")).unwrap_or_default();
+        panic!(
+            "first start failed: {}\nCLI LOG:\n{log}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    assert!(state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    assert_eq!(consume_children(&cli), 1);
+    // The child exits: disconnected, row kept, nothing restarted.
+    {
+        state
+            .external_access
+            .locked()
+            .unwrap()
+            .bindings
+            .get_mut(&Key::new("session-0", "team-a"))
+            .unwrap()
+            .gateway
+            .as_mut()
+            .unwrap()
+            .kill_for_test();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state
+        .external_access
+        .running_binding("session-0", "team-a", epoch)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    supervise_gateways(&state);
+    assert!(!state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    assert_eq!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-a", epoch),
+        Some("feishu_gateway_exited")
+    );
+    // The same approved Start arrives again (replay, retry, double click):
+    // that approval was spent on the first connection, so nothing starts.
+    let replay = recover(
+        State((state.clone(), port)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(
+        replay.status(),
+        StatusCode::CONFLICT,
+        "a spent approval starts nothing"
+    );
+    assert_eq!(consume_children(&cli), 1, "no second child was spawned");
+    assert!(!state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    // A fresh approval (new claim, new ticket) connects again.
+    let next = claim_recovery(&state).await.unwrap();
+    let next_ticket = next["ticket"].as_str().unwrap().to_owned();
+    let again = recover(
+        State((state.clone(), port)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&next_ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(again.status(), StatusCode::OK);
+    assert!(state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    assert_eq!(consume_children(&cli), 2);
+    // The spent row is gone from the new claim too: no third start.
+    let third = recover(
+        State((state.clone(), port)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&next_ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(third.status(), StatusCode::CONFLICT);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_overtaken_by_a_delete_while_resolving_lands_nothing() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let body = claim_recovery(&state).await.unwrap();
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    // A real port, so the start would be valid and the refusal below can
+    // only come from the last check under the gate, not an earlier one.
+    let port = any_request_ok_listener().await;
+    // Hold the start after the CLI answered and before anything is spawned.
+    let release = test_api::pause_before_spawn(&state);
+    let start = tokio::spawn({
+        let state = state.clone();
+        let request = start_request(&ticket, epoch, "session-0", "team-a");
+        async move {
+            recover(
+                State((state, port)),
+                ConnectInfo(loopback()),
+                web_headers(),
+                Json(request),
+            )
+            .await
+        }
+    });
+    // Deletion begins while the start is held (after its take, before its
+    // spawn): wait for the start to actually reach the pause point.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !test_api::start_is_paused(&state) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        test_api::start_is_paused(&state),
+        "the start reached its pause"
+    );
+    state.external_access.remove("session-0");
+    release.send(()).await.unwrap();
+    let response = start.await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    // The refusal is the gate's, read under the table right before the
+    // spawn would have happened: the start got past every earlier check.
+    assert_eq!(body["error"], "external_access_conflict", "{body}");
+    assert_eq!(
+        consume_children(&cli),
+        0,
+        "nothing was spawned after the gate closed"
+    );
+    assert!(state.external_access.locked().unwrap().bindings.is_empty());
+    assert_eq!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-a", epoch),
+        None,
+        "no failure is written for an Agent being deleted"
+    );
+    // Another Agent is untouched by all of this.
+    sessions_with(
+        &state,
+        |index| {
+            if index == 1 {
+                saved_feishu("team-b", "cli_b")
+            } else {
+                ExternalAccessSettings::default()
+            }
+        },
+        2,
+    );
+    let other = claim_recovery(&state).await.unwrap();
+    assert!(claimed_items(&other)
+        .iter()
+        .any(|item| item["session_id"] == "session-1" && item["profile"] == "team-b"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_late_start_error_for_a_finished_delete_writes_nothing_back() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let body = claim_recovery(&state).await.unwrap();
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    let release = test_api::pause_before_spawn(&state);
+    let start = tokio::spawn({
+        let state = state.clone();
+        let request = start_request(&ticket, epoch, "session-0", "team-a");
+        async move {
+            recover(
+                State((state, 0)),
+                ConnectInfo(loopback()),
+                web_headers(),
+                Json(request),
+            )
+            .await
+        }
+    });
+    // The deletion runs to completion (gate closed, row gone, gate forgot),
+    // then the start is released and fails: nothing may be written back.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !test_api::start_is_paused(&state) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        test_api::start_is_paused(&state),
+        "the start reached its pause"
+    );
+    state.external_access.remove("session-0");
+    state.sessions.lock().unwrap().remove("session-0");
+    state.external_access.forget_deleting("session-0");
+    release.send(()).await.unwrap();
+    let response = start.await.unwrap();
+    // The row is gone, so the take itself refuses; whatever the code, the
+    // invariants are: no child, no binding, nothing written back.
+    assert!(matches!(
+        response.status(),
+        StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE
+    ));
+    assert_eq!(consume_children(&cli), 0);
+    assert!(state.external_access.locked().unwrap().bindings.is_empty());
+    assert_eq!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-a", epoch),
+        None
+    );
+}
+
+// ---- x8gcqd round 3: an ordinary start failure is written back; no lock cycle ----
+
+/// A start refused for an ordinary reason (the signed-in user changed after
+/// the list) is written back under the same locks a concurrent claim takes:
+/// the row keeps its reason, so the panel can show why nothing connected.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ordinary_start_failure_is_written_back_for_its_row() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let body = claim_recovery(&state).await.unwrap();
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    std::fs::write(cli.root.join("users"), "team-a ou_other\n").unwrap();
+    let response = recover(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    assert_eq!(body["error"], "feishu_profile_mismatch", "{body}");
+    assert_eq!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-a", epoch),
+        Some("feishu_profile_mismatch"),
+        "the refusal is recorded for the row it concerns"
+    );
+    assert!(state.external_access.locked().unwrap().bindings.is_empty());
+    assert_eq!(consume_children(&cli), 0, "no gateway was started");
+    // The failed start consumed nothing: the same approval still starts.
+    std::fs::write(cli.root.join("users"), "team-a ou_usera\n").unwrap();
+    let port = any_request_ok_listener().await;
+    let retry = recover(
+        State((state.clone(), port)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(consume_children(&cli), 1);
+}
+
+/// A claim that overlaps a refused start's write-back must not deadlock:
+/// both take the same locks in the same order, so each finishes. The start
+/// is held past the CLI probes and fails for an ordinary reason right after
+/// its release (no port to bind the child to); the claim, which awaits the
+/// CLI, runs meanwhile. Bounded by deadlines, since a lock cycle would hang
+/// forever.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_claim_during_a_failed_start_write_back_completes() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let body = claim_recovery(&state).await.unwrap();
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    let release = test_api::pause_before_spawn(&state);
+    let start = tokio::spawn({
+        let state = state.clone();
+        let request = start_request(&ticket, epoch, "session-0", "team-a");
+        async move {
+            recover(
+                State((state, 0)),
+                ConnectInfo(loopback()),
+                web_headers(),
+                Json(request),
+            )
+            .await
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !test_api::start_is_paused(&state) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        test_api::start_is_paused(&state),
+        "the start reached its pause"
+    );
+    // The claim awaits the CLI, so it overlaps the start's write-back once
+    // the start is released; the claim must replace the plan.
+    let claim = tokio::spawn({
+        let state = state.clone();
+        async move { claim_recovery(&state).await.unwrap() }
+    });
+    release.send(()).await.unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(20), start)
+        .await
+        .expect("the refused start finishes")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    assert_eq!(body["error"], "feishu_gateway_invalid_binding", "{body}");
+    let next = tokio::time::timeout(std::time::Duration::from_secs(20), claim)
+        .await
+        .expect("a concurrent claim is not blocked by the write-back")
+        .unwrap();
+    assert_ne!(next["ticket"].as_str().unwrap(), ticket);
+    assert_eq!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-a", epoch),
+        Some("feishu_gateway_invalid_binding")
+    );
+    assert_eq!(consume_children(&cli), 0);
+}
+
+/// A child that already exists (the fixture spawns it, standing in for one
+/// the gate let through), whose Agent's deletion then closed the gate
+/// before the landing, is neither registered nor left running: the
+/// adoption refuses and the child is killed outside the lock. Linux only:
+/// the exit is observed through `/proc`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_child_whose_gate_closed_before_its_landing_is_not_registered_and_dies() {
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let gateway = live_gateway();
+    let pid = gateway.pid_for_test();
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+    // The deletion closes the gate after the child exists, before landing.
+    state.external_access.remove("session-0");
+    let refused = adopt(
+        &state,
+        &Key::new("session-0", "team-a"),
+        "session-0",
+        epoch,
+        "team-a",
+        "cli_a",
+        "cli_a",
+        result_scope("cli_a", "ou_usera"),
+        "timem-feishu-cli_a".into(),
+        gateway,
+    );
+    assert_eq!(refused, Err("external_access_conflict"));
+    assert!(state.external_access.locked().unwrap().bindings.is_empty());
+    // Dropping the refused child kills its process group; the reaper of the
+    // runtime that spawned it may lag, so a zombie counts as dead.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // Gone, or a zombie whose group leader was killed: dead either way.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Ok(stat)
+                if stat
+                    .rsplit(')')
+                    .next()
+                    .is_some_and(|rest| rest.trim_start().starts_with('Z')) =>
+            {
+                break
+            }
+            Ok(_) => {}
+            Err(err) => panic!("cannot read the refused child's status: {err}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refused child lives on"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }

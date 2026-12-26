@@ -34,29 +34,29 @@ describe("external access binding list", () => {
 });
 
 describe("external access submit rules", () => {
-  it("keeps Save disabled when the draft equals a running or off projection", () => {
-    expect(canSubmit({ general_enabled: null, feishu_profiles: [] }, projection())).toEqual({ edited: false, reconnect: false });
-    expect(canSubmit({ general_enabled: true, feishu_profiles: ["team-a"] }, projection({ general_enabled: true, feishu_profile: "team-a", feishu_running: true, feishu_bindings: [{ profile: "team-a", running: true, error: null }] }))).toEqual({ edited: false, reconnect: false });
-  });
-  it("allows an unchanged draft to re-activate saved bindings that are not running", () => {
+  it("keeps Save disabled when the draft equals the saved projection, running or not", () => {
+    expect(canSubmit({ general_enabled: null, feishu_profiles: [] }, projection())).toEqual({ edited: false });
+    expect(canSubmit({ general_enabled: true, feishu_profiles: ["team-a"] }, projection({ general_enabled: true, feishu_profile: "team-a", feishu_running: true, feishu_bindings: [{ profile: "team-a", running: true, error: null }] }))).toEqual({ edited: false });
+    // Saving never reconnects: a saved binding that is not running is connected
+    // by its own explicit action, so an unchanged draft stays unsubmittable.
     const saved = projection({ ...bound("team-a", "team-b") });
     expect(feishuState(saved)).toBe("saved");
-    expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-a", "team-b"] }, saved)).toEqual({ edited: false, reconnect: true });
-    // Any edit (a removed binding, or a general change) is a plain save, not a reconnect.
-    expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-a"] }, saved)).toEqual({ edited: true, reconnect: false });
-    expect(canSubmit({ general_enabled: true, feishu_profiles: ["team-a", "team-b"] }, saved)).toEqual({ edited: true, reconnect: false });
+    expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-a", "team-b"] }, saved)).toEqual({ edited: false });
+    expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-a"] }, saved)).toEqual({ edited: true });
+    expect(canSubmit({ general_enabled: true, feishu_profiles: ["team-a", "team-b"] }, saved)).toEqual({ edited: true });
   });
   it("treats order as part of the saved list", () => {
     const saved = projection({ ...bound("team-a", "team-b") });
     expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-b", "team-a"] }, saved).edited).toBe(true);
   });
-  it("requires a Feishu binding to be saved before a same-value reconnect is offered", () => {
-    expect(canSubmit({ general_enabled: null, feishu_profiles: [] }, projection({ general_enabled: null }))).toEqual({ edited: false, reconnect: false });
+  it("has nothing to submit when nothing is saved", () => {
+    expect(canSubmit({ general_enabled: null, feishu_profiles: [] }, projection({ general_enabled: null }))).toEqual({ edited: false });
   });
-  it("reports listening when at least one binding runs and keeps offering a reconnect while any is down", () => {
+  it("reports listening when at least one binding runs and still has nothing to submit while another is down", () => {
     const mixed = projection({ feishu_profile: "team-a", feishu_running: true, feishu_bindings: [{ profile: "team-a", running: true, error: null }, { profile: "team-b", running: false, error: null }] });
     expect(feishuState(mixed)).toBe("listening");
-    expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-a", "team-b"] }, mixed)).toEqual({ edited: false, reconnect: true });
+    // The down binding is connected by its own Connect action, never by Save.
+    expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-a", "team-b"] }, mixed)).toEqual({ edited: false });
     expect(runningSplit(mixed)).toEqual({ saved: 2, running: 1 });
   });
 });

@@ -10,8 +10,15 @@ type ExternalAccessRecoveryItem = {
   profile: string | null;
   /** The general API is already enabled on the Host; shown read-only. */
   general: boolean;
-  /** A Feishu binding was saved before the restart; it is off until re-confirmed. */
+  /** A saved Feishu binding with no running child; it stays off until confirmed. */
   feishu: boolean;
+  /** The App ID the user approves for this row. */
+  app_id?: string | null;
+  /** The signed-in user the Host verified for this row when the list was claimed;
+   * the start is refused if the sign-in changes before the confirm. */
+  owner?: string | null;
+  /** The local profile could not be verified now; the row cannot be started. */
+  unavailable?: boolean;
 };
 
 /** One key per binding: an Agent with two saved bots has two rows. */
@@ -36,7 +43,15 @@ async function post(body: object) {
   return { ok: response.ok, data };
 }
 
-export default function ExternalAccessRecoveryDialog() {
+/**
+ * The connection confirmation list. Without a `request` it claims once on
+ * mount (the startup offer). With a `request` (the settings panel's
+ * "Connect" button) it opens on demand, claims a fresh list and preselects
+ * that row; closing it without confirming starts nothing.
+ */
+export default function ExternalAccessRecoveryDialog({ request, onClose }: {
+  request?: { sessionId: string; profile: string } | null; onClose?: () => void;
+} = {}) {
   const t = useT();
   const headingId = useId();
   const descriptionId = useId();
@@ -48,28 +63,54 @@ export default function ExternalAccessRecoveryDialog() {
   const [pending, setPending] = useState(false);
   const submitted = useRef(false);
   const live = useRef(false);
-  useEffect(() => {
+  // Claim once; returns the cleanup that cancels a claim still in flight.
+  // The request itself is deferred until StrictMode's trial mount has
+  // cleaned up. With a panel `request`, the named row is preselected when it
+  // is startable (verified and offered without `unavailable`).
+  const claim = (): (() => void) => {
     live.current = true;
-    // Defer the one-shot claim until StrictMode's trial mount has cleaned up.
     const timer = window.setTimeout(async () => {
       try {
         const { ok, data } = await post({});
         if (!ok) throw new Error("claim unavailable");
-        if (live.current && (data.overflow || (data.items?.length && data.ticket && Number.isSafeInteger(data.mem_epoch)))) setOffer(data);
+        if (live.current && (data.overflow || (data.items?.length && data.ticket && Number.isSafeInteger(data.mem_epoch)))) {
+          setOffer(data);
+          if (request) {
+            const key = `${request.sessionId}\u0000${request.profile}`;
+            const startable = (data.items as ExternalAccessRecoveryItem[]).some(item => rowKey(item) === key && item.feishu && !item.unavailable);
+            setSelected(startable ? new Set([key]) : new Set());
+          }
+        }
       } catch {
         console.warn("External access recovery unavailable; use the Agent settings to reconnect.");
       }
     }, 0);
     return () => { live.current = false; window.clearTimeout(timer); };
+  };
+  // The startup offer claims once on mount; a panel request opens the list
+  // for that row instead (and again each time the user asks for it).
+  const requestKey = request ? `${request.sessionId}\u0000${request.profile}` : null;
+  const requested = useRef(requestKey !== null);
+  useEffect(() => {
+    if (requested.current) return;
+    return claim();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  useEffect(() => {
+    if (!requestKey) return;
+    requested.current = true;
+    setResults({}); setPending(false); submitted.current = false;
+    setSelected(new Set([requestKey]));
+    return claim();
+  }, [requestKey]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (offer) modal.current?.showModal();
   }, [offer]);
   if (!offer) return null;
   const { items, ticket, mem_epoch } = offer;
-  const close = () => { live.current = false; setOffer(null); };
+  const close = () => { live.current = false; setOffer(null); setSelected(new Set()); onClose?.(); };
   const informational = !items.some(item => item.feishu);
-  const chosen = items.filter(item => item.feishu && selected.has(rowKey(item)));
+  const chosen = items.filter(item => item.feishu && !item.unavailable && selected.has(rowKey(item)));
   const decidedCount = Object.values(results).filter(r => r.status !== "sending" && r.status !== "skipped").length;
   const allDecided = submitted.current && !pending;
   const overLimit = chosen.length > offer.limit;
@@ -145,12 +186,14 @@ export default function ExternalAccessRecoveryDialog() {
                   {item.feishu && <input
                     type="checkbox"
                     checked={selected.has(key)}
-                    disabled={locked}
+                    disabled={locked || !!item.unavailable}
                     onChange={(event) => toggle(key, event.target.checked)}
                   />}
                   <span className="external-access-recovery-name" title={item.profile ? `${item.display_name} · ${item.profile}` : item.display_name}>
                     {item.display_name}
                     {item.profile && <small className="external-access-recovery-profile">{item.profile}</small>}
+                    {item.app_id && <small className="external-access-recovery-profile">{item.app_id}</small>}
+                    {item.feishu && <small className="external-access-recovery-owner">{item.unavailable ? t("externalAccess.recoveryOwnerUnverified") : t("externalAccess.recoveryOwner", { owner: item.owner ?? "" })}</small>}
                   </span>
                 </label>
                 <span className="external-access-recovery-flags">

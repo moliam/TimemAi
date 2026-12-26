@@ -17,16 +17,10 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const MAX_GATEWAYS: usize = 16;
-const RESTART_DELAYS: [Duration; 3] = [
-    Duration::from_secs(1),
-    Duration::from_secs(3),
-    Duration::from_secs(10),
-];
-const STABLE_UPTIME: Duration = Duration::from_secs(60);
 pub(super) const TOKEN_PREFIX: &str = "timem-feishu-";
 
 /// Key of one managed gateway: the Agent and the local profile it serves.
@@ -46,6 +40,12 @@ impl Key {
     }
 }
 
+/// One managed connection. Its child is the authority: while the child
+/// runs, the binding's bearer admits requests; once the child exits the Host
+/// tick takes the child away and records why, and the entry stays in the
+/// table only so the Agent's own state (which bindings it has, which one
+/// exited) stays visible. A connection is never restarted in the background:
+/// the user approves a new one from the settings panel.
 struct Binding {
     token: String,
     app_id: String,
@@ -53,10 +53,6 @@ struct Binding {
     result_scope: String,
     profile: String,
     gateway: Option<feishu_process::Gateway>,
-    started_at: Instant,
-    restart_attempts: usize,
-    retry_at: Option<Instant>,
-    failure: Option<&'static str>,
 }
 
 impl Binding {
@@ -67,30 +63,11 @@ impl Binding {
             .is_some_and(feishu_process::Gateway::is_running)
     }
 
-    /// Whether this binding currently holds its App ID: a running child, or a
-    /// child that exited and is being restarted. A binding that only records
-    /// why it could not start holds nothing, so the same App ID may be bound
-    /// elsewhere (or re-saved here).
-    fn claims_app_id(&self) -> bool {
-        self.listening() || self.retry_at.is_some()
-    }
-
     /// Whether this binding owns a child. The Host tick reaps exited children,
     /// so a `true` here may lag an exit by at most one tick; admission and
     /// authorization use `running()` instead.
     fn listening(&self) -> bool {
         self.gateway.is_some()
-    }
-
-    /// Plan the next restart attempt. Returns `false` when the budget is
-    /// spent: the caller then moves the binding out of the hot table into the
-    /// bounded failure record.
-    fn schedule_retry(&mut self, now: Instant, reason: &'static str) -> bool {
-        self.retry_at = RESTART_DELAYS
-            .get(self.restart_attempts)
-            .map(|delay| now + *delay);
-        self.failure = Some(reason);
-        self.retry_at.is_some()
     }
 }
 
@@ -109,50 +86,99 @@ struct FailureRecord {
 /// specific reason.
 const MAX_RECORDED_FAILURES: usize = 4096;
 
+/// Everything the connection table knows, under one lock. One lock, so
+/// every path takes the same one and no two paths can wait on each other;
+/// the lock is never held across an await. Lock order with the rest of the
+/// Host: MEM → sessions → this.
 #[derive(Default)]
-pub(super) struct Runtime {
+struct RuntimeState {
     /// Live bindings only: a child or a scheduled retry. Authorization, the
     /// tick and admission read this table and nothing else.
-    bindings: Mutex<HashMap<Key, Binding>>,
+    bindings: HashMap<Key, Binding>,
     /// Saved bindings without a listener and without retry budget.
-    failures: Mutex<HashMap<Key, FailureRecord>>,
-    recovery: Mutex<Option<Recovery>>,
+    failures: HashMap<Key, FailureRecord>,
+    recovery: Option<Recovery>,
+    /// Agents whose deletion has begun. A connection attempt that lands
+    /// after this point is refused and its child is killed; the set is
+    /// cleared with the session table (MEM switch) and bounded by the
+    /// number of Agents, since an entry is only added for an Agent that
+    /// exists and is removed by `forget_deleting` when its row is gone.
+    deleting: std::collections::HashSet<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Runtime {
+    state: Mutex<RuntimeState>,
+    /// Serializes settings updates across their awaits; busy means refused.
     update: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes CLI discovery across its awaits; busy means refused.
     discovery: tokio::sync::Mutex<()>,
+    /// Test-only pause points inside a start, so a test can interleave a
+    /// delete or an error between two awaits. Empty in production.
+    #[cfg(test)]
+    test_hooks: Mutex<TestHooks>,
+}
+
+/// What a test may hold a start at: the hook is taken once and blocks until
+/// the test's sender releases it.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TestHooks {
+    pub(super) before_spawn: Option<tokio::sync::mpsc::Receiver<()>>,
 }
 
 impl Runtime {
+    /// The table under its one lock. A poisoned lock reads as "no table":
+    /// every caller then refuses or finds nothing, never grants.
+    fn locked(&self) -> Option<std::sync::MutexGuard<'_, RuntimeState>> {
+        self.state.lock().ok()
+    }
+
     pub(super) fn clear(&self) {
-        if let Ok(mut recovery) = self.recovery.lock() {
-            *recovery = None;
-        }
-        if let Ok(mut bindings) = self.bindings.lock() {
-            bindings.clear();
-        }
-        if let Ok(mut failures) = self.failures.lock() {
-            failures.clear();
+        if let Some(mut state) = self.locked() {
+            *state = RuntimeState::default();
         }
     }
 
+    /// Close the gate of one Agent before its first irreversible deletion
+    /// step: no connection may land for it from here on. The bindings and
+    /// the claim rows go now; a child that is still being started is
+    /// refused at its landing and killed there.
     pub(super) fn remove(&self, id: &str) {
-        if let Ok(mut recovery) = self.recovery.lock() {
-            if let Some(plan) = recovery.as_mut() {
-                plan.pending.retain(|key, _| key.session != id);
-            }
+        let Some(mut state) = self.locked() else {
+            return;
+        };
+        state.deleting.insert(id.to_owned());
+        if let Some(plan) = state.recovery.as_mut() {
+            plan.pending.retain(|key, _| key.session != id);
         }
-        if let Ok(mut bindings) = self.bindings.lock() {
-            bindings.retain(|key, _| key.session != id);
-        }
-        if let Ok(mut failures) = self.failures.lock() {
-            failures.retain(|key, _| key.session != id);
-        }
+        state.bindings.retain(|key, _| key.session != id);
+        state.failures.retain(|key, _| key.session != id);
     }
 
     /// Record why `key` has no listener. Never grants anything; bounded.
-    fn record_failure(&self, key: Key, record: FailureRecord) {
-        let Ok(mut failures) = self.failures.lock() else {
-            return;
-        };
+    /// The Agent's row is gone: drop its gate mark. A later Agent created
+    /// with the same id is a different instance and starts open.
+    /// Whether the deletion of an Agent has begun. A poisoned set reads as
+    /// "deleting": the gate fails closed. (Production paths read the gate
+    /// under the table they already hold; this is the server-level test API.)
+    #[cfg(test)]
+    pub(in crate::server) fn is_deleting(&self, id: &str) -> bool {
+        self.locked()
+            .map(|state| state.deleting.contains(id))
+            .unwrap_or(true)
+    }
+
+    pub(super) fn forget_deleting(&self, id: &str) {
+        if let Some(mut state) = self.locked() {
+            state.deleting.remove(id);
+        }
+    }
+
+    /// Record under a table the caller already holds (the tick and the
+    /// failure write-back both hold it through their check and write).
+    fn record_failure_in(state: &mut RuntimeState, key: Key, record: FailureRecord) {
+        let failures = &mut state.failures;
         if !failures.contains_key(&key) && failures.len() >= MAX_RECORDED_FAILURES {
             // Keep the map bounded: the oldest record makes room.
             if let Some(oldest) = failures
@@ -166,69 +192,27 @@ impl Runtime {
         failures.insert(key, record);
     }
 
-    fn forget_failure(&self, key: &Key) {
-        if let Ok(mut failures) = self.failures.lock() {
-            failures.remove(key);
-        }
-    }
-
-    fn failure_reason(&self, key: &Key, epoch: u64) -> Option<&'static str> {
-        self.failures
-            .lock()
-            .ok()
-            .and_then(|map| map.get(key).filter(|r| r.epoch == epoch).map(|r| r.reason))
-    }
-
-    /// Whether this binding is live (child or retry) or has a recorded
-    /// failure, i.e. the recovery list must not offer it again.
-    fn known(&self, key: &Key) -> bool {
-        let live = self
-            .bindings
-            .lock()
-            .ok()
-            .is_some_and(|map| map.contains_key(key));
-        live || self
+    fn failure_reason(state: &RuntimeState, key: &Key, epoch: u64) -> Option<&'static str> {
+        state
             .failures
-            .lock()
-            .ok()
-            .is_some_and(|map| map.contains_key(key))
-    }
-
-    /// Move a binding whose retry budget is spent out of the hot table.
-    fn retire(&self, key: &Key, reason: &'static str) {
-        let Ok(mut bindings) = self.bindings.lock() else {
-            return;
-        };
-        let Some(mut binding) = bindings.remove(key) else {
-            return;
-        };
-        // A child that is still alive is not retired; it keeps its entry.
-        if binding.running() {
-            bindings.insert(key.clone(), binding);
-            return;
-        }
-        drop(bindings);
-        self.record_failure(
-            key.clone(),
-            FailureRecord {
-                epoch: binding.epoch,
-                reason,
-                recorded_at: Instant::now(),
-            },
-        );
+            .get(key)
+            .filter(|r| r.epoch == epoch)
+            .map(|r| r.reason)
     }
 
     /// The gateway of one binding of an Agent, when it is running under this
     /// MEM epoch.
     pub(super) fn running_binding(&self, id: &str, profile: &str, epoch: u64) -> bool {
-        self.bindings.lock().ok().is_some_and(|mut map| {
-            map.get_mut(&Key::new(id, profile))
+        self.locked().is_some_and(|mut state| {
+            state
+                .bindings
+                .get_mut(&Key::new(id, profile))
                 .is_some_and(|b| b.epoch == epoch && b.running())
         })
     }
 
-    /// The failure code of one binding of an Agent under this epoch: a
-    /// pending retry from the hot table, else the recorded failure.
+    /// The failure code of one binding of an Agent under this epoch: an
+    /// entry whose child exited, else the recorded failure.
     pub(super) fn binding_failure(
         &self,
         id: &str,
@@ -236,14 +220,16 @@ impl Runtime {
         epoch: u64,
     ) -> Option<&'static str> {
         let key = Key::new(id, profile);
-        let live = self.bindings.lock().ok().and_then(|map| {
-            map.get(&key).filter(|b| b.epoch == epoch).and_then(|b| {
-                b.retry_at
-                    .is_some()
-                    .then_some("feishu_gateway_reconnecting")
-            })
-        });
-        live.or_else(|| self.failure_reason(&key, epoch))
+        // An entry under this epoch: its child decides (a live one shows no
+        // failure). No entry: the recorded failure of this epoch, if any.
+        self.locked().and_then(|mut state| {
+            state
+                .bindings
+                .get_mut(&key)
+                .filter(|b| b.epoch == epoch)
+                .and_then(|b| (!b.running()).then_some("feishu_gateway_exited"))
+                .or_else(|| Self::failure_reason(&state, &key, epoch))
+        })
     }
 
     // A gateway token names exactly one binding: the caller passes the Agent
@@ -255,8 +241,8 @@ impl Runtime {
         epoch: u64,
         f: impl FnOnce(&Binding) -> T,
     ) -> Option<T> {
-        let mut map = self.bindings.lock().ok()?;
-        let (_, binding) = map.iter_mut().find(|(key, binding)| {
+        let mut state = self.locked()?;
+        let (_, binding) = state.bindings.iter_mut().find(|(key, binding)| {
             key.session == id && binding.epoch == epoch && binding.token == token
         })?;
         binding.running().then(|| f(binding))
@@ -639,255 +625,71 @@ fn project_input(state: &AppState, session: &mut super::WebSession, listening: b
 
 // The existing Host tick polls only owned children. A single activation may
 // run asynchronously, serialized with user updates and never under a sync lock.
+/// The Host tick: take away the children that exited and record why. An
+/// exited connection is not restarted in the background; the user approves
+/// a new one from the settings panel, and until then the Agent's own state
+/// shows which binding exited. The Agent's `accepts_external_input` is
+/// recomputed from its other bindings and General API. The tick takes no
+/// global barrier: it changes only the binding table and the input
+/// projection, under the regular MEM → sessions → table order, which
+/// serializes it with admission and settings writes.
 pub(super) fn supervise_gateways(state: &AppState) {
     if state
         .external_access
-        .bindings
-        .lock()
-        .is_ok_and(|map| map.is_empty())
+        .locked()
+        .is_none_or(|table| table.bindings.is_empty())
     {
         return;
     }
+    let Ok(epoch) = state.mem_epoch.read() else {
+        return;
+    };
     let Ok(mut sessions) = state.sessions.lock() else {
         return;
     };
-    let Ok(mut bindings) = state.external_access.bindings.lock() else {
+    let Some(mut table) = state.external_access.locked() else {
         return;
     };
     let now = Instant::now();
     let mut changed: Vec<String> = Vec::new();
-    let mut retired: Vec<(Key, &'static str)> = Vec::new();
-    for (key, binding) in bindings.iter_mut() {
+    let mut dead: Vec<feishu_process::Gateway> = Vec::new();
+    let mut exited: Vec<(Key, FailureRecord)> = Vec::new();
+    for (key, binding) in table.bindings.iter_mut() {
         if binding.gateway.is_some() && !binding.running() {
-            binding.gateway.take();
-            if now.duration_since(binding.started_at) >= STABLE_UPTIME {
-                binding.restart_attempts = 0;
-            }
-            if !binding.schedule_retry(now, "feishu_gateway_exited") {
-                retired.push((key.clone(), "feishu_gateway_exited"));
-            }
+            // Take the dead child out under the lock; it is dropped (which
+            // only signals its process group) outside every lock.
+            dead.extend(binding.gateway.take());
+            exited.push((
+                key.clone(),
+                FailureRecord {
+                    epoch: binding.epoch,
+                    reason: "feishu_gateway_exited",
+                    recorded_at: now,
+                },
+            ));
             changed.push(key.session.clone());
         }
     }
-    for (key, reason) in retired {
-        state.external_access.retire(&key, reason);
+    for (key, record) in exited {
+        Runtime::record_failure_in(&mut table, key, record);
     }
     // Recompute per Agent from what is still listening: another binding of the
     // same Agent, or its General API, keeps it accepting external input.
-    let epoch = match state.mem_epoch.read() {
-        Ok(epoch) => *epoch,
-        Err(_) => return,
-    };
+    let epoch = *epoch;
     for id in changed {
         if let Some(session) = sessions.get_mut(&id) {
             // Only this Agent's own children under the live epoch count.
-            let listening = bindings
+            let listening = table
+                .bindings
                 .iter()
                 .any(|(key, b)| key.session == id && b.epoch == epoch && b.listening());
             project_input(state, session, listening);
         }
     }
-    let Some((key, binding)) = bindings
-        .iter_mut()
-        .filter(|(_, binding)| binding.retry_at.is_some_and(|at| at <= now))
-        .min_by_key(|(_, binding)| binding.retry_at)
-        .map(|(key, binding)| (key.clone(), binding))
-    else {
-        return;
-    };
-    let Ok(update) = Arc::clone(&state.external_access.update).try_lock_owned() else {
-        return;
-    };
-    let (epoch, profile, app_id, token, scope) = (
-        binding.epoch,
-        binding.profile.clone(),
-        binding.app_id.clone(),
-        binding.token.clone(),
-        binding.result_scope.clone(),
-    );
-    binding.restart_attempts += 1;
-    let port = state.listen_port.load(std::sync::atomic::Ordering::SeqCst);
-    let state = state.clone();
-    tokio::spawn(async move {
-        let _update = update;
-        let result =
-            restart_gateway(&state, &key, port, epoch, &profile, &app_id, &token, &scope).await;
-        // A started child that cannot be adopted is dropped (which kills its
-        // process group), never left running under a stale binding.
-        match result {
-            Ok((key, gateway)) => {
-                let _ = adopt_restarted_gateway(&state, &key, epoch, &token, gateway);
-            }
-            Err(reason) => record_restart_failure(&state, &key, epoch, &token, reason),
-        }
-    });
+    drop(table);
+    drop(sessions);
+    drop(dead);
 }
-
-/// Put a freshly started gateway back under its binding. When the binding no
-/// longer exists under this epoch with this token the gateway is dropped on
-/// return, which kills its process group. Returns whether it was adopted.
-fn adopt_restarted_gateway(
-    state: &AppState,
-    key: &Key,
-    epoch: u64,
-    token: &str,
-    gateway: feishu_process::Gateway,
-) -> bool {
-    let Ok(live_epoch) = state.mem_epoch.read() else {
-        return false;
-    };
-    if *live_epoch != epoch {
-        return false;
-    }
-    let Ok(mut sessions) = state.sessions.lock() else {
-        return false;
-    };
-    let Some(session) = sessions.get_mut(&key.session) else {
-        return false;
-    };
-    let Ok(mut bindings) = state.external_access.bindings.lock() else {
-        return false;
-    };
-    let Some(binding) = bindings
-        .get_mut(key)
-        .filter(|binding| binding.epoch == epoch && binding.token == token)
-    else {
-        return false;
-    };
-    binding.gateway = Some(gateway);
-    binding.started_at = Instant::now();
-    binding.retry_at = None;
-    binding.failure = None;
-    project_input(state, session, true);
-    true
-}
-
-fn record_restart_failure(
-    state: &AppState,
-    key: &Key,
-    epoch: u64,
-    token: &str,
-    reason: &'static str,
-) {
-    let Ok(mut bindings) = state.external_access.bindings.lock() else {
-        return;
-    };
-    let Some(binding) = bindings
-        .get_mut(key)
-        .filter(|binding| binding.epoch == epoch && binding.token == token)
-    else {
-        return;
-    };
-    let now = Instant::now();
-    if !binding.schedule_retry(now, reason) {
-        drop(bindings);
-        state.external_access.retire(key, reason);
-        // The Agent may still have another listener or its General API;
-        // recompute from its own bindings under the live epoch.
-        let Ok(epoch) = state.mem_epoch.read() else {
-            return;
-        };
-        let listening = state
-            .external_access
-            .bindings
-            .lock()
-            .ok()
-            .is_some_and(|map| {
-                map.iter()
-                    .any(|(k, b)| k.session == key.session && b.epoch == *epoch && b.listening())
-            });
-        if let Ok(mut sessions) = state.sessions.lock() {
-            if let Some(session) = sessions.get_mut(&key.session) {
-                project_input(state, session, listening);
-            }
-        }
-    }
-}
-
-/// Resolve the profile again and start one gateway for `key`. Every binding
-/// invariant is re-checked after the await: the identity must still match the
-/// saved App ID and scope, the App ID must be free (or ours), the Host must
-/// still have capacity, the epoch must be live and the saved settings must
-/// still name this profile. A failure returns the reason; the caller owns any
-/// partially started child through the returned `Gateway`.
-#[allow(clippy::too_many_arguments)]
-async fn restart_gateway(
-    state: &AppState,
-    key: &Key,
-    port: u16,
-    epoch: u64,
-    profile: &str,
-    app_id: &str,
-    token: &str,
-    scope: &str,
-) -> Result<(Key, feishu_process::Gateway), &'static str> {
-    let identity = feishu_process::resolve(profile).await?;
-    if identity.app_id != app_id || result_scope(app_id, &identity.user_open_id) != scope {
-        return Err("feishu_profile_mismatch");
-    }
-    // Capacity and uniqueness are decided again now, not when the retry was
-    // scheduled: other Agents may have started in the meantime.
-    {
-        let bindings = state
-            .external_access
-            .bindings
-            .lock()
-            .map_err(|_| "external_access_unavailable")?;
-        if let Some(reason) = admission_failure(&bindings, key, app_id) {
-            return Err(reason);
-        }
-    }
-    let gateway = feishu_process::start(&identity, port, &key.session, token).await?;
-    // Same lock order as every other binding update: sessions, then bindings.
-    let live_epoch = state
-        .mem_epoch
-        .read()
-        .map_err(|_| "external_access_unavailable")?;
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "external_access_unavailable")?;
-    let bindings = state
-        .external_access
-        .bindings
-        .lock()
-        .map_err(|_| "external_access_unavailable")?;
-    let failure = if *live_epoch != epoch {
-        Some("external_access_conflict")
-    } else {
-        sessions
-            .get(&key.session)
-            .filter(|session| {
-                session
-                    .external_access
-                    .feishu_binding(&key.profile)
-                    .and_then(|b| b.app_id)
-                    .as_deref()
-                    == Some(app_id)
-            })
-            .map_or(Some("external_access_conflict"), |_| {
-                admission_failure(&bindings, key, app_id)
-            })
-    };
-    match failure {
-        Some(reason) => {
-            drop(gateway);
-            Err(reason)
-        }
-        None => Ok((key.clone(), gateway)),
-    }
-}
-
-pub(super) fn guidance(
-    settings: &ExternalAccessSettings,
-    inherited_enabled: bool,
-) -> agent_core::ExternalReplyGuidance {
-    agent_core::ExternalReplyGuidance {
-        external: general_enabled(settings, inherited_enabled),
-        feishu: settings.feishu_binding_count() > 0,
-    }
-}
-
 /// Compare the saved bindings with what the client saw. Returns the saved
 /// App ID of the first binding when the client's picture matches, so the
 /// caller can pass it to `activate`.
@@ -1034,11 +836,7 @@ fn persist(
     let mut sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
     let session = sessions.get_mut(id).ok_or(NOT_FOUND)?;
     saved_matches(session, previous)?;
-    let mut bindings = state
-        .external_access
-        .bindings
-        .lock()
-        .map_err(|_| UNAVAILABLE)?;
+    let mut table = state.external_access.locked().ok_or(UNAVAILABLE)?;
     let saved_before = session.external_access.clone();
     if &session.external_access != next {
         let mut stored = stored_session_from_web_session_with_store(&store, session);
@@ -1083,13 +881,14 @@ fn persist(
         .into_iter()
         .filter_map(|profile| {
             let key = Key::new(id, &profile);
-            state.external_access.forget_failure(&key);
-            bindings.remove(&key)
+            table.failures.remove(&key);
+            table.bindings.remove(&key)
         })
         .collect();
     // Only this Agent's own children count; another Agent's listener never
     // makes this one accept external input.
-    let listening = bindings
+    let listening = table
+        .bindings
         .iter()
         .any(|(key, b)| key.session == id && b.epoch == epoch && b.listening());
     project_input(state, session, listening);
@@ -1125,17 +924,18 @@ fn gateway_capacity_exhausted(running: usize) -> bool {
 }
 
 /// Why `binding` (under `other`) blocks a new gateway for `key` with the same
-/// App ID: `None` when it does not. The same key replaces itself; a binding
-/// that only records a start failure holds nothing; a binding with the same
-/// App ID under another profile of the same Agent is a duplicate identity, and
-/// under another Agent the App ID is in use.
+/// App ID: `None` when it does not. The same key replaces itself; an entry
+/// whose child exited (or that only records a start failure) holds nothing,
+/// so the same App ID may be bound elsewhere or re-saved here; a binding with
+/// the same App ID under another profile of the same Agent is a duplicate
+/// identity, and under another Agent the App ID is in use.
 fn identity_conflict(
     other: &Key,
     binding: &Binding,
     key: &Key,
     app_id: &str,
 ) -> Option<&'static str> {
-    if other == key || !binding.claims_app_id() || binding.app_id != app_id {
+    if other == key || !binding.listening() || binding.app_id != app_id {
         return None;
     }
     Some(if other.session == key.session {
@@ -1169,6 +969,17 @@ fn admission_failure(
 /// saved settings still naming this profile with this App ID, Host capacity
 /// and App ID uniqueness. A child that fails adoption is dropped, which
 /// kills its process group.
+/// Start one connection the user approved. `approved_owner` is the owner
+/// scope the user saw in the claim (none when the profile could not be
+/// resolved then); the identity resolved now must match it, so a sign-in
+/// change between the list and the confirm is refused, never adopted.
+///
+/// Every fact that can change while this awaits (MEM epoch, the Agent's row,
+/// its deletion gate, the saved binding, admission) is read again under the
+/// same locks right before the child is spawned and right before it is
+/// adopted, so a start that was overtaken by a delete, a MEM switch or a
+/// re-save lands nothing.
+#[allow(clippy::too_many_arguments)]
 async fn activate(
     state: &AppState,
     id: &str,
@@ -1176,45 +987,128 @@ async fn activate(
     epoch: u64,
     profile: &str,
     app_id: &str,
+    approved_owner: Option<&str>,
 ) -> Result<(), &'static str> {
     let key = Key::new(id, profile);
+    // Lock order everywhere: MEM → sessions → table. One table lock, so
+    // no path waits on another.
     {
-        let mut bindings = state
-            .external_access
-            .bindings
+        let live_epoch = state
+            .mem_epoch
+            .read()
+            .map_err(|_| "external_access_unavailable")?;
+        if *live_epoch != epoch {
+            return Err("external_access_conflict");
+        }
+        let sessions = state
+            .sessions
             .lock()
             .map_err(|_| "external_access_unavailable")?;
-        if bindings
+        let Some(session) = sessions.get(id) else {
+            return Err("external_access_conflict");
+        };
+        let mut table = state
+            .external_access
+            .locked()
+            .ok_or("external_access_unavailable")?;
+        if table.deleting.contains(id) || !saved_binding_matches(session, profile, app_id) {
+            return Err("external_access_conflict");
+        }
+        if table
+            .bindings
             .get(&key)
             .is_some_and(|b| b.epoch == epoch && b.listening())
         {
             return Ok(());
         }
         // A stale binding under this key (old epoch, stopped child) is replaced.
-        bindings.remove(&key);
-        if let Some(reason) = admission_failure(&bindings, &key, app_id) {
+        table.bindings.remove(&key);
+        if let Some(reason) = admission_failure(&table.bindings, &key, app_id) {
             return Err(reason);
         }
     }
     let identity = feishu_process::resolve(profile).await?;
-    if identity.app_id != app_id {
+    let scope = result_scope(&identity.app_id, &identity.user_open_id);
+    if identity.app_id != app_id || approved_owner.is_some_and(|owner| owner != scope) {
         return Err("feishu_profile_mismatch");
     }
-    let scope = result_scope(app_id, &identity.user_open_id);
+    // Tests may hold a start here to interleave a delete or an error.
+    #[cfg(test)]
+    if let Some(mut release) = state
+        .external_access
+        .test_hooks
+        .lock()
+        .ok()
+        .and_then(|mut hooks| hooks.before_spawn.take())
     {
-        let bindings = state
-            .external_access
-            .bindings
-            .lock()
-            .map_err(|_| "external_access_unavailable")?;
-        if let Some(reason) = admission_failure(&bindings, &key, app_id) {
-            return Err(reason);
-        }
+        release.recv().await;
     }
     let token = token(TOKEN_PREFIX)?;
-    let gateway = feishu_process::start(&identity, port, id, &token).await?;
-    // Post-start verification under the same locks as adoption so nothing
-    // between the check and the insert can change the answer.
+    // The child is spawned under the locks, after `start`'s own awaits and
+    // with the command already built: the delete gate is held from the
+    // last check through the process creation, so a delete that closed the
+    // gate before it spawns nothing, and one that closes it after finds the
+    // row and removes it. Locks: MEM → sessions → table, held for the
+    // check and the synchronous spawn only (no await).
+    let spawn_guarded = |command: &mut tokio::process::Command| {
+        let live_epoch = state
+            .mem_epoch
+            .read()
+            .map_err(|_| "external_access_unavailable")?;
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "external_access_unavailable")?;
+        let table = state
+            .external_access
+            .locked()
+            .ok_or("external_access_unavailable")?;
+        if *live_epoch != epoch || table.deleting.contains(id) {
+            return Err("external_access_conflict");
+        }
+        let Some(session) = sessions.get(id) else {
+            return Err("external_access_conflict");
+        };
+        if !saved_binding_matches(session, profile, app_id) {
+            return Err("external_access_conflict");
+        }
+        if let Some(reason) = admission_failure(&table.bindings, &key, app_id) {
+            return Err(reason);
+        }
+        command.spawn().map_err(|_| "feishu_gateway_unavailable")
+    };
+    let gateway = feishu_process::start(&identity, port, id, &token, spawn_guarded).await?;
+    adopt(
+        state,
+        &key,
+        id,
+        epoch,
+        profile,
+        app_id,
+        &identity.app_id,
+        scope,
+        token,
+        gateway,
+    )
+}
+
+/// Adopt a started child: the gate is held from the read through the insert
+/// and the projection, so a delete that closes the gate either lands before
+/// this (and the child is killed here) or after it (and removes the row).
+/// The child is dropped outside every lock, which kills its process group.
+#[allow(clippy::too_many_arguments)]
+fn adopt(
+    state: &AppState,
+    key: &Key,
+    id: &str,
+    epoch: u64,
+    profile: &str,
+    app_id: &str,
+    identity_app_id: &str,
+    scope: String,
+    token: String,
+    gateway: feishu_process::Gateway,
+) -> Result<(), &'static str> {
     let live_epoch = state
         .mem_epoch
         .read()
@@ -1223,48 +1117,54 @@ async fn activate(
         .sessions
         .lock()
         .map_err(|_| "external_access_unavailable")?;
-    let mut bindings = state
+    let mut table = state
         .external_access
-        .bindings
-        .lock()
-        .map_err(|_| "external_access_unavailable")?;
-    let session = sessions.get_mut(id).ok_or("external_access_conflict")?;
-    // A stale epoch or a changed saved binding both mean the binding the
-    // child was started for no longer exists; neither may adopt it.
-    let still_saved = *live_epoch == epoch
-        && session
-            .external_access
-            .feishu_binding(profile)
-            .and_then(|b| b.app_id)
-            .as_deref()
-            == Some(app_id);
-    let failure = if still_saved {
-        admission_failure(&bindings, &key, app_id)
-    } else {
+        .locked()
+        .ok_or("external_access_unavailable")?;
+    let refused = if *live_epoch != epoch
+        || table.deleting.contains(id)
+        || !sessions
+            .get(id)
+            .is_some_and(|session| saved_binding_matches(session, profile, app_id))
+    {
         Some("external_access_conflict")
+    } else {
+        admission_failure(&table.bindings, key, app_id)
     };
-    if let Some(reason) = failure {
+    let Some(session) = sessions.get_mut(id) else {
+        drop((table, sessions, live_epoch));
+        drop(gateway);
+        return Err("external_access_conflict");
+    };
+    if let Some(reason) = refused {
+        drop((table, sessions, live_epoch));
         drop(gateway);
         return Err(reason);
     }
-    bindings.insert(
+    table.bindings.insert(
         key.clone(),
         Binding {
             token,
-            app_id: identity.app_id,
+            app_id: identity_app_id.to_owned(),
             epoch,
             result_scope: scope,
             profile: profile.to_owned(),
             gateway: Some(gateway),
-            started_at: Instant::now(),
-            restart_attempts: 0,
-            retry_at: None,
-            failure: None,
         },
     );
-    state.external_access.forget_failure(&key);
+    table.failures.remove(key);
     project_input(state, session, true);
     Ok(())
+}
+
+/// Whether the Agent still saves `profile` with exactly this App ID.
+fn saved_binding_matches(session: &super::WebSession, profile: &str, app_id: &str) -> bool {
+    session
+        .external_access
+        .feishu_binding(profile)
+        .and_then(|b| b.app_id)
+        .as_deref()
+        == Some(app_id)
 }
 
 /// Validate every requested profile name and resolve each to the local
@@ -1348,7 +1248,7 @@ async fn resolve_requested(
 }
 
 pub(super) async fn put(
-    State((state, port)): State<(AppState, u16)>,
+    State((state, _)): State<(AppState, u16)>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<String>,
     Query(auth): Query<AuthQuery>,
@@ -1414,17 +1314,11 @@ pub(super) async fn put(
             gateway.stop().await;
         }
     }
-    // Start every binding that is not running yet (new ones, and ones the
-    // user re-saved to reconnect). A binding that cannot start records its
-    // own failure code in the binding table; it never starts a child.
-    for binding in next.feishu_bindings() {
-        let Some(app_id) = binding.app_id else {
-            continue;
-        };
-        if let Err(reason) = activate(&state, &id, port, epoch, &binding.profile, &app_id).await {
-            record_activation_failure(&state, &id, epoch, &binding.profile, reason);
-        }
-    }
+    // Saving settings never starts a connection. A binding the user just
+    // added, and one whose child exited, both show as "saved, not running"
+    // in the panel; the user connects it from there with an explicit action
+    // that names the verified identity (see `recover`). A child that is
+    // running keeps running across a save that leaves its binding unchanged.
     let profiles = match feishu_process::profiles().await {
         Ok(profiles) => (profiles, None),
         Err(failure) => (Vec::new(), Some(failure)),
@@ -1442,51 +1336,82 @@ fn record_activation_failure(
     profile: &str,
     reason: &'static str,
 ) {
-    state.external_access.record_failure(
-        Key::new(id, profile),
-        FailureRecord {
-            epoch,
-            reason,
-            recorded_at: Instant::now(),
-        },
-    );
+    // The lock order every path shares (MEM → sessions → table), held from
+    // the check through the write, so a delete that began before this write
+    // leaves no entry behind, one that begins after it clears it, and a
+    // concurrent claim never waits on this while this waits on the claim.
+    let Ok(live_epoch) = state.mem_epoch.read() else {
+        return;
+    };
+    let Ok(sessions) = state.sessions.lock() else {
+        return;
+    };
+    let Some(mut table) = state.external_access.locked() else {
+        return;
+    };
+    let still_saved = sessions.get(id).is_some_and(|session| {
+        *live_epoch == epoch
+            && !table.deleting.contains(id)
+            && session.external_access.feishu_binding(profile).is_some()
+    });
+    if still_saved {
+        Runtime::record_failure_in(
+            &mut table,
+            Key::new(id, profile),
+            FailureRecord {
+                epoch,
+                reason,
+                recorded_at: Instant::now(),
+            },
+        );
+    }
 }
 
 // The initial restored MEM only. Refreshes, other tabs and later MEM switches
 // must not produce another prompt or authorize a different saved binding.
+pub(super) fn guidance(
+    settings: &ExternalAccessSettings,
+    inherited_enabled: bool,
+) -> agent_core::ExternalReplyGuidance {
+    agent_core::ExternalReplyGuidance {
+        external: general_enabled(settings, inherited_enabled),
+        feishu: settings.feishu_binding_count() > 0,
+    }
+}
+
+/// One claim of the connection list: the rows the user may approve and the
+/// verified identity each row was shown with. A row is offered while it is
+/// saved with an App ID and has no running child. The claim is rebuilt on
+/// every request from the saved settings (cold start and runtime share one
+/// path); a ticket names one claim, and each row is started on its own.
+/// Rows one claim may offer. A saved binding beyond it refuses the claim as
+/// a whole: a partial list would hide bindings the user cannot see.
+const RECOVERY_ROWS: usize = 4096;
+
 struct Recovery {
-    overflow: bool,
-    pending: HashMap<Key, (String, Option<String>)>,
+    /// session/profile → (app_id, owner label, owner scope) as resolved when
+    /// the user saw the list. Start refuses a row whose identity changed.
+    pending: HashMap<Key, (Option<String>, Option<String>, Option<String>)>,
     ticket: Option<String>,
 }
 
+/// Offer every saved binding that has no running child to the first
+/// authorized Web client. Bounded like the claim: at most 4096 rows.
 pub(super) fn prepare_recovery(state: &AppState) {
     let Ok(sessions) = state.sessions.lock() else {
         return;
     };
-    let mut overflow = false;
     let mut pending = HashMap::new();
     for (id, session) in sessions.iter() {
         for binding in session.external_access.feishu_bindings() {
-            if binding.app_id.is_none() {
+            if binding.app_id.is_none() || pending.len() >= RECOVERY_ROWS {
                 continue;
             }
-            if pending.len() >= 4096 {
-                overflow = true;
-                break;
-            }
-            pending.insert(
-                Key::new(id, &binding.profile),
-                (binding.profile, binding.app_id),
-            );
-        }
-        if overflow {
-            break;
+            pending.insert(Key::new(id, &binding.profile), (binding.app_id, None, None));
         }
     }
-    if let Ok(mut recovery) = state.external_access.recovery.lock() {
-        *recovery = Some(Recovery {
-            overflow,
+    if let Some(mut table) = state.external_access.locked() {
+        table.recovery = Some(Recovery {
             pending,
             ticket: None,
         });
@@ -1505,107 +1430,272 @@ pub(super) enum RecoveryRequest {
     },
 }
 
-fn claim_recovery(state: &AppState) -> Result<serde_json::Value, Failure> {
+/// The rows a claim offers right now: saved with an App ID and without a
+/// running child, and whether one more such row exists past the cap (the
+/// claim is then refused as a whole instead of presenting a partial list).
+/// Read under MEM → sessions → table, released before any network call.
+fn connectable_rows(state: &AppState) -> Result<(u64, Vec<RecoveryRow>, bool), Failure> {
     let epoch = state.mem_epoch.read().map_err(|_| UNAVAILABLE)?;
     let sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
-    let mut recovery = state
-        .external_access
-        .recovery
-        .lock()
-        .map_err(|_| UNAVAILABLE)?;
-    let Some(plan) = recovery.as_mut().filter(|p| p.ticket.is_none()) else {
-        return Ok(json!({"items":[]}));
-    };
-    if plan.overflow {
-        *recovery = None;
-        return Ok(json!({"items":[], "overflow":true}));
-    }
-    // `known()` reads the binding and failure tables under their own locks;
-    // this function must not hold either across the retain below.
-    let mut items = Vec::new();
-    let ticket = token("recovery-").map_err(|_| UNAVAILABLE)?;
-    // Every Agent that has a Feishu row; General-only rows skip these.
-    let mut agents_with_feishu: HashSet<String> = HashSet::new();
-    plan.pending.retain(|key, (profile, app_id)| {
-        let Some(session) = sessions.get(&key.session).filter(|s| {
-            s.external_access
-                .feishu_binding(profile)
-                .as_ref()
-                .and_then(|b| b.app_id.as_ref())
-                == app_id.as_ref()
-        }) else {
-            return false;
-        };
-        // A binding that is running, retrying or has reported a start failure
-        // is not offered again; one the Host knows nothing about is.
-        if state.external_access.known(key) {
-            return false;
-        }
-        // The row carries this Agent's General API state truthfully, so an
-        // Agent with both a bot and the API shows both flags on its bot row.
-        items.push(json!({
-            "session_id": key.session, "display_name": session.display_name,
-            "profile": profile, "feishu": true,
-            "general": general_enabled(&session.external_access, state.agent_api.enabled()),
-        }));
-        agents_with_feishu.insert(key.session.clone());
-        true
-    });
-    // Agents whose General API is already on and that have no Feishu row need
-    // no action; they are listed read-only so the user sees why the dialog
-    // appeared. Bounded like the plan: the response never grows past the
-    // recovery cap however many Agents exist.
+    let table = state.external_access.locked().ok_or(UNAVAILABLE)?;
+    let mut rows = Vec::new();
+    let mut overflow = false;
     for (id, session) in sessions.iter() {
-        if items.len() >= 4096 {
-            break;
+        // An Agent whose deletion began is offered nothing, not even a
+        // read-only row: its row is going away and must not be voted on.
+        if table.deleting.contains(id) {
+            continue;
         }
-        if !agents_with_feishu.contains(id)
-            && general_enabled(&session.external_access, state.agent_api.enabled())
-        {
-            items.push(json!({
-                "session_id": id, "display_name": session.display_name,
-                "profile": null, "feishu": false, "general": true,
-            }));
+        for binding in session.external_access.feishu_bindings() {
+            let Some(app_id) = binding.app_id else {
+                continue;
+            };
+            let key = Key::new(id, &binding.profile);
+            // A running child needs no approval; an entry whose child exited
+            // (or that never started) is offered.
+            if table
+                .bindings
+                .get(&key)
+                .is_some_and(|b| b.epoch == *epoch && b.listening())
+            {
+                continue;
+            }
+            if rows.len() >= RECOVERY_ROWS {
+                overflow = true;
+                continue;
+            }
+            rows.push(RecoveryRow {
+                key,
+                profile: binding.profile,
+                app_id,
+                display_name: session.display_name.clone(),
+                general: general_enabled(&session.external_access, state.agent_api.enabled()),
+            });
         }
     }
-    drop(sessions);
+    Ok((*epoch, rows, overflow))
+}
+
+/// One startable row as read under the locks.
+struct RecoveryRow {
+    key: Key,
+    profile: String,
+    app_id: String,
+    display_name: String,
+    /// The Agent's own effective General API flag, as the dialog shows it.
+    general: bool,
+}
+
+/// Resolve every offered row outside every lock so the user sees the identity
+/// they are approving. A profile that cannot be resolved now is offered with
+/// the failure as its reason and cannot be started until it resolves.
+async fn resolve_rows(
+    state: &AppState,
+    rows: Vec<RecoveryRow>,
+) -> (
+    Vec<serde_json::Value>,
+    HashMap<Key, (Option<String>, Option<String>, Option<String>)>,
+    HashSet<String>,
+) {
+    // One listing decides which rows can resolve at all; a profile the CLI
+    // does not know is offered as unavailable without a probe of its own.
+    let listed = match feishu_process::profiles().await {
+        Ok(listed) => listed
+            .into_iter()
+            .map(|profile| (profile.name, profile.app_id))
+            .collect::<HashMap<_, _>>(),
+        Err(_) => HashMap::new(),
+    };
+    let mut items = Vec::new();
+    let mut pending = HashMap::new();
+    let mut agents_with_feishu = HashSet::new();
+    for RecoveryRow {
+        key,
+        profile,
+        app_id,
+        display_name,
+        general,
+    } in rows
+    {
+        let resolved = match listed.get(&profile) {
+            Some(_) => match feishu_process::resolve(&profile).await {
+                Ok(identity) => {
+                    let label = identity
+                        .user_name
+                        .clone()
+                        .unwrap_or_else(|| short_id(&identity.user_open_id));
+                    let scope = result_scope(&identity.app_id, &identity.user_open_id);
+                    Some((identity.app_id, label, scope))
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let item = match &resolved {
+            Some((verified, _, _)) if verified == &app_id => {
+                pending.insert(
+                    key.clone(),
+                    (
+                        Some(app_id.clone()),
+                        resolved.as_ref().map(|(_, l, _)| l.clone()),
+                        resolved.as_ref().map(|(_, _, s)| s.clone()),
+                    ),
+                );
+                serde_json::Map::from_iter([
+                    ("session_id".to_owned(), json!(key.session)),
+                    ("display_name".to_owned(), json!(display_name)),
+                    ("profile".to_owned(), json!(profile)),
+                    ("app_id".to_owned(), json!(app_id)),
+                    (
+                        "owner".to_owned(),
+                        json!(resolved.as_ref().map(|(_, l, _)| l)),
+                    ),
+                    ("feishu".to_owned(), json!(true)),
+                    ("general".to_owned(), json!(general)),
+                ])
+            }
+            _ => serde_json::Map::from_iter([
+                ("session_id".to_owned(), json!(key.session)),
+                ("display_name".to_owned(), json!(display_name)),
+                ("profile".to_owned(), json!(profile)),
+                ("app_id".to_owned(), json!(app_id)),
+                ("owner".to_owned(), json!(null)),
+                ("feishu".to_owned(), json!(true)),
+                ("general".to_owned(), json!(general)),
+                ("unavailable".to_owned(), json!(true)),
+            ]),
+        };
+        agents_with_feishu.insert(key.session.clone());
+        items.push(serde_json::Value::Object(item));
+    }
+    // Agents whose General API is on and that have no Feishu row need no
+    // action; they are listed read-only so the user sees why the list
+    // appeared. They never count against the row cap: the cap protects the
+    // user's choice among startable rows.
+    if let (Ok(sessions), Some(table)) = (state.sessions.lock(), state.external_access.locked()) {
+        for (id, session) in sessions.iter() {
+            if items.len() >= RECOVERY_ROWS + 4096 {
+                break;
+            }
+            if !table.deleting.contains(id)
+                && !agents_with_feishu.contains(id)
+                && general_enabled(&session.external_access, state.agent_api.enabled())
+            {
+                items.push(json!({
+                    "session_id": id, "display_name": session.display_name,
+                    "profile": null, "feishu": false, "general": true,
+                }));
+            }
+        }
+    }
+    (items, pending, agents_with_feishu)
+}
+
+/// A stable short label of the verified user when the CLI reports no name.
+fn short_id(open_id: &str) -> String {
+    let tail: String = open_id
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}
+
+/// Claim the list. A previous claim with no ticket (or whose ticket is
+/// already used) is replaced; a claim with a live ticket is returned as is
+/// only when it was made in this MEM epoch, otherwise it is rebuilt.
+async fn claim_recovery(state: &AppState) -> Result<serde_json::Value, Failure> {
+    let (epoch, rows, overflow) = connectable_rows(state)?;
+    // One row too many refuses the whole list: resolving and presenting a
+    // part of it would hide bindings the user cannot see.
+    let (items, pending, _) = if overflow {
+        (Vec::new(), HashMap::new(), HashSet::new())
+    } else {
+        resolve_rows(state, rows).await
+    };
+    // The listing awaited; the world may have moved. Publish only rows whose
+    // Agent still exists, is not being deleted and still saves the binding
+    // under the same MEM epoch, so a delete that ran during the listing
+    // never re-enters the claim it just left.
+    let live_epoch = state.mem_epoch.read().map_err(|_| UNAVAILABLE)?;
+    let sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
+    let mut table = state.external_access.locked().ok_or(UNAVAILABLE)?;
+    // A MEM switch during the listing invalidates every row.
+    let keep = if *live_epoch != epoch { 0 } else { usize::MAX };
+    let still_current = |key: &Key, app_id: &Option<String>| {
+        !table.deleting.contains(&key.session)
+            && sessions.get(&key.session).is_some_and(|session| {
+                app_id.as_deref()
+                    == session
+                        .external_access
+                        .feishu_binding(&key.profile)
+                        .and_then(|b| b.app_id.clone())
+                        .as_deref()
+            })
+    };
+    let items: Vec<serde_json::Value> = items
+        .into_iter()
+        .filter(|item| {
+            let id = item["session_id"].as_str().unwrap_or_default();
+            !table.deleting.contains(id) && sessions.contains_key(id)
+        })
+        .take(keep)
+        .collect();
+    let pending: HashMap<Key, (Option<String>, Option<String>, Option<String>)> = pending
+        .into_iter()
+        .filter(|(key, (app_id, _, _))| *live_epoch == epoch && still_current(key, app_id))
+        .collect();
+    let ticket = token("recovery-").map_err(|_| UNAVAILABLE)?;
+    table.recovery = Some(Recovery {
+        pending,
+        ticket: Some(ticket.clone()),
+    });
+    drop((table, sessions, live_epoch));
+    let mut items = items;
     items.sort_by(|a, b| {
         a["display_name"]
             .as_str()
             .cmp(&b["display_name"].as_str())
             .then_with(|| a["profile"].as_str().cmp(&b["profile"].as_str()))
     });
-    plan.ticket = Some(ticket.clone());
-    Ok(json!({"items":items,"ticket":ticket,"mem_epoch":*epoch,"limit":MAX_GATEWAYS}))
+    Ok(
+        json!({"items":items,"ticket":ticket,"mem_epoch":epoch,"limit":MAX_GATEWAYS,"overflow":overflow}),
+    )
 }
 
+/// Take one row out of the claim. Revalidates the ticket, the MEM epoch, the
+/// saved binding (same profile, same App ID) and returns the identity the
+/// user approved (App ID and owner scope) for `activate` to re-check.
 fn take_recovery(
     state: &AppState,
     id: &str,
     profile: &str,
     epoch: u64,
     ticket: &str,
-) -> Result<(String, String), Failure> {
+) -> Result<(String, String, Option<String>), Failure> {
     let live = state.mem_epoch.read().map_err(|_| UNAVAILABLE)?;
     if *live != epoch {
         return Err(CONFLICT);
     }
     let sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
     let session = sessions.get(id).ok_or(NOT_FOUND)?;
-    let mut recovery = state
-        .external_access
-        .recovery
-        .lock()
-        .map_err(|_| UNAVAILABLE)?;
-    let plan = recovery.as_mut().ok_or(CONFLICT)?;
+    let mut table = state.external_access.locked().ok_or(UNAVAILABLE)?;
+    // The row may still be in the table while the deletion runs; the gate
+    // decides, and a poisoned gate reads as deleting.
+    if table.deleting.contains(id) {
+        return Err(CONFLICT);
+    }
+    let plan = table.recovery.as_mut().ok_or(CONFLICT)?;
     if plan.ticket.as_deref() != Some(ticket) {
         return Err(CONFLICT);
     }
     let key = Key::new(id, profile);
-    let Some((_, app_id)) = plan.pending.get(&key) else {
-        return Err(CONFLICT);
-    };
+    let (app_id, _, owner_scope) = plan.pending.get(&key).ok_or(CONFLICT)?;
     let app_id = app_id.clone().ok_or(CONFLICT)?;
+    let owner_scope = owner_scope.clone();
     if session
         .external_access
         .feishu_binding(profile)
@@ -1615,8 +1705,21 @@ fn take_recovery(
     {
         return Err(CONFLICT);
     }
-    plan.pending.remove(&key);
-    Ok((profile.to_owned(), app_id))
+    Ok((profile.to_owned(), app_id, owner_scope))
+}
+
+/// Consume one row after its start succeeded: the approval the user gave
+/// was for one connection, so a replayed Start for the same row under the
+/// same ticket must not start a second child. A failed start consumes
+/// nothing (the row can be retried from the same claim).
+fn consume_recovery(state: &AppState, id: &str, profile: &str, ticket: &str) {
+    if let Some(mut table) = state.external_access.locked() {
+        if let Some(plan) = table.recovery.as_mut() {
+            if plan.ticket.as_deref() == Some(ticket) {
+                plan.pending.remove(&Key::new(id, profile));
+            }
+        }
+    }
 }
 
 pub(super) async fn recover(
@@ -1643,27 +1746,152 @@ pub(super) async fn recover(
         profile,
     } = request
     else {
-        return match claim_recovery(&state) {
-            Ok(body) => ([(("cache-control"), "no-store")], Json(body)).into_response(),
+        return match claim_recovery(&state).await {
+            Ok(body) => ([("cache-control", "no-store")], Json(body)).into_response(),
             Err(e) => error(e),
         };
     };
     let Ok(_update) = state.external_access.update.try_lock() else {
         return error((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
     };
-    let (profile, app_id) = match take_recovery(&state, &session_id, &profile, mem_epoch, &ticket) {
-        Ok(pair) => pair,
-        Err(e) => return error(e),
-    };
-    match activate(&state, &session_id, port, mem_epoch, &profile, &app_id).await {
-        Ok(()) => Json(json!({"feishu_running":true})).into_response(),
+    let (profile, app_id, owner_scope) =
+        match take_recovery(&state, &session_id, &profile, mem_epoch, &ticket) {
+            Ok(triple) => triple,
+            Err(e) => return error(e),
+        };
+    match activate(
+        &state,
+        &session_id,
+        port,
+        mem_epoch,
+        &profile,
+        &app_id,
+        owner_scope.as_deref(),
+    )
+    .await
+    {
+        Ok(()) => {
+            consume_recovery(&state, &session_id, &profile, &ticket);
+            Json(json!({"feishu_running":true})).into_response()
+        }
         Err(reason) => {
-            record_activation_failure(&state, &session_id, mem_epoch, &profile, reason);
+            // A conflict means the Agent's row or its deletion made the start
+            // meaningless; recording it could re-create an entry after the
+            // deletion cleaned up. Every other reason is worth showing, and
+            // the recorder re-checks the gate when it writes.
+            if reason != "external_access_conflict" {
+                record_activation_failure(&state, &session_id, mem_epoch, &profile, reason);
+            }
             error((StatusCode::SERVICE_UNAVAILABLE, reason))
         }
     }
 }
 
+/// What the server-level deletion test needs from this module, and nothing
+/// more: the same functions the routes call, without HTTP extractors.
+#[cfg(test)]
+pub(super) mod test_api {
+    // The fixtures spawn real Unix children (a shell CLI, a `sleep`); the
+    // server-level test that uses them is Unix only too.
+    #[cfg(unix)]
+    pub(in crate::server) use super::tests::{live_gateway, FakeCli};
+    pub(in crate::server) use super::RecoveryRequest;
+    use super::*;
+
+    /// Insert a binding with a live child for `(id, profile)` under the
+    /// given App ID and epoch; returns its bearer token and child pid.
+    #[cfg(unix)]
+    pub(in crate::server) fn insert_live_binding(
+        state: &AppState,
+        id: &str,
+        profile: &str,
+        app_id: &str,
+        epoch: u64,
+        gateway: feishu_process::Gateway,
+    ) -> (String, u32) {
+        let pid = gateway.pid_for_test();
+        let token = format!("timem-feishu-{app_id}");
+        state.external_access.locked().unwrap().bindings.insert(
+            Key::new(id, profile),
+            Binding {
+                token: token.clone(),
+                app_id: app_id.to_owned(),
+                epoch,
+                result_scope: result_scope(app_id, "ou_usera"),
+                profile: profile.to_owned(),
+                gateway: Some(gateway),
+            },
+        );
+        (token, pid)
+    }
+
+    /// Whether the Agent's deletion gate is closed, and whether the binding
+    /// table is empty: the two facts the server-level deletion test observes.
+    pub(in crate::server) fn gate_closed(state: &AppState, id: &str) -> bool {
+        state.external_access.is_deleting(id)
+    }
+
+    pub(in crate::server) fn bindings_empty(state: &AppState) -> bool {
+        state
+            .external_access
+            .locked()
+            .is_none_or(|table| table.bindings.is_empty())
+    }
+
+    pub(in crate::server) async fn claim(state: &AppState) -> serde_json::Value {
+        claim_recovery(state).await.unwrap()
+    }
+
+    pub(in crate::server) fn take(
+        state: &AppState,
+        id: &str,
+        profile: &str,
+        epoch: u64,
+        ticket: &str,
+    ) -> Result<(), Failure> {
+        take_recovery(state, id, profile, epoch, ticket).map(|_| ())
+    }
+
+    /// Whether the paused start has reached its pause point.
+    pub(in crate::server) fn start_is_paused(state: &AppState) -> bool {
+        state
+            .external_access
+            .test_hooks
+            .lock()
+            .is_ok_and(|hooks| hooks.before_spawn.is_none())
+    }
+
+    /// Hold the next start right before its child is spawned; returns the
+    /// sender the test uses to release it.
+    pub(in crate::server) fn pause_before_spawn(state: &AppState) -> tokio::sync::mpsc::Sender<()> {
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        state
+            .external_access
+            .test_hooks
+            .lock()
+            .unwrap()
+            .before_spawn = Some(receive);
+        send
+    }
+
+    pub(in crate::server) async fn start(state: &AppState, request: RecoveryRequest) -> Response {
+        recover(
+            State((state.clone(), 0)),
+            ConnectInfo("127.0.0.1:40000".parse().unwrap()),
+            web_headers_for_test(),
+            Json(request),
+        )
+        .await
+    }
+
+    fn web_headers_for_test() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "127.0.0.1:1".parse().unwrap());
+        headers.insert("origin", "http://127.0.0.1:1".parse().unwrap());
+        headers
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/external_access_tests.rs"]
-mod tests;
+pub(super) mod tests;

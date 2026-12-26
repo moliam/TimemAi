@@ -284,6 +284,42 @@ impl Gateway {
         let _ = self.child.wait().await;
     }
 
+    /// Wrap a child the test spawned itself (see the test fixture).
+    #[cfg(test)]
+    pub(super) fn from_child_for_test(child: Child) -> Gateway {
+        Gateway { child }
+    }
+
+    /// The child's pid, for tests that must observe the process from outside.
+    #[cfg(test)]
+    pub(super) fn pid_for_test(&self) -> u32 {
+        self.child.id().expect("child has a pid")
+    }
+
+    /// Kill the child from outside (as a crash would), without reaping it:
+    /// the tick's own liveness check must be what notices the exit.
+    #[cfg(test)]
+    pub(super) fn kill_for_test(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id().and_then(|id| i32::try_from(id).ok()) {
+            // SAFETY: pid is the still-owned leader of the private group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// Block until the child is gone (busy-wait on the same liveness check
+    /// the tick uses, then reap it so the runtime's reaper finds it done).
+    #[cfg(test)]
+    pub(super) fn wait_reaped_for_test(&mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.is_running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.child.try_wait();
+    }
+
     fn terminate(&mut self) {
         // Private process group, still inside the original process cgroup.
         // Never signal an id once Tokio has reaped the leader.
@@ -304,11 +340,18 @@ impl Drop for Gateway {
     }
 }
 
+/// Start the managed gateway child. The command is built here, after this
+/// function's last await; `spawn_guarded` is what actually spawns it: the
+/// caller takes its locks, re-checks that the start is still allowed and
+/// calls `spawn()` on the command while still holding them, returning the
+/// child. So the process is created under the same gate a delete closes,
+/// with no await in between, and a start that was refused spawns nothing.
 pub(super) async fn start(
     identity: &Identity,
     port: u16,
     session: &str,
     bearer: &str,
+    spawn_guarded: impl FnOnce(&mut Command) -> Result<Child, &'static str>,
 ) -> Result<Gateway, &'static str> {
     if !cfg!(unix) {
         return Err("feishu_managed_platform_unavailable");
@@ -358,7 +401,7 @@ pub(super) async fn start(
     #[cfg(unix)]
     command.process_group(0);
     let mut gateway = Gateway {
-        child: command.spawn().map_err(|_| "feishu_gateway_unavailable")?,
+        child: spawn_guarded(&mut command)?,
     };
     let result = timeout(START_TIMEOUT, async {
         let mut input = gateway

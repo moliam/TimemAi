@@ -55,13 +55,12 @@ export function runningSplit(projection: ExternalAccessProjection): { saved: num
 
 // The panel may submit when the draft differs from the Host projection, or when
 // a saved binding is not running and the same settings re-activate it.
-export function canSubmit(draft: ExternalAccessSettings, projection: ExternalAccessProjection): { edited: boolean; reconnect: boolean } {
+/** Whether the draft differs from the saved settings. Saving never starts a
+ * connection (that is the explicit Connect action), so an unchanged draft has
+ * nothing to submit. */
+export function canSubmit(draft: ExternalAccessSettings, projection: ExternalAccessProjection): { edited: boolean } {
   const saved = draftFrom(projection);
-  const edited = draft.general_enabled !== saved.general_enabled || !sameProfiles(draft.feishu_profiles, saved.feishu_profiles);
-  // An unchanged draft may re-activate whenever some saved binding is not
-  // running, whether or not another one already listens.
-  const reconnect = !edited && projectedBindings(projection).some(b => !b.running);
-  return { edited, reconnect };
+  return { edited: draft.general_enabled !== saved.general_enabled || !sameProfiles(draft.feishu_profiles, saved.feishu_profiles) };
 }
 
 /** Toggle one profile in an ordered draft list; the Host validates the result. */

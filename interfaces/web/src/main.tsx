@@ -738,6 +738,8 @@ function TimemApp() {
   // One open row disclosure; membership still comes only from the Host.
   const [sessionMenu, setSessionMenu] = useState<{ id: string; page: "actions" | "teams" } | null>(null);
   const [externalAccess, setExternalAccess] = useState<{ id: string; name: string } | null>(null);
+  /** A saved Feishu binding the user asked to connect from the settings panel. */
+  const [recoveryRequest, setRecoveryRequest] = useState<{ sessionId: string; profile: string } | null>(null);
   // Teams preview their newest members and fold the rest; the ids here are
   // fully expanded. Pure UI state, never persisted.
   const [expandedTeamIds, setExpandedTeamIds] = useState<Set<string>>(
@@ -6287,6 +6289,7 @@ function TimemApp() {
               sessionId={externalAccess.id}
               sessionName={externalAccess.name}
               onClose={() => setExternalAccess(null)}
+              onConnect={(id, profile) => setRecoveryRequest({ sessionId: id, profile })}
               onAskAgent={(id, bots) => {
                 // Natural-language setup: the Agent asks step by step (timem-aboutme Skill)
                 // and can offer the bots this machine already has. Saving still happens
@@ -6957,7 +6960,8 @@ function TimemApp() {
         )}
 
         {runtimeReady && server?.supports_external_access && !server.restoring && (
-          <ExternalAccessRecoveryDialog key={server.mem.space_dir} />
+          <ExternalAccessRecoveryDialog key={server.mem.space_dir}
+            request={recoveryRequest} onClose={() => setRecoveryRequest(null)} />
         )}
         {deleteEndpointCandidates.length > 0 && (
           <ModelEndpointDeleteDialog

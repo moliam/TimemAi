@@ -5706,6 +5706,12 @@ fn handle_command_with_external_access(
         }
         ClientCommand::SessionDelete { session_id } => {
             let worker_ids = session_worker_ids(state, &session_id)?;
+            // Close the Agent's external-connection gate before the first
+            // irreversible step (the worker shutdown below): no new listener
+            // may land for it from here on, and a listener still starting is
+            // killed at its landing. The store deletion further down can
+            // fail half-way; the gate does not depend on it.
+            state.external_access.remove(&session_id);
             // Capture the departing member's team before it leaves the store
             // so the remaining members' rosters can be re-rendered below.
             let former_teammates = state
@@ -5736,7 +5742,6 @@ fn handle_command_with_external_access(
                 }
             }
             current_session_store(state)?.delete_session(&session_id)?;
-            state.external_access.remove(&session_id);
             choice::remove_session(state, &session_id);
             agent_api::close_turn(state, &session_id, None);
             session_tool_repo(state, &session_id)?.delete_session_data()?;
@@ -5746,6 +5751,7 @@ fn handle_command_with_external_access(
                 .map_err(|_| "session_store_poisoned")?
                 .remove(&session_id)
                 .ok_or_else(|| "session_not_found".to_string())?;
+            state.external_access.forget_deleting(&session_id);
             if let Ok(path) = mailbox_state_path(state, &session_id) {
                 if let Ok(mut cache) = state.mailbox_state_cache.lock() {
                     cache.remove(&path);

@@ -34482,3 +34482,250 @@ fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Drive a real `SessionDelete` (store included) for an Agent with a saved
+/// binding, a running child and an open claim. Returns the command result.
+#[cfg(unix)]
+async fn delete_agent(state: &AppState, id: &str) -> Result<Option<WireEvent>, String> {
+    handle_command(
+        state,
+        TEST_PORT,
+        ClientCommand::SessionDelete {
+            session_id: id.to_owned(),
+        },
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_delete_closes_the_gate_before_any_irreversible_step() {
+    let cli = external_access::test_api::FakeCli::install();
+    let mut state = crate::server::tests::routing_test_state();
+    let root = std::env::temp_dir().join(format!("timem-e6-delete-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut template = (*state.template).clone();
+    template.current_dir = root.clone();
+    template.workspace_dirs = vec![root.clone()];
+    template.data_dir = root.join("data");
+    state.template = std::sync::Arc::new(template);
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    let created = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionCreate {
+            model_endpoint_id: None,
+            display_name: Some("Disposable".to_owned()),
+            group_id: None,
+            workspace_dir: Some(root.display().to_string()),
+            env: std::collections::BTreeMap::new(),
+        },
+    )
+    .unwrap();
+    let Some(WireEvent::SessionCreated { session }) = created else {
+        panic!("expected SessionCreated");
+    };
+    let id = session.session_id.clone();
+    let epoch = *state.mem_epoch.read().unwrap();
+    // Saved binding, a running child, and an open claim for the same row.
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .external_access =
+        agent_core::session_store::ExternalAccessSettings::from_feishu_bindings([
+            agent_core::session_store::FeishuBinding {
+                profile: "team-a".into(),
+                app_id: Some("cli_a".into()),
+            },
+        ])
+        .unwrap();
+    let (token, child_pid) = external_access::test_api::insert_live_binding(
+        &state,
+        &id,
+        "team-a",
+        "cli_a",
+        epoch,
+        external_access::test_api::live_gateway(),
+    );
+    // The observer is checked against a process known to be alive first,
+    // so a "gone" later is a real exit and not a blind observer.
+    assert!(
+        alive(child_pid),
+        "the fixture child is alive before the delete"
+    );
+    let body = external_access::test_api::claim(&state).await;
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    assert!(state.external_access.allows(&id, &token, epoch));
+
+    // Make the store deletion fail at its first disk step (the rename): the
+    // command returns an error after the workers were shut down, and the
+    // Agent's row stays. The gate must already be closed at that point.
+    // The store moves a session directory aside inside its `sessions`
+    // directory first; making that directory read-only fails exactly there.
+    let data_root = current_session_store(&state).unwrap().sessions_dir();
+    assert!(data_root.is_dir());
+    make_read_only(&data_root);
+    let failed = delete_agent(&state, &id).await;
+    let gate_closed_while_row_remains = external_access::test_api::gate_closed(&state, &id);
+    make_writable(&data_root);
+    assert!(failed.is_err(), "the disk failure surfaces: {failed:?}");
+    assert!(
+        state.sessions.lock().unwrap().contains_key(&id),
+        "the row is still there"
+    );
+    assert!(
+        gate_closed_while_row_remains,
+        "the gate closed before the store step, not after it"
+    );
+    // With the row still present but the gate closed: nothing is offered or
+    // startable for it, its child is gone, and no late failure is written.
+    assert!(
+        !state.external_access.allows(&id, &token, epoch),
+        "the bearer is cut"
+    );
+    assert_dead(child_pid).await;
+    let listed = external_access::test_api::claim(&state).await;
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["session_id"] != id),
+        "a deleting Agent is listed in no form"
+    );
+    assert_eq!(
+        external_access::test_api::take(
+            &state,
+            &id,
+            "team-a",
+            epoch,
+            listed["ticket"].as_str().unwrap()
+        )
+        .unwrap_err()
+        .0,
+        StatusCode::CONFLICT,
+        "a deleting Agent's row is startable from no ticket"
+    );
+    let late = external_access::test_api::start(
+        &state,
+        external_access::test_api::RecoveryRequest::Start {
+            ticket,
+            mem_epoch: epoch,
+            session_id: id.clone(),
+            profile: "team-a".into(),
+        },
+    )
+    .await;
+    assert_eq!(late.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        state.external_access.binding_failure(&id, "team-a", epoch),
+        None,
+        "a refused start for a deleting Agent writes nothing back"
+    );
+    assert_eq!(cli.calls("event consume"), 0, "nothing was started");
+
+    // A half-deleted Agent stays closed: the gate is not reopened by a failed
+    // command, and its row is still there but startable from nowhere.
+    assert!(external_access::test_api::gate_closed(&state, &id));
+    assert!(state.sessions.lock().unwrap().contains_key(&id));
+    // The row finally goes away: the gate is dropped with it, and a new
+    // Agent under the same id is treated like any other.
+    state.sessions.lock().unwrap().remove(&id);
+    state.external_access.forget_deleting(&id);
+    assert!(!external_access::test_api::gate_closed(&state, &id));
+    assert!(external_access::test_api::bindings_empty(&state));
+    let fresh = external_access::test_api::claim(&state).await;
+    assert!(
+        fresh["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["session_id"] != id),
+        "nothing is offered for a row that is gone"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Whether the process still runs. A zombie counts as dead: the kill
+/// reached it and only the reaper is pending. Linux reads `/proc`; other
+/// Unix asks `ps` for the state letter, since a `kill(pid, 0)` probe alone
+/// cannot tell a zombie from a live process. Any other observation error
+/// is reported, never read as "exited".
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat
+                .rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z')),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => panic!("cannot read the child's status: {err}"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps runs");
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        // The only "gone" answer: exit 1 with nothing said (procps and
+        // BSD ps both do this for an unknown pid). Any other failure is
+        // reported, never read as an exit.
+        if out.status.code() == Some(1) && stdout.is_empty() && stderr.is_empty() {
+            return false;
+        }
+        assert!(
+            out.status.success(),
+            "ps could not report pid {pid}: exit {:?}, stdout {stdout:?}, stderr {stderr:?}",
+            out.status.code()
+        );
+        // A live answer is a state letter followed by modifiers (ps(1)):
+        // R run, S sleep, D wait, Z zombie, T/t stopped, X/X dead, I idle.
+        let mut chars = stdout.chars();
+        let letter = chars.next().unwrap_or_default();
+        assert!(
+            "RSDZTtXIW".contains(letter)
+                && chars.all(|c| c.is_ascii_alphanumeric()
+                    || c == '+'
+                    || c == '<'
+                    || c == 'N'
+                    || c == 'L'
+                    || c == 's'
+                    || c == 'l'),
+            "unexpected ps state {stdout:?} for pid {pid}"
+        );
+        letter != 'Z'
+    }
+}
+
+/// Wait, bounded, until the process is gone (a zombie counts as gone):
+/// the kill was sent, but the exit is only observed, never assumed.
+#[cfg(unix)]
+async fn assert_dead(pid: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while alive(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child {pid} is still running"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+fn make_read_only(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
+}
+
+#[cfg(unix)]
+fn make_writable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
