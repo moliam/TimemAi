@@ -120,6 +120,8 @@ impl NativeHttpTransport {
         &mut self,
         config: &ModelServiceConfig,
         request: &PreparedModelHttpRequest,
+        controlled: bool,
+        refresh: &mut dyn FnMut() -> Result<Option<Vec<u8>>, String>,
         inactivity_timeout: Duration,
         should_cancel: &mut dyn FnMut() -> bool,
         on_content: Option<&mut dyn FnMut(&serde_json::Value)>,
@@ -134,6 +136,8 @@ impl NativeHttpTransport {
             endpoint,
             headers,
             body,
+            controlled,
+            refresh,
             config.http_transport.allow_cross_origin_redirects,
             inactivity_timeout,
             should_cancel,
@@ -142,12 +146,35 @@ impl NativeHttpTransport {
     }
 }
 
+// Prepared bytes are reusable within this loop, never inside reqwest for a
+// controlled POST. A redirect receives its own decision and fresh body.
+fn post_builder(
+    client: &reqwest::Client,
+    url: Url,
+    mut headers: HeaderMap,
+    body: Vec<u8>,
+    controlled: bool,
+) -> reqwest::RequestBuilder {
+    let post = client.post(url);
+    if !controlled {
+        return post.headers(headers).body(body);
+    }
+    headers.remove(reqwest::header::TRANSFER_ENCODING);
+    headers.insert(
+        reqwest::header::CONTENT_LENGTH,
+        HeaderValue::from(body.len()),
+    );
+    post.headers(headers).body(hyper::Body::from(body))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_with_redirects(
     client: &reqwest::Client,
     mut url: Url,
     original_headers: HeaderMap,
-    body: Vec<u8>,
+    mut body: Vec<u8>,
+    controlled: bool,
+    refresh: &mut dyn FnMut() -> Result<Option<Vec<u8>>, String>,
     allow_cross_origin_redirects: bool,
     inactivity_timeout: Duration,
     should_cancel: &mut dyn FnMut() -> bool,
@@ -168,11 +195,21 @@ async fn execute_with_redirects(
             );
             headers
         };
-        let pending = client
-            .post(url.clone())
-            .headers(headers)
-            .body(body.clone())
-            .send();
+        // Each application-level POST, including a redirect, has its own
+        // admission boundary. Bytes already handed to reqwest are in flight.
+        let pending = loop {
+            let post = post_builder(
+                client,
+                url.clone(),
+                headers.clone(),
+                body.clone(),
+                controlled,
+            );
+            match refresh()? {
+                Some(replacement) => body = replacement,
+                None => break post.send(),
+            }
+        };
         let mut response = wait_for_progress(
             pending,
             inactivity_timeout,
@@ -635,6 +672,12 @@ fn effective_model_timeout_secs(base_secs: u64, estimated_input_tokens: u64) -> 
         .min(ADAPTIVE_TIMEOUT_MAX_SECS)
 }
 
+#[derive(Clone, Copy)]
+struct ImageGuard<'a> {
+    request: &'a ModelInteractionRequest,
+    live: &'a dyn Fn(&str) -> bool,
+}
+
 impl HttpModelClient {
     #[cfg(test)]
     fn without_environment_proxy() -> Self {
@@ -669,6 +712,7 @@ impl HttpModelClient {
         &mut self,
         config: &ModelServiceConfig,
         http_request: PreparedModelHttpRequest,
+        guard: Option<ImageGuard<'_>>,
         audit_file: &Path,
         should_cancel: &mut dyn FnMut() -> bool,
         mut on_content: Option<&mut dyn FnMut(&serde_json::Value)>,
@@ -687,6 +731,7 @@ impl HttpModelClient {
         let first = self.execute_model_http_request(
             config,
             &http_request,
+            guard,
             audit_file,
             should_cancel,
             &mut on_content,
@@ -698,6 +743,7 @@ impl HttpModelClient {
                 .execute_model_http_request(
                     config,
                     &fallback_request,
+                    guard,
                     audit_file,
                     should_cancel,
                     &mut on_content,
@@ -712,28 +758,85 @@ impl HttpModelClient {
         &mut self,
         config: &ModelServiceConfig,
         http_request: &PreparedModelHttpRequest,
+        guard: Option<ImageGuard<'_>>,
         audit_file: &Path,
         should_cancel: &mut dyn FnMut() -> bool,
         on_content: &mut Option<&mut dyn FnMut(&serde_json::Value)>,
     ) -> Result<ModelHttpResponseInterpretation, String> {
-        let audit_request_id = crate::unique_id("model_request");
-        let estimated_input_tokens =
-            estimate_request_input_tokens(&http_request.model_request.body);
-        let timeout_secs =
-            effective_model_timeout_secs(config.timeout_secs, estimated_input_tokens);
-        let mut request_audit = model_request_audit_event(config, &http_request.model_request);
-        request_audit["audit_request_id"] = serde_json::json!(audit_request_id);
-        request_audit["timeout_secs"] = serde_json::json!(timeout_secs);
-        request_audit["estimated_input_tokens"] = serde_json::json!(estimated_input_tokens);
-        append_audit_event(audit_file, &request_audit)
-            .map_err(|_| "model_audit_write_failed:request".to_string())?;
+        let mut audit_request_id = crate::unique_id("model_request");
+        let timeout_secs = effective_model_timeout_secs(
+            config.timeout_secs,
+            estimate_request_input_tokens(&http_request.model_request.body),
+        );
         let timeout = Duration::from_secs(timeout_secs);
+        let audit = |request: &PreparedModelHttpRequest, id: &str| {
+            let mut event = model_request_audit_event(config, &request.model_request);
+            if guard.is_some() {
+                event["dispatch_phase"] = serde_json::json!("prepared");
+            }
+            event["audit_request_id"] = serde_json::json!(id);
+            event["timeout_secs"] = serde_json::json!(timeout_secs);
+            event["estimated_input_tokens"] =
+                serde_json::json!(estimate_request_input_tokens(&request.model_request.body));
+            append_audit_event(audit_file, &event)
+                .map_err(|_| "model_audit_write_failed:request".to_string())?;
+            #[cfg(test)]
+            tests::after_prepare_audit();
+            Ok::<(), String>(())
+        };
+        if guard.is_none() {
+            audit(http_request, &audit_request_id)?;
+        }
+        let mut audited = false;
+        let mut excluded = std::collections::HashSet::new();
+        let mut refresh = || {
+            let Some(guard) = guard else { return Ok(None) };
+            // Audit is synchronous and can race with revocation. After it,
+            // always re-read the handles before releasing a prepared POST.
+            loop {
+                let previous = excluded.len();
+                for (delta, _) in &guard.request.supplement_image_groups {
+                    if !(guard.live)(delta) {
+                        excluded.insert(delta.as_str());
+                    }
+                }
+                if previous == excluded.len() {
+                    if !audited {
+                        audit(http_request, &audit_request_id)?;
+                        audited = true;
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                let mut filtered = guard.request.clone();
+                filtered
+                    .supplement_image_groups
+                    .retain(|(delta, _)| !excluded.contains(delta.as_str()));
+                let mut prepared = prepare_model_interaction_http_request(config, &filtered);
+                if http_request.model_request.cache_fallback {
+                    prepared = without_openai_compatible_cache_control(&prepared);
+                }
+                let bytes = bounded_request_body(&prepared.model_request.body)?;
+                if audited {
+                    audit_request_id = crate::unique_id("model_request");
+                }
+                audit(&prepared, &audit_request_id)?;
+                audited = true;
+                return Ok(Some(bytes));
+            }
+        };
         let observer = on_content
             .as_mut()
             .map(|callback| &mut **callback as &mut dyn FnMut(&serde_json::Value));
-        let result =
-            self.transport()?
-                .execute(config, http_request, timeout, should_cancel, observer);
+        let result = self.transport()?.execute(
+            config,
+            http_request,
+            guard.is_some(),
+            &mut refresh,
+            timeout,
+            should_cancel,
+            observer,
+        );
         let response = match result {
             Ok(response) => response,
             Err(error) => {
@@ -796,6 +899,7 @@ impl ModelClient for HttpModelClient {
         self.execute_prepared_request_with_cache_fallback(
             config,
             http_request,
+            None,
             audit_file,
             should_cancel,
             None,
@@ -813,6 +917,7 @@ impl ModelClient for HttpModelClient {
         self.execute_prepared_request_with_cache_fallback(
             config,
             http_request,
+            None,
             audit_file,
             should_cancel,
             None,
@@ -829,7 +934,14 @@ impl ModelClient for HttpModelClient {
         // Same transport, headers, private CA, redirect policy, timeout scaling
         // and audit trail as every other request to this endpoint.
         let interpretation = self
-            .execute_model_http_request(config, http_request, audit_file, should_cancel, &mut None)
+            .execute_model_http_request(
+                config,
+                http_request,
+                None,
+                audit_file,
+                should_cancel,
+                &mut None,
+            )
             .map_err(NativeCompactionFailure::Transient)?;
         crate::native_compaction::interpret_native_compaction_response(
             interpretation.status,
@@ -841,6 +953,17 @@ impl ModelClient for HttpModelClient {
         &mut self,
         config: &ModelServiceConfig,
         request: &ModelInteractionRequest,
+        audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+        on_content: &mut dyn FnMut(&serde_json::Value),
+    ) -> Result<LlmResponse, String> {
+        self.stream_checked(config, request, None, audit_file, should_cancel, on_content)
+    }
+    fn stream_checked(
+        &mut self,
+        config: &ModelServiceConfig,
+        request: &ModelInteractionRequest,
+        live: Option<&dyn Fn(&str) -> bool>,
         audit_file: &Path,
         should_cancel: &mut dyn FnMut() -> bool,
         on_content: &mut dyn FnMut(&serde_json::Value),
@@ -859,6 +982,7 @@ impl ModelClient for HttpModelClient {
         self.execute_prepared_request_with_cache_fallback(
             &streaming_config,
             http_request,
+            live.map(|live| ImageGuard { request, live }),
             audit_file,
             should_cancel,
             Some(on_content),

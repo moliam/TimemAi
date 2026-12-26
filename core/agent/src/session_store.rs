@@ -123,6 +123,9 @@ pub struct ExternalAccessSettings {
     /// Additional bindings; empty or absent means single-binding data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub feishu_bindings: Vec<FeishuBinding>,
+    /// File permissions are separate from text access and default to denied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub general_attachments_enabled: bool,
 }
 
 impl ExternalAccessSettings {

@@ -166,6 +166,16 @@ scripts/edge_regression.sh
 echo "== release build =="
 cargo build --locked --release --bin timem
 
+echo "== General HTTP attachments: live and revoked across compression =="
+for mode in --http-native --http-xml; do
+  for grant in --live --revoke; do
+    node scripts/external_attachment_smoke.mjs target/release/timem "$mode" "$grant"
+  done
+done
+
+echo "== General HTTP Ask start failure and restart =="
+node scripts/external_start_failure_smoke.mjs target/release/timem
+
 echo "== cross-host resume smoke =="
 scripts/cross_host_resume_smoke.sh
 

@@ -841,6 +841,10 @@ struct WebSession {
     user_system_prompt: String,
     #[serde(skip)]
     external_access: agent_core::session_store::ExternalAccessSettings,
+    // Process-local grant identity. Rotate on every effective switch so a
+    // request waiting for its body or lane cannot cross a revoke/regrant.
+    #[serde(skip)]
+    file_generation: Arc<()>,
     // Effective Host projection only. A saved Feishu profile is not a listener.
     accepts_external_input: bool,
     contexts: Vec<WebContext>,
@@ -1385,6 +1389,7 @@ fn next_turn_timeline_seq(turn: &WebTurn) -> u64 {
 
 #[derive(Debug, Clone)]
 struct PendingWorkInstructionTurn {
+    turn_id: String,
     request_id: String,
     text: String,
     attachments: Vec<WebAttachment>,
@@ -4201,7 +4206,7 @@ fn build_router(state: AppState, port: u16) -> Router {
         },
         MAX_UPLOAD_BYTES + 64 * 1024,
         4 * 1024,
-        64 * 1024,
+        3 * 1024 * 1024,
         external_access_settings_body_limit(),
     )
 }
@@ -6094,6 +6099,7 @@ fn handle_command_with_external_access(
                     },
                     None,
                     external.is_some(),
+                    Vec::new(),
                 )?
             };
             return Ok(Some(WireEvent::TurnUpdated { session_id, turn }));
@@ -8786,6 +8792,7 @@ fn create_session_in_group(
                 session_id: session_id.clone(),
                 user_system_prompt: String::new(),
                 external_access: Default::default(),
+                file_generation: Default::default(),
                 accepts_external_input: state.agent_api.enabled(),
                 created_at_ms: now_ms_i64(),
                 omitted_turn_activity_at_ms: None,
@@ -9839,6 +9846,7 @@ fn restore_stored_session(
                 session_id: stored.session_id.clone(),
                 user_system_prompt: stored.user_system_prompt.clone(),
                 external_access: stored.external_access.clone(),
+                file_generation: Default::default(),
                 accepts_external_input: external_access::general_enabled(
                     &stored.external_access,
                     state.agent_api.enabled(),
@@ -16104,15 +16112,23 @@ fn submit_turn_with_selected_attachments_and_kind(
         entry_kind,
         None,
         false,
+        Vec::new(),
     )
 }
 
+/// Idle-path entry for an external request (Agent API / chat gateway) that
+/// arrived while no Turn was active. `attachments` are Host-native files the
+/// caller already stored (decoded, bounded, lifecycle owned by the caller);
+/// they ride the turn entry directly and never enter the Session's pending
+/// (Web upload picker) pool. Admission, work-instruction approval and every
+/// other gate are the shared ones in `submit_turn_with_kind_and_scope`.
 fn submit_turn_with_external_key(
     state: &AppState,
     session_id: &str,
     text: String,
     command_id: &str,
     key: &str,
+    attachments: Vec<WebAttachment>,
 ) -> Result<WebTurn, String> {
     submit_turn_with_kind_and_scope(
         state,
@@ -16124,6 +16140,7 @@ fn submit_turn_with_external_key(
         agent_api::EXTERNAL_SUPPLEMENT_KIND,
         Some(key),
         false,
+        attachments,
     )
 }
 
@@ -16138,6 +16155,10 @@ fn submit_turn_with_kind_and_scope(
     entry_kind: &str,
     external_key: Option<&str>,
     legacy_external: bool,
+    // Host-native files of an external request (already stored by the
+    // caller). They ride the entry directly, bypass the pending (Web
+    // upload picker) pool, and are never refilled on rollback.
+    native_attachments: Vec<WebAttachment>,
 ) -> Result<WebTurn, String> {
     validate_session_model_service_config(state, session_id)?;
     // Only an explicit user Turn revives a fully stopped Session. Timer,
@@ -16167,95 +16188,7 @@ fn submit_turn_with_kind_and_scope(
             None
         }
     };
-    if let Some(request) = request {
-        let turn = start_web_turn_with_selected_attachments_and_roles(
-            state,
-            session_id,
-            &text,
-            attachment_ids,
-            command_id,
-            worker_roles.clone(),
-            entry_kind,
-        )?;
-        if let Some(key) = external_key {
-            agent_api::bind_turn(state, session_id, &turn.turn_id, key)?;
-        }
-        publish_semantic(
-            state,
-            WireEvent::TurnUpdated {
-                session_id: session_id.to_string(),
-                turn: turn.clone(),
-            },
-        );
-        let attachments = turn.user_entries[0].attachments.clone();
-        let event = HostDecisionRequest::WorkInstructionLoad(request).topic_event(session_id);
-        let request_id = event.payload["request_id"]
-            .as_str()
-            .ok_or_else(|| "work_instruction_request_id_missing".to_string())?
-            .to_string();
-        {
-            let mut sessions = state
-                .sessions
-                .lock()
-                .map_err(|_| "session_store_poisoned")?;
-            let session = sessions
-                .get_mut(session_id)
-                .ok_or_else(|| "session_not_found".to_string())?;
-            // Waiting for a Host decision is not evidence of Core execution.
-            session.pending_work_instruction_turn = Some(PendingWorkInstructionTurn {
-                request_id: request_id.clone(),
-                text,
-                attachments,
-                command_id: command_id.map(str::to_string),
-                worker_roles,
-                external_key: external_key.map(str::to_owned),
-                legacy_external,
-                direct_resume: entry_kind == "resume_directly",
-                entry_kind: entry_kind.to_string(),
-            });
-        }
-        let wire_payload = event.wire_payload();
-        let turn_ref =
-            append_active_turn_event(state, session_id, "core_topic", wire_payload.clone());
-        publish_semantic(
-            state,
-            WireEvent::CoreTopic {
-                session_id: session_id.to_string(),
-                turn_id: turn_ref.as_ref().map(|value| value.turn_id.clone()),
-                timeline_seq: turn_ref.as_ref().map(|value| value.timeline_seq),
-                created_at_ms: turn_ref.as_ref().map(|value| value.created_at_ms),
-                turn_event_id: turn_ref.map(|value| value.event_id),
-                event: wire_payload,
-            },
-        );
-        let timeout_state = state.clone();
-        let timeout_session = session_id.to_string();
-        tokio::spawn(async move {
-            sleep(WORK_INSTRUCTION_DECISION_TIMEOUT).await;
-            if resolve_work_instruction_decision(
-                &timeout_state,
-                &timeout_session,
-                Some(&request_id),
-                HostDecision::Decline,
-            )
-            .unwrap_or(false)
-            {
-                if let Ok((context_id, worker_id)) =
-                    primary_worker_scope(&timeout_state, &timeout_session)
-                {
-                    emit_worker_activity(
-                        &timeout_state,
-                        &timeout_session,
-                        &context_id,
-                        &worker_id,
-                        json!({ "kind": "work_instruction_request_timeout" }),
-                    );
-                }
-            }
-        });
-        return Ok(turn);
-    }
-    let turn = start_web_turn_with_selected_attachments_and_roles(
+    let turn = start_web_turn_with_native_attachments(
         state,
         session_id,
         &text,
@@ -16263,89 +16196,179 @@ fn submit_turn_with_kind_and_scope(
         command_id,
         worker_roles.clone(),
         entry_kind,
+        native_attachments,
     )?;
-    if let Some(key) = external_key {
-        agent_api::bind_turn(state, session_id, &turn.turn_id, key)?;
-    }
-    // Publish the authoritative turn before allowing Core to emit activity for
-    // it. Otherwise a fast worker event can overtake the direct command reply.
-    publish_semantic(
-        state,
-        WireEvent::TurnUpdated {
-            session_id: session_id.to_string(),
-            turn: turn.clone(),
-        },
-    );
-    let attachments = turn.user_entries[0].attachments.clone();
-    state.runtime_log.record(
-        "turn_core_enqueue_start",
-        json!({
-            "session_id": session_id,
-            "turn_id": turn.turn_id,
-            "command_id": command_id,
-        }),
-    );
-    let enqueue_started = std::time::Instant::now();
-    let worker = refresh_worker_residents(state, session_id)?;
-    let additional_context =
-        session_context_with_roles(state, session_id, &attachments, &worker_roles)?;
-    let enqueue_result = if let Some(key) = external_key {
-        worker.run_external_request_turn_with_revocation_tokens(
-            vec![(
-                agent_core::UserSupplement::external(key, text),
+    let start = || -> Result<(), String> {
+        // Publish the authoritative turn before allowing Core to emit activity for
+        // it. Otherwise a fast worker event can overtake the direct command reply.
+        publish_semantic(
+            state,
+            WireEvent::TurnUpdated {
+                session_id: session_id.to_string(),
+                turn: turn.clone(),
+            },
+        );
+        // Binding can fail after persistence. Observers must already have
+        // the matching entry when they receive the failure completion.
+        if let Some(key) = external_key {
+            agent_api::bind_turn(state, session_id, &turn.turn_id, key)?;
+        }
+        if let Some(request) = request {
+            let attachments = turn.user_entries[0].attachments.clone();
+            let event = HostDecisionRequest::WorkInstructionLoad(request).topic_event(session_id);
+            let request_id = event.payload["request_id"]
+                .as_str()
+                .ok_or_else(|| "work_instruction_request_id_missing".to_string())?
+                .to_string();
+            {
+                let mut sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned")?;
+                let session = sessions
+                    .get_mut(session_id)
+                    .ok_or_else(|| "session_not_found".to_string())?;
+                // Waiting for a Host decision is not evidence of Core execution.
+                session.pending_work_instruction_turn = Some(PendingWorkInstructionTurn {
+                    turn_id: turn.turn_id.clone(),
+                    request_id: request_id.clone(),
+                    text,
+                    attachments,
+                    command_id: command_id.map(str::to_string),
+                    worker_roles,
+                    external_key: external_key.map(str::to_owned),
+                    legacy_external,
+                    direct_resume: entry_kind == "resume_directly",
+                    entry_kind: entry_kind.to_string(),
+                });
+            }
+            let wire_payload = event.wire_payload();
+            let turn_ref =
+                append_active_turn_event(state, session_id, "core_topic", wire_payload.clone());
+            publish_semantic(
+                state,
+                WireEvent::CoreTopic {
+                    session_id: session_id.to_string(),
+                    turn_id: turn_ref.as_ref().map(|value| value.turn_id.clone()),
+                    timeline_seq: turn_ref.as_ref().map(|value| value.timeline_seq),
+                    created_at_ms: turn_ref.as_ref().map(|value| value.created_at_ms),
+                    turn_event_id: turn_ref.map(|value| value.event_id),
+                    event: wire_payload,
+                },
+            );
+            let timeout_state = state.clone();
+            let timeout_session = session_id.to_string();
+            tokio::spawn(async move {
+                sleep(WORK_INSTRUCTION_DECISION_TIMEOUT).await;
+                if resolve_work_instruction_decision(
+                    &timeout_state,
+                    &timeout_session,
+                    Some(&request_id),
+                    HostDecision::Decline,
+                )
+                .unwrap_or(false)
+                {
+                    if let Ok((context_id, worker_id)) =
+                        primary_worker_scope(&timeout_state, &timeout_session)
+                    {
+                        emit_worker_activity(
+                            &timeout_state,
+                            &timeout_session,
+                            &context_id,
+                            &worker_id,
+                            json!({ "kind": "work_instruction_request_timeout" }),
+                        );
+                    }
+                }
+            });
+            return Ok(());
+        }
+        let attachments = turn.user_entries[0].attachments.clone();
+        state.runtime_log.record(
+            "turn_core_enqueue_start",
+            json!({
+                "session_id": session_id,
+                "turn_id": turn.turn_id,
+                "command_id": command_id,
+            }),
+        );
+        let enqueue_started = std::time::Instant::now();
+        let worker = refresh_worker_residents(state, session_id)?;
+        let additional_context =
+            session_context_with_roles(state, session_id, &attachments, &worker_roles)?;
+        let enqueue_result = if let Some(key) = external_key {
+            (|| {
+                // The requester's attachments, if any, are the entry's own files:
+                // their listing names them as external (never "by the user"), and
+                // their images anchor to the request's own RUNTIME block in Core.
+                // The shared `additional_context` above is deliberately not used:
+                // it describes the user's uploads and worker roles for a user entry.
+                let external_context = external_files_context(
+                    &attachments,
+                    &session_prompt_boundaries(state, session_id)?,
+                );
+                let external_images = turn_image_parts(&attachments)?;
+                let mut supplement = agent_core::UserSupplement::runtime(text, external_context)
+                    .with_images(external_images);
+                supplement.external_request_id = Some(key.to_string());
+                worker.run_external_request_turn_with_revocation_tokens(
+                    vec![(supplement, command_id.map(str::to_owned))],
+                    &[agent_api::revocation_token(state, session_id, key)?],
+                )
+            })()
+        } else if legacy_external {
+            worker.run_system_turn_with_command_id(
+                format!("{}\n{text}", agent_core::EXTERNAL_LEGACY_REQUEST_FRAME),
+                additional_context,
                 command_id.map(str::to_owned),
-            )],
-            &[agent_api::revocation_token(state, session_id, key)?],
-        )
-    } else if legacy_external {
-        worker.run_system_turn_with_command_id(
-            format!("{}\n{text}", agent_core::EXTERNAL_LEGACY_REQUEST_FRAME),
-            additional_context,
-            command_id.map(str::to_owned),
-        )
-    } else if entry_kind == "resume_directly" {
-        worker.resume_turn_directly_with_command_id(
-            additional_context,
-            command_id.map(str::to_string),
-        )
-    } else if entry_kind_is_system_input(entry_kind) {
-        worker.run_system_turn_with_command_id(
-            text,
-            additional_context,
-            command_id.map(str::to_string),
-        )
-    } else {
-        turn_image_parts(&attachments).and_then(|images| {
-            worker.run_turn_with_command_id_and_images(
+            )
+        } else if entry_kind == "resume_directly" {
+            worker.resume_turn_directly_with_command_id(
+                additional_context,
+                command_id.map(str::to_string),
+            )
+        } else if entry_kind_is_system_input(entry_kind) {
+            worker.run_system_turn_with_command_id(
                 text,
                 additional_context,
                 command_id.map(str::to_string),
-                images,
             )
-        })
+        } else {
+            turn_image_parts(&attachments).and_then(|images| {
+                worker.run_turn_with_command_id_and_images(
+                    text,
+                    additional_context,
+                    command_id.map(str::to_string),
+                    images,
+                )
+            })
+        };
+        if let Err(error) = enqueue_result {
+            if external_key.is_none() {
+                rollback_web_turn(state, session_id, &turn.turn_id, attachments);
+            }
+            return Err(error);
+        }
+        state.runtime_log.record(
+            "turn_core_enqueue_finish",
+            json!({
+                "session_id": session_id,
+                "turn_id": turn.turn_id,
+                "command_id": command_id,
+                "elapsed_ms": enqueue_started.elapsed().as_secs_f64() * 1000.0,
+            }),
+        );
+        Ok(())
     };
-    if let Err(error) = enqueue_result {
-        rollback_web_turn(state, session_id, &turn.turn_id, attachments);
-        return Err(error);
+    let result = start();
+    if result.is_err() && external_key.is_some() {
+        finish_failed_scoped_start(state, session_id, &turn.turn_id);
     }
-    state.runtime_log.record(
-        "turn_core_enqueue_finish",
-        json!({
-            "session_id": session_id,
-            "turn_id": turn.turn_id,
-            "command_id": command_id,
-            "elapsed_ms": enqueue_started.elapsed().as_secs_f64() * 1000.0,
-        }),
-    );
-    Ok(turn)
+    result.map(|()| turn)
 }
 
-fn cancel_pending_work_instruction_turn(
-    state: &AppState,
-    session_id: &str,
-    target_command_id: Option<&str>,
-) -> Result<bool, String> {
-    let completion = json!({
+fn pre_dispatch_completion(reason: &str) -> Value {
+    json!({
         "stats": {
             "llm_calls": 0,
             "repair_calls": 0,
@@ -16362,9 +16385,74 @@ fn cancel_pending_work_instruction_turn(
         "latest_usage": Value::Null,
         "elapsed_ms": 0,
         "repair_issue": Value::Null,
-        "stop_reason": "CancelledByUser",
+        "stop_reason": reason,
         "toolgen_retrospect": Value::Null,
-    });
+    })
+}
+
+// This Host reservation is already durable and may have been seen by a
+// concurrent retry. Preserve the entry and close it without inventing a Core run.
+fn finish_failed_scoped_start(state: &AppState, session_id: &str, turn_id: &str) {
+    let completion = pre_dispatch_completion("ModelError");
+    {
+        let Ok(mut sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(session) = sessions.get_mut(session_id) else {
+            return;
+        };
+        if session.pending_turn_id.as_deref() != Some(turn_id) || session.active_turn_id.is_some() {
+            return;
+        }
+        let Some(turn) = session.turns.iter_mut().find(|t| t.turn_id == turn_id) else {
+            return;
+        };
+        turn.state = "finished".into();
+        turn.completion = Some(completion.clone());
+        session.pending_turn_id = None;
+        if session.cancelling_turn_id.as_deref() == Some(turn_id) {
+            session.cancelling_turn_id = None;
+        }
+        if session
+            .pending_work_instruction_turn
+            .as_ref()
+            .is_some_and(|p| p.turn_id == turn_id)
+        {
+            session.pending_work_instruction_turn = None;
+        }
+        session.state = aggregate_web_session_state(&session.workers, "ready");
+        agent_api::close_turn(state, session_id, Some(turn_id));
+    }
+    let record = ChatHistoryRecord::Event {
+        role: ChatHistoryRole::System,
+        turn_id: turn_id.into(),
+        created_at_ms: now_ms_i64(),
+        kind: ChatHistoryEventKind::Stats,
+        content: "External request could not start.".into(),
+        extra: BTreeMap::from([("completion".into(), completion.clone())]),
+    };
+    let history = append_history_record(state, session_id, &record);
+    let snapshot = persist_web_session(state, session_id);
+    if history.is_err() || snapshot.is_err() {
+        state.runtime_log.record("external_start_failure_persist_failed",json!({"session_id":session_id,"turn_id":turn_id,"history_failed":history.is_err(),"snapshot_failed":snapshot.is_err()}));
+    }
+    publish_core_semantic(
+        state,
+        session_id,
+        WireEvent::TurnFinished {
+            session_id: session_id.into(),
+            turn_id: Some(turn_id.into()),
+            outcome: json!({"text":"", "message_id":Value::Null,"completion":completion}),
+        },
+    );
+}
+
+fn cancel_pending_work_instruction_turn(
+    state: &AppState,
+    session_id: &str,
+    target_command_id: Option<&str>,
+) -> Result<bool, String> {
+    let completion = pre_dispatch_completion("CancelledByUser");
     let turn_id = {
         let mut sessions = state
             .sessions
@@ -16456,6 +16544,34 @@ fn resolve_work_instruction_decision(
             publish_semantic(state, event);
         }
     }
+    if let Some(key) = pending.external_key {
+        // Ask reserves the Web turn before the worker has accepted it. Every
+        // pre-dispatch failure must compensate exactly that reservation.
+        let enqueue = (|| {
+            if !agent_api::can_start(state, session_id, &key) {
+                return Err("external_access_disabled".into());
+            }
+            let worker = refresh_worker_residents(state, session_id)?;
+            let context = external_files_context(
+                &pending.attachments,
+                &session_prompt_boundaries(state, session_id)?,
+            );
+            let images = turn_image_parts(&pending.attachments)?;
+            let token = agent_api::revocation_token(state, session_id, &key)?;
+            let mut supplement =
+                agent_core::UserSupplement::runtime(pending.text, context).with_images(images);
+            supplement.external_request_id = Some(key.clone());
+            worker.run_external_request_turn_with_revocation_tokens(
+                vec![(supplement, pending.command_id)],
+                &[token],
+            )
+        })();
+        if let Err(error) = enqueue {
+            finish_failed_scoped_start(state, session_id, &pending.turn_id);
+            return Err(error);
+        }
+        return Ok(true);
+    }
     let worker = refresh_worker_residents(state, session_id)?;
     let additional_context = session_context_with_roles(
         state,
@@ -16463,28 +16579,7 @@ fn resolve_work_instruction_decision(
         &pending.attachments,
         &pending.worker_roles,
     )?;
-    if let Some(key) = pending.external_key {
-        if !agent_api::can_start(state, session_id, &key) {
-            let turn_id = state.sessions.lock().ok().and_then(|sessions| {
-                sessions
-                    .get(session_id)
-                    .and_then(current_turn_id)
-                    .map(str::to_owned)
-            });
-            if let Some(turn_id) = turn_id {
-                agent_api::close_turn(state, session_id, Some(&turn_id));
-                rollback_web_turn(state, session_id, &turn_id, pending.attachments);
-            }
-            return Err("external_access_disabled".into());
-        }
-        worker.run_external_request_turn_with_revocation_tokens(
-            vec![(
-                agent_core::UserSupplement::external(&key, pending.text),
-                pending.command_id,
-            )],
-            &[agent_api::revocation_token(state, session_id, &key)?],
-        )?;
-    } else if pending.legacy_external {
+    if pending.legacy_external {
         worker.run_system_turn_with_command_id(
             format!(
                 "{}\n{}",
@@ -19791,6 +19886,7 @@ fn start_web_turn_with_selected_attachments(
     )
 }
 
+#[cfg(test)]
 fn start_web_turn_with_selected_attachments_and_roles(
     state: &AppState,
     session_id: &str,
@@ -19799,6 +19895,33 @@ fn start_web_turn_with_selected_attachments_and_roles(
     command_id: Option<&str>,
     worker_roles: Vec<WorkerRole>,
     entry_kind: &str,
+) -> Result<WebTurn, String> {
+    start_web_turn_with_native_attachments(
+        state,
+        session_id,
+        text,
+        attachment_ids,
+        command_id,
+        worker_roles,
+        entry_kind,
+        Vec::new(),
+    )
+}
+
+/// `native_attachments` (Host-stored files of an external request) ride the
+/// entry directly: they are neither taken from nor recorded against the
+/// Session's pending (Web upload picker) pool, so the user's picker is
+/// untouched and the files never become re-sendable user uploads.
+#[allow(clippy::too_many_arguments)]
+fn start_web_turn_with_native_attachments(
+    state: &AppState,
+    session_id: &str,
+    text: &str,
+    attachment_ids: Option<&[String]>,
+    command_id: Option<&str>,
+    worker_roles: Vec<WorkerRole>,
+    entry_kind: &str,
+    native_attachments: Vec<WebAttachment>,
 ) -> Result<WebTurn, String> {
     ensure_restart_cwd_resolved(state, session_id)?;
     let mut sessions = state
@@ -19815,7 +19938,11 @@ fn start_web_turn_with_selected_attachments_and_roles(
     // complete pre-mutation image because this mutation also consumes pending
     // attachments and may evict bounded turn/message history.
     let previous_session = session.clone();
-    let attachments = take_pending_attachments_for_ids(session, attachment_ids)?;
+    let attachments = if native_attachments.is_empty() {
+        take_pending_attachments_for_ids(session, attachment_ids)?
+    } else {
+        native_attachments
+    };
     let turn = WebTurn {
         preview: None,
         turn_id: unique_web_id("web_turn"),
@@ -20100,6 +20227,7 @@ fn append_turn_supplement_with_pending_attachments(
     )
 }
 
+#[cfg(test)]
 fn append_turn_supplement_with_selected_attachments(
     state: &AppState,
     session_id: &str,
@@ -20702,6 +20830,11 @@ fn refresh_turn_attachments_after_compaction(state: &AppState, session_id: &str)
         };
         let mut attachments: Vec<WebAttachment> = Vec::new();
         for entry in &turn.user_entries {
+            // Never reclassify external files as local uploads or re-list
+            // revoked paths. Their image lifetime belongs to Core's token.
+            if entry.kind == agent_api::EXTERNAL_SUPPLEMENT_KIND {
+                continue;
+            }
             for file in &entry.attachments {
                 if !attachments.iter().any(|known| known.id == file.id) {
                     attachments.push(file.clone());
@@ -21080,6 +21213,50 @@ fn previous_active_memo_from_history(history_path: &std::path::Path) -> Option<S
     last.flatten()
 }
 
+/// The Session's prompt boundary spec (protocol-derived headings), read
+/// under the session lock. Used for host-authored context blocks.
+fn session_prompt_boundaries(
+    state: &AppState,
+    session_id: &str,
+) -> Result<agent_core::response_protocol::PromptBoundarySpec, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned".to_string())?;
+    let session = sessions
+        .get(session_id)
+        .ok_or_else(|| "session_not_found".to_string())?;
+    Ok(*session
+        .runtime
+        .settings
+        .config
+        .response_protocol
+        .suite()
+        .prompt_boundaries())
+}
+
+/// Files attached to an external request (Agent API / chat gateway). They are
+/// the requester's, not the user's: the listing says so explicitly so the
+/// model never attributes them to the local user, and it never claims a
+/// platform capability beyond "a file arrived".
+fn external_files_context(
+    attachments: &[WebAttachment],
+    spec: &agent_core::response_protocol::PromptBoundarySpec,
+) -> Option<String> {
+    if attachments.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}\nFiles attached to the external request (not uploaded by the local user):\n{}",
+        spec.runtime_heading_line(),
+        attachments
+            .iter()
+            .map(|file| format!("- {} ({})", file.name, file.path))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
+}
+
 fn uploaded_files_context(
     attachments: &[WebAttachment],
     spec: &agent_core::response_protocol::PromptBoundarySpec,
@@ -21203,13 +21380,56 @@ fn sanitize_upload_session_component(session_id: &str) -> Result<&str, String> {
     }
 }
 
+fn write_native_upload(
+    state: &AppState,
+    session_id: &str,
+    name: String,
+    bytes: &[u8],
+) -> Result<WebAttachment, String> {
+    use std::io::Write;
+    let session_dir = sanitize_upload_session_component(session_id)?;
+    let id = unique_web_id("upload");
+    let base_dir = state
+        .template
+        .data_dir
+        .join("web_uploads")
+        .join(session_dir);
+    std::fs::create_dir_all(&base_dir).map_err(|_| "upload_directory_create_failed".to_string())?;
+    let path = base_dir.join(format!("{id}_{name}"));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut out = options.open(&path).map_err(|_| "upload_create_failed")?;
+    if out.write_all(bytes).is_err() {
+        drop(out);
+        remove_native_upload(&path);
+        return Err("upload_write_failed".into());
+    }
+    let file = WebAttachment {
+        id,
+        name,
+        path: path.display().to_string(),
+        bytes: bytes.len(),
+    };
+    Ok(file)
+}
+fn remove_native_upload(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("upload cleanup failed: {:?}", error.kind());
+        }
+    }
+}
 async fn store_upload(
     state: &AppState,
     session_id: &str,
     name: String,
     bytes: &[u8],
 ) -> Result<WebAttachment, String> {
-    let session_dir = sanitize_upload_session_component(session_id)?;
     let session_uploads = state
         .sessions
         .lock()
@@ -21221,38 +21441,34 @@ async fn store_upload(
     if session_uploads >= MAX_SESSION_UPLOADS {
         return Err("session_upload_limit_reached".to_string());
     }
-    let id = unique_web_id("upload");
-    let base_dir = state
-        .template
-        .data_dir
-        .join("web_uploads")
-        .join(session_dir);
-    tokio::fs::create_dir_all(&base_dir)
-        .await
-        .map_err(|_| "upload_directory_create_failed".to_string())?;
-    let path = base_dir.join(format!("{id}_{name}"));
-    tokio::fs::write(&path, bytes)
-        .await
-        .map_err(|_| "upload_write_failed".to_string())?;
-    let file = WebAttachment {
-        id,
-        name,
-        path: path.display().to_string(),
-        bytes: bytes.len(),
-    };
-    let mut sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session_store_poisoned".to_string())?;
-    let session = sessions
-        .get_mut(session_id)
-        .ok_or_else(|| "session_not_found".to_string())?;
-    if session.attachments.len() >= MAX_SESSION_UPLOADS {
-        let _ = std::fs::remove_file(&path);
-        return Err("session_upload_limit_reached".to_string());
-    }
-    session.attachments.push(file.clone());
-    Ok(file)
+    let bytes = bytes.to_vec();
+    let worker = state.clone();
+    let id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let state = &worker;
+        let session_id = id.as_str();
+        let file = write_native_upload(state, session_id, name, &bytes)?;
+        let commit = (|| {
+            let mut sessions = state
+                .sessions
+                .lock()
+                .map_err(|_| "session_store_poisoned".to_string())?;
+            let session = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| "session_not_found".to_string())?;
+            if session.attachments.len() >= MAX_SESSION_UPLOADS {
+                return Err("session_upload_limit_reached".to_string());
+            }
+            session.attachments.push(file.clone());
+            Ok(())
+        })();
+        if commit.is_err() {
+            remove_native_upload(Path::new(&file.path));
+        }
+        commit.map(|()| file)
+    })
+    .await
+    .map_err(|_| "upload_worker_failed".to_string())?
 }
 
 fn pending_attachments_for_ids(
@@ -23147,9 +23363,13 @@ fn submit_unconsumed_supplement_handoff(
         return Err(error);
     }
 
+    // External request entries keep their own (native) files on the entry
+    // they were recorded on; the user's uploads and worker roles come from the
+    // user's entries only.
     let attachments = turn
         .user_entries
         .iter()
+        .filter(|entry| entry.kind != agent_api::EXTERNAL_SUPPLEMENT_KIND)
         .flat_map(|entry| entry.attachments.iter().cloned())
         .collect::<Vec<_>>();
     let roles = turn
@@ -23161,6 +23381,7 @@ fn submit_unconsumed_supplement_handoff(
     let returned_context = combine_additional_contexts(
         supplements
             .iter()
+            .filter(|supplement| supplement.external_request_id.is_none())
             .filter_map(|supplement| supplement.additional_context.as_deref())
             .map(Some),
     );
@@ -23172,17 +23393,58 @@ fn submit_unconsumed_supplement_handoff(
         .map(|supplement| supplement.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
+    // A replayed external request keeps exactly the files its own entry
+    // recorded, matched by command id: listed as external (never "by the
+    // user"), images anchored to the request's RUNTIME block. Aggregating
+    // every external entry's files would hand one requester another
+    // requester's pictures.
+    let boundaries = session_prompt_boundaries(state, session_id)?;
+    let entry_files_for = |item: &timem_session::UnconsumedSupplement| -> Result<
+        (
+            Option<String>,
+            Vec<agent_core::ModelImagePart>,
+        ),
+        String,
+    > {
+        let Some(command_id) = item.command_id.as_deref() else {
+            return Ok((None, Vec::new()));
+        };
+        let files: Vec<WebAttachment> = turn
+            .user_entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == agent_api::EXTERNAL_SUPPLEMENT_KIND
+                    && entry.command_id.as_deref() == Some(command_id)
+            })
+            .flat_map(|entry| entry.attachments.iter().cloned())
+            .collect();
+        if files.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+        Ok((
+            external_files_context(&files, &boundaries),
+            turn_image_parts(&files)?,
+        ))
+    };
     // Mailbox/timer handoffs start a real model request (often the first one
     // after a teammate changed), so the resident slots are refreshed first.
     let enqueue = refresh_worker_residents(state, session_id).and_then(|worker| {
         let external = supplements
             .iter()
-            .filter_map(|item| {
-                item.external_request_id
-                    .as_ref()
-                    .map(|key| (agent_core::UserSupplement::external(key, &item.text), None))
+            .filter(|item| item.external_request_id.is_some())
+            .map(|item| {
+                // The request's own context (if Core returned one) wins; the
+                // entry's file listing is only a fallback.
+                let (files_context, images) = entry_files_for(item)?;
+                let mut supplement = agent_core::UserSupplement::runtime(
+                    &item.text,
+                    item.additional_context.clone().or(files_context),
+                )
+                .with_images(images);
+                supplement.external_request_id = item.external_request_id.clone();
+                Ok((supplement, None))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, String>>()?;
         let mut tokens = Vec::with_capacity(external.len());
         for item in supplements
             .iter()

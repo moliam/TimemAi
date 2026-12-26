@@ -128,6 +128,7 @@ fn duplicates_invalid_names_and_oversized_lists_are_refused_not_normalized() {
         feishu_profile: Some("team-a".into()),
         feishu_app_id: Some("cli_a".into()),
         feishu_bindings: vec![binding("team-a", "cli_other"), binding("team-b", "cli_b")],
+        ..Default::default()
     };
     assert_eq!(
         corrupt.feishu_bindings(),
@@ -144,4 +145,21 @@ fn clearing_the_list_clears_the_legacy_fields_too() {
         serde_json::to_value(&settings).unwrap()["feishu_profile"],
         serde_json::Value::Null
     );
+}
+
+#[test]
+fn general_files_default_off_in_old_snapshots_and_round_trip_only_when_enabled() {
+    let old = settings_json();
+    assert!(old.get("general_attachments_enabled").is_none());
+    let mut settings: ExternalAccessSettings = serde_json::from_value(old.clone()).unwrap();
+    assert!(!settings.general_attachments_enabled);
+    settings.general_attachments_enabled = true;
+    let enabled = serde_json::to_value(&settings).unwrap();
+    assert_eq!(enabled["general_attachments_enabled"], true);
+    assert_eq!(
+        serde_json::from_value::<ExternalAccessSettings>(enabled).unwrap(),
+        settings
+    );
+    settings.general_attachments_enabled = false;
+    assert_eq!(serde_json::to_value(settings).unwrap(), old);
 }

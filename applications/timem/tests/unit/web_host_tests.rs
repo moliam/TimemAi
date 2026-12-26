@@ -11215,6 +11215,7 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
         session_work_file_size_bytes: 0,
     };
     WebSession {
+        file_generation: Default::default(),
         accepts_external_input: false,
         user_system_prompt: String::new(),
         external_access: Default::default(),
@@ -16439,7 +16440,7 @@ fn register_blocking_progress_worker(state: &AppState) -> String {
     session_id
 }
 
-fn register_real_worker(state: &AppState, name: &'static str) -> String {
+pub(super) fn register_real_worker(state: &AppState, name: &'static str) -> String {
     let ordinal = state.sessions.lock().unwrap().len() as u32;
     let session_id = unique_web_id("test_session");
     let context_id = test_context_id(&session_id);

@@ -1121,6 +1121,8 @@ fn provisional_content_arrives_before_server_can_finish_response() {
         .execute(
             &config,
             &request,
+            false,
+            &mut || Ok(None),
             Duration::from_secs(10),
             &mut || false,
             Some(&mut |part| {
@@ -1176,6 +1178,7 @@ fn stream_failure_is_audited_without_response_body() {
             .execute_model_http_request(
                 &config,
                 &request,
+                None,
                 &audit_file,
                 &mut || false,
                 &mut Some(&mut observer),
@@ -1231,7 +1234,14 @@ fn unsupported_reasoning_is_rejected_before_transport_initialization() {
     let mut client = test_http_client();
     let audit = test_audit_file("invalid-reasoning");
     let error = client
-        .execute_prepared_request_with_cache_fallback(&config, request, &audit, &mut || false, None)
+        .execute_prepared_request_with_cache_fallback(
+            &config,
+            request,
+            None,
+            &audit,
+            &mut || false,
+            None,
+        )
         .unwrap_err();
     assert!(
         error.starts_with("unsupported_reasoning_intensity:"),
@@ -1342,6 +1352,8 @@ fn responses_provisional_content_arrives_before_terminal() {
         .execute(
             &config,
             &request,
+            false,
+            &mut || Ok(None),
             Duration::from_secs(10),
             &mut || false,
             Some(&mut |part| {
@@ -1624,5 +1636,133 @@ fn synthesized_reasoning_delta_supports_openai_and_anthropic_shapes() {
             crate::model_transport::synthesized_reasoning_delta(body.as_bytes()).is_none(),
             "must not synthesize without plaintext reasoning: {body}"
         );
+    }
+}
+
+thread_local! {
+    static REVOKE_ON_AUDIT: std::cell::Cell<Option<crate::ExternalRequestRevocation>> = const { std::cell::Cell::new(None) };
+}
+pub(super) fn after_prepare_audit() {
+    if let Some(token) = REVOKE_ON_AUDIT.take() {
+        token.revoke();
+    }
+}
+
+fn guarded_fixture(listener: &TcpListener) -> (ModelServiceConfig, ModelInteractionRequest) {
+    let mut config = LocalLLMKeyFile {
+        api_key: "dummy".into(),
+        available_models: vec!["test-model".into()],
+    }
+    .to_model_service_config("test-model");
+    config.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let mut request=ModelInteractionRequest::inline("[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nlocal\n\n[BEGIN DELTA delta_id: pd_2, time_ms: 2]\n\n## RUNTIME\nexternal\n\n");
+    request.images_delta_id = Some("pd_1".into());
+    request
+        .images
+        .push(crate::ModelImagePart::new("image/png", "R1JFRU4="));
+    request.supplement_image_groups.push((
+        "pd_2".into(),
+        vec![crate::ModelImagePart::new("image/png", "UkVE")],
+    ));
+    (config, request)
+}
+
+#[test]
+fn controlled_post_rechecks_after_audit_before_submission() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (config, request) = guarded_fixture(&listener);
+    let audit = test_audit_file("recheck");
+    let token = crate::ExternalRequestRevocation::new();
+    REVOKE_ON_AUDIT.set(Some(token.clone()));
+    let server = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let mut stream = loop {
+            if let Ok((s, _)) = listener.accept() {
+                break s;
+            }
+            assert!(start.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(5));
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let wire = read_http_request(&mut stream);
+        stream
+            .write_all(&http_json_response(
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
+            ))
+            .unwrap();
+        wire
+    });
+    let response = test_http_client()
+        .stream_checked(
+            &config,
+            &request,
+            Some(&|_| !token.is_revoked()),
+            &audit,
+            &mut || false,
+            &mut |_| {},
+        )
+        .unwrap();
+    assert_eq!(response.content, "ok");
+    assert!(token.is_revoked());
+    let wire = server.join().unwrap();
+    let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
+    let headers = headers.to_ascii_lowercase();
+    assert!(!headers.contains("transfer-encoding:"));
+    assert_eq!(
+        headers
+            .lines()
+            .filter(|l| l.starts_with("content-length:"))
+            .collect::<Vec<_>>(),
+        [format!("content-length: {}", body.len())]
+    );
+    assert!(body.contains("data:image/png;base64,R1JFRU4="));
+    assert!(!body.contains("data:image/png;base64,UkVE"));
+}
+
+#[test]
+fn controlled_post_audit_failure_never_connects() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (config, request) = guarded_fixture(&listener);
+    let blocker = test_audit_file("blocked");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let result = test_http_client().stream_checked(
+        &config,
+        &request,
+        Some(&|_| true),
+        &blocker.join("audit.json"),
+        &mut || false,
+        &mut |_| {},
+    );
+    std::fs::remove_file(blocker).unwrap();
+    assert_eq!(result.unwrap_err(), "model_audit_write_failed:request");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn controlled_post_body_is_one_shot_only_for_guarded_requests() {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = Url::parse("http://127.0.0.1:9/").unwrap();
+    for controlled in [false, true] {
+        let builder = post_builder(
+            &client,
+            url.clone(),
+            HeaderMap::new(),
+            b"{}".to_vec(),
+            controlled,
+        );
+        assert_eq!(builder.try_clone().is_none(), controlled);
+        let request = builder.build().unwrap();
+        assert_eq!(request.try_clone().is_none(), controlled);
+        if controlled {
+            assert_eq!(request.headers()[reqwest::header::CONTENT_LENGTH], "2");
+        }
     }
 }

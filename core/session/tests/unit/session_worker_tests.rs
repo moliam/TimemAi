@@ -6823,6 +6823,414 @@ fn resident_refresh_is_consumed_once_and_never_triggers_a_followup_turn() {
     assert!(ui.take_resident_work_refresh().is_none());
 }
 
+/// Captures the interaction request the way the model sees it: the rendered
+/// prompt, the turn-start image ids and the supplement image groups (anchored
+/// per user delta). `call_model` must never be reached: image coverage rides
+/// the interaction request.
+struct ExternalAttachmentCaptureModel {
+    requests: Arc<Mutex<Vec<CapturedImageRequest>>>,
+    /// When set, the first call announces itself on `entered` and parks until
+    /// `release` is raised (honouring cancellation), so the test can enqueue a
+    /// busy request while the model is working.
+    block_first_call: Option<(Arc<Barrier>, Arc<std::sync::atomic::AtomicBool>)>,
+}
+
+#[derive(Clone)]
+struct CapturedImageRequest {
+    prompt: String,
+    turn_images: Vec<String>,
+    supplement_groups: Vec<(String, Vec<String>)>,
+}
+
+impl ModelClient for ExternalAttachmentCaptureModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _prompt: &str,
+        _audit_file: &std::path::Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        panic!("image-attachment coverage must observe the interaction request")
+    }
+    fn call_model_interaction(
+        &mut self,
+        _config: &ModelServiceConfig,
+        request: &agent_core::ModelInteractionRequest,
+        _audit_file: &std::path::Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        let call_no = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(CapturedImageRequest {
+                prompt: request.rendered_prompt.clone(),
+                turn_images: request
+                    .images
+                    .iter()
+                    .map(|image| image.id.clone())
+                    .collect(),
+                supplement_groups: request
+                    .supplement_image_groups
+                    .iter()
+                    .map(|(delta_id, images)| {
+                        (
+                            delta_id.clone(),
+                            images.iter().map(|image| image.id.clone()).collect(),
+                        )
+                    })
+                    .collect(),
+            });
+            requests.len()
+        };
+        if call_no == 1 {
+            if let Some((entered, release)) = self.block_first_call.as_ref() {
+                entered.wait();
+                while !release.load(Ordering::SeqCst) {
+                    if should_cancel() {
+                        return Err("cancelled_by_user".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            content: r#"{"status":"ALL_FINISHED","final_answer":"EXTERNAL_IMAGES_OK"}"#.to_string(),
+            model_name: "test-model".to_string(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        })
+    }
+}
+
+#[test]
+fn idle_external_request_keeps_its_images_and_context_in_the_first_model_request() {
+    // The Host hands idle external requests (with validated, encoded images
+    // and an attachment context) to the initial supplement batch. Session
+    // must not drop the images while building that batch: the first model
+    // request carries them as a supplement image group next to the request's
+    // own text, and the context rides as before.
+    let dir = tmp_dir("external_request_idle_images");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "external_request_idle_images", 1),
+        ExternalAttachmentCaptureModel {
+            requests: Arc::clone(&requests),
+            block_first_call: None,
+        },
+    );
+    let handle = worker.handle();
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+    let image = agent_core::ModelImagePart::with_id("image/png", "QUJD", "img_idle_a");
+    let image_id = image.id.clone();
+    let plain = agent_core::UserSupplement::external("req_idle_plain", "IDLE_PLAIN_BODY");
+    let mut with_image = agent_core::UserSupplement::external("req_idle_img", "IDLE_IMAGE_BODY")
+        .with_images(vec![image]);
+    with_image.additional_context = Some("uploaded files:\n- shot.png".to_string());
+    // The Host's admission path: one revocation token per request, bound by
+    // request key, so the idle batch is revocable exactly like a busy one.
+    handle
+        .run_external_request_turn_with_revocation_tokens(
+            vec![
+                (with_image, Some("agent_req_idle_img".to_string())),
+                (plain, None),
+            ],
+            &[
+                (
+                    "req_idle_img".to_string(),
+                    agent_core::ExternalRequestRevocation::new(),
+                ),
+                (
+                    "req_idle_plain".to_string(),
+                    agent_core::ExternalRequestRevocation::new(),
+                ),
+            ],
+        )
+        .expect("idle external turn should start");
+    loop {
+        if let CoreSessionWorkerEvent::TurnFinished { .. } = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("idle external turn should finish")
+        {
+            break;
+        }
+    }
+    let captured = requests.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        1,
+        "a single model request answers the whole turn"
+    );
+    let first = &captured[0];
+    assert!(
+        first
+            .prompt
+            .contains("EXTERNAL_REQUEST_WHILE_WORKING request_id=req_idle_img")
+            && first.prompt.contains("IDLE_IMAGE_BODY")
+            && first.prompt.contains("shot.png"),
+        "the request text and its attachment context are rendered"
+    );
+    assert!(
+        first
+            .prompt
+            .contains("EXTERNAL_REQUEST_WHILE_WORKING request_id=req_idle_plain"),
+        "a text-only request in the same batch is still rendered"
+    );
+    let group_ids: Vec<&str> = first
+        .supplement_groups
+        .iter()
+        .flat_map(|(_, images)| images.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        group_ids,
+        vec![image_id.as_str()],
+        "exactly the image attached to the external request reaches the model, anchored to a supplement group"
+    );
+    assert!(
+        first.turn_images.is_empty(),
+        "an external request's images are supplement images, not turn-start images"
+    );
+    drop(captured);
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn busy_external_request_with_images_and_context_rides_the_supplement_shuttle() {
+    // A request accepted while the model is working carries its images and
+    // attachment context on the supplement shuttle, under the same dedup and
+    // revocation contract as its text: the second model request renders it as
+    // a runtime observation (never a user question) with one supplement image
+    // group, a duplicate command id is acknowledged but rendered once, and a
+    // text-only request in the same batch is delivered alongside.
+    let dir = tmp_dir("external_request_busy_images");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "external_request_busy_images", 1),
+        ExternalAttachmentCaptureModel {
+            requests: Arc::clone(&requests),
+            block_first_call: Some((Arc::clone(&entered), Arc::clone(&release))),
+        },
+    );
+    let handle = worker.handle();
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+    handle
+        .run_turn("USER_TURN_BASE_SENTINEL", None)
+        .expect("worker should accept the user turn");
+    entered.wait();
+    let image = agent_core::ModelImagePart::with_id("image/jpeg", "U1VQ", "img_busy_a");
+    let image_id = image.id.clone();
+    let accepted = handle
+        .try_add_external_request_with_images_context_command_id_and_revocation_after(
+            "req_busy_img",
+            "BUSY_IMAGE_BODY",
+            Some("uploaded files:\n- photo.jpg".to_string()),
+            vec![image],
+            Some("agent_req_busy_img".to_string()),
+            agent_core::ExternalRequestRevocation::new(),
+            || Ok(()),
+        )
+        .expect("busy external request enqueue should not fail");
+    assert!(accepted, "an open mailbox accepts a busy external request");
+    let duplicate = handle
+        .try_add_external_request_with_images_context_command_id_and_revocation_after(
+            "req_busy_img",
+            "BUSY_IMAGE_BODY",
+            None,
+            Vec::new(),
+            Some("agent_req_busy_img".to_string()),
+            agent_core::ExternalRequestRevocation::new(),
+            || Ok(()),
+        )
+        .expect("duplicate enqueue should not fail");
+    assert!(duplicate, "a duplicate is acknowledged, not queued twice");
+    let text_only = handle
+        .try_add_external_request_with_command_id_after(
+            "req_busy_text",
+            "BUSY_TEXT_BODY",
+            Some("agent_req_busy_text".to_string()),
+            || Ok(()),
+        )
+        .expect("text-only external request enqueue should not fail");
+    assert!(
+        text_only,
+        "an open mailbox accepts a text-only external request"
+    );
+    release.store(true, Ordering::SeqCst);
+    loop {
+        if let CoreSessionWorkerEvent::TurnFinished { .. } = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("supplemented turn should finish")
+        {
+            break;
+        }
+    }
+    let captured = requests.lock().unwrap();
+    assert!(
+        captured.len() >= 2,
+        "the supplement must reach a second model request"
+    );
+    let second = &captured[1];
+    assert_eq!(
+        rendered_role_before(
+            &second.prompt,
+            "EXTERNAL_REQUEST_WHILE_WORKING request_id=req_busy_img"
+        ),
+        "runtime",
+        "an external request with images must never render as a user question"
+    );
+    assert!(
+        second.prompt.contains("BUSY_IMAGE_BODY") && second.prompt.contains("photo.jpg"),
+        "the busy request text and its attachment context are rendered"
+    );
+    assert_eq!(
+        second.prompt.matches("BUSY_IMAGE_BODY").count(),
+        1,
+        "a deduplicated request is rendered once"
+    );
+    assert!(
+        second
+            .prompt
+            .contains("EXTERNAL_REQUEST_WHILE_WORKING request_id=req_busy_text")
+            && second.prompt.contains("BUSY_TEXT_BODY"),
+        "the text-only entry still delivers its request in the same turn"
+    );
+    let group_ids: Vec<&str> = second
+        .supplement_groups
+        .iter()
+        .flat_map(|(_, images)| images.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        group_ids,
+        vec![image_id.as_str()],
+        "exactly the busy request's image reaches the model as a supplement image group"
+    );
+    drop(captured);
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_mixed_handoff_keeps_both_the_local_turn_images_and_the_external_request_images() {
+    // The Host's mixed handoff (`server.rs` unconsumed-supplement replay):
+    // the local user's input arrives as the turn input with its own images,
+    // while an external request in the same batch arrives as an initial
+    // supplement carrying its own images. Core drains the supplement first
+    // and seals its observation with its images; the turn's own images are
+    // registered afterwards. Both must reach the first model request: the
+    // local ones as turn images, the external ones as a supplement group.
+    let dir = tmp_dir("mixed_handoff_images");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "mixed_handoff_images", 1),
+        ExternalAttachmentCaptureModel {
+            requests: Arc::clone(&requests),
+            block_first_call: None,
+        },
+    );
+    let handle = worker.handle();
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+    let local = agent_core::ModelImagePart::with_id("image/png", "TE9D", "img_local_a");
+    let local_id = local.id.clone();
+    let external = agent_core::ModelImagePart::with_id("image/jpeg", "RVhU", "img_ext_a");
+    let external_id = external.id.clone();
+    let request = agent_core::UserSupplement::external("req_mixed_0", "MIXED_EXTERNAL_BODY")
+        .with_images(vec![external]);
+    handle
+        .run_turn_batch_with_supplements_images_and_revocation_tokens(
+            "USER_TURN_MIXED_LOCAL",
+            None,
+            Some("cmd_mixed_local".to_string()),
+            vec![(request, Some("agent_req_mixed_0".to_string()))],
+            vec![local],
+            &[(
+                "req_mixed_0".to_string(),
+                agent_core::ExternalRequestRevocation::new(),
+            )],
+        )
+        .expect("mixed handoff turn should start");
+    loop {
+        if let CoreSessionWorkerEvent::TurnFinished { .. } = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mixed handoff turn should finish")
+        {
+            break;
+        }
+    }
+    let captured = requests.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        1,
+        "a single model request answers the whole turn"
+    );
+    let first = &captured[0];
+    assert!(
+        first.prompt.contains("USER_TURN_MIXED_LOCAL")
+            && first
+                .prompt
+                .contains("EXTERNAL_REQUEST_WHILE_WORKING request_id=req_mixed_0"),
+        "both the local input and the external request are rendered"
+    );
+    assert_eq!(
+        first.turn_images,
+        vec![local_id.clone()],
+        "the local turn images reach the model as turn images"
+    );
+    let group_ids: Vec<&str> = first
+        .supplement_groups
+        .iter()
+        .flat_map(|(_, images)| images.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        group_ids,
+        vec![external_id.as_str()],
+        "the external request's own images survive the turn-image registration and reach the model as a supplement group"
+    );
+    drop(captured);
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Model for the mailbox-tail test: the first call parks on the barrier until
 /// released; every other call finishes immediately.
 struct RevocationTailModel {

@@ -2302,11 +2302,23 @@ pub struct TurnImageAttachment {
     /// Set by `context_compress` when the model did not list this id in
     /// `keep_attachments`; released images are no longer sent.
     pub released: bool,
+    /// The Host's revocation handle of the external request that carried
+    /// this image, if any. A revoked handle (the request was withdrawn, or
+    /// its final reply was recorded) stops the image from being replayed
+    /// into later model requests, exactly like `released`. `None` for the
+    /// turn input and the local user's own supplements.
+    pub revoked: Option<ExternalRequestRevocation>,
 }
 
 impl TurnImageAttachment {
     fn to_part(&self) -> ModelImagePart {
         ModelImagePart::with_id(&self.media_type, &self.data, &self.id)
+    }
+
+    /// Still on the wire: neither released by a compaction nor withdrawn by
+    /// its request's revocation handle.
+    fn is_live(&self) -> bool {
+        !self.released && self.revoked.as_ref().is_none_or(|t| !t.is_revoked())
     }
 }
 
@@ -2314,6 +2326,30 @@ impl TurnImageAttachment {
 pub enum TurnImageAnchor {
     TurnInput,
     Supplement(String),
+}
+
+/// Which block of a flushed delta a pending supplement's images anchor to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageAnchorIntent {
+    /// The delta's `User` component: the local user's own supplement text.
+    /// A RUNTIME-only delta must not take these, otherwise they would land
+    /// in a RUNTIME block.
+    UserBlock,
+    /// The delta's external-request RUNTIME observation (`runtime_input`
+    /// from `runtime`). The whole prompt renders into one user message, so
+    /// the provider anchors the image parts to that delta's marker inside
+    /// it; Core only has to accept a delta that carries that block.
+    ExternalRuntime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSupplementImages {
+    images: Vec<ModelImagePart>,
+    anchor: ImageAnchorIntent,
+    /// The external request's revocation handle for `ExternalRuntime`
+    /// images; carried into each attachment so a later revocation stops the
+    /// replay without a per-key history.
+    revoked: Option<ExternalRequestRevocation>,
 }
 
 pub const MAX_USER_SYSTEM_PROMPT_BYTES: usize = 8 * 1024;
@@ -2518,9 +2554,10 @@ pub struct AgentCore {
     turn_input_delta_id: Option<String>,
     pending_turn_input_delta: bool,
     /// Images of an accepted mid-turn supplement that are still waiting for
-    /// the user block they will be anchored to (the next flushed delta that
-    /// carries a `User` component, i.e. this supplement's own text).
-    pending_supplement_images: Option<Vec<ModelImagePart>>,
+    /// the delta they will be anchored to. `anchor` names which kind of
+    /// block in that delta may take them: the user's own block, or the
+    /// external request's RUNTIME observation block.
+    pending_supplement_images: Option<PendingSupplementImages>,
     /// Anchored mid-turn supplement images: `(user delta id, images)`. Every
     /// later round of the turn re-sends them at their own anchor so the model
     /// keeps seeing the picture the user sent while it was working.
@@ -2899,16 +2936,16 @@ impl AgentCore {
             ),
             "runtime_image_attachments",
         );
-        self.turn_image_attachments = images
-            .iter()
-            .map(|image| TurnImageAttachment {
+        // Initial external supplements may already own rows at first dispatch.
+        self.turn_image_attachments
+            .extend(images.iter().map(|image| TurnImageAttachment {
                 id: image.id.clone(),
                 media_type: image.media_type.clone(),
                 data: image.data.clone(),
                 anchor: TurnImageAnchor::TurnInput,
                 released: false,
-            })
-            .collect();
+                revoked: None,
+            }));
     }
 
     /// Images of the turn that are still live, as the protocol layer expects
@@ -2918,7 +2955,7 @@ impl AgentCore {
         let input = self
             .turn_image_attachments
             .iter()
-            .filter(|attachment| !attachment.released)
+            .filter(|attachment| attachment.is_live())
             .filter(|attachment| attachment.anchor == TurnImageAnchor::TurnInput)
             .map(TurnImageAttachment::to_part)
             .collect();
@@ -2926,7 +2963,7 @@ impl AgentCore {
         for attachment in self
             .turn_image_attachments
             .iter()
-            .filter(|attachment| !attachment.released)
+            .filter(|attachment| attachment.is_live())
         {
             if let TurnImageAnchor::Supplement(delta_id) = &attachment.anchor {
                 match groups.iter_mut().find(|(id, _)| id == delta_id) {
@@ -2945,7 +2982,7 @@ impl AgentCore {
         let keep: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
         let mut released = Vec::new();
         for attachment in &mut self.turn_image_attachments {
-            if !attachment.released && !keep.contains(attachment.id.as_str()) {
+            if attachment.is_live() && !keep.contains(attachment.id.as_str()) {
                 attachment.released = true;
                 released.push(attachment.id.clone());
             }
@@ -2974,7 +3011,7 @@ impl AgentCore {
         let lines: Vec<String> = self
             .turn_image_attachments
             .iter()
-            .filter(|attachment| !attachment.released)
+            .filter(|attachment| attachment.is_live())
             .map(|attachment| {
                 let origin = match &attachment.anchor {
                     TurnImageAnchor::TurnInput => "attached with the turn input",
@@ -5512,6 +5549,49 @@ impl AgentCore {
         })
     }
 
+    /// Queues a supplement's images for the next delta that carries the
+    /// block their intent names, and lists their ids in a runtime note next
+    /// to the supplement so the model can keep them across a compaction.
+    /// A no-op for a supplement without images.
+    fn submit_supplement_images(
+        &mut self,
+        images: &[ModelImagePart],
+        anchor: ImageAnchorIntent,
+        revoked: Option<ExternalRequestRevocation>,
+    ) {
+        if images.is_empty() {
+            return;
+        }
+        let pending =
+            self.pending_supplement_images
+                .get_or_insert_with(|| PendingSupplementImages {
+                    images: Vec::new(),
+                    anchor,
+                    revoked: None,
+                });
+        debug_assert_eq!(pending.anchor, anchor, "one batch, one anchor intent");
+        pending.images.extend(images.iter().cloned());
+        if pending.revoked.is_none() {
+            pending.revoked = revoked;
+        }
+        // The ids ride in the same pending batch as the supplement text.
+        // Never submit them from inside a flush: that re-enters the flush
+        // loop.
+        self.submit_prompt_component(
+            PromptComponentRole::system(),
+            "runtime_note",
+            format!(
+                "Image attachments of the supplement above (id: media type): {}. Same rule as the turn's images: list an id in `context_compress.keep_attachments` to keep it visible across a compression, otherwise it is released.",
+                images
+                    .iter()
+                    .map(|image| format!("{}: {}", image.id, image.media_type))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "runtime_image_attachments",
+        );
+    }
+
     pub fn append_user_supplements_with_context_and_audit(
         &mut self,
         supplements: impl IntoIterator<Item = UserSupplement>,
@@ -5532,6 +5612,15 @@ impl AgentCore {
                 .is_some_and(ExternalRequestRevocation::is_revoked)
             {
                 continue;
+            }
+            // An external request with images seals the components queued
+            // before it first, so its context, its observation and its
+            // images all land in one delta of their own. Without images the
+            // request keeps riding the next flush like any runtime note.
+            let seals_own_delta =
+                supplement.external_request_id.is_some() && !supplement.images.is_empty();
+            if seals_own_delta {
+                self.flush_pending_prompt_components();
             }
             let text = supplement.text.trim();
             if text.is_empty() {
@@ -5560,6 +5649,13 @@ impl AgentCore {
                 // renders as a runtime observation with an explicit origin
                 // and the requester's key, so a structured reply can be routed
                 // back to exactly that requester by the Host.
+                //
+                // With images the batch before it was sealed above, so the
+                // context, the observation and the images land in one delta;
+                // the images anchor to that delta's RUNTIME block by intent,
+                // not by pretending the request is the user (the component
+                // role stays `System`).
+                let with_images = !supplement.images.is_empty();
                 self.submit_prompt_component(
                     PromptComponentRole::system(),
                     "runtime_input",
@@ -5567,6 +5663,17 @@ impl AgentCore {
                     "runtime",
                 );
                 self.submit_worker_roles(roles);
+                if with_images {
+                    self.submit_supplement_images(
+                        &supplement.images,
+                        ImageAnchorIntent::ExternalRuntime,
+                        supplement.revoked.clone(),
+                    );
+                    // Seal the observation together with its images now; a
+                    // later flush could otherwise seal the observation alone
+                    // and leave the images without their block.
+                    self.flush_pending_prompt_components();
+                }
                 // The key becomes answerable only now that the model has
                 // actually seen it; the Host's own pending set is not used.
                 // A revoked handle was skipped above, so the only refusal
@@ -5589,29 +5696,11 @@ impl AgentCore {
             };
             self.submit_prompt_component(role, kind, text, source);
             self.submit_worker_roles(roles);
-            if !supplement.images.is_empty() {
-                // Several supplements in one batch flush together; anchor all
-                // of their images to the same user block.
-                let pending = self.pending_supplement_images.get_or_insert_with(Vec::new);
-                pending.extend(supplement.images.iter().cloned());
-                // The ids ride in the same pending batch as the supplement
-                // text. Never submit them from inside a flush: that re-enters
-                // the flush loop.
-                self.submit_prompt_component(
-                    PromptComponentRole::system(),
-                    "runtime_note",
-                    format!(
-                        "Image attachments of the supplement above (id: media type): {}. Same rule as the turn's images: list an id in `context_compress.keep_attachments` to keep it visible across a compression, otherwise it is released.",
-                        supplement
-                            .images
-                            .iter()
-                            .map(|image| format!("{}: {}", image.id, image.media_type))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    "runtime_image_attachments",
-                );
-            }
+            // Several supplements in one batch flush together; anchor all
+            // of their images to the same user block. The ids ride in the
+            // same pending batch as the supplement text. Never submit them
+            // from inside a flush: that re-enters the flush loop.
+            self.submit_supplement_images(&supplement.images, ImageAnchorIntent::UserBlock, None);
             added = true;
         }
         added.then(|| CoreStep::NeedModel {
@@ -8066,22 +8155,35 @@ Runtime tool_call ids:",
                 self.turn_input_delta_id = Some(delta_id.clone());
             }
         }
-        // A supplement's images anchor to the delta that carries that
-        // supplement's own text; the binding is consumed on that flush.
-        if carries_user_block {
-            if let Some(images) = self.pending_supplement_images.take() {
-                if !images.is_empty() {
-                    for image in &images {
+        // A supplement's images anchor to the delta that carries the block
+        // named by their intent; the binding is consumed on that flush. The
+        // intent is decided by Core when the images are accepted, so a
+        // RUNTIME-only delta takes images only when they belong to an
+        // external request's observation, never the user's own.
+        let takes_images = match &self.pending_supplement_images {
+            None => false,
+            Some(pending) => match pending.anchor {
+                ImageAnchorIntent::UserBlock => carries_user_block,
+                ImageAnchorIntent::ExternalRuntime => components.iter().any(|component| {
+                    component.kind == "runtime_input" && component.source == "runtime"
+                }),
+            },
+        };
+        if takes_images {
+            if let Some(pending) = self.pending_supplement_images.take() {
+                if !pending.images.is_empty() {
+                    for image in &pending.images {
                         self.turn_image_attachments.push(TurnImageAttachment {
                             id: image.id.clone(),
                             media_type: image.media_type.clone(),
                             data: image.data.clone(),
                             anchor: TurnImageAnchor::Supplement(delta_id.clone()),
                             released: false,
+                            revoked: pending.revoked.clone(),
                         });
                     }
                     self.supplement_image_groups
-                        .push((delta_id.clone(), images));
+                        .push((delta_id.clone(), pending.images));
                 }
             }
         }

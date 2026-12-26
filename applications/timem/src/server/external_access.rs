@@ -292,6 +292,7 @@ pub(super) struct Update {
     /// Host default, written as `None`), or `true`/`false` (explicit).
     #[serde(default, deserialize_with = "present_option_bool")]
     general_enabled: Option<Option<bool>>,
+    general_attachments_enabled: Option<bool>,
     /// Legacy single-binding field: present (possibly `null`) when a legacy
     /// client describes the whole binding list with it. A multi-binding
     /// client omits the field entirely.
@@ -307,6 +308,7 @@ pub(super) struct Update {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Previous {
+    general_attachments_enabled: Option<bool>,
     general_enabled: Option<bool>,
     feishu_profile: Option<String>,
     /// Present when the client knows the multi-binding shape; its absence
@@ -450,6 +452,7 @@ fn projection(
         "mem_epoch": *epoch,
         "api_available": state.agent_api.enabled(),
         "general_enabled": session.external_access.general_enabled,
+        "general_attachments_enabled":session.external_access.general_attachments_enabled,
         "feishu_profile": session.external_access.feishu_profile,
         "feishu_running": primary.as_ref().is_some_and(|b| b["running"] == Value::Bool(true)),
         "feishu_bindings": bindings,
@@ -934,9 +937,36 @@ fn list_settings(
     }
 }
 
+fn apply_general_files(
+    update: &Update,
+    saved: &ExternalAccessSettings,
+    next: &mut ExternalAccessSettings,
+) -> Result<(), Failure> {
+    if update.general_attachments_enabled.is_some()
+        && update.previous.general_attachments_enabled != Some(saved.general_attachments_enabled)
+    {
+        return Err(CONFLICT);
+    }
+    if update.general_attachments_enabled == Some(true) && next.general_enabled != Some(true) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "attachment_access_invalid",
+        ));
+    }
+    next.general_attachments_enabled = next.general_enabled == Some(true)
+        && update
+            .general_attachments_enabled
+            .unwrap_or(saved.general_enabled == Some(true) && saved.general_attachments_enabled);
+    Ok(())
+}
+
 fn saved_matches(session: &super::WebSession, previous: &Previous) -> Result<(), Failure> {
     let saved = &session.external_access;
-    if saved.general_enabled != previous.general_enabled {
+    if saved.general_enabled != previous.general_enabled
+        || previous
+            .general_attachments_enabled
+            .is_some_and(|seen| seen != saved.general_attachments_enabled)
+    {
         return Err(CONFLICT);
     }
     // A legacy client saw one binding; it may still save when exactly that
@@ -1022,6 +1052,11 @@ fn persist(
         // Scoped requests of a revoked binding lose their permit with the
         // binding itself; the general API and every other binding are
         // untouched unless they are the ones being changed.
+        if session.external_access.general_attachments_enabled != next.general_attachments_enabled
+            || session.external_access.general_enabled != next.general_enabled
+        {
+            session.file_generation = Default::default();
+        }
         state.agent_api.revoke_removed(id, next);
         session.external_access.clone_from(next);
         if let Ok(manager) = state.manager.lock() {
@@ -1343,7 +1378,7 @@ pub(super) async fn put(
         .into_iter()
         .filter_map(|b| b.app_id.map(|app_id| (b.profile, app_id)))
         .collect();
-    let next = match requested {
+    let mut next = match requested {
         // The Feishu list is untouched, but the General API flag in the same
         // PUT is still a change and must take effect.
         Requested::Unchanged => unchanged_settings(&saved, update.general_enabled),
@@ -1360,6 +1395,9 @@ pub(super) async fn put(
     };
     let worker = state.clone();
     let key = id.clone();
+    if let Err(failure) = apply_general_files(&update, &saved, &mut next) {
+        return error(failure);
+    }
     let candidate = next.clone();
     let previous = update.previous;
     let revoked = match tokio::task::spawn_blocking(move || {

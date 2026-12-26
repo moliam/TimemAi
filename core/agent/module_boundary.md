@@ -162,9 +162,25 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   only while a key is answerable, never reads a destination from the model, and
   treats the Host receipt as binding-only (`recorded` is not delivery). Core
   never routes `final_answer`, `free_talk` or stream text to a requester, and
-  `begin_turn` drops every key. A `final=false` message or a Host `closed`
-  receipt is the only thing besides a recorded final answer that changes key
-  liveness. The Host's external-reply guidance (`ExternalReplyGuidance`) is a
+  `begin_turn` drops every key. Key liveness is one-way and lives with the
+  request: the Host mints an `ExternalRequestRevocation` handle per admitted
+  request and hands it to Core on the supplement; Core never registers a
+  revoked handle (the supplement is skipped entirely: no audit entry, no
+  prompt component, no key), treats a revoked handle as not answerable, and
+  clears revoked entries before judging the key bound. There is no release
+  channel and no closed-key history: a revoked request is simply never
+  answerable again in this turn, and the next turn starts clean. Images the
+  request carries anchor to the delta of its own RUNTIME observation by an
+  explicit `ExternalRuntime` anchor intent, never by rendering the request as
+  the user (the component stays `System`, kind `runtime_input`); the whole
+  prompt renders into one user message, so the provider anchors the parts to
+  that delta's marker. Each such attachment keeps the same handle: a revoked
+  handle (withdrawn request, or final reply recorded) stops the image from
+  being replayed into later requests exactly like a compaction release, with
+  no per-key history. Core checks each original delta at model dispatch and
+  each application-level streaming POST (including cache fallback and redirects).
+  Already submitted transport bytes cannot be recalled. Filtering does not
+  erase historical text or immediately free the image table. The Host's external-reply guidance (`ExternalReplyGuidance`) is a
   runtime-only switch that renders a separate Resident section whenever external
   access is enabled, even before a request arrives. The receiving Agent retains
   responsibility for replying as needed after delegated or local work completes.

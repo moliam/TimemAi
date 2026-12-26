@@ -401,3 +401,7 @@ restores the backup and leaves the old listener active; rollback errors are expl
 click. After graceful shutdown, `lib.rs` drops the runtime and workspace lock
 before releasing the waiting child. A later bind or MEM failure is not covered
 by automatic rollback. The old `/restart` route remains gated on pending restart.
+
+### General HTTP file input
+
+Explicit General access and a separate default-off file grant are both required. The Host binds a request to the current in-memory grant before reading its body, revalidates it at admission and stages bounded PNG or UTF-8 files outside local drafts. It passes each image with its request revocation handle to Session. Closing a turn removes staged files. Managed requests cannot attach files; file replies are not supported.

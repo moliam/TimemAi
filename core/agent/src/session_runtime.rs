@@ -210,6 +210,27 @@ pub trait ModelClient {
         self.call_model_interaction(config, request, audit_file, should_cancel)
     }
 
+    /// Core-internal dispatch hook for clients that issue additional POSTs.
+    /// Single-send clients receive the already filtered attempt as before.
+    #[doc(hidden)]
+    fn stream_checked(
+        &mut self,
+        config: &ModelServiceConfig,
+        request: &ModelInteractionRequest,
+        _live: Option<&dyn Fn(&str) -> bool>,
+        audit_file: &Path,
+        should_cancel: &mut dyn FnMut() -> bool,
+        on_content: &mut dyn FnMut(&serde_json::Value),
+    ) -> Result<LlmResponse, String> {
+        self.call_model_interaction_streaming(
+            config,
+            request,
+            audit_file,
+            should_cancel,
+            on_content,
+        )
+    }
+
     /// Provider-native context compaction over the endpoint's own transport.
     /// The default declines; the turn then falls back to the model-driven
     /// `context_compress` request in the same round.
@@ -942,6 +963,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     &mut response_preview,
                     !failover.is_empty(),
                     &mut consecutive_endpoint_failures,
+                    core,
                     rounds,
                 );
                 match model_call {
@@ -1636,11 +1658,26 @@ fn call_model_with_system_retries(
     preview: &mut TurnResponsePreview,
     failover_available: bool,
     consecutive_failures: &mut u32,
+    core: &AgentCore,
     round: u32,
 ) -> Result<ModelCallOutcome<LlmResponse>, String> {
     let retry_policy = model_system_retry_policy();
     let mut total_model_wait = Duration::ZERO;
     let mut total_retry_wait = Duration::ZERO;
+    // External image supplements seal their own delta. Never key permission
+    // by a content-derived image id: two sources may supply identical bytes.
+    let grants: std::collections::HashMap<_, _> = core
+        .turn_image_attachments
+        .iter()
+        .filter_map(|a| {
+            if let crate::TurnImageAnchor::Supplement(delta) = &a.anchor {
+                Some((delta.as_str(), a.revoked.as_ref()?))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let live = |delta: &str| grants.get(delta).is_none_or(|token| !token.is_revoked());
     let mut effective_request = request.clone();
     let mut parallel_tool_control_omitted = false;
     let mut reasoning_input_rejected = false;
@@ -1670,9 +1707,22 @@ fn call_model_with_system_retries(
         let mut finish = NativeFinishSummaryStream::default();
         let shared_ui = std::cell::RefCell::new(&mut *ui);
         let mut preview_error = false;
-        let result = model_client.call_model_interaction_streaming(
+        // The request assembled for the UI may now be stale, including on
+        // the first attempt. Preserve any protocol fallback edits but take
+        // the live supplement set again at each model-client dispatch.
+        if !effective_request.supplement_image_groups.is_empty() {
+            effective_request
+                .supplement_image_groups
+                .retain(|(delta, _)| live(delta));
+        }
+        let result = model_client.stream_checked(
             config,
             &effective_request,
+            effective_request
+                .supplement_image_groups
+                .iter()
+                .any(|(delta, _)| grants.contains_key(delta.as_str()))
+                .then_some(&live as &dyn Fn(&str) -> bool),
             audit_file,
             &mut || {
                 // The transport polls this predicate while it waits for the

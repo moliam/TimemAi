@@ -75,6 +75,7 @@ const RESULT_RETENTION: Duration = Duration::from_secs(600);
 struct ScopedRequest {
     revoked: agent_core::ExternalRequestRevocation,
     permit: Access,
+    files: NativeFiles,
     session: String,
     context: String,
     worker: String,
@@ -84,12 +85,13 @@ struct ScopedRequest {
     closed_at: Option<Instant>,
 }
 
+// All ways of losing the authoritative request (including MEM switch,
+// explicit revocation and admission failure) invalidate undrained copies.
 impl Drop for ScopedRequest {
     fn drop(&mut self) {
         self.revoked.revoke();
     }
 }
-
 impl std::fmt::Debug for ScopedRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScopedRequest").finish_non_exhaustive()
@@ -135,6 +137,7 @@ impl ScopedRequest {
 }
 
 pub(super) fn close_turn(state: &AppState, session: &str, turn: Option<&str>) {
+    let mut released = Vec::new();
     if let Ok(mut scoped) = state.agent_api.scoped.lock() {
         for request in scoped
             .values_mut()
@@ -142,6 +145,9 @@ pub(super) fn close_turn(state: &AppState, session: &str, turn: Option<&str>) {
         {
             request.revoked.revoke();
             request.closed_at.get_or_insert_with(Instant::now);
+            if !request.files.0.is_empty() {
+                released.push(std::mem::take(&mut request.files));
+            }
         }
     }
 }
@@ -254,7 +260,8 @@ impl AgentApi {
         }
     }
 
-    /// Revoke by saved identity even if a gateway has already stopped.
+    /// Drop only the authorizations that changed. Dropping a scoped request
+    /// invalidates every outstanding copy, including undrained supplements.
     pub(super) fn revoke_removed(
         &self,
         session: &str,
@@ -266,10 +273,10 @@ impl AgentApi {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, r| {
                 r.session != session
-                    || match &r.permit.binding {
+                    || (match &r.permit.binding {
                         Some(binding) => bindings.contains(binding),
                         None => next.general_enabled == Some(true),
-                    }
+                    } && (!r.permit.requires_files || r.permit.files_allowed_by(next)))
             });
     }
 
@@ -344,10 +351,31 @@ pub(super) struct Access {
     gateway_token: Option<String>,
     binding: Option<agent_core::session_store::FeishuBinding>,
     result_scope: Option<String>,
+    incoming: Option<std::sync::Arc<Vec<Incoming>>>,
+    requires_files: bool,
+    file_generation: std::sync::Arc<()>,
 }
 
 impl Access {
+    fn files_allowed_by(
+        &self,
+        settings: &agent_core::session_store::ExternalAccessSettings,
+    ) -> bool {
+        self.binding.is_none()
+            && self.gateway_token.is_none()
+            && settings.general_enabled == Some(true)
+            && settings.general_attachments_enabled
+    }
+
+    fn files_allowed(&self, session: &WebSession) -> bool {
+        self.files_allowed_by(&session.external_access)
+            && std::sync::Arc::ptr_eq(&self.file_generation, &session.file_generation)
+    }
+
     fn allows(&self, state: &AppState, id: &str, session: &WebSession) -> bool {
+        if self.requires_files && !self.files_allowed(session) {
+            return false;
+        }
         match &self.gateway_token {
             Some(token) => state.external_access.allows(id, token, self.epoch),
             None => external_access::general_enabled(
@@ -379,6 +407,9 @@ pub(super) fn submit_scoped(
             .lock()
             .map_err(|_| "session_store_poisoned")?;
         let session = sessions.get(session_id).ok_or("session_not_found")?;
+        if !permit.allows(state, session_id, session) {
+            return Err("external_access_disabled".into());
+        }
         if permit.gateway_token.is_none() && session.external_access.general_enabled != Some(true) {
             return Ok(None); // CLI compatibility does not authorize the scoped role.
         }
@@ -415,6 +446,7 @@ pub(super) fn submit_scoped(
         )
     };
     let key = fresh_request_id().map_err(|_| "entropy_unavailable")?;
+    let revoked = agent_core::ExternalRequestRevocation::new();
     {
         let mut scoped = state
             .agent_api
@@ -437,8 +469,12 @@ pub(super) fn submit_scoped(
         scoped.insert(
             key.clone(),
             ScopedRequest {
-                revoked: agent_core::ExternalRequestRevocation::new(),
-                permit: permit.clone(),
+                revoked: revoked.clone(),
+                permit: Access {
+                    incoming: None,
+                    ..permit.clone()
+                },
+                files: NativeFiles::default(),
                 session: session_id.to_owned(),
                 context,
                 worker,
@@ -450,26 +486,69 @@ pub(super) fn submit_scoped(
         );
     }
     let result = (|| {
+        let files = stage(
+            state,
+            session_id,
+            permit
+                .incoming
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )?;
+        let attachments = files.0.clone();
+        {
+            let mut scoped = state
+                .agent_api
+                .scoped
+                .lock()
+                .map_err(|_| "external_requests_unavailable")?;
+            let request = scoped.get_mut(&key).ok_or("external_request_closed")?;
+            if request.closed_at.is_some() {
+                return Err("external_request_closed".into());
+            }
+            request.files = files;
+        }
         if current.is_some() {
             let worker = super::refresh_worker_residents(state, session_id)?;
             let mut turn = None;
+            let spec = {
+                let sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned")?;
+                let session = sessions.get(session_id).ok_or("session_not_found")?;
+                if !permit.allows(state, session_id, session) {
+                    return Err("external_access_disabled".into());
+                }
+                session
+                    .runtime
+                    .settings
+                    .config
+                    .response_protocol
+                    .suite()
+                    .prompt_boundaries()
+            };
             let queued = worker
                 .try_add_external_request_with_images_context_command_id_and_revocation_after(
                     &key,
                     &text,
-                    None,
-                    Vec::new(),
+                    super::external_files_context(&attachments, spec),
+                    super::turn_image_parts(&attachments)?,
                     Some(command.into()),
-                    revocation_token(state, session_id, &key)?.1,
+                    revoked,
                     || {
-                        turn = Some(super::append_turn_supplement_with_selected_attachments(
+                        turn = Some(super::append_turn_user_entry_with_attachments_scoped(
                             state,
                             session_id,
-                            text.clone(),
-                            Some(&[]),
-                            Some(command),
-                            Vec::new(),
-                            EXTERNAL_SUPPLEMENT_KIND,
+                            super::TurnUserEntryInput {
+                                kind: EXTERNAL_SUPPLEMENT_KIND,
+                                text: text.clone(),
+                                attachments: attachments.clone(),
+                                attachment_ids: Some(&[]),
+                                command_id: Some(command),
+                                worker_roles: Vec::new(),
+                            },
+                            current.as_deref(),
                         )?);
                         Ok(())
                     },
@@ -487,7 +566,7 @@ pub(super) fn submit_scoped(
             }
             super::settle_closed_primary_turn(state, session_id)?;
         }
-        super::submit_turn_with_external_key(state, session_id, text, command, &key)
+        super::submit_turn_with_external_key(state, session_id, text, command, &key, attachments)
     })();
     if result.is_err() {
         if let Ok(mut scoped) = state.agent_api.scoped.lock() {
@@ -602,14 +681,17 @@ fn access(
         })
         .transpose()?;
     let (result_scope, binding) = identity.unzip();
+    let sessions = state.sessions.lock().map_err(|_| not_found())?;
+    let session = sessions.get(id).ok_or_else(not_found)?;
     let permit = Access {
+        file_generation: session.file_generation.clone(),
         binding,
         epoch: *epoch,
+        incoming: None,
+        requires_files: false,
         result_scope,
         gateway_token: gateway_token.map(str::to_owned),
     };
-    let sessions = state.sessions.lock().map_err(|_| not_found())?;
-    let session = sessions.get(id).ok_or_else(not_found)?;
     if !permit.allows(state, id, session) {
         return Err(not_found());
     }
@@ -704,6 +786,87 @@ pub(super) struct SubmitRequest {
     #[serde(default)]
     request_id: Option<String>,
     text: Option<String>,
+    #[serde(default)]
+    attachments: Vec<Incoming>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Incoming {
+    name: String,
+    media_type: String,
+    data_base64: String,
+}
+
+fn valid_png(bytes: &[u8]) -> bool {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_limits(png::Limits {
+        bytes: 16 * 1024 * 1024,
+    });
+    let Ok(mut reader) = decoder.read_info() else {
+        return false;
+    };
+    let info = reader.info();
+    if info.animation_control.is_some()
+        || info.width > 4096
+        || info.height > 4096
+        || info.width * info.height > 4_000_000
+    {
+        return false;
+    }
+    while let Ok(row) = reader.next_row() {
+        if row.is_none() {
+            return reader.finish().is_ok();
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct NativeFiles(Vec<super::WebAttachment>);
+impl Drop for NativeFiles {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            super::remove_native_upload(std::path::Path::new(&file.path));
+        }
+    }
+}
+fn stage(state: &AppState, id: &str, inputs: &[Incoming]) -> Result<NativeFiles, String> {
+    use base64::Engine as _;
+    let mut files = NativeFiles::default();
+    let mut remaining = 2 * 1024 * 1024usize;
+    for item in inputs {
+        let bad = "attachment_invalid";
+        let name = super::sanitize_upload_name(&item.name).map_err(|_| bad)?;
+        if item.name.contains(['/', '\\'])
+            || item.name.chars().any(char::is_control)
+            || item.name.chars().count() > 160
+        {
+            return Err(bad.into());
+        }
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(&item.data_base64)
+            .map_err(|_| bad)?;
+        remaining = remaining.checked_sub(data.len()).ok_or(bad)?;
+        if data.is_empty()
+            || !match item.media_type.as_str() {
+                "image/png" => name.to_ascii_lowercase().ends_with(".png") && valid_png(&data),
+                "text/plain" => {
+                    name.to_ascii_lowercase().ends_with(".txt")
+                        && !data.contains(&0)
+                        && std::str::from_utf8(&data).is_ok()
+                }
+                _ => false,
+            }
+        {
+            return Err(bad.into());
+        }
+        files
+            .0
+            .push(super::write_native_upload(state, id, name, &data)?);
+    }
+    Ok(files)
 }
 
 fn request_summary(
@@ -728,16 +891,55 @@ pub(super) async fn submit(
     Path(session_id): Path<String>,
     Query(query): Query<AuthedQuery>,
     headers: HeaderMap,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> Response {
-    let permit = match access(&state, &session_id, query.token.as_deref(), &headers, peer) {
+    let mut permit = match access(&state, &session_id, query.token.as_deref(), &headers, peer) {
         Ok(permit) => permit,
         Err(response) => return response,
+    };
+    if !try_acquire_slot(&state.agent_api.submitting, MAX_CONCURRENT_SUBMITS) {
+        return api_error(StatusCode::TOO_MANY_REQUESTS, "api_busy", None);
+    }
+    struct SubmitGuard(std::sync::Arc<AgentApi>);
+    impl Drop for SubmitGuard {
+        fn drop(&mut self) {
+            self.0.submitting.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let guard = SubmitGuard(state.agent_api.clone());
+
+    // Authenticate and reserve capacity before buffering a multi-MiB upload.
+    use axum::extract::FromRequest;
+    let body = match tokio::time::timeout(
+        Duration::from_secs(20),
+        Bytes::from_request(request, &()),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => return api_error(StatusCode::REQUEST_TIMEOUT, "body_timeout", None),
     };
     let request: SubmitRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(_) => return api_error(StatusCode::BAD_REQUEST, "body_invalid", None),
     };
+    if !request.attachments.is_empty() {
+        permit.requires_files = true;
+        if read_session(&state, &session_id, &permit, |session| {
+            permit.files_allowed(session)
+        }) != Some(true)
+        {
+            return api_error(StatusCode::FORBIDDEN, "attachments_disabled", None);
+        }
+        if request.attachments.len() > 4 {
+            return api_error(StatusCode::BAD_REQUEST, "attachment_invalid", None);
+        }
+        permit.incoming = Some(std::sync::Arc::new(request.attachments));
+    } else if body.len() > 64 * 1024 {
+        return api_error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", None);
+    }
+    drop(body);
     let request_id = match request.request_id {
         Some(id) => {
             if let Err(response) = validate_request_id(&id) {
@@ -774,17 +976,6 @@ pub(super) async fn submit(
             "request_id": request_id, "turn_id": turn_id, "duplicate": true, "terminal": terminal, "scoped": scoped, "parallel_waits": scoped,
         }))).into_response();
     }
-
-    if !try_acquire_slot(&state.agent_api.submitting, MAX_CONCURRENT_SUBMITS) {
-        return api_error(StatusCode::TOO_MANY_REQUESTS, "api_busy", None);
-    }
-    struct SubmitGuard(std::sync::Arc<AgentApi>);
-    impl Drop for SubmitGuard {
-        fn drop(&mut self) {
-            self.0.submitting.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    let guard = SubmitGuard(state.agent_api.clone());
 
     let command = ClientCommand::TurnSubmit {
         session_id: session_id.clone(),
@@ -881,6 +1072,7 @@ pub(super) async fn submit(
 
 fn command_error(error: &str) -> Response {
     let (status, code) = match error {
+        "attachment_invalid" => (StatusCode::BAD_REQUEST, "attachment_invalid"),
         "external_access_disabled" => return not_found(),
         "session_not_found" => (StatusCode::NOT_FOUND, "session_not_found"),
         "session_busy" | "turn_already_active_use_supplement" | "turn_already_active" => {
@@ -1226,7 +1418,11 @@ mod tests {
                 gateway_token: None,
                 binding: None,
                 result_scope: None,
+                incoming: None,
+                requires_files: false,
+                file_generation: Default::default(),
             },
+            files: NativeFiles::default(),
             session: "a".into(),
             context: "c".into(),
             worker: "w".into(),
@@ -1356,3 +1552,7 @@ mod tests {
         assert!(capped.unwrap().len() <= OUTPUT_CAP);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/external_attachment_tests.rs"]
+mod external_attachment_tests;

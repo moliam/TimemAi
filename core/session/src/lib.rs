@@ -941,7 +941,12 @@ impl CoreSessionWorkerHandle {
                         }),
                         text: supplement.text,
                         additional_context: supplement.additional_context,
-                        images: Vec::new(),
+                        // The Host validated and encoded the images; an idle
+                        // external request arrives with them attached exactly
+                        // like a mid-turn supplement, and Core anchors them to
+                        // the request's own external runtime observation delta
+                        // (never to a user block).
+                        images: supplement.images,
                         command_id,
                         system_input: supplement.system_input,
                         external_request_id: supplement.external_request_id,

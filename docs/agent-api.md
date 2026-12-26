@@ -32,7 +32,7 @@ All bodies are JSON. Errors are `{"error": "<code>", "detail": "..."?}`.
 | Method & path | Purpose |
 |---|---|
 | `GET /api/agent/v1/sessions/:session_id/status` | Session state, busy flag, queue length, current Turn summary and Core activity |
-| `POST /api/agent/v1/sessions/:session_id/requests` | Submit one question. Body `{"request_id"?: "req_…", "text": "…"}` (≤16 KiB). Returns `202` with `turn_id` |
+| `POST /api/agent/v1/sessions/:session_id/requests` | Submit one question. Body `{"request_id"?: "req_…", "text": "…"}` (`text` ≤16 KiB). Returns `202` with `turn_id` |
 | `GET /api/agent/v1/sessions/:session_id/requests/:request_id?wait_ms=N` | Result of that request. Waits up to `N` ms (cap 300000) for a terminal Turn, then returns the current projection |
 | `GET /api/agent/v1/sessions/:session_id/outputs` | Recent visible output of the current/latest Turn: activity, streamed text, final answer |
 
@@ -50,6 +50,8 @@ answer exists yet), `session_busy`.
 - **Input origin is explicit.** Direct WebUI messages remain local user input. The runtime labels external HTTP messages separately and tells the model to keep sources apart. Inherited `--agent-api` calls still use their legacy `final_answer` result, but their input is tagged `EXTERNAL_REQUEST_NO_KEY` rather than treated as local input.
 - **Model-chosen replies.** A scoped POST advertises `scoped: true` and `parallel_waits: true`. Poll its result with `after_reply_seq=N` (initially `0`); `replies` contains only newer `{seq, text, final}` items, up to four total per request. A new reply or a terminal outcome ends the long wait early. `outcome` is `completed` after a final reply, `unanswered` if the request closes without one, and `null` while pending. There is no automatic acknowledgement or final-answer fallback. Reply text is retained in bounded Host memory for up to ten minutes after closure and is not replayed on restart.
 - **Registration is visible, not delivery.** Every reply the Host registers (`recorded`) is announced to the WebUI timeline as a sanitized `core.external.reply.recorded` notice carrying only `{channel, phase}` (`channel` is `http` or `feishu`). The request key and reply body never reach the WebUI, and the raw `external_reply` tool row is suppressed there. The notice means "registered by the Host for the requester to collect", not "received by the external side"; failed, closed, unknown or invalid replies produce no notice.
+- **General HTTP only, default off.** Enable `general_attachments_enabled: true` on the Agent's external-access settings PUT only with explicit `general_enabled: true`. Include the saved `previous.general_attachments_enabled` from GET; stale or missing values for a grant edit return 409. An older PUT omitting the file flag preserves the grant only while General stays explicitly enabled. Turning General off or inheriting the launch setting clears the grant. Re-enabling General alone does not restore it. Managed callers cannot attach files. Revocation stops future submissions, not bytes already submitted or historical text.
+- **Bounded uploads.** Include `attachments: [{"name":"note.txt","media_type":"text/plain","data_base64":"SGk="}]` with nonempty request text. Up to four files, 2 MiB decoded in total, 3 MiB request body; text-only bodies retain the 64 KiB limit. Only UTF-8 `.txt` without NUL and static `.png` (at most 4096 per side and 4 million pixels) are accepted. These are external inputs, not local drafts. File input does not enable file replies.
 - **Routing is not model isolation.** The Host binds replies to the authorized source and never returns the whole output of a scoped Turn. The hidden runtime guidance asks the model to keep sources separate and to use Feishu-friendly formatting when Feishu is configured. The model can still see its working context; use dedicated Agents for different trust boundaries.
 - **Idempotent within retained history.** Re-posting the same `request_id`
   returns `200` with `duplicate: true` and the same `turn_id` instead of
@@ -57,11 +59,12 @@ answer exists yet), `session_busy`.
   observe `202`, but identify the same Turn. The window is the Host's bounded
   Turn history; after a
   Host restart restored Turns are history-only and are never re-executed.
+- **Scoped startup failures.** Validation or staging rejection creates no Turn. Once the initial history and session writes succeed, an input remains on its original Turn even if work cannot start. The WebUI shows a failed completion (`ModelError`, zero calls); authorized scoped reads report `unanswered` with no replies. Retrying the same ID within retained history does not re-execute it. A file grant is still required to POST files. History and session writes are separate, not atomic. An initial write failure can leave a history entry even if the in-memory change is rolled back. On a later startup error, the live failure is published even if storage fails: a missing completion record may lose the failure on reload, while a failed session update can leave stale session metadata.
 - **Approvals stay in the WebUI.** A Session in `work-instructions: ask` mode
   parks the Turn in `waiting_user`; the API reports it but cannot resolve it.
 - **Narrow projection.** Status/outputs never include tool payloads, topics,
   reasoning, paths, model configuration or credentials.
-- **Bounds.** 64 KiB request body, 32 concurrent submits, 64 concurrent waits,
+- **Bounds.** 64 KiB text-only body or 3 MiB with attachments, 32 concurrent submits, 64 concurrent waits,
   `429 api_busy` beyond that. The Host retains at most 256 scoped requests
   Host-wide, and the Core keeps one answerable key per admitted request under
   the same bound, so there is no per-turn quota on top: `429

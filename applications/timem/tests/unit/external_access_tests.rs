@@ -204,6 +204,7 @@ fn legacy_single_field_update_cannot_overwrite_a_multi_binding_agent() {
     // A legacy client sends only `feishu_profile` and a `previous` without the
     // list. The Host refuses to drop the binding the client never saw.
     let legacy = Previous {
+        general_attachments_enabled: None,
         general_enabled: None,
         feishu_profile: Some("team-a".into()),
         feishu_profiles: None,
@@ -216,6 +217,7 @@ fn legacy_single_field_update_cannot_overwrite_a_multi_binding_agent() {
     // A client that saw the whole list may remove one binding; the other
     // keeps its place and its App ID.
     let seen = Previous {
+        general_attachments_enabled: None,
         general_enabled: None,
         feishu_profile: None,
         feishu_profiles: Some(vec!["team-a".into(), "team-b".into()]),
@@ -234,6 +236,7 @@ fn legacy_single_field_update_cannot_overwrite_a_multi_binding_agent() {
     );
     // A list the client misremembers is a conflict, never a silent rewrite.
     let stale = Previous {
+        general_attachments_enabled: None,
         general_enabled: None,
         feishu_profile: None,
         feishu_profiles: Some(vec!["team-x".into(), "team-a".into()]),
@@ -595,6 +598,7 @@ async fn a_kept_binding_without_a_verified_app_id_is_refused_not_rediscovered() 
     // keeps: the Host must not discover the profile and adopt whatever bot
     // answers under that name. Re-adding explicitly is the only way.
     let previous = Previous {
+        general_attachments_enabled: None,
         general_enabled: Some(false),
         feishu_profiles: Some(vec!["team-a".into(), "team-old".into()]),
         feishu_profile: None,
@@ -630,4 +634,54 @@ async fn a_kept_binding_without_a_verified_app_id_is_refused_not_rediscovered() 
         reused.unwrap(),
         vec![("team-old".to_string(), "cli_old".to_string())]
     );
+}
+
+#[test]
+fn general_file_generation_tracks_real_settings_commit_and_regrant() {
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| api_only(), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let snapshot = || state.sessions.lock().unwrap()["session-0"].clone();
+    let save = |change: serde_json::Value| {
+        let old = snapshot().external_access;
+        let mut body = change;
+        body["mem_epoch"] = json!(epoch);
+        body["previous"] = json!({"general_enabled":old.general_enabled,"feishu_profiles":[]});
+        if body.get("general_attachments_enabled").is_some() {
+            body["previous"]["general_attachments_enabled"] =
+                json!(old.general_attachments_enabled);
+        }
+        let update: Update = serde_json::from_value(body).unwrap();
+        let mut next = unchanged_settings(&old, update.general_enabled);
+        apply_general_files(&update, &old, &mut next).unwrap();
+        assert!(persist(&state, "session-0", epoch, &update.previous, &next).is_ok());
+        snapshot()
+    };
+    let original = snapshot();
+    let on = save(json!({"general_attachments_enabled":true}));
+    assert!(!std::sync::Arc::ptr_eq(
+        &original.file_generation,
+        &on.file_generation
+    ));
+    let legacy = save(json!({"general_enabled":true}));
+    assert!(legacy.external_access.general_attachments_enabled);
+    assert!(std::sync::Arc::ptr_eq(
+        &on.file_generation,
+        &legacy.file_generation
+    ));
+    let off = save(json!({"general_attachments_enabled":false}));
+    assert_eq!(off.external_access.general_enabled, Some(true));
+    let regrant = save(json!({"general_attachments_enabled":true}));
+    assert!(!std::sync::Arc::ptr_eq(
+        &on.file_generation,
+        &regrant.file_generation
+    ));
+    for disabled in [json!(null), json!(false)] {
+        let on = save(json!({"general_attachments_enabled":true}));
+        assert!(on.external_access.general_attachments_enabled);
+        let off = save(json!({"general_enabled":disabled}));
+        assert!(!off.external_access.general_attachments_enabled);
+        let reopened = save(json!({"general_enabled":true}));
+        assert!(!reopened.external_access.general_attachments_enabled);
+    }
 }

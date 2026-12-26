@@ -6130,6 +6130,7 @@ fn compaction_and_retry_dispatch_send_one_trailer_and_one_attachment_card() {
             data: String::new(),
             anchor: TurnImageAnchor::TurnInput,
             released: false,
+            revoked: None,
         });
         core.context_compress_required = true;
         core.manual_compact_trailer_pending = true;
@@ -6539,6 +6540,7 @@ fn emergency_compaction_trims_largest_old_tool_deltas_once_and_preserves_barrier
         data: String::new(),
         anchor: TurnImageAnchor::TurnInput,
         released: false,
+        revoked: None,
     });
     core.set_max_llm_input_tokens(100_000);
     core.last_observed_prompt_tokens = 100_000;

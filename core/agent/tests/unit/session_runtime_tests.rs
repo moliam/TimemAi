@@ -11035,3 +11035,727 @@ fn session_turn_repeated_invalid_compaction_ids_stop_even_without_a_round_limit(
         .contains("Retry limit reached"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Text of every slice in one delta, protocol-independent (the delta id is
+/// the same under Json and Xml; only the block tags differ).
+fn delta_text(core: &AgentCore, delta_id: &str) -> String {
+    core.deltas
+        .iter()
+        .find(|delta| delta.delta_id == delta_id)
+        .map(|delta| {
+            delta
+                .slices
+                .iter()
+                .map(|slice| slice.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn external_image_request(
+    key: &str,
+    revoked: Option<crate::ExternalRequestRevocation>,
+    context: Option<&str>,
+) -> crate::UserSupplement {
+    let mut supplement =
+        crate::UserSupplement::external(key, "a chart to review").with_images(vec![
+            crate::ModelImagePart::new("image/png", format!("SU1HX3t7a2V9fQ==_{key}")),
+        ]);
+    supplement.additional_context = context.map(str::to_owned);
+    match revoked {
+        Some(revoked) => supplement.with_revocation(revoked),
+        None => supplement,
+    }
+}
+
+/// One record per model request, as the provider receives it: the text of
+/// every message that carries image parts. Protocol-independent because the
+/// protocol layer places parts the same way under Json and Xml.
+struct ProbeRound {
+    supplement_groups: Vec<(String, usize)>,
+    image_message_texts: Vec<String>,
+}
+
+/// Shared between the UI mock (which sees the provider payload and delivers
+/// the supplements) and the model mock (which only drives rounds); the two
+/// are separate objects so the turn runner can hold both at once.
+#[derive(Default)]
+struct ProbeLog {
+    rounds: Vec<ProbeRound>,
+    delivered: bool,
+    model_calls: u32,
+}
+
+/// UI mock: delivers the queued supplements after the first model request
+/// and records the provider payload of every request.
+struct ProbeUi {
+    log: std::rc::Rc<std::cell::RefCell<ProbeLog>>,
+    supplements: Vec<crate::UserSupplement>,
+}
+
+/// Model mock: three rounds (the first precedes the drain, the later ones
+/// replay the anchored groups), then a final answer.
+struct ProbeModel {
+    log: std::rc::Rc<std::cell::RefCell<ProbeLog>>,
+}
+
+impl TurnUi for ProbeUi {
+    fn drain_user_supplements_with_context(&mut self) -> Vec<crate::UserSupplement> {
+        let mut log = self.log.borrow_mut();
+        if log.delivered || log.rounds.is_empty() {
+            return Vec::new();
+        }
+        log.delivered = true;
+        std::mem::take(&mut self.supplements)
+    }
+
+    /// The provider payload exactly as it leaves Core, once per model
+    /// request. This is the wire-level truth, independent of the response
+    /// protocol (Json and Xml differ in block tags only).
+    fn on_model_api_request(
+        &mut self,
+        _round: u32,
+        request: &ModelInteractionRequest,
+        api_payload: &serde_json::Value,
+    ) {
+        let messages = api_payload["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let image_message_texts: Vec<String> = messages
+            .iter()
+            .filter(|message| message.to_string().contains("data:image/"))
+            .map(|message| {
+                message["content"]
+                    .as_array()
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_else(|| message["content"].as_str().unwrap_or_default().to_string())
+            })
+            .collect();
+        self.log.borrow_mut().rounds.push(ProbeRound {
+            supplement_groups: request
+                .supplement_image_groups
+                .iter()
+                .map(|(delta, images)| (delta.clone(), images.len()))
+                .collect(),
+            image_message_texts,
+        });
+    }
+}
+
+impl ModelClient for ProbeModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _prompt: &str,
+        _audit_file: &Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        panic!("native turn must use call_model_interaction")
+    }
+    fn call_model_interaction(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _request: &ModelInteractionRequest,
+        _audit_file: &Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        let round = {
+            let mut log = self.log.borrow_mut();
+            log.model_calls += 1;
+            log.model_calls
+        };
+        Ok(match round {
+            1 | 2 => llm(
+                r#"{"free_talk":"working","working_still_action":[{"run_bash":{"cmd":"printf probe"}}]}"#,
+                1_000,
+                false,
+            ),
+            _ => llm(
+                r#"{"status":"ALL_FINISHED","final_answer":"done"}"#,
+                1_200,
+                false,
+            ),
+        })
+    }
+}
+
+fn run_probe(
+    protocol: crate::ResponseProtocolKind,
+    name: &str,
+    supplements: Vec<crate::UserSupplement>,
+) -> (AgentCore, ProbeLog) {
+    let dir = tmp_dir(name);
+    let audit = dir.join("audit.jsonl");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    core.set_response_protocol(protocol);
+    core.set_bash_approval_mode(BashApprovalMode::Approve);
+    // The request protocol follows the same choice on both sides so Json
+    // drives the inline tool path and Xml the native one.
+    let mut config = test_config();
+    config.response_protocol = protocol;
+    let log = std::rc::Rc::new(std::cell::RefCell::new(ProbeLog::default()));
+    let mut ui = ProbeUi {
+        log: log.clone(),
+        supplements,
+    };
+    let mut model = ProbeModel { log: log.clone() };
+    let _ = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "start the turn",
+            session: name,
+            audit_file: &audit,
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &[],
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    let mut log = log.borrow_mut();
+    (
+        core,
+        ProbeLog {
+            rounds: std::mem::take(&mut log.rounds),
+            delivered: log.delivered,
+            model_calls: log.model_calls,
+        },
+    )
+}
+
+#[test]
+fn an_external_requests_images_reach_the_provider_anchored_to_its_own_runtime_delta() {
+    for protocol in [
+        crate::ResponseProtocolKind::Json,
+        crate::ResponseProtocolKind::Xml,
+    ] {
+        let token = crate::ExternalRequestRevocation::new();
+        let request = external_image_request(
+            "ext_img_provider",
+            Some(token.clone()),
+            Some("uploaded files:\n- chart.png (/tmp/chart.png)"),
+        );
+        let image_id = request.images[0].id.clone();
+        let (core, probe) = run_probe(protocol, "external_images_provider", vec![request]);
+        assert!(probe.delivered, "{protocol:?}: the request was delivered");
+        assert!(
+            probe.rounds.len() >= 3,
+            "{protocol:?}: rounds {}",
+            probe.rounds.len()
+        );
+        // The first request precedes the drain: no group yet.
+        assert!(probe.rounds[0].supplement_groups.is_empty(), "{protocol:?}");
+        // Every later round replays exactly one group of one image, inside a
+        // message whose text carries the request's own observation.
+        for round in &probe.rounds[1..] {
+            assert_eq!(round.supplement_groups.len(), 1, "{protocol:?}");
+            assert_eq!(round.supplement_groups[0].1, 1, "{protocol:?}");
+            let anchor_delta = &round.supplement_groups[0].0;
+            let anchored = round
+                .image_message_texts
+                .iter()
+                .find(|text| {
+                    text.contains("EXTERNAL_REQUEST_WHILE_WORKING request_id=ext_img_provider")
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{protocol:?}: no image message carries the request: {:?}",
+                        round.image_message_texts
+                    )
+                });
+            let _ = anchored;
+            // The same message carries the request's context and the image
+            // listing, so nothing about the request was split off.
+            let delta = delta_text(&core, anchor_delta);
+            assert!(
+                delta.contains("- chart.png (/tmp/chart.png)"),
+                "{protocol:?}: context in the anchored delta: {delta}"
+            );
+            assert!(
+                delta.contains(&image_id),
+                "{protocol:?}: image listing in the anchored delta"
+            );
+            assert!(
+                !delta.contains("start the turn"),
+                "{protocol:?}: the turn input is a different delta"
+            );
+        }
+        // Core-side: the request stays a RUNTIME observation (no user block in
+        // its delta) and the attachment carries the request's handle.
+        let (_, groups) = core.live_turn_images();
+        let anchor_delta = &groups[0].0;
+        let input_delta = core
+            .deltas
+            .iter()
+            .find(|delta| delta_text(&core, &delta.delta_id).contains("start the turn"))
+            .map(|delta| delta.delta_id.clone())
+            .expect("turn input delta");
+        assert_ne!(&input_delta, anchor_delta, "{protocol:?}");
+        assert!(core
+            .turn_image_attachments
+            .iter()
+            .filter(|attachment| attachment.id == image_id)
+            .all(|attachment| attachment.revoked.as_ref() == Some(&token)));
+    }
+}
+
+#[test]
+fn a_withdrawn_request_stops_replaying_its_image_while_the_local_user_and_other_requests_keep_theirs(
+) {
+    for protocol in [
+        crate::ResponseProtocolKind::Json,
+        crate::ResponseProtocolKind::Xml,
+    ] {
+        let withdrawn = crate::ExternalRequestRevocation::new();
+        let other = crate::ExternalRequestRevocation::new();
+        let local_image = crate::ModelImagePart::new("image/jpeg", "TE9DQUxfSU1H");
+        let first = external_image_request("ext_withdraw_me", Some(withdrawn.clone()), None);
+        let second = external_image_request("ext_other", Some(other.clone()), None);
+        let first_id = first.images[0].id.clone();
+        let second_id = second.images[0].id.clone();
+        let (mut core, probe) = run_probe(
+            protocol,
+            "external_images_withdrawn",
+            vec![
+                first,
+                second,
+                crate::UserSupplement::new("my own screenshot", None)
+                    .with_images(vec![local_image.clone()]),
+            ],
+        );
+        assert!(probe.delivered, "{protocol:?}");
+        let live_ids = |core: &AgentCore| -> Vec<String> {
+            core.live_turn_images()
+                .1
+                .iter()
+                .flat_map(|(_, images)| images.iter().map(|image| image.id.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            live_ids(&core).len(),
+            3,
+            "{protocol:?}: every image live before withdrawal"
+        );
+        let by_token = core
+            .turn_image_attachments
+            .iter()
+            .find(|a| a.revoked.as_ref() == Some(&other))
+            .expect("second token");
+        assert_eq!(by_token.id, second_id);
+        // Withdrawal (Host closes the request; the same one-way handle the
+        // Host sets after a recorded final, driven here by the close path):
+        // the withdrawn request's image leaves the wire at once.
+        withdrawn.revoke();
+        let after_withdrawal = live_ids(&core);
+        assert_eq!(
+            after_withdrawal.len(),
+            2,
+            "{protocol:?}: {after_withdrawal:?}"
+        );
+        assert!(
+            after_withdrawal.contains(&local_image.id),
+            "{protocol:?}: local image kept"
+        );
+        assert!(
+            after_withdrawal.contains(&second_id),
+            "{protocol:?}: other request's image kept: {after_withdrawal:?}"
+        );
+        // A later frame never carries the withdrawn image again: the group is
+        // gone from the request Core would build now.
+        let (input, groups) = core.live_turn_images();
+        assert!(input.is_empty(), "{protocol:?}");
+        assert_eq!(groups.len(), 2, "{protocol:?}: {groups:?}");
+        assert!(groups
+            .iter()
+            .all(|(_, images)| images.iter().all(|image| image.id != first_id)));
+        // `keep_attachments` listing the withdrawn id does not revive it.
+        let withdrawn_id = core
+            .turn_image_attachments
+            .iter()
+            .find(|attachment| attachment.revoked.as_ref() == Some(&withdrawn))
+            .map(|attachment| attachment.id.clone())
+            .expect("withdrawn attachment still recorded");
+        assert_eq!(withdrawn_id, first_id);
+        let released = core.apply_attachment_keep_decision(&[
+            withdrawn_id.clone(),
+            local_image.id.clone(),
+            second_id.clone(),
+        ]);
+        assert!(
+            released.is_empty(),
+            "{protocol:?}: nothing live was released: {released:?}"
+        );
+        assert_eq!(
+            live_ids(&core).len(),
+            2,
+            "{protocol:?}: keep does not revive"
+        );
+        assert_eq!(live_ids(&core), after_withdrawal);
+        let card = core.live_attachment_card().expect("live card");
+        assert_eq!(card.lines().count(), 2, "{protocol:?}: {card}");
+        assert!(!card.contains(&withdrawn_id), "{protocol:?}");
+        assert!(card.contains(&second_id) && card.contains(&local_image.id));
+    }
+}
+
+#[test]
+fn a_withdrawn_handle_skips_the_later_supplement_of_the_same_key_entirely() {
+    // Distinct from the final-reply path above: the Host withdraws the key
+    // while a second supplement for the same key is still queued. Core drops
+    // that supplement before any of it reaches the prompt: no context, no
+    // observation, no image, no key.
+    let dir = tmp_dir("external_images_same_key_skip");
+    let audit = dir.join("audit.jsonl");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let _ = begin_turn_prompt(&mut core, "start", "");
+    let withdrawn = crate::ExternalRequestRevocation::new();
+    withdrawn.revoke();
+    let step = core.append_user_supplements_with_context_and_audit(
+        [external_image_request(
+            "ext_same_key",
+            Some(withdrawn.clone()),
+            Some("SECOND_SUPPLEMENT_CONTEXT_MARKER"),
+        )],
+        &audit,
+        "external_images_same_key_skip",
+        "turn_1",
+    );
+    assert!(
+        step.is_none(),
+        "nothing was submitted, so no model round is due"
+    );
+    let prompt = core.build_next_prompt();
+    assert!(
+        !prompt.contains("SECOND_SUPPLEMENT_CONTEXT_MARKER"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("ext_same_key"), "{prompt}");
+    assert!(!core.external_reply_key_is_pending("ext_same_key"));
+    assert!(core.live_turn_images().1.is_empty());
+    assert!(
+        core.deltas
+            .iter()
+            .all(|delta| !delta_text(&core, &delta.delta_id).contains("SECOND_SUPPLEMENT")),
+        "no delta carries any part of the withdrawn supplement"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+struct BoundaryUi {
+    initial: Vec<crate::UserSupplement>,
+    token: crate::ExternalRequestRevocation,
+    before_first: bool,
+    retries: usize,
+}
+impl TurnUi for BoundaryUi {
+    fn drain_user_supplements_with_context(&mut self) -> Vec<crate::UserSupplement> {
+        std::mem::take(&mut self.initial)
+    }
+    fn on_model_api_request(&mut self, _: u32, _: &ModelInteractionRequest, _: &serde_json::Value) {
+        if self.before_first {
+            self.token.revoke();
+        }
+    }
+    fn on_model_retry(&mut self, _: u32, _: u32, _: Duration, error: &str) {
+        assert!(error.contains("503"));
+        self.retries += 1;
+        self.token.revoke();
+    }
+}
+#[derive(Default)]
+struct BoundaryModel(Vec<serde_json::Value>);
+impl ModelClient for BoundaryModel {
+    fn call_model(
+        &mut self,
+        _: &ModelServiceConfig,
+        _: &str,
+        _: &Path,
+        _: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        unreachable!()
+    }
+    fn call_model_interaction(
+        &mut self,
+        config: &ModelServiceConfig,
+        request: &ModelInteractionRequest,
+        _: &Path,
+        _: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        self.0.push(
+            crate::prepare_model_interaction_http_request(config, request)
+                .model_request
+                .body,
+        );
+        if self.0.len() == 1 {
+            return Err("model_http_503: synthetic failure".into());
+        }
+        Ok(llm(
+            r#"{"status":"ALL_FINISHED","final_answer":"retried"}"#,
+            1000,
+            false,
+        ))
+    }
+}
+fn check_external_dispatch(before_first: bool) {
+    let dir = tmp_dir("external_dispatch_boundary");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    core.set_response_protocol(crate::ResponseProtocolKind::Json);
+    let mut config = test_config();
+    config.response_protocol = crate::ResponseProtocolKind::Json;
+    let token = crate::ExternalRequestRevocation::new();
+    let image = |data: &str| crate::ModelImagePart::new("image/png", data);
+    let mut ui = BoundaryUi {
+        initial: vec![
+            crate::UserSupplement::external("ext_w", "withdraw")
+                .with_images(vec![image("UkVE")])
+                .with_revocation(token.clone()),
+            crate::UserSupplement::external("ext_o", "other")
+                .with_images(vec![image("QkxVRQ==")])
+                .with_revocation(crate::ExternalRequestRevocation::new()),
+        ],
+        token,
+        before_first,
+        retries: 0,
+    };
+    let mut model = BoundaryModel::default();
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "local screenshot",
+            session: "boundary",
+            audit_file: &dir.join("audit.json"),
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &[image("R1JFRU4=")],
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.text, "retried");
+    assert_eq!(ui.retries, 1);
+    assert_eq!(model.0.len(), 2);
+    assert_dispatch_images(&model.0, before_first);
+}
+fn assert_dispatch_images(requests: &[serde_json::Value], before_first: bool) {
+    for (attempt, body) in requests.iter().enumerate() {
+        let mut found = Vec::new();
+        for msg in body["messages"].as_array().unwrap() {
+            let Some(parts) = msg["content"].as_array() else {
+                continue;
+            };
+            let text = parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for url in parts.iter().filter_map(|p| p["image_url"]["url"].as_str()) {
+                let data = url.strip_prefix("data:image/png;base64,").unwrap();
+                let anchor = match data {
+                    "UkVE" => "request_id=ext_w",
+                    "QkxVRQ==" => "request_id=ext_o",
+                    "R1JFRU4=" => "local screenshot",
+                    _ => panic!("unexpected image"),
+                };
+                assert!(
+                    text.contains(anchor),
+                    "attempt {attempt} missing anchor {anchor}"
+                );
+                found.push(data);
+            }
+        }
+        found.sort_unstable();
+        let mut expected = vec!["QkxVRQ==", "R1JFRU4="];
+        if !before_first && attempt == 0 {
+            expected.push("UkVE");
+        }
+        assert_eq!(
+            found, expected,
+            "attempt {attempt}, before_first={before_first}"
+        );
+    }
+}
+#[test]
+fn external_dispatch_rechecks_at_retry() {
+    check_external_dispatch(false);
+}
+#[test]
+fn external_dispatch_rechecks_before_first_send() {
+    check_external_dispatch(true);
+}
+#[test]
+fn external_http_cache_fallback_respects_revocation() {
+    check_external_http(false, true, false);
+}
+#[test]
+fn external_http_redirect_respects_revocation() {
+    check_external_http(true, true, false);
+}
+#[test]
+fn external_http_reposts_keep_live_anchors_even_for_identical_bytes() {
+    for redirect in [false, true] {
+        check_external_http(redirect, false, false);
+        check_external_http(redirect, true, true);
+    }
+}
+fn check_external_http(redirect: bool, revoke: bool, identical: bool) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut config = test_config();
+    config.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    config.openai_compatible.cache_mode = crate::OpenAiCompatibleCacheMode::Ephemeral;
+    let token = crate::ExternalRequestRevocation::new();
+    let withdraw = token.clone();
+    let server = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for attempt in 0..2 {
+            let start = std::time::Instant::now();
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(4) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("no request {attempt}: {e}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut size = None;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    size = Some(n.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut bytes = vec![0; size.unwrap()];
+            reader.read_exact(&mut bytes).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            bodies.push(body);
+            if attempt == 0 {
+                if revoke {
+                    withdraw.revoke();
+                }
+                if redirect {
+                    socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+            }
+            let (status, data) = if attempt == 0 {
+                (
+                    "400 Bad Request",
+                    r#"{"error":{"message":"Unknown field cache_control is not permitted"}}"#,
+                )
+            } else {
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"content":"{\"status\":\"ALL_FINISHED\",\"final_answer\":\"retried\"}"},"finish_reason":"stop"}]}"#,
+                )
+            };
+            write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).unwrap();
+        }
+        bodies
+    });
+    let dir = tmp_dir("external_http");
+    let mut core = test_core(
+        "[BEGIN SYSTEM PROMPT]\nstable prefix\n[END SYSTEM PROMPT]",
+        test_profile(),
+        &dir,
+    );
+    core.set_response_protocol(crate::ResponseProtocolKind::Json);
+    let image = |data: &str| crate::ModelImagePart::new("image/png", data);
+    let mut ui = BoundaryUi {
+        initial: vec![
+            crate::UserSupplement::external("ext_w", "withdraw")
+                .with_images(vec![image("UkVE")])
+                .with_revocation(token),
+            crate::UserSupplement::external("ext_o", "other")
+                .with_images(vec![image(if identical { "UkVE" } else { "QkxVRQ==" })])
+                .with_revocation(crate::ExternalRequestRevocation::new()),
+        ],
+        token: crate::ExternalRequestRevocation::new(),
+        before_first: false,
+        retries: 0,
+    };
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "local screenshot",
+            session: "boundary",
+            audit_file: &dir.join("audit.json"),
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &[image("R1JFRU4=")],
+        },
+        &mut ui,
+        None,
+        &mut crate::HttpModelClient::default(),
+    );
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].to_string().contains("cache_control"));
+    assert_eq!(bodies[1].to_string().contains("cache_control"), redirect);
+    if !identical && revoke {
+        assert_dispatch_images(&bodies, false);
+    } else {
+        for (attempt, body) in bodies.iter().enumerate() {
+            let mut anchors = Vec::new();
+            for msg in body["messages"].as_array().unwrap() {
+                let Some(parts) = msg["content"].as_array() else {
+                    continue;
+                };
+                let text = parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for url in parts.iter().filter_map(|p| p["image_url"]["url"].as_str()) {
+                    let data = url.strip_prefix("data:image/png;base64,").unwrap();
+                    if text.contains("request_id=ext_o") {
+                        assert_eq!(data, if identical { "UkVE" } else { "QkxVRQ==" });
+                        anchors.push("other");
+                    } else if text.contains("request_id=ext_w") {
+                        assert_eq!(data, "UkVE");
+                        anchors.push("old");
+                    } else {
+                        assert!(text.contains("local screenshot"));
+                        assert_eq!(data, "R1JFRU4=");
+                        anchors.push("local");
+                    }
+                }
+            }
+            anchors.sort_unstable();
+            let mut expected = vec!["local", "other"];
+            if !revoke || attempt == 0 {
+                expected.insert(1, "old");
+            }
+            assert_eq!(anchors, expected);
+        }
+    }
+    assert_eq!(outcome.text, "retried");
+}
