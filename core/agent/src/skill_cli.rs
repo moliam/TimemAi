@@ -68,14 +68,44 @@ const DISCONNECTED: &str = "diagram_channel_closed: use a live foreground Timem 
 const READ_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(crate) fn configure(command: &mut Command, server: Option<&Server>) {
+    configure_with(
+        command,
+        server,
+        server.and_then(|_| crate::os::current_process_image()),
+    );
+}
+
+/// Same contract as [`configure`], with the resolved executable supplied by the
+/// caller so the fail-closed branch is testable without faking the process
+/// image. `None` means the image could not be proven.
+fn configure_with(
+    command: &mut Command,
+    server: Option<&Server>,
+    executable: Option<std::path::PathBuf>,
+) {
     // Do not leak an outer Timem shell's capability into nested hosts or jobs.
     command.env_remove(CHANNEL).env_remove(EXE);
     if let Some(server) = server {
-        command
-            .env(EXE, &server.executable)
-            .env(CHANNEL, format!("{}:{}", server.port, server.secret));
+        // Fail closed: without a provable executable there is no foreground
+        // skill command to authorize, so the secret must not be handed out
+        // either. Reported, not swallowed: a silently missing capability is
+        // indistinguishable from a broken one.
+        match executable {
+            Some(executable) => {
+                command.env(EXE, executable);
+                command.env(CHANNEL, format!("{}:{}", server.port, server.secret));
+            }
+            None => eprintln!(
+                "[timem_skill_unavailable] foreground executable could not be proven; \
+                 the skill channel stays closed"
+            ),
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/skill_cli_tests.rs"]
+mod tests;
 
 pub(super) struct Client {
     port: u16,
@@ -163,7 +193,6 @@ pub(crate) struct Server {
     listener: TcpListener,
     port: u16,
     secret: String,
-    executable: std::path::PathBuf,
     incoming: Option<Incoming>,
     settings_left: u8,
     write_requested: bool,
@@ -186,7 +215,6 @@ impl Server {
             port: listener.local_addr()?.port(),
             listener,
             secret: format!("{:032x}", u128::from_be_bytes(nonce)),
-            executable: env::current_exe()?,
             incoming: None,
             settings_left: 32,
             write_requested: false,

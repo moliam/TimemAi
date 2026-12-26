@@ -753,6 +753,19 @@ pub fn process_identity(pid: u32) -> Option<String> {
     }
 }
 
+/// The executable this process is running from, bound to its own image.
+///
+/// Linux returns the `/proc/<pid>/exe` binding so a caller re-running its own
+/// CLI cannot execute a file that an upgrade has since placed at the install
+/// path. Other targets keep the ordinary current-executable path. `None` means
+/// the image could not be proven, and callers must fail closed.
+pub fn current_process_image() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::current_process_image();
+    #[cfg(not(target_os = "linux"))]
+    return std::env::current_exe().ok();
+}
+
 pub fn child_process_running(pid: u32) -> bool {
     #[cfg(unix)]
     return crate::shared::child_process_running(pid);
@@ -921,6 +934,10 @@ fn collect_filesystem_usage(
 #[cfg(test)]
 #[path = "../tests/unit/filesystem_snapshot_tests.rs"]
 mod filesystem_snapshot_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/process_image_tests.rs"]
+mod process_image_tests;
 
 pub fn list_live_process_group_members(group_leader_pid: u32) -> Vec<u32> {
     #[cfg(unix)]

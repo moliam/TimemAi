@@ -68,6 +68,25 @@ pub(super) fn process_identity(pid: u32) -> Option<String> {
     Some(format!("linux-start-ticks:{start_ticks}"))
 }
 
+/// The executable this process is running from, bound to its own image rather
+/// than to whatever now occupies the install path.
+///
+/// After an upgrade unlinks or atomically replaces the binary, the install path
+/// names a different program while `/proc/<own pid>/exe` keeps pointing at the
+/// inode this process started from. Callers that must re-run their own CLI use
+/// this so they never execute a replaced file. It is a kernel-maintained
+/// symlink: resolving or canonicalizing it would land on the replaced on-disk
+/// file, so the link itself is returned.
+pub(super) fn current_process_image() -> Option<std::path::PathBuf> {
+    // Only this process's own image is acceptable: `/proc/self/exe` in a child
+    // would name that child.
+    let own = std::path::PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+    if !std::fs::metadata(&own).ok()?.is_file() {
+        return None;
+    }
+    Some(own)
+}
+
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const TIMEM_JOB_SUBTREE: &str = "timem.jobs";
 const TIMEM_SELF_SUBTREE: &str = "timem.self";

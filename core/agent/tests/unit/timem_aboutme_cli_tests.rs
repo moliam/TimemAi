@@ -56,6 +56,10 @@ struct HostRuntime {
     decide: HostDecision,
     confirms: RefCell<Vec<String>>,
     commands: RefCell<Vec<Value>>,
+    /// Scripted Host replies for `Current` and `List` (the self channel reads
+    /// both before a switch). Empty means "echo", as before.
+    current: Option<Value>,
+    list: Option<Value>,
 }
 
 impl HostRuntime {
@@ -64,6 +68,8 @@ impl HostRuntime {
             decide,
             confirms: RefCell::new(Vec::new()),
             commands: RefCell::new(Vec::new()),
+            current: None,
+            list: None,
         }
     }
 }
@@ -89,10 +95,43 @@ impl ActionRuntime for HostRuntime {
                 enabled,
                 expected,
             } => json!({"ToggleSkill": {"id": id, "enabled": enabled, "expected": expected}}),
+            crate::endpoint::Command::ApplyCurrent { expected, change } => {
+                json!({"ApplyCurrent": {"expected": expected, "change": format!("{change:?}")}})
+            }
+            crate::endpoint::Command::Target { id } => json!({"Target": id}),
             other => json!({"other": format!("{other:?}")}),
         };
         self.commands.borrow_mut().push(encoded);
-        Ok(json!({"echo": true}))
+        Ok(match &command {
+            crate::endpoint::Command::Current => self
+                .current
+                .clone()
+                .unwrap_or_else(|| json!({"echo": true})),
+            crate::endpoint::Command::List { .. } => {
+                self.list.clone().unwrap_or_else(|| json!({"echo": true}))
+            }
+            crate::endpoint::Command::Target { id } => {
+                let id = id.clone();
+                self.list
+                    .as_ref()
+                    .and_then(|list| list["endpoints"].as_array())
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == id).cloned())
+                    .map(|mut row| {
+                        // Mirror the Host: the override is read by id from
+                        // the session's per-endpoint map, absent => null.
+                        row["reasoning_override"] = self
+                            .current
+                            .as_ref()
+                            .and_then(|c| c.get("endpoint_reasoning_overrides"))
+                            .and_then(|m| m.get(id.as_str()))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        row
+                    })
+                    .unwrap_or_else(|| json!({"id": "missing"}))
+            }
+            _ => json!({"echo": true}),
+        })
     }
 }
 
@@ -334,4 +373,261 @@ fn cli_parses_the_skill_grammar_and_rejects_bad_state() {
     ];
     assert!(crate::timem_aboutme_cli::run(&bad).is_err());
     assert!(crate::timem_aboutme_cli::HELP.contains("self skill toggle <id> <on|off>"));
+}
+
+// ---- self endpoint use -------------------------------------------------------
+
+fn switch_fixture() -> (Value, Value) {
+    let current = json!({
+        "endpoint_id": "ep-a", "model": "model-a", "revision": "rev-a",
+        "model_endpoint_ids": ["ep-a", "ep-c"],
+        "reasoning_effort": "medium", "reasoning_override": null,
+        "reasoning_shared_default": "medium",
+        "endpoint_reasoning_overrides": {"ep-b": "low"},
+        "allowed_reasoning": ["low", "medium", "high"],
+    });
+    let list = json!({"endpoints": [
+        {"id": "ep-a", "name": "A", "model": "model-a", "api_protocol": "openai-compatible",
+         "api_key_configured": true, "revision": "rev-a",
+         "allowed_reasoning": ["low", "medium", "high"], "reasoning_shared_default": "medium"},
+        {"id": "ep-b", "name": "B", "model": "model-b", "api_protocol": "openai-compatible",
+         "api_key_configured": true, "revision": "rev-b",
+         "allowed_reasoning": ["low", "medium", "high"], "reasoning_shared_default": "low"},
+    ], "next_offset": null});
+    (current, list)
+}
+
+#[test]
+fn use_grammar_is_three_state_and_rejects_garbage() {
+    assert!(matches!(
+        parse(&["endpoint", "use", "ep-b"]).unwrap(),
+        Request::Use {
+            reasoning: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse(&["endpoint", "use", "ep-b", "reasoning_effort", "high"]).unwrap(),
+        Request::Use { reasoning: Some(level), .. } if level == "high"));
+    assert!(matches!(
+        parse(&["endpoint", "use", "ep-b", "reasoning_effort", "default"]).unwrap(),
+        Request::Use { reasoning: Some(level), .. } if level == "default"));
+    assert!(crate::timem_aboutme_cli::parse(&["endpoint".into(), "use".into()]).is_none());
+    assert!(crate::timem_aboutme_cli::parse(&[
+        "endpoint".into(),
+        "use".into(),
+        "ep-b".into(),
+        "reasoning_effort".into()
+    ])
+    .is_none());
+    assert!(crate::timem_aboutme_cli::parse(&[
+        "endpoint".into(),
+        "use".into(),
+        "ep-b".into(),
+        "bogus".into(),
+        "x".into()
+    ])
+    .is_none());
+    assert!(
+        crate::timem_aboutme_cli::Request::Use {
+            id: "x".into(),
+            reasoning: None
+        }
+        .writes(),
+        "a switch is a write"
+    );
+}
+
+#[test]
+fn use_binds_chain_revision_and_override_in_one_confirmation_then_sends_once() {
+    let fixture = Fixture::new("use-accept");
+    let (scope, _) = scope(&fixture);
+    let (current, list) = switch_fixture();
+    let mut runtime = HostRuntime::new(HostDecision::Accept);
+    runtime.current = Some(current);
+    runtime.list = Some(list);
+    let reply = scope
+        .execute(
+            parse(&["endpoint", "use", "ep-b", "reasoning_effort", "high"]).unwrap(),
+            &mut runtime,
+        )
+        .unwrap();
+    assert_eq!(reply["echo"], true);
+    let confirms = runtime.confirms.borrow();
+    assert_eq!(confirms.len(), 1, "exactly one confirmation");
+    let text = &confirms[0];
+    for needle in [
+        "ep-a",
+        "model-a",
+        "ep-a → ep-c",
+        "ep-b",
+        "model-b",
+        "rev-b",
+        "low",
+        "high",
+    ] {
+        assert!(
+            text.contains(needle),
+            "confirmation must mention {needle}: {text}"
+        );
+    }
+    let commands = runtime.commands.borrow();
+    let applies: Vec<&Value> = commands
+        .iter()
+        .filter(|c| c.get("ApplyCurrent").is_some())
+        .collect();
+    assert_eq!(applies.len(), 1, "one write after approval");
+    let sent = format!("{}", applies[0]["ApplyCurrent"]["change"]);
+    assert!(sent.contains("Level") && sent.contains("high"), "{sent}");
+    assert!(sent.contains("rev-b"), "target revision travels: {sent}");
+    // Debug formatting escapes the quotes; assert on the pieces.
+    assert!(
+        sent.contains("target_override: Some(") && sent.contains("low"),
+        "target override travels: {sent}"
+    );
+    // The write is sent after the confirmation, never before.
+    let first_apply = commands
+        .iter()
+        .position(|c| c.get("ApplyCurrent").is_some())
+        .unwrap();
+    assert!(first_apply >= 2, "Current and List are read first");
+}
+
+#[test]
+fn use_declined_sends_nothing() {
+    let fixture = Fixture::new("use-decline");
+    let (scope, _) = scope(&fixture);
+    let (current, list) = switch_fixture();
+    let mut runtime = HostRuntime::new(HostDecision::Decline);
+    runtime.current = Some(current);
+    runtime.list = Some(list);
+    let error = scope
+        .execute(parse(&["endpoint", "use", "ep-b"]).unwrap(), &mut runtime)
+        .unwrap_err();
+    assert!(
+        error.contains("not_approved") || error.contains("declined"),
+        "{error}"
+    );
+    assert!(
+        runtime
+            .commands
+            .borrow()
+            .iter()
+            .all(|c| c.get("ApplyCurrent").is_none()),
+        "a declined switch never writes"
+    );
+}
+
+#[test]
+fn use_illegal_level_is_refused_before_any_confirmation() {
+    let fixture = Fixture::new("use-illegal");
+    let (scope, _) = scope(&fixture);
+    let (current, list) = switch_fixture();
+    let mut runtime = HostRuntime::new(HostDecision::Accept);
+    runtime.current = Some(current);
+    runtime.list = Some(list);
+    let error = scope
+        .execute(
+            parse(&["endpoint", "use", "ep-b", "reasoning_effort", "ultra"]).unwrap(),
+            &mut runtime,
+        )
+        .unwrap_err();
+    assert_eq!(error, "session_reasoning_effort_unsupported");
+    assert!(runtime.confirms.borrow().is_empty());
+    assert!(runtime
+        .commands
+        .borrow()
+        .iter()
+        .all(|c| c.get("ApplyCurrent").is_none()));
+}
+
+#[test]
+fn use_unknown_target_is_refused_before_any_confirmation() {
+    let fixture = Fixture::new("use-missing");
+    let (scope, _) = scope(&fixture);
+    let (current, list) = switch_fixture();
+    let mut runtime = HostRuntime::new(HostDecision::Accept);
+    runtime.current = Some(current);
+    runtime.list = Some(list);
+    let error = scope
+        .execute(parse(&["endpoint", "use", "ep-zzz"]).unwrap(), &mut runtime)
+        .unwrap_err();
+    assert_eq!(error, "model_endpoint_not_found");
+    assert!(runtime.confirms.borrow().is_empty());
+}
+
+#[test]
+fn use_without_level_keeps_the_targets_existing_override() {
+    let fixture = Fixture::new("use-keep");
+    let (scope, _) = scope(&fixture);
+    let (current, list) = switch_fixture();
+    let mut runtime = HostRuntime::new(HostDecision::Accept);
+    runtime.current = Some(current);
+    runtime.list = Some(list);
+    scope
+        .execute(parse(&["endpoint", "use", "ep-b"]).unwrap(), &mut runtime)
+        .unwrap();
+    let commands = runtime.commands.borrow();
+    let sent = format!(
+        "{}",
+        commands
+            .iter()
+            .find(|c| c.get("ApplyCurrent").is_some())
+            .unwrap()["ApplyCurrent"]["change"]
+    );
+    assert!(sent.contains("Keep"), "no level means keep: {sent}");
+    assert!(
+        !sent.contains("Clear") && !sent.contains("Level("),
+        "{sent}"
+    );
+}
+
+#[test]
+fn use_default_clears_the_targets_override() {
+    let fixture = Fixture::new("use-clear");
+    let (scope, _) = scope(&fixture);
+    let (current, list) = switch_fixture();
+    let mut runtime = HostRuntime::new(HostDecision::Accept);
+    runtime.current = Some(current);
+    runtime.list = Some(list);
+    scope
+        .execute(
+            parse(&["endpoint", "use", "ep-b", "reasoning_effort", "default"]).unwrap(),
+            &mut runtime,
+        )
+        .unwrap();
+    let commands = runtime.commands.borrow();
+    let sent = format!(
+        "{}",
+        commands
+            .iter()
+            .find(|c| c.get("ApplyCurrent").is_some())
+            .unwrap()["ApplyCurrent"]["change"]
+    );
+    assert!(
+        sent.contains("Clear"),
+        "explicit default means clear: {sent}"
+    );
+}
+
+#[test]
+fn missing_bound_revision_stops_writes_before_confirmation() {
+    let fixture = Fixture::new("missing-revision");
+    let (scope, _) = scope(&fixture);
+    let (mut current, _) = switch_fixture();
+    current["revision"] = Value::Null;
+    let mut runtime = HostRuntime::new(HostDecision::Accept);
+    runtime.current = Some(current);
+    for args in [
+        ["endpoint", "use", "ep-b"],
+        ["set", "reasoning_effort", "high"],
+    ] {
+        assert_eq!(
+            scope
+                .execute(parse(&args).unwrap(), &mut runtime)
+                .unwrap_err(),
+            "endpoint_revision_unavailable"
+        );
+    }
+    assert!(runtime.confirms.borrow().is_empty());
 }

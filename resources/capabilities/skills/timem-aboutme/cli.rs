@@ -19,7 +19,8 @@ const HELP: &str = "timem self — current Agent only, via the live foreground S
   self set reasoning_auto_adjust <true|false>
   self set max_input_tokens <positive integer|default>
   self set max_rounds <1..10000|unlimited>
-  self endpoint list [offset] | get <id>
+  self endpoint list [offset] | get <id>      (candidates: allowed levels, shared default, revision)
+  self endpoint use <id> [reasoning_effort <level|default>]   (switch this Agent; next request; no level keeps the target's override)
   self endpoint validate|save [id revision]   (read shared endpoint JSON patch from stdin)
 Writes require one-time confirmation. Never replay a write after a lost reply.";
 
@@ -44,6 +45,11 @@ pub(crate) enum Request {
     Set {
         key: String,
         value: String,
+    },
+    /// `self endpoint use <id> [reasoning_effort <level|default>]`
+    Use {
+        id: String,
+        reasoning: Option<String>,
     },
     List {
         offset: usize,
@@ -83,9 +89,23 @@ impl Request {
     pub(crate) fn writes(&self) -> bool {
         matches!(
             self,
-            Self::Set { .. } | Self::EditTimer { .. } | Self::Draft { save: true, .. }
+            Self::Set { .. }
+                | Self::Use { .. }
+                | Self::EditTimer { .. }
+                | Self::Draft { save: true, .. }
         )
     }
+}
+
+/// Per-endpoint reasoning intent for an endpoint switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointReasoning {
+    /// Keep whatever override the target endpoint already carries.
+    Keep,
+    /// Clear the target's override so it follows the shared default.
+    Clear,
+    /// Pin this level.
+    Level(String),
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +114,19 @@ pub enum Change {
     Auto(bool),
     Input(Option<u32>),
     Rounds(String),
+    /// Switch this Agent to another saved endpoint. The reasoning intent is
+    /// three-state: keep the target's existing override, clear it (follow the
+    /// shared default), or pin a level. `target_revision` and
+    /// `target_override` bind the confirmation to the definition and the
+    /// override state the user saw; the Host re-validates both. The route and
+    /// the override are applied and persisted from one candidate; a failure
+    /// leaves the current route untouched.
+    Endpoint {
+        id: String,
+        reasoning: EndpointReasoning,
+        target_revision: String,
+        target_override: Option<String>,
+    },
 }
 fn change(key: &str, value: &str) -> Result<Change, String> {
     Ok(match (key, value) {
@@ -171,6 +204,14 @@ fn parse_args(args: &[&str]) -> Option<Request> {
                 value: (*value).into(),
             }
         }
+        ["endpoint", "use", id] => Request::Use {
+            id: (*id).into(),
+            reasoning: None,
+        },
+        ["endpoint", "use", id, "reasoning_effort", level] => Request::Use {
+            id: (*id).into(),
+            reasoning: Some((*level).into()),
+        },
         ["endpoint", "list"] => Request::List { offset: 0 },
         ["endpoint", "list", offset] => Request::List {
             offset: offset.parse().ok()?,
@@ -300,6 +341,9 @@ impl Scope {
             Request::Set { key, value } => {
                 let change = change(&key, &value)?;
                 let expected = runtime.endpoint_command(Command::Current)?;
+                if !expected["endpoint_id"].is_null() && expected["revision"].as_str().is_none() {
+                    return Err("endpoint_revision_unavailable".into());
+                }
                 if !matches!(change, Change::Rounds(_))
                     && expected["endpoint_id"].as_str().is_none()
                 {
@@ -319,6 +363,93 @@ impl Scope {
                 );
                 endpoint::confirm(&self.session, &json!({"confirmation":message}), runtime)?;
                 runtime.endpoint_command(Command::ApplyCurrent { expected, change })
+            }
+            Request::Use { id, reasoning } if valid(&id) => {
+                // One read by id: the secret-free target summary plus the
+                // override this Agent currently carries for it. No paging,
+                // no whole-map dump, no growth of `self get`.
+                let expected = runtime.endpoint_command(Command::Current)?;
+                if !expected["endpoint_id"].is_null() && expected["revision"].as_str().is_none() {
+                    return Err("endpoint_revision_unavailable".into());
+                }
+                let target = runtime.endpoint_command(Command::Target { id: id.clone() })?;
+                if target["id"].as_str() != Some(id.as_str()) {
+                    return Err("model_endpoint_not_found".into());
+                }
+                // Three-state intent: no level keeps the target's existing
+                // override; "default" clears it; anything else pins it.
+                let intent = match reasoning.as_deref() {
+                    None => EndpointReasoning::Keep,
+                    Some("default") => EndpointReasoning::Clear,
+                    Some(level) => EndpointReasoning::Level(level.to_string()),
+                };
+                if let EndpointReasoning::Level(level) = &intent {
+                    if !target["allowed_reasoning"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == level))
+                    {
+                        return Err("session_reasoning_effort_unsupported".into());
+                    }
+                }
+                // Bind the confirmation to the target definition revision and
+                // to the override the target carries right now; the Host
+                // refuses when either moved in between.
+                let target_override = target["reasoning_override"].as_str().map(str::to_owned);
+                let target_revision = target["revision"]
+                    .as_str()
+                    .ok_or("endpoint_revision_unavailable")?
+                    .to_string();
+                let shared = target["reasoning_shared_default"]
+                    .as_str()
+                    .unwrap_or("模型默认");
+                let effective_after = match &intent {
+                    EndpointReasoning::Keep => target_override.as_deref().unwrap_or(shared),
+                    EndpointReasoning::Clear => shared,
+                    EndpointReasoning::Level(level) => level.as_str(),
+                };
+                let current_chain = expected["model_endpoint_ids"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let message = format!(
+                    "仅切换当前 Agent 的接入点（不改共享接入点定义）\n当前：{} · {}（链：{}）\n目标：{} · {}（revision {}，目标当前覆盖：{}）\n推理档：{}\n单点取代当前链；从下一次模型请求生效，已发出的请求不变。",
+                    expected["endpoint_id"].as_str().unwrap_or("未绑定"),
+                    expected["model"].as_str().unwrap_or(""),
+                    if current_chain.is_empty() {
+                        "（无）".to_string()
+                    } else {
+                        current_chain.join(" → ")
+                    },
+                    target["id"].as_str().unwrap_or(""),
+                    target["model"].as_str().unwrap_or(""),
+                    target_revision,
+                    target_override.as_deref().unwrap_or("无"),
+                    match &intent {
+                        EndpointReasoning::Keep => {
+                            format!("保留目标已有覆盖 → {effective_after}")
+                        }
+                        EndpointReasoning::Clear => {
+                            format!("清除覆盖，跟随共享默认 → {effective_after}")
+                        }
+                        EndpointReasoning::Level(level) => {
+                            format!("设为 {level} → {effective_after}")
+                        }
+                    }
+                );
+                endpoint::confirm(&self.session, &json!({"confirmation":message}), runtime)?;
+                runtime.endpoint_command(Command::ApplyCurrent {
+                    expected,
+                    change: Change::Endpoint {
+                        id,
+                        reasoning: intent,
+                        target_revision,
+                        target_override,
+                    },
+                })
             }
             Request::List { offset } => runtime.endpoint_command(Command::List { offset }),
             Request::Get { id } if valid(&id) => runtime.endpoint_command(Command::Get { id }),

@@ -36,8 +36,36 @@ fn safe_url(text: &str) -> bool {
         })
 }
 
-fn summary(ep: &ModelEndpointConfig) -> Value {
-    json!({"id":ep.id,"name":ep.name.chars().take(128).collect::<String>(),"model":ep.model.chars().take(128).collect::<String>(),"api_protocol":ep.api_protocol,"api_key_configured":!ep.api_key.is_empty()})
+/// Secret-free candidate row. `allowed_reasoning` and `reasoning_shared_default`
+/// are what the Agent needs to pick a legal level for a switch; `revision`
+/// binds the confirmation to the exact definition the user saw. Projection
+/// and revision failures are reported, never turned into empty fields.
+fn summary(base: &ModelServiceConfig, ep: &ModelEndpointConfig) -> Result<Value, String> {
+    let mut projected = base.clone();
+    project_endpoint_onto_config(&mut projected, ep)?;
+    Ok(json!({
+        "id":ep.id,
+        "name":ep.name.chars().take(128).collect::<String>(),
+        "model":ep.model.chars().take(128).collect::<String>(),
+        "api_protocol":ep.api_protocol,
+        "api_key_configured":!ep.api_key.is_empty(),
+        "revision":revision(ep)?,
+        "allowed_reasoning":supported_reasoning_levels(&projected),
+        "reasoning_shared_default":shared_default_reasoning(&projected)?,
+    }))
+}
+
+/// The endpoint's own saved level, else the catalog default. `None` when the
+/// model has neither (reported as "follow the model"); a catalog lookup
+/// failure is an error, not a hidden empty value.
+fn shared_default_reasoning(config: &ModelServiceConfig) -> Result<Option<String>, String> {
+    if let Some(saved) = config.openai_compatible.reasoning_effort.as_deref() {
+        return Ok(Some(saved.to_string()));
+    }
+    // `capabilities` is an Option, not a Result: an unknown model simply has
+    // no catalog default, which the Agent reports as "follow the model".
+    Ok(agent_core::model_requirements::capabilities(config)
+        .map(|model| model.default_effort.to_string()))
 }
 
 fn inspect(ep: &ModelEndpointConfig) -> Result<Value, String> {
@@ -231,14 +259,12 @@ pub(super) fn execute(state: &AppState, command: Command) -> Result<Value, Strin
         | Command::Timer { .. }
         | Command::EditTimer { .. }
         | Command::Current
+        | Command::Target { .. }
         | Command::ApplyCurrent { .. }
         | Command::ToggleSkill { .. } => return Err("active_agent_required".into()),
-        Command::List { offset } => {
-            let page = endpoints.get(offset..).ok_or("invalid_offset")?;
-            return Ok(
-                json!({"endpoints":page.iter().take(PAGE).map(summary).collect::<Vec<_>>(),"next_offset":(page.len()>PAGE).then(||offset+PAGE)}),
-            );
-        }
+        // Candidate summaries are projected against the calling Agent's real
+        // config base; without an active Agent there is no honest base.
+        Command::List { .. } => return Err("active_agent_required".into()),
         Command::Get { id } => return inspect(&endpoints[find(&id)?]),
         Command::Validate(draft) | Command::Save(draft) => draft,
     };
@@ -339,27 +365,74 @@ fn current(state: &AppState, session: &str) -> Result<Value, String> {
         .as_ref()
         .or(runtime.model_endpoint_id.as_ref());
     let config = &runtime.settings.config;
-    let revision = id
-        .map(|id| {
-            let mem = state.mem.lock().map_err(|_| "mem_state_poisoned")?;
-            revision(
-                mem.model_endpoints
-                    .iter()
-                    .find(|ep| ep.id == *id)
-                    .ok_or("model_endpoint_not_found")?,
-            )
-        })
-        .transpose()?;
+    // Deletion and binding cleanup are separate. Read one definition snapshot
+    // for both fields; a missing definition does not erase the live route.
+    let shared = id.map(|id| mem_endpoint(state, id)).transpose()?.flatten();
+    let revision = shared.as_ref().map(revision).transpose()?;
+    let override_level = id.and_then(|i| runtime.endpoint_reasoning_efforts.get(i).cloned());
+    // The effective level is what the next request will send: this Agent's
+    // override, else the route's real bound config (the endpoint's saved
+    // level was projected into it when the route was bound), else the catalog
+    // default for that same config. A re-projected endpoint definition is NOT
+    // used here: it could differ from the route that is actually live.
+    // Catalog default comes from the catalog alone (provider + model); the
+    // bound config's reasoning_effort may already carry an override and must
+    // never be mistaken for the catalog default.
+    let catalog_default = agent_core::model_requirements::capabilities(config)
+        .map(|model| model.default_effort.to_string());
+    // Effective = this Agent's override, else the level in the live bound
+    // config (the route's own value, projected when it was bound; an
+    // endpoint definition edited since then is NOT consulted), else the
+    // catalog default. With no endpoint bound the live config is the
+    // Session's base config and is honored the same way.
+    let bound_level = config.openai_compatible.reasoning_effort.clone();
+    let effective = override_level
+        .clone()
+        .or_else(|| bound_level.clone())
+        .or_else(|| catalog_default.clone());
+    // The shared default (what a fresh binding of this endpoint would use) is
+    // reported separately so the Agent can tell an override from a default.
+    let shared_default = if let Some(ep) = shared {
+        let mut projected = config.clone();
+        project_endpoint_onto_config(&mut projected, &ep)?;
+        shared_default_reasoning(&projected)?
+    } else {
+        None
+    };
     Ok(json!({
         "endpoint_id":id,"revision":revision,"model":config.model,
-        "reasoning_effort":config.openai_compatible.reasoning_effort,
+        "model_endpoint_ids":runtime.model_endpoint_ids,
+        "reasoning_effort":effective,
+        "reasoning_override":override_level,
+        "reasoning_shared_default":shared_default,
+        "reasoning_catalog_default":catalog_default,
         "allowed_reasoning":supported_reasoning_levels(config),
-        "reasoning_override":id.and_then(|i|runtime.endpoint_reasoning_efforts.get(i)),
         "reasoning_auto_adjust":id.map(|i|endpoint_reasoning_auto_adjust_enabled(&runtime.endpoint_reasoning_auto_adjust,i)),
         "max_input_tokens":config.max_llm_input_tokens,
         "input_override":id.and_then(|i|runtime.endpoint_max_input_tokens.get(i)),
         "max_rounds":round_budget_value(runtime.settings.max_rounds),
     }))
+}
+
+/// The session's real bound config: the honest projection base for candidate
+/// summaries and level validation (catalog id, requirements, transport).
+fn session_config(state: &AppState, session: &str) -> Result<ModelServiceConfig, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?;
+    Ok(sessions
+        .get(session)
+        .ok_or("session_not_found")?
+        .runtime
+        .settings
+        .config
+        .clone())
+}
+
+fn mem_endpoint(state: &AppState, id: &str) -> Result<Option<ModelEndpointConfig>, String> {
+    let mem = state.mem.lock().map_err(|_| "mem_state_poisoned")?;
+    Ok(mem.model_endpoints.iter().find(|ep| ep.id == id).cloned())
 }
 
 // Called under the same command barrier as endpoint edits. Never hold the
@@ -372,6 +445,38 @@ pub(super) fn execute_scoped(
     use agent_core::timem_aboutme_cli::Change;
     let (expected, change) = match command {
         Command::Current => return current(state, session),
+        Command::Target { id } => {
+            let base = session_config(state, session)?;
+            let ep = mem_endpoint(state, &id)?.ok_or("model_endpoint_not_found")?;
+            let mut row = summary(&base, &ep)?;
+            let override_level = {
+                let sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned")?;
+                sessions
+                    .get(session)
+                    .ok_or("session_not_found")?
+                    .runtime
+                    .endpoint_reasoning_efforts
+                    .get(&id)
+                    .cloned()
+            };
+            row["reasoning_override"] = json!(override_level);
+            return Ok(row);
+        }
+        Command::List { offset } => {
+            let base = session_config(state, session)?;
+            let mem = state.mem.lock().map_err(|_| "mem_state_poisoned")?;
+            let page = mem.model_endpoints.get(offset..).ok_or("invalid_offset")?;
+            let rows = page
+                .iter()
+                .take(PAGE)
+                .map(|ep| summary(&base, ep))
+                .collect::<Result<Vec<_>, String>>()?;
+            let next = (page.len() > PAGE).then(|| offset + PAGE);
+            return Ok(json!({"endpoints":rows,"next_offset":next}));
+        }
         Command::Mcp => {
             let sessions = state
                 .sessions
@@ -443,43 +548,172 @@ pub(super) fn execute_scoped(
     if current(state, session)? != expected {
         return Err("timem_aboutme_state_changed".into());
     }
+    if !expected["endpoint_id"].is_null() && expected["revision"].as_str().is_none() {
+        return Err("endpoint_revision_unavailable".into());
+    }
+    if let Change::Endpoint {
+        id,
+        reasoning,
+        target_revision,
+        target_override,
+    } = change
+    {
+        return use_endpoint(
+            state,
+            session,
+            id,
+            reasoning,
+            target_revision,
+            target_override,
+        );
+    }
     let session_id = session.to_string();
-    let event = if let Change::Rounds(rounds) = change {
-        let key = "TIMEM_MAX_ROUNDS".to_string();
-        let (value, runtime_profile) =
-            update_session_runtime_setting(state, session, &key, &rounds)?;
-        WireEvent::SessionRuntimeConfigUpdated {
-            session_id,
-            key,
-            value,
-            runtime_profile,
+    let event = match change {
+        Change::Endpoint { .. } => unreachable!("endpoint switch returned above"),
+        Change::Rounds(rounds) => {
+            let key = "TIMEM_MAX_ROUNDS".to_string();
+            let (value, runtime_profile) =
+                update_session_runtime_setting(state, session, &key, &rounds)?;
+            WireEvent::SessionRuntimeConfigUpdated {
+                session_id,
+                key,
+                value,
+                runtime_profile,
+            }
         }
-    } else {
-        let id = expected["endpoint_id"]
-            .as_str()
-            .ok_or("session_model_endpoint_not_bound")?;
-        let runtime_profile = match change {
-            Change::Reasoning(level) => update_session_endpoint_reasoning_effort(
+        Change::Reasoning(level) => {
+            let id = expected["endpoint_id"]
+                .as_str()
+                .ok_or("session_model_endpoint_not_bound")?;
+            let runtime_profile = update_session_endpoint_reasoning_effort(
                 state,
                 session,
                 id,
                 level.as_deref().unwrap_or_default(),
-            ),
-            Change::Auto(enabled) => {
-                update_session_endpoint_reasoning_auto_adjust(state, session, id, enabled)
+            )?;
+            WireEvent::SessionRuntimeUpdated {
+                session_id,
+                runtime_profile,
             }
-            Change::Input(tokens) => {
-                update_session_endpoint_max_input_tokens(state, session, id, tokens)
+        }
+        Change::Auto(enabled) => {
+            let id = expected["endpoint_id"]
+                .as_str()
+                .ok_or("session_model_endpoint_not_bound")?;
+            let runtime_profile =
+                update_session_endpoint_reasoning_auto_adjust(state, session, id, enabled)?;
+            WireEvent::SessionRuntimeUpdated {
+                session_id,
+                runtime_profile,
             }
-            Change::Rounds(_) => unreachable!(),
-        }?;
-        WireEvent::SessionRuntimeUpdated {
-            session_id,
-            runtime_profile,
+        }
+        Change::Input(tokens) => {
+            let id = expected["endpoint_id"]
+                .as_str()
+                .ok_or("session_model_endpoint_not_bound")?;
+            let runtime_profile =
+                update_session_endpoint_max_input_tokens(state, session, id, tokens)?;
+            WireEvent::SessionRuntimeUpdated {
+                session_id,
+                runtime_profile,
+            }
         }
     };
     publish_semantic(state, event);
     current(state, session).map_err(|_| "timem_aboutme_saved_check_before_retry".into())
+}
+
+/// `self endpoint use`: the user approved switching this Agent to `id` with a
+/// three-state reasoning intent. Everything the preview was bound to — the
+/// current snapshot (checked by the caller), the target definition revision
+/// and the override the target carried — is re-validated here; then the route
+/// and the override are applied and persisted from one candidate. Any
+/// failure (unknown id, moved revision, moved override, illegal level, pruned
+/// chain) leaves the current route untouched; the shared endpoint definition
+/// is never modified.
+fn use_endpoint(
+    state: &AppState,
+    session: &str,
+    id: String,
+    reasoning: agent_core::timem_aboutme_cli::EndpointReasoning,
+    target_revision: String,
+    target_override: Option<String>,
+) -> Result<Value, String> {
+    use agent_core::timem_aboutme_cli::EndpointReasoning;
+    if !valid_id(&id) {
+        return Err("invalid_self_arguments".into());
+    }
+    let endpoint = mem_endpoint(state, &id)?.ok_or("model_endpoint_not_found")?;
+    if revision(&endpoint)? != target_revision {
+        return Err("endpoint_revision_conflict".into());
+    }
+    let live_override = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        sessions
+            .get(session)
+            .ok_or("session_not_found")?
+            .runtime
+            .endpoint_reasoning_efforts
+            .get(&id)
+            .cloned()
+    };
+    if live_override.as_deref() != target_override.as_deref() {
+        return Err("timem_aboutme_state_changed".into());
+    }
+    let mut projected = session_config(state, session)?;
+    project_endpoint_onto_config(&mut projected, &endpoint)?;
+    if let EndpointReasoning::Level(level) = &reasoning {
+        if !supported_reasoning_levels(&projected)
+            .iter()
+            .any(|l| l == level)
+        {
+            return Err("session_reasoning_effort_unsupported".into());
+        }
+    }
+    let intent = reasoning.clone();
+    let target_id = id.clone();
+    // Single-point switch: the new chain is exactly `[id]`, replacing any
+    // previous failover chain (the confirmation text says so).
+    let chain = vec![id.clone()];
+    let runtime_profile =
+        apply_model_endpoint_candidate(state, session, &chain, move |candidate| {
+            match &intent {
+                EndpointReasoning::Keep => {}
+                EndpointReasoning::Clear => {
+                    candidate
+                        .runtime
+                        .endpoint_reasoning_efforts
+                        .remove(&target_id);
+                }
+                EndpointReasoning::Level(level) => {
+                    candidate
+                        .runtime
+                        .endpoint_reasoning_efforts
+                        .insert(target_id.clone(), level.clone());
+                }
+            }
+            Ok(())
+        })?;
+    // Same broadcast the browser's ModelEndpointApply produces; the commit
+    // path only persists.
+    publish_semantic(
+        state,
+        WireEvent::SessionRuntimeUpdated {
+            session_id: session.to_string(),
+            runtime_profile,
+        },
+    );
+    let mut result = current(state, session)?;
+    result["switched"] = json!(true);
+    result["model_endpoint_ids"] = json!(chain);
+    Ok(result)
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 128
 }
 
 /// Self-path Skill toggle: the user approved a preview of one ordinary

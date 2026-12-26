@@ -14,6 +14,7 @@ description: 按用户要求修改当前 Timem 中 Agent 自身的持久配置�
 | 用户要做的事 | 直接看 |
 |---|---|
 | 调当前 Agent 的推理等级、自动调档、上下文上限、最大轮数 | 「当前 Agent 运行参数（优先）」 |
+| 把当前 Agent 切到另一个接入点、看可选接入点 | 「切换当前 Agent 的接入点」 |
 | 新建、检查、修改模型接入点（含自定义 Chat Completions 映射） | 「模型接入点」 |
 | 查询已启用的 Skill、MCP、定时器，或编辑定时器 | 「查询与定时器编辑」 |
 | 连接飞书机器人或其它外部请求 | 「飞书连接引导」 |
@@ -25,6 +26,7 @@ description: 按用户要求修改当前 Timem 中 Agent 自身的持久配置�
 | 目标 | 现状 | 方式 |
 |---|---|---|
 | 当前 Agent 运行参数 | Agent 可做 | 前台内置命令 `self get` / `self set`，按下节操作 |
+| 当前 Agent 用哪个接入点 | Agent 可做 | `self endpoint use`，见文末「切换当前 Agent 的接入点」；保存前用户确认 |
 | 共享模型接入点：新建、检查、修改 | Agent 可做 | 前台内置命令 `self endpoint`，每次保存前用户在会话卡片确认；步骤见下文「模型接入点」 |
 | 当前 Agent 的通用外部接入和飞书私聊 | Agent 可引导，用户在面板确认 | Agent ⋯ → 接受外部请求。Agent 按下文「飞书连接引导」一步步问清情况、解释本机要做的事；保存和连接由用户在面板完成。不从聊天中启动网关、不代填飞书凭据 |
 | 内置 Skill 开关（含 timem-aboutme） | 仅用户可改 | 只能在系统设置 → Skills / MCP → 默认 Skill 中开启或关闭；`self` 不能修改 |
@@ -46,7 +48,7 @@ description: 按用户要求修改当前 Timem 中 Agent 自身的持久配置�
 "$TIMEM_CLI" self get
 ```
 
-先看 `endpoint_id`、`model`、实际 `reasoning_effort` 和 `allowed_reasoning`。只运行用户要求的那一条修改，告诉用户变更范围，等待确认卡，再回读并据实报告。确认期间状态改变则重新核对，不自动重试。新设置从下一次模型请求生效，不改变已发出的请求。没有活动接入点时不要猜目标。
+先看 `endpoint_id`、`model`、实际 `reasoning_effort`（有效值）、`reasoning_override`（本 Agent 的覆盖）、`reasoning_shared_default`（接入点保存档或目录默认）和 `allowed_reasoning`。只运行用户要求的那一条修改，告诉用户变更范围，等待确认卡，再回读并据实报告。确认期间状态改变则重新核对，不自动重试。新设置从下一次模型请求生效，不改变已发出的请求。没有活动接入点时不要猜目标。若仍有 `endpoint_id` 但 `revision` 为 null，绑定仍可读，共享定义不可用；不要执行 `self set` 或 `self endpoint use`，先等待绑定刷新。
 
 - `reasoning_effort`：只选返回的可用档位；`default` 清除当前接入点的覆盖。
 - `reasoning_auto_adjust`：`true` / `false`，当前接入点是否允许自动调整，和指定档位独立。
@@ -158,3 +160,32 @@ description: 按用户要求修改当前 Timem 中 Agent 自身的持久配置�
   }
 }
 ```
+
+## 切换当前 Agent 的接入点
+
+用户说"把我切到 xx 接入点""当前有哪些接入点可以切"时，只改**当前 Agent** 绑定的接入点，不改任何共享接入点定义，不新建接入点。无需源码、安装或寻找端口。
+
+候选按页读取，不要试图一次列完：
+
+```bash
+"$TIMEM_CLI" self endpoint list          # 第一页
+"$TIMEM_CLI" self endpoint list 20       # next_offset 为 20 时继续
+```
+
+每行含 `id`、`name`、`model`、`api_protocol`、`api_key_configured`、`revision`、`allowed_reasoning`（合法档位）和 `reasoning_shared_default`（该接入点的共享默认档）；**不含** URL、密钥或请求头。按 `id` 选，不按显示名猜。
+
+切换（写入时 `timeout_ms: 160000`，前台、不要后台或并行）：
+
+```bash
+"$TIMEM_CLI" self endpoint use <id>                            # 保留目标已有的覆盖
+"$TIMEM_CLI" self endpoint use <id> reasoning_effort high     # 切换并固定为 high
+"$TIMEM_CLI" self endpoint use <id> reasoning_effort default  # 切换并清除覆盖，跟随共享默认
+"$TIMEM_CLI" self get                                          # 回读
+```
+
+- 确认卡会写明：当前接入点与**完整链**、目标 `id · model · revision`、目标当前覆盖、以及推理档意图（保留 / 清除 / 设为）。把这段原文给用户看，**等待确认**；拒绝即停止，不重试。
+- 这是**单点切换**：新的链就是 `[<id>]`，会取代当前的故障转移链（含所有备用接入点）。用户要保留备用链时，请他在面板里调整链，不要用本命令反复拼。
+- `reasoning_effort` 只接受目标 `allowed_reasoning` 中的值或 `default`；非法档位在确认前就被拒绝，不会出现确认卡。
+- 成功后从**下一次模型请求**生效，已发出的请求不变；`self get` 的 `endpoint_id` / `model` / `reasoning_effort` 即为读回。重启 Host 后仍保持。
+- 失败（目标不存在、目标被改、覆盖被改、档位非法）时不切换，当前接入点与链保持原样。
+- 没有活动接入点时不要猜目标；`session_model_endpoint_not_bound` 表示当前 Agent 未绑定接入点，先让用户在面板绑定。

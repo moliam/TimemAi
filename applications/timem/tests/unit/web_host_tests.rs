@@ -33313,6 +33313,455 @@ fn timem_aboutme_runtime_changes_next_request_and_rejects_stale_approval() {
 }
 
 #[test]
+fn timem_aboutme_endpoint_use_switches_one_candidate_and_fails_closed() {
+    use agent_core::{
+        endpoint::Command as Op,
+        timem_aboutme_cli::{Change, EndpointReasoning},
+    };
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_self_use"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let sid =
+        register_endpoint_boundary_worker(&state, captured.clone(), tx, wait, &root.join("worker"));
+    let a = "endpoint-boundary-a";
+    let b = "endpoint-boundary-b";
+    // Do not let a Responses save launch an independent HTTP compaction probe.
+    let local_input = |id: &str, effort: &str| {
+        let mut input = endpoint_boundary_input(id, effort);
+        input.api_protocol = "openai-compatible".into();
+        input.base_url = if id == a {
+            "http://127.0.0.1:1/v1"
+        } else {
+            "http://127.0.0.1:2/v1"
+        }
+        .into();
+        input
+    };
+    for (id, effort) in [(a, "medium"), (b, "low")] {
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::ModelEndpointUpsert {
+                endpoint: Box::new(local_input(id, effort)),
+            },
+        )
+        .unwrap();
+    }
+    apply_model_endpoint(&state, &sid, a).unwrap();
+    let run = |op| endpoint_authoring::execute_scoped(&state, &sid, op);
+    let before = run(Op::Current).unwrap();
+    assert_eq!(before["endpoint_id"], a);
+    assert_eq!(before["reasoning_effort"], "medium");
+    assert_eq!(before["reasoning_shared_default"], "medium");
+    assert!(before["reasoning_override"].is_null());
+    assert_eq!(before["model_endpoint_ids"], json!([a]));
+    assert!(
+        !before.to_string().contains("://") && before.get("api_key").is_none(),
+        "no secrets in self get"
+    );
+
+    // Candidates carry legal levels, shared default and revision; no secrets.
+    let list = run(Op::List { offset: 0 }).unwrap();
+    let row = |id: &str| {
+        list["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(row(b)["allowed_reasoning"], json!(["low", "high"]));
+    assert_eq!(row(b)["reasoning_shared_default"], "low");
+    assert!(row(b)["revision"].is_string());
+    assert!(!list.to_string().contains("://") && !list.to_string().contains("api_key\":"));
+    let target = run(Op::Target { id: b.into() }).unwrap();
+    assert_eq!(target["id"], b);
+    assert_eq!(target["allowed_reasoning"], json!(["low", "high"]));
+    assert!(target["reasoning_override"].is_null());
+    let revision_b = target["revision"].as_str().unwrap().to_string();
+
+    // Illegal level is refused before anything changes.
+    let illegal = run(Op::ApplyCurrent {
+        expected: before.clone(),
+        change: Change::Endpoint {
+            id: b.into(),
+            reasoning: EndpointReasoning::Level("ultra".into()),
+            target_revision: revision_b.clone(),
+            target_override: None,
+        },
+    })
+    .unwrap_err();
+    assert_eq!(illegal, "session_reasoning_effort_unsupported");
+    assert_eq!(run(Op::Current).unwrap()["endpoint_id"], a, "not switched");
+
+    // Unknown target fails closed.
+    assert_eq!(
+        run(Op::ApplyCurrent {
+            expected: before.clone(),
+            change: Change::Endpoint {
+                id: "endpoint-missing".into(),
+                reasoning: EndpointReasoning::Keep,
+                target_revision: "r".into(),
+                target_override: None,
+            },
+        })
+        .unwrap_err(),
+        "model_endpoint_not_found"
+    );
+
+    // Stale target revision fails closed.
+    assert_eq!(
+        run(Op::ApplyCurrent {
+            expected: before.clone(),
+            change: Change::Endpoint {
+                id: b.into(),
+                reasoning: EndpointReasoning::Keep,
+                target_revision: "stale".into(),
+                target_override: None,
+            },
+        })
+        .unwrap_err(),
+        "endpoint_revision_conflict"
+    );
+
+    // Stale override (preview said none, but one exists) fails closed.
+    set_session_endpoint_override_for_test(&state, &sid, b, Some("low"));
+    assert_eq!(
+        run(Op::ApplyCurrent {
+            expected: run(Op::Current).unwrap(),
+            change: Change::Endpoint {
+                id: b.into(),
+                reasoning: EndpointReasoning::Keep,
+                target_revision: revision_b.clone(),
+                target_override: None,
+            },
+        })
+        .unwrap_err(),
+        "timem_aboutme_state_changed"
+    );
+    assert_eq!(
+        run(Op::Current).unwrap()["endpoint_id"],
+        a,
+        "still not switched"
+    );
+    set_session_endpoint_override_for_test(&state, &sid, b, None);
+
+    let stored_route = || {
+        let stored = current_session_store(&state)
+            .unwrap()
+            .load_session(&sid)
+            .unwrap()
+            .unwrap();
+        (
+            stored.model_endpoint_id,
+            stored.model_endpoint_ids,
+            stored.endpoint_reasoning_efforts,
+        )
+    };
+    // Deterministically interleave a second client's write between the two
+    // preview reads and ApplyCurrent. No timing sleeps or live provider.
+    for (id, remove, reason) in [
+        (a, false, "timem_aboutme_state_changed"),
+        (a, true, "timem_aboutme_state_changed"),
+        (b, false, "endpoint_revision_conflict"),
+        (b, true, "model_endpoint_not_found"),
+    ] {
+        let expected = run(Op::Current).unwrap();
+        let target = run(Op::Target { id: b.into() }).unwrap();
+        let effort = if id == a { "medium" } else { "low" };
+        if remove {
+            handle_command(
+                &state,
+                TEST_PORT,
+                ClientCommand::ModelEndpointDelete {
+                    endpoint_id: id.into(),
+                },
+            )
+            .unwrap();
+        } else {
+            let mut replacement = local_input(id, effort);
+            replacement.api_key = Some("synthetic-replacement".into());
+            handle_command(
+                &state,
+                TEST_PORT,
+                ClientCommand::ModelEndpointUpsert {
+                    endpoint: Box::new(replacement),
+                },
+            )
+            .unwrap();
+        }
+        let definitions = state.mem.lock().unwrap().model_endpoints.clone();
+        // Deleting the source can itself unbind it; only the stale approval must be inert.
+        let original_route = stored_route();
+        let live = run(Op::Current).unwrap();
+        let err = run(Op::ApplyCurrent {
+            expected,
+            change: Change::Endpoint {
+                id: b.into(),
+                reasoning: EndpointReasoning::Level("high".into()),
+                target_revision: target["revision"].as_str().unwrap().to_owned(),
+                target_override: None,
+            },
+        })
+        .unwrap_err();
+        assert_eq!(err, reason);
+        assert_eq!(run(Op::Current).unwrap(), live);
+        assert_ne!(live["endpoint_id"], b);
+        assert_eq!(state.mem.lock().unwrap().model_endpoints, definitions);
+        assert_eq!(stored_route(), original_route);
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::ModelEndpointUpsert {
+                endpoint: Box::new(local_input(id, effort)),
+            },
+        )
+        .unwrap();
+        if id == a {
+            apply_model_endpoint(&state, &sid, a).unwrap();
+        }
+        assert!(run(Op::Target { id: b.into() }).unwrap()["reasoning_override"].is_null());
+    }
+
+    // Approved switch with a pinned level: one candidate, read back, chain is
+    // exactly [b], the shared definition is untouched.
+    let shared_before = state.mem.lock().unwrap().model_endpoints.clone();
+    let expected = run(Op::Current).unwrap();
+    let after = run(Op::ApplyCurrent {
+        expected,
+        change: Change::Endpoint {
+            id: b.into(),
+            reasoning: EndpointReasoning::Level("high".into()),
+            target_revision: revision_b.clone(),
+            target_override: None,
+        },
+    })
+    .unwrap();
+    assert_eq!(after["switched"], true);
+    assert_eq!(after["endpoint_id"], b);
+    assert_eq!(after["model"], "boundary-model-b");
+    assert_eq!(after["reasoning_override"], "high");
+    assert_eq!(after["reasoning_effort"], "high");
+    assert_eq!(after["reasoning_shared_default"], "low");
+    assert_eq!(after["model_endpoint_ids"], json!([b]));
+    assert_eq!(
+        state.mem.lock().unwrap().model_endpoints,
+        shared_before,
+        "the shared endpoint definition is never modified"
+    );
+    let (stored_id, stored_ids, overrides) = stored_route();
+    assert_eq!(stored_id.as_deref(), Some(b));
+    assert_eq!(stored_ids, [b]);
+    assert_eq!(overrides.get(b).map(String::as_str), Some("high"));
+    // The live session also carries the new route and override.
+    let persisted = state.sessions.lock().unwrap().get(&sid).unwrap().clone();
+    assert_eq!(persisted.runtime.model_endpoint_id.as_deref(), Some(b));
+    assert_eq!(persisted.runtime.model_endpoint_ids, vec![b.to_string()]);
+    assert_eq!(
+        persisted
+            .runtime
+            .endpoint_reasoning_efforts
+            .get(b)
+            .map(String::as_str),
+        Some("high")
+    );
+    // The next model request uses the switched route and level. The
+    // boundary worker blocks on every model call and must be released until
+    // the Turn completes; the number of rounds is the worker's business.
+    submit_turn(&state, &sid, "switched".into()).unwrap();
+    drive_switched_turn_until_ready(&state, &sid, &rx, &release);
+    let sent = captured.lock().unwrap();
+    let last = sent.last().unwrap();
+    assert_eq!(last.model, "boundary-model-b");
+    assert_eq!(
+        last.openai_compatible.reasoning_effort.as_deref(),
+        Some("high")
+    );
+
+    // No level keeps the target's existing override; explicit default clears it.
+    let expected = run(Op::Current).unwrap();
+    let kept = run(Op::ApplyCurrent {
+        expected,
+        change: Change::Endpoint {
+            id: b.into(),
+            reasoning: EndpointReasoning::Keep,
+            target_revision: revision_b.clone(),
+            target_override: Some("high".into()),
+        },
+    })
+    .unwrap();
+    assert_eq!(kept["reasoning_override"], "high");
+    let expected = run(Op::Current).unwrap();
+    let cleared = run(Op::ApplyCurrent {
+        expected,
+        change: Change::Endpoint {
+            id: b.into(),
+            reasoning: EndpointReasoning::Clear,
+            target_revision: revision_b.clone(),
+            target_override: Some("high".into()),
+        },
+    })
+    .unwrap();
+    assert!(cleared["reasoning_override"].is_null());
+    assert_eq!(
+        cleared["reasoning_effort"], "low",
+        "falls back to the shared default"
+    );
+    shutdown_timer_workers(&state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn timem_aboutme_effective_level_follows_the_live_route_not_a_drifted_definition() {
+    use agent_core::endpoint::Command as Op;
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_self_effective"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let (_release, wait) = std::sync::mpsc::channel();
+    let sid = register_endpoint_boundary_worker(&state, captured, tx, wait, &root.join("worker"));
+    let run = |op| endpoint_authoring::execute_scoped(&state, &sid, op);
+
+    // No endpoint bound: the Session's own base config is the live route,
+    // and its level must be reported as effective (not dropped for the
+    // catalog default).
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&sid).unwrap();
+        session
+            .runtime
+            .settings
+            .config
+            .openai_compatible
+            .reasoning_effort = Some("medium".into());
+    }
+    let unbound = run(Op::Current).unwrap();
+    assert!(unbound["endpoint_id"].is_null());
+    assert_eq!(unbound["reasoning_effort"], "medium");
+    assert!(unbound["reasoning_override"].is_null());
+    assert!(unbound["reasoning_shared_default"].is_null());
+
+    // Bind A (saved level medium); then edit the shared definition to another
+    // level. The live route was bound with medium and no switch happened, so
+    // effective stays medium: a drifted definition is not the route.
+    let a = "endpoint-boundary-a";
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::ModelEndpointUpsert {
+            endpoint: Box::new(endpoint_boundary_input(a, "medium")),
+        },
+    )
+    .unwrap();
+    apply_model_endpoint(&state, &sid, a).unwrap();
+    {
+        let mut mem = state.mem.lock().unwrap();
+        let ep = mem
+            .model_endpoints
+            .iter_mut()
+            .find(|ep| ep.id == a)
+            .unwrap();
+        ep.reasoning_effort = Some("high".into());
+    }
+    let bound = run(Op::Current).unwrap();
+    assert_eq!(bound["endpoint_id"], a);
+    assert_eq!(bound["reasoning_effort"], "medium", "live route wins");
+    assert!(bound["reasoning_override"].is_null());
+    assert_eq!(
+        bound["reasoning_shared_default"], "high",
+        "the drifted definition is visible as the shared default"
+    );
+    delete_model_endpoint(&state, a).unwrap();
+    let orphan = run(Op::Current).unwrap();
+    assert_eq!(orphan["endpoint_id"], a);
+    assert_eq!(orphan["reasoning_effort"], "medium");
+    assert_eq!(orphan.get("revision"), Some(&Value::Null));
+    assert_eq!(orphan.get("reasoning_shared_default"), Some(&Value::Null));
+    for (expected, error) in [
+        (bound, "timem_aboutme_state_changed"),
+        (orphan, "endpoint_revision_unavailable"),
+    ] {
+        assert_eq!(
+            run(Op::ApplyCurrent {
+                expected,
+                change: agent_core::timem_aboutme_cli::Change::Rounds("12".into())
+            })
+            .unwrap_err(),
+            error
+        );
+    }
+    shutdown_timer_workers(&state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Drives a Turn whose every model call blocks on the boundary worker until
+/// released, while the Host keeps consuming the worker event queue; the
+/// Turn only reaches `ready` when both sides progress together.
+fn drive_switched_turn_until_ready(
+    state: &AppState,
+    session_id: &str,
+    entered: &std::sync::mpsc::Receiver<usize>,
+    release: &std::sync::mpsc::Sender<()>,
+) {
+    let started = Instant::now();
+    loop {
+        if entered.recv_timeout(Duration::from_millis(50)).is_ok() {
+            release.send(()).unwrap();
+        }
+        for (event_session_id, context_id, worker_id, event) in drain_worker_events(state) {
+            handle_scoped_worker_event(state, &event_session_id, &context_id, &worker_id, event);
+        }
+        let ready = {
+            let sessions = state.sessions.lock().unwrap();
+            let session = &sessions[session_id];
+            session.pending_turn_id.is_none()
+                && session.active_turn_id.is_none()
+                && session.state == "ready"
+                && session
+                    .turns
+                    .last()
+                    .is_some_and(|turn| turn.state != "pending" && turn.state != "working")
+        };
+        if ready {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "switched Turn did not finish"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Test-only knob: the Host has no command that writes an override for an
+/// endpoint that is not active; the switch test needs one to prove the
+/// preview binds to the live override state.
+fn set_session_endpoint_override_for_test(
+    state: &AppState,
+    session: &str,
+    endpoint_id: &str,
+    level: Option<&str>,
+) {
+    let mut sessions = state.sessions.lock().unwrap();
+    let runtime = &mut sessions.get_mut(session).unwrap().runtime;
+    match level {
+        Some(level) => {
+            runtime
+                .endpoint_reasoning_efforts
+                .insert(endpoint_id.to_string(), level.to_string());
+        }
+        None => {
+            runtime.endpoint_reasoning_efforts.remove(endpoint_id);
+        }
+    }
+}
+
+#[test]
 fn timem_aboutme_inventory_filters_mcp_and_protects_timer_identity() {
     use agent_core::{endpoint::Command as Op, timem_aboutme_cli::TimerEdit};
     let state = routing_test_state();

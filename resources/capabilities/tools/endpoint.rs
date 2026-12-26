@@ -17,6 +17,12 @@ pub enum Command {
     Get {
         id: String,
     },
+    /// One secret-free candidate row (same shape as `List`) plus the
+    /// override the calling Agent currently carries for that endpoint. Read
+    /// once by id before a switch; never paged, never the whole map.
+    Target {
+        id: String,
+    },
     Validate(Draft),
     Save(Draft),
     Current,

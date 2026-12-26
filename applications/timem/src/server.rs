@@ -18079,6 +18079,19 @@ fn apply_model_endpoint_chain(
     session_id: &str,
     endpoint_ids: &[String],
 ) -> Result<WebSessionRuntimeProfile, String> {
+    apply_model_endpoint_candidate(state, session_id, endpoint_ids, |_| Ok(()))
+}
+
+/// Shared apply path. `prepare` may adjust the cloned session's per-endpoint
+/// overrides before the route is bound, so the override the user approved and
+/// the route that is activated are projected, applied and persisted from one
+/// candidate: there is no "switch first, tune later" window.
+fn apply_model_endpoint_candidate(
+    state: &AppState,
+    session_id: &str,
+    endpoint_ids: &[String],
+    prepare: impl FnOnce(&mut WebSession) -> Result<(), String>,
+) -> Result<WebSessionRuntimeProfile, String> {
     if endpoint_ids.is_empty() {
         return unbind_session_model_endpoint(state, session_id);
     }
@@ -18131,8 +18144,18 @@ fn apply_model_endpoint_chain(
             .lock()
             .map_err(|_| "session_store_poisoned".to_string())?;
         let session = sessions.get(session_id).ok_or("session_not_found")?;
+        // One clone: the per-endpoint overrides are adjusted on it, then the
+        // route is bound in place, so the override the user approved and the
+        // route that is activated are projected, applied and persisted from
+        // one candidate. No "switch first, tune later" window, no second
+        // clone of the session history.
+        let mut candidate = session.clone();
+        prepare(&mut candidate)?;
+        bind_endpoint_to_runtime(&mut candidate.runtime, &candidate.session_id, &active)?;
+        candidate.max_llm_input_tokens = candidate.runtime.settings.config.max_llm_input_tokens;
+        candidate.runtime_profile = WebSessionRuntimeProfile::from_runtime(&candidate.runtime);
         (
-            model_endpoint_session_candidate(session, &active)?,
+            candidate,
             worker_model_service_route_for_session(state, session)?,
             session.runtime.settings.config.clone(),
         )
