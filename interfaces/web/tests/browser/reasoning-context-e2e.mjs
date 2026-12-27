@@ -1,7 +1,9 @@
 // End-to-end acceptance for the "thinking chain in context" system setting:
-// a real Host process talks to a mock OpenAI-compatible SSE provider, and the
-// second model request body must carry the first response's reasoning only
-// while the setting is on (default on, explicitly off afterwards).
+// a real Host process talks to a generic streaming OpenAI-compatible mock
+// provider, and the second model request body of a turn must carry the first
+// response's reasoning only while the setting is on. The switch is driven
+// explicitly: a fresh Agent starts off, on replays, off again stops replaying
+// new reasoning while the history that entered while on stays.
 import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,6 +27,13 @@ async function waitFor(check, message, timeout = 20000) {
 const MARKER_ON = "REASONING_CONTEXT_MARKER_ON";
 const MARKER_OFF = "REASONING_CONTEXT_MARKER_OFF";
 const PORT = 18989;
+// A port already in use would make this script talk to somebody else's Host
+// and pass or fail for the wrong reason: refuse before anything starts.
+{
+  const probe = createServer();
+  await new Promise((done, fail) => { probe.once("error", fail); probe.listen(PORT, "127.0.0.1", done); });
+  await new Promise((done) => probe.close(done));
+}
 
 // Mock provider: a generic streaming OpenAI-compatible endpoint (no provider,
 // no wire requirement). Every turn streams one reasoning delta and one native
