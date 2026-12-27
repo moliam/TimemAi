@@ -353,7 +353,11 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
             }
         }
         fn endpoint_command(&mut self, cmd: Op) -> Result<Value, String> {
-            let before = json!({"endpoint_id":"test","model":"fixture","reasoning_effort":"medium","allowed_reasoning":["medium","high"]});
+            // This fixture represents a resolved binding: the Host `Current`
+            // projection carries the definition revision, which the CLI checks
+            // before any reasoning level (a readable binding whose shared
+            // definition is unavailable reports a null revision instead).
+            let before = json!({"endpoint_id":"test","revision":"r1","model":"fixture","reasoning_effort":"medium","allowed_reasoning":["medium","high"]});
             match cmd {
                 Op::Current => Ok(before),
                 Op::List { offset: 0 } => Ok(json!({"endpoints":[]})),
@@ -514,7 +518,17 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
     );
     assert!(call(&mut core, &mut runtime, "self get").contains("medium"));
     assert!(call(&mut core, &mut runtime, "self endpoint list").contains("endpoints"));
-    assert!(call(&mut core, &mut runtime, "self set reasoning_effort low").contains("unsupported"));
+    // A level outside the bound endpoint's allowance is refused before any
+    // confirmation (fail closed); the Host projection here carries the
+    // revision, so this reaches the reasoning check rather than the
+    // revision gate.
+    let confirmations_before = runtime.confirmations;
+    let refused = call(&mut core, &mut runtime, "self set reasoning_effort low");
+    assert!(refused.contains("unsupported"), "{refused}");
+    assert_eq!(
+        runtime.confirmations, confirmations_before,
+        "an unsupported level never asks for confirmation"
+    );
     assert!(call(&mut core, &mut runtime, set).contains("endpoint_not_approved"));
     assert_eq!((runtime.confirmations, runtime.writes), (2, 0));
     assert_eq!(
