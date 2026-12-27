@@ -3243,6 +3243,7 @@ fn compaction_reinjects_the_work_instruction_block() {
         "the work-instruction block must return immediately after compaction: {prompt}"
     );
 
+    assert!(!prompt.contains("work_directory_instructions:"));
     // The next supporting context carries the same block; the re-registered
     // fingerprint keeps it filtered so the guidance never duplicates.
     let _ = core.begin_turn("second", Some(notice));
@@ -3258,7 +3259,9 @@ fn compaction_reinjects_the_work_instruction_block() {
         other => panic!("expected model continuation, got {other:?}"),
     };
     assert_eq!(
-        prompt.matches("work_directory_instructions").count(),
+        prompt
+            .matches("RESIDENT DELTA: project instructions")
+            .count(),
         1,
         "the re-injected block must not duplicate: {prompt}"
     );
@@ -3412,7 +3415,9 @@ fn context_compress_summary_only_removes_all_existing_deltas() {
         .unwrap();
     let compact_request = prompt.find("remove stale test delta").unwrap();
     let compact_result = prompt.find("context compressed successfully.").unwrap();
-    let system = prompt[..compact_result].rfind("## RUNTIME").unwrap();
+    let system = prompt[..compact_result]
+        .rfind("RESIDENT DELTA: runtime state")
+        .unwrap();
     assert!(assistant < compact_request);
     assert!(compact_request < system);
     assert!(system < compact_result);
@@ -3460,7 +3465,9 @@ fn extracted_replay_keeps_compact_summary_once_as_assistant_before_system_result
         .unwrap();
     let summary = prompt.find("retain extracted compact state").unwrap();
     let compact_result = prompt.find("context compressed successfully.").unwrap();
-    let system = prompt[..compact_result].rfind("## RUNTIME").unwrap();
+    let system = prompt[..compact_result]
+        .rfind("RESIDENT DELTA: runtime state")
+        .unwrap();
     assert!(assistant < summary);
     assert!(summary < system);
     assert!(system < compact_result);
@@ -3579,7 +3586,7 @@ fn response_context_compress_hides_refs_and_appends_summary_slice() {
         other => panic!("unexpected step: {other:?}"),
     };
 
-    assert!(prompt.contains("## RUNTIME"));
+    assert!(prompt.contains("RESIDENT DELTA: runtime state\ncontext compressed successfully."));
     assert!(prompt.contains("## ASSISTANT (context compression summary)"));
     assert!(prompt.contains("旧任务已经完成，只保留 compact 后的测试摘要"));
     assert!(prompt.contains("context compressed successfully."));
@@ -3638,7 +3645,7 @@ fn response_context_compress_does_not_append_redundant_mcp_summary() {
         other => panic!("unexpected step: {other:?}"),
     };
 
-    assert!(prompt.contains("## RUNTIME"));
+    assert!(prompt.contains("RESIDENT DELTA: runtime state\ncontext compressed successfully."));
     assert!(prompt.contains("context compressed successfully."));
     assert!(prompt.contains("CWD: "));
     assert!(!prompt.contains("Active MCP capabilities after context compression"));
@@ -9046,7 +9053,9 @@ fn static_prompt_keeps_contracts_concise() {
     assert!(template.contains("{{PROMPT_DELTA_EXAMPLE}}"));
     assert!(!template.contains("replay of your response"));
     assert!(!template.contains("Do not decorate ordinary headings"));
-    assert!(template.contains("context maintenance"));
+    assert!(
+        template.contains("History deltas (`pd_*`) are the only ones you can `keep` or `offload`")
+    );
     assert!(template.contains("{{RESPONSE_PROTOCOL_SECTION}}"));
     assert!(template.contains("{{TOOL_CATALOG}}"));
     assert!(template.contains(
@@ -9290,7 +9299,9 @@ fn user_system_prompt_is_literal_session_scoped_and_clearable() {
         let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompt);
         assert!(system.contains("Original system text"));
         assert!(!system.contains(text));
-        assert!(dynamic.contains(&format!("## user's additional system prompt\n\n{text}")));
+        assert!(dynamic.contains(&format!(
+            "RESIDENT DELTA: user's additional system prompt\n{text}"
+        )));
     }
     assert!(!peer.render_prompt().contains(text));
     for forbidden in ["</Timem System Prompt>", "[END SYSTEM PROMPT]", "a\0b"] {
@@ -9364,19 +9375,19 @@ fn native_completion_trailer_closes_the_static_prompt_after_every_custom_section
         (
             "user's additional system prompt",
             prompt
-                .find("## user's additional system prompt\n\nUSER_PROMPT_SENTINEL")
+                .find("RESIDENT DELTA: user's additional system prompt\nUSER_PROMPT_SENTINEL")
                 .unwrap(),
         ),
         (
             "team's additional system prompt",
             prompt
-                .find("## team's additional system prompt\n\nTEAM_PROMPT_SENTINEL")
+                .find("RESIDENT DELTA: team's additional system prompt\nTEAM_PROMPT_SENTINEL")
                 .unwrap(),
         ),
         (
             "runtime's additional system prompt",
             prompt
-                .find("## runtime's additional system prompt")
+                .find("RESIDENT DELTA: runtime's additional system prompt")
                 .unwrap(),
         ),
     ];
@@ -9411,7 +9422,9 @@ fn native_completion_trailer_closes_the_static_prompt_after_every_custom_section
     let (system, _) = agent_core::prompt_cache::split_prompt(&prompt);
     assert!(system.trim_end().ends_with(trailer));
     assert!(!prompt.contains("TEAM_PROMPT_SENTINEL"));
-    assert!(prompt.contains("## user's additional system prompt\n\nUSER_PROMPT_SENTINEL"));
+    assert!(
+        prompt.contains("RESIDENT DELTA: user's additional system prompt\nUSER_PROMPT_SENTINEL")
+    );
 }
 
 #[test]

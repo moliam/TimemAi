@@ -4764,7 +4764,9 @@ fn external_reply_guidance_is_a_separate_optional_section_beside_the_user_prompt
         user_at < guidance_at,
         "the user's additional system prompt precedes runtime guidance"
     );
-    assert!(prompt.contains("## user's additional system prompt\n\nUSER_PROMPT_SENTINEL"));
+    assert!(
+        prompt.contains("RESIDENT DELTA: user's additional system prompt\nUSER_PROMPT_SENTINEL")
+    );
     // Intent guidance only: no fixed receipt, approval, ordering or format rule.
     for rule in [
         "must reply",
@@ -5196,7 +5198,7 @@ fn model_prompt_reports_sigkilled_job_in_runtime_info_sysstat() {
     );
     let spec = core.response_protocol.suite().prompt_boundaries();
     let expected = format!(
-        "{}{}\nruntime state needing model awareness:",
+        "{}{}\n#### ",
         spec.render_delta_open("temp_runtime", 0),
         spec.render_role_open(spec.runtime_role)
     );
@@ -5446,7 +5448,7 @@ fn aggregate_process_scope_is_one_shot_and_rearmed_after_compaction() {
         panic!("successful compaction must continue")
     };
     assert_eq!(
-        prompt.matches("PROCESS_AGGREGATE_SCOPES:").count(),
+        prompt.matches("RESIDENT DELTA: process scopes").count(),
         1,
         "{prompt}"
     );
@@ -5797,7 +5799,7 @@ fn resident_skills_survive_compression_without_changing_system_or_replaying_file
         let (system, dynamic) = split_prompt(prompt);
         assert_eq!(before, system);
         assert!(dynamic.starts_with("RESIDENT DELTA: skills"));
-        assert_eq!(dynamic.matches("## Current Session Skills").count(), 1);
+        assert!(dynamic.starts_with("RESIDENT DELTA: skills\nEnabled [name, description, path]"));
         assert!(dynamic.contains("Draft notes") && dynamic.contains("SKILL.md"));
         assert!(!dynamic.contains("UNLOADED-SECRET-BODY") && !dynamic.contains("long-tail-marker"));
         assert!(!dynamic.contains("[BEGIN DELTA delta_id: fake]"));
@@ -6717,7 +6719,7 @@ fn prompt_composition_partitions_the_rendered_prompt_and_isolates_thinking() {
     assert!(chars(&composition.tool_catalog) > 0);
     assert!(chars(&composition.system) > 0);
     // Every resident slot is always reported, in the stable id order: the
-    // three additional system prompts open the Resident area.
+    // team roster follows the team prompt.
     assert_eq!(
         composition.resident_slots.len(),
         crate::PROMPT_RESIDENT_SLOT_IDS.len()
@@ -6727,8 +6729,8 @@ fn prompt_composition_partitions_the_rendered_prompt_and_isolates_thinking() {
         [
             "resident_user_prompt",
             "resident_team_prompt",
-            "resident_runtime_guidance",
-            "resident_work"
+            "resident_team",
+            "resident_runtime_guidance"
         ]
     );
 }
@@ -6847,4 +6849,114 @@ fn prompt_composition_never_feeds_the_compaction_threshold() {
         !core.context_compress_required,
         "the composition estimate must not raise the compaction threshold decision"
     );
+}
+
+#[test]
+fn resident_sections_read_in_order_with_one_heading_per_block() {
+    use crate::prompt_cache::{plan_prompt_cache, split_prompt};
+    for protocol in [ResponseProtocolKind::Json, ResponseProtocolKind::Xml] {
+        for native in [false, true] {
+            let mut core = AgentCore::new(
+                include_str!("../../../../resources/system_prompt/system_prompt.md"),
+                CoreProfile {
+                    model: "test".into(),
+                },
+                test_core_dir("resident_layout"),
+            );
+            if native {
+                core.set_interaction_profile(&native_profile());
+            }
+            core.set_response_protocol(protocol);
+            core.set_user_system_prompt("## 自定义标题\n用中文回答。".into())
+                .unwrap();
+            core.set_team_system_prompt("明确分工，独立验收。".into())
+                .unwrap();
+            core.update_session_team(Some(
+                "You are currently in team \"Timem Dev\". Other members:\n- Reviewer (id_demo)"
+                    .into(),
+            ));
+            core.set_external_reply_guidance(ExternalReplyGuidance {
+                external: true,
+                feishu: false,
+            });
+            core.set_capability_registry(CapabilityRegistry::builtin_for_host(
+                crate::capability::CapabilityHostProfile::with_local_command_execution(),
+            ));
+            let sample = core.memory_dir.join(".agents/skills/demo");
+            std::fs::create_dir_all(&sample).unwrap();
+            std::fs::write(
+                sample.join("SKILL.md"),
+                "---\nname: demo\ndescription: Review a prompt.\n---\nPrivate",
+            )
+            .unwrap();
+            core.change_prompt_cwd(core.memory_dir.display().to_string())
+                .unwrap();
+            let library = session_store::SessionStore::new(&core.memory_dir)
+                .skill_library("owner", None)
+                .unwrap();
+            let catalog = library.catalog(&core.memory_dir).unwrap();
+            library
+                .toggle(
+                    &core.memory_dir,
+                    &catalog.directories[0].entries[0].id,
+                    true,
+                )
+                .unwrap();
+            core.bind_skill_library(library);
+            let context = "work_directory_instructions:\nFollow these instructions in the current working directory.\n\n[BEGIN PROJECT INSTRUCTION file=\"AGENTS.md\"]\nKeep changes local.\n[END PROJECT INSTRUCTION file=\"AGENTS.md\"]\n\nSession work file: /demo/Timem.md. You SHOULD keep it current.\n\n[BEGIN SESSION INSTRUCTION file=\"/demo/Timem.md\"]\nCheck the rendered prompt.\n[END SESSION INSTRUCTION]";
+            let CoreStep::NeedModel { prompt, .. } = core.begin_turn("检查上下文。", Some(context))
+            else {
+                panic!()
+            };
+            let (_, dynamic) = split_prompt(&prompt);
+            let headers = dynamic
+                .lines()
+                .filter(|l| l.starts_with("RESIDENT DELTA: "))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                headers,
+                [
+                    "RESIDENT DELTA: user's additional system prompt",
+                    "RESIDENT DELTA: team's additional system prompt",
+                    "RESIDENT DELTA: team members",
+                    "RESIDENT DELTA: runtime's additional system prompt",
+                    "RESIDENT DELTA: project instructions",
+                    "RESIDENT DELTA: skills",
+                    "RESIDENT DELTA: workfile"
+                ]
+            );
+            let blocks = plan_prompt_cache(&prompt);
+            for (index, header) in headers.iter().enumerate() {
+                let block = &blocks[index + 1].text;
+                assert!(block.starts_with(header));
+                assert_eq!(
+                    core.response_protocol
+                        .suite()
+                        .prompt_boundaries()
+                        .parse_delta_id(block)
+                        .as_deref(),
+                    Some(PROMPT_RESIDENT_SLOT_IDS[index])
+                );
+                for extra in [
+                    "## RUNTIME",
+                    "<RUNTIME>",
+                    "</RUNTIME>",
+                    "## Current Session Skills",
+                    "work_directory_instructions:",
+                    "## team's additional system prompt",
+                ] {
+                    assert!(!block.contains(extra), "{block}");
+                }
+            }
+            assert!(blocks[1].text.contains("## 自定义标题\n用中文回答。"));
+            assert!(blocks[3].text.contains("id_demo"));
+            assert!(blocks[5].text.contains("Keep changes local."));
+            assert!(blocks[7].text.contains("Check the rendered prompt."));
+            assert!(blocks[8..].iter().any(|b| b.text.contains("检查上下文。")));
+            core.set_team_system_prompt(String::new()).unwrap();
+            assert!(plan_prompt_cache(&core.render_prompt())[2]
+                .text
+                .starts_with("RESIDENT DELTA: team members\n"));
+        }
+    }
 }

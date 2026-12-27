@@ -907,7 +907,7 @@ async function main() {
       assert(typeof system === "string" && !system.includes(CUSTOM_SYSTEM_MARKER), "private prompt leaked into the static block");
       const resident = body.messages.filter(message => message.role !== "system" && typeof message.content === "string"
         && message.content.includes(CUSTOM_SYSTEM_MARKER));
-      assert(resident.length === 1 && resident[0].content.includes(`## user's additional system prompt\n\n${CUSTOM_SYSTEM_MARKER}`),
+      assert(resident.length === 1 && resident[0].content.includes(`RESIDENT DELTA: user's additional system prompt\n${CUSTOM_SYSTEM_MARKER}`),
         "expected exactly one literal user prompt in the Resident section");
     }
     assert(requests===1,"response finished before browser observed preview");

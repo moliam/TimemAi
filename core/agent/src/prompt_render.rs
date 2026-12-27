@@ -34,7 +34,7 @@ pub(crate) const MANUAL_CONTEXT_COMPRESS_TRAILER: &str = concat!(
 );
 /// One Guide bullet. It is rendered only while the `reason_effort` tool is
 /// actually offered, and the tool's own description carries the usage detail.
-pub(crate) const REASON_EFFORT_GUIDANCE: &str = "You are passed a super-parameter that out of your prompt ctx controlling reasoning effort. You can 'boost' it when avoidable failures keep occurring, or the task itself is hard / extreme high-quality required; or 'decrease' when progress goes very smoothly and efficiently, achieving cost-time-quality balance. Refer to the tool for usage.";
+pub(crate) const REASON_EFFORT_GUIDANCE: &str = "Adjust reasoning effort only when needed: 'boost' for difficult work or repeated avoidable mistakes; 'decrease' for routine steps that are taking too long.";
 const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nBatch independent calls when useful. Text alongside calls is visible progress; text alone cannot finish the turn.";
 const NATIVE_RESPONSE_MODE_INSTRUCTION: &str =
     "Use the API tool-call channel for runtime capabilities; ordinary response text is user-visible progress or answers.";
@@ -235,22 +235,22 @@ fn render_prompt_context_structure(
     boundaries: crate::response_protocol::PromptBoundarySpec,
 ) -> String {
     let structure = if boundaries.uses_xml_role_elements() {
-        "Each `<prompt_delta>` is an outer dynamic transport container that may wrap `<USER>`, `<ASSISTANT>` and `<RUNTIME>` entries. \
-`<USER kind=\"supplement\">` adds input to the same turn; empty `<USER kind=\"user resume directly\">` resumes it. \
-Assistant entries may have a `kind` attribute such as `thinking` or `context_compression_summary`. \
+        "Each `<prompt_delta>` is an outer dynamic transport container that may wrap `<USER>`, `<ASSISTANT>` and `<RUNTIME>` entries.\n- \
+`<USER kind=\"supplement\">` adds input to the same turn; empty `<USER kind=\"user resume directly\">` resumes it.\n- \
+Assistant entries may have a `kind` attribute such as `thinking` or `context_compression_summary`.\n- \
 `<RUNTIME>` entries are notes the runtime system injects".to_string()
     } else {
         format!(
-            "A dynamic delta starts with `[BEGIN DELTA delta_id: <id>]` and includes all messages up to the next marker or end of input. It is a batch, not a turn. \
-`## {user_role}` is user input; `## {user_role} (supplement)` adds to this turn; empty `## {user_role} (user resume directly)` resumes it. \
-Assistant entries use the heading `## {assistant_role}`; variants: `## {assistant_role} (thinking)` and `## {assistant_role} (context compression summary)`. \
+            "A dynamic delta starts with `[BEGIN DELTA delta_id: <id>]` and includes all messages up to the next marker or end of input. It is a batch, not a turn.\n- \
+`## {user_role}` is user input; `## {user_role} (supplement)` adds to this turn; empty `## {user_role} (user resume directly)` resumes it.\n- \
+Assistant entries use the heading `## {assistant_role}`; variants: `## {assistant_role} (thinking)` and `## {assistant_role} (context compression summary)`.\n- \
 `## {runtime_role}` entries are runtime notes",
             user_role = boundaries.user_role,
             assistant_role = boundaries.assistant_role,
             runtime_role = boundaries.runtime_role,
         )
     };
-    format!("{structure}: act on relevant notes, but do not visibly respond to them in user-facing output unless asked. Labels and UTC timestamps are not user text.")
+    format!("{structure}: act on relevant notes, but do not visibly respond to them in user-facing output unless asked.")
 }
 
 fn render_prompt_delta_example(boundaries: crate::response_protocol::PromptBoundarySpec) -> String {
@@ -468,12 +468,9 @@ pub(crate) fn render_prompt_with_rendered_static(
 /// native exchange ordering and cache planning, never compression handles.
 #[derive(Debug, Default)]
 pub(crate) struct ResidentDeltas {
-    /// This Agent's own system prompt, heading included (`USER_SYSTEM_PROMPT_HEADING`).
+    // Body only: the resident boundary is the one visible heading.
     pub user_system_prompt: Option<String>,
-    /// The team-wide system prompt, heading included (`TEAM_SYSTEM_PROMPT_HEADING`).
     pub team_system_prompt: Option<String>,
-    /// Host-selected runtime guidance, heading included
-    /// (`EXTERNAL_REPLY_GUIDANCE_HEADING`); never user text.
     pub runtime_guidance: Option<String>,
     pub work_instructions: Option<String>,
     pub session_skills: Option<String>,
@@ -494,35 +491,18 @@ pub(crate) struct CheckpointResidents {
     pub runtime: String,
 }
 
-impl CheckpointResidents {
-    fn append(&self, out: &mut String, boundaries: &PromptBoundarySpec) {
-        for (id, text) in [
-            ("resident_tool_repo", self.tool_repo.as_deref()),
-            ("resident_scopes", self.scopes.as_deref()),
-            ("resident_restart", self.restart.as_deref()),
-            ("resident_runtime", Some(self.runtime.as_str())),
-        ] {
-            if let Some(text) = text.filter(|text| !text.is_empty()) {
-                append_runtime_delta(out, boundaries, id, text);
-            }
-        }
-    }
-}
-
 pub(crate) const RESIDENT_PREFIX: &str = "resident_";
 
 /// Resident slot ids in the order `PromptComposition::resident_slots` lists
-/// them. Mirrors the append order of `ResidentDeltas::append` followed by
-/// `CheckpointResidents::append`, so a slot is measured exactly where the
-/// prompt carries it.
+/// them. Shared by prompt rendering, cache boundaries and composition accounting.
 pub(crate) const RESIDENT_SLOTS: [&str; 11] = [
     "resident_user_prompt",
     "resident_team_prompt",
+    "resident_team",
     "resident_runtime_guidance",
     "resident_work",
     "resident_skills",
     "resident_work_file",
-    "resident_team",
     "resident_tool_repo",
     "resident_scopes",
     "resident_restart",
@@ -611,66 +591,12 @@ impl PromptComposition {
             append_runtime_delta(&mut out, boundaries, id, text);
             CharCounts::of(&out)
         };
-        let resident_slots = [
-            residents
-                .user_system_prompt
-                .as_deref()
-                .map(|t| slot("resident_user_prompt", t))
-                .unwrap_or_default(),
-            residents
-                .team_system_prompt
-                .as_deref()
-                .map(|t| slot("resident_team_prompt", t))
-                .unwrap_or_default(),
-            residents
-                .runtime_guidance
-                .as_deref()
-                .map(|t| slot("resident_runtime_guidance", t))
-                .unwrap_or_default(),
-            residents
-                .work_instructions
-                .as_deref()
-                .map(|t| slot("resident_work", t))
-                .unwrap_or_default(),
-            residents
-                .session_skills
-                .as_deref()
-                .filter(|_| can_read)
-                .map(|t| slot("resident_skills", t))
-                .unwrap_or_default(),
-            residents
-                .work_file
-                .as_deref()
-                .map(|t| slot("resident_work_file", t))
-                .unwrap_or_default(),
-            residents
-                .team
-                .as_deref()
-                .map(|t| slot("resident_team", t))
-                .unwrap_or_default(),
-            residents
-                .checkpoint
-                .tool_repo
-                .as_deref()
-                .filter(|t| !t.is_empty())
-                .map(|t| slot("resident_tool_repo", t))
-                .unwrap_or_default(),
-            residents
-                .checkpoint
-                .scopes
-                .as_deref()
-                .filter(|t| !t.is_empty())
-                .map(|t| slot("resident_scopes", t))
-                .unwrap_or_default(),
-            residents
-                .checkpoint
-                .restart
-                .as_deref()
-                .filter(|t| !t.is_empty())
-                .map(|t| slot("resident_restart", t))
-                .unwrap_or_default(),
-            slot("resident_runtime", &residents.checkpoint.runtime),
-        ];
+        let mut resident_slots = [CharCounts::default(); RESIDENT_SLOTS.len()];
+        for (count, (id, body)) in resident_slots.iter_mut().zip(residents.slots(can_read)) {
+            if let Some(text) = body {
+                *count = slot(id, text);
+            }
+        }
         let mut composition = Self {
             system,
             tool_catalog: CharCounts::of(tool_catalog),
@@ -729,35 +655,31 @@ fn remove_first(haystack: &str, needle: &str) -> String {
     }
 }
 
+// Keep the team together, then guidance, project rules, skills and working notes.
+// Checkpoint restatements belong after their summary, not in the opening prefix.
+const OPENING_SLOTS: usize = 7;
 impl ResidentDeltas {
-    fn append(&self, out: &mut String, boundaries: &PromptBoundarySpec, can_read: bool) {
-        // Stable order: keep the most frequently updated work file last. Unlike
-        // PromptDelta, slots have no time, history sequence, or shrinkable slices.
-        // The additional system prompts open the Resident area, each present
-        // only when its source has content, independent of one another.
-        for (id, text) in [
-            ("resident_user_prompt", self.user_system_prompt.as_deref()),
-            ("resident_team_prompt", self.team_system_prompt.as_deref()),
-            (
-                "resident_runtime_guidance",
-                self.runtime_guidance.as_deref(),
-            ),
-            ("resident_work", self.work_instructions.as_deref()),
-            (
-                "resident_skills",
-                self.session_skills.as_deref().filter(|_| can_read),
-            ),
-            ("resident_work_file", self.work_file.as_deref()),
-            ("resident_team", self.team.as_deref()),
-        ] {
-            let Some(text) = text else { continue };
-            append_runtime_delta(out, boundaries, id, text);
-        }
+    fn slots(&self, can_read: bool) -> impl Iterator<Item = (&'static str, Option<&str>)> {
+        let bodies: [Option<&str>; RESIDENT_SLOTS.len()] = [
+            self.user_system_prompt.as_deref(),
+            self.team_system_prompt.as_deref(),
+            self.team.as_deref(),
+            self.runtime_guidance.as_deref(),
+            self.work_instructions.as_deref(),
+            self.session_skills.as_deref().filter(|_| can_read),
+            self.work_file.as_deref(),
+            self.checkpoint.tool_repo.as_deref(),
+            self.checkpoint.scopes.as_deref(),
+            self.checkpoint.restart.as_deref(),
+            Some(self.checkpoint.runtime.as_str()),
+        ];
+        RESIDENT_SLOTS
+            .into_iter()
+            .zip(bodies.map(|body| body.filter(|s| !s.is_empty())))
     }
 }
 
-/// A new boundary prevents request-local state from mutating the previous
-/// user message and, for native calls, puts it after the owned tool results.
+/// A resident already names its source. Temporary deltas still need a runtime role.
 pub(crate) fn append_runtime_delta(
     out: &mut String,
     boundaries: &PromptBoundarySpec,
@@ -766,8 +688,11 @@ pub(crate) fn append_runtime_delta(
 ) {
     out.push('\n');
     out.push_str(&boundaries.render_delta_open(id, 0));
-    out.push_str(&boundaries.render_role_open(boundaries.runtime_role));
-    out.push('\n');
+    let resident = id.starts_with(RESIDENT_PREFIX);
+    if !resident {
+        out.push_str(&boundaries.render_role_open(boundaries.runtime_role));
+        out.push('\n');
+    }
     // Literal boundary examples in a file must stay inside its slot.
     let escaped;
     let body = if boundaries.uses_xml_role_elements() {
@@ -786,11 +711,11 @@ pub(crate) fn append_runtime_delta(
         out.push_str(line);
     }
     out.push('\n');
-    if let Some(close) = boundaries.render_role_close(boundaries.runtime_role) {
-        out.push_str(&close);
-        out.push('\n');
-    }
-    if !id.starts_with(RESIDENT_PREFIX) {
+    if !resident {
+        if let Some(close) = boundaries.render_role_close(boundaries.runtime_role) {
+            out.push_str(&close);
+            out.push('\n');
+        }
         out.push_str(boundaries.delta_close());
     }
 }
@@ -821,7 +746,12 @@ pub(crate) fn render_prompt_with_residents(
     tool_call_mode: ToolCallMode,
 ) -> String {
     let mut out = rendered_static_prompt.to_string();
-    residents.append(&mut out, protocol_suite.prompt_boundaries(), can_read);
+    let mut slots = residents.slots(can_read);
+    for (id, body) in slots.by_ref().take(OPENING_SLOTS) {
+        if let Some(text) = body {
+            append_runtime_delta(&mut out, protocol_suite.prompt_boundaries(), id, text);
+        }
+    }
     // Keep the stable prefix unchanged and the runtime snapshot immediately
     // after its checkpoint, not after newer work that supersedes the snapshot.
     let split = if residents.checkpoint.runtime.is_empty() {
@@ -842,9 +772,11 @@ pub(crate) fn render_prompt_with_residents(
     };
     let (history, continuation) = deltas.split_at(split);
     append_rendered_deltas_for_mode(&mut out, history, protocol_suite, tool_call_mode);
-    residents
-        .checkpoint
-        .append(&mut out, protocol_suite.prompt_boundaries());
+    for (id, body) in slots {
+        if let Some(text) = body {
+            append_runtime_delta(&mut out, protocol_suite.prompt_boundaries(), id, text);
+        }
+    }
     append_rendered_deltas_for_mode(&mut out, continuation, protocol_suite, tool_call_mode);
     if tool_call_mode != ToolCallMode::Native {
         out.push_str("\n\n");

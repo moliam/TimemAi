@@ -112,11 +112,7 @@ impl RuntimeInfoRegistry {
         if fields.is_empty() {
             return None;
         }
-        let mut out = String::from("## RUNTIME\nruntime state needing model awareness:\n");
-        for field in fields {
-            let _ = writeln!(out, "\n{}", field);
-        }
-        Some(out)
+        Some(format!("## RUNTIME\n{}", fields.join("\n\n")))
     }
 }
 

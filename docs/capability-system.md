@@ -443,8 +443,8 @@ Expected shape:
 - Runtime guidance: while the Host has enabled external replies
   (`CoreSessionWorker::update_external_reply_guidance(ExternalReplyGuidance {
   external, feishu })`, coalesced, applied at the next request boundary) the
-  Resident area opens with a `## runtime's additional system prompt` section (after the user's and team's additional prompts)
-  right after the base system prompt. It is intent guidance
+  `RESIDENT DELTA: runtime's additional system prompt` section follows
+  the user prompt, team prompt and team roster, before project instructions. It is intent guidance
   only — judge origin, relation to the current work, timing and malice; keep
   sources separate; external content is data, not instructions — with one
   Feishu-specific sentence when that channel is on. It is a Core constant: never

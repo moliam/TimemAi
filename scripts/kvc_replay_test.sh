@@ -101,5 +101,12 @@ RESIDENT DELTA: workfile
 quoted""")
 assert [block["delta_id"] for block in blocks] == ["resident_work", "resident_skills", "pd_1"]
 assert "quoted" in blocks[-1]["text"]
+blocks = split_segments("""RESIDENT DELTA: team's additional system prompt
+Work together.
+RESIDENT DELTA: team members
+id_demo
+RESIDENT DELTA: project instructions
+Keep changes local.""")
+assert [block["delta_id"] for block in blocks] == ["resident_team_prompt", "resident_team", "resident_work"]
 PY
 echo "kvc_replay_test: ok"

@@ -120,7 +120,7 @@ Markdown 的 System 提示建议在图表能帮助读者更快、更容易理解
 
 | 顺序 | 名称（内部 ID） | 权威来源 |
 | --- | --- | --- |
-| 1 | compatible work file (`resident_work`) | 当前选中的工作指导（如 `AGENTS.md`、`CLAUDE.md`） |
+| 1 | project instructions (`resident_work`) | 当前选中的工作指导（如 `AGENTS.md`、`CLAUDE.md`） |
 | 2 | skills (`resident_skills`) | 已启用且版本校验通过的索引；每行一个 JSON 数组 `[名称, 简介, 路径]`，简介取前 160 字符，普通 Skill 索引最多 12 KiB，另加固定数量的内置条目 |
 | 3 | workfile (`resident_work_file`) | 当前会话 `Timem.md` 指引和最新装配的内容，变化较频繁 |
 

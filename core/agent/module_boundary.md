@@ -22,18 +22,14 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   recognise a trailer only as a suffix; never insert a custom section into
   the static prompt after it). The three additional system prompts are
   NOT part of the static prompt: they open the Resident area as its first
-  runtime deltas, each present only when its source has content and
-  independent of the others, with exact headings, in this order:
-  `## user's additional system prompt` (`resident_user_prompt`, this Agent's
-  own text, `set_user_system_prompt`) -> `## team's additional system prompt`
-  (`resident_team_prompt`, the Host-projected team-wide prompt,
-  `set_team_system_prompt`, never persisted by Core) -> `## runtime's
-  additional system prompt` (`resident_runtime_guidance`, Core's external-
-  reply guidance selected by `set_external_reply_guidance`). They precede
-  `resident_work`, `resident_skills`, `resident_work_file` and
-  `resident_team`, live outside the team roster, and their position grants
-  no permission to override the base prompt. `PROMPT_RESIDENT_SLOT_IDS` and
-  `RESIDENT_SLOTS` start with these three ids.
+  sections. Render only nonempty slots, each with one `RESIDENT DELTA: <name>`
+  heading directly followed by its body. Role markers belong to dynamic deltas.
+  `PROMPT_RESIDENT_SLOT_IDS` and `RESIDENT_SLOTS` start in this order:
+  `resident_user_prompt` (`set_user_system_prompt`), `resident_team_prompt`
+  (`set_team_system_prompt`, Host-projected and never persisted by Core),
+  `resident_team` (roster), `resident_runtime_guidance` (Core guidance from
+  `set_external_reply_guidance`), `resident_work`, `resident_skills`,
+  `resident_work_file`. Position grants no permission to override the base prompt.
 
 - Both compaction strategies share `CheckpointResidents`. Runtime restatements
   follow the checkpoint, outside shrinkable/exported history. A native record

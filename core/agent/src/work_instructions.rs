@@ -603,7 +603,7 @@ pub fn format_work_instruction_context_with_errors(
     }
 
     let mut out = String::from(
-        "work_directory_instructions:\nThese instructions were loaded from Claude/Codex-compatible instruction files for the current working directory. Follow them while working in that directory.\n",
+        "work_directory_instructions:\nFollow these instructions in the current working directory.\n",
     );
     if !errors.is_empty() {
         out.push_str(

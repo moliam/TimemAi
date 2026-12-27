@@ -25932,7 +25932,9 @@ fn session_system_prompt_is_private_persisted_and_applied_only_to_its_worker() {
     // The Agent's own prompt is a resident delta, not part of the static prompt.
     let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompts[0]);
     assert!(!system.contains(text));
-    assert!(dynamic.contains(&format!("## user's additional system prompt\n\n{text}")));
+    assert!(dynamic.contains(&format!(
+        "RESIDENT DELTA: user's additional system prompt\n{text}"
+    )));
     assert!(prompts[1..].iter().all(|prompt| !prompt.contains(text)));
     assert!(store
         .load_session(&session_id)
@@ -34283,7 +34285,7 @@ fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
     // static prompt: the Agent's own first, then the team's.
     let team_section = |prompt: &str| -> String {
         let at = prompt
-            .find("## team's additional system prompt\n\n")
+            .find("RESIDENT DELTA: team's additional system prompt\n")
             .expect("team section");
         let end = at
             + prompt[at..]
@@ -34296,10 +34298,10 @@ fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
         let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompts[0]);
         assert!(!system.contains(agent_text));
         let own = dynamic
-            .find("## user's additional system prompt\n\n")
+            .find("RESIDENT DELTA: user's additional system prompt\n")
             .expect("agent section");
         let team_at = dynamic
-            .find("## team's additional system prompt\n\n")
+            .find("RESIDENT DELTA: team's additional system prompt\n")
             .expect("team section");
         assert!(
             own < team_at,
@@ -34309,10 +34311,10 @@ fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
             dynamic[own..].contains(agent_text) && !dynamic[own..team_at].contains("Team rule")
         );
         assert!(team_section(&prompts[0]).starts_with(
-            "## team's additional system prompt\n\nTeam rule {{CURRENT_PROTOCOL_LANG}}"
+            "RESIDENT DELTA: team's additional system prompt\nTeam rule {{CURRENT_PROTOCOL_LANG}}"
         ));
         assert!(
-            dynamic.contains("## team's additional system prompt\n\nTeam rule"),
+            dynamic.contains("RESIDENT DELTA: team's additional system prompt\nTeam rule"),
             "the team prompt follows the Agent's own prompt as a resident delta"
         );
         assert!(!system.contains("Team rule"));
@@ -34355,7 +34357,8 @@ fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
     alice_prompts.lock().unwrap().clear();
     submit_and_drive_direct_resume(&state, &alice, &alice_prompts);
     assert!(!alice_prompts.lock().unwrap()[0].contains("team's additional system prompt"));
-    assert!(alice_prompts.lock().unwrap()[0].contains("## user's additional system prompt"));
+    assert!(alice_prompts.lock().unwrap()[0]
+        .contains("RESIDENT DELTA: user's additional system prompt"));
     // Alice has left, so Bob (still a member) clears the team prompt.
     let (bob_get, bob_update) = as_member(&bob);
     assert!(

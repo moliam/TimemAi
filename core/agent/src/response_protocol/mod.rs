@@ -58,11 +58,11 @@ pub(crate) const RESIDENT_HEADER: &str = "RESIDENT DELTA: ";
 const RESIDENT_NAMES: [&str; crate::PROMPT_RESIDENT_SLOT_IDS.len()] = [
     "user's additional system prompt",
     "team's additional system prompt",
+    "team members",
     "runtime's additional system prompt",
-    "compatible work file",
+    "project instructions",
     "skills",
     "workfile",
-    "team members",
     "reusable scripts location",
     "process scopes",
     "restart notice",
@@ -133,6 +133,9 @@ impl PromptBoundarySpec {
 
     pub fn parse_delta_id(self, segment: &str) -> Option<String> {
         if let Some(name) = segment.lines().next()?.strip_prefix(RESIDENT_HEADER) {
+            if name == "compatible work file" {
+                return Some("resident_work".into());
+            }
             return RESIDENT_NAMES
                 .iter()
                 .position(|n| *n == name)

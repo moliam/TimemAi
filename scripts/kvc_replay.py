@@ -145,6 +145,7 @@ RESIDENT_IDS = {
     "user's additional system prompt": "resident_user_prompt",
     "team's additional system prompt": "resident_team_prompt",
     "runtime's additional system prompt": "resident_runtime_guidance",
+    "project instructions": "resident_work",
     "compatible work file": "resident_work",
     "skills": "resident_skills",
     "workfile": "resident_work_file",
