@@ -29,6 +29,9 @@ const MARKER_OFF = "REASONING_CONTEXT_MARKER_OFF";
 const PORT = 18989;
 // A port already in use would make this script talk to somebody else's Host
 // and pass or fail for the wrong reason: refuse before anything starts.
+// This probe only narrows the window: it is not a Host identity proof, and
+// another process could still bind between the probe closing and the Host
+// binding. Never run two copies of this script on the same port.
 {
   const probe = createServer();
   await new Promise((done, fail) => { probe.once("error", fail); probe.listen(PORT, "127.0.0.1", done); });
