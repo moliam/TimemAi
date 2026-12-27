@@ -1,7 +1,7 @@
 import { sessionButton } from "./browser-startup.mjs";
 // Shares the isolated product host, Chrome and recording HTTP model of stream-preview-product.
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const badge = count => `(() => {
@@ -182,27 +182,30 @@ export async function setupSkills(browser, mem, waitFor) {
   await evaluate(`document.querySelector('.skill-defaults-link button').click()`);
   await waitFor(() => evaluate(`!document.querySelector('dialog.skill-panel') && !!document.querySelector('.default-skills-list .skill-switch:not(:disabled)')`), "shortcut opens system defaults");
   assert.equal(await evaluate(`document.querySelectorAll('.default-skills-list .skill-row').length`), 4, "two user documents and two built-ins");
-  await waitFor(() => evaluate(badge(2)), "fresh session inherits both reviewed product skills");
+  await waitFor(() => evaluate(badge(2)), "fresh session starts with the two always-on built-ins");
   await checkDefaultTypography(browser, waitFor);
-  await setDefault(browser, waitFor, 'timem-aboutme', false);
-  const diagramGroup = `Array.from(document.querySelectorAll('.default-skills-list .skill-group')).find(group => group.textContent.includes('timem_diagram'))`;
-  const diagramCount = `(${diagramGroup})?.querySelector('h4 span')?.textContent`;
-  assert.ok(await evaluate(`(${diagramGroup})?.querySelector('[role=switch]')?.getAttribute('aria-checked') === 'true'`), 'built-in diagram starts on');
-  const countBefore = await evaluate(diagramCount);
-  await setDefault(browser, waitFor, 'timem_diagram', false);
-  assert.notEqual(await evaluate(diagramCount), countBefore, 'directory count reflects enablement, not just the number of files');
-  await waitFor(() => evaluate(badge(0)), "system toggles refresh the existing Agent count without applying defaults");
-  await reviewDefaults(browser, waitFor, []);
-  assert.match(await evaluate(`document.querySelector('.skill-review strong').textContent`), /关闭|Turn off/);
-  await browser.call('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
-  await waitFor(() => evaluate(`!document.querySelector('.skill-review') && document.activeElement === document.querySelector('.skill-apply')`), "Escape cancels only review, returns focus to trigger");
+  // The built-ins are a product rule: in system defaults they carry the
+  // always-on mark and no switch, for both built-ins.
+  const builtinMarked = `['timem_diagram','timem-aboutme'].every(name => { const row = Array.from(document.querySelectorAll('.default-skills-list .skill-row')).find(r => r.textContent.includes(name)); return !!row?.querySelector('.skill-managed') && !row?.querySelector('[role=switch]') && /系统常开|Always on/.test(row.querySelector('.skill-managed').textContent); })`;
+  assert.ok(await evaluate(builtinMarked), 'built-ins show the always-on mark without a switch in system defaults');
+  const countBefore = await evaluate(`document.querySelectorAll('.default-skills-list [role=switch][aria-checked=true]').length`);
+  assert.equal(countBefore, 0, 'no user document starts on; the built-ins have no switch at all');
+  // Nothing was switched, so the template was never written: opening the
+  // settings and reading the catalog must not create default_skills.json.
+  // The Host's store root is `mem` itself (same root as mcp_servers.json).
+  assert.equal(await stat(join(mem, "default_skills.json")).then(() => true, () => false), false, 'reading the defaults never writes the template');
   assert.equal(await evaluate(`document.querySelector('.default-skills-list').textContent.includes('fixture-search')`), false);
   await evaluate(`document.querySelector('.default-skills-list .skill-open').click()`);
   await waitFor(() => evaluate(`document.querySelector('.default-skills-list pre')?.textContent.includes('ONLY-IN-THE-SOURCE')`), "preview default source");
   await evaluate(`document.querySelector('.default-skills-list header button').click()`);
   await setDefault(browser, waitFor, 'fixture-default', true);
   await setDefault(browser, waitFor, 'fixture-common', true);
-  assert.ok(await evaluate(badge(0)), "a user template edit does not change the existing Agent");
+  assert.ok(await evaluate(badge(2)), "a user template edit does not change the existing Agent");
+  // The ordinary switches really reached disk: the template now exists at the
+  // store root and records only the two ordinary documents (no builtin entry).
+  const template = JSON.parse(await readFile(join(mem, 'default_skills.json'), 'utf8'));
+  assert.ok(JSON.stringify(template).includes('fixture-default') && JSON.stringify(template).includes('fixture-common'), 'ordinary switches are saved in the template');
+  assert.ok(!JSON.stringify(template).includes('timem-aboutme') && !JSON.stringify(template).includes('timem_diagram'), 'built-ins never enter the template');
   // Review is independent of the local search. Both names must still be shown.
   await evaluate(`(() => {
     const input = document.querySelector('.default-skills-list input[type=search]');
@@ -229,7 +232,7 @@ export async function setupSkills(browser, mem, waitFor) {
   await reviewDefaults(browser, waitFor, ['fixture-default']);
   await confirmDefaults(browser, waitFor);
   await closeSettings(browser, waitFor);
-  await waitFor(() => evaluate(badge(1)), "only the explicitly applied default is enabled");
+  await waitFor(() => evaluate(badge(3)), "only the explicitly applied default is enabled");
   await evaluate(`document.querySelector('.skills-button').click()`);
   await waitFor(() => evaluate(`document.querySelector('.skill-row:has(.skill-switch) .skill-open')?.innerText.includes('fixture-search')`), "discover skill");
   assert.ok(await evaluate(`(/独立配置|independently/.test(document.querySelector('.skill-defaults-link p')?.textContent)) && document.querySelectorAll('.skill-switch[aria-checked=true]').length === 1 && document.querySelector('.skill-switch[aria-checked=true]').closest('.skill-row').textContent.includes('fixture-default')`));
@@ -242,7 +245,7 @@ export async function setupSkills(browser, mem, waitFor) {
   await waitFor(() => evaluate(`document.querySelectorAll('.skill-switch[aria-checked=true]:not(:disabled)').length === 2 && (/独立配置|independently/.test(document.querySelector('.skill-defaults-link p')?.textContent))`), "first local edit keeps the other defaults");
   await evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
   await waitFor(() => evaluate(`!document.querySelector('.skill-panel')`), "close skill view");
-  await waitFor(() => evaluate(badge(2)), "enabled count after closing the panel");
+  await waitFor(() => evaluate(badge(4)), "enabled count after closing the panel");
 }
 
 export async function verifySkills(browser, mem, waitFor, socket, requests, recipient) {
@@ -272,26 +275,30 @@ export async function verifySkills(browser, mem, waitFor, socket, requests, reci
     assert.ok(raw.includes("Find the fixture-search manual") && !raw.includes("ONLY-IN-THE-SOURCE"));
     assert.ok(raw.includes("Find the fixture-default manual") && !raw.includes("Find the fixture-common manual"));
     assert.doesNotMatch(JSON.stringify(currentSystem), /fixture-search|timem_diagram|timem-artifact/);
-    assert.ok(!raw.includes("timem://skills/timem_diagram/SKILL.md"));
-    assert.ok(!body.tools.some(t => ["draw", "publish"].includes(t.function?.name ?? t.name)), "disabled diagram tools leaked");
+    // The built-ins are always on: both index rows ride the dynamic skills
+    // delta exactly once, never the static system prompt.
+    assert.equal(JSON.stringify(items).match(/timem:\/\/skills\/timem_diagram\/SKILL\.md/g)?.length, 1);
+    assert.equal(JSON.stringify(items).match(/timem:\/\/skills\/timem-aboutme\/SKILL\.md/g)?.length, 1);
+    // Only the Markdown guide is listed; its body is never inlined.
+    assert.ok(!raw.includes("TIMEM_CLI"), "diagram guide body leaked into the prompt");
   }
   assert.ok(requests.some(body => body.includes("Find the fixture-search manual")));
   const {evaluate, call} = browser;
-  await waitFor(() => evaluate(badge(2)), "enabled count restored on reload without opening the catalog");
+  await waitFor(() => evaluate(badge(4)), "enabled count restored on reload without opening the catalog");
   const custom = join(mem, "custom skills");
   await fixture(custom, "fixture-check");
   socket.send(JSON.stringify({type:"session_create", command_id:"skills-create", display_name:"Skills sender", workspace_dir:mem}));
   await waitFor(() => evaluate(`!!${sessionButton("Skills sender")}`), "sender missing");
   await evaluate(`${sessionButton("Skills sender")}.click()`);
   await waitFor(() => evaluate(`!!document.querySelector('.skills-button:not(:disabled)')`), "skills button");
-  await waitFor(() => evaluate(badge(1)), "new session inherits defaults, not previous edits");
+  await waitFor(() => evaluate(badge(3)), "new session inherits defaults, not previous edits");
   await defaultSettings(browser, waitFor);
   await call("Emulation.setDeviceMetricsOverride", {width:375,height:780,deviceScaleFactor:1,mobile:false});
   assert.ok(await evaluate(`(() => {const pane=document.querySelector('.settings-center-content');return pane.scrollWidth <= pane.clientWidth+1;})()`), "mobile defaults fit");
   await setDefault(browser, waitFor, 'fixture-default', false);
   await call("Emulation.clearDeviceMetricsOverride");
   await closeSettings(browser, waitFor);
-  await waitFor(() => evaluate(badge(1)), "removing the last default only affects future sessions");
+  await waitFor(() => evaluate(badge(3)), "removing the last default only affects future sessions");
   await evaluate(`document.querySelector('.skills-button').click()`);
   await waitFor(() => evaluate(`document.querySelector('.skill-switch[aria-checked=true]:not(:disabled)')?.closest('.skill-row')?.textContent.includes('fixture-default')`), "sender still has its original default");
   await evaluate(`(() => {const e=document.querySelector('.skill-panel form input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(custom)}); e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
@@ -329,28 +336,28 @@ export async function verifySkills(browser, mem, waitFor, socket, requests, reci
   await evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
   await call("Emulation.clearDeviceMetricsOverride");
   await evaluate(`${sessionButton("HTTP streaming acceptance")}.click()`);
-  await waitFor(() => evaluate(badge(3)), "configured recipient retained its original defaults and local skills after merge");
+  await waitFor(() => evaluate(badge(5)), "configured recipient retained its original defaults and local skills after merge");
   await evaluate(`document.querySelector('.skills-button').click()`);
   await waitFor(() => evaluate(`document.querySelectorAll('.skill-switch[aria-checked=true]').length === 3`), "merge must retain recipient choices");
   await evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
   // Another connection changes the selected session while its catalog is closed.
   socket.send(JSON.stringify({type:"skills", command_id:"skills-forget", session_id:recipient,
     action:{op:"forget",name:"fixture-check"}}));
-  await waitFor(() => evaluate(badge(2)), "closed count follows remote changes");
+  await waitFor(() => evaluate(badge(4)), "closed count follows remote changes");
   socket.send(JSON.stringify({type:"skills", command_id:"skills-forget-copy", session_id:recipient,
     action:{op:"forget",name:"fixture-default"}}));
-  await waitFor(() => evaluate(badge(1)), "remove copied default");
+  await waitFor(() => evaluate(badge(3)), "remove copied default");
   await evaluate(`document.querySelector('.skills-button').click()`);
   await waitFor(() => evaluate(`!!document.querySelector('.skill-switch[aria-checked=true]:not(:disabled)')`), "last skill available");
   await evaluate(`document.querySelector('.skill-switch[aria-checked=true]').click()`);
   await waitFor(() => evaluate(`!document.querySelector('.skill-switch[aria-checked=true]') && !!document.querySelector('.skill-switch:not(:disabled)')`), "last skill disabled");
   await evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
-  await waitFor(() => evaluate(badge(0)), "no zero badge after disabling the last skill");
+  await waitFor(() => evaluate(badge(2)), "the two built-ins keep the badge at two after the last user skill is disabled");
   await defaultSettings(browser, waitFor);
   await setDefault(browser, waitFor, 'fixture-common', true);
   await reviewDefaults(browser, waitFor, ['fixture-common']);
   await confirmDefaults(browser, waitFor, true);
-  await waitFor(() => evaluate(badge(1)), "batch application refreshes the active session");
+  await waitFor(() => evaluate(badge(3)), "batch application refreshes the active session");
   // The Host may also have its startup session. All sessions previously had a
   // different user selection, so the report must cover all of them, not just the pair.
   const updated = await evaluate(`Number(document.querySelector('.default-skills-list .skill-report').innerText.match(/[0-9]+/)[0])`);
@@ -358,14 +365,14 @@ export async function verifySkills(browser, mem, waitFor, socket, requests, reci
   await setDefault(browser, waitFor, 'fixture-common', false);
   await closeSettings(browser, waitFor);
   await evaluate(`${sessionButton("Skills sender")}.click()`);
-  await waitFor(() => evaluate(badge(2)), "background session kept the custom selection and the last explicitly applied template");
+  await waitFor(() => evaluate(badge(4)), "background session kept the custom selection and the last explicitly applied template");
   await defaultSettings(browser, waitFor);
   await reviewDefaults(browser, waitFor, []);
   await confirmDefaults(browser, waitFor);
   await closeSettings(browser, waitFor);
-  await waitFor(() => evaluate(badge(1)), "applying an empty template keeps custom skills");
+  await waitFor(() => evaluate(badge(3)), "applying an empty template keeps custom skills");
   await evaluate(`${sessionButton("HTTP streaming acceptance")}.click()`);
-  await waitFor(() => evaluate(badge(0)), "applying an empty template clears the other session's user skill");
+  await waitFor(() => evaluate(badge(2)), "applying an empty template clears the other session's user skill");
   // A real Host sends selections in order but the share count only to the requester.
   // Use the default to select a definition, then turn it off locally. No MCP is started.
   await defaultSettings(browser, waitFor);

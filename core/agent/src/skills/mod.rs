@@ -29,8 +29,9 @@ struct Settings {
     custom: Vec<PathBuf>,
     // A disabled choice is explicit too: importing a package must not undo it.
     choices: BTreeMap<String, Choice>,
-    // Present only in the MEM template. Omission on disk identifies a legacy
-    // built-in allowlist; a new built-in starts enabled under the new format.
+    // Present only in the MEM template, kept for on-disk compatibility. The
+    // two built-ins are always on: their entries here are read but never
+    // honoured and never written again (see `Settings::builtin_opt_outs_ignored`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     builtin_off: Option<Vec<String>>,
 }
@@ -335,6 +336,18 @@ impl Settings {
         self
     }
 
+    /// The built-ins are always on: drop every saved opt-out for them, in
+    /// both forms the product ever wrote. Keyed by the reference (root and
+    /// URI), never by name, so an ordinary skill that happens to be called
+    /// `timem-aboutme` keeps its own explicit `false`. A legacy file without
+    /// `builtin_off` carried its opt-out as a missing row; that form is not
+    /// reconstructed either. Nothing is rewritten on disk for this.
+    fn builtin_opt_outs_ignored(&mut self) {
+        self.builtin_off = Some(Vec::new());
+        self.choices
+            .retain(|_, c| !builtin::is_reference(&c.root, &c.path) || c.enabled);
+    }
+
     fn toggle(&mut self, roots: &[scan::Root], id: &str, enabled: bool) -> Result<(), String> {
         let (catalog, _) = self.scan(roots, None);
         for directory in catalog.directories {
@@ -396,6 +409,22 @@ No extra permissions, rule overrides or automatic script execution.",
         }
         section.push('\n');
         section.push_str(&row);
+        // The `timem-aboutme` row lists its on-demand guides underneath it:
+        // what each is for and where it is. The model picks by intent and
+        // by the role the Host projected; nothing here selects, enables or
+        // routes. Readable only while the skill is enabled, like the skill.
+        if entry.path == builtin::TIMEM_ABOUTME {
+            for (path, occasion) in builtin::aboutme_guide_index() {
+                let guide = serde_json::json!([format!("{} guide", entry.name), occasion, path])
+                    .to_string()
+                    .replace("[BEGIN DELTA", "\\u005bBEGIN DELTA")
+                    .replace('<', "\\u003c")
+                    .replace('#', "\\u0023");
+                section.push('\n');
+                section.push_str(&guide);
+                builtin_bytes += guide.len() + 1;
+            }
+        }
         names.push(entry.name);
         if section.len() - builtin_bytes > MAX_PROMPT {
             return Err("skill_prompt_limit".into());
@@ -428,38 +457,15 @@ impl DefaultSkills {
                 ..Settings::default()
             });
         };
+        // The built-ins are always on. A saved opt-out for them, in either
+        // form the product ever wrote (`builtin_off` URIs, or a reference
+        // choice with `enabled: false`, including the pre-rename aliases),
+        // is dropped here rather than honoured: it is a product rule, not a
+        // user setting, and the file is not rewritten for it. Ordinary
+        // skills keep their semantics: an explicit `false` in the template
+        // is still invalid here.
+        settings.builtin_opt_outs_ignored();
         if !settings.custom.is_empty() || settings.choices.values().any(|c| !c.enabled) {
-            return Err("skill_settings_read".into());
-        }
-        if settings.builtin_off.is_none() {
-            // The old MEM file stored only enabled choices. Its absence meant
-            // product defaults; an existing file that omitted a skill meant off
-            // for a skill that existed back then. A built-in introduced after
-            // such a file was saved has no row to omit, so it stays on (see
-            // `builtin::legacy_missing_means_off`).
-            settings.builtin_off = Some(
-                builtin::URIS
-                    .iter()
-                    .filter(|uri| {
-                        builtin::legacy_missing_means_off(uri)
-                            && !settings
-                                .choices
-                                .get(&builtin::entry(uri).name)
-                                .is_some_and(|c| {
-                                    builtin::is_reference(&c.root, &c.path)
-                                        && c.id == builtin::entry(uri).id
-                                })
-                    })
-                    .map(|uri| (*uri).to_owned())
-                    .collect(),
-            );
-        }
-        if settings.builtin_off.as_ref().is_some_and(|off| {
-            off.len() > MAX_CHOICES
-                || off
-                    .iter()
-                    .any(|uri| uri.len() > MAX_PATH || !uri.starts_with("timem://skills/"))
-        }) {
             return Err("skill_settings_read".into());
         }
         settings
@@ -475,18 +481,13 @@ impl DefaultSkills {
         Ok(settings)
     }
 
-    fn include_builtins(&self, settings: &mut Settings, system: &Settings) {
-        if !self.locations.bundled {
+    /// The built-ins are a product rule: always present and enabled,
+    /// whatever the template says. No template read is needed for that.
+    fn include_builtins(settings: &mut Settings, bundled: bool) {
+        if !bundled {
             return;
         }
         for uri in builtin::URIS {
-            if system
-                .builtin_off
-                .as_ref()
-                .is_some_and(|off| off.iter().any(|item| item == uri))
-            {
-                continue;
-            }
             let entry = builtin::entry(uri);
             settings
                 .choices
@@ -495,10 +496,7 @@ impl DefaultSkills {
     }
 
     fn effective(&self, mut settings: Settings) -> Result<Settings, String> {
-        if self.locations.bundled {
-            let system = self.load()?;
-            self.include_builtins(&mut settings, &system);
-        }
+        Self::include_builtins(&mut settings, self.locations.bundled);
         Ok(settings)
     }
 
@@ -519,30 +517,13 @@ impl DefaultSkills {
 
     /// Return whether the system-wide selection changed (not a template edit).
     pub fn toggle(&self, id: &str, enabled: bool) -> Result<bool, String> {
-        let mut config = self.load()?;
-        if self.locations.bundled {
-            if let Some(uri) = builtin::URIS
-                .iter()
-                .find(|uri| builtin::entry(uri).id == id)
-            {
-                let off = config.builtin_off.as_mut().ok_or("skill_settings_read")?;
-                let was_enabled = !off.iter().any(|item| item == uri);
-                if was_enabled == enabled {
-                    return Ok(false);
-                }
-                if enabled {
-                    off.retain(|item| item != uri);
-                } else {
-                    if off.len() >= MAX_CHOICES {
-                        return Err("skill_limit".into());
-                    }
-                    off.push((*uri).to_owned());
-                    off.sort_unstable();
-                }
-                config.save(&self.file)?;
-                return Ok(true);
-            }
+        if self.locations.bundled && builtin::URIS.iter().any(|uri| builtin::entry(uri).id == id) {
+            // Always on, by product rule: no opt-out is stored or honoured,
+            // for `timem-aboutme`, `timem_diagram` or their pre-rename ids.
+            let _ = enabled;
+            return Err("skill_builtin_managed".into());
         }
+        let mut config = self.load()?;
         config.toggle(&self.locations.roots(None, &[]), id, enabled)?;
         config.choices.retain(|_, c| c.enabled);
         config.save(&self.file)?;

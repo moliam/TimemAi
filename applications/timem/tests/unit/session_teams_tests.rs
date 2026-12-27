@@ -31,12 +31,53 @@ fn resident_team_block_names_peers_with_mailbox_ids_and_the_collaboration_rule()
     let (_, tail) = block
         .split_once("- Backend (id_back01)\n")
         .expect("the last member line");
+    // The collaboration sentence is the last line of the roster. The role
+    // pointer to a guide is Core's (it depends on the skill switch), so the
+    // Host's text never names a guide.
+    let mut lines = tail.lines();
     assert_eq!(
-        tail,
-        "Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents.",
-        "the roster ends with exactly one collaboration sentence and nothing of the tool contract"
+        lines.next(),
+        Some("Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents."),
+        "the line right after the last member is the one collaboration sentence"
+    );
+    assert_eq!(
+        lines.next(),
+        None,
+        "the roster ends with that sentence: {tail}"
+    );
+    assert!(
+        !block.contains("Role guide") && !block.contains("timem-aboutme/guides/"),
+        "{block}"
     );
     assert!(!block.contains("no other members"), "{block}");
+}
+
+/// The roster is the same text whatever role the reader has (apart from the
+/// lead mark) and whatever skills are enabled: the role guide pointer is
+/// rendered by Core from the projected role, gated on the guide being
+/// readable. Nothing here names a guide or inlines guide text.
+#[test]
+fn resident_team_block_carries_no_guide_pointer_whatever_the_role() {
+    let lead = render_resident_team("Timem dev", &[peer("Frontend", "id_front1")], true);
+    let member = render_resident_team("Timem dev", &[peer("Frontend", "id_front1")], false);
+    for block in [&lead, &member] {
+        assert!(
+            !block.contains("Role guide") && !block.contains("timem://"),
+            "the Host roster names no guide: {block}"
+        );
+        assert!(
+            !block.contains("## Splitting work") && !block.contains("## Reporting back"),
+            "no guide body inlined: {block}"
+        );
+        assert!(
+            block
+                .trim_end()
+                .ends_with("collaborate effectively with other agents."),
+            "the collaboration sentence closes the roster: {block}"
+        );
+    }
+    assert!(lead.contains("You are the team lead."), "{lead}");
+    assert!(!member.contains("You are the team lead."), "{member}");
 }
 
 #[test]
@@ -238,7 +279,15 @@ fn resident_team_block_keeps_the_lead_visible_past_the_member_cap() {
         !self_lead.contains("— team lead"),
         "the reader's own line is never listed: {self_lead}"
     );
-    assert!(self_lead.ends_with(
-        "Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents."
-    ));
+    // The collaboration sentence closes the roster; the lead's guide pointer
+    // is added by Core, not here.
+    let (roster, tail) = self_lead
+        .split_once("Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents.")
+        .expect("the collaboration sentence");
+    assert!(roster.ends_with("- (no other members yet)\n"), "{roster}");
+    assert!(
+        tail.trim().is_empty(),
+        "nothing follows the collaboration sentence: {tail}"
+    );
+    assert!(!self_lead.contains("Role guide"), "{self_lead}");
 }

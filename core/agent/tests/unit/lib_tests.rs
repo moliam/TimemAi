@@ -411,7 +411,7 @@ fn diagram_read(core: &mut AgentCore, runtime: &mut ReplyDiagramRuntime, path: &
 }
 
 #[test]
-fn diagram_skill_upgrade_and_toggle_preserve_native_tools_and_gate_document_reads() {
+fn diagram_skill_upgrade_keeps_native_tools_and_cannot_be_switched_off() {
     let mut core = reply_diagram_core();
     let mut runtime = ReplyDiagramRuntime::default();
     let store = session_store::SessionStore::new(&core.memory_dir);
@@ -457,19 +457,393 @@ fn diagram_skill_upgrade_and_toggle_preserve_native_tools_and_gate_document_read
         .find(|e| e.name == "timem_diagram")
         .unwrap();
     assert!(entry.enabled);
-    defaults.toggle(&entry.id, false).unwrap();
+    // The built-in is a product rule: a system-level switch-off is refused,
+    // nothing is written, and the prompt, the document and the CLI channel
+    // stay exactly as they are.
+    let template = store.root().join("default_skills.json");
+    let before = std::fs::read_to_string(&template).ok();
+    assert_eq!(
+        defaults.toggle(&entry.id, false).unwrap_err(),
+        "skill_builtin_managed"
+    );
+    assert_eq!(std::fs::read_to_string(&template).ok(), before);
     core.bind_skill_library(library.clone());
-    let disabled = core.model_interaction_request(core.render_prompt());
-    assert_eq!(disabled.tools, request.tools);
-    assert!(crate::diagram_cli::Scope::current(&core).is_none());
-    assert!(!diagram_read(&mut core, &mut runtime, uri).contains("TIMEM_CLI"));
-    defaults.toggle(&entry.id, true).unwrap();
+    let unchanged = core.model_interaction_request(core.render_prompt());
+    assert_eq!(unchanged.tools, request.tools);
+    assert!(diagram_read(&mut core, &mut runtime, uri).contains("TIMEM_CLI"));
+    assert!(crate::diagram_cli::Scope::current(&core).is_some());
     core.bind_skill_library(library);
     assert_eq!(
         core.model_interaction_request(core.render_prompt()).tools,
         request.tools
     );
     assert!(crate::diagram_cli::Scope::current(&core).is_some());
+}
+
+// ---- About Me on-demand guides -------------------------------------------
+//
+// Guides are bundled documents reachable through readfile only while the
+// `timem-aboutme` skill is enabled. They add no resident slot: a role or a
+// one-off workflow is represented by a pointer line (team block / runtime
+// guidance / memo), and the model decides whether to open the guide.
+
+const ABOUTME_LEAD_GUIDE: &str = "timem://skills/timem-aboutme/guides/team-lead.md";
+const ABOUTME_MEMBER_GUIDE: &str = "timem://skills/timem-aboutme/guides/team-member.md";
+const ABOUTME_RECEPTION_GUIDE: &str = "timem://skills/timem-aboutme/guides/external-reception.md";
+const ABOUTME_WORKFLOW_GUIDE: &str = "timem://skills/timem-aboutme/guides/local-proxy-workflow.md";
+
+/// Binds a library with the bundled skills. The built-ins are always on;
+/// what decides whether the About Me guide and its tools exist for this
+/// Agent is whether the Host provides the private authoring path
+/// (`enable_endpoint_authoring`), exactly as in the product.
+fn bind_aboutme_library(core: &mut AgentCore, host_opens_authoring: bool) {
+    let store = session_store::SessionStore::new(&core.memory_dir);
+    let locations = skills::SkillLocations::from(None).with_builtin_skills();
+    let library = store
+        .skill_library(&core.current_session_id(), locations)
+        .unwrap();
+    library.initialize().unwrap();
+    if host_opens_authoring {
+        core.enable_endpoint_authoring();
+    }
+    core.bind_skill_library(library);
+}
+
+fn compress_twice(core: &mut AgentCore, stage: &str) -> Vec<String> {
+    let mut prompts = Vec::new();
+    for round in 0..2 {
+        core.append_delta(vec![(
+            "user_question".to_string(),
+            format!("filler before compaction {stage} {round} ").repeat(200),
+        )]);
+        core.request_manual_context_compress();
+        let summary = format!("checkpoint {stage} {round}: earlier work summarised");
+        // Native tool-call mode: the compaction is a `context_compress` call.
+        let arguments = json!({"summary": summary, "keywords": "role, guide, memo"});
+        let step = core.apply_model_response(LlmResponse {
+            content: String::new(),
+            tool_calls: vec![NativeToolCall {
+                assistant_continuation: None,
+                id: super::unique_id("compress"),
+                name: "context_compress".into(),
+                raw_arguments: arguments.to_string(),
+                arguments,
+            }],
+            model_name: "test".into(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        });
+        let CoreStep::NeedModel { prompt, .. } = step else {
+            panic!("{stage} round {round}: compaction must continue with a rebuilt prompt; got {step:?}");
+        };
+        // The compaction really ran: the requirement is cleared and the live
+        // deltas were replaced by the summary, not merely re-requested.
+        assert!(
+            !core.context_compress_required && !core.manual_compact_trailer_pending,
+            "{stage} round {round}: compaction was refused, not applied"
+        );
+        assert!(
+            prompt.contains(&summary)
+                && !prompt.contains(&format!("filler before compaction {stage} {round}")),
+            "{stage} round {round}: live deltas must be replaced by the summary"
+        );
+        prompts.push(prompt);
+    }
+    prompts
+}
+
+#[test]
+fn aboutme_guides_open_only_with_the_host_authoring_path_and_reading_grants_nothing() {
+    let mut core = test_core("aboutme_guide_read_gate");
+    core.set_interaction_profile(&native_test_profile());
+    core.begin_turn("read the guide", None);
+    let mut runtime = ReplyDiagramRuntime::default();
+
+    // A Host without the private request/reply path: the skill is on but the
+    // guide and its tools are not offered, and a direct read fails closed.
+    bind_aboutme_library(&mut core, false);
+    let closed = core.render_prompt();
+    assert!(
+        !closed.contains("timem://skills/timem-aboutme/SKILL.md"),
+        "{closed}"
+    );
+    assert!(!closed.contains("timem-aboutme/guides/"), "{closed}");
+    assert!(!core.capability_contains_tool("endpoint"));
+    let text = diagram_read(&mut core, &mut runtime, ABOUTME_LEAD_GUIDE);
+    assert!(!text.contains("## Splitting work"), "{text}");
+
+    // The Host opens the path: every bundled guide opens through readfile.
+    bind_aboutme_library(&mut core, true);
+    for (uri, marker) in [
+        (ABOUTME_LEAD_GUIDE, "## Splitting work"),
+        (ABOUTME_MEMBER_GUIDE, "## Taking an assignment"),
+        (ABOUTME_RECEPTION_GUIDE, "## Keeping sources apart"),
+        (
+            ABOUTME_WORKFLOW_GUIDE,
+            "This guide does not install, start or configure anything",
+        ),
+        (
+            "timem://skills/timem-aboutme/guides/endpoint-authoring.md",
+            "### 输入对象",
+        ),
+        (
+            "timem://skills/timem-aboutme/guides/endpoint-switching.md",
+            "self endpoint use",
+        ),
+        (
+            "timem://skills/timem-aboutme/guides/feishu-connection.md",
+            "飞书连接引导",
+        ),
+    ] {
+        let text = diagram_read(&mut core, &mut runtime, uri);
+        assert!(
+            text.contains(marker),
+            "{uri} must open with the authoring path; got: {text}"
+        );
+    }
+    let index = core.render_prompt();
+    assert!(
+        index.contains("timem://skills/timem-aboutme/SKILL.md"),
+        "{index}"
+    );
+    assert!(index.contains(ABOUTME_LEAD_GUIDE), "{index}");
+    let tools_before = core
+        .model_interaction_request(core.render_prompt())
+        .tools
+        .len();
+    // Reading changed nothing: no tool appeared or vanished, and the user's
+    // settings file was never written.
+    let _ = diagram_read(&mut core, &mut runtime, ABOUTME_RECEPTION_GUIDE);
+    assert_eq!(
+        core.model_interaction_request(core.render_prompt())
+            .tools
+            .len(),
+        tools_before
+    );
+    assert!(core.capability_contains_tool("endpoint"));
+    assert!(!core.memory_dir.join("default_skills.json").exists());
+}
+
+#[test]
+fn team_role_pointer_follows_the_host_path_the_role_and_the_roster() {
+    let mut core = test_core("aboutme_role_pointer_lifecycle");
+    core.set_interaction_profile(&native_test_profile());
+    core.begin_turn("team work", None);
+    bind_aboutme_library(&mut core, false);
+    let roster = |is_lead: bool| {
+        format!(
+            "You are currently in team \"Timem Dev\".{} Other members:\n- peer (id_peer)\nFulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents.",
+            if is_lead { " You are the team lead." } else { "" }
+        )
+    };
+    let lead_pointer = format!("final reporting: {ABOUTME_LEAD_GUIDE}.");
+    let member_pointer = format!("reporting back to the dispatcher: {ABOUTME_MEMBER_GUIDE}.");
+    let no_pointer = |prompt: &str| {
+        assert!(!prompt.contains("Role guide (read on demand"), "{prompt}");
+    };
+
+    // In a team as the lead, but the Host has not opened the About Me path:
+    // the roster keeps its own text and no pointer to an unreadable guide.
+    assert!(core.update_session_team(Some(roster(true)), Some(true)));
+    let closed = core.render_prompt();
+    assert!(closed.contains(&roster(true)), "{closed}");
+    no_pointer(&closed);
+
+    // The Host opens the path: the lead pointer is appended after the roster
+    // on the very next request, without any roster re-sync.
+    bind_aboutme_library(&mut core, true);
+    let as_lead = core.render_prompt();
+    assert!(as_lead.contains(&roster(true)), "{as_lead}");
+    assert!(as_lead.contains(&lead_pointer), "{as_lead}");
+    assert!(!as_lead.contains(&member_pointer), "{as_lead}");
+
+    // Two real compactions: the roster and its pointer are resident and are
+    // rebuilt from the Host projection, never from the summary.
+    for prompt in compress_twice(&mut core, "lead") {
+        assert!(prompt.contains(&roster(true)), "{prompt}");
+        assert!(prompt.contains(&lead_pointer), "{prompt}");
+    }
+
+    // Compounding role: the same Agent also receives external requests; the
+    // reception pointer rides the runtime guidance, not the roster, and the
+    // two never merge.
+    core.set_external_reply_guidance(ExternalReplyGuidance {
+        external: true,
+        feishu: true,
+    });
+    let both = core.render_prompt();
+    assert!(both.contains(&lead_pointer), "{both}");
+    assert!(both.contains(EXTERNAL_RECEPTION_GUIDE_POINTER), "{both}");
+    let roster_at = both.find(&roster(true)).unwrap();
+    let lead_at = both.find(&lead_pointer).unwrap();
+    let reception_at = both.find(EXTERNAL_RECEPTION_GUIDE_POINTER).unwrap();
+    assert!(roster_at < lead_at && lead_at < reception_at, "{both}");
+    for prompt in compress_twice(&mut core, "lead+reception") {
+        assert!(prompt.contains(&lead_pointer), "{prompt}");
+        assert!(
+            prompt.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
+            "{prompt}"
+        );
+    }
+
+    // Host hands the lead to someone else: only the member pointer remains.
+    assert!(core.update_session_team(Some(roster(false)), Some(false)));
+    let as_member = core.render_prompt();
+    assert!(as_member.contains(&roster(false)), "{as_member}");
+    assert!(as_member.contains(&member_pointer), "{as_member}");
+    assert!(!as_member.contains(&lead_pointer), "{as_member}");
+    assert!(
+        as_member.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
+        "{as_member}"
+    );
+
+    // Host removes the Agent from the team and disables external channels.
+    assert!(core.update_session_team(None, None));
+    core.set_external_reply_guidance(ExternalReplyGuidance::default());
+    let retired = core.render_prompt();
+    assert!(!retired.contains("You are currently in team"), "{retired}");
+    no_pointer(&retired);
+    assert!(
+        !retired.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
+        "{retired}"
+    );
+    for prompt in compress_twice(&mut core, "retired") {
+        no_pointer(&prompt);
+        assert!(
+            !prompt.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
+fn reception_pointer_is_rendered_only_while_the_guide_is_readable() {
+    let mut core = test_core("aboutme_reception_pointer_gate");
+    core.set_interaction_profile(&native_test_profile());
+    core.begin_turn("external request", None);
+    core.set_external_reply_guidance(ExternalReplyGuidance {
+        external: true,
+        feishu: false,
+    });
+    // Channels on, Host path closed: the guidance is rendered, the pointer
+    // to the unreadable guide is not.
+    bind_aboutme_library(&mut core, false);
+    let closed = core.render_prompt();
+    assert!(closed.contains(EXTERNAL_REPLY_GUIDANCE), "{closed}");
+    assert!(
+        !closed.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
+        "{closed}"
+    );
+
+    // Host opens the path: the pointer joins the guidance.
+    bind_aboutme_library(&mut core, true);
+    let enabled = core.render_prompt();
+    assert!(enabled.contains(EXTERNAL_REPLY_GUIDANCE), "{enabled}");
+    assert!(
+        enabled.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
+        "{enabled}"
+    );
+
+    // Path open, channels off: nothing external is rendered at all; the
+    // skill index still lists the guide as data, never as a role claim.
+    core.set_external_reply_guidance(ExternalReplyGuidance::default());
+    let offline = core.render_prompt();
+    assert!(!offline.contains(EXTERNAL_REPLY_GUIDANCE), "{offline}");
+    assert!(
+        !offline.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
+        "{offline}"
+    );
+    assert!(offline.contains(ABOUTME_RECEPTION_GUIDE), "{offline}");
+}
+
+#[test]
+fn one_off_workflow_pointer_lives_in_the_memo_across_compaction_and_clears_with_it() {
+    let mut core = test_core("aboutme_workflow_memo_pointer");
+    core.set_interaction_profile(&native_test_profile());
+    core.begin_turn("set up the proxy workflow", None);
+    bind_aboutme_library(&mut core, true);
+    let workflow = ABOUTME_WORKFLOW_GUIDE;
+    let memo_text = format!(
+        "1. Set up the local Codex CLI proxy; steps and acceptance in {workflow}; 2. verify and close out."
+    );
+
+    // The model records the unfinished workflow through the real memo tool
+    // (native tool call, the product path).
+    let mut runtime = ReplyDiagramRuntime::default();
+    let step = core.apply_model_response_with_action_runtime(
+        LlmResponse {
+            content: String::new(),
+            tool_calls: vec![NativeToolCall {
+                assistant_continuation: None,
+                id: super::unique_id("memo"),
+                name: "memo".into(),
+                raw_arguments: json!({"op": "create", "text": memo_text}).to_string(),
+                arguments: json!({"op": "create", "text": memo_text}),
+            }],
+            model_name: "test".to_string(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        },
+        &mut runtime,
+    );
+    let CoreStep::NeedModel { .. } = step else {
+        panic!("memo create must continue the turn");
+    };
+    assert_eq!(core.active_memo(), Some(memo_text.as_str()));
+    assert!(
+        !core.native_exchanges.last().unwrap().results[0].is_error,
+        "memo create must succeed: {:?}",
+        core.native_exchanges.last().unwrap().results[0]
+    );
+    let exported = core.export_dynamic_context();
+    assert!(
+        format!("{exported:?}").contains(workflow),
+        "memo is part of the exported runtime state"
+    );
+
+    // Two real compactions: the memo, and with it the guide pointer, is
+    // restated in the rebuilt prompt each time.
+    // The skill index lists the guide path as data in every prompt; what
+    // proves the memo carries the unfinished task is the memo line itself.
+    let memo_line = format!("memo active: {memo_text}");
+    for prompt in compress_twice(&mut core, "memo-active") {
+        assert_eq!(prompt.matches(&memo_line).count(), 1, "{prompt}");
+    }
+
+    // Workflow done: the model deletes the memo; nothing stays resident.
+    let step = core.apply_model_response_with_action_runtime(
+        LlmResponse {
+            content: String::new(),
+            tool_calls: vec![NativeToolCall {
+                assistant_continuation: None,
+                id: super::unique_id("memo"),
+                name: "memo".into(),
+                raw_arguments: json!({"op": "delete"}).to_string(),
+                arguments: json!({"op": "delete"}),
+            }],
+            model_name: "test".to_string(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        },
+        &mut runtime,
+    );
+    let CoreStep::NeedModel { .. } = step else {
+        panic!("memo delete must continue the turn");
+    };
+    assert!(core.active_memo().is_none());
+    assert!(
+        !core.native_exchanges.last().unwrap().results[0].is_error,
+        "memo delete must succeed"
+    );
+    for prompt in compress_twice(&mut core, "memo-cleared") {
+        assert!(!prompt.contains("memo active:"), "{prompt}");
+        assert!(!prompt.contains(&memo_text), "{prompt}");
+    }
+    // Nothing stayed resident: the only remaining mention of the guide is
+    // the skill's own index row, present whether or not a task is running.
+    let settled = core.render_prompt();
+    assert!(settled.contains(workflow), "{settled}");
+    assert!(settled.matches(&memo_line).count() == 0, "{settled}");
 }
 
 #[test]
@@ -5693,7 +6067,7 @@ fn action_finish_topic_reports_tool_output_bytes_excluding_metadata() {
 }
 
 #[test]
-fn system_builtin_changes_refresh_only_at_the_next_turn() {
+fn a_system_level_switch_of_a_builtin_is_refused_and_changes_nothing() {
     let mut core = test_core("system_builtin_boundary");
     let root = core.memory_dir.clone();
     let store = session_store::SessionStore::new(&root);
@@ -5714,7 +6088,11 @@ fn system_builtin_changes_refresh_only_at_the_next_turn() {
         panic!("expected first request");
     };
     assert!(prompt.contains(&aboutme.path));
-    defaults.toggle(&aboutme.id, false).unwrap();
+    assert_eq!(
+        defaults.toggle(&aboutme.id, false).unwrap_err(),
+        "skill_builtin_managed"
+    );
+    assert!(!store.root().join("default_skills.json").exists());
     let Some(CoreStep::NeedModel { prompt, .. }) = core.append_user_supplement("more") else {
         panic!("expected continuation");
     };
@@ -5722,8 +6100,10 @@ fn system_builtin_changes_refresh_only_at_the_next_turn() {
     let CoreStep::NeedModel { prompt, .. } = core.begin_turn("next", None) else {
         panic!("expected next request");
     };
-    assert!(!prompt.contains(&aboutme.path));
-    assert!(!core.capability_contains_tool("endpoint"));
+    // Neither the running turn nor the next one sees any change: the guide
+    // and its tool are on in both, as they were before the request.
+    assert!(prompt.contains(&aboutme.path));
+    assert!(core.capability_contains_tool("endpoint"));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -6871,10 +7251,13 @@ fn resident_sections_read_in_order_with_one_heading_per_block() {
                 .unwrap();
             core.set_team_system_prompt("明确分工，独立验收。".into())
                 .unwrap();
-            core.update_session_team(Some(
-                "You are currently in team \"Timem Dev\". Other members:\n- Reviewer (id_demo)"
-                    .into(),
-            ));
+            core.update_session_team(
+                Some(
+                    "You are currently in team \"Timem Dev\". Other members:\n- Reviewer (id_demo)"
+                        .into(),
+                ),
+                Some(false),
+            );
             core.set_external_reply_guidance(ExternalReplyGuidance {
                 external: true,
                 feishu: false,

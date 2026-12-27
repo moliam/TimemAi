@@ -2381,6 +2381,26 @@ pub const EXTERNAL_REPLY_GUIDANCE: &str = "External requests may reach this Agen
 /// Appended only while the Feishu channel is enabled for this Agent.
 pub const EXTERNAL_REPLY_FEISHU_GUIDANCE: &str =
     "Requests may come from Feishu: write replies in a format Feishu renders well.";
+/// Appended while external requests are enabled and the `timem-aboutme` skill
+/// is enabled: the pointer to the on-demand reception guide. It only names
+/// the resource; reading it is the model's decision and grants nothing. The
+/// guide is readable only while that skill is enabled, so the pointer is
+/// not rendered otherwise.
+pub const EXTERNAL_RECEPTION_GUIDE_POINTER: &str = "Reception guide (read on demand with readfile, only when a request needs it): judging, source isolation and replying on the request's own channel: timem://skills/timem-aboutme/guides/external-reception.md.";
+
+/// The `resident_team` closing line naming the on-demand guide of the role the
+/// Host projected. Rendered by Core only while that guide is readable; it
+/// names a resource and grants nothing.
+fn team_role_pointer(self_is_lead: bool) -> &'static str {
+    if self_is_lead {
+        TEAM_LEAD_ROLE_POINTER
+    } else {
+        TEAM_MEMBER_ROLE_POINTER
+    }
+}
+
+const TEAM_LEAD_ROLE_POINTER: &str = "Role guide (read on demand with readfile, only when the work calls for it): team lead — splitting and dispatching work, collecting results, final reporting: timem://skills/timem-aboutme/guides/team-lead.md.";
+const TEAM_MEMBER_ROLE_POINTER: &str = "Role guide (read on demand with readfile, only when the work calls for it): team member — taking an assignment, reporting back to the dispatcher: timem://skills/timem-aboutme/guides/team-member.md.";
 
 /// Which external channels the Host has enabled for this Agent. Only selects
 /// which runtime guidance sentences are rendered; never persisted or projected.
@@ -2617,9 +2637,15 @@ pub struct AgentCore {
     /// request: restating it once after a compaction or a context clear is
     /// enough for the model to know where it can be reached.
     session_mailbox_name: Option<String>,
-    /// Host-projected team roster, rendered into the `resident_team` delta on
-    /// every request. `None` means the Session belongs to no team.
+    /// Host-projected team roster (names, mailbox ids, the collaboration
+    /// rule), rendered into the `resident_team` delta on every request. `None`
+    /// means the Session belongs to no team. The roster never carries a guide
+    /// pointer: Core appends the role pointer itself, only while the guide it
+    /// names is readable.
     session_team: Option<String>,
+    /// The role the Host projected for this Session inside its team: lead or
+    /// member. Meaningful only while `session_team` is `Some`.
+    session_team_is_lead: Option<bool>,
     /// Host-delivered facts the model must see on its very next request but
     /// that must not wake an idle Session (silent team mail). Drained into
     /// `runtime_note` components by the next prompt build, exactly once, so
@@ -2793,6 +2819,7 @@ impl AgentCore {
             active_memo: None,
             session_mailbox_name: None,
             session_team: None,
+            session_team_is_lead: None,
             pending_runtime_notes: Vec::new(),
             pending_runtime_state_reminder: false,
             restart_notice_restate: None,
@@ -4130,12 +4157,29 @@ impl AgentCore {
         self.refresh_resident_prompts();
     }
 
+    /// The guide URIs of the team role guides, bundled with `timem-aboutme`.
+    pub const TEAM_LEAD_GUIDE: &'static str = "timem://skills/timem-aboutme/guides/team-lead.md";
+    pub const TEAM_MEMBER_GUIDE: &'static str =
+        "timem://skills/timem-aboutme/guides/team-member.md";
+
     /// Projects the three additional system prompts into the opening resident
     /// slots. Each is present only when its source has content.
     fn refresh_resident_prompts(&mut self) {
         let section = |text: &str| (!text.trim().is_empty()).then(|| text.trim().to_owned());
         self.residents.user_system_prompt = section(&self.user_system_prompt);
         self.residents.team_system_prompt = section(&self.team_system_prompt);
+        self.residents.team = self.session_team.as_ref().map(|roster| {
+            // The role pointer names an on-demand guide; it is rendered only
+            // while that guide is readable, i.e. the Host provides the About
+            // Me authoring path (the skill itself is always on). Without the
+            // path the Agent is never pointed at a path that would fail. The
+            // roster and its closing rule stay as the Host projected them.
+            match self.session_team_is_lead.filter(|_| self.endpoint_selected) {
+                Some(true) => format!("{roster}\n{}", team_role_pointer(true)),
+                Some(false) => format!("{roster}\n{}", team_role_pointer(false)),
+                None => roster.clone(),
+            }
+        });
         let guidance = self.external_reply_guidance;
         let mut text = String::new();
         if guidance.any() {
@@ -4143,6 +4187,13 @@ impl AgentCore {
             if guidance.feishu {
                 text.push(' ');
                 text.push_str(EXTERNAL_REPLY_FEISHU_GUIDANCE);
+            }
+            // The pointer is rendered only while the guide it names can
+            // actually be read; it follows the Host's channel projection and
+            // the user's skill switch, never a message.
+            if self.endpoint_selected {
+                text.push('\n');
+                text.push_str(EXTERNAL_RECEPTION_GUIDE_POINTER);
             }
         }
         self.residents.runtime_guidance = section(&text);
@@ -5063,18 +5114,27 @@ impl AgentCore {
         self.session_work_file = path;
     }
 
-    /// Projects the Host-owned team roster into the resident delta. The
-    /// delta is re-rendered on every request, so a roster change is visible
-    /// to the very next model request without a synthetic message; resident
-    /// slots are never exported, so a restored context rebuilds it from the
-    /// Host projection.
-    pub fn update_session_team(&mut self, team: Option<String>) -> bool {
+    /// Projects the Host-owned team roster and the reader's projected role
+    /// into the resident delta. The roster is the Host's text and never names
+    /// a guide; Core appends the role pointer itself, only while the guide is
+    /// readable (`refresh_resident_prompts`). The delta is re-rendered on
+    /// every request, so a roster change is visible to the very next model
+    /// request without a synthetic message; resident slots are never
+    /// exported, so a restored context rebuilds it from the Host projection.
+    /// Returns whether the roster or the role changed.
+    pub fn update_session_team(
+        &mut self,
+        team: Option<String>,
+        self_is_lead: Option<bool>,
+    ) -> bool {
         let team = team
             .map(|team| team.trim().to_string())
             .filter(|team| !team.is_empty());
-        let changed = self.session_team != team;
-        self.session_team = team.clone();
-        self.residents.team = team;
+        let self_is_lead = team.as_ref().and(self_is_lead);
+        let changed = self.session_team != team || self.session_team_is_lead != self_is_lead;
+        self.session_team = team;
+        self.session_team_is_lead = self_is_lead;
+        self.refresh_resident_prompts();
         changed
     }
 

@@ -162,7 +162,11 @@ function DirectoryGroup({ root, enabledNames, request, busy, filter, defaults, o
   const visible = onlyEnabled ? root.entries.filter(e => e.enabled) : root.entries;
   const items = visible.filter(e => !filter || `${e.name} ${e.description}`.toLowerCase().includes(filter));
   if ((filter || onlyEnabled) && !items.length) return null;
-  const systemManaged = !defaults && root.scope === "builtin";
+  // Built-in skills are a product rule: always on, in every view (system
+  // defaults and per-Agent alike), so they carry a mark instead of a switch.
+  // The mark's text still follows the Host projection (`enabled`); it never
+  // claims "always on" for a row the Host did not report as enabled.
+  const systemManaged = root.scope === "builtin";
   const toggle = (entry: SkillEntry) => {
     if (!entry.enabled && enabledNames.has(entry.name) && !window.confirm(t("skills.switchConfirm", { name: entry.name }))) return;
     request({ op: "toggle", id: entry.id, enabled: !entry.enabled });

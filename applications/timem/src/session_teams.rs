@@ -9,6 +9,13 @@
 //! marked on its line (or announced when the reader is the lead): the lead
 //! is a collaboration label, not a permission. The caller lists the lead
 //! first among the peers, so the member cap never drops it.
+//!
+//! The role the Host has projected for the reader (team lead, or a member)
+//! travels to Core as a fact beside the roster; Core renders the one-line
+//! pointer to the matching built-in role guide, and only while that guide is
+//! readable (the `timem-aboutme` skill is on). Nothing here names a guide:
+//! a user who disabled the skill is never pointed at a path that would fail,
+//! and the roster itself never changes with the skill switch.
 
 use crate::server::SessionRosterEntry;
 
@@ -16,9 +23,11 @@ use crate::server::SessionRosterEntry;
 /// prompt; members beyond it are summarised by count only.
 pub const MAX_TEAM_ROSTER_MEMBERS: usize = 24;
 
-/// The resident block Core renders for one Session. `None` when the Session
-/// is in no team (Unsorted / no `group_id`). `self_is_lead` is true when the
-/// reading Session is the team lead.
+/// The roster Core renders for one Session: team name, peers with mailbox
+/// ids, the lead mark, and the closing collaboration rule. `None` when the
+/// Session is in no team (Unsorted / no `group_id`). The role pointer is not
+/// part of this text; Core adds it from the projected role and the skill
+/// switch. `self_is_lead` marks the reader as the lead in the roster itself.
 pub fn render_resident_team(
     team_name: &str,
     peers: &[SessionRosterEntry],

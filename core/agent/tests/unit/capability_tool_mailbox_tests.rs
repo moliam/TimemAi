@@ -497,11 +497,14 @@ fn mailbox_resident_team_delta_is_rendered_on_every_request_and_follows_the_host
         !render(&mut core).contains("\nRESIDENT DELTA: team members"),
         "no team, no slot"
     );
-    assert!(core.update_session_team(Some("  You are in team Core. Others: id_a (A)  ".into())));
-    assert!(
-        !core.update_session_team(Some("You are in team Core. Others: id_a (A)".into())),
-        "trimmed-equal roster is not a change"
-    );
+    assert!(core.update_session_team(
+        Some("  You are in team Core. Others: id_a (A)  ".into()),
+        Some(true)
+    ));
+    assert!(!core.update_session_team(
+        Some("You are in team Core. Others: id_a (A)".into()),
+        Some(true)
+    ),);
     let prompt = render(&mut core);
     let at = prompt
         .find("\nRESIDENT DELTA: team members")
@@ -515,7 +518,7 @@ fn mailbox_resident_team_delta_is_rendered_on_every_request_and_follows_the_host
         !prompt.contains("  You are in team Core"),
         "roster is trimmed: {prompt}"
     );
-    assert!(core.update_session_team(None));
+    assert!(core.update_session_team(None, None));
     assert!(
         !render(&mut core).contains("\nRESIDENT DELTA: team members"),
         "leaving the team removes the slot"

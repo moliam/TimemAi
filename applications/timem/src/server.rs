@@ -13867,7 +13867,7 @@ pub(crate) struct SessionRosterEntry {
 /// The Host-owned team roster for `session_id`: the team name and every
 /// other member with its mailbox address. Members that never minted a
 /// mailbox are listed with a placeholder so the model does not guess ids.
-fn resident_team_for(state: &AppState, session_id: &str) -> Option<String> {
+fn resident_team_for(state: &AppState, session_id: &str) -> Option<(String, bool)> {
     let (group_name, peers, self_is_lead) = {
         let sessions = state.sessions.lock().ok()?;
         let session = sessions.get(session_id)?;
@@ -13900,7 +13900,10 @@ fn resident_team_for(state: &AppState, session_id: &str) -> Option<String> {
         let self_is_lead = lead_session_id.as_deref() == Some(session_id);
         (group_name, peers, self_is_lead)
     };
-    Some(render_resident_team(&group_name, &peers, self_is_lead))
+    Some((
+        render_resident_team(&group_name, &peers, self_is_lead),
+        self_is_lead,
+    ))
 }
 
 /// Pushes the current roster of each listed Session's team into its primary
@@ -13916,7 +13919,8 @@ fn sync_team_rosters(state: &AppState, session_ids: &[String]) -> Result<(), Str
         // prompt.
         let team_prompt = team_prompt_for(state, session_id);
         match primary_worker_handle(state, session_id).and_then(|worker| {
-            worker.update_session_team(team)?;
+            let (team, self_is_lead) = team.unzip();
+            worker.update_session_team(team, self_is_lead)?;
             worker.update_team_system_prompt(team_prompt.unwrap_or_default())
         }) {
             Ok(()) => {}

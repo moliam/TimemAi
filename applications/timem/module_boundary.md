@@ -258,6 +258,21 @@ roster and the team prompt to every listed member's primary worker; every
 membership change (move, rename, delete, bind, restore) already goes through
 it, so a moved member never keeps the old team's prompt.
 
+The roster block (`session_teams.rs::render_resident_team`) is team name,
+peers with mailbox ids, the lead mark and the closing collaboration rule, and
+nothing else: it never names a guide. `resident_team_for` returns the roster
+together with the Host-projected `self_is_lead`, and `sync_team_rosters` hands
+both to Core (`SessionTeamUpdated { team, self_is_lead }`), which renders the
+one `Role guide` pointer line itself — only while the Host provides the About
+Me authoring path that makes the guide readable (the built-in skill itself is
+always on and cannot be switched off). A lead change or a departure withdraws
+the pointer with the next projection; opening or closing the authoring path
+withdraws or restores it inside Core without any roster re-sync; an Agent
+outside every team has no roster and no pointer. The pointer names a resource and grants nothing.
+The external-reception pointer is Core's as well
+(`EXTERNAL_RECEPTION_GUIDE_POINTER`), rendered from the Host's channel
+projection; the Host never edits resident slots from messages.
+
 Core topic routing is keyed by the cross-language scope tuple
 `session_id/context_id/worker_id` plus the authoritative Core `TurnToken`.
 Session-level commands currently target the primary worker. A child worker

@@ -877,7 +877,8 @@ async function main() {
     if (diagramFixture) {
       await browser.evaluate(`document.querySelector('.skills-button').click()`);
       const toggle = `Array.from(document.querySelectorAll('.skill-panel .skill-row')).find(row => row.textContent.includes('timem_diagram'))?.querySelector('.skill-managed')`;
-      await waitFor(() => browser.evaluate(`/On in settings|系统已开启/.test((${toggle})?.textContent ?? '')`), "new session did not inherit the diagram default");
+      // The built-in is always on: a new session sees the mark, never a switch.
+      await waitFor(() => browser.evaluate(`/Always on|系统常开/.test((${toggle})?.textContent ?? '')`), "new session does not show the always-on diagram");
       await browser.evaluate(`document.querySelector('.skill-panel header button:last-child').click()`);
     }
     await browser.evaluate(`(() => { const e=document.querySelector('textarea[aria-label="Message Timem"]'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,'HTTP streaming acceptance'); e.dispatchEvent(new Event('input',{bubbles:true})); })()`);

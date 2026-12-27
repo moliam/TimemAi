@@ -8,7 +8,7 @@
 
 聊天右上角 **MCP 左侧的打开包裹图标** 打开当前会话的 Skill 面板。图标右上角的数字表示当前会话已启用且仍有效的 Skill 数量，全部关闭时不显示。打开或重新扫描时，由 Host 在其文件系统查找目录。展开目录，点击条目可只读查看 `SKILL.md`，检查可信后再启用。发现不是授权，不会自动执行脚本或安装依赖。
 
-- 内置：`timem_diagram` 与 `timem-aboutme` 默认对当前 MEM 的所有 Agent 启用；仅用户可在系统设置开关，Agent 面板只显示状态。
+- 内置：`timem_diagram` 与 `timem-aboutme` 对所有 Agent **始终启用，不可关闭**（产品规则）：系统设置页与 Agent 面板都只显示「系统常开」标记、没有开关；系统级 `default_skills.toggle` 与逐 Agent `skills.toggle` 对两者一律返回 `skill_builtin_managed` 且不写盘。旧模板里的 `builtin_off` 条目、旧 Agent 文件里两者的 `enabled:false`（含 `self-modify`/`make-ep` 旧名）读取时忽略、不改写，新建与恢复的 Agent 都常开；普通 Skill 的开关、模板校验与批量应用不变。`timem-aboutme` 的指南与 `endpoint` 工具仍要求 Host 提供私有请求/回复通道（`enable_endpoint_authoring`），这与开关无关。
 - 项目：会话当前工作目录下的 `.claude/skills`、`.agents/skills`。不是浏览器的目录，也不向父目录递归查找。
 - 用户：`~/.claude/skills`、`~/.agents/skills`、`~/.codex/skills`，以及 `~/.codex/skills/.system`（Codex 自带系统 Skill 所在层）。不存在的默认目录不显示。
 - 公共安装树（用户级，同样需要手动勾选）：`~/.claude/plugins/cache` 与 `~/.claude/plugins/marketplaces`。这是 Claude Code 的公开安装布局，也是 Agent Skills 生态事实上的公共目录；目录层次不固定（扁平 `<市场>/<插件>/<版本>/SKILL.md`、`plugins/<插件>/skills/<Skill>/`、`external_plugins/<名称>/skills/<Skill>/`、`packages/<Skill>/`），因此按有界深度（≤5 层）遍历：某个文件夹自带 `SKILL.md` 即视为一个 Skill 且不再向下；每层最多 512 个子项，与其它根共享 512 个文档 / 12 MiB 的全局预算；不读取 `installed_plugins.json`，也不区分插件是否在 Claude Code 里启用——发现不是授权，启用由用户逐个勾选。显式设置 `TIMEM_WORK_INSTRUCTION_HOME` 时不扫描这些目录。
@@ -100,6 +100,7 @@ DIAGRAM
 - `self skills` 查本轮加载的 Skill。`self mcp` 查当前 Agent 选中服务的启用、连接、工具数和待同步状态，不返回凭据或启动参数；两者开关留给用户。`self timers` 查日程，`self timer get <id>` 查正文，`self timer edit <id>` 读 stdin JSON 补丁。编辑须单次确认且允许 Agent 修改；仅改提示不动下次时间，修改日程须给完整新日程。暂停和恢复用定时器面板。
 - 共享接入点：在 Web 会话里发给它 AI 网关部署说明、API 文档或不含密钥的 curl 示例，并说明需要创建还是编辑。Skill 走当前 MEM 的 `self endpoint list/get/validate/save`，JSON 补丁从 stdin 传入：读取和本地校验无写入；每次保存在本会话显示差异并要求单次确认。拒绝或超时不写入，修改时版本不匹配必须重读。保存后 **系统设置 → 模型接入点** 实时更新，已绑定会话在下一次模型请求使用刷新后的路由配置。旧会话保留原选项，请在其 Skill 面板单独打开或显式应用默认值。
 
+- 按需指南（`guides/`，随 Skill 编入二进制，不生成独立 Skill 条目、不新增常驻槽）：`endpoint-authoring.md`（接入点字段、输入对象与 JSON 示例）、`endpoint-switching.md`（`self endpoint use` 步骤）、`feishu-connection.md`（飞书连接引导）是从原正文拆出的操作指南，`team-lead.md`、`team-member.md`、`external-reception.md` 是角色指南，`local-proxy-workflow.md` 是一次性成套工作流示例（只给步骤、验收与收尾，不实际搭建）。`SKILL.md` 入口只保留快速定位、可修改范围、运行参数、查询/定时器、通用规则与概要，约 10 KB，保证一次读取即可拿到全部索引；重节拆出是因为默认工具结果预算 16 KiB，入口增长会把后续章节挤出单次读取。Skill 索引在 `timem-aboutme` 行下列出每份指南的名称、适用时机和 URI，供模型按意图自选，不是路由表；角色指引由 Host 投影、Core 渲染：Host 只投影名单（含原协作尾句）与本 Agent 是否负责人，Core 在 `resident_team` 尾行按角色二选一追加「Role guide」指针，外部接待开启时在运行时指引追加「Reception guide」指针；两个指针都只在 About Me 通道可用时渲染（通道不可用时名单与协作尾句原样保留，仅指针不出现，无需重推名单），离组、换主或关闭外部渠道即由下一次投影撤销。进行中的一次性任务沿用 memo（压缩后重供；memo 里记明指南 URI 与当前步骤），完成后删除 memo 即不再常驻；指南中的真实联网或可能计费请求须先获用户明确同意。指南只能在该 Skill 可读时（Host 提供 About Me 通道）用 `readfile` 读取；读取不改变工具可见性或任何授权。
 当前 Agent 的 Skill 开关、系统默认 Skill 和自定义系统提示词仍只能由用户在面板中修改；Agent 被要求做这些时只说明入口，不用 shell、`memmgr` 或文件工具替代。密钥、私有 CA、审批策略和其他 Agent 的配置不在此 Skill 的可改范围内。工具不执行部署命令、不修改目录或安装文件、不读写凭据、不切换当前模型。密钥和私有 CA 在接入点面板填写；保存不是在线验证。自定义 Chat 的 DeepSeek 风格字段和续轮见[接入点映射](model-endpoint-architecture.md#不增加厂商的接入点映射)，完整示例在 [Skill 原文](../resources/capabilities/skills/timem-aboutme/SKILL.md)。
 
 ## 生效、失效与分享

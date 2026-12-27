@@ -33078,7 +33078,7 @@ fn skill_share_group_merges_into_every_group_peer_once_and_leaves_others_alone()
 }
 
 #[test]
-fn builtin_skill_switches_invalidate_system_and_agent_views_without_bulk_apply() {
+fn builtin_skills_stay_on_for_every_agent_and_cannot_be_switched_at_any_level() {
     let _home = home_sandbox_guard();
     let mut state = routing_test_state();
     let root = state.template.data_dir.clone();
@@ -33114,10 +33114,20 @@ fn builtin_skill_switches_invalidate_system_and_agent_views_without_bulk_apply()
     };
     let original = create();
     let legacy = create();
-    std::fs::remove_file(
+    // A pre-rename Agent file that switched both built-ins off (explicit
+    // reference choices, enabled: false): restored, it must still count two.
+    std::fs::write(
         store
             .metadata_path_for_session(&legacy)
             .with_file_name("skills.json"),
+        serde_json::json!({
+            "custom": [],
+            "choices": {
+                "self-modify": {"root": "timem://skills", "path": "timem://skills/self-modify/SKILL.md", "id": "0".repeat(64), "enabled": false},
+                "timem_diagram": {"root": "timem://skills", "path": "timem://skills/timem_diagram/SKILL.md", "id": "0".repeat(64), "enabled": false}
+            }
+        })
+        .to_string(),
     )
     .unwrap();
     state.sessions.lock().unwrap().clear();
@@ -33146,6 +33156,7 @@ fn builtin_skill_switches_invalidate_system_and_agent_views_without_bulk_apply()
     state
         .session_restore_in_progress
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // The restoring guard comes first, as for any default-skills mutation.
     assert_eq!(toggle(false).unwrap_err(), "skill_sessions_restoring");
     assert_eq!(
         apply(catalog.default_revision.clone().unwrap()).unwrap_err(),
@@ -33168,30 +33179,41 @@ fn builtin_skill_switches_invalidate_system_and_agent_views_without_bulk_apply()
             },
         )
     };
+    // Per-Agent: refused both ways; nothing changes for either Agent.
     assert_eq!(local_toggle(false).unwrap_err(), "skill_builtin_managed");
-    assert_eq!((count(&original), count(&legacy)), (2, 2));
-    toggle(false).unwrap();
-    assert!(
-        matches!(events.try_recv(), Ok(WireEvent::SemanticEvent {event, ..}) if matches!(*event, WireEvent::DefaultSkillsChanged {sessions_changed:true, template_changed:true}))
-    );
-    assert_eq!((count(&original), count(&legacy)), (1, 1));
-    defaults(DefaultSkillAction::Toggle {
-        id: timem_aboutme.id.clone(),
-        enabled: false,
-    })
-    .unwrap();
-    assert_eq!(
-        apply(catalog.default_revision.unwrap()).unwrap_err(),
-        "skill_stale"
-    );
     assert_eq!(local_toggle(true).unwrap_err(), "skill_builtin_managed");
-    let fresh = create();
-    assert_eq!((count(&original), count(&legacy), count(&fresh)), (0, 0, 0));
-    let revision = scan().default_revision.unwrap();
+    assert_eq!((count(&original), count(&legacy)), (2, 2));
+    // System level: refused for either built-in, either way; no event, no
+    // template change, no bulk apply needed because nothing changed.
+    for id in [&diagram.id, &timem_aboutme.id] {
+        for enabled in [false, true] {
+            assert_eq!(
+                defaults(DefaultSkillAction::Toggle {
+                    id: id.clone(),
+                    enabled,
+                })
+                .unwrap_err(),
+                "skill_builtin_managed"
+            );
+        }
+    }
     assert!(
-        matches!(apply(revision).unwrap(), Some(WireEvent::DefaultSkillResult {result:SkillResult::AppliedAll {report}, ..}) if (report.updated, report.unchanged, report.failed) == (0,3,0))
+        events.try_recv().is_err(),
+        "a refused toggle publishes nothing"
     );
-    toggle(true).unwrap();
+    assert_eq!((count(&original), count(&legacy)), (2, 2));
+    // Applying the current template is a no-op for the built-ins and keeps
+    // both Agents as they are; a stale revision is still refused.
+    let revision = scan().default_revision.unwrap();
+    assert!(matches!(
+        apply(revision.clone()).unwrap(),
+        Some(WireEvent::DefaultSkillResult {result:SkillResult::AppliedAll {report}, ..}) if (report.updated, report.unchanged) == (0, 2)
+    ));
+    assert_eq!((count(&original), count(&legacy)), (2, 2));
+    let _ = revision;
+    // A new Agent, a restored Agent and a further restore all start at two.
+    let fresh = create();
+    assert_eq!(count(&fresh), 2);
     state.sessions.lock().unwrap().clear();
     assert_eq!(restore_stored_sessions(&state).unwrap(), 3);
     assert_eq!(
@@ -33201,7 +33223,7 @@ fn builtin_skill_switches_invalidate_system_and_agent_views_without_bulk_apply()
             count(&fresh),
             count(&create())
         ),
-        (1, 1, 1, 1)
+        (2, 2, 2, 2)
     );
     let _ = std::fs::remove_dir_all(root);
 }
@@ -33622,7 +33644,11 @@ fn timem_aboutme_worker_confirmation_commits_live_and_custom_wire_is_used() {
     let state = routing_test_state();
     let tmp = std::env::temp_dir().join(unique_web_id("timem_timem_aboutme"));
     set_test_mem(&state, tmp.clone(), "timem-aboutme");
-    let guide = include_str!("../../../../resources/capabilities/skills/timem-aboutme/SKILL.md");
+    // The entry document is an index; the endpoint procedure (and its
+    // example) lives in the sub-guide the model reads on demand.
+    let guide = include_str!(
+        "../../../../resources/capabilities/skills/timem-aboutme/guides/endpoint-authoring.md"
+    );
     let mut example: Value = serde_json::from_str(
         guide
             .split_once("```json\n")
@@ -33642,6 +33668,9 @@ fn timem_aboutme_worker_confirmation_commits_live_and_custom_wire_is_used() {
     };
     let read_guide = confirmed_xml_response(
         "<actions><readfile><path>timem://skills/timem-aboutme/SKILL.md</path></readfile></actions>",
+    );
+    let read_procedure = confirmed_xml_response(
+        "<actions><readfile><path>timem://skills/timem-aboutme/guides/endpoint-authoring.md</path></readfile></actions>",
     );
     let done = confirmed_xml_response("<final_answer>Endpoint operation finished.</final_answer>");
     let store = current_session_store(&state).unwrap();
@@ -33698,9 +33727,11 @@ fn timem_aboutme_worker_confirmation_commits_live_and_custom_wire_is_used() {
     };
     let sid = worker(vec![
         read_guide.clone(),
+        read_procedure.clone(),
         tool_response(&example, None),
         done.clone(),
         read_guide.clone(),
+        read_procedure.clone(),
         tool_response(&example, None),
         done.clone(),
     ]);
@@ -33735,6 +33766,7 @@ fn timem_aboutme_worker_confirmation_commits_live_and_custom_wire_is_used() {
     );
     let edit = worker(vec![
         read_guide,
+        read_procedure,
         tool_response(
             &json!({"reasoning_effort":"none"}),
             Some((&ep.id, &version)),
@@ -35214,7 +35246,7 @@ fn team_lead_is_explicit_member_bound_cleared_on_departure_and_roster_marked() {
 
     // The roster each member's Core receives marks the lead; the lead itself
     // is told it is the lead. The tail sentence is unchanged.
-    let roster = |sid: &str| resident_team_for(&state, sid).unwrap();
+    let roster = |sid: &str| resident_team_for(&state, sid).unwrap().0;
     assert!(
         roster(&alice).starts_with(
             "You are currently in team \"Timem dev\". You are the team lead. Other members:\n- (no other members yet)\n",

@@ -6,6 +6,38 @@ use timem_ui_contract::skills::SkillEntry;
 pub(super) const ROOT: &str = "timem://skills";
 pub(super) const DIAGRAM: &str = "timem://skills/timem_diagram/SKILL.md";
 pub(super) const TIMEM_ABOUTME: &str = "timem://skills/timem-aboutme/SKILL.md";
+/// On-demand guides shipped under the `timem-aboutme` skill. They are
+/// separate resources listed by the skill's index, readable only while the
+/// skill itself is enabled; reading one never enables, toggles or grants
+/// anything. The role guides (team lead, team member, external reception)
+/// match the role the Host has projected for the reading Session; the
+/// workflow guide is a one-off recipe that is read while a task of that
+/// shape is under way and is not kept afterwards.
+pub(super) const GUIDE_TEAM_LEAD: &str = "timem://skills/timem-aboutme/guides/team-lead.md";
+pub(super) const GUIDE_TEAM_MEMBER: &str = "timem://skills/timem-aboutme/guides/team-member.md";
+pub(super) const GUIDE_EXTERNAL_RECEPTION: &str =
+    "timem://skills/timem-aboutme/guides/external-reception.md";
+pub(super) const GUIDE_LOCAL_PROXY_WORKFLOW: &str =
+    "timem://skills/timem-aboutme/guides/local-proxy-workflow.md";
+/// The procedural sections of the skill that outgrew the entry document:
+/// read on demand, exactly like the role guides, so the entry document stays
+/// an index and summary that fits one read.
+pub(super) const GUIDE_ENDPOINT_AUTHORING: &str =
+    "timem://skills/timem-aboutme/guides/endpoint-authoring.md";
+pub(super) const GUIDE_ENDPOINT_SWITCHING: &str =
+    "timem://skills/timem-aboutme/guides/endpoint-switching.md";
+pub(super) const GUIDE_FEISHU_CONNECTION: &str =
+    "timem://skills/timem-aboutme/guides/feishu-connection.md";
+/// Every on-demand guide, in the order the skill index lists them.
+pub(super) const ABOUTME_GUIDES: &[&str] = &[
+    GUIDE_ENDPOINT_AUTHORING,
+    GUIDE_ENDPOINT_SWITCHING,
+    GUIDE_FEISHU_CONNECTION,
+    GUIDE_TEAM_LEAD,
+    GUIDE_TEAM_MEMBER,
+    GUIDE_EXTERNAL_RECEPTION,
+    GUIDE_LOCAL_PROXY_WORKFLOW,
+];
 /// The guide shipped as `self-modify` (and earlier `make-ep`) before it was
 /// renamed. Saved selections keep working; only the current URI is listed and
 /// toggled.
@@ -14,8 +46,19 @@ pub(super) const MAKE_EP_LEGACY: &str = "timem://skills/make-ep/SKILL.md";
 /// Former front-matter names: a saved selection is keyed by the name of its time.
 pub(super) const LEGACY_NAMES: &[&str] = &["self-modify", "make-ep"];
 pub(super) const URIS: &[&str] = &[DIAGRAM, TIMEM_ABOUTME];
-pub(super) const REFERENCES: &[&str] =
-    &[DIAGRAM, TIMEM_ABOUTME, SELF_MODIFY_LEGACY, MAKE_EP_LEGACY];
+pub(super) const REFERENCES: &[&str] = &[
+    DIAGRAM,
+    TIMEM_ABOUTME,
+    SELF_MODIFY_LEGACY,
+    MAKE_EP_LEGACY,
+    GUIDE_TEAM_LEAD,
+    GUIDE_TEAM_MEMBER,
+    GUIDE_EXTERNAL_RECEPTION,
+    GUIDE_LOCAL_PROXY_WORKFLOW,
+    GUIDE_ENDPOINT_AUTHORING,
+    GUIDE_ENDPOINT_SWITCHING,
+    GUIDE_FEISHU_CONNECTION,
+];
 pub(super) const TEXT: &str =
     include_str!("../../../../resources/capabilities/skills/timem_diagram/SKILL.md");
 
@@ -25,9 +68,53 @@ pub(crate) fn builtin_document(path: &str, diagram: bool, endpoint: bool) -> Opt
         TIMEM_ABOUTME | SELF_MODIFY_LEGACY | MAKE_EP_LEGACY if endpoint => Some(include_str!(
             "../../../../resources/capabilities/skills/timem-aboutme/SKILL.md"
         )),
+        // The guides ride the same switch as the skill that lists them: a user
+        // who disabled `timem-aboutme` cannot read them either, and reading
+        // never changes the switch or any tool's visibility.
+        GUIDE_TEAM_LEAD if endpoint => Some(include_str!(
+            "../../../../resources/capabilities/skills/timem-aboutme/guides/team-lead.md"
+        )),
+        GUIDE_TEAM_MEMBER if endpoint => Some(include_str!(
+            "../../../../resources/capabilities/skills/timem-aboutme/guides/team-member.md"
+        )),
+        GUIDE_EXTERNAL_RECEPTION if endpoint => Some(include_str!(
+            "../../../../resources/capabilities/skills/timem-aboutme/guides/external-reception.md"
+        )),
+        GUIDE_LOCAL_PROXY_WORKFLOW if endpoint => Some(include_str!(
+            "../../../../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md"
+        )),
+        GUIDE_ENDPOINT_AUTHORING if endpoint => Some(include_str!(
+            "../../../../resources/capabilities/skills/timem-aboutme/guides/endpoint-authoring.md"
+        )),
+        GUIDE_ENDPOINT_SWITCHING if endpoint => Some(include_str!(
+            "../../../../resources/capabilities/skills/timem-aboutme/guides/endpoint-switching.md"
+        )),
+        GUIDE_FEISHU_CONNECTION if endpoint => Some(include_str!(
+            "../../../../resources/capabilities/skills/timem-aboutme/guides/feishu-connection.md"
+        )),
         _ => None,
     }
 }
+
+/// The guide list the skill index renders under `timem-aboutme`: every
+/// on-demand guide with the role or occasion that names it. Data for the
+/// model to choose from; it never selects, enables or routes on its own.
+pub(crate) fn aboutme_guide_index() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ABOUTME_GUIDES.iter().copied().zip(GUIDE_OCCASIONS)
+}
+
+/// What each guide is for, in `ABOUTME_GUIDES` order. The model matches the
+/// user's intent and the Host-projected role itself; nothing here is a
+/// keyword route.
+const GUIDE_OCCASIONS: [&str; 7] = [
+    "creating, inspecting or editing a shared model endpoint (fields, examples, the input-object reference)",
+    "switching the current Agent's endpoint or listing what it can use",
+    "connecting Feishu or another external request source",
+    "team lead: splitting and dispatching work, collecting results, final reporting",
+    "team member: taking an assignment, reporting back to the dispatcher",
+    "external reception (Feishu or other external channels): answering on the request's own channel, keeping sources apart",
+    "one-off local proxy workflow (example: a local Codex CLI proxy): prepare, configure, start, verify, wrap up — a recipe, never run from the guide",
+];
 
 // A setting always pins the reviewed URI, never the path shown by an installer.
 /// The id a pre-rename release computed for this guide: it keyed the entry by
@@ -39,17 +126,6 @@ pub(super) fn former_aboutme_id() -> String {
 /// True for a former URI of the timem-aboutme guide.
 pub(super) fn is_legacy_aboutme(path: &str) -> bool {
     path == SELF_MODIFY_LEGACY || path == MAKE_EP_LEGACY
-}
-
-/// A legacy allowlist (pre-system-settings format) only ever stored the
-/// built-ins a user had explicitly toggled. It cannot prove an opt-out for a
-/// built-in that was introduced late: the guide shipped as `self-modify`
-/// after releases that had `timem_diagram` alone, so a file saved then never
-/// carried its row. Missing from such a file means "never decided", not "off".
-/// Only a built-in that existed throughout legacy history keeps the old
-/// reading (missing = off).
-pub(super) fn legacy_missing_means_off(uri: &str) -> bool {
-    uri == DIAGRAM
 }
 
 pub(super) fn choice(uri: &str, id: String, enabled: bool) -> super::Choice {
