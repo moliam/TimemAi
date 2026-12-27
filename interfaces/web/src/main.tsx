@@ -1,5 +1,6 @@
 import { SessionSystemPromptButton, type PromptReply } from "./session_system_prompt";
-import { TeamLeadRequiredDialog, teamMembers } from "./session_team_lead";
+import { TeamRolesConfirmDialog, roleLabel as teamRoleLabel } from "./session_team_roles_confirm";
+import { TeamCreateDialog, TeamMembersDialog } from "./session_team_create";
 import { ArtifactScope, PublishedArtifact } from "./published_artifact";
 import { confirmedDrawings, ConfirmedDiagrams, probeDiagram, renderProbe, SVG_REVIEW, SVG_RESULT, type DiagramReply } from "./svg_diagram";
 import { useThrottledValue } from "./use_throttled_value";
@@ -127,6 +128,7 @@ import {
   Trash2,
   TriangleAlert,
   User,
+  UserCog,
   Users,
   Wrench,
   X,
@@ -825,7 +827,7 @@ function TimemApp() {
   });
   const [sessionGroups, setSessionGroups] = useState<SessionGroup[]>([]);
   // One open row disclosure; membership still comes only from the Host.
-  const [sessionMenu, setSessionMenu] = useState<{ id: string; page: "actions" | "teams" } | null>(null);
+  const [sessionMenu, setSessionMenu] = useState<{ id: string } | null>(null);
   const [externalAccess, setExternalAccess] = useState<{ id: string; name: string } | null>(null);
   /** A saved Feishu binding the user asked to connect from the settings panel. */
   const [recoveryRequest, setRecoveryRequest] = useState<{ sessionId: string; profile: string } | null>(null);
@@ -845,16 +847,30 @@ function TimemApp() {
       return next.size === current.size ? current : next;
     });
   }, [sessionGroups]);
-  // The team this client has just created, confirmed by the Host; a centered
-  // notice offers to create its first Agent. UI state only: it is not
-  // replayed after a reload or a reconnect.
-  const [firstAgentTeam, setFirstAgentTeam] = useState<SessionGroup | null>(
-    null,
-  );
+  // The centered team creation dialog; UI state only, never replayed after a
+  // reload or a reconnect. The Host's result names the admin, which the
+  // client then selects.
+  const [teamCreateOpen, setTeamCreateOpen] = useState(false);
+  // Asked by the client after the Host created a team: the admin it named is
+  // entered and the composer takes the keyboard. A counter (not a boolean), so
+  // two creations in a row each ask again; a dialog that closes afterwards
+  // must not pull the focus back to the button that opened it.
+  const [composerFocusRequest, setComposerFocusRequest] = useState(0);
+  // The team whose roster is being edited; the dialog follows the Host's
+  // projection of that team and goes away when the Host no longer lists it.
+  const [teamMembersEditingId, setTeamMembersEditingId] = useState<string | null>(null);
+  // A roster edit the Host applied without waking the admin; a notice names
+  // it once. The roster is the Host's; the notice never repeats the command.
+  const [teamNotifyFailure, setTeamNotifyFailure] = useState<{ groupId: string; name: string } | null>(null);
+  // A confirmed migration whose members did not all start: committed, shown
+  // once, never offered as a re-mapping.
+  const [teamMembersNotStarted, setTeamMembersNotStarted] = useState<{ name: string; count: number } | null>(null);
   const [sessionGroupEditor, setSessionGroupEditor] = useState<{
-    id?: string;
+    id: string;
     name: string;
   } | null>(null);
+  // Archived members are folded by default; which teams show them is view state.
+  const [expandedArchivedTeamIds, setExpandedArchivedTeamIds] = useState<Set<string>>(new Set());
   const [sessionGroupDeleteConfirmId, setSessionGroupDeleteConfirmId] =
     useState("");
   const authoritativeRoleLibraryRef = useRef<WorkerRoleLibrary>({
@@ -1017,13 +1033,6 @@ function TimemApp() {
   const defaultSkillListener = useRef<SkillListener | null>(null);
   const [showMcp, setShowMcp] = useState(false);
   const [mcpPanelAnchorRight, setMcpPanelAnchorRight] = useState<number | null>(null);
-  // Name of a team the user just asked to create. When the Host confirms a
-  // team with that name, the UI offers to create its first Agent in it. Pure
-  // UI guidance: the dialog opens only after the Host's authoritative list.
-  // The team-creation command whose Host confirmation would open the
-  // first-Agent notice, keyed by command id so a refusal, a disconnect or a
-  // team list that arrives for another reason can never be mistaken for it.
-  const pendingFirstAgentTeamRef = useRef<{ commandId: string; name: string } | null>(null);
   const [newSessionTarget, setNewSessionTarget] = useState<{
     groupId: string | null;
   } | null>(null);
@@ -2198,7 +2207,6 @@ function TimemApp() {
     setPendingRenameSessionIds(new Set());
     releaseRenameSubmit();
     showRenameFailure(null);
-    pendingFirstAgentTeamRef.current = null;
     setPendingDeleteSessionIds(new Set());
     setPendingDeleteMessageKeys(new Set());
     setPendingRuntimeKeys(new Set());
@@ -2284,18 +2292,6 @@ function TimemApp() {
       return next;
     });
   }, [activeSessionId]);
-
-  const moveSessionToTeam = useCallback(
-    (sessionId: string, groupId: string | null) => {
-      setSessionMenu(null);
-      sendCommand({
-        type: "session_group_move",
-        session_id: sessionId,
-        group_id: groupId,
-      });
-    },
-    [sendCommand],
-  );
 
   const beginRename = useCallback((session: Session) => {
     showRenameFailure(null);
@@ -2507,8 +2503,12 @@ function TimemApp() {
         );
         return;
       }
+      // Results of the team dialogs' commands (prompt, roles confirmation,
+      // creation, roster edit): each goes to the reply consumer registered
+      // under its request id, and only when it is the Host's typed result.
       if (event.type === "session_system_prompt_result" || event.type === "session_group_system_prompt_result"
-        || event.type === "session_group_lead_result") {
+        || event.type === "session_group_roles_confirmed" || event.type === "session_group_created"
+        || event.type === "session_group_member_result") {
         if (!fromSemantic) {
           sentCommandsRef.current.delete(event.request_id);
           systemPromptReply.current.get(event.request_id)?.(event);
@@ -2517,6 +2517,14 @@ function TimemApp() {
       }
       if (event.type === "command_ack") {
         if (event.status === "accepted") {
+          // A team command whose success is a projection (deleting an empty
+          // team) only learns here that the Host took it; the buttons release,
+          // no fact is derived from the ACK.
+          if ((event.status === "accepted" || event.status === "committed")
+            && systemPromptReply.current.get(event.command_id)?.({ request_id: event.command_id, accepted: true })) {
+            sentCommandsRef.current.delete(event.command_id);
+            return;
+          }
           const pending = sentCommandsRef.current.get(event.command_id);
           if (pending?.type === "default_skills" && pending.op === "apply_all") {
             defaultSkillListener.current?.(event);
@@ -2598,10 +2606,6 @@ function TimemApp() {
               draft: renameDraftRef.current,
               detail: sessionRenameFailure(event.error, renameDraftRef.current).detail,
             });
-          }
-          if (completed?.type === "session_group_create"
-            && pendingFirstAgentTeamRef.current?.commandId === event.command_id) {
-            pendingFirstAgentTeamRef.current = null;
           }
           if (completed?.type === "session_create") {
             window.clearTimeout(sessionCreateTimerRef.current);
@@ -3098,23 +3102,14 @@ function TimemApp() {
         setSessionGroups(event.groups);
         setSessionGroupEditor(null);
         setSessionGroupDeleteConfirmId("");
-        const pendingTeam = pendingFirstAgentTeamRef.current;
-        if (pendingTeam) {
-          pendingFirstAgentTeamRef.current = null;
-          const created = event.groups.find(
-            (group) => group.name === pendingTeam.name,
-          );
-          if (created) {
-            setFirstAgentTeam(created);
-            setExpandedTeamIds((current) =>
-              current.has(created.id) ? current : new Set(current).add(created.id),
-            );
-          }
-        }
-        // A pending first-Agent offer outlives its team only until the Host
-        // lists teams again without it (deleted elsewhere / another client).
-        setFirstAgentTeam((current) =>
-          current && !event.groups.some((group) => group.id === current.id)
+        // The rename editor and the roster dialog belong to a team the Host
+        // lists; one deleted elsewhere (another client) closes both. The
+        // notice of an unnotified admin outlives the team it names until then.
+        setTeamMembersEditingId((current) =>
+          current && !event.groups.some((group) => group.id === current) ? null : current,
+        );
+        setTeamNotifyFailure((current) =>
+          current && !event.groups.some((group) => group.id === current.groupId)
             ? null
             : current,
         );
@@ -3137,6 +3132,19 @@ function TimemApp() {
           current.map((session) =>
             session.session_id === event.session_id
               ? { ...session, group_id: event.group_id ?? null }
+              : session,
+          ),
+        );
+        return;
+      }
+      if (event.type === "session_archived") {
+        // The Host stopped a member: its row turns read-only at once (the
+        // full Session projection follows; this only makes the mark immediate
+        // and never conflicts with a later projection that says otherwise).
+        setSessions((current) =>
+          current.map((session) =>
+            session.session_id === event.session_id
+              ? { ...session, archived: true, input_blocked_reason: "archived" }
               : session,
           ),
         );
@@ -4642,10 +4650,18 @@ function TimemApp() {
   const runtimeReady = connected && snapshotReady;
   const runtimeLocked = pendingMemSwitch || !runtimeReady;
   const restartCwdDecision = activeSession?.restart_cwd_decision ?? null;
-  const sessionWorkLocked = runtimeLocked || restartCwdDecision !== null;
+  // The Host says when a member takes no input (archived: its history is
+  // read-only; an old team whose roles are still unconfirmed: frozen). The
+  // client only renders that reason beside the workspace locks.
+  const inputBlockedReason = activeSession?.input_blocked_reason ?? null;
+  const sessionWorkLocked = runtimeLocked || restartCwdDecision !== null || inputBlockedReason !== null;
   const sessionWorkLockReason = restartCwdDecision
     ? t("sessions.restartGatePrompt")
-    : sessionInteractionLockReason;
+    : inputBlockedReason === "archived"
+      ? t("teamEdit.archivedMark")
+      : inputBlockedReason === "team_migration_required"
+        ? t("teamRoles.frozenHint")
+        : sessionInteractionLockReason;
   const connectionLabel = runtimeConnectionLabel(
     connected,
     snapshotReady,
@@ -4956,8 +4972,12 @@ function TimemApp() {
                                       const groupName = session.group_id
                                         ? sessionGroupNames.get(session.group_id)
                                         : undefined;
-                                      const leadHint = session.group_id && sessionGroups.find((group) => group.id === session.group_id)?.lead_session_id === session.session_id
-                                        ? t("teamLead.badge") : undefined;
+                                      // The team mark comes from the Host's projection only: its role
+                                      // name for a member, the archive mark for a stopped one. The client
+                                      // infers neither from names, order or Worker counts.
+                                      const teamMember = session.group_id != null && sessionGroups.some((group) => group.id === session.group_id);
+                                      const roleHint = teamMember && session.team_role ? t(teamRoleLabel(session.team_role)) : undefined;
+                                      const archived = session.archived === true;
                                       const groupHint = groupName === undefined ? t("sessions.unsorted")
                                         : t("sessions.timelineGroup", { name: groupName });
                                       // Keep the ID available even when the name is truncated.
@@ -5087,7 +5107,8 @@ function TimemApp() {
                                                     ? t("sessions.locked")
                                                     : [
                                                         session.display_name,
-                                                        leadHint,
+                                                        archived ? t("teamEdit.archivedMark") : null,
+                                                        roleHint,
                                                         externalHint,
                                                         groupHint,
                                                         idHint,
@@ -5096,8 +5117,8 @@ function TimemApp() {
                                                           : null,
                                                       ].filter(Boolean).join("\n")
                                                 }
-                                                data-team-lead={leadHint ? "true" : undefined}
-                                                aria-description={[groupHint, leadHint, externalHint].filter(Boolean).join(". ")}
+                                                data-archived={archived ? "true" : undefined}
+                                                aria-description={[groupHint, archived ? t("teamEdit.archivedMark") : null, roleHint, externalHint].filter(Boolean).join(". ")}
                                                 aria-label={
                                                   runtimeLocked
                                                     ? t("sessions.lockedFor", { name: session.display_name })
@@ -5165,9 +5186,12 @@ function TimemApp() {
                                                     // the team line.
                                                     title={undefined}
                                                     onDoubleClick={() => {
+                                                      // A team member is named by the Host; only a
+                                                      // standalone Agent is renamed in place.
                                                       if (
                                                         !runtimeLocked &&
                                                         !sessionDeleteMode &&
+                                                        !teamMember &&
                                                         renamingSessionId !==
                                                           session.session_id
                                                       )
@@ -5176,6 +5200,8 @@ function TimemApp() {
                                                   >
                                                     {session.display_name}
                                                   </span>
+                                                  {roleHint && <span className="session-team-role" data-team-role={session.team_role}>{roleHint}</span>}
+                                                  {archived && <span className="session-archived-mark">{t("teamEdit.archivedShort")}</span>}
                                                 </span>
                                                 <span
                                                   className={`session-endpoint-reveal ${renamingSession ? "pending" : ""}`}
@@ -5231,23 +5257,17 @@ function TimemApp() {
                                                     aria-expanded={sessionMenu?.id === session.session_id}
                                                     disabled={runtimeLocked || renamingSession}
                                                     onClick={() => setSessionMenu((current) =>
-                                                      current?.id === session.session_id ? null : { id: session.session_id, page: "actions" },
+                                                      current?.id === session.session_id ? null : { id: session.session_id },
                                                     )}
                                                   >
                                                     <Ellipsis size={14} aria-hidden="true" />
                                                   </button>
                                                   {sessionMenu?.id === session.session_id && !runtimeLocked && !renamingSession && (
-                                                    sessionMenu.page === "actions" ? (
                                                       <div className="session-team-menu session-actions-menu" role="group" aria-label={t("common.moreActions")}>
-                                                        <button type="button" className="session-team-option session-move-action" onClick={() => setSessionMenu({ id: session.session_id, page: "teams" })}>
-                                                          <Users size={12} aria-hidden="true" />
-                                                          {t("sessions.moveToTeam")}
-                                                          <ChevronRight size={12} aria-hidden="true" />
-                                                        </button>
-                                                        <button type="button" className="session-team-option session-rename-action" onClick={() => beginRename(session)}>
+                                                        {!teamMember && <button type="button" className="session-team-option session-rename-action" onClick={() => beginRename(session)}>
                                                           <Pencil size={12} aria-hidden="true" />
                                                           {t("sessions.renameAction")}
-                                                        </button>
+                                                        </button>}
                                                         {server?.supports_external_access && (
                                                           <button type="button" className="session-team-option session-external-access-action" onClick={() => {
                                                             setSessionMenu(null);
@@ -5258,44 +5278,6 @@ function TimemApp() {
                                                           </button>
                                                         )}
                                                       </div>
-                                                    ) : (
-                                                      <div className="session-team-menu" role="group" aria-label={t("sessions.moveToTeamMenu")}>
-                                                        <button type="button" className="session-team-option session-team-back" autoFocus onClick={(event) => {
-                                                          event.currentTarget.closest(".session-action-control")?.querySelector<HTMLButtonElement>(".session-more-button")?.focus();
-                                                          setSessionMenu({ id: session.session_id, page: "actions" });
-                                                        }}>
-                                                          <ChevronLeft size={12} aria-hidden="true" />
-                                                          {t("sessions.moveToTeamMenu")}
-                                                        </button>
-                                                        {sessionGroups.length === 0 && (
-                                                          <div className="session-team-menu-empty">{t("sessions.noTeams")}</div>
-                                                        )}
-                                                        {sessionGroups.map((group) => (
-                                                          <button
-                                                            key={group.id}
-                                                            type="button"
-                                                            aria-pressed={session.group_id === group.id}
-                                                            className={`session-team-option${session.group_id === group.id ? " current" : ""}`}
-                                                            disabled={session.group_id === group.id}
-                                                            onClick={() => moveSessionToTeam(session.session_id, group.id)}
-                                                          >
-                                                            {session.group_id === group.id
-                                                              ? t("sessions.currentTeam", { name: group.name })
-                                                              : group.name}
-                                                          </button>
-                                                        ))}
-                                                        {sessionGroups.length > 0 && <div className="session-team-menu-separator" role="separator" />}
-                                                        <button
-                                                          type="button"
-                                                          aria-pressed={session.group_id == null}
-                                                          className={`session-team-option${session.group_id == null ? " current" : ""}`}
-                                                          disabled={session.group_id == null}
-                                                          onClick={() => moveSessionToTeam(session.session_id, null)}
-                                                        >
-                                                          {t("sessions.leaveTeam")}
-                                                        </button>
-                                                      </div>
-                                                    )
                                                   )}
                                                 </div>
                                               )}
@@ -5343,15 +5325,20 @@ function TimemApp() {
       return <div className="session-block session-block-single" key={`single:${block.session.session_id}`}>{renderSessionRows([block.session])}</div>;
     }
     const { group, sessions: members } = block;
+    // The Host marks archived members on the Session; they stay listed as
+    // read-only history, apart from the active roster and never in its count.
+    const activeMembers = members.filter((session) => session.archived !== true);
+    const archivedMembers = members.filter((session) => session.archived === true);
     const expanded = expandedTeamIds.has(group.id);
-    const hasMembers = members.length > 0;
+    const hasMembers = activeMembers.length > 0;
     const collapsed = hasMembers && collapsedTeamIds.has(group.id);
-    const shown = visibleTeamMembers(group.id, members);
+    const shown = visibleTeamMembers(group.id, activeMembers);
     const Heading = hasMembers ? "button" : "div";
     const listId = `team-members-${group.id}`;
-    const hidden = members.length - shown.length;
-    const canFold = members.length > TIMELINE_TEAM_PREVIEW_MEMBERS;
+    const hidden = activeMembers.length - shown.length;
+    const canFold = activeMembers.length > TIMELINE_TEAM_PREVIEW_MEMBERS;
     const editing = sessionGroupEditor?.id === group.id;
+    const archivedOpen = expandedArchivedTeamIds.has(group.id);
     const hasUnreadCompletion = members.some((session) => unreadCompletedSessionIds.has(session.session_id));
     const teamTitle = t("sessions.timelineGroup", { name: group.name });
     return (
@@ -5359,7 +5346,7 @@ function TimemApp() {
         key={`team:${group.id}`}
         className={`session-group session-team-block ${hasUnreadCompletion ? "has-unread-completion" : ""}`}
         data-team-id={group.id}
-        data-working-member={members.some(sessionVisuallyWorking) || undefined}
+        data-working-member={activeMembers.some(sessionVisuallyWorking) || undefined}
         data-active-member={activeSession?.group_id === group.id || undefined}
         aria-label={teamTitle}
       >
@@ -5409,12 +5396,9 @@ function TimemApp() {
               <Users size={18} strokeWidth={1.8} className="session-group-icon" aria-hidden="true" />
               <span className="session-group-name">{group.name}</span>
               {/* Count only: no "members"/"人" wording. */}
-              <span className="session-group-count" title={t("sessions.teamMemberCount", { count: members.length })}>{members.length}</span>
-              {group.needs_lead && !group.lead_unled_legacy && (
-                <span className="session-group-needs-lead" data-testid="session-group-needs-lead" title={t("teamLead.requiredTitle", { name: group.name })}>
-                  <Crown size={12} aria-hidden="true" />{t("teamLead.needsLeadShort")}
-                </span>
-              )}
+              {/* Active members only: an archived one is history, not headcount. */}
+              <span className="session-group-count" title={t("sessions.teamMemberCount", { count: activeMembers.length })}>{activeMembers.length}</span>
+              {archivedMembers.length > 0 && <span className="session-group-archived-count" data-testid="session-group-archived-count" title={t("teamEdit.archivedMembers", { count: archivedMembers.length })}>{t("teamEdit.archivedCount", { count: archivedMembers.length })}</span>}
               {hasUnreadCompletion && <span className="session-group-unread-dot" aria-label={t("sessions.unreadBadge")} />}
               {hasMembers && (collapsed
                 ? <ChevronRight className="session-group-chevron" size={12} aria-hidden="true" />
@@ -5423,15 +5407,18 @@ function TimemApp() {
           )}
           {!editing && (
             <div className="session-group-actions">
+              {/* The roster is the one place members are added (by role) and
+                  archived (by name); nothing joins or leaves by a drag. */}
               <button
                 type="button"
-                className="session-group-new"
-                title={t("sessions.newInGroup", { name: group.name })}
-                aria-label={t("sessions.newInGroup", { name: group.name })}
-                disabled={runtimeLocked || sessionDeleteMode}
-                onClick={(event) => openNewSessionDialog(event.currentTarget, group.id)}
+                className="session-group-members"
+                data-testid="session-group-members"
+                title={t("teamEdit.membersAction", { name: group.name })}
+                aria-label={t("teamEdit.membersAction", { name: group.name })}
+                disabled={runtimeLocked || sessionDeleteMode || group.migration_required === true}
+                onClick={() => setTeamMembersEditingId(group.id)}
               >
-                <Plus size={14} />
+                <UserCog size={14} />
               </button>
               <button
                 type="button"
@@ -5446,13 +5433,13 @@ function TimemApp() {
                 type="button"
                 className={sessionGroupDeleteConfirmId === group.id ? "confirming" : ""}
                 disabled={runtimeLocked || sessionDeleteMode || members.length > 0}
-                title={
-                  members.length > 0
-                    ? t("sessions.emptyGroupFirst")
-                    : sessionGroupDeleteConfirmId === group.id
-                      ? t("sessions.confirmDeleteGroup")
-                      : t("sessions.deleteGroup", { name: group.name })
-                }
+                // Only an old team without members is deletable (the Host refuses
+                // any other); the button says so instead of a move-out hint.
+                title={members.length > 0
+                  ? t("sessions.deleteOnlyEmpty")
+                  : sessionGroupDeleteConfirmId === group.id
+                    ? t("sessions.confirmDeleteGroup")
+                    : t("sessions.deleteGroup", { name: group.name })}
                 aria-label={t("sessions.deleteGroup", { name: group.name })}
                 onClick={() => {
                   if (sessionGroupDeleteConfirmId === group.id) {
@@ -5469,6 +5456,19 @@ function TimemApp() {
         <div className="session-group-list" id={listId} hidden={collapsed}>
           <TeamBranches rows={shown.length + (!collapsed && canFold ? 1 : 0)} />
           {renderSessionRows(shown)}
+          {!collapsed && archivedMembers.length > 0 && <details className="session-team-archived" data-testid="session-team-archived"
+            open={archivedOpen} onToggle={(event) => {
+              // React 事件池已释放后 currentTarget 为 null：必须在 updater 外同步读取。
+              const open = event.currentTarget.open;
+              setExpandedArchivedTeamIds((current) => {
+                const next = new Set(current);
+                if (open) next.add(group.id); else next.delete(group.id);
+                return next;
+              });
+            }}>
+            <summary>{t("teamEdit.archivedMembers", { count: archivedMembers.length })}</summary>
+            {renderSessionRows(archivedMembers)}
+          </details>}
           {!collapsed && canFold && (
             <button
               type="button"
@@ -5503,9 +5503,9 @@ function TimemApp() {
     const overId = event.over ? String(event.over.id) : "";
     if (!overId || activeId === overId || runtimeLocked || sessionDeleteMode)
       return;
-    // Only Session rows are sortable/droppable in the recent view; a Session
-    // dropped onto a row of another team moves there (below), and the hover
-    // team menu covers every other move.
+    // Only Session rows are sortable in the recent view. Joining, leaving and
+    // changing teams are roster edits (the team dialog), never a drag: a drop
+    // onto a row of another team sends nothing.
     if (!activeId.startsWith("session:") || !overId.startsWith("session:"))
       return;
     const activeSessionId = activeId.slice("session:".length);
@@ -5518,15 +5518,8 @@ function TimemApp() {
     );
     if (!activeSession || !overSession) return;
     const activeGroupId = activeSession.group_id ?? null;
-    // Dropping onto a Session of another team moves the dragged Session
-    // there (appended at the end by the Host); the Host's event places it.
-    if (activeGroupId !== (overSession.group_id ?? null)) {
-      moveSessionToTeam(
-        activeSessionId,
-        overSession.group_id ?? null,
-      );
-      return;
-    }
+    // A drop onto a row of another team is not a move.
+    if (activeGroupId !== (overSession.group_id ?? null)) return;
     // Inside one team the recent view orders members by their own activity,
     // so a manual reorder would have no visible effect: the drag is a no-op
     // instead of sending a command the user cannot see applied. The Host's
@@ -5581,14 +5574,9 @@ function TimemApp() {
   const saveSessionGroup = (editor = sessionGroupEditor) => {
     const name = editor?.name.trim();
     if (!editor || !name || runtimeLocked) return;
-    const command: ClientCommand = editor.id
-      ? { type: "session_group_update", group_id: editor.id, name }
-      : { type: "session_group_create", name };
-    // The Host answers with the full team list; a newly created team then
-    // gets the first-Agent notice, but only for the command it confirms.
-    const commandId = editor.id ? undefined : clientId("team");
-    if (sendCommand(command, commandId)) {
-      if (commandId) pendingFirstAgentTeamRef.current = { commandId, name };
+    // A rename only: the Host answers with the full team list, which closes
+    // the editor. Teams are created by the creation dialog, never here.
+    if (sendCommand({ type: "session_group_update", group_id: editor.id, name })) {
       setSessionGroupEditor(null);
     }
   };
@@ -5809,7 +5797,7 @@ function TimemApp() {
                   },
                   {
                     label: t("sessions.newGroup"),
-                    onSelect: () => setSessionGroupEditor({ name: "" }),
+                    onSelect: () => setTeamCreateOpen(true),
                   },
                 ]}
               >
@@ -5868,37 +5856,6 @@ function TimemApp() {
               </button>
             </div>
           </div>
-          {sessionGroupEditor && !sessionGroupEditor.id && (
-            <form
-              className="session-group-editor"
-              onSubmit={(event) => {
-                event.preventDefault();
-                saveSessionGroup();
-              }}
-            >
-              <input
-                autoFocus
-                value={sessionGroupEditor.name}
-                placeholder={t("sessions.newGroupNamePlaceholder")}
-                aria-label={t("sessions.newGroupNameAria")}
-                onChange={(event) =>
-                  setSessionGroupEditor({ name: event.target.value })
-                }
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    setSessionGroupEditor(null);
-                  }
-                }}
-              />
-              <button type="submit" disabled={!sessionGroupEditor.name.trim()}>
-                <Check size={13} />
-              </button>
-              <button type="button" onClick={() => setSessionGroupEditor(null)}>
-                <X size={13} />
-              </button>
-            </form>
-          )}
           {renameFailure && (() => {
             // Every exit (button, X, Escape) puts the same Agent back into its
             // editor with the refused draft and the focus, so the user retries
@@ -6053,7 +6010,7 @@ function TimemApp() {
                     : undefined
                 }
                 onReset={
-                  activeSession
+                  activeSession && !sessionWorkLocked
                     ? () =>
                         sendCommand({
                           type: "session_usage_reset",
@@ -6343,8 +6300,7 @@ function TimemApp() {
                   team={(() => {
                     const id = activeSession.group_id;
                     const group = id ? sessionGroups.find((candidate) => candidate.id === id) : undefined;
-                    return group ? { id: group.id, name: group.name, has_system_prompt: group.has_system_prompt,
-                      lead_session_id: group.lead_session_id, needs_lead: group.needs_lead, lead_unled_legacy: group.lead_unled_legacy } : undefined;
+                    return group ? { id: group.id, name: group.name, has_system_prompt: group.has_system_prompt } : undefined;
                   })()}
                   sessions={sessions}
                   disabled={!connected || !snapshotReady || runtimeLocked}
@@ -6676,6 +6632,7 @@ function TimemApp() {
           <TimemThread
             activeSession={activeSession}
             sessions={sessions}
+            composerFocusRequest={composerFocusRequest}
             turnJumpRequest={turnJumpRequest}
             turnJumpLocateRevision={turnJumpLocateRevision}
             turnJumpLocatedMissing={
@@ -6961,6 +6918,7 @@ function TimemApp() {
             onClose={closeTimersPanel}
             session={activeSession}
             sendCommand={sendCommandRef}
+            readOnly={sessionWorkLocked}
           />
         )}
         {showMailbox && (
@@ -7095,36 +7053,46 @@ function TimemApp() {
             }}
           />
         )}
-        {/* The first-Agent notice waits its turn: never on top of another
-            modal (the create dialog it opens itself, a refused rename, the
-            mandatory lead choice), and never while the workspace is locked
-            or the Host cannot take the creation. */}
-        {firstAgentTeam && !newSessionTarget && !renameFailure && !runtimeLocked
-          && !sessionDeleteMode && !sessionGroups.some((group) => group.needs_lead
-            && (!group.lead_unled_legacy || group.id === activeSession?.group_id)) && (
-          <SessionNoticeDialog
-            title={t("sessions.createFirstAgentTitle", { name: firstAgentTeam.name })}
-            detail={t("sessions.createFirstAgentDetail")}
-            confirmLabel={t("sessions.newAgent")}
-            dismissLabel={t("common.later")}
-            onDismiss={() => setFirstAgentTeam(null)}
-            onConfirm={() => {
-              const team = firstAgentTeam;
-              setFirstAgentTeam(null);
-              // This notice is closing: when the create dialog closes, focus
-              // returns to the visible "new Agent" button instead.
-              openNewSessionDialog(null, team.id);
+        {teamCreateOpen && (
+          <TeamCreateDialog
+            transport={{ disabled: runtimeLocked || !connected, send: sendCommand, forget: (id) => sentCommandsRef.current.delete(id),
+              reply: systemPromptReply as React.MutableRefObject<Map<string, (reply: never) => boolean>> }}
+            onCreated={(groupId, adminSessionId) => {
+              // The Host named the admin: enter it, with the team open, and the
+              // composer focused. The roster is the Host's; nothing is added here.
+              setTeamCreateOpen(false);
+              setExpandedTeamIds((current) => current.has(groupId) ? current : new Set(current).add(groupId));
+              setActiveSessionId(adminSessionId);
+              closeMobileSidebar();
+              setComposerFocusRequest((current) => current + 1);
             }}
-          />
+            onClose={() => setTeamCreateOpen(false)} />
         )}
+        {teamMembersEditingId && (() => {
+          const group = sessionGroups.find((candidate) => candidate.id === teamMembersEditingId);
+          if (!group) return null;
+          return <TeamMembersDialog key={group.id} group={group} sessions={sessions}
+            transport={{ disabled: runtimeLocked || !connected, send: sendCommand, forget: (id) => sentCommandsRef.current.delete(id),
+              reply: systemPromptReply as React.MutableRefObject<Map<string, (reply: never) => boolean>> }}
+            onOpenSession={(sessionId) => { setTeamMembersEditingId(null); setActiveSessionId(sessionId); closeMobileSidebar(); }}
+            onEdited={(result) => {
+              // Applied, but the admin was not woken: a notice names it. The
+              // command is not repeated; the roster is the Host's.
+              if (result.notified === false) setTeamNotifyFailure({ groupId: result.group_id, name: group.name });
+            }}
+            onClose={() => setTeamMembersEditingId(null)} />;
+        })()}
+        {teamNotifyFailure && <SessionNoticeDialog
+          title={t("teamEdit.notifyFailedTitle", { name: teamNotifyFailure.name })}
+          detail={t("teamEdit.notifyFailedDetail")}
+          confirmLabel={t("common.gotIt")}
+          onConfirm={() => setTeamNotifyFailure(null)} />}
         {newSessionTarget && (
           <NewSessionDialog
             sessions={sessions}
             activeSessionId={activeSession?.session_id ?? null}
             workspaces={server?.workspace_dirs ?? []}
             endpoints={server?.supports_session_create_endpoint ? server.model_endpoints : undefined}
-            groupId={newSessionTarget.groupId}
-            groups={sessionGroups}
             creating={creatingSession}
             memSwitching={runtimeLocked}
             onClose={dismissNewSessionDialog}
@@ -7165,25 +7133,34 @@ function TimemApp() {
             request={recoveryRequest} onClose={() => setRecoveryRequest(null)} />
         )}
         {runtimeReady && !server?.restoring && (() => {
-          // The Host says which team needs a lead. A gap that is not
-          // pre-existing is asked at once, whatever the user is looking at;
-          // several such teams are resolved in the Host's order, one dialog
-          // at a time. A pre-existing unled team is asked when the user
-          // enters it (its Agent is the active one). The choice is mandatory
-          // in both cases: the dialog has no "later" and no Escape.
-          const entered = activeSession?.group_id ?? null;
-          const team = sessionGroups.find((group) => group.needs_lead
-            && (!group.lead_unled_legacy || group.id === entered));
+          // A team stored before roles is confirmed by the user, team by
+          // team, in the Host's order: those with members first (the roles
+          // are chosen there), then the empty ones (create the admin or
+          // delete). The Host keeps such a team frozen until then; the
+          // dialog has no "later" and no Escape, and goes away only when
+          // the Host's projection no longer reports the team as required.
+          const pending = sessionGroups
+            .filter((group) => group.migration_required === true)
+            .sort((x, y) => {
+              const xe = (x.members ?? []).some((member) => !member.archived) ? 0 : 1;
+              const ye = (y.members ?? []).some((member) => !member.archived) ? 0 : 1;
+              return xe - ye;
+            });
+          const team = pending[0];
           if (!team) return null;
-          const members = teamMembers(sessions, team.id);
-          const requester = members.some(({ session_id }) => session_id === activeSession?.session_id)
-            ? activeSession!.session_id
-            : members[0]?.session_id;
-          if (!requester) return null;
-          return <TeamLeadRequiredDialog key={`${team.id}:${requester}`} group={team} requester={requester} members={members}
+          return <TeamRolesConfirmDialog key={team.id} group={team}
             transport={{ disabled: runtimeLocked, send: sendCommand, forget: (id) => sentCommandsRef.current.delete(id),
-              reply: systemPromptReply as React.MutableRefObject<Map<string, (reply: never) => boolean>> }} />;
+              reply: systemPromptReply as React.MutableRefObject<Map<string, (reply: never) => boolean>> }}
+            onConfirmed={(result) => {
+              const notStarted = result.members_not_started ?? 0;
+              if (notStarted > 0) setTeamMembersNotStarted({ name: team.name, count: notStarted });
+            }} />;
         })()}
+        {teamMembersNotStarted && <SessionNoticeDialog
+          title={t("teamRoles.notStartedTitle", { name: teamMembersNotStarted.name })}
+          detail={t("teamRoles.notStartedDetail", { count: teamMembersNotStarted.count })}
+          confirmLabel={t("common.gotIt")}
+          onConfirm={() => setTeamMembersNotStarted(null)} />}
         {deleteEndpointCandidates.length > 0 && (
           <ModelEndpointDeleteDialog
             endpoints={deleteEndpointCandidates}
@@ -9577,6 +9554,7 @@ function TimerPanel({
   onClose,
   session,
   sendCommand,
+  readOnly,
 }: {
   panelRef: MutableRefObject<HTMLElement | null>;
   anchorRight: number | null;
@@ -9585,6 +9563,8 @@ function TimerPanel({
   sendCommand: MutableRefObject<
     (command: ClientCommand, requestedCommandId?: string) => boolean
   >;
+  // Archived or migration-frozen sessions keep their timers readable but not writable.
+  readOnly: boolean;
 }) {
   useT();
   const timers = session?.timers ?? [];
@@ -9662,7 +9642,7 @@ function TimerPanel({
     editTriggerValid &&
     editIntervalValid;
   const submitEdit = () => {
-    if (!canEditSave || !session || !editForm || !editingTimerId) return;
+    if (readOnly || !canEditSave || !session || !editForm || !editingTimerId) return;
     // Full-form edit: schedule members are always sent so a switched trigger
     // clears the other side, and once-mode clears the repeat interval.
     const command: ClientCommand = {
@@ -9713,7 +9693,7 @@ function TimerPanel({
   };
   const submitCreate = (event: React.FormEvent) => {
     event.preventDefault();
-    if (!canCreate || !session) return;
+    if (readOnly || !canCreate || !session) return;
     const command: ClientCommand = {
       type: "timer_create",
       session_id: session.session_id,
@@ -10068,10 +10048,11 @@ function TimerPanel({
                 <button
                   type="button"
                   className={`timer-toggle${timer.enabled ? "" : " off"}`}
+                  disabled={readOnly}
                   title={timer.enabled ? t("timer.toggleOn") : t("timer.toggleOff")}
                   aria-label={timer.enabled ? t("timer.toggleOn") : t("timer.toggleOff")}
                   onClick={() => {
-                    if (!session) return;
+                    if (readOnly || !session) return;
                     sendCommand.current({
                       type: "timer_toggle",
                       session_id: session.session_id,
@@ -10086,9 +10067,11 @@ function TimerPanel({
                   <button
                     type="button"
                     className="timer-edit"
+                    disabled={readOnly}
                     title={t("timer.editTimer")}
                     aria-label={t("timer.editTimer")}
                     onClick={() => {
+                      if (readOnly) return;
                       setEditingTimerId(timer.timer_id);
                       setEditForm(timerToEditForm(timer));
                     }}
@@ -10099,10 +10082,11 @@ function TimerPanel({
                 <button
                   type="button"
                   className="timer-delete"
+                  disabled={readOnly}
                   title={t("timer.deleteTimer")}
                   aria-label={t("timer.deleteTimer")}
                   onClick={() => {
-                    if (!session) return;
+                    if (readOnly || !session) return;
                     // Deleting is irreversible and drops the schedule; other
                     // timer actions stay immediate per panel conventions.
                     if (
@@ -10130,9 +10114,10 @@ function TimerPanel({
           type="button"
           ref={createToggleRef}
           className="timer-create-toggle"
+          disabled={readOnly}
           aria-expanded={createOpen}
           aria-controls="timer-create-form"
-          title={t("timer.createToggle")}
+          title={readOnly ? t("timer.readOnlyHint") : t("timer.createToggle")}
           onClick={() => setCreateOpen((open) => !open)}
         >
           <Plus size={13} />
@@ -11308,6 +11293,9 @@ const USER_MESSAGE_HISTORY_CLOSE_DELAY_MS = 240;
 const USER_MESSAGE_HISTORY_PANEL_ID = "user-message-history-panel";
 
 function TimemThread({
+  /** Incremented when the client asks for the composer to take the keyboard
+   * (a team's admin was just entered); 0 = never. */
+  composerFocusRequest,
   activeSession,
   sessions,
   turnJumpRequest,
@@ -11356,6 +11344,7 @@ function TimemThread({
 }: {
   activeSession: Session | undefined;
   sessions: Session[];
+  composerFocusRequest: number;
   turnJumpRequest: TurnJumpRequest | null;
   turnJumpLocateRevision: number;
   turnJumpLocatedMissing: boolean;
@@ -11440,6 +11429,17 @@ function TimemThread({
     consumeStreamScrollGap(viewport);
   }, [streamContentVersion]);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  // The request lands after the creating dialog unmounted (a closing native
+  // dialog hands the focus back to its opener); the next frame is after that.
+  // The field stays disabled only while the Host says the member takes no input.
+  useEffect(() => {
+    if (composerFocusRequest === 0) return;
+    const frame = window.requestAnimationFrame(() => {
+      const textarea = composerTextareaRef.current;
+      if (textarea && !textarea.disabled) textarea.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [composerFocusRequest]);
   const attachComposerTextarea = useCallback(
     (textarea: HTMLTextAreaElement | null) => {
       composerTextareaRef.current = textarea;
@@ -13476,6 +13476,7 @@ function TimemThread({
                       role="switch"
                       className="queued-auto-send-switch"
                       aria-checked={!queuedMessagesPaused}
+                      disabled={sessionInteractionLocked}
                       aria-label={
                         queuedMessagesPaused
                           ? t("composer.enableAutoSend")
@@ -13487,7 +13488,7 @@ function TimemThread({
                           : t("composer.pauseAutoSend")
                       }
                       onClick={() => {
-                        if (!activeSessionId) return;
+                        if (!activeSessionId || sessionInteractionLocked) return;
                         onMessageQueueCommand({
                           type: "message_queue_auto_send_set",
                           session_id: activeSessionId,
@@ -23569,8 +23570,9 @@ function renderUserEntryMessage(entry: WebTurnUserEntry) {
     );
   }
   if (systemKind === "mailbox") return <MailboxEntryMessage entry={entry} />;
-  if (systemKind === "resource_observation" || systemKind === "choice_timeout") {
-    // Host-authored notice (e.g. the user did not answer in time): plain text, no user styling.
+  if (systemKind === "resource_observation" || systemKind === "choice_timeout" || systemKind === "team_notice") {
+    // Host-authored notice (e.g. the user did not answer in time, or a roster
+    // change reported to the admin): plain text, no user styling.
     return entry.text && <CollapsibleSystemEntryText text={entry.text} />;
   }
   return (
@@ -23622,8 +23624,6 @@ const NewSessionDialog = memo(function NewSessionDialog({
   activeSessionId,
   workspaces,
   endpoints,
-  groupId: initialGroupId,
-  groups,
   creating,
   memSwitching,
   onClose,
@@ -23633,8 +23633,8 @@ const NewSessionDialog = memo(function NewSessionDialog({
   activeSessionId: string | null;
   workspaces: string[];
   endpoints?: ModelEndpoint[];
-  groupId: string | null;
-  groups: SessionGroup[];
+  // Agents are created outside every team; team members are added by the
+  // team's roster dialog, so the dialog offers no team choice.
   creating: boolean;
   memSwitching: boolean;
   onClose: () => void;
@@ -23654,21 +23654,16 @@ const NewSessionDialog = memo(function NewSessionDialog({
   const [displayName, setDisplayName] = useState("");
   const [workspaceDir, setWorkspaceDir] = useState(suggestions[0]?.path ?? "");
   const [endpointId, setEndpointId] = useState("");
-  const [groupId, setGroupId] = useState(initialGroupId);
-  const selectedGroup = groups.find(group => group.id === groupId);
-  const groupMissing = groupId !== null && !selectedGroup;
-  const showGroupChoice = groups.length > 0 || groupMissing;
   // A removed choice must not turn into a silent fallback to Host defaults.
   const endpointMissing = !!endpointId && !endpoints?.some(endpoint => endpoint.id === endpointId);
   const createDecision = sessionCreateDecision(
     displayName,
     workspaceDir,
     endpointId,
-    groupId,
     creating,
     memSwitching,
   );
-  const canCreateSession = !groupMissing && !endpointMissing && createDecision.kind === "send";
+  const canCreateSession = !endpointMissing && createDecision.kind === "send";
   const closeIfIdle = () => {
     if (!creating) onClose();
   };
@@ -23677,7 +23672,7 @@ const NewSessionDialog = memo(function NewSessionDialog({
   };
   const descriptionId = "new-session-dialog-description";
   const statusId = "new-session-dialog-status";
-  const describedBy = [!showGroupChoice && descriptionId, creating && statusId]
+  const describedBy = [descriptionId, creating && statusId]
     .filter(Boolean).join(" ") || undefined;
   return (
     <div
@@ -23717,26 +23712,9 @@ const NewSessionDialog = memo(function NewSessionDialog({
             <X size={16} />
           </button>
         </div>
-        {showGroupChoice ? (
-          <label className="session-group-choice">
-            <span>{t("newSession.groupLabel")}</span>
-            <select
-              value={groupId ?? ""}
-              disabled={creating}
-              aria-invalid={groupMissing || undefined}
-              title={groupMissing ? t("newSession.groupMissing") : selectedGroup?.name ?? t("sessions.unsorted")}
-              onChange={(event) => setGroupId(event.target.value || null)}
-            >
-              <option value="">{t("sessions.unsorted")}</option>
-              {groupMissing && <option value={groupId} disabled>{t("newSession.groupMissing")}</option>}
-              {groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
-            </select>
-          </label>
-        ) : (
-          <p id={descriptionId}>
-            {t("newSession.group")}<strong>{t("sessions.unsorted")}</strong>
-          </p>
-        )}
+        <p id={descriptionId}>
+          {t("newSession.standaloneAgent")}
+        </p>
         {creating && (
           <p
             id={statusId}
@@ -23876,8 +23854,6 @@ const NewSessionDialog = memo(function NewSessionDialog({
   before.activeSessionId === after.activeSessionId &&
   before.workspaces === after.workspaces &&
   before.endpoints === after.endpoints &&
-  before.groupId === after.groupId &&
-  before.groups === after.groups &&
   before.creating === after.creating &&
   before.memSwitching === after.memSwitching &&
   before.onClose === after.onClose &&

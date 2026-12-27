@@ -32,11 +32,18 @@ describe("session create failure mapping", () => {
     );
   });
 
-  it("asks for a new choice if a group or endpoint disappears during submission", () => {
+  it("asks for a new choice if the endpoint disappears during submission", () => {
     for (const locale of ["en", "zh"] as const) {
       setLocale(locale);
+      // A team is never chosen here (members are added by the roster dialog):
+      // a missing-team code has no special copy and surfaces as a generic
+      // rejected request with its code, never swallowed.
       expect(sessionCreateFailure("session_group_not_found").detail).toBe(
-        (locale === "en" ? en : zh).newSession.groupMissing,
+        (locale === "en" ? en : zh).sessions.createErrorGeneric.replace("{error}", "session_group_not_found"),
+      );
+      // The Host refuses a team on creation: the copy says where members are added.
+      expect(sessionCreateFailure("session_group_join_disabled").detail).toBe(
+        (locale === "en" ? en : zh).newSession.standaloneAgent,
       );
       expect(sessionCreateFailure("model_endpoint_not_found").detail).toBe(
         (locale === "en" ? en : zh).newSession.endpointMissing,

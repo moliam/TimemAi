@@ -111,7 +111,11 @@ export function timelineBlocks(rows: Position[], groups: SessionGroup[]): Timeli
     if (emitted.has(group.id)) continue;
     emitted.add(group.id);
     const members = pending.get(group.id) ?? [];
-    const leadIndex = group.lead_session_id ? members.findIndex((member) => member.session_id === group.lead_session_id) : -1;
+    // The Host's admin heads the block; a pre-roles team (no roles yet) still
+    // heads the lead the Host named, so a confirmed team keeps its order.
+    const headIndex = members.findIndex((member) => member.team_role === "admin");
+    const leadIndex = headIndex >= 0 ? headIndex
+      : group.lead_session_id ? members.findIndex((member) => member.session_id === group.lead_session_id) : -1;
     const ordered = leadIndex > 0
       ? [members[leadIndex], ...members.slice(0, leadIndex), ...members.slice(leadIndex + 1)]
       : members;

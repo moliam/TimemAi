@@ -625,7 +625,9 @@ try {
       assert.equal(ui.title, zh ? "新建 Agent" : "New Agent");
       assert.equal(ui.eyebrow, zh ? "Agent" : "NEW AGENT");
       assert.deepEqual(ui.draft, ["draft", otherDir, "endpoint-1", "Benchmark endpoint"]);
-      assert.ok(ui.group.includes(zh ? "未加入团队" : "No team"), ui.group);
+      // v2: a new Agent stands outside every team; the dialog says so instead
+      // of offering a team picker.
+      assert.ok(zh ? ui.group.includes("不属于任何团队") : /stands outside every team/.test(ui.group), ui.group);
       assert.equal(ui.open, zh ? "新建 Agent" : "New Agent");
       for (const label of ui.labels) {
         assert.ok(label?.trim() && /\p{Script=Han}/u.test(label) === zh, `${locale}: ${label}`);
@@ -666,12 +668,6 @@ try {
     const check = (expr, message) => waitFor(() => evaluate(expr), message, 4000);
     const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
     const names = `Array.from(document.querySelectorAll('.session-row .session-name'), n => n.textContent).join(',')`;
-    const group = ".session-group-choice select";
-    const selectGroup = id => evaluate(`(() => {
-      const field = document.querySelector('${group}');
-      field.value = '${id}';
-      field.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
     const start = await evaluate(`new Date(2026, 5, 4, 12).getTime()`);
     await evaluate(`document.querySelector('.app-shell').style.setProperty('--left-sidebar-width', '180px')`);
     const row = (id, at, group_id) => ({
@@ -703,13 +699,13 @@ try {
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(teamToggle)}).getAttribute('aria-expanded')`), "false");
     await click(teamToggle);
     await check(`${names} === 'Recent,Older,Peer'`, "reopening preserves team order");
-    await click(".session-group-new");
-    await check(`document.querySelector('${group}').value === 'team'`, "team action did not preselect its own ID");
-    assert.deepEqual(await evaluate(`Array.from(document.querySelector('${group}').options, o => o.text)`),
-      ["未加入团队", "Unsorted", "Archive"], "only the built-in no-team option is translated");
-    await selectGroup("");
-    await check(`document.querySelector('${group}').value === ''`, "no-team option did not stick");
-    await click(".session-modal .secondary");
+    // v2: a team member is added by role in the team's roster dialog; the team
+    // header offers no "new Agent in team" action and the New Agent dialog no
+    // team picker (membership is never requested at creation).
+    assert.equal(await evaluate(`document.querySelectorAll('.session-group-new, .session-group-choice').length`), 0,
+      "no in-team creation action and no team picker");
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.session-team-block[data-team-id="team"] .session-group-actions button'), b => b.getAttribute('aria-label'))`),
+      ["编辑 Unsorted 的成员", "重命名团队「Unsorted」", "删除团队「Unsorted」"], "team header: members, rename, delete only");
     assert.equal(await evaluate(`document.querySelectorAll('.session-management-actions button').length`), 3,
       "create (main + arrow) and delete");
     // The toolbar is its own row under the brand; the create split button leads
@@ -771,23 +767,17 @@ try {
     await check(`!!document.querySelector('.sidebar.mobile-open')`, "mobile sidebar did not open");
     assert.ok(await evaluate(fits), "mobile toolbar overflow");
     await click(".session-create-actions button");
-    await check(`document.querySelector('${group}').value === ''`, "toolbar creation must default to no team");
     assert.ok(await evaluate(`document.querySelector('.session-modal').scrollWidth <= document.querySelector('.session-modal').clientWidth`));
-    await selectGroup("archive");
+    // A team list change while the dialog is open never touches it (no picker).
     send({ type: "session_groups_updated", groups: [team, { ...archive, name: "Renamed" }] });
-    await check(`document.querySelector('${group}').selectedOptions[0].text === 'Renamed'`, "group name stale during creation");
-    send({ type: "session_groups_updated", groups: [team] });
-    await check(`!!document.querySelector('.session-modal .primary:disabled') && document.querySelector('${group}').ariaInvalid === 'true'`, "deleted group silently fell back");
+    await check(`!!document.querySelector('.session-modal .primary:enabled')`, "standalone creation stays submittable through team changes");
+    // Enter in the name field submits the valid standalone draft at once.
     await evaluate(`document.querySelector('.session-modal input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
-    await selectGroup("team");
-    await check(`!!document.querySelector('.session-modal .primary:enabled')`, "valid group did not unblock submission");
-    assert.ok(!createCommand);
-    await click(".session-modal .primary");
-    await waitFor(() => createCommand, "no grouped creation command");
-    assert.equal(createCommand.group_id, team.id);
+    await waitFor(() => createCommand, "Enter did not submit the standalone creation");
+    assert.ok(!("group_id" in createCommand) || createCommand.group_id == null, `creation must not request a team: ${JSON.stringify(createCommand)}`);
     assert.equal(reorderCommands, 0);
     assert.deepEqual(pageErrors, []);
-    console.log("PASS session views: restart-safe recent order with team blocks, immediate updates in stable 45-minute windows, compact toolbar and arrow menu, live team choice and removal");
+    console.log("PASS session views: restart-safe recent order with team blocks, immediate updates in stable 45-minute windows, compact toolbar and arrow menu, standalone creation without a team picker");
   }
 } finally {
   try { browser?.close(); } catch {}

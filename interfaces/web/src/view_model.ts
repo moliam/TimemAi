@@ -946,11 +946,13 @@ export function sessionRenameDecision(
   };
 }
 
+// An Agent is always created outside every team: team members are added by
+// the team's roster dialog and the Host names them, so the command carries
+// no team and the Host refuses one (`session_group_join_disabled`).
 export function sessionCreateDecision(
   displayNameDraft: string,
   workspaceDirDraft: string,
   endpointId: string,
-  groupId: string | null,
   creating: boolean,
   isMemSwitching = false,
 ): SessionCreateDecision {
@@ -967,7 +969,6 @@ export function sessionCreateDecision(
       type: "session_create",
       ...(displayName ? { display_name: displayName } : {}),
       workspace_dir: workspaceDir,
-      group_id: groupId,
       ...(endpointId ? { model_endpoint_id: endpointId } : {}),
     },
   };

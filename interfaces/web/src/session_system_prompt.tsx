@@ -3,13 +3,18 @@ import { createPortal } from "react-dom";
 import { FilePenLine, LoaderCircle, RotateCcw, Users, X } from "lucide-react";
 import { useT, type StringKey } from "./i18n";
 import { clientId, type ClientCommand, type Session, type SessionGroup, type WireEvent } from "./protocol";
-import { TeamLeadPanel, teamMembers, type LeadReply } from "./session_team_lead";
+import type { AckOnly } from "./session_team_request";
 
 const MAX_BYTES = 8192;
 export type PromptReply =
   | Extract<WireEvent, { type: "session_system_prompt_result" }>
   | Extract<WireEvent, { type: "session_group_system_prompt_result" }>
-  | LeadReply
+  | Extract<WireEvent, { type: "session_group_roles_confirmed" }>
+  | Extract<WireEvent, { type: "session_group_created" }>
+  | Extract<WireEvent, { type: "session_group_member_result" }>
+  // An ACK that only releases a team dialog's buttons (a deleted team's
+  // success is its absence from the Host's list).
+  | AckOnly
   | { request_id: string; error: string };
 
 type Props = {
@@ -131,8 +136,6 @@ function PromptDialog({ sessionId, sessionName, team, sessions, onClose, ...tran
         aria-labelledby={scopes.length > 1 ? `${baseId}-tab-${scopes.indexOf(scope)}` : undefined}
         hidden={!selected}>
         <PromptEditor scope={scope} team={team} selected={selected} transport={{ ...transport, sessionId }} />
-        {scope.kind === "team" && team && <TeamLeadPanel group={team} requester={sessionId} members={teamMembers(sessions, team.id)}
-          transport={{ disabled: transport.disabled, send: transport.send, forget: transport.forget, reply: transport.reply as Props["reply"] }} />}
       </div>;
     })}
   </dialog>, document.body);

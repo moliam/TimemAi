@@ -16,14 +16,17 @@ export function isVisibleUserEntry(entry: WebTurnUserEntry): boolean {
  * A text parser can format a known timer but cannot identify one. */
 export function systemEntryKind(
   entry: WebTurnUserEntry,
-): "timer" | "resource_observation" | "choice_timeout" | "external_request" | "mailbox" | null {
+): "timer" | "resource_observation" | "choice_timeout" | "external_request" | "team_notice" | "mailbox" | null {
   if (
     entry.kind === "timer" ||
     entry.kind === "resource_observation" ||
     // The Host records an unanswered Agent question (and an external request it
     // admitted) as a system-triggered entry; the text is the Host's, not the user's.
     entry.kind === "choice_timeout" ||
-    entry.kind === "external_request"
+    entry.kind === "external_request" ||
+    // A roster change the Host made (members added, archived) is reported to
+    // the admin by a Host-started Turn: the text names the change, not a user.
+    entry.kind === "team_notice"
   ) {
     return entry.kind;
   }

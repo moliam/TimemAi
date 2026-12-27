@@ -1523,41 +1523,41 @@ describe("web topic view model", () => {
 
   it("builds a session create command from cleaned form input", () => {
     expect(sessionCreateDecision(
-      "  Research  ", "  /work/project  ", "ep-research", "group-research", false,
+      "  Research  ", "  /work/project  ", "ep-research", false,
     )).toEqual({
       kind: "send",
       displayName: "Research",
       workspaceDir: "/work/project",
+      // Never into a team: members are added by the roster dialog.
       command: {
         type: "session_create",
         display_name: "Research",
         workspace_dir: "/work/project",
-        group_id: "group-research",
         model_endpoint_id: "ep-research",
       },
     });
   });
 
   it("leaves naming and runtime defaults to the Host when nothing is selected", () => {
-    expect(sessionCreateDecision("   ", "/work/project", "", null, false)).toEqual({
+    expect(sessionCreateDecision("   ", "/work/project", "", false)).toEqual({
       kind: "send",
       displayName: "",
       workspaceDir: "/work/project",
-      command: { type: "session_create", workspace_dir: "/work/project", group_id: null },
+      command: { type: "session_create", workspace_dir: "/work/project" },
     });
   });
 
   it("blocks session creation while creating, mem switching, or missing a workspace", () => {
-    expect(sessionCreateDecision("name", "   ", "", null, false)).toEqual({
+    expect(sessionCreateDecision("name", "   ", "", false)).toEqual({
       kind: "skip",
       reason: "empty_workspace",
     });
-    expect(sessionCreateDecision("name", "/work", "", null, true)).toEqual({
+    expect(sessionCreateDecision("name", "/work", "", true)).toEqual({
       kind: "skip",
       reason: "creating",
     });
     expect(
-      sessionCreateDecision("name", "/work", "", null, false, true),
+      sessionCreateDecision("name", "/work", "", false, true),
     ).toEqual({
       kind: "skip",
       reason: "mem_switching",

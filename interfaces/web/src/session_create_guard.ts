@@ -18,8 +18,10 @@ export function sessionCreateFailure(error: string | undefined): SessionCreateFa
   // Name uniqueness and the restore window are shared with rename.
   const shared = agentNameRejection(code);
   if (shared) return { title, detail: shared };
-  if (code === "session_group_not_found") {
-    return { title: t("sessions.createFailedTitle"), detail: t("newSession.groupMissing") };
+  // The Host refuses a team on creation (members are added by the roster
+  // dialog): say where to add members instead of surfacing the code.
+  if (code === "session_group_join_disabled") {
+    return { title, detail: t("newSession.standaloneAgent") };
   }
   if (code === "model_endpoint_not_found") {
     return { title: t("sessions.createFailedTitle"), detail: t("newSession.endpointMissing") };

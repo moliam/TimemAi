@@ -33,7 +33,11 @@ const DIRECT_EVENT_TYPES: ReadonlySet<WireEvent["type"]> = new Set([
   "session_api_key_revealed",
   "session_system_prompt_result",
   "session_group_system_prompt_result",
-  "session_group_lead_result",
+  // The team dialogs' typed results answer their command's request id; the
+  // roster itself arrives in the ordered stream (session_groups_updated).
+  "session_group_created",
+  "session_group_member_result",
+  "session_group_roles_confirmed",
   "session_resource_usage",
   "tool_repo_detail",
   "tool_repo_search_result",

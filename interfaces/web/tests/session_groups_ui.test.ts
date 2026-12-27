@@ -30,9 +30,10 @@ describe("recent view with team blocks", () => {
     expect(source).toContain('className="session-block session-block-single"');
     expect(source).toContain('className="session-team-more"');
     expect(source).toContain('t("sessions.teamMore", { count: hidden })');
-    // Team title shows a bare count, never a "members"/"人" wording.
+    // Team title shows a bare count of the active members only, never a
+    // "members"/"人" wording.
     expect(source).toMatch(
-      /<span className="session-group-count"[^>]*>\{members\.length\}<\/span>/,
+      /<span className="session-group-count"[^>]*>\{activeMembers\.length\}<\/span>/,
     );
     expect(zh.sessions.teamMemberCount).not.toMatch(/人/);
     expect(en.sessions.teamMemberCount).not.toMatch(/members?/i);
@@ -42,53 +43,26 @@ describe("recent view with team blocks", () => {
     expect(styles).toMatch(/\.session-team-more \{[^}]*white-space: nowrap; overflow: hidden; text-overflow: ellipsis;/);
   });
 
-  it("offers creation from every team heading and from the split button", () => {
-    expect(source).toContain('className="session-group-new"');
-    expect(source).toContain("openNewSessionDialog(event.currentTarget, group.id)");
-    // Never cache a localized fallback in the creation target. A real group
-    // may itself be named "Unsorted" and must keep that name in both locales.
-    expect(source).not.toContain("groupName: bucket?.name");
-    expect(en.sessions.unsorted).toBe("No team");
-    expect(zh.sessions.unsorted).toBe("未加入团队");
-    expect(source).toContain("groupId={newSessionTarget.groupId}");
-    expect(source).toContain("groups={sessionGroups}");
-    expect(source).not.toContain("<small>{members.length}</small>");
-    expect(styles).toContain(".session-group-new {");
+  it("creates teams only through the creation dialog, which enters the admin the Host names", () => {
+    // The split button's menu opens the one creation dialog (name + counts);
+    // no inline name form and no first-Agent guidance remain.
+    expect(source).toContain("onSelect: () => setTeamCreateOpen(true),");
+    expect(source).toContain("<TeamCreateDialog");
+    expect(source).not.toContain("sessionGroupEditor && !sessionGroupEditor.id");
+    expect(source).not.toContain("createFirstAgent");
+    expect(source).toContain("onCreated={(groupId, adminSessionId) => {");
     // Deleting a team is gated on the Host's membership: the button is
-    // disabled while any Session is still inside.
+    // disabled while any member is still inside.
     expect(source).toMatch(/disabled=\{runtimeLocked \|\| sessionDeleteMode \|\| members\.length > 0\}/);
-    expect(source).toMatch(/members\.length > 0\s*\? t\("sessions.emptyGroupFirst"\)/);
-    expect(en.sessions.emptyGroupFirst).toContain("Move every Agent out of this team before deleting it");
+    expect(source).toMatch(/members\.length > 0\s*\? t\("sessions\.deleteOnlyEmpty"\)/);
+    expect(en.sessions.deleteOnlyEmpty).toContain("Only a team without members can be deleted");
     // Split button: main = new Agent, menu = new Agent / new team.
     expect(source).toContain("function SplitButton(");
     expect(source).toMatch(/label=\{t\("sessions\.newAgent"\)\}/);
     expect(source).toContain('label: t("sessions.newGroup"),');
-    expect(source).toContain('onSelect: () => setSessionGroupEditor({ name: "" }),');
     expect(styles).toContain(".split-button-menu {");
     expect(styles).toContain(".split-button-arrow {");
   });
-
-  it("guides the first Agent into a team only after the Host confirms that creation", () => {
-    // The pending key is the creation's command id, not the team name: a
-    // refused creation, a disconnect or a team list that arrives for another
-    // reason can never be mistaken for the confirmation.
-    expect(source).toContain('if (commandId) pendingFirstAgentTeamRef.current = { commandId, name };');
-    expect(source).toMatch(
-      /completed\?\.type === "session_group_create"\s*&& pendingFirstAgentTeamRef\.current\?\.commandId === event\.command_id\) \{\s*pendingFirstAgentTeamRef\.current = null;/,
-    );
-    expect(source).toMatch(
-      /event\.type === "session_groups_updated"[\s\S]*pendingFirstAgentTeamRef\.current = null;[\s\S]*setFirstAgentTeam\(created\);/,
-    );
-    // A centered native dialog (not a sidebar card); it waits behind another
-    // modal and offers create + later.
-    expect(source).not.toContain('className="session-team-offer"');
-    expect(source).toMatch(/firstAgentTeam && !newSessionTarget && !renameFailure && !runtimeLocked/);
-    expect(source).toMatch(/<SessionNoticeDialog\s+title=\{t\("sessions\.createFirstAgentTitle"/);
-    expect(source).toMatch(/dismissLabel=\{t\("common\.later"\)\}\s+onDismiss=\{\(\) => setFirstAgentTeam\(null\)\}/);
-    expect(zh.sessions.createFirstAgentTitle).toContain("{name}");
-    expect(en.sessions.createFirstAgentTitle).toContain("{name}");
-  });
-
   it("shows a team dot only while at least one member Session has unread completed work", () => {
     expect(source).toMatch(/const hasUnreadCompletion = members\.some\(\(session\) =>/);
     expect(source).toContain("unreadCompletedSessionIds.has(session.session_id)");
@@ -198,7 +172,7 @@ describe("recent view with team blocks", () => {
     expect(styles).toContain(".session-name { line-height: 1.15; }");
   });
 
-  it("sorts only on drag end: cross-team drops are moves, teams and in-team order are never dragged", () => {
+  it("sorts only on drag end: a drop onto another team is not a move, teams and in-team order are never dragged", () => {
     expect(source).toContain(
       "activationConstraint: { delay: 200, tolerance: 5 }",
     );
@@ -206,7 +180,7 @@ describe("recent view with team blocks", () => {
     const navigationHandler = source.slice(
       source.indexOf("const handleSessionNavigationDragEnd"),
       source.indexOf(
-        "useEffect(() =>",
+        "useEffect(() => {",
         source.indexOf("const handleSessionNavigationDragEnd"),
       ),
     );
@@ -217,28 +191,25 @@ describe("recent view with team blocks", () => {
     // no longer emits it.
     expect(navigationHandler).not.toContain('"session_groups_reorder"');
     expect(source).not.toContain('overId.startsWith("group:")');
-    // Dropping onto a Session of another team is a move: one command, and
-    // only the Host's event places the Session. Inside one team the recent
-    // view orders members by activity, so a manual reorder would be invisible
-    // and the drag sends nothing (no `session_reorder` from the sidebar).
-    expect(navigationHandler).toContain(
-      "if (activeGroupId !== (overSession.group_id ?? null)) {",
-    );
-    expect(navigationHandler).toContain(
-      "moveSessionToTeam(\n        activeSessionId,\n        overSession.group_id ?? null,\n      );",
-    );
+    // Joining, leaving and changing teams are roster edits by the team
+    // dialog only (the Host names members and refuses moves): a drop onto a
+    // Session of another team sends nothing. Inside one team the recent view
+    // orders members by activity, so the drag sends nothing either.
+    expect(navigationHandler).toContain("if (activeGroupId !== (overSession.group_id ?? null)) return;");
+    expect(navigationHandler).not.toContain("session_group_move");
     expect(navigationHandler).not.toContain('"session_reorder"');
     expect(source).not.toContain('if (activeGroupId === "__ungrouped" || overGroupId === "__ungrouped")');
     expect(source).not.toContain("setSessionGroups(reorderedGroups)");
     // Host order events still apply (another client may reorder).
     expect(source).toContain('if (event.type === "session_order_updated") {');
-    expect(source).toContain('type: "session_group_move"');
+    // The team menu offers no move/leave page at all.
+    expect(source).not.toContain('type: "session_group_move"');
+    expect(source).not.toContain("sessions.moveToTeam");
     expect(source).toContain('className="session-action-button session-more-button"');
-    expect(source).toContain('className="session-team-menu"');
+    expect(source).toContain('className="session-team-menu');
     // The menu sits outside the 12px session button, so it must carry the
     // sidebar typography itself; `font: inherit` alone resolves to the 16px browser default.
     expect(styles).toMatch(/\.session-team-menu \{[^}]*font-size: 12px; line-height: 16px;/);
-    expect(source).toContain('aria-pressed={session.group_id === group.id}');
     // The sortable row wrapper is always transformed, so each row is its own
     // stacking context; the row whose team menu is open must be lifted above
     // its later sibling rows or the dropdown's clicks land on the next Session.
@@ -251,7 +222,6 @@ describe("recent view with team blocks", () => {
     );
     expect(styles).toContain(".session-row.dragging");
   });
-
   it("uses a compact destructive check inside the 24px Session row", () => {
     expect(styles).toMatch(
       /\.session-delete-select \{[^}]*width: 18px;[^}]*height: 18px;/,

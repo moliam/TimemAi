@@ -39,7 +39,7 @@ describe("Agent name rejection copy", () => {
       expect(failure.detail).toContain("恢复中");
     }
     // Each surface keeps its own domain code and never swallows diagnostics.
-    expect(sessionCreateFailure("session_group_not_found").detail).not.toContain("session_group_not_found");
+    expect(sessionCreateFailure("session_group_join_disabled").detail).not.toContain("session_group_join_disabled");
     expect(sessionRenameFailure("session_not_found").detail).not.toContain("session_not_found");
     expect(sessionCreateFailure("brand_new").detail).toContain("brand_new");
     expect(sessionRenameFailure("brand_new").detail).toContain("brand_new");

@@ -1378,6 +1378,10 @@ button:disabled { cursor: not-allowed; }
 .timer-toggle.off { color: #b89157; border-color: #4a3f28; background: #2c2417; }
 .timer-delete { border: 1px solid transparent; border-radius: 5px; padding: 3px; background: transparent; color: #9aabb8; display: grid; place-items: center; }
 .timer-delete:hover { color: #e58b85; background: #3a2222; }
+.timer-item-actions button:disabled, .timer-create-toggle:disabled { opacity: .45; cursor: not-allowed; }
+.timer-item-actions button:disabled:hover { background: transparent; color: #9aabb8; border-color: transparent; }
+.timer-toggle:disabled:hover { background: #1a2632; }
+.timer-create-toggle:disabled:hover { border-color: #365363; background: transparent; color: #91a5b1; }
 .timer-create-area { border-top: 1px solid #25303c; padding: 12px; display: grid; gap: 8px; }
 .timer-create-form { display: grid; gap: 8px; }
 .timer-edit-form { display: grid; gap: 8px; padding-top: 2px; }
@@ -1745,7 +1749,8 @@ button:disabled { cursor: not-allowed; }
 .queued-auto-send-switch[aria-checked="true"] { border-color: #2563eb; background: #3b82f6; }
 .queued-auto-send-thumb { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #dce5e8; box-shadow: 0 1px 2px #0006; transition: transform .16s ease; pointer-events: none; }
 .queued-auto-send-switch[aria-checked="true"] .queued-auto-send-thumb { transform: translateX(14px); background: #fff; }
-.queued-auto-send-switch:hover { border-color: #8ea3ad; }
+.queued-auto-send-switch:hover:not(:disabled) { border-color: #8ea3ad; }
+.queued-auto-send-switch:disabled { opacity: .45; cursor: not-allowed; }
 .queued-auto-send-switch:focus-visible { outline: 2px solid #72a9c2; outline-offset: 2px; }
 .queued-message-resume { min-height: 24px; border: 1px solid #655031; border-radius: 6px; padding: 0 8px; background: #3a3124; color: #f1c984; font-size: 10px; font-weight: 700; }
 .queued-message-resume:hover { border-color: #9b7540; background: #493b29; color: #ffe0a8; }
@@ -2875,9 +2880,9 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
 .session-group-name-editor { min-width: 0; flex: 1; display: flex; align-items: center; }
 .session-group-name-editor input { min-width: 0; width: 100%; height: 26px; border: 0; border-radius: 5px; padding: 3px 6px; outline: 0; background: #101513; color: #f0f5f3; box-shadow: inset 0 0 0 1px #548f80; font: inherit; font-size: 13px; font-weight: 720; }
 .session-group-name-editor input:focus { box-shadow: inset 0 0 0 1px #70b6a4, 0 0 0 2px #70b6a426; }
-.session-group-new { width: 24px; height: 24px; flex: none; display: grid; place-items: center; border: 0; border-radius: 6px; padding: 0; background: transparent; color: #7f918c; }
-.session-group-new:hover:not(:disabled) { background: #26312e; color: #d8e4e0; }
-.session-group-new:focus-visible { outline: 2px solid #60877b; outline-offset: 1px; }
+.session-group-members { width: 24px; height: 24px; flex: none; display: grid; place-items: center; border: 0; border-radius: 6px; padding: 0; background: transparent; color: #7f918c; }
+.session-group-members:hover:not(:disabled) { background: #26312e; color: #d8e4e0; }
+.session-group-members:focus-visible { outline: 2px solid #60877b; outline-offset: 1px; }
 /* Keep actions in the tab order. When revealed they take real space beside
    the title, rather than floating over its count or unread dot. */
 .session-group-actions {
@@ -2974,7 +2979,7 @@ button.session-group-toggle:focus-visible { outline: 2px solid var(--management-
 :root[data-theme="light"] .session-group-editor button:hover:not(:disabled) { background: #ededed; color: #111; }
 :root[data-theme="light"] .session-group-unread-dot { background: #2784df; box-shadow: 0 0 0 2px #2784df16, 0 0 8px #2784df38; }
 :root[data-theme="light"] .session-group-name-editor input { background: #fff; color: #24302c; box-shadow: inset 0 0 0 1px #6da898; }
-:root[data-theme="light"] .session-group-new:hover:not(:disabled),
+:root[data-theme="light"] .session-group-members:hover:not(:disabled),
 :root[data-theme="light"] .session-group-actions > button:hover:not(:disabled) { background: #e7e7e7; color: #333; }
 :root[data-theme="light"] .session-group-actions > button.confirming { background: #f8d8d5; color: #9d2520; }
 :root[data-theme="light"] .session-endpoint-reveal { border-color: #cbd6d2; background: #eef3f1; color: #586a63; }
@@ -4719,7 +4724,19 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   0%, 100% { color: var(--external-ink); }
   50% { color: var(--external-breath); }
 }
-.session[data-team-lead] .session-name { font-weight: 700; }
+.session[data-archived] .session-name { color: var(--management-muted, #7f918c); }
+.session-team-role, .session-archived-mark { flex: none; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 650; letter-spacing: .02em; line-height: 16px; }
+.session-team-role { background: var(--management-accent-surface, #1d2a26); color: var(--management-accent, #70b6a4); }
+.session-archived-mark { background: #26312e; color: #9aa8a4; }
+.session-group-archived-count { flex: none; margin-left: 2px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--management-border, #2a3532); color: var(--management-muted, #7f918c); font-size: 10px; font-weight: 600; letter-spacing: .02em; line-height: 15px; }
+/* Archived members: history, folded under the active roster and visually apart. */
+.session-team-archived { margin: 2px 0 2px 14px; padding-left: 8px; border-left: 1px dashed #2f3b37; }
+.session-team-archived > summary { list-style: none; display: inline-flex; align-items: center; gap: 4px; padding: 2px 0; font-size: 11px; color: var(--management-muted, #7f918c); cursor: pointer; user-select: none; }
+.session-team-archived > summary::-webkit-details-marker { display: none; }
+.session-team-archived > summary::before { content: ""; width: 0; height: 0; border-left: 4px solid currentColor; border-top: 3px solid transparent; border-bottom: 3px solid transparent; transition: transform .12s; }
+.session-team-archived[open] > summary::before { transform: rotate(90deg); }
+.session-team-archived .session-row .session-name { color: var(--management-muted, #7f918c); }
+:root[data-theme="light"] .session-team-archived { border-left-color: #d5ddda; }
 .session-team-block .session-row.delete-selecting .session { padding-right: 28px; }
 .session-team-block .session-rename-input { height: 24px; margin: 0 3px; width: calc(100% - 6px); }
 .session-team-more {
@@ -8287,38 +8304,70 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
   .session-system-prompt-form textarea { font-size: 16px; }
 }
 
-/* Team lead: the explicit choice inside the team tab, and the mandatory
-   choice for a team that must have a lead now. Shared option styling. */
-.team-lead { display: grid; gap: 8px; margin: 14px 20px 19px; padding: 14px; border: 1px solid var(--management-border); border-radius: 10px; background: var(--management-panel-soft); }
-.team-lead-heading { display: flex; align-items: center; gap: 8px; color: var(--management-text); font-size: 13px; font-weight: 650; }
-.team-lead-heading svg { color: var(--management-accent); }
-.team-lead-current { margin-left: auto; font-weight: 500; color: var(--management-muted); font-size: 12px; }
-.team-lead-hint { margin: 0; color: var(--management-muted); font-size: 12px; line-height: 1.5; }
-.team-lead-options { display: grid; gap: 4px; max-height: 36dvh; overflow-y: auto; }
-.team-lead-option { display: flex; align-items: center; gap: 9px; padding: 7px 10px; border: 1px solid var(--management-border); border-radius: 8px; background: var(--management-card); color: var(--management-text); font-size: 13px; cursor: pointer; }
-.team-lead-option:hover { border-color: var(--management-accent); }
-.team-lead-option.selected { border-color: var(--management-accent); box-shadow: 0 0 0 2px var(--management-accent-surface); }
-.team-lead-option.is-lead { background: var(--management-accent-surface); }
-.team-lead-option input { margin: 0; accent-color: var(--management-accent); }
-.team-lead-option > span[dir="auto"] { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.team-lead-badge, .team-lead-you { flex: none; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 650; letter-spacing: .02em; }
-.team-lead-badge { background: var(--management-accent); color: #fff; }
-.team-lead-you { border: 1px solid var(--management-border); color: var(--management-muted); }
-.team-lead-error { margin: 0; color: var(--danger, #d77b75); font-size: 12px; }
-.team-lead-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
-.team-lead-required { width: min(440px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--management-border); border-radius: 12px; background: var(--management-card); color: var(--management-text); }
-.team-lead-required::backdrop { background: #10191588; }
-.session-notice { width: min(400px, calc(100vw - 32px)); max-height: calc(100vh - 32px); box-sizing: border-box; padding: 18px 20px 16px; border: 1px solid var(--management-border); border-radius: 12px; background: var(--management-card); color: var(--management-text); box-shadow: 0 30px 88px #000c, 0 10px 30px #0007; overflow-wrap: anywhere; }
-.session-notice::backdrop { background: #10191588; }
-.session-notice .modal-titlebar h2 { margin: 0; font-size: 16px; font-weight: 680; line-height: 1.35; }
-.session-notice .modal-titlebar .icon-button { flex: none; width: 28px; height: 28px; margin: -6px -6px 0 0; }
-.session-notice-detail { margin: 10px 0 0; font-size: 13px; line-height: 1.55; color: var(--management-muted); }
-.session-notice .decision-actions { margin-top: 16px; gap: 8px; }
-.session-notice .decision-actions button { min-width: 0; }
-.team-lead-required-heading { display: grid; grid-template-columns: 36px minmax(0, 1fr) 34px; gap: 11px; align-items: center; padding: 17px 20px; border-bottom: 1px solid var(--management-border); }
-.team-lead-required-heading h2 { margin: 0; font-size: 16px; font-weight: 680; }
-.team-lead-required-heading p { margin: 4px 0 0; color: var(--management-muted); font-size: 12px; line-height: 1.5; }
-.team-lead-required-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 9px; background: var(--management-accent-surface); color: var(--management-accent); }
-.team-lead-required .team-lead-options, .team-lead-required .team-lead-hint, .team-lead-required .team-lead-error { margin: 14px 20px 0; }
-.team-lead-required .team-lead-actions { padding: 14px 20px 19px; }
-.session-group-needs-lead { display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; padding: 0 6px; border-radius: 999px; background: var(--management-accent-surface); color: var(--management-accent); font-size: 10px; font-weight: 650; }
+/* Team dialogs (creation, roster edit, roles confirmation of an old team):
+   one centered native dialog each, the same visual language. The dialog
+   closes only on the Host's result; the body scrolls, the actions stay. */
+.team-create, .team-roles-confirm { width: min(480px, calc(100vw - 32px)); max-height: calc(100vh - 32px); box-sizing: border-box; padding: 0; border: 1px solid var(--management-border); border-radius: 12px; background: var(--management-card); color: var(--management-text); }
+.team-create::backdrop, .team-roles-confirm::backdrop { background: #10191588; }
+.team-create-heading, .team-roles-confirm-heading { display: grid; grid-template-columns: 36px minmax(0, 1fr) 34px; gap: 11px; align-items: center; padding: 17px 20px; border-bottom: 1px solid var(--management-border); }
+.team-roles-confirm-heading { align-items: start; }
+.team-create-heading h2, .team-roles-confirm-heading h2 { margin: 0; font-size: 16px; font-weight: 680; }
+.team-create-heading p, .team-roles-confirm-heading p { margin: 4px 0 0; color: var(--management-muted); font-size: 12px; line-height: 1.5; }
+.team-create-icon, .team-roles-confirm-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 9px; background: var(--management-accent-surface); color: var(--management-accent); }
+.team-create-body { display: grid; gap: 12px; max-height: calc(100vh - 200px); overflow: auto; padding: 16px 20px 4px; }
+.team-create-name { display: grid; gap: 6px; font-size: 12px; color: var(--management-muted); }
+.team-create-name input { height: 32px; border: 1px solid var(--management-border); border-radius: 7px; padding: 0 10px; font-size: 14px; background: transparent; color: var(--management-text); }
+.team-create-name input:focus { outline: 0; border-color: var(--management-accent); box-shadow: 0 0 0 2px var(--management-accent-surface); }
+.team-create-name input[aria-invalid="true"] { border-color: var(--danger, #d77b75); }
+.team-create-fixed { display: flex; align-items: baseline; gap: 8px; padding: 9px 12px; border: 1px dashed var(--management-border); border-radius: 8px; font-size: 13px; }
+.team-create-fixed strong { font-size: 15px; }
+.team-create-fixed small { margin-left: auto; color: var(--management-muted); font-size: 11px; }
+.team-create-stepper { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
+.team-create-stepper-control { display: inline-grid; grid-template-columns: 26px 54px 26px; align-items: center; gap: 4px; }
+.team-create-stepper-control button { width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border-radius: 6px; }
+.team-create-stepper-control input { width: 54px; height: 26px; text-align: center; border: 1px solid var(--management-border); border-radius: 6px; background: transparent; color: var(--management-text); font: inherit; font-variant-numeric: tabular-nums; }
+.team-create-total, .team-create-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--management-muted); }
+.team-create-total[data-over] { color: var(--danger, #d77b75); font-weight: 600; }
+.team-create-error { margin: 10px 20px 0; color: var(--danger, #d77b75); font-size: 12px; line-height: 1.5; }
+.team-create-actions, .team-roles-confirm-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding: 14px 20px 19px; }
+.team-members-section { display: grid; gap: 6px; }
+.team-members-section h3 { margin: 0; font-size: 12px; font-weight: 650; color: var(--management-muted); letter-spacing: .02em; }
+.team-members-list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.team-members-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: center; gap: 8px; min-height: 30px; padding: 2px 8px; border-radius: 7px; font-size: 13px; }
+.team-members-row:hover { background: var(--management-accent-surface); }
+.team-members-role { color: var(--management-muted); font-size: 11px; }
+.team-members-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-members-admin { color: var(--management-muted); font-size: 11px; }
+.team-members-remove { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--management-muted); cursor: pointer; }
+.team-members-remove input { margin: 0; accent-color: var(--danger, #d77b75); }
+.team-members-row.is-archived .team-members-name { color: var(--management-muted); }
+.team-members-open { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--management-text); font: inherit; text-align: left; cursor: pointer; }
+.team-members-open:hover { text-decoration: underline; }
+.team-members-archived { border-top: 1px solid var(--management-border); padding-top: 8px; }
+.team-members-archived summary { font-size: 12px; color: var(--management-muted); cursor: pointer; }
+.team-members-archived[open] summary { margin-bottom: 6px; }
+.team-members-confirm { flex-wrap: wrap; }
+.team-members-impact { flex: 1 1 100%; margin: 0 0 4px; font-size: 12px; line-height: 1.5; color: var(--management-muted); }
+.team-roles-confirm { width: min(560px, calc(100vw - 32px)); }
+.team-roles-confirm-body { display: grid; gap: 8px; padding: 14px 20px 4px; max-height: calc(100vh - 220px); overflow: auto; }
+.team-roles-confirm-columns, .team-roles-confirm-row { display: grid; grid-template-columns: minmax(0, 1.1fr) 120px minmax(0, 1fr); gap: 10px; align-items: center; }
+.team-roles-confirm-columns { padding: 0 8px; font-size: 11px; color: var(--management-muted); }
+.team-roles-confirm-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.team-roles-confirm-row { min-height: 34px; padding: 3px 8px; border-radius: 7px; font-size: 13px; }
+.team-roles-confirm-row.is-admin { background: var(--management-accent-surface); }
+.team-roles-confirm-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-roles-confirm-select select { width: 100%; height: 28px; border: 1px solid var(--management-border); border-radius: 6px; background: transparent; color: var(--management-text); font: inherit; }
+.team-roles-confirm-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.team-roles-confirm-unassigned { font-weight: 400; color: var(--management-muted); }
+.team-roles-confirm-rule { margin: 0; padding: 0 8px; font-size: 12px; color: var(--management-muted); }
+.team-roles-confirm-rule[data-problem] { color: var(--danger, #d77b75); }
+.team-roles-confirm-empty { display: grid; gap: 12px; padding: 16px 20px 4px; font-size: 13px; line-height: 1.5; }
+.team-roles-confirm-empty p { margin: 0; color: var(--management-muted); }
+.team-roles-confirm-empty-actions { display: flex; justify-content: flex-end; gap: 8px; padding-bottom: 12px; }
+.team-roles-confirm-error { margin: 10px 20px 0; color: var(--danger, #d77b75); font-size: 12px; line-height: 1.5; }
+@media (max-width: 520px) {
+  .team-create-heading, .team-roles-confirm-heading, .team-create-body, .team-roles-confirm-body { padding-inline: 14px; }
+  .team-roles-confirm-columns, .team-roles-confirm-row { grid-template-columns: minmax(0, 1fr) 104px minmax(0, 1fr); gap: 6px; }
+  .team-members-row { grid-template-columns: 52px minmax(0, 1fr) auto; }
+}
+:root[data-theme="light"] .team-create-stepper-control input, :root[data-theme="light"] .team-roles-confirm-select select { background: #fff; color: #24302c; }

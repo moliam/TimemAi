@@ -131,6 +131,25 @@ describe("timelineBlocks", () => {
     expect(blocks[2]).toMatchObject({ kind: "team", sessions: [{ session_id: "other" }] });
   });
 
+  it("heads a team block with the Host's admin, falling back to the lead of a pre-roles team", () => {
+    const teams = [...groups, { id: "h", name: "H" }];
+    const rows = timelinePositions([], [
+      session("newest", noon, 0, "g"), session("other", noon - step, 0, "h"),
+      session("lone", noon - 2 * step), session("middle", noon - 3 * step, 1, "g"),
+      session("old", noon - 4 * step, 2, "g"),
+    ], teams);
+    const view = (lead: string | null) => timelineBlocks(rows, [{ ...teams[0], lead_session_id: lead }, teams[1]])
+      .map((block) => block.kind === "team" ? [block.group.id, ...block.sessions.map((s) => s.session_id)] : block.session.session_id);
+    // Without roles the old lead rule applies unchanged.
+    expect(view("old")).toEqual([["g", "old", "newest", "middle"], ["h", "other"], "lone"]);
+    // With roles, the admin heads the block whatever the stale lead says.
+    const withAdmin = rows.map((row) => row.session.session_id === "middle" ? { ...row, session: { ...row.session, team_role: "admin" } as Session } : row);
+    const adminView = timelineBlocks(withAdmin, [{ ...teams[0], lead_session_id: "old" }, teams[1]])
+      .map((block) => block.kind === "team" ? [block.group.id, ...block.sessions.map((s) => s.session_id)] : block.session.session_id);
+    expect(adminView).toEqual([["g", "middle", "newest", "old"], ["h", "other"], "lone"]);
+    expect(view(null)).toEqual([["g", "newest", "middle", "old"], ["h", "other"], "lone"]);
+  });
+
   it("promotes only the current in-team lead without reordering blocks or other members", () => {
     const teams = [...groups, { id: "h", name: "H" }];
     const rows = timelinePositions([], [

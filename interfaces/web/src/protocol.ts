@@ -106,22 +106,47 @@ export type WorkerRoleLibrary = {
   roles: WorkerRole[];
   groups: WorkerRoleGroup[];
 };
-/** A team as listed to clients: identity only. The team prompt is read and
- * written only through the `session_group_system_prompt_*` commands, so list
- * broadcasts, snapshots and replays never carry it.
+/** The Host's team roles. The display name is the Host's (`<role>-<index>`
+ * in the product's wording); the client renders it and never offers to
+ * change it, the role or the team. */
+export type TeamRole = "admin" | "aesthetic" | "worker" | "quality";
+
+/** A team's member as the Host projects it. `role` and `index` are absent
+ * on a team from before roles until the user confirms them. An archived
+ * member keeps its row and its history but takes no input. */
+export type SessionGroupMember = {
+  session_id: string;
+  display_name: string;
+  role?: TeamRole;
+  index?: number;
+  archived: boolean;
+};
+
+/** Why the Host admits no input for a Session. The client only renders it:
+ * it never decides that a Session is blocked from its own view. */
+export type InputBlockedReason = "team_migration_required" | "archived";
+
+/** A team as listed to clients: identity, roster and the storage version.
+ * The team prompt is read and written only through the
+ * `session_group_system_prompt_*` commands, so list broadcasts, snapshots
+ * and replays never carry it.
  *
- * Lead fields (older Hosts omit them): `lead_session_id` names the lead by
- * stable Agent id (absent when the team has none); `needs_lead` is derived by
- * the Host from current membership — a non-empty team without a lead, which
- * the client must ask the user to resolve by an explicit choice;
- * `lead_unled_legacy` marks a team that existed before leads did and still has
- * none: the choice is asked when the user enters that team rather than at
- * once. All three arrive only through the Host's projection; the client never
- * derives them from its own view. */
+ * `version` is what the Host loaded: `2` is a team with roles; `1` is a
+ * team from before roles, `migration_required` until the user confirms
+ * every member's role in one step (`session_group_roles_confirm`). Nothing
+ * in such a team works or may be edited meanwhile, and the client must ask,
+ * team by team in the Host's order, with no "later". Its `members` carry the
+ * original names and no role; `lead_session_id` of such a team is only the
+ * preselection for the admin. A Host that projects `version` keeps the lead
+ * fields of older Hosts at their empty value. */
 export type SessionGroup = {
   id: string;
   name: string;
   has_system_prompt?: boolean;
+  version?: 1 | 2;
+  migration_required?: boolean;
+  members?: SessionGroupMember[];
+  legacy?: boolean;
   lead_session_id?: string;
   needs_lead?: boolean;
   lead_unled_legacy?: boolean;
@@ -233,6 +258,14 @@ export type Session = {
   omitted_turn_activity_at_ms?: number;
   display_name: string;
   group_id?: string | null;
+  /** The Host's team facts for a member (older Hosts omit them). Archived
+   * members keep their history read-only and take no input. */
+  team_role?: TeamRole;
+  team_index?: number;
+  archived?: boolean;
+  /** Why the Host admits no input for this Session (older Hosts omit it);
+   * the client renders the block and never decides it. */
+  input_blocked_reason?: InputBlockedReason;
   ordinal: number;
   state: "ready" | "working" | "interrupted" | "error" | "stopped" | string;
   current_dir: string;
@@ -926,6 +959,25 @@ export type WireEvent =
   /** Result of `session_group_lead_set`; the authoritative team list arrives
    * separately as `session_groups_updated`. */
   | { type: "session_group_lead_result"; group_id: string; request_id: string; lead_session_id: string }
+  /** Result of `session_group_create` once the team, its admin and the
+   * requested members are on disk: the admin is where the client enters. */
+  | { type: "session_group_created"; group_id: string; admin_session_id: string; request_id: string }
+  /** Result of `session_group_member_update`; the authoritative roster
+   * arrives separately as `session_groups_updated`. */
+  // `notified` is absent when the admin was woken (and from a Host that does
+  // not report it); `false` means the roster changed but the admin was not.
+  | { type: "session_group_member_result"; group_id: string; request_id: string; notified?: false }
+  /** Result of `session_group_roles_confirm`: the team now has roles and
+   * works again; the members carry the names the Host gave them, and the
+   * authoritative roster arrives separately as `session_groups_updated`. */
+  | {
+      type: "session_group_roles_confirmed";
+      group_id: string;
+      request_id: string;
+      /** The mapping was committed, but this many members failed to start a
+       * worker this time (they start again on the next Host restart). */
+      members_not_started?: number;
+    }
   | { type: "default_skill_result"; request_id: string; result: SkillResult }
   | { type: "default_skills_changed"; sessions_changed?: boolean; template_changed?: boolean }
   | { type: "skill_result"; session_id: string; request_id: string; result: SkillResult }
@@ -985,6 +1037,9 @@ export type WireEvent =
   | { type: "session_restart_cwd_resolved"; session: Session }
   | { type: "session_deleted"; session_id: string }
   | { type: "session_groups_updated"; groups: SessionGroup[] }
+  /** A member was archived: its Session stays listed with `archived`, takes
+   * no input and keeps its history. */
+  | { type: "session_archived"; session_id: string; group_id: string }
   | {
       type: "session_order_updated";
       group_id?: string | null;
@@ -1227,6 +1282,31 @@ export type ClientCommand =
    * lead is never cleared from the client; only the Host clears it when the
    * lead leaves. */
   | { type: "session_group_lead_set"; requester: string; group_id: string; session_id: string; previous?: string }
+  /** Confirms the roles of a team from before roles, in one step: every
+   * member exactly once, exactly one admin, no one else, no archived
+   * member. The Host names the members, stores version 2 and unfreezes the
+   * team atomically. `version` is the version the client read; a window that
+   * confirmed first makes the Host answer `session_group_roles_conflict`,
+   * and the client asks again from the fresh projection. An empty team is
+   * confirmed with an empty `mapping` and `create_admin` (the Host builds
+   * `管理员-1` in the same step), or deleted. */
+  | {
+      type: "session_group_roles_confirm";
+      group_id: string;
+      mapping: Array<{ session_id: string; role: TeamRole }>;
+      version: 1;
+      create_admin?: boolean;
+    }
+  /** One edit of a team's roster, atomic on the Host: adds whole members by
+   * role (the Host creates and names them) and archives the listed members.
+   * `add.admin` is only for a legacy team without one. Never sends a
+   * member that is not on the roster the client last read. */
+  | {
+      type: "session_group_member_update";
+      group_id: string;
+      add?: Partial<Record<TeamRole, number>>;
+      remove?: string[];
+    }
   | { type: "default_skills"; action: DefaultSkillAction }
   | { type: "skills"; session_id: string; action: SkillAction }
   | {
@@ -1238,7 +1318,9 @@ export type ClientCommand =
       env?: Record<string, string>;
     }
   | { type: "session_rename"; session_id: string; display_name: string }
-  | { type: "session_group_create"; name: string }
+  /** Creates the team with its one admin and the requested members in one
+   * step; the admin is fixed and not a field. The result names the admin. */
+  | { type: "session_group_create"; name: string; members?: Partial<Record<Exclude<TeamRole, "admin">, number>> }
   | { type: "session_group_update"; group_id: string; name: string }
   | { type: "session_group_delete"; group_id: string }
   | { type: "session_groups_reorder"; groups: SessionGroup[] }
