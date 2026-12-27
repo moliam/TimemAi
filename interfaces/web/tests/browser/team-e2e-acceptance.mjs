@@ -213,10 +213,12 @@ async function main() {
     await waitFor(() => exists(".session-group-editor"), "team form");
     await browser.evaluate(`(() => { const input = document.querySelector('.session-group-editor input'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, 'Second'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await browser.evaluate(`document.querySelector('.session-group-editor')?.requestSubmit()`);
-    await waitFor(() => exists(".session-team-offer"), "first-Agent guide after the real Host confirms the team");
-    assert((await text(".session-team-offer-text")).includes("Second"), "guide names the team");
+    // The guide is a centered native dialog that names the team.
+    await waitFor(() => exists("dialog.session-notice[open]"), "first-Agent guide after the real Host confirms the team");
+    assert((await text("dialog.session-notice[open] h2")).includes("Second"), "guide names the team");
+    assert(await browser.evaluate(`document.querySelector('dialog.session-notice[open]').querySelectorAll('.decision-actions button').length === 2`), "guide offers create and later");
     assert(await browser.evaluate(`(() => { const blocks = Array.from(document.querySelectorAll('.session-team-block')); return blocks.at(-1)?.querySelector('.session-group-name')?.textContent; })()`) === "Second", "empty team trails the list");
-    await browser.click(".session-team-offer-accept");
+    await browser.click("dialog.session-notice[open] .decision-actions .primary");
     await waitFor(() => exists(".new-session-backdrop"), "dialog from the guide");
     const secondId = await browser.evaluate(`document.querySelector('.new-session-backdrop .session-group-choice select')?.value`);
     assert(secondId && secondId !== teamId, `dialog must preselect the new team: ${secondId}`);
@@ -230,7 +232,7 @@ async function main() {
     await chooseRequiredLead(secondId, carol.session_id);
     await waitFor(async () => (await browser.evaluate(`(() => { const b = Array.from(document.querySelectorAll('.session-team-block')).find((x) => x.querySelector('.session-group-name')?.textContent === 'Second'); return b?.querySelector('.session-group-count')?.textContent; })()`)) === "1", "Second counts its first member");
     // The guide is gone and does not come back after a reload (UI state only).
-    assert(!(await exists(".session-team-offer")), "guide dismissed after accept");
+    assert(!(await exists("dialog.session-notice[open]")), "guide dismissed after accept");
 
     // 7. Edge cases on the real Host ----------------------------------------
     const teamBlock = (name) => `Array.from(document.querySelectorAll('.session-team-block')).find((b) => (b.querySelector('.session-group-name')?.textContent ?? b.querySelector('.session-group-name-editor input')?.value) === ${JSON.stringify(name)})`;
@@ -243,12 +245,12 @@ async function main() {
     await waitFor(() => exists(".session-group-editor"), "team form 3");
     await browser.evaluate(`(() => { const input = document.querySelector('.session-group-editor input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Third'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await browser.evaluate(`document.querySelector('.session-group-editor')?.requestSubmit()`);
-    await waitFor(() => exists(".session-team-offer"), "guide for Third");
-    await browser.click(".session-team-offer-dismiss");
-    await waitFor(async () => !(await exists(".session-team-offer")), "Later must dismiss the guide");
+    await waitFor(() => exists("dialog.session-notice[open]"), "guide for Third");
+    await browser.click("dialog.session-notice[open] .decision-actions .secondary");
+    await waitFor(async () => !(await exists("dialog.session-notice[open]")), "Later must dismiss the guide");
     await browser.call("Page.reload", { ignoreCache: true });
     await waitFor(() => exists(".session-team-block"), "reloaded");
-    assert(!(await exists(".session-team-offer")), "the guide must not come back after a reload");
+    assert(!(await exists("dialog.session-notice[open]")), "the guide must not come back after a reload");
     // Team header rename: inline editor, Escape cancels, Enter commits to the Host.
     const thirdId = await browser.evaluate(`(${teamBlock("Third")}).dataset.teamId`);
     const teamById = (id) => `document.querySelector('.session-team-block[data-team-id="${id}"]')`;

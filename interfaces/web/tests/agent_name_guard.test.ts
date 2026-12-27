@@ -28,11 +28,11 @@ describe("Agent name rejection copy", () => {
     expect(agentNameRejection(undefined)).toBeNull();
   });
 
-  it("create and rename both surface the shared copy, never the raw Host code", () => {
+  it("create and rename both surface localized copy, never the raw Host code", () => {
     setLocale("zh");
-    for (const failure of [sessionCreateFailure(AGENT_NAME_TAKEN), sessionRenameFailure(AGENT_NAME_TAKEN)]) {
+    for (const failure of [sessionCreateFailure(AGENT_NAME_TAKEN), sessionRenameFailure(AGENT_NAME_TAKEN, "Bob")]) {
       expect(failure.detail).not.toContain(AGENT_NAME_TAKEN);
-      expect(failure.detail).toContain("不区分大小写");
+      expect(failure.detail).toContain("已被");
     }
     for (const failure of [sessionCreateFailure(AGENTS_RESTORING), sessionRenameFailure(AGENTS_RESTORING)]) {
       expect(failure.detail).not.toContain(AGENTS_RESTORING);
@@ -44,6 +44,14 @@ describe("Agent name rejection copy", () => {
     expect(sessionCreateFailure("brand_new").detail).toContain("brand_new");
     expect(sessionRenameFailure("brand_new").detail).toContain("brand_new");
   });
+
+  it("a taken name is one compact line that repeats the refused draft", () => {
+    setLocale("en");
+    const failure = sessionRenameFailure(AGENT_NAME_TAKEN, "  Bob ");
+    expect(failure.title).toBe("Could not rename Agent");
+    expect(failure.detail).toBe('The name "Bob" is already taken. Choose another.');
+    expect(failure.detail).not.toContain("case-insensitive");
+  });
 });
 
 describe("rename rejection releases the editor", () => {
@@ -52,12 +60,14 @@ describe("rename rejection releases the editor", () => {
     // released the flag; a rejection left the rename spinner on forever.
     const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
     const branch = main.match(
-      /if \(completed\?\.type === "session_rename"\) \{[\s\S]*?\n\s*\}\n\s*if \(completed\?\.type === "session_create"\)/,
-    );
-    expect(branch).not.toBeNull();
-    expect(branch?.[0]).toContain("removePendingKey(");
-    expect(branch?.[0]).toContain("pendingRenameSessionIdsRef");
-    expect(branch?.[0]).toContain("sessionRenameFailure(event.error)");
+      /if \(completed\?\.type === "session_rename"\) \{([\s\S]*?)\n\s*if \(completed\?\.type === "(session_group_create|session_create)"\)/,
+    )?.[1];
+    expect(branch).toBeDefined();
+    expect(branch).toContain("removePendingKey(");
+    expect(branch).toContain("pendingRenameSessionIdsRef");
+    expect(branch).toContain("sessionRenameFailure(event.error");
+    // The refused draft travels with the failure so the notice can put it back.
+    expect(branch).toContain("draft: renameDraftRef.current");
   });
 
   it("never pre-checks names against the roster: the Host is the only authority", () => {

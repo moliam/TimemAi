@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import { agentNameRejection } from "./agent_name_guard";
+import { AGENT_NAME_TAKEN, agentNameRejection } from "./agent_name_guard";
 
 // The Host is the only authority on Agent names: it trims, compares ASCII
 // case-insensitively across teams, skips every taken name when auto-naming
@@ -10,8 +10,13 @@ import { agentNameRejection } from "./agent_name_guard";
 // flag and explain the Host's decision in the user's language.
 export type SessionRenameFailure = { title: string; detail: string };
 
-export function sessionRenameFailure(error: string | undefined): SessionRenameFailure {
+// `name` is the refused draft: a taken name is reported in one compact line
+// that repeats it (the create dialog's longer rule text stays its own).
+export function sessionRenameFailure(error: string | undefined, name?: string): SessionRenameFailure {
   const title = t("sessions.renameFailedTitle");
+  if (error?.trim() === AGENT_NAME_TAKEN) {
+    return { title, detail: t("sessions.renameErrorNameTaken", { name: name?.trim() || "" }) };
+  }
   const shared = agentNameRejection(error);
   if (shared) return { title, detail: shared };
   const code = error?.trim() ?? "";

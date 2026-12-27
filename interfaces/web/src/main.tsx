@@ -19,6 +19,7 @@ import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRe
 import { persistComposerDraftTexts, readComposerDraftTexts } from "./composer_drafts";
 import { SESSION_CREATE_CONFIRM_TIMEOUT_MS, sessionCreateFailure, sessionCreateUnconfirmed } from "./session_create_guard";
 import { sessionRenameFailure } from "./session_rename_guard";
+import { SessionNoticeDialog } from "./session_notice_dialog";
 import { createComposerWriteThrough, type ComposerWriteThrough } from "./composer_input";
 import type { CatalogModel } from "./model_endpoints";
 import { applyBetaDebugDefault, setBetaPreference, useBetaPreference } from "./beta_preferences";
@@ -844,7 +845,9 @@ function TimemApp() {
       return next.size === current.size ? current : next;
     });
   }, [sessionGroups]);
-  // The team just created; the sidebar offers to create its first Agent.
+  // The team this client has just created, confirmed by the Host; a centered
+  // notice offers to create its first Agent. UI state only: it is not
+  // replayed after a reload or a reconnect.
   const [firstAgentTeam, setFirstAgentTeam] = useState<SessionGroup | null>(
     null,
   );
@@ -1017,7 +1020,10 @@ function TimemApp() {
   // Name of a team the user just asked to create. When the Host confirms a
   // team with that name, the UI offers to create its first Agent in it. Pure
   // UI guidance: the dialog opens only after the Host's authoritative list.
-  const pendingFirstAgentTeamRef = useRef<string | null>(null);
+  // The team-creation command whose Host confirmation would open the
+  // first-Agent notice, keyed by command id so a refusal, a disconnect or a
+  // team list that arrives for another reason can never be mistaken for it.
+  const pendingFirstAgentTeamRef = useRef<{ commandId: string; name: string } | null>(null);
   const [newSessionTarget, setNewSessionTarget] = useState<{
     groupId: string | null;
   } | null>(null);
@@ -1032,7 +1038,41 @@ function TimemApp() {
     Set<string>
   >(() => new Set());
   const [renameDraft, setRenameDraft] = useState("");
-  const [renameFailure, setRenameFailure] = useState<ReturnType<typeof sessionRenameFailure> | null>(null);
+  // A rename the Host (or the local blank check) refused: shown as a centered
+  // notice. Closing it returns the same Agent to its editor with the refused
+  // draft kept, so the user can correct the name at once. `null` = no notice.
+  const [renameFailure, setRenameFailure] = useState<{
+    sessionId: string;
+    draft: string;
+    detail: string;
+  } | null>(null);
+  // The Agent whose rename is with the Host. While set, its editor stays
+  // open and refuses a second submit (Enter then blur, or a double Enter).
+  const [renameSubmitId, setRenameSubmitId] = useState("");
+  // Synchronous twin of `renameSubmitId`: Enter and the blur that follows
+  // (the notice taking focus) run before React re-renders, so the guard
+  // against a second submit has to be a ref, not the state value.
+  const renameSubmitIdRef = useRef("");
+  // Both writers are stable so no effect keyed on them is rebuilt per render.
+  const submitRename = useCallback((sessionId: string) => {
+    if (renameSubmitIdRef.current) return;
+    renameSubmitIdRef.current = sessionId;
+    setRenameSubmitId(sessionId);
+  }, []);
+  const releaseRenameSubmit = useCallback(() => {
+    renameSubmitIdRef.current = "";
+    setRenameSubmitId("");
+  }, []);
+  // Synchronous "a refusal is being shown" flag: the notice takes focus as
+  // soon as it opens, and that blur must not hand the same draft to the Host
+  // a second time before the user has answered.
+  const renameFailurePendingRef = useRef(false);
+  const showRenameFailure = useCallback((failure: { sessionId: string; draft: string; detail: string } | null) => {
+    renameFailurePendingRef.current = failure !== null;
+    setRenameFailure(failure);
+  }, []);
+  const renameDraftRef = useRef("");
+  renameDraftRef.current = renameDraft;
   const [server, setServer] = useState<Snapshot["server"] | null>(null);
   const socket = useRef<WebSocket | null>(null);
   const performanceTraceRef = useRef(new BrowserPerformanceTrace());
@@ -1332,7 +1372,10 @@ function TimemApp() {
     if (restoreFocus)
       mobileSessionButtonRef.current?.focus({ preventScroll: true });
   }, []);
-  const openNewSessionDialog = (button: HTMLButtonElement, groupId: string | null) => {
+  // `button` is where focus returns when the dialog closes; a caller that
+  // is itself a closing modal (the first-Agent notice) passes null and the
+  // visible new-Agent button takes over.
+  const openNewSessionDialog = (button: HTMLButtonElement | null, groupId: string | null) => {
     newSessionButtonRef.current = button;
     setNewSessionTarget({ groupId });
     closeMobileSidebar(false);
@@ -2153,6 +2196,9 @@ function TimemApp() {
     setPendingAttachmentRemoveIds(new Set());
     setPendingDecisionKeys(new Set());
     setPendingRenameSessionIds(new Set());
+    releaseRenameSubmit();
+    showRenameFailure(null);
+    pendingFirstAgentTeamRef.current = null;
     setPendingDeleteSessionIds(new Set());
     setPendingDeleteMessageKeys(new Set());
     setPendingRuntimeKeys(new Set());
@@ -2176,7 +2222,7 @@ function TimemApp() {
     setPendingContextCompressThreshold(false);
     setPendingRestorePromptContext(false);
     setMemSwitchCandidate(null);
-  }, [interruptEndpointShare]);
+  }, [interruptEndpointShare, releaseRenameSubmit, showRenameFailure]);
 
   useEffect(() => {
     const liveSessionIds = new Set(
@@ -2252,18 +2298,28 @@ function TimemApp() {
   );
 
   const beginRename = useCallback((session: Session) => {
-    setRenameFailure(null);
+    showRenameFailure(null);
+    releaseRenameSubmit();
     setSessionMenu(null);
     setRenamingSessionId(session.session_id);
     setRenameDraft(session.display_name);
-  }, []);
+  }, [releaseRenameSubmit, showRenameFailure]);
 
+  // Enter or blur submits the draft and leaves the editor open until the
+  // Host has decided: `session_renamed` ends the edit (the row shows the new
+  // name), a rejection opens the notice with the draft still in place. A
+  // refused edit therefore never falls back to the old name silently, and a
+  // blur right after Enter finds the editor already submitted.
   const finishRename = useCallback(
     (sessionId: string) => {
+      if (renameSubmitIdRef.current || renameFailurePendingRef.current) return;
       const original = sessionsRef.current.find((session) => session.session_id === sessionId)?.display_name;
-      setRenamingSessionId("");
-      setRenameDraft("");
-      if (original === renameDraft.trim()) return;
+      const draft = renameDraft.trim();
+      if (original === draft) {
+        setRenamingSessionId("");
+        setRenameDraft("");
+        return;
+      }
       const decision = sessionRenameDecision(
         sessionId,
         renameDraft,
@@ -2271,16 +2327,21 @@ function TimemApp() {
         pendingMemSwitch,
       );
       if (decision.kind === "skip") {
-        if (decision.reason === "empty_name") setRenameFailure(sessionRenameFailure("rename_empty_name"));
+        if (decision.reason === "empty_name") showRenameFailure({ sessionId, draft: renameDraft, detail: sessionRenameFailure("rename_empty_name").detail });
         return;
       }
-      if (addPendingKey(pendingRenameSessionIdsRef, setPendingRenameSessionIds, sessionId)
-          && !sendCommand(decision.command)) {
+      // Clear a previous notice only when this submit really goes out.
+      showRenameFailure(null);
+      if (!addPendingKey(pendingRenameSessionIdsRef, setPendingRenameSessionIds, sessionId)) return;
+      submitRename(sessionId);
+      if (!sendCommand(decision.command)) {
         removePendingKey(pendingRenameSessionIdsRef, setPendingRenameSessionIds, sessionId);
-        setRenameFailure(sessionRenameFailure("rename_disconnected"));
+        releaseRenameSubmit();
+        showRenameFailure({ sessionId, draft: renameDraft, detail: sessionRenameFailure("rename_disconnected").detail });
+        return;
       }
     },
-    [addPendingKey, pendingMemSwitch, removePendingKey, renameDraft, sendCommand],
+    [addPendingKey, pendingMemSwitch, releaseRenameSubmit, removePendingKey, renameDraft, sendCommand, showRenameFailure, submitRename],
   );
 
   const applySnapshot = useCallback((snapshot: Snapshot) => {
@@ -2530,7 +2591,17 @@ function TimemApp() {
                 completed.session_id,
               );
             }
-            setRenameFailure(sessionRenameFailure(event.error));
+            releaseRenameSubmit();
+            // The refused draft stays with the failure; the notice puts it back.
+            showRenameFailure({
+              sessionId: completed.session_id ?? renameSubmitIdRef.current ?? "",
+              draft: renameDraftRef.current,
+              detail: sessionRenameFailure(event.error, renameDraftRef.current).detail,
+            });
+          }
+          if (completed?.type === "session_group_create"
+            && pendingFirstAgentTeamRef.current?.commandId === event.command_id) {
+            pendingFirstAgentTeamRef.current = null;
           }
           if (completed?.type === "session_create") {
             window.clearTimeout(sessionCreateTimerRef.current);
@@ -2887,6 +2958,11 @@ function TimemApp() {
           setPendingRenameSessionIds,
           event.session_id,
         );
+        if (renameSubmitIdRef.current === event.session_id) {
+          releaseRenameSubmit();
+          setRenamingSessionId("");
+          setRenameDraft("");
+        }
         setSessions((current) =>
           current.map((session) =>
             session.session_id === event.session_id
@@ -3022,11 +3098,11 @@ function TimemApp() {
         setSessionGroups(event.groups);
         setSessionGroupEditor(null);
         setSessionGroupDeleteConfirmId("");
-        const pendingTeamName = pendingFirstAgentTeamRef.current;
-        if (pendingTeamName) {
+        const pendingTeam = pendingFirstAgentTeamRef.current;
+        if (pendingTeam) {
           pendingFirstAgentTeamRef.current = null;
           const created = event.groups.find(
-            (group) => group.name === pendingTeamName,
+            (group) => group.name === pendingTeam.name,
           );
           if (created) {
             setFirstAgentTeam(created);
@@ -4971,22 +5047,15 @@ function TimemApp() {
                                                 autoFocus
                                                 value={renameDraft}
                                                 aria-label={renameLabel}
+                                                aria-busy={renameSubmitId === session.session_id || undefined}
                                                 disabled={runtimeLocked}
+                                                readOnly={renameSubmitId === session.session_id}
                                                 onChange={(event) =>
                                                   setRenameDraft(
                                                     event.target.value,
                                                   )
                                                 }
-                                                onBlur={(event) => {
-                                                  if (
-                                                    event.currentTarget.dataset
-                                                      .cancelled === "true"
-                                                  )
-                                                    return;
-                                                  finishRename(
-                                                    session.session_id,
-                                                  );
-                                                }}
+                                                onBlur={() => finishRename(session.session_id)}
                                                 onKeyDown={(event) => {
                                                   if (
                                                     event.key === "Enter" &&
@@ -4998,7 +5067,9 @@ function TimemApp() {
                                                       session.session_id,
                                                     );
                                                   }
-                                                  if (event.key === "Escape") {
+                                                  if (event.key === "Escape" && !renameSubmitIdRef.current) {
+                                                    // Escape gives the edit up; the blur
+                                                    // that follows must not submit.
                                                     event.preventDefault();
                                                     event.currentTarget.dataset.cancelled =
                                                       "true";
@@ -5513,10 +5584,11 @@ function TimemApp() {
     const command: ClientCommand = editor.id
       ? { type: "session_group_update", group_id: editor.id, name }
       : { type: "session_group_create", name };
-    if (sendCommand(command)) {
-      // The Host answers with the full team list; a newly created team then
-      // gets an offer to create its first Agent.
-      if (!editor.id) pendingFirstAgentTeamRef.current = name;
+    // The Host answers with the full team list; a newly created team then
+    // gets the first-Agent notice, but only for the command it confirms.
+    const commandId = editor.id ? undefined : clientId("team");
+    if (sendCommand(command, commandId)) {
+      if (commandId) pendingFirstAgentTeamRef.current = { commandId, name };
       setSessionGroupEditor(null);
     }
   };
@@ -5827,42 +5899,36 @@ function TimemApp() {
               </button>
             </form>
           )}
-          {firstAgentTeam && !sessionDeleteMode && (
-            <div className="session-team-offer" role="status">
-              <span className="session-team-offer-text">
-                {t("sessions.createFirstAgent", { name: firstAgentTeam.name })}
-              </span>
-              <button
-                type="button"
-                className="session-team-offer-accept"
-                disabled={runtimeLocked}
-                onClick={(event) => {
-                  const team = firstAgentTeam;
-                  setFirstAgentTeam(null);
-                  openNewSessionDialog(event.currentTarget, team.id);
-                }}
-              >
-                {t("sessions.newAgent")}
-              </button>
-              <button
-                type="button"
-                className="session-team-offer-dismiss"
-                title={t("common.later")}
-                aria-label={t("common.later")}
-                onClick={() => setFirstAgentTeam(null)}
-              >
-                <X size={13} />
-              </button>
-            </div>
-          )}
-          {renameFailure && (
-            <div className="session-rename-notice">
-              <div role="alert"><strong>{renameFailure.title}</strong><div>{renameFailure.detail}</div></div>
-              <button type="button" aria-label={t("common.close")} onClick={() => setRenameFailure(null)}>
-                <X size={14} />
-              </button>
-            </div>
-          )}
+          {renameFailure && (() => {
+            // Every exit (button, X, Escape) puts the same Agent back into its
+            // editor with the refused draft and the focus, so the user retries
+            // at once. The edit is over if the Agent went away meanwhile.
+            const failed = sessions.find(({ session_id }) => session_id === renameFailure.sessionId);
+            const retry = () => {
+              showRenameFailure(null);
+              if (!failed) return;
+              releaseRenameSubmit();
+              setRenameDraft(renameFailure.draft);
+              setRenamingSessionId(failed.session_id);
+              setShowMobileSessions(true);
+              // The editor keeps its node while the id is unchanged, so its
+              // autoFocus does not fire again: focus it once the notice has
+              // gone (the closing dialog restores focus where it took it).
+              window.requestAnimationFrame(() => {
+                document.querySelector<HTMLInputElement>(
+                  `.session-row[data-session-id="${failed.session_id}"] .session-rename-input`,
+                )?.focus({ preventScroll: true });
+              });
+            };
+            return (
+              <SessionNoticeDialog
+                title={t("sessions.renameFailedTitle")}
+                detail={renameFailure.detail}
+                confirmLabel={t("sessions.renameBackToEdit")}
+                onConfirm={retry}
+              />
+            );
+          })()}
           <nav
             ref={sessionListRef}
             className="session-list"
@@ -7026,6 +7092,28 @@ function TimemApp() {
               };
               pushActivity(activity);
               return false;
+            }}
+          />
+        )}
+        {/* The first-Agent notice waits its turn: never on top of another
+            modal (the create dialog it opens itself, a refused rename, the
+            mandatory lead choice), and never while the workspace is locked
+            or the Host cannot take the creation. */}
+        {firstAgentTeam && !newSessionTarget && !renameFailure && !runtimeLocked
+          && !sessionDeleteMode && !sessionGroups.some((group) => group.needs_lead
+            && (!group.lead_unled_legacy || group.id === activeSession?.group_id)) && (
+          <SessionNoticeDialog
+            title={t("sessions.createFirstAgentTitle", { name: firstAgentTeam.name })}
+            detail={t("sessions.createFirstAgentDetail")}
+            confirmLabel={t("sessions.newAgent")}
+            dismissLabel={t("common.later")}
+            onDismiss={() => setFirstAgentTeam(null)}
+            onConfirm={() => {
+              const team = firstAgentTeam;
+              setFirstAgentTeam(null);
+              // This notice is closing: when the create dialog closes, focus
+              // returns to the visible "new Agent" button instead.
+              openNewSessionDialog(null, team.id);
             }}
           />
         )}

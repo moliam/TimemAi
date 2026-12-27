@@ -68,17 +68,25 @@ describe("recent view with team blocks", () => {
     expect(styles).toContain(".split-button-arrow {");
   });
 
-  it("guides the first Agent into a team only after the Host confirms the team", () => {
-    expect(source).toContain("if (!editor.id) pendingFirstAgentTeamRef.current = name;");
+  it("guides the first Agent into a team only after the Host confirms that creation", () => {
+    // The pending key is the creation's command id, not the team name: a
+    // refused creation, a disconnect or a team list that arrives for another
+    // reason can never be mistaken for the confirmation.
+    expect(source).toContain('if (commandId) pendingFirstAgentTeamRef.current = { commandId, name };');
+    expect(source).toMatch(
+      /completed\?\.type === "session_group_create"\s*&& pendingFirstAgentTeamRef\.current\?\.commandId === event\.command_id\) \{\s*pendingFirstAgentTeamRef\.current = null;/,
+    );
     expect(source).toMatch(
       /event\.type === "session_groups_updated"[\s\S]*pendingFirstAgentTeamRef\.current = null;[\s\S]*setFirstAgentTeam\(created\);/,
     );
-    expect(source).toContain('className="session-team-offer"');
-    expect(source).toMatch(
-      /setFirstAgentTeam\(null\);\s*openNewSessionDialog\(event\.currentTarget, team\.id\);/,
-    );
-    expect(zh.sessions.createFirstAgent).toContain("{name}");
-    expect(en.sessions.createFirstAgent).toContain("{name}");
+    // A centered native dialog (not a sidebar card); it waits behind another
+    // modal and offers create + later.
+    expect(source).not.toContain('className="session-team-offer"');
+    expect(source).toMatch(/firstAgentTeam && !newSessionTarget && !renameFailure && !runtimeLocked/);
+    expect(source).toMatch(/<SessionNoticeDialog\s+title=\{t\("sessions\.createFirstAgentTitle"/);
+    expect(source).toMatch(/dismissLabel=\{t\("common\.later"\)\}\s+onDismiss=\{\(\) => setFirstAgentTeam\(null\)\}/);
+    expect(zh.sessions.createFirstAgentTitle).toContain("{name}");
+    expect(en.sessions.createFirstAgentTitle).toContain("{name}");
   });
 
   it("shows a team dot only while at least one member Session has unread completed work", () => {

@@ -191,8 +191,18 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
                   />}
                   <span className="external-access-recovery-name" title={item.profile ? `${item.display_name} · ${item.profile}` : item.display_name}>
                     {item.display_name}
-                    {item.profile && <small className="external-access-recovery-profile">{item.profile}</small>}
-                    {item.app_id && <small className="external-access-recovery-profile">{item.app_id}</small>}
+                    {/* Each identity value names its field. The profile and the App
+                        ID are one fact when they are the same non-empty text: one
+                        labelled line, never two. An empty value renders nothing. */}
+                    {item.profile && item.app_id && item.profile === item.app_id && (
+                      <small className="external-access-recovery-profile">{t("externalAccess.recoveryProfileAndAppId", { value: item.profile })}</small>
+                    )}
+                    {item.profile && item.app_id !== item.profile && (
+                      <small className="external-access-recovery-profile">{t("externalAccess.recoveryProfile", { profile: item.profile })}</small>
+                    )}
+                    {item.app_id && item.app_id !== item.profile && (
+                      <small className="external-access-recovery-profile">{t("externalAccess.recoveryAppId", { appId: item.app_id })}</small>
+                    )}
                     {item.feishu && <small className="external-access-recovery-owner">{item.unavailable ? t("externalAccess.recoveryOwnerUnverified") : t("externalAccess.recoveryOwner", { owner: item.owner ?? "" })}</small>}
                   </span>
                 </label>

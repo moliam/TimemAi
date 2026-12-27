@@ -695,9 +695,6 @@ button:disabled { cursor: not-allowed; }
 
 
 
-.session-rename-notice { display: flex; align-items: flex-start; gap: 6px; margin: 4px 8px; padding: 6px; border: 1px solid currentColor; border-radius: 5px; font-size: 12px; overflow-wrap: anywhere; }
-.session-rename-notice [role="alert"] { flex: 1; min-width: 0; }
-.session-rename-notice button { display: grid; place-items: center; border: 0; background: transparent; color: inherit; cursor: pointer; }
 .session-rename-input { min-width: 0; width: calc(100% - 12px); margin: 6px; padding: 5px 7px; border: 1px solid #4d9288; border-radius: 4px; outline: 0; background: #0e191f; color: #eef8f6; }
 .session-profile { overflow: hidden; text-overflow: ellipsis; color: #6f919c; font-size: 10px; white-space: nowrap; }
 .session-pending { overflow: hidden; text-overflow: ellipsis; color: #8fb9d5; font-size: 10px; white-space: nowrap; }
@@ -2904,18 +2901,6 @@ button.session-group-toggle:focus-visible { outline: 2px solid var(--management-
 .session-team-block.has-unread-completion .session-group-count { color: #cfe3dc; }
 .session-block-single { min-width: 0; }
 /* First-Agent offer after creating a team: one line, Host-confirmed team. */
-.session-team-offer { flex: none; display: flex; align-items: center; gap: 6px; margin: 4px 4px 2px; padding: 5px 4px 5px 8px; border: 1px solid #3a4a45; border-radius: 7px; background: #1b2422; color: #cfe3dc; font-size: 11.5px; line-height: 1.3; }
-.session-team-offer-text { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; }
-.session-team-offer-accept { flex: none; padding: 3px 7px; border: 0; border-radius: 5px; background: #2f4d45; color: #e6f2ee; font: inherit; font-size: 11.5px; font-weight: 650; }
-.session-team-offer-accept:hover:not(:disabled) { background: #3a5d53; }
-.session-team-offer-accept:focus-visible, .session-team-offer-dismiss:focus-visible { outline: 2px solid #60877b; outline-offset: 1px; }
-.session-team-offer-dismiss { flex: none; width: 20px; height: 20px; display: grid; place-items: center; border: 0; border-radius: 5px; background: transparent; color: #8fa39c; }
-.session-team-offer-dismiss:hover { background: #26312e; color: #d8e4e0; }
-:root[data-theme="light"] .session-team-offer { background: #eef5f2; border-color: #c4d6d0; color: #274d42; }
-:root[data-theme="light"] .session-team-offer-accept { background: #2f6d5e; color: #fff; }
-:root[data-theme="light"] .session-team-offer-accept:hover:not(:disabled) { background: #3a8070; }
-:root[data-theme="light"] .session-team-offer-dismiss { color: #5f6f6a; }
-:root[data-theme="light"] .session-team-offer-dismiss:hover { background: #e0eae6; color: #1f2a27; }
 :root[data-theme="light"] .session-group-count { background: #edf2f0; color: #50645d; }
 :root[data-theme="light"] .session-team-block.has-unread-completion .session-group-count { color: #1f4a3d; }
 .session-row.delete-selecting { cursor: pointer; }
@@ -8323,6 +8308,13 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .team-lead-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
 .team-lead-required { width: min(440px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--management-border); border-radius: 12px; background: var(--management-card); color: var(--management-text); }
 .team-lead-required::backdrop { background: #10191588; }
+.session-notice { width: min(400px, calc(100vw - 32px)); max-height: calc(100vh - 32px); box-sizing: border-box; padding: 18px 20px 16px; border: 1px solid var(--management-border); border-radius: 12px; background: var(--management-card); color: var(--management-text); box-shadow: 0 30px 88px #000c, 0 10px 30px #0007; overflow-wrap: anywhere; }
+.session-notice::backdrop { background: #10191588; }
+.session-notice .modal-titlebar h2 { margin: 0; font-size: 16px; font-weight: 680; line-height: 1.35; }
+.session-notice .modal-titlebar .icon-button { flex: none; width: 28px; height: 28px; margin: -6px -6px 0 0; }
+.session-notice-detail { margin: 10px 0 0; font-size: 13px; line-height: 1.55; color: var(--management-muted); }
+.session-notice .decision-actions { margin-top: 16px; gap: 8px; }
+.session-notice .decision-actions button { min-width: 0; }
 .team-lead-required-heading { display: grid; grid-template-columns: 36px minmax(0, 1fr) 34px; gap: 11px; align-items: center; padding: 17px 20px; border-bottom: 1px solid var(--management-border); }
 .team-lead-required-heading h2 { margin: 0; font-size: 16px; font-weight: 680; }
 .team-lead-required-heading p { margin: 4px 0 0; color: var(--management-muted); font-size: 12px; line-height: 1.5; }

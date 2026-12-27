@@ -406,7 +406,10 @@ async function main() {
         const rows = [...${dialog}.querySelectorAll('[data-session-id="shared"]')];
         return rows.every(row => {
           const label = row.querySelector('.external-access-recovery-profile');
-          return label.textContent === row.dataset.profile && label.clientWidth > 0 && label.scrollWidth <= label.clientWidth + 1;
+          // The line names its field and carries the whole profile; it wraps
+          // rather than clipping, and nothing overflows the row.
+          return label.textContent === '配置名：' + row.dataset.profile && label.clientWidth > 0 && label.scrollWidth <= label.clientWidth + 1
+            && row.scrollWidth <= row.clientWidth + 1;
         });
       })()`), "long profile suffixes remain readable on mobile");
       await browser.evaluate(`${dialog}.querySelector('[data-profile="${prefix}b"] input').click()`);
@@ -414,6 +417,102 @@ async function main() {
       await waitFor(() => browser.evaluate(`!!${dialog}?.querySelector('[data-profile="${prefix}b"][data-result="restored"]') && !!${dialog}?.querySelector('[data-profile="${prefix}a"][data-result="skipped"]')`), "independent recovery results");
       assert(host.state.recoveryStarts.length === 1 && host.state.recoveryStarts[0].session_id === "shared" && host.state.recoveryStarts[0].profile === prefix + "b", "only selected binding starts");
     } finally { await browser.close(); await host.close(); }
+  }
+  // Profile and App ID are one fact when they are the same non-empty text:
+  // shown once, never as two identical lines. Different values keep both
+  // lines and a single value stays a single line. Both entries share the
+  // dialog: the automatic prompt (mount) and the panel's manual Connect.
+  {
+    const idRows = [
+      { key: "same", profile: "cli_same", app_id: "cli_same" },
+      { key: "diff", profile: "team-diff", app_id: "cli_diff" },
+      { key: "profile-only", profile: "team-only", app_id: undefined },
+      { key: "app-only", profile: null, app_id: "cli_only" },
+      // Empty strings count as absent: nothing extra is rendered for them.
+      { key: "empty", profile: "", app_id: "" },
+      // A long synthetic App ID must stay readable on a narrow screen.
+      { key: "long", profile: "team-long", app_id: `cli_${"x".repeat(96)}` },
+    ];
+    const rows = idRows.map(row => ({ session_id: row.key, display_name: `Agent ${row.key}`, profile: row.profile, app_id: row.app_id, general: false, feishu: true }));
+    const lines = (dialog, key) => `[...${dialog}.querySelector('[data-session-id="${key}"] .external-access-recovery-name').children].filter((el) => el.tagName === 'SMALL' && el.classList.contains('external-access-recovery-profile')).map((el) => el.textContent)`;
+    // Each line names its field; the same profile and App ID share one line.
+    const labelled = (t) => ({
+      same: [t("Profile / App ID: {v}", "cli_same")],
+      diff: [t("Profile: {v}", "team-diff"), t("App ID: {v}", "cli_diff")],
+      "profile-only": [t("Profile: {v}", "team-only")],
+      "app-only": [t("App ID: {v}", "cli_only")],
+      empty: [],
+      long: [t("Profile: {v}", "team-long"), t("App ID: {v}", `cli_${"x".repeat(96)}`)],
+    });
+    const zh = (template, value) => template.replace("Profile / App ID: {v}", "配置名 / App ID：{v}").replace("Profile: {v}", "配置名：{v}").replace("App ID: {v}", "App ID：{v}").replace("{v}", value);
+    const en = (template, value) => template.replace("{v}", value);
+    const checkRows = async (browser, dialog, label, render) => {
+      for (const [key, templates] of Object.entries(labelled(render))) {
+        const actual = await browser.evaluate(lines(dialog, key));
+        assert(JSON.stringify(actual) === JSON.stringify(templates), `${label}: ${key} lines ${JSON.stringify(actual)} != ${JSON.stringify(templates)}`);
+      }
+    };
+    // A long value wraps inside its line on a narrow screen: no horizontal
+    // overflow and the full text stays reachable.
+    const checkWraps = async (browser, dialog, key) => {
+      const geometry = await browser.evaluate(`(() => {
+        const line = ${dialog}.querySelector('[data-session-id="${key}"] .external-access-recovery-profile');
+        if (!line) return { missing: true, rows: [...${dialog}.querySelectorAll('.external-access-recovery-row')].map((row) => row.dataset.sessionId), text: ${dialog}.querySelector('[data-session-id="${key}"]')?.textContent };
+        return { overflow: line.scrollWidth - line.clientWidth, wraps: getComputedStyle(line).whiteSpace, right: line.getBoundingClientRect().right, viewport: innerWidth };
+      })()`);
+      assert(geometry.overflow <= 1 && geometry.wraps === "normal" && geometry.right <= geometry.viewport + 1, `${key} long identity must wrap on a narrow screen: ${JSON.stringify(geometry)}`);
+    };
+    // Automatic prompt: every synthetic row is offered on mount.
+    {
+      const host = await startHost({ recovery: rows });
+      const browser = await startBrowser(host.url);
+      const dialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
+      const locale = (next) => browser.evaluate(`(() => { const key = 'timem-web-locale-v1'; localStorage.setItem(key, '${next}'); window.dispatchEvent(new StorageEvent('storage', { key, oldValue: '${next === "en" ? "zh" : "en"}', newValue: '${next}' })); })()`);
+      try {
+        await browser.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+        await waitFor(() => browser.evaluate(`${dialog}?.querySelectorAll('.external-access-recovery-row').length === ${rows.length}`), "identity rows on the automatic prompt");
+        await checkRows(browser, dialog, "automatic zh", zh);
+        await locale("en");
+        await waitFor(() => browser.evaluate(`${dialog}.querySelector('[data-session-id="same"] .external-access-recovery-profile')?.textContent === 'Profile / App ID: cli_same'`), "identity labels follow the locale");
+        await checkRows(browser, dialog, "automatic en", en);
+        await checkWraps(browser, dialog, "long");
+        await locale("zh");
+        await waitFor(() => browser.evaluate(`${dialog}.querySelector('[data-session-id="same"] .external-access-recovery-profile')?.textContent === '配置名 / App ID：cli_same'`), "identity labels return to Chinese");
+        await browser.call("Emulation.clearDeviceMetricsOverride", {});
+        // Nothing was started by looking; closing sends nothing.
+        await browser.evaluate(`${dialog}.querySelector('button.secondary').click()`);
+        await waitFor(() => browser.evaluate(`!${dialog}`), "closed");
+        assert(!host.state.recoveryStarts.length, "inspecting identity lines starts nothing");
+      } finally { await browser.close(); await host.close(); }
+    }
+    // Manual Connect: the panel's request opens the same dialog with the
+    // Host's manual list, and the submit payload still names the row.
+    {
+      const host = await startHost({ settings: { general_enabled: false, feishu_profiles: ["team-diff"] } });
+      host.state.claimItems = rows;
+      const browser = await startBrowser(host.url);
+      const recoveryDialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
+      try {
+        // The sidebar may still be restoring on a fresh page: wait for the row.
+        await waitFor(() => browser.evaluate(`!!(${rowFor("External access")})`), "session list rendered");
+        await openPanel(browser, host);
+        await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);
+        await waitFor(async () => (await browser.evaluate(panelState))?.bindingStates.length === 1, "saved binding row");
+        await browser.evaluate(`document.querySelector('dialog.external-access button.external-access-connect[aria-label$=" team-diff"]').click()`);
+        await waitFor(() => browser.evaluate(`${recoveryDialog}?.querySelectorAll('.external-access-recovery-row').length === ${rows.length}`), "identity rows on the manual list");
+        assert(host.state.lastPurpose === "manual", "the panel asks for the manual list");
+        await checkRows(browser, recoveryDialog, "manual", zh);
+        // The dedup is display only: the row still identifies the binding.
+        assert(await browser.evaluate(`${recoveryDialog}.querySelector('[data-session-id="same"]').dataset.profile === 'cli_same'`), "data-profile keeps the profile");
+        const before = host.state.recoveryStarts.length;
+        await browser.evaluate(`${recoveryDialog}.querySelector('[data-session-id="same"] input').click()`);
+        await browser.evaluate(`${recoveryDialog}.querySelector('.decision-actions .primary').click()`);
+        await waitFor(() => host.state.recoveryStarts.length === before + 1, "one start request");
+        const sent = host.state.recoveryStarts[before];
+        assert(sent.session_id === "same" && sent.profile === "cli_same" && sent.mem_epoch === 7 && typeof sent.ticket === "string", `submit payload unchanged: ${JSON.stringify(sent)}`);
+        await waitFor(() => browser.evaluate(`${recoveryDialog}.querySelector('[data-session-id="same"]')?.dataset.result === "restored"`), "the row reports restored");
+      } finally { await browser.close(); await host.close(); }
+    }
   }
   for (const skip of [true, false]) {
     const recovery = ["a", "b", "c", "d"].map(id => ({ session_id: id, display_name: `Agent ${id}`, profile: id === "d" ? null : "team-a", general: id === "d" || id === "a", feishu: id !== "d" }));
