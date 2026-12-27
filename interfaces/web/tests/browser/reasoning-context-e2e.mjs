@@ -94,7 +94,18 @@ try {
   // `hello` with `server.restoring === false` is the readiness signal.
   await waitFor(() => hostRestored(received), "Host restore did not finish", 30000);
   send({ type: "session_create", command_id: "rc-session", display_name: "Reasoning context", workspace_dir: mem });
-  await waitFor(() => sessionId, "session creation failed");
+  // A cold Host's first create can take longer than the default window; the
+  // session_created projection is the success signal, and a rejected ACK with
+  // its reason fails fast instead of waiting out the timeout.
+  let createRejection = null;
+  const createTracker = (event) => { if (event.type === "command_ack" && event.command_id === "rc-session" && (event.status === "rejected" || event.status === "failed")) createRejection = `${event.status}: ${event.error ?? ""}`; };
+  socket.addEventListener("message", ({ data }) => { let event = JSON.parse(String(data)); if (event.type === "semantic_event") event = event.event; createTracker(event); });
+  // This script's waitFor swallows checker exceptions and stringifies its
+  // message, so fail-fast is a polling loop and the diagnostics are built
+  // when the wait is over.
+  const createDeadline = Date.now() + 30000;
+  while (!sessionId && !createRejection && Date.now() < createDeadline) await new Promise((r) => setTimeout(r, 50));
+  assert(sessionId, `session creation failed: ${createRejection ?? "no session_created"} acks=${JSON.stringify(received.filter((e) => e.command_id === "rc-session").map((e) => `${e.type}:${e.status ?? ""}`))}\n${logs.slice(-1500)}`);
   send({ type: "model_endpoint_upsert", command_id: "rc-endpoint", endpoint: { id: "rc-endpoint", name: "Reasoning mock", model: "reasoning-test", api_protocol: "openai-compatible", response_protocol: "xml", base_url: `http://127.0.0.1:${model.address().port}/v1`, api_key: "dummy", max_llm_input_tokens: 100000, max_llm_output_tokens: 10000, stream: true } });
   await waitFor(() => ack("rc-endpoint"), "endpoint creation failed");
   send({ type: "model_endpoint_apply", command_id: "rc-apply", session_id: sessionId, endpoint_id: "rc-endpoint" });
