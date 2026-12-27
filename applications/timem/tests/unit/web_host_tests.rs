@@ -1700,6 +1700,7 @@ fn corrupt_session_index_record_is_backed_up_while_valid_sessions_remain_usable(
             .display()
             .to_string(),
         group_id: None,
+        team_pending: None,
         ordinal: 0,
         work_instruction_selected_files: None,
     };
@@ -5606,15 +5607,15 @@ fn mcp_group_share_adds_missing_servers_to_group_peers_only() {
     add_test_mcp(&state, "a", "A", false);
     add_test_mcp(&state, "b", "B", false);
     add_test_mcp(&state, "c", "C", false);
+    // A team the Host built: the admin is the source, its one Worker the
+    // peer. A third, independent Session must stay untouched.
+    let (group_id, source) = routing_team_create(&state, "Timem dev", members_with(1));
+    let peer = new_member_of(&state, &group_id).session_id;
     {
         let mut sessions = state.sessions.lock().unwrap();
-        let group = Some("g1".to_string());
-        sessions.get_mut("session_a").unwrap().group_id = group.clone();
-        sessions.get_mut("session_b").unwrap().group_id = group;
         // The peer already uses "a"; the source has "a" and "b".
-        sessions.get_mut("session_a").unwrap().mcp_server_ids = vec!["a".into(), "b".into()];
-        sessions.get_mut("session_b").unwrap().mcp_server_ids = vec!["a".into(), "c".into()];
-        // A third Session in another group must stay untouched.
+        sessions.get_mut(&source).unwrap().mcp_server_ids = vec!["a".into(), "b".into()];
+        sessions.get_mut(&peer).unwrap().mcp_server_ids = vec!["a".into(), "c".into()];
         sessions.insert(
             "elsewhere".to_string(),
             test_web_session("elsewhere", 7, "Elsewhere".to_string()),
@@ -5631,17 +5632,17 @@ fn mcp_group_share_adds_missing_servers_to_group_peers_only() {
             accepted_at_ms: now_ms(),
             performance_sent_at_ms: None,
             command: ClientCommand::McpSessionShareGroup {
-                session_id: "session_a".into(),
+                session_id: source.clone(),
             },
         },
     );
     assert!(matches!(completion.event,
         Some(WireEvent::McpGroupShareResult {request_id, session_id, added: 1})
-        if request_id == "share" && session_id == "session_a"));
+        if request_id == "share" && session_id == source));
     // Union, never a replacement: the peer keeps "c".
-    assert_eq!(mcp_ids(&state, "session_b"), ["a", "b", "c"]);
+    assert_eq!(mcp_ids(&state, &peer), ["a", "b", "c"]);
     assert_eq!(
-        mcp_ids(&state, "session_a"),
+        mcp_ids(&state, &source),
         ["a", "b"],
         "the source is unchanged"
     );
@@ -5660,7 +5661,7 @@ fn mcp_group_share_adds_missing_servers_to_group_peers_only() {
         TEST_PORT,
         Some("share-again"),
         ClientCommand::McpSessionShareGroup {
-            session_id: "session_a".to_string(),
+            session_id: source.clone(),
         },
     )
     .unwrap()
@@ -5673,7 +5674,7 @@ fn mcp_group_share_adds_missing_servers_to_group_peers_only() {
         events.try_recv().is_err(),
         "no private reports or redundant updates are broadcast"
     );
-    assert_eq!(mcp_ids(&state, "session_b"), ["a", "b", "c"]);
+    assert_eq!(mcp_ids(&state, &peer), ["a", "b", "c"]);
 }
 
 #[test]
@@ -5697,31 +5698,55 @@ fn mcp_group_share_without_a_group_or_servers_changes_nothing() {
         WireEvent::McpGroupShareResult { added: 0, .. }
     ));
     assert!(mcp_ids(&state, "session_b").is_empty());
+    // A team of two, admin first: empty source, then identical selection;
+    // neither makes a follower independent.
+    let (group_id, admin) = routing_team_create(&state, "Timem dev", members_with(1));
+    let worker = new_member_of(&state, &group_id).session_id;
+    let reply = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("no-change"),
+        ClientCommand::McpSessionShareGroup {
+            session_id: admin.clone(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        reply,
+        Some(WireEvent::McpGroupShareResult { added: 0, .. })
+    ));
+    // Identical selection on both sides: still nothing to add, and neither
+    // is turned into a follower by it.
     {
         let mut sessions = state.sessions.lock().unwrap();
-        for session in sessions.values_mut() {
-            session.group_id = Some("group".into());
+        for id in [&admin, &worker] {
+            let session = sessions.get_mut(id).unwrap();
+            session.mcp_server_ids = vec!["a".into()];
             session.mcp_selection_customized = false;
         }
     }
-    // Empty source, then identical selection: neither makes a follower independent.
-    for source in ["session_b", "session_a"] {
-        let reply = handle_command_with_id(
-            &state,
-            TEST_PORT,
-            Some("no-change"),
-            ClientCommand::McpSessionShareGroup {
-                session_id: source.into(),
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            reply,
-            Some(WireEvent::McpGroupShareResult { added: 0, .. })
-        ));
-        let mut sessions = state.sessions.lock().unwrap();
-        assert!(sessions.values().all(|s| !s.mcp_selection_customized));
-        sessions.get_mut("session_b").unwrap().mcp_server_ids = vec!["a".into()];
+    let reply = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("no-change"),
+        ClientCommand::McpSessionShareGroup {
+            session_id: worker.clone(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        reply,
+        Some(WireEvent::McpGroupShareResult { added: 0, .. })
+    ));
+    {
+        // Scoped: the next command takes the session lock itself.
+        let sessions = state.sessions.lock().unwrap();
+        assert!(
+            [&admin, &worker]
+                .iter()
+                .all(|id| !sessions[*id].mcp_selection_customized),
+            "a no-op share never makes a follower independent"
+        );
     }
     assert_eq!(
         handle_command_with_id(
@@ -6495,6 +6520,7 @@ fn missing_workspace_session_restores_with_silent_fallback_without_losing_metada
             last_turn_id: Some("turn_before_workspace_removal".to_string()),
             raw_chat_history_path: history_path.display().to_string(),
             group_id: None,
+            team_pending: None,
             ordinal: 0,
             work_instruction_selected_files: None,
         })
@@ -8232,765 +8258,677 @@ fn history_page_command_skips_malformed_records_without_breaking_cursor() {
     assert!(has_more);
 }
 
-#[test]
-fn session_group_validation_rejects_case_insensitive_duplicate_names() {
-    let groups = vec![
-        SessionGroup {
-            id: "group-a".to_string(),
-            name: "Work".to_string(),
-            system_prompt: String::new(),
-            lead_session_id: None,
-            lead_unled_legacy: false,
-        },
-        SessionGroup {
-            id: "group-b".to_string(),
-            name: "work".to_string(),
-            system_prompt: String::new(),
-            lead_session_id: None,
-            lead_unled_legacy: false,
-        },
-    ];
-    assert_eq!(
-        crate::session_groups::validate_session_groups(&groups).unwrap_err(),
-        "session_group_name_duplicate"
-    );
-}
+// ---------------------------------------------------------------------------
+// Teams (v2): the manifest is the authority. Members are created by the
+// team commands, named `<role>-<index>`, never renamed, re-roled or moved;
+// a pre-roles team is frozen until the user confirms its mapping.
+// ---------------------------------------------------------------------------
 
-#[test]
-fn session_groups_create_session_in_group_persist_and_reject_delete_while_nonempty() {
-    let state = routing_test_state();
-    let workspace = std::env::temp_dir().join(unique_web_id("session_group_workspace"));
-    std::fs::create_dir_all(&workspace).unwrap();
-
-    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupCreate {
-            name: "Projects".to_string(),
-        },
-    )
-    .unwrap() else {
-        panic!("expected session groups update");
-    };
-    assert_eq!(groups.len(), 1);
-    let group_id = groups[0].id.clone();
-
-    let Some(WireEvent::SessionCreated { session }) = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionCreate {
-            model_endpoint_id: None,
-            display_name: Some("Grouped work".to_string()),
-            workspace_dir: Some(workspace.display().to_string()),
-            group_id: Some(group_id.clone()),
-            env: BTreeMap::new(),
-        },
-    )
-    .unwrap() else {
-        panic!("expected grouped session creation");
-    };
-    let session_id = session.session_id.clone();
-    assert_eq!(session.group_id.as_deref(), Some(group_id.as_str()));
-    assert_eq!(
-        current_session_store(&state)
-            .unwrap()
-            .load_session(&session_id)
-            .unwrap()
-            .unwrap()
-            .group_id
-            .as_deref(),
-        Some(group_id.as_str())
-    );
-    let snapshot = snapshot_for(&state, TEST_PORT);
-    // The creation event listed the empty team; after the join the same
-    // projection reports the one member without a lead. Everything else
-    // about the team is unchanged.
-    let mut joined = groups.clone();
-    joined[0].needs_lead = true;
-    assert_eq!(snapshot.session_groups, joined);
-    assert_eq!(
-        snapshot
-            .sessions
-            .iter()
-            .find(|session| session.session_id == session_id)
-            .unwrap()
-            .group_id
-            .as_deref(),
-        Some(group_id.as_str())
-    );
-
-    let error = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupDelete {
-            group_id: group_id.clone(),
-        },
-    )
-    .unwrap_err();
-    assert_eq!(error, "session_group_not_empty");
-    // The MEM state still holds the teams (identities only; `needs_lead` is
-    // derived by the Host and is not part of the stored record).
-    let stored: Vec<crate::session_groups::SessionGroupSummary> = current_mem_state(&state)
-        .unwrap()
-        .session_groups
-        .iter()
-        .cloned()
-        .map(Into::into)
-        .collect();
-    assert_eq!(stored.len(), groups.len());
-    assert_eq!(stored[0].id, groups[0].id);
-    assert_eq!(stored[0].name, groups[0].name);
-    assert!(!stored[0].has_system_prompt);
-    assert!(state.sessions.lock().unwrap().contains_key(&session_id));
-    assert_eq!(
-        current_session_store(&state)
-            .unwrap()
-            .load_session(&session_id)
-            .unwrap()
-            .unwrap()
-            .group_id
-            .as_deref(),
-        Some(group_id.as_str())
-    );
-    let _ = std::fs::remove_dir_all(workspace);
-}
-
-#[test]
-fn session_create_rejects_unknown_group_without_leaving_a_session() {
-    let state = routing_test_state();
-    let session_ids_before = state
-        .sessions
-        .lock()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-
-    let error = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionCreate {
-            model_endpoint_id: None,
-            display_name: Some("Invalid group".to_string()),
-            workspace_dir: None,
-            group_id: Some("missing-group".to_string()),
-            env: BTreeMap::new(),
-        },
-    )
-    .unwrap_err();
-
-    assert_eq!(error, "session_group_not_found");
-    assert_eq!(
-        state
-            .sessions
-            .lock()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>(),
-        session_ids_before
-    );
-}
-
-#[test]
-fn session_group_reorder_updates_and_persists_exact_existing_groups() {
-    let state = routing_test_state();
-    for name in ["First", "Second"] {
-        handle_command(
-            &state,
-            TEST_PORT,
-            ClientCommand::SessionGroupCreate {
-                name: name.to_string(),
-            },
-        )
-        .unwrap();
-    }
-    let mut reordered = current_mem_state(&state).unwrap().session_groups;
-    reordered.reverse();
-
-    let event = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupsReorder {
-            groups: reordered.clone(),
-        },
-    )
-    .unwrap();
-
-    let reordered_summaries: Vec<crate::session_groups::SessionGroupSummary> =
-        reordered.iter().cloned().map(Into::into).collect();
-    assert!(matches!(
-        event,
-        Some(WireEvent::SessionGroupsUpdated { groups }) if groups == reordered_summaries
-    ));
-    assert_eq!(current_mem_state(&state).unwrap().session_groups, reordered);
-    let persisted = load_session_groups(&state.mem.lock().unwrap().layout.memory_dir()).unwrap();
-    assert_eq!(persisted, reordered);
-}
-
-#[test]
-fn session_group_reorder_rejects_changed_membership() {
-    let state = routing_test_state();
-    let error = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupsReorder {
-            groups: vec![SessionGroup {
-                id: "unknown".to_string(),
-                name: "Unknown".to_string(),
-                system_prompt: String::new(),
-                lead_session_id: None,
-                lead_unled_legacy: false,
-            }],
-        },
-    )
-    .unwrap_err();
-
-    assert_eq!(error, "session_group_reorder_membership_changed");
-}
-
-#[test]
-fn session_reorder_updates_same_group_ordinals_and_persists_them() {
-    let state = routing_test_state();
-    let event = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionReorder {
-            group_id: None,
-            session_ids: vec!["session_b".to_string(), "session_a".to_string()],
-        },
-    )
-    .unwrap();
-
-    assert!(matches!(
-        event,
-        Some(WireEvent::SessionOrderUpdated { group_id: None, session_ids })
-            if session_ids == ["session_b", "session_a"]
-    ));
-    let sessions = state.sessions.lock().unwrap();
-    assert_eq!(sessions["session_b"].ordinal, 0);
-    assert_eq!(sessions["session_a"].ordinal, 1);
-    drop(sessions);
-    let store = current_session_store(&state).unwrap();
-    assert_eq!(store.load_session("session_b").unwrap().unwrap().ordinal, 0);
-    assert_eq!(store.load_session("session_a").unwrap().unwrap().ordinal, 1);
-}
-
-#[test]
-fn session_reorder_rejects_cross_group_membership() {
-    let state = routing_test_state();
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .get_mut("session_a")
-        .unwrap()
-        .group_id = Some("other-group".to_string());
-
-    let error = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionReorder {
-            group_id: None,
-            session_ids: vec!["session_b".to_string(), "session_a".to_string()],
-        },
-    )
-    .unwrap_err();
-
-    assert_eq!(error, "session_reorder_membership_changed");
-    assert_eq!(state.sessions.lock().unwrap()["session_a"].ordinal, 0);
-    assert_eq!(state.sessions.lock().unwrap()["session_b"].ordinal, 1);
-}
-
-/// A Session moves into a team, between teams, and out again. Each move is
-/// persisted on the Session (the only stored fact), appends at the end of the
-/// destination bucket, and is announced with the `session_group_changed`
-/// event the Web protocol already carried. Unknown teams fail closed.
-#[test]
-fn session_group_move_persists_membership_and_publishes_change() {
-    let state = routing_test_state();
-    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupCreate {
-            name: "Core".to_string(),
-        },
-    )
-    .unwrap() else {
-        panic!("expected groups");
-    };
-    let core = groups[0].id.clone();
-    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupCreate {
-            name: "Web".to_string(),
-        },
-    )
-    .unwrap() else {
-        panic!("expected groups");
-    };
-    let web = groups[1].id.clone();
-
-    let Some(WireEvent::SessionGroupChanged {
-        session_id,
+pub(super) fn routing_team_create(
+    state: &AppState,
+    name: &str,
+    members: crate::server::SessionGroupCreateMembers,
+) -> (String, String) {
+    let Some(WireEvent::SessionGroupCreated {
         group_id,
-    }) = handle_command(
-        &state,
+        admin_session_id,
+        ..
+    }) = handle_command_with_id(
+        state,
         TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: "session_a".to_string(),
-            group_id: Some(core.clone()),
+        Some(&unique_web_id("team_create")),
+        ClientCommand::SessionGroupCreate {
+            name: name.to_string(),
+            members,
         },
     )
     .unwrap()
     else {
-        panic!("move must publish session_group_changed");
+        panic!("session_group_created");
     };
-    assert_eq!(session_id, "session_a");
-    assert_eq!(group_id.as_deref(), Some(core.as_str()));
-    {
+    (group_id, admin_session_id)
+}
+
+fn none_members() -> crate::server::SessionGroupCreateMembers {
+    crate::server::SessionGroupCreateMembers::default()
+}
+
+/// The product defaults beside the admin (0/2/1), as the wire sends them
+/// when `members` is absent.
+fn default_members() -> crate::server::SessionGroupCreateMembers {
+    let Some(crate::server::ClientCommand::SessionGroupCreate { members, .. }) =
+        serde_json::from_str::<crate::server::ClientCommand>(
+            r#"{"type":"session_group_create","name":"Timem dev"}"#,
+        )
+        .ok()
+    else {
+        panic!("session_group_create deserializes without members");
+    };
+    assert_eq!(
+        (
+            members.admin,
+            members.aesthetic,
+            members.worker,
+            members.quality
+        ),
+        (0, 0, 2, 1)
+    );
+    members
+}
+
+/// `members: {}` on the wire is exactly one admin and nobody else.
+#[test]
+fn empty_members_on_the_wire_is_the_admin_alone() {
+    let Some(crate::server::ClientCommand::SessionGroupCreate { members, .. }) =
+        serde_json::from_str::<crate::server::ClientCommand>(
+            r#"{"type":"session_group_create","name":"Timem dev","members":{}}"#,
+        )
+        .ok()
+    else {
+        panic!("session_group_create deserializes with empty members");
+    };
+    assert_eq!(members.total(), 0);
+}
+
+pub(super) fn members_with(worker: u32) -> crate::server::SessionGroupCreateMembers {
+    crate::server::SessionGroupCreateMembers {
+        worker,
+        ..Default::default()
+    }
+}
+
+fn group_summary(state: &AppState, group_id: &str) -> crate::session_groups::SessionGroupSummary {
+    current_mem_state(state)
+        .unwrap()
+        .session_groups
+        .iter()
+        .find(|group| group.id == group_id)
+        .map(Into::into)
+        .unwrap()
+}
+
+fn member_of<'a>(
+    summary: &'a crate::session_groups::SessionGroupSummary,
+    name: &str,
+) -> &'a crate::session_groups::TeamMemberSummary {
+    summary
+        .members
+        .iter()
+        .find(|member| member.display_name == name)
+        .unwrap_or_else(|| panic!("{name} in {:?}", summary.members))
+}
+
+fn session_row(state: &AppState, session_id: &str) -> crate::server::WebSession {
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .cloned()
+        .unwrap()
+}
+
+/// Replaces the model of an Agent the Host created (a team member) with a
+/// capture model, in place: same Session, same context, same worker name.
+/// The Host's worker is shut down first; the replacement is registered on
+/// the row exactly as `register_capture_worker_with_model` does, so the
+/// Host's turn paths, roster sync and history keep working.
+pub(super) fn attach_capture_model(
+    state: &AppState,
+    session_id: &str,
+    prompts: Arc<Mutex<Vec<String>>>,
+) {
+    wait_until_session_idle(state, session_id);
+    let (context_id, display_name, current_dir) = {
         let sessions = state.sessions.lock().unwrap();
-        assert_eq!(
-            sessions["session_a"].group_id.as_deref(),
-            Some(core.as_str())
-        );
-        assert_eq!(
-            sessions["session_a"].ordinal, 0,
-            "first member of an empty team"
-        );
-    }
-    assert_eq!(
-        current_session_store(&state)
-            .unwrap()
-            .load_session("session_a")
-            .unwrap()
-            .unwrap()
-            .group_id
-            .as_deref(),
-        Some(core.as_str()),
-        "membership is persisted with the Session"
-    );
-
-    // Joining a second member appends after the first; moving the first one
-    // out to another team leaves the second's ordinal untouched.
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: "session_b".to_string(),
-            group_id: Some(core.clone()),
-        },
-    )
-    .unwrap();
-    assert_eq!(state.sessions.lock().unwrap()["session_b"].ordinal, 1);
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: "session_a".to_string(),
-            group_id: Some(web.clone()),
-        },
-    )
-    .unwrap();
-    assert_eq!(state.sessions.lock().unwrap()["session_b"].ordinal, 1);
-    assert_eq!(
-        state.sessions.lock().unwrap()["session_a"]
-            .group_id
-            .as_deref(),
-        Some(web.as_str())
-    );
-
-    // `None` moves the Session out of every team.
-    let Some(WireEvent::SessionGroupChanged { group_id, .. }) = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: "session_a".to_string(),
-            group_id: None,
-        },
-    )
-    .unwrap() else {
-        panic!("move out must publish session_group_changed");
+        let session = &sessions[session_id];
+        (
+            session.contexts[0].context_id.clone(),
+            session.display_name.clone(),
+            session.current_dir.clone(),
+        )
     };
-    assert_eq!(group_id, None);
-    assert_eq!(state.sessions.lock().unwrap()["session_a"].group_id, None);
-
-    // An idempotent move is accepted and still announced, so a reconnecting
-    // client converges on the Host state.
-    let event = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: "session_a".to_string(),
-            group_id: None,
-        },
-    )
-    .unwrap();
-    assert!(matches!(event, Some(WireEvent::SessionGroupChanged { .. })));
-
-    // Fail closed on an unknown team or Session; nothing changes.
-    let error = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: "session_b".to_string(),
-            group_id: Some("missing-team".to_string()),
-        },
-    )
-    .unwrap_err();
-    assert_eq!(error, "session_group_not_found");
-    assert_eq!(
-        state.sessions.lock().unwrap()["session_b"]
-            .group_id
-            .as_deref(),
-        Some(core.as_str())
-    );
-    let error = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: "missing_session".to_string(),
-            group_id: None,
-        },
-    )
-    .unwrap_err();
-    assert_eq!(error, "session_not_found");
-}
-
-/// The resident team block is Host-derived and follows membership live:
-/// a member's next model request names its teammates (display name and
-/// mailbox id), the block re-renders after a peer joins/leaves or a peer is
-/// renamed, and leaving the team removes the slot from the next request.
-#[test]
-fn resident_team_block_follows_membership_renames_and_leaving() {
-    let state = routing_test_state();
-    let prompts = Arc::new(Mutex::new(Vec::new()));
-    let alice = register_direct_resume_capture_worker(&state, Arc::clone(&prompts));
-    // A real second Session with its own mailbox so the roster has an id.
-    let bob = register_real_worker(&state, "Bob");
+    let worker_ids = {
+        let sessions = state.sessions.lock().unwrap();
+        sessions[session_id]
+            .workers
+            .iter()
+            .map(|worker| worker.worker_id.clone())
+            .collect::<Vec<_>>()
+    };
     {
-        let mut sessions = state.sessions.lock().unwrap();
-        sessions.get_mut(&bob).unwrap().display_name = "Bob".to_string();
-        sessions.get_mut(&alice).unwrap().display_name = "Alice".to_string();
+        let mut manager = state.manager.lock().unwrap();
+        for worker_id in &worker_ids {
+            manager.shutdown_worker(worker_id).unwrap();
+        }
     }
-    let bob_mailbox = "id_bob00001";
-    {
-        let path = mailbox_state_path(&state, &bob).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&json!({"mailbox_name": bob_mailbox, "entries": []})).unwrap(),
+    let worker_dir = std::env::temp_dir().join(format!("timem_web_member_{}", now_ms()));
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    let core = AgentCore::new(
+        STATIC_PROMPT,
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &worker_dir,
+    );
+    let config = state.template.settings.lock().unwrap().config.clone();
+    let worker_id = state
+        .manager
+        .lock()
+        .unwrap()
+        .spawn_worker_in_session_with_model_client(
+            core,
+            config,
+            CoreSessionWorkerWorkspace::new(
+                Path::new(&current_dir),
+                worker_dir.join("audit.json"),
+                "test-web",
+                "local",
+            ),
+            session_id.to_string(),
+            context_id.clone(),
+            Some(display_name),
+            None,
+            DirectResumePromptCaptureModel { prompts },
         )
         .unwrap();
+    let mut sessions = state.sessions.lock().unwrap();
+    let session = sessions.get_mut(session_id).unwrap();
+    let slot = session
+        .contexts
+        .iter_mut()
+        .position(|context| context.context_id == context_id)
+        .unwrap_or(0);
+    session.contexts[slot].worker_ids = vec![worker_id.clone()];
+    for worker in &mut session.workers {
+        if worker_ids.contains(&worker.worker_id) || worker.context_id == context_id {
+            worker.worker_id = worker_id.clone();
+            worker.context_id = context_id.clone();
+            worker.state = "ready".to_string();
+        }
     }
-    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupCreate {
-            name: "Timem dev".to_string(),
-        },
-    )
-    .unwrap() else {
-        panic!("expected groups");
-    };
-    let team = groups[0].id.clone();
-    // Bob joins first; Alice (capture worker) joins second, which must push
-    // Bob's roster into Alice's Core without any Turn.
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: bob.clone(),
-            group_id: Some(team.clone()),
-        },
-    )
-    .unwrap();
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: alice.clone(),
-            group_id: Some(team.clone()),
-        },
-    )
-    .unwrap();
-
-    // No team text before the first request after joining; the next request
-    // carries the roster with Bob's name and mailbox, never Alice herself.
-    submit_and_drive_direct_resume(&state, &alice, &prompts);
-    let prompt = prompts.lock().unwrap().last().unwrap().clone();
-    let roster_at = prompt
-        .find("\nRESIDENT DELTA: team members\n")
-        .expect("resident_team slot");
-    // Only the rendered roster is asserted, never the prompt after it: the
-    // sentence is read as the one line right after the member line.
-    let roster = &prompt[roster_at..];
     assert!(
-        roster.contains("You are currently in team \"Timem dev\". Other members:"),
-        "{roster}"
+        !session.workers.is_empty(),
+        "a Host-created member has a worker row"
     );
-    assert!(roster.contains("- Bob (id_bob00001)"), "{roster}");
-    assert!(
-        !roster.contains("- Alice"),
-        "a roster never lists its reader: {roster}"
-    );
-    let (_, after_member) = roster
-        .split_once("- Bob (id_bob00001)\n")
-        .expect("the member line");
-    assert_eq!(
-        after_member.lines().next(),
-        Some("Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents."),
-        "the line right after the member line is the one collaboration sentence"
-    );
-
-    // Renaming Bob re-renders Alice's block on her next request.
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionRename {
-            session_id: bob.clone(),
-            display_name: "Bobby".to_string(),
-        },
-    )
-    .unwrap();
-    submit_and_drive_direct_resume(&state, &alice, &prompts);
-    let prompt = prompts.lock().unwrap().last().unwrap().clone();
-    assert!(prompt.contains("- Bobby (id_bob00001)"), "{prompt}");
-
-    // Bob leaving drops him from Alice's roster.
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: bob.clone(),
-            group_id: None,
-        },
-    )
-    .unwrap();
-    submit_and_drive_direct_resume(&state, &alice, &prompts);
-    let prompt = prompts.lock().unwrap().last().unwrap().clone();
-    assert!(!prompt.contains("Bobby"), "{prompt}");
-    assert!(prompt.contains("(no other members yet)"), "{prompt}");
-
-    // Alice leaving removes the slot entirely.
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: alice.clone(),
-            group_id: None,
-        },
-    )
-    .unwrap();
-    submit_and_drive_direct_resume(&state, &alice, &prompts);
-    let prompt = prompts.lock().unwrap().last().unwrap().clone();
-    // The tool manifest mentions the slot id in prose; only the slot
-    // boundary itself must be gone.
-    assert!(
-        !prompt.contains("\nRESIDENT DELTA: team members\n") && !prompt.contains("Other members:"),
-        "leaving removes the slot: {prompt}"
-    );
+    session.primary_worker_id = worker_id;
+    session.active_context_id = context_id;
+    // The shutdown above surfaced as `stopped`; the replacement is live.
+    session.state = "ready".to_string();
+    drop(sessions);
+    // Let the stopped worker's events drain before the test submits.
+    wait_until_session_idle(state, session_id);
+    // A real worker receives its team's roster and prompt when it binds;
+    // the replacement is bound here.
+    sync_team_rosters(state, &[session_id.to_string()]).unwrap();
 }
 
 #[test]
-fn resident_team_block_follows_a_teammate_minting_its_mailbox() {
+fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
     let state = routing_test_state();
-    let prompts = Arc::new(Mutex::new(Vec::new()));
-    let alice = register_direct_resume_capture_worker(&state, Arc::clone(&prompts));
-    let bob = register_real_worker(&state, "Bob");
-    {
-        let mut sessions = state.sessions.lock().unwrap();
-        sessions.get_mut(&bob).unwrap().display_name = "Bob".to_string();
-        sessions.get_mut(&alice).unwrap().display_name = "Alice".to_string();
-    }
-    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupCreate {
-            name: "Timem dev".to_string(),
-        },
-    )
-    .unwrap() else {
-        panic!("expected groups");
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_system"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let alice_prompts = Arc::new(Mutex::new(Vec::new()));
+    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
+    let outsider_prompts = Arc::new(Mutex::new(Vec::new()));
+    // Alice (admin) and Bob (worker) are created by the team command, then
+    // given a capture model in place; the outsider stays independent.
+    let (team, alice) = routing_team_create(&state, "Timem dev", members_with(1));
+    let summary = group_summary(&state, &team);
+    let bob = member_of(&summary, "Worker-1").session_id.clone();
+    attach_capture_model(&state, &alice, Arc::clone(&alice_prompts));
+    attach_capture_model(&state, &bob, Arc::clone(&bob_prompts));
+    let outsider = register_direct_resume_capture_worker(&state, Arc::clone(&outsider_prompts));
+    let (other_team, other_admin) = routing_team_create(&state, "Reviewers", none_members());
+    // The dialog only opens from a member; every command names that member.
+    let as_member = |requester: &str| {
+        let get = {
+            let requester = requester.to_string();
+            move |group_id: &str| ClientCommand::SessionGroupSystemPromptGet {
+                session_id: requester.clone(),
+                group_id: group_id.into(),
+            }
+        };
+        let update = {
+            let requester = requester.to_string();
+            move |group_id: &str, text: &str, previous: &str| {
+                ClientCommand::SessionGroupSystemPromptUpdate {
+                    session_id: requester.clone(),
+                    group_id: group_id.into(),
+                    text: text.into(),
+                    previous: previous.into(),
+                }
+            }
+        };
+        (get, update)
     };
-    let team = groups[0].id.clone();
-    for member in [&bob, &alice] {
-        handle_command(
-            &state,
-            TEST_PORT,
-            ClientCommand::SessionGroupMove {
-                session_id: member.clone(),
-                group_id: Some(team.clone()),
-            },
-        )
-        .unwrap();
-    }
-    // Bob never used his mailbox: Alice's roster carries the placeholder.
-    submit_and_drive_direct_resume(&state, &alice, &prompts);
-    let prompt = prompts.lock().unwrap().last().unwrap().clone();
-    assert!(prompt.contains("- Bob ((no mailbox yet))"), "{prompt}");
+    let get = |group_id: &str| as_member(&alice).0(group_id);
+    let update =
+        |group_id: &str, text: &str, previous: &str| as_member(&alice).1(group_id, text, previous);
+    let call = |id: &str, cmd| handle_command_with_id(&state, TEST_PORT, Some(id), cmd);
 
-    // Bob opens his mailbox (any mailbox use mints the address). The Host
-    // must re-render every teammate's roster, not only Bob's own slot.
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::MailboxGet {
-            session_id: bob.clone(),
-        },
-    )
-    .unwrap();
-    let bob_mailbox = read_local_mailbox_name(&state, &bob).expect("Bob's mailbox was minted");
-    assert_ne!(bob_mailbox, "(no mailbox yet)");
-    submit_and_drive_direct_resume(&state, &alice, &prompts);
-    let prompt = prompts.lock().unwrap().last().unwrap().clone();
+    // Private (never logged/replayed) and request/response (never broadcast).
+    assert!(get(&team).result_is_sensitive() && get(&team).result_is_direct());
     assert!(
-        prompt.contains(&format!("- Bob ({bob_mailbox})")),
-        "Alice's roster must follow Bob's minted mailbox: {prompt}"
+        update(&team, "x", "").result_is_sensitive() && update(&team, "x", "").result_is_direct()
     );
-    assert!(!prompt.contains("(no mailbox yet)"), "{prompt}");
-}
 
-#[test]
-fn queued_dispatch_refreshes_the_roster_before_the_model_request() {
-    let state = routing_test_state();
-    let prompts = Arc::new(Mutex::new(Vec::new()));
-    let alice = register_direct_resume_capture_worker(&state, Arc::clone(&prompts));
-    let bob = register_real_worker(&state, "Bob");
-    {
-        let mut sessions = state.sessions.lock().unwrap();
-        sessions.get_mut(&bob).unwrap().display_name = "Bob".to_string();
-        sessions.get_mut(&alice).unwrap().display_name = "Alice".to_string();
-    }
-    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupCreate {
-            name: "Timem dev".to_string(),
-        },
-    )
-    .unwrap() else {
-        panic!("expected groups");
+    // Members exist before the prompt; the empty read is the baseline.
+    assert!(
+        matches!(call("read-empty", get(&team)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult {
+        group_id, request_id, text,
+    }) if group_id == team && request_id == "read-empty" && text.is_empty())
+    );
+
+    let text = "Team rule {{CURRENT_PROTOCOL_LANG}}: answer in the team's language.";
+    let mut events = state.events.subscribe();
+    assert!(
+        matches!(call("save-team", update(&team, text, "")).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult {
+        group_id, request_id, text: saved,
+    }) if group_id == team && request_id == "save-team" && saved == text)
+    );
+    // The only broadcast is the groups list, and it carries identities plus
+    // the "has a prompt" flag, never the prompt. The snapshot is the same.
+    // The semantic envelope carries the list; only the requester's direct
+    // result may hold the text.
+    let WireEvent::SemanticEvent { event, .. } = events.try_recv().unwrap() else {
+        panic!("expected the groups list after a prompt update");
     };
-    let team = groups[0].id.clone();
-    for member in [&bob, &alice] {
-        handle_command(
-            &state,
-            TEST_PORT,
-            ClientCommand::SessionGroupMove {
-                session_id: member.clone(),
-                group_id: Some(team.clone()),
-            },
-        )
-        .unwrap();
-    }
-    // Queue a message while Alice is busy, then let the Turn end.
-    start_web_turn(&state, &alice, "first").unwrap();
-    // Bob mints his mailbox while the message is queued: no membership event
-    // re-renders Alice's roster, so the queued request must refresh itself.
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::MailboxGet {
-            session_id: bob.clone(),
-        },
-    )
-    .unwrap();
-    let bob_mailbox = read_local_mailbox_name(&state, &bob).expect("Bob's mailbox was minted");
-    assert_ne!(bob_mailbox, "(no mailbox yet)");
+    let WireEvent::SessionGroupsUpdated { groups } = *event else {
+        panic!("expected the groups list");
+    };
+    let wire = serde_json::to_string(&WireEvent::SessionGroupsUpdated { groups }).unwrap();
+    assert!(
+        !wire.contains("Team rule") && !wire.contains("CURRENT_PROTOCOL_LANG"),
+        "{wire}"
+    );
+    assert!(wire.contains("\"has_system_prompt\":true"), "{wire}");
+    assert!(events.try_recv().is_err());
+    let snapshot = serde_json::to_string(&snapshot_for(&state, TEST_PORT).session_groups).unwrap();
+    assert!(
+        !snapshot.contains("Team rule") && snapshot.contains("\"has_system_prompt\":true"),
+        "{snapshot}"
+    );
+    assert!(
+        !serde_json::to_string(&state.sessions.lock().unwrap()[&alice])
+            .unwrap()
+            .contains("Team rule"),
+        "the team prompt is never copied onto a member row"
+    );
+    assert_eq!(
+        call("stale", update(&team, "other", "")).unwrap_err(),
+        "session_group_system_prompt_conflict"
+    );
+    assert_eq!(
+        call("unknown", get("missing-team")).unwrap_err(),
+        "session_group_system_prompt_not_member"
+    );
+    assert!(
+        call("save-other", update(&other_team, "REVIEW_RULE", "")).is_err(),
+        "a member of one team cannot write another team's prompt"
+    );
+    let too_long = "x".repeat(agent_core::MAX_USER_SYSTEM_PROMPT_BYTES + 1);
+    assert_eq!(
+        call("too-long", update(&team, &too_long, text)).unwrap_err(),
+        "user_system_prompt_too_large"
+    );
+    let manifest_path = state
+        .mem
+        .lock()
+        .unwrap()
+        .layout
+        .memory_dir()
+        .join("session_groups.json");
+    assert!(
+        manifest_path.starts_with(&root),
+        "the manifest lives under the test MEM: {}",
+        manifest_path.display()
+    );
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let on_disk = on_disk.as_array().unwrap();
+    assert!(
+        on_disk
+            .iter()
+            .any(|group| group["id"] == team && group["system_prompt"] == text),
+        "{on_disk:?}"
+    );
+    assert!(
+        on_disk
+            .iter()
+            .any(|group| group["id"] == other_team && group.get("system_prompt").is_none()),
+        "the other team has no prompt: {on_disk:?}"
+    );
+
+    // Every member's Core receives the team's prompt as its own resident
+    // section after its own prompt, never inside the roster; a non-member
+    // never sees it. The member's own custom prompt is kept.
     handle_command_with_id(
         &state,
         TEST_PORT,
-        Some("queue-roster"),
-        ClientCommand::TurnSubmit {
+        Some("alice-own-prompt"),
+        ClientCommand::SessionSystemPromptUpdate {
             session_id: alice.clone(),
-            text: "queued".to_string(),
-            attachment_ids: None,
-            input_kind: None,
-            source_turn_id: None,
-            role_id: None,
-            role_ids: Vec::new(),
+            text: "ALICE_OWN_RULE".into(),
+            previous: "".into(),
         },
     )
-    .unwrap()
-    .expect("enqueue returns the Host projection");
-    {
-        let mut sessions = state.sessions.lock().unwrap();
-        let session = sessions.get_mut(&alice).unwrap();
-        session.active_turn_id = None;
-        session.pending_turn_id = None;
-        session.state = "ready".to_string();
+    .unwrap();
+    let agent_text = "ALICE_OWN_RULE";
+    for (sid, prompts) in [
+        (&alice, &alice_prompts),
+        (&bob, &bob_prompts),
+        (&outsider, &outsider_prompts),
+    ] {
+        submit_and_drive_direct_resume(&state, sid, prompts);
     }
-    let prompts_before = prompts.lock().unwrap().len();
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::MessageQueueSendNow {
-            session_id: alice.clone(),
-            queued_command_id: "queue-roster".to_string(),
-        },
-    )
-    .unwrap();
-    wait_until_session_idle(&state, &alice);
-    let prompts = prompts.lock().unwrap();
-    assert!(
-        prompts.len() > prompts_before,
-        "the queued message ran: {prompts:?}"
-    );
-    let prompt = prompts.last().unwrap();
-    // The dispatch re-rendered the roster: Bob's real address replaced the
-    // placeholder, so Alice can address him without guessing.
-    assert!(
-        prompt.contains(&format!("- Bob ({bob_mailbox})")),
-        "stale roster on queued dispatch: {prompt}"
-    );
-    assert!(!prompt.contains("(no mailbox yet)"), "{prompt}");
-}
-
-#[test]
-fn deleting_unknown_session_group_is_rejected() {
-    let state = routing_test_state();
-
-    let error = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupDelete {
-            group_id: "missing-group".to_string(),
-        },
-    )
-    .unwrap_err();
-
-    assert_eq!(error, "session_group_not_found");
-    assert!(current_mem_state(&state).unwrap().session_groups.is_empty());
-}
-
-#[test]
-fn empty_session_group_can_be_deleted() {
-    let state = routing_test_state();
-    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupCreate {
-            name: "Empty group".to_string(),
-        },
-    )
-    .unwrap() else {
-        panic!("expected session groups update");
+    // The additional system prompts open the Resident area right after the
+    // static prompt: the Agent's own first, then the team's.
+    let team_section = |prompt: &str| -> String {
+        let at = prompt
+            .find("RESIDENT DELTA: team's additional system prompt\n")
+            .unwrap_or(prompt.len());
+        let end = prompt[at..]
+            .find("\n[BEGIN DELTA delta_id:")
+            .map(|offset| at + offset)
+            .unwrap_or(prompt.len());
+        prompt[at..end].to_string()
     };
-    let group_id = groups[0].id.clone();
+    {
+        let prompts = alice_prompts.lock().unwrap();
+        let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompts[0]);
+        assert!(!system.contains(agent_text));
+        assert!(
+            dynamic
+                .find("RESIDENT DELTA: user's additional system prompt\n")
+                .unwrap()
+                < dynamic
+                    .find("RESIDENT DELTA: team's additional system prompt\n")
+                    .unwrap(),
+            "the team prompt follows the Agent's own prompt"
+        );
+        assert!(
+            team_section(&prompts[0]).starts_with(
+                "RESIDENT DELTA: team's additional system prompt\nTeam rule {{CURRENT_PROTOCOL_LANG}}"
+            ),
+            "{}",
+            team_section(&prompts[0])
+        );
+        assert!(
+            dynamic.contains("RESIDENT DELTA: team's additional system prompt\nTeam rule"),
+            "the team prompt follows the Agent's own prompt as a resident delta"
+        );
+        assert!(!system.contains("Team rule"));
+        assert!(
+            !prompts[0].contains("{{CURRENT_PROTOCOL_LANG}}</"),
+            "the placeholder is rendered, not left raw"
+        );
+    }
+    assert!(team_section(&bob_prompts.lock().unwrap()[0]).contains(text));
+    assert!(
+        !bob_prompts.lock().unwrap()[0].contains(agent_text),
+        "a teammate's own prompt never leaks"
+    );
+    {
+        let prompts = outsider_prompts.lock().unwrap();
+        assert!(!prompts[0].contains("team's additional system prompt"));
+        assert!(!prompts[0].contains("Team rule"));
+    }
+    // A member of another team is refused for this team before its prompt
+    // can be written, and so is an unknown requester; neither can read it.
+    assert_eq!(
+        call(
+            "save-other",
+            as_member(&other_admin).1(&team, "REVIEW_RULE", text)
+        )
+        .unwrap_err(),
+        "session_group_system_prompt_not_member"
+    );
+    assert_eq!(
+        call("read-other", as_member(&other_admin).0(&team)).unwrap_err(),
+        "session_group_system_prompt_not_member",
+        "a member of another team cannot read this team's prompt"
+    );
+    assert_eq!(
+        handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some("ghost"),
+            ClientCommand::SessionGroupSystemPromptGet {
+                session_id: "missing-session".into(),
+                group_id: other_team.clone(),
+            },
+        )
+        .unwrap_err(),
+        "session_not_found"
+    );
 
-    let deleted = handle_command(
+    // ① A rebuilt worker receives the team prompt on its very first request,
+    // not only when the Agent's own prompt differs from the restored one.
+    assert!(
+        matches!(call("save-team-4", update(&team, "REBUILT_RULE", text)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text: saved, .. }) if saved == "REBUILT_RULE")
+    );
+    {
+        // Bob's worker is replaced (as a restart or a rebind does) after the
+        // prompt changed; his first request carries the new rule.
+        let rebuilt_prompts = Arc::new(Mutex::new(Vec::new()));
+        attach_capture_model(&state, &bob, Arc::clone(&rebuilt_prompts));
+        submit_and_drive_direct_resume(&state, &bob, &rebuilt_prompts);
+        assert!(team_section(&rebuilt_prompts.lock().unwrap()[0]).contains("REBUILT_RULE"));
+    }
+
+    // ② The store refuses a payload the loader could not read back and keeps
+    // the previous file. Exercised on an isolated directory through the store
+    // API (the handler's write path), never on the live MEM state.
+    {
+        let store_dir = std::env::temp_dir().join(unique_web_id("timem_team_store"));
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let mut groups: Vec<crate::session_groups::SessionGroup> = Vec::new();
+        let mut rejected = None;
+        // Each prompt passes the 8 KiB validation, but JSON escaping doubles
+        // every quote, so the byte bound is reached well before the 64-team
+        // limit: the save must refuse and keep the previously saved file.
+        for index in 0..40usize {
+            let mut group = crate::session_groups::new_session_group(
+                unique_web_id("fill_team"),
+                format!("Fill {index}"),
+            );
+            group.system_prompt = "\"".repeat(agent_core::MAX_USER_SYSTEM_PROMPT_BYTES);
+            groups.push(group);
+            match save_session_groups(&store_dir, &groups) {
+                Ok(()) => {}
+                Err(error) => {
+                    rejected = Some(error);
+                    groups.pop();
+                    break;
+                }
+            }
+        }
+        let rejected = rejected.expect("the byte bound is reached before the team limit");
+        assert_eq!(rejected, "session_group_store_too_large");
+        assert!(
+            groups.len() < 40,
+            "the byte bound, not the team count, stopped the loop"
+        );
+        // The last accepted file is what the loader reads back, intact.
+        let reloaded = load_session_groups(&store_dir, &|_: &str| Vec::new()).unwrap();
+        let reloaded_summaries: Vec<crate::session_groups::SessionGroupSummary> =
+            reloaded.iter().cloned().map(Into::into).collect();
+        let groups_summaries: Vec<crate::session_groups::SessionGroupSummary> =
+            groups.iter().cloned().map(Into::into).collect();
+        assert_eq!(reloaded_summaries, groups_summaries);
+        assert!(reloaded
+            .iter()
+            .all(|group| group.system_prompt.len() == agent_core::MAX_USER_SYSTEM_PROMPT_BYTES));
+        std::fs::remove_dir_all(&store_dir).unwrap();
+    }
+    // An archived member is read-only: it may not edit the prompt.
+    handle_command_with_id(
         &state,
         TEST_PORT,
-        ClientCommand::SessionGroupDelete { group_id },
+        Some("archive-bob"),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: team.clone(),
+            add: Default::default(),
+            remove: vec![bob.clone()],
+        },
     )
     .unwrap();
-    assert!(matches!(
-        deleted,
-        Some(WireEvent::SessionGroupsUpdated { ref groups }) if groups.is_empty()
-    ));
+    assert_eq!(
+        call("archived", as_member(&bob).1(&team, " \n", "REBUILT_RULE")).unwrap_err(),
+        "session_archived"
+    );
+    // Alice (admin, still a member) clears the team prompt.
+    assert!(
+        matches!(call("clear-team", update(&team, " \n", "REBUILT_RULE")).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text: saved, .. }) if saved.is_empty())
+    );
+    alice_prompts.lock().unwrap().clear();
+    submit_and_drive_direct_resume(&state, &alice, &alice_prompts);
+    assert!(!alice_prompts.lock().unwrap()[0].contains("team's additional system prompt"));
+    assert!(alice_prompts.lock().unwrap()[0]
+        .contains("RESIDENT DELTA: user's additional system prompt"));
+    assert!(
+        matches!(call("read-cleared", get(&team)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text, .. }) if text.is_empty())
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn session_group_validation_rejects_case_insensitive_duplicate_names() {
+    let state = routing_test_state();
+    routing_team_create(&state, "Work", none_members());
+    assert_eq!(
+        handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some(&unique_web_id("team_create_refusal")),
+            ClientCommand::SessionGroupCreate {
+                name: "work".to_string(),
+                members: none_members(),
+            },
+        )
+        .unwrap_err(),
+        "session_group_name_duplicate"
+    );
+    assert_eq!(
+        handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some(&unique_web_id("team_create_refusal")),
+            ClientCommand::SessionGroupCreate {
+                name: "  ".to_string(),
+                members: none_members(),
+            },
+        )
+        .unwrap_err(),
+        "session_group_name_required"
+    );
+}
+
+/// The product defaults: one admin (fixed), two Workers, one 质安员, named
+/// by the Host with stable indexes, all created in one step, the admin
+/// returned for the client to enter.
+#[test]
+fn creating_a_team_builds_admin_and_default_members_with_role_names() {
+    let state = routing_test_state();
+    let (group_id, admin) = routing_team_create(&state, "Timem dev", default_members());
+    let summary = group_summary(&state, &group_id);
+    assert_eq!(summary.version, 2);
+    assert!(!summary.migration_required);
+    assert_eq!(summary.lead_session_id.as_deref(), Some(admin.as_str()));
+    let names: Vec<(Option<TeamRole>, u32, String)> = summary
+        .members
+        .iter()
+        .map(|m| (m.role, m.index.unwrap_or(0), m.display_name.clone()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            (Some(TeamRole::Admin), 1, "管理员-1".to_string()),
+            (Some(TeamRole::Worker), 1, "Worker-1".to_string()),
+            (Some(TeamRole::Worker), 2, "Worker-2".to_string()),
+            (Some(TeamRole::Quality), 1, "质安员-1".to_string()),
+        ]
+    );
+    let admin_row = session_row(&state, &admin);
+    assert_eq!(admin_row.display_name, "管理员-1");
+    assert_eq!(admin_row.group_id.as_deref(), Some(group_id.as_str()));
+    assert_eq!(admin_row.team_role, Some(TeamRole::Admin));
+    assert_eq!(admin_row.team_index, Some(1));
+    assert!(!admin_row.archived);
+    assert_eq!(admin_row.input_blocked_reason, None);
+    // Every member is persisted with its team and its Host-given name.
+    for member in &summary.members {
+        let stored = current_session_store(&state)
+            .unwrap()
+            .load_session(&member.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.group_id.as_deref(), Some(group_id.as_str()));
+        assert_eq!(stored.display_name, member.display_name);
+    }
+    // The manifest on disk is version 2 with the same members.
+    let stored_groups = current_mem_state(&state).unwrap().session_groups.clone();
+    assert_eq!(stored_groups[0].version, Some(2));
+    assert_eq!(stored_groups[0].next_index[&TeamRole::Worker], 3);
+    // An explicit `{}` creates exactly one admin.
+    let (_, only_admin) = routing_team_create(&state, "Solo", none_members());
+    let solo = group_summary(
+        &state,
+        session_row(&state, &only_admin)
+            .group_id
+            .as_deref()
+            .unwrap(),
+    );
+    assert_eq!(solo.members.len(), 1);
+    assert_eq!(
+        solo.members[0].display_name, "管理员-1",
+        "the same name in another team is allowed"
+    );
+}
+
+#[test]
+fn creating_a_team_refuses_an_admin_count_and_the_cap() {
+    let state = routing_test_state();
+    assert_eq!(
+        handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some(&unique_web_id("team_create_refusal")),
+            ClientCommand::SessionGroupCreate {
+                name: "X".to_string(),
+                members: crate::server::SessionGroupCreateMembers {
+                    admin: 1,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap_err(),
+        "session_group_admin_count_fixed"
+    );
+    assert_eq!(
+        handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some(&unique_web_id("team_create_refusal")),
+            ClientCommand::SessionGroupCreate {
+                name: "X".to_string(),
+                members: members_with(24),
+            },
+        )
+        .unwrap_err(),
+        "session_group_role_limit",
+        "one admin plus 24 workers exceeds the cap of 24 active members"
+    );
     assert!(current_mem_state(&state).unwrap().session_groups.is_empty());
+    assert!(
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .all(|session| session.group_id.is_none() && session.team_pending.is_none()),
+        "a refused create leaves no member and no pending row behind"
+    );
 }
 
 #[test]
@@ -8998,11 +8936,13 @@ fn unsorted_name_is_reserved_for_the_builtin_group() {
     let state = routing_test_state();
     for name in ["Unsorted", " unsorted ", "UNSORTED"] {
         assert_eq!(
-            handle_command(
+            handle_command_with_id(
                 &state,
                 TEST_PORT,
+                Some(&unique_web_id("team_create_refusal")),
                 ClientCommand::SessionGroupCreate {
                     name: name.to_string(),
+                    members: none_members(),
                 },
             )
             .unwrap_err(),
@@ -9010,6 +8950,891 @@ fn unsorted_name_is_reserved_for_the_builtin_group() {
         );
     }
     assert!(current_mem_state(&state).unwrap().session_groups.is_empty());
+}
+
+/// Membership is fixed: no Agent joins by creation or by moving, a member
+/// never leaves or changes team, and a member is never renamed or deleted
+/// (it is archived instead).
+#[test]
+fn membership_is_fixed_for_every_legacy_path() {
+    let state = routing_test_state();
+    let (group_id, admin) = routing_team_create(&state, "Fixed", members_with(1));
+    let worker = group_summary(&state, &group_id).members[1]
+        .session_id
+        .clone();
+    let independent =
+        register_direct_resume_capture_worker(&state, Arc::new(Mutex::new(Vec::new())));
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionCreate {
+                model_endpoint_id: None,
+                display_name: None,
+                workspace_dir: None,
+                group_id: Some(group_id.clone()),
+                env: BTreeMap::new(),
+            },
+        )
+        .unwrap_err(),
+        "session_group_join_disabled"
+    );
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupMove {
+                session_id: independent.clone(),
+                group_id: Some(group_id.clone()),
+            },
+        )
+        .unwrap_err(),
+        "session_group_join_disabled",
+        "the independent Agent is in no team, but joining by moving is disabled"
+    );
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupMove {
+                session_id: worker.clone(),
+                group_id: None,
+            },
+        )
+        .unwrap_err(),
+        "session_is_team_member"
+    );
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionRename {
+                session_id: worker.clone(),
+                display_name: "Renamed".to_string(),
+            },
+        )
+        .unwrap_err(),
+        "session_is_team_member"
+    );
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionDelete {
+                session_id: worker.clone(),
+            },
+        )
+        .unwrap_err(),
+        "session_is_team_member"
+    );
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionReorder {
+                group_id: None,
+                session_ids: vec![independent.clone(), worker.clone()],
+            },
+        )
+        .unwrap_err(),
+        "session_is_team_member",
+        "ordering never mixes an independent Agent with a member"
+    );
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupDelete {
+                group_id: group_id.clone(),
+            },
+        )
+        .unwrap_err(),
+        "session_group_not_empty"
+    );
+    // Every refusal above left every membership exactly as it was.
+    let sessions = state.sessions.lock().unwrap();
+    assert!(sessions.contains_key(&worker));
+    assert!(sessions.contains_key(&admin));
+    assert_eq!(
+        sessions[&admin].group_id.as_deref(),
+        Some(group_id.as_str())
+    );
+    assert_eq!(
+        sessions[&worker].group_id.as_deref(),
+        Some(group_id.as_str())
+    );
+    assert_eq!(sessions[&independent].group_id, None);
+    let group = group_summary(&state, &group_id);
+    assert_eq!(
+        group
+            .members
+            .iter()
+            .map(|member| member.session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![admin.as_str(), worker.as_str()],
+        "the team's membership is unchanged"
+    );
+}
+
+#[test]
+fn deleting_unknown_session_group_is_rejected() {
+    let state = routing_test_state();
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupDelete {
+                group_id: "session_group_missing".to_string(),
+            },
+        )
+        .unwrap_err(),
+        "session_group_not_found"
+    );
+}
+
+/// An empty team (a legacy one whose mapping was never confirmed with an
+/// admin, or one the user left empty) can be deleted; a team with any
+/// member, active or archived, cannot.
+#[test]
+fn empty_session_group_can_be_deleted() {
+    let state = routing_test_state();
+    let (group_id, admin) = routing_team_create(&state, "Empty later", members_with(1));
+    let worker = group_summary(&state, &group_id).members[1]
+        .session_id
+        .clone();
+    // Archive the only worker: the admin remains, so the team is not empty.
+    assert!(handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("archive_worker"),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group_id.clone(),
+            add: none_members(),
+            remove: vec![worker.clone()],
+        },
+    )
+    .is_ok());
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupDelete {
+                group_id: group_id.clone(),
+            },
+        )
+        .unwrap_err(),
+        "session_group_not_empty"
+    );
+    assert!(state.sessions.lock().unwrap().contains_key(&admin));
+    // A mapped team with no member at all is deletable (the legacy empty
+    // team path: the user confirmed without building an admin).
+    let mut groups = current_mem_state(&state).unwrap().session_groups.clone();
+    let mut empty =
+        crate::session_groups::new_session_group("session_group_empty1".into(), "Vacant".into());
+    empty.version = Some(crate::session_groups::SESSION_GROUP_VERSION);
+    groups.push(empty.clone());
+    state.mem.lock().unwrap().session_groups = groups;
+    let Some(WireEvent::SessionGroupsUpdated { groups: after }) = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupDelete {
+            group_id: empty.id.clone(),
+        },
+    )
+    .unwrap() else {
+        panic!("groups");
+    };
+    assert!(after.iter().all(|group| group.id != empty.id));
+}
+
+/// Renaming a team keeps its members and re-renders every roster.
+#[test]
+fn renaming_a_team_keeps_members_and_rerenders_rosters() {
+    let state = routing_test_state();
+    let (group_id, admin) = routing_team_create(&state, "Before", members_with(1));
+    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupUpdate {
+            group_id: group_id.clone(),
+            name: "After".to_string(),
+        },
+    )
+    .unwrap() else {
+        panic!("groups");
+    };
+    assert_eq!(groups[0].name, "After");
+    assert_eq!(groups[0].members.len(), 2);
+    let row = session_row(&state, &admin);
+    assert_eq!(
+        row.display_name, "管理员-1",
+        "a rename of the team never renames a member"
+    );
+}
+
+/// A member created for a team edit that never reached the manifest is
+/// marked on disk. A start that finds no manifest entry discards it by
+/// identity (never by name, never as a member); one that finds the entry
+/// (the manifest write landed, the clearing rewrite did not) admits it as a
+/// member and clears the mark; a row the manifest does not name keeps its
+/// mark through a later confirm, so the next start still discards it
+/// instead of adopting it as an independent Agent.
+#[test]
+fn a_pending_member_is_discarded_by_identity_on_restart() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_pending"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let (team, admin) = routing_team_create(&state, "Kept", none_members());
+    let store = current_session_store(&state).unwrap();
+    let admin_stored = store.load_session(&admin).unwrap().unwrap();
+    assert_eq!(
+        admin_stored.team_pending, None,
+        "a committed member carries no mark"
+    );
+
+    // (a) Marked, team not in the manifest: discarded on restart.
+    let orphan_id = unique_web_id("pending_orphan");
+    let mut orphan = admin_stored.clone();
+    orphan.session_id = orphan_id.clone();
+    orphan.display_name = "Worker-9".to_string();
+    orphan.team_pending = Some(team.clone());
+    store.upsert_session(&orphan).unwrap();
+    // (b) Marked, but the manifest names it: admitted, mark cleared.
+    let listed_id = unique_web_id("pending_listed");
+    let mut listed = admin_stored.clone();
+    listed.session_id = listed_id.clone();
+    listed.display_name = "审美家-1".to_string();
+    listed.team_pending = Some(team.clone());
+    store.upsert_session(&listed).unwrap();
+    {
+        let mut mem = state.mem.lock().unwrap();
+        let group = mem
+            .session_groups
+            .iter_mut()
+            .find(|group| group.id == team)
+            .unwrap();
+        group.members.push(crate::session_groups::TeamMember {
+            session_id: listed_id.clone(),
+            display_name: Some("审美家-1".to_string()),
+            role: Some(TeamRole::Aesthetic),
+            index: Some(1),
+            archived: false,
+        });
+    }
+    // The restart: rows and files come from the disk and the manifest.
+    state.sessions.lock().unwrap().clear();
+    restore_stored_sessions(&state).unwrap();
+    let sessions = state.sessions.lock().unwrap();
+    assert!(
+        !sessions.contains_key(&orphan_id),
+        "the unlisted pending member is not projected"
+    );
+    assert!(
+        sessions.contains_key(&listed_id),
+        "the listed pending member is a member"
+    );
+    assert_eq!(
+        sessions[&listed_id].team_pending, None,
+        "its mark is cleared"
+    );
+    assert_eq!(sessions[&listed_id].display_name, "审美家-1");
+    drop(sessions);
+    assert!(
+        store.load_session(&orphan_id).unwrap().is_none(),
+        "the unlisted pending member's file is gone"
+    );
+    assert_eq!(
+        store
+            .load_session(&listed_id)
+            .unwrap()
+            .unwrap()
+            .team_pending,
+        None,
+        "the cleared mark is written back"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A team edit in flight is invisible to every reader: the list
+/// broadcasts, the Web snapshot, the attach listing and the store never
+/// show a draft, so a client sees the state before the edit or whole after.
+#[test]
+fn a_team_draft_is_invisible_to_every_reader() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_draft"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let (kept, _) = routing_team_create(&state, "Kept", none_members());
+    let mut draft =
+        crate::session_groups::new_session_group("session_group_draft".into(), "In flight".into());
+    draft.draft = true;
+    state.mem.lock().unwrap().session_groups.push(draft);
+    fn listed(groups: &[crate::session_groups::SessionGroupSummary]) -> Vec<&str> {
+        groups.iter().map(|group| group.id.as_str()).collect()
+    }
+    assert_eq!(
+        listed(&teams::summaries(&state).unwrap()),
+        vec![kept.as_str()]
+    );
+    assert_eq!(
+        listed(&snapshot_for(&state, TEST_PORT).session_groups),
+        vec![kept.as_str()],
+        "the Web snapshot does not show the draft"
+    );
+    let on_disk = current_session_store(&state).unwrap();
+    let _ = on_disk;
+    let (memory_dir, groups) = {
+        let mem = state.mem.lock().unwrap();
+        (mem.layout.memory_dir(), mem.session_groups.clone())
+    };
+    crate::session_groups::save_session_groups(&memory_dir, &groups).unwrap();
+    let manifest_path = state
+        .mem
+        .lock()
+        .unwrap()
+        .layout
+        .memory_dir()
+        .join("session_groups.json");
+    let text = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        !text.contains("In flight"),
+        "the draft is never written: {text}"
+    );
+    assert!(text.contains("Kept"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The admin's notice is sent only after the edit is on disk. When the
+/// admin's worker is gone (so no turn can be started), the edit still
+/// succeeds and the result says `notified: false`; nothing invites the
+/// user to repeat the edit.
+#[test]
+fn a_failed_admin_notice_reports_not_notified_without_undoing_the_edit() {
+    let state = routing_test_state();
+    let (team, admin) = routing_team_create(&state, "Notice", none_members());
+    for worker_id in state.sessions.lock().unwrap()[&admin]
+        .workers
+        .iter()
+        .map(|worker| worker.worker_id.clone())
+        .collect::<Vec<_>>()
+    {
+        state
+            .manager
+            .lock()
+            .unwrap()
+            .shutdown_worker(&worker_id)
+            .unwrap();
+    }
+    let Some(WireEvent::SessionGroupMemberResult { notified, .. }) = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("edit-1"),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: team.clone(),
+            add: members_with(1),
+            remove: Vec::new(),
+        },
+    )
+    .unwrap() else {
+        panic!("member result");
+    };
+    assert_eq!(notified, Some(false), "the notice could not be delivered");
+    let summary = group_summary(&state, &team);
+    assert_eq!(summary.members.len(), 2, "the edit itself is committed");
+    assert_eq!(member_of(&summary, "Worker-1").display_name, "Worker-1");
+    // The result carries no error the client would turn into "retry".
+    let stored = current_session_store(&state).unwrap();
+    let manifest = std::fs::read_to_string(
+        state
+            .mem
+            .lock()
+            .unwrap()
+            .layout
+            .memory_dir()
+            .join("session_groups.json"),
+    )
+    .unwrap();
+    let _ = stored;
+    assert!(manifest.contains("Worker-1"), "the manifest holds the edit");
+}
+
+/// A roster that cannot name every active member's address is never sent
+/// to the model: while a teammate's mailbox is unreadable, each member's
+/// request is refused with the reason (decided at the last sync, not by a
+/// disk read per request), and the first successful sync lifts it.
+#[test]
+fn a_member_with_an_unreadable_mailbox_refuses_requests_until_a_sync_succeeds() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_roster"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let (team, admin) = routing_team_create(&state, "Roster", members_with(1));
+    let worker = member_of(&group_summary(&state, &team), "Worker-1")
+        .session_id
+        .clone();
+    let admin_prompts = Arc::new(Mutex::new(Vec::new()));
+    attach_capture_model(&state, &admin, Arc::clone(&admin_prompts));
+    teams::admission(&state, &admin).unwrap();
+    // Break the worker's address: an unreadable file.
+    let path = mailbox_state_path(&state, &worker).unwrap();
+    std::fs::write(&path, b"{ not json").unwrap();
+    state.mailbox_state_cache.lock().unwrap().remove(&path);
+    sync_team_rosters(&state, std::slice::from_ref(&admin)).unwrap_err();
+    assert_eq!(
+        teams::admission(&state, &admin).unwrap_err(),
+        "session_team_roster_unavailable:Worker-1"
+    );
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::TurnSubmit {
+                session_id: admin.clone(),
+                text: "hello".to_string(),
+                attachment_ids: None,
+                input_kind: None,
+                source_turn_id: None,
+                role_id: None,
+                role_ids: Vec::new(),
+            },
+        )
+        .unwrap_err(),
+        "session_team_roster_unavailable:Worker-1",
+        "no request goes to the model with a placeholder roster"
+    );
+    assert!(admin_prompts.lock().unwrap().is_empty());
+    // The address is repaired: the next sync (here: a team edit) lifts it.
+    std::fs::remove_file(&path).unwrap();
+    state.mailbox_state_cache.lock().unwrap().remove(&path);
+    let _ = load_mailbox_state(&state, &worker).unwrap();
+    sync_team_rosters(&state, std::slice::from_ref(&admin)).unwrap();
+    teams::admission(&state, &admin).unwrap();
+    submit_and_drive_direct_resume(&state, &admin, &admin_prompts);
+    assert!(admin_prompts.lock().unwrap()[0].contains("Worker-1"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Archiving a member that is working stops the work now: the live turn is
+/// interrupted in history (never left "working"), the row has no active
+/// turn and says why input is blocked, every input is refused with the
+/// Host's reason, the history stays readable, and a restart keeps the
+/// member archived and read-only. The admin is told once.
+#[test]
+fn archiving_a_working_member_stops_work_keeps_history_and_refuses_input() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_archive"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let (team, admin) = routing_team_create(&state, "Archive", members_with(1));
+    let worker = member_of(&group_summary(&state, &team), "Worker-1")
+        .session_id
+        .clone();
+    // A model that stays in its call for a while: the member is working.
+    let entered = Arc::new(AtomicUsize::new(0));
+    let session_row_before = session_row(&state, &worker);
+    let (context_id, current_dir, display_name) = (
+        session_row_before.contexts[0].context_id.clone(),
+        session_row_before.current_dir.clone(),
+        session_row_before.display_name.clone(),
+    );
+    let old_workers = session_row_before
+        .workers
+        .iter()
+        .map(|w| w.worker_id.clone())
+        .collect::<Vec<_>>();
+    {
+        let mut manager = state.manager.lock().unwrap();
+        for id in &old_workers {
+            manager.shutdown_worker(id).unwrap();
+        }
+    }
+    let worker_dir = std::env::temp_dir().join(unique_web_id("timem_team_archive_worker"));
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    let core = AgentCore::new(
+        STATIC_PROMPT,
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &worker_dir,
+    );
+    let config = state.template.settings.lock().unwrap().config.clone();
+    let new_worker = state
+        .manager
+        .lock()
+        .unwrap()
+        .spawn_worker_in_session_with_model_client(
+            core,
+            config,
+            CoreSessionWorkerWorkspace::new(
+                Path::new(&current_dir),
+                worker_dir.join("audit.json"),
+                "test-web",
+                "local",
+            ),
+            worker.clone(),
+            context_id.clone(),
+            Some(display_name),
+            None,
+            BlockingShutdownModel {
+                entered: Arc::clone(&entered),
+            },
+        )
+        .unwrap();
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&worker).unwrap();
+        session.contexts[0].worker_ids = vec![new_worker.clone()];
+        for w in &mut session.workers {
+            w.worker_id = new_worker.clone();
+            w.context_id = context_id.clone();
+            w.state = "ready".to_string();
+        }
+        session.primary_worker_id = new_worker.clone();
+        session.state = "ready".to_string();
+    }
+    sync_team_rosters(&state, std::slice::from_ref(&worker)).unwrap();
+    // The worker is on a turn whose model call is in flight.
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TurnSubmit {
+            session_id: worker.clone(),
+            text: "keep working".to_string(),
+            attachment_ids: None,
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    while entered.load(Ordering::SeqCst) == 0 || session_row(&state, &worker).state != "working" {
+        for (event_session_id, context_id, worker_id, event) in drain_worker_events(&state) {
+            handle_scoped_worker_event(&state, &event_session_id, &context_id, &worker_id, event);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the model call was reached"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(session_row(&state, &worker).state, "working");
+
+    let Some(WireEvent::SessionGroupMemberResult { notified, .. }) = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("archive"),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: team.clone(),
+            add: Default::default(),
+            remove: vec![worker.clone()],
+        },
+    )
+    .unwrap() else {
+        panic!("member result");
+    };
+    assert_eq!(notified, None, "the admin (idle) is told");
+    let archived = session_row(&state, &worker);
+    assert!(archived.archived);
+    assert_eq!(archived.input_blocked_reason, Some("archived"));
+    assert_eq!(archived.active_turn_id, None, "no active turn remains");
+    assert_eq!(archived.pending_turn_id, None);
+    assert_ne!(archived.state, "working");
+    assert!(
+        archived
+            .turns
+            .iter()
+            .any(|turn| turn.state == "interrupted" && turn.interrupted_at_ms.is_some()),
+        "the live turn is interrupted in history"
+    );
+    assert!(archived.workers.iter().all(|w| w.state != "working"));
+    // Every input is refused with the Host's reason; the history stays.
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::TurnSubmit {
+                session_id: worker.clone(),
+                text: "still there?".to_string(),
+                attachment_ids: None,
+                input_kind: None,
+                source_turn_id: None,
+                role_id: None,
+                role_ids: Vec::new(),
+            },
+        )
+        .unwrap_err(),
+        "session_archived"
+    );
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::ChatMessageDelete {
+                session_id: worker.clone(),
+                turn_id: archived.turns[0].turn_id.clone(),
+                role: "user".to_string(),
+                role_index: 0,
+            },
+        )
+        .unwrap_err(),
+        "session_archived",
+        "read-only history"
+    );
+    // The admin received the notice as a system entry, in the product's words.
+    let admin_row = session_row(&state, &admin);
+    assert!(
+        admin_row.turns.iter().any(|turn| turn
+            .user_entries
+            .iter()
+            .any(|entry| entry.kind == "team_notice"
+                && entry.text.contains("Worker-1 从团队中移除")
+                && entry.text.ends_with("请调整团队工作安排。"))),
+        "the admin's notice: {:?}",
+        admin_row
+            .turns
+            .iter()
+            .flat_map(|t| t.user_entries.iter())
+            .map(|e| (e.kind.clone(), e.text.clone()))
+            .collect::<Vec<_>>()
+    );
+    // A restart keeps the member archived and read-only.
+    std::thread::sleep(Duration::from_millis(2600));
+    state.sessions.lock().unwrap().clear();
+    restore_stored_sessions(&state).unwrap();
+    let archived = session_row(&state, &worker);
+    assert!(archived.archived);
+    assert_eq!(archived.input_blocked_reason, Some("archived"));
+    assert!(
+        archived.workers.is_empty(),
+        "an archived member has no worker"
+    );
+    // The history file is the record; the row's timeline may be omitted
+    // on a cold restore and loaded on demand.
+    let history = read_all_history_records(
+        &current_session_store(&state)
+            .unwrap()
+            .history_path_for_session(&worker),
+    )
+    .unwrap();
+    assert!(
+        history.iter().any(|record| matches!(
+            record,
+            ChatHistoryRecord::Message {
+                role: ChatHistoryRole::User,
+                ..
+            }
+        )),
+        "the user's entry survives the restart: {} records",
+        history.len()
+    );
+    assert!(
+        archived.turns_omitted
+            || archived
+                .turns
+                .iter()
+                .any(|turn| turn.state == "interrupted"),
+        "the interrupted turn is in the restored timeline or loaded on demand"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A snapshot is always the state before a team edit or whole after it,
+/// decided by the team list alone — never by which side of the commit the
+/// in-memory rows happen to be on. Deterministic on both sides of the
+/// gap between the manifest write and the marker clearing:
+/// - list names the member, row still marked: shown, projected from the list;
+/// - list does not name it (or the team is still a draft), row already
+///   unmarked: not shown at all (it is not a member for this list);
+/// - a pre-roles team's members are shown by the list with their old names.
+#[test]
+fn a_snapshot_shows_a_team_edit_whole_or_not_at_all() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_snapshot_gap"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let (team, admin) = routing_team_create(&state, "Gap", none_members());
+    let store = current_session_store(&state).unwrap();
+    let admin_stored = store.load_session(&admin).unwrap().unwrap();
+    let new_id = unique_web_id("gap_member");
+    let mut new_row = admin_stored.clone();
+    new_row.session_id = new_id.clone();
+    new_row.display_name = "Worker-7".to_string();
+    store.upsert_session(&new_row).unwrap();
+    // The in-memory row knows nothing yet (no role, no index, the admin's
+    // old name): the list alone decides what the snapshot shows.
+    let mut row = session_row(&state, &admin);
+    row.session_id = new_id.clone();
+    row.display_name = "stale name".to_string();
+    row.team_role = None;
+    row.team_index = None;
+    row.team_pending = Some(team.clone());
+    state.sessions.lock().unwrap().insert(new_id.clone(), row);
+
+    let listed = |snapshot: &WebSnapshot| {
+        snapshot
+            .sessions
+            .iter()
+            .map(|session| (session.session_id.clone(), session.display_name.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    // Before the commit: the list does not name it, the row is marked.
+    let snapshot = snapshot_for(&state, TEST_PORT);
+    assert!(!listed(&snapshot).contains_key(&new_id), "not yet a member");
+    assert_eq!(snapshot.session_groups[0].members.len(), 1);
+    // The gap: the list names it (manifest written), the row is still marked.
+    {
+        let mut mem = state.mem.lock().unwrap();
+        let group = mem
+            .session_groups
+            .iter_mut()
+            .find(|group| group.id == team)
+            .unwrap();
+        group.members.push(crate::session_groups::TeamMember {
+            session_id: new_id.clone(),
+            display_name: Some("Worker-7".to_string()),
+            role: Some(TeamRole::Worker),
+            index: Some(7),
+            archived: false,
+        });
+    }
+    let snapshot = snapshot_for(&state, TEST_PORT);
+    let sessions = listed(&snapshot);
+    assert_eq!(
+        sessions.get(&new_id).map(String::as_str),
+        Some("Worker-7"),
+        "the list names it: shown, whatever the row's marker says"
+    );
+    assert_eq!(snapshot.session_groups[0].members.len(), 2);
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let shown = snapshot
+            .sessions
+            .iter()
+            .find(|session| session.session_id == new_id)
+            .unwrap();
+        assert_eq!(shown.team_role, Some(TeamRole::Worker));
+        assert_eq!(shown.team_index, Some(7));
+        assert_eq!(
+            sessions[&new_id].team_pending.as_deref(),
+            Some(team.as_str())
+        );
+    }
+    // The other side of the gap: the list does not name it any more (an
+    // edit rolled back its list), the row is already unmarked.
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&new_id)
+        .unwrap()
+        .team_pending = None;
+    {
+        let mut mem = state.mem.lock().unwrap();
+        let group = mem
+            .session_groups
+            .iter_mut()
+            .find(|group| group.id == team)
+            .unwrap();
+        group.members.retain(|member| member.session_id != new_id);
+    }
+    let snapshot = snapshot_for(&state, TEST_PORT);
+    assert!(
+        !listed(&snapshot).contains_key(&new_id),
+        "not in the list: not a member, never shown as independent or as an orphan"
+    );
+    assert_eq!(snapshot.session_groups[0].members.len(), 1);
+    // A draft team is not shown, nor are its rows.
+    let mut draft =
+        crate::session_groups::new_session_group("session_group_draft".into(), "Draft".into());
+    draft.draft = true;
+    draft.members.push(crate::session_groups::TeamMember {
+        session_id: new_id.clone(),
+        display_name: Some("Worker-7".to_string()),
+        role: Some(TeamRole::Worker),
+        index: Some(7),
+        archived: false,
+    });
+    state.mem.lock().unwrap().session_groups.push(draft.clone());
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&new_id)
+        .unwrap()
+        .group_id = Some("session_group_draft".to_string());
+    let snapshot = snapshot_for(&state, TEST_PORT);
+    assert!(
+        !listed(&snapshot).contains_key(&new_id),
+        "a draft's rows are invisible"
+    );
+    assert!(snapshot
+        .session_groups
+        .iter()
+        .all(|group| group.id != "session_group_draft"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Team order among independent teams is still the user's.
+#[test]
+fn session_group_reorder_updates_and_persists_exact_existing_groups() {
+    let state = routing_test_state();
+    let (a, _) = routing_team_create(&state, "A", none_members());
+    let (b, _) = routing_team_create(&state, "B", none_members());
+    let current = current_mem_state(&state).unwrap().session_groups.clone();
+    let reversed = vec![current[1].clone(), current[0].clone()];
+    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupsReorder {
+            groups: reversed.clone(),
+        },
+    )
+    .unwrap() else {
+        panic!("groups");
+    };
+    assert_eq!(
+        groups.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
+        vec![b.clone(), a.clone()]
+    );
+    assert_eq!(
+        current_mem_state(&state).unwrap().session_groups[0].id,
+        b,
+        "reorder persists"
+    );
+}
+
+#[test]
+fn session_group_reorder_rejects_changed_membership() {
+    let state = routing_test_state();
+    let (a, _) = routing_team_create(&state, "A", none_members());
+    let (b, _) = routing_team_create(&state, "B", none_members());
+    let current = current_mem_state(&state).unwrap().session_groups.clone();
+    // Dropping one team is a membership change, not a reorder.
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupsReorder {
+                groups: vec![current[0].clone()],
+            },
+        )
+        .unwrap_err(),
+        "session_group_reorder_membership_changed"
+    );
+    // A team whose name changed under the reorder is a content change.
+    let mut renamed = current[1].clone();
+    renamed.name = "Z".to_string();
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupsReorder {
+                groups: vec![current[0].clone(), renamed],
+            },
+        )
+        .unwrap_err(),
+        "session_group_reorder_content_changed"
+    );
+    assert_eq!(current_mem_state(&state).unwrap().session_groups.len(), 2);
+    let _ = (a, b);
 }
 
 #[test]
@@ -9499,6 +10324,7 @@ fn corrupt_snapshot_degrades_to_history_only_restore_without_blocking_session() 
             last_turn_id: Some("turn_before_corruption".to_string()),
             raw_chat_history_path: history_path.display().to_string(),
             group_id: None,
+            team_pending: None,
             ordinal: 0,
             work_instruction_selected_files: None,
         })
@@ -10800,8 +11626,10 @@ pub(crate) fn routing_test_state() -> AppState {
         data_dir: std::env::temp_dir().join(unique_web_id("timem_web_data_test")),
         initial_space: ".test_mem".to_string(),
         env: BTreeMap::new(),
-        current_dir: PathBuf::from("/work"),
-        workspace_dirs: vec![PathBuf::from("/work")],
+        // A real directory: a team member is created by the Host with the
+        // template's workspace, which must resolve.
+        current_dir: std::env::temp_dir(),
+        workspace_dirs: vec![std::env::temp_dir()],
         reminder_tips_config: agent_core::ReminderTipsConfig::default(),
     };
     let sessions = ["session_a", "session_b"]
@@ -10816,6 +11644,7 @@ pub(crate) fn routing_test_state() -> AppState {
         .collect();
     let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
     AppState {
+        team_edit_gate: Default::default(),
         choices: Default::default(),
         token: "test".to_string(),
         listen_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(TEST_PORT)),
@@ -11428,6 +12257,12 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
         omitted_turn_activity_at_ms: None,
         turns_omitted: false,
         group_id: None,
+        team_role: None,
+        team_index: None,
+        archived: false,
+        input_blocked_reason: None,
+        team_pending: None,
+        roster_unavailable: None,
         display_name,
         ordinal,
         state: "ready".to_string(),
@@ -17205,7 +18040,7 @@ fn drive_worker_until_session_ready(
 }
 
 /// Pumps worker events until the Session has no active or pending Turn.
-fn wait_until_session_idle(state: &AppState, session_id: &str) {
+pub(super) fn wait_until_session_idle(state: &AppState, session_id: &str) {
     let started = Instant::now();
     loop {
         // Keep pumping worker events: the terminal projection that clears the
@@ -17232,7 +18067,7 @@ fn wait_until_session_idle(state: &AppState, session_id: &str) {
 /// Waits until the Session has no active or pending Turn, then submits one
 /// direct-resume Turn and drives it to completion so the captured prompt
 /// reflects the Host state at submission time.
-fn submit_and_drive_direct_resume(
+pub(super) fn submit_and_drive_direct_resume(
     state: &AppState,
     session_id: &str,
     prompts: &Arc<Mutex<Vec<String>>>,
@@ -29484,75 +30319,157 @@ fn conversation_rolling_eviction_reclaims_process_first_and_spares_dormant_dialo
     assert!(mem_maintenance::conversation_history_usage(&store).unwrap() <= stable);
 }
 
-/// Puts a Session with a capture model into a fresh team and gives it a
-/// mailbox id; returns (session_id, mailbox_name).
-fn team_member(
+/// `attach_capture_model` for a model with behaviour of its own: the
+/// Host's worker of the member is replaced in place (same Session, same
+/// roster entry, same mailbox).
+fn attach_capture_model_with_model<M: ModelClient + Send + 'static>(
     state: &AppState,
-    name: &'static str,
-    team: &str,
-    mailbox: &str,
-    prompts: &Arc<Mutex<Vec<String>>>,
-) -> String {
-    let session_id = register_direct_resume_capture_worker(state, Arc::clone(prompts));
-    finish_team_member(state, session_id, name, team, mailbox)
+    session_id: &str,
+    model: M,
+) {
+    wait_until_session_idle(state, session_id);
+    let (context_id, display_name, current_dir) = {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[session_id];
+        (
+            session.contexts[0].context_id.clone(),
+            session.display_name.clone(),
+            session.current_dir.clone(),
+        )
+    };
+    let worker_ids: Vec<String> = {
+        let sessions = state.sessions.lock().unwrap();
+        sessions[session_id]
+            .workers
+            .iter()
+            .map(|worker| worker.worker_id.clone())
+            .collect()
+    };
+    {
+        let mut manager = state.manager.lock().unwrap();
+        for worker_id in &worker_ids {
+            manager.shutdown_worker(worker_id).unwrap();
+        }
+    }
+    let worker_dir = std::env::temp_dir().join(format!("timem_web_member_{}", now_ms()));
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    let core = AgentCore::new(
+        STATIC_PROMPT,
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &worker_dir,
+    );
+    let config = state.template.settings.lock().unwrap().config.clone();
+    let worker_id = state
+        .manager
+        .lock()
+        .unwrap()
+        .spawn_worker_in_session_with_model_client(
+            core,
+            config,
+            CoreSessionWorkerWorkspace::new(
+                Path::new(&current_dir),
+                worker_dir.join("audit.json"),
+                "test-web",
+                "local",
+            ),
+            session_id.to_string(),
+            context_id.clone(),
+            Some(display_name),
+            None,
+            model,
+        )
+        .unwrap();
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(session_id).unwrap();
+        let slot = session
+            .contexts
+            .iter()
+            .position(|context| context.context_id == context_id)
+            .unwrap_or(0);
+        session.contexts[slot].worker_ids = vec![worker_id.clone()];
+        for worker in &mut session.workers {
+            if worker_ids.contains(&worker.worker_id) || worker.context_id == context_id {
+                worker.worker_id = worker_id.clone();
+                worker.context_id = context_id.clone();
+                worker.state = "ready".to_string();
+            }
+        }
+        assert!(
+            !session.workers.is_empty(),
+            "a Host-created member has a worker row"
+        );
+        session.primary_worker_id = worker_id;
+        session.active_context_id = context_id;
+        // The shutdown above surfaced as `stopped`; the replacement is live.
+        session.state = "ready".to_string();
+    }
+    // Let the stopped worker's events drain before the test submits.
+    wait_until_session_idle(state, session_id);
+    // A real worker receives its team's roster and prompt when it binds;
+    // the replacement is bound here.
+    sync_team_rosters(state, &[session_id.to_string()]).unwrap();
+}
+
+/// The Host-created Worker that a one-Worker add just made: the active
+/// Worker with the highest index.
+fn new_member_of(state: &AppState, team: &str) -> crate::session_groups::TeamMemberSummary {
+    let summary = group_summary(state, team);
+    summary
+        .members
+        .iter()
+        .filter(|m| m.role == Some(crate::session_teams::TeamRole::Worker) && !m.archived)
+        .max_by_key(|m| m.index.unwrap_or(0))
+        .cloned()
+        .unwrap_or_else(|| panic!("a Worker in {:?}", summary.members))
+}
+
+/// A team member as the Host makes it: added by the team command, named
+/// `<role>-<index>` by the Host, its mailbox minted with it; the Host's
+/// worker is then replaced in place by a capture model. Returns the
+/// session id: a member's name and address belong to the team and are
+/// never set by a test.
+fn team_member(state: &AppState, team: &str, prompts: &Arc<Mutex<Vec<String>>>) -> String {
+    let added = add_team_worker(state, team);
+    attach_capture_model(state, &added, Arc::clone(prompts));
+    added
 }
 
 /// The same team member with a model the test chooses.
 fn team_member_with_model<M: ModelClient + Send + 'static>(
     state: &AppState,
-    name: &'static str,
     team: &str,
-    mailbox: &str,
-    id_prefix: &str,
     model: M,
 ) -> String {
-    let session_id = register_capture_worker_with_model(state, id_prefix, model);
-    finish_team_member(state, session_id, name, team, mailbox)
+    let added = add_team_worker(state, team);
+    attach_capture_model_with_model(state, &added, model);
+    added
 }
 
-fn finish_team_member(
-    state: &AppState,
-    session_id: String,
-    name: &'static str,
-    team: &str,
-    mailbox: &str,
-) -> String {
-    let path = mailbox_state_path(state, &session_id).unwrap();
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&json!({"mailbox_name": mailbox, "entries": []})).unwrap(),
-    )
-    .unwrap();
-    state.mailbox_state_cache.lock().unwrap().remove(&path);
-    {
-        let mut sessions = state.sessions.lock().unwrap();
-        sessions.get_mut(&session_id).unwrap().display_name = name.to_string();
-    }
-    handle_command(
+/// Adds one Worker to `team` through the team command and returns its
+/// session id, read from the manifest.
+fn add_team_worker(state: &AppState, team: &str) -> String {
+    let Some(WireEvent::SessionGroupMemberResult { group_id, .. }) = handle_command_with_id(
         state,
         TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: session_id.clone(),
-            group_id: Some(team.to_string()),
-        },
-    )
-    .unwrap();
-    session_id
-}
-
-fn new_team(state: &AppState, name: &str) -> String {
-    let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-        state,
-        TEST_PORT,
-        ClientCommand::SessionGroupCreate {
-            name: name.to_string(),
+        Some(&unique_web_id("team_add_worker")),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: team.to_string(),
+            add: members_with(1),
+            remove: Vec::new(),
         },
     )
     .unwrap() else {
-        panic!("groups");
+        panic!("session_group_member_result");
     };
-    groups.last().unwrap().id.clone()
+    assert_eq!(group_id, team);
+    new_member_of(state, team).session_id
+}
+
+fn new_team(state: &AppState, name: &str) -> String {
+    routing_team_create(state, name, none_members()).0
 }
 
 /// The oversized refusal is the only send that may reach the ledger without
@@ -29623,21 +30540,13 @@ fn assert_delivered_to(state: &AppState, sender: &str, member: &str, mail_id: &s
 
 #[test]
 fn group_mail_wakes_every_recipient_whatever_the_body_says() {
-    let (_guard, state, alice) = mailbox_e2e_setup("recipient_driven_group");
+    let (_guard, state, _unused) = mailbox_e2e_setup("recipient_driven_group");
     let bob_prompts = Arc::new(Mutex::new(Vec::new()));
-    let team = new_team(&state, "Timem dev");
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: alice.clone(),
-            group_id: Some(team.clone()),
-        },
-    )
-    .unwrap();
-    let bob = team_member(&state, "Bob", &team, "id_bob00001", &bob_prompts);
+    // Alice is the team's admin: the Host builds the team around her.
+    let (team, alice) = routing_team_create(&state, "Timem dev", none_members());
+    let bob = team_member(&state, &team, &bob_prompts);
     let carol_prompts = Arc::new(Mutex::new(Vec::new()));
-    let carol = team_member(&state, "Carol", &team, "id_carol001", &carol_prompts);
+    let carol = team_member(&state, &team, &carol_prompts);
 
     // No mention at all: both recipients are woken, none is left for later.
     let sent = handle_mailbox_send_topic(
@@ -29659,12 +30568,14 @@ fn group_mail_wakes_every_recipient_whatever_the_body_says() {
 
     // A mention does not narrow or widen the list: still both, and the
     // mentioned reader's request keeps the mention it was addressed with.
+    let bob_address = member_mailbox(&state, &bob);
     let sent = handle_mailbox_send_topic(
         &state,
         &alice,
-        &json!({"audience": "team", "msg": "@id_bob00001 please review the PR"}),
+        &json!({"audience": "team", "msg": format!("@{bob_address} please review the PR")}),
     )
     .expect("send must answer");
+    assert_eq!(sent.accepted_count, 2, "a mention changes no list");
     wait_until_session_idle(&state, &bob);
     wait_until_session_idle(&state, &carol);
     assert_delivered_to(&state, &alice, &bob, &sent.mail_id);
@@ -29674,7 +30585,7 @@ fn group_mail_wakes_every_recipient_whatever_the_body_says() {
             .lock()
             .unwrap()
             .iter()
-            .any(|p| p.contains("please review the PR") && p.contains("@id_bob00001")),
+            .any(|p| p.contains("please review the PR") && p.contains(&format!("@{bob_address}"))),
         "the mentioned reader sees the mail with its mention"
     );
     let out = sender_outbox_entry(&state, &alice, &sent.mail_id);
@@ -29701,21 +30612,13 @@ fn group_mail_wakes_every_recipient_whatever_the_body_says() {
 
 #[test]
 fn a_mention_of_someone_outside_the_recipient_list_never_reaches_them() {
-    let (_guard, state, alice) = mailbox_e2e_setup("recipient_driven_outside");
+    let (_guard, state, _unused) = mailbox_e2e_setup("recipient_driven_outside");
     let bob_prompts = Arc::new(Mutex::new(Vec::new()));
-    let team = new_team(&state, "Timem dev");
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: alice.clone(),
-            group_id: Some(team.clone()),
-        },
-    )
-    .unwrap();
-    let bob = team_member(&state, "Bob", &team, "id_bob00001", &bob_prompts);
+    // Alice is the team's admin: the Host builds the team around her.
+    let (team, alice) = routing_team_create(&state, "Timem dev", none_members());
+    let bob = team_member(&state, &team, &bob_prompts);
     // Mallory is not in the team: a direct mail to Bob alone never reaches her
-    // even when the body names her.
+    // even when the body names her address.
     let mallory_prompts = Arc::new(Mutex::new(Vec::new()));
     let mallory = register_direct_resume_capture_worker(&state, Arc::clone(&mallory_prompts));
     {
@@ -29758,21 +30661,16 @@ fn a_mention_of_someone_outside_the_recipient_list_never_reaches_them() {
 
 #[test]
 fn reply_reaches_the_thread_participants_as_listed() {
-    let (_guard, state, alice) = mailbox_e2e_setup("recipient_driven_reply");
+    let (_guard, state, _unused) = mailbox_e2e_setup("recipient_driven_reply");
     let bob_prompts = Arc::new(Mutex::new(Vec::new()));
-    let team = new_team(&state, "Timem dev");
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: alice.clone(),
-            group_id: Some(team.clone()),
-        },
-    )
-    .unwrap();
-    let bob = team_member(&state, "Bob", &team, "id_bob00001", &bob_prompts);
+    let alice_prompts = Arc::new(Mutex::new(Vec::new()));
+    // Alice is the team's admin: the Host builds the team around her, and
+    // she gets a capture model like the members the test adds.
+    let (team, alice) = routing_team_create(&state, "Timem dev", none_members());
+    attach_capture_model(&state, &alice, Arc::clone(&alice_prompts));
+    let bob = team_member(&state, &team, &bob_prompts);
     let carol_prompts = Arc::new(Mutex::new(Vec::new()));
-    let carol = team_member(&state, "Carol", &team, "id_carol001", &carol_prompts);
+    let carol = team_member(&state, &team, &carol_prompts);
     let name_alice = load_mailbox_state(&state, &alice).unwrap().mailbox_name;
 
     // Alice's group mail starts a thread with Bob and Carol.
@@ -29809,19 +30707,11 @@ fn reply_reaches_the_thread_participants_as_listed() {
 
 #[test]
 fn unread_mail_ends_in_a_visible_timeout_not_a_false_read() {
-    let (_guard, state, alice) = mailbox_e2e_setup("recipient_driven_timeout");
+    let (_guard, state, _unused) = mailbox_e2e_setup("recipient_driven_timeout");
     let bob_prompts = Arc::new(Mutex::new(Vec::new()));
-    let team = new_team(&state, "Timem dev");
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: alice.clone(),
-            group_id: Some(team.clone()),
-        },
-    )
-    .unwrap();
-    let bob = team_member(&state, "Bob", &team, "id_bob00001", &bob_prompts);
+    // Alice is the team's admin: the Host builds the team around her.
+    let (team, alice) = routing_team_create(&state, "Timem dev", none_members());
+    let bob = team_member(&state, &team, &bob_prompts);
     let sent = handle_mailbox_send_topic(
         &state,
         &alice,
@@ -29963,26 +30853,15 @@ fn a_busy_recipient_gets_the_mail_in_its_running_conversation_without_a_dead_wai
         }
     };
 
-    let (_guard, state, alice) = mailbox_e2e_setup("recipient_driven_busy");
-    let team = new_team(&state, "Timem dev");
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: alice.clone(),
-            group_id: Some(team.clone()),
-        },
-    )
-    .unwrap();
+    let (_guard, state, _unused) = mailbox_e2e_setup("recipient_driven_busy");
+    // Alice is the team's admin: the Host builds the team around her.
+    let (team, alice) = routing_team_create(&state, "Timem dev", none_members());
     let gate = Arc::new(Gate::new());
     let needle = Arc::new(Mutex::new(String::new()));
     let reader_prompts = Arc::new(Mutex::new(Vec::new()));
     let reader = team_member_with_model(
         &state,
-        "Reader",
         &team,
-        "id_reader001",
-        "recipient_driven_reader",
         GatedModel {
             gate: Arc::clone(&gate),
             needle: Arc::clone(&needle),
@@ -30044,27 +30923,17 @@ fn send_multi_and_reply_keep_one_thread_across_participants() {
     let (_guard, state, alice) = mailbox_e2e_setup("multi_alice");
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let name_alice = load_mailbox_state(&state, &alice).unwrap().mailbox_name;
-    let bob = team_member(
-        &state,
-        "Bob",
-        &new_team(&state, "Other"),
-        "id_bob00002",
-        &prompts,
-    );
-    let carol = team_member(
-        &state,
-        "Carol",
-        &new_team(&state, "Third"),
-        "id_carol002",
-        &prompts,
-    );
-    let name_bob = "id_bob00002".to_string();
-    let name_carol = "id_carol002".to_string();
+    // Bob and Carol are Workers of two other teams; Alice writes to them
+    // by the address the Host minted for each.
+    let bob = team_member(&state, &new_team(&state, "Other"), &prompts);
+    let carol = team_member(&state, &new_team(&state, "Third"), &prompts);
+    let name_bob = member_mailbox(&state, &bob);
+    let name_carol = member_mailbox(&state, &carol);
 
     let sent = handle_mailbox_send_topic(
         &state,
         &alice,
-        &json!({"audience": "multi", "wakeup": "all", "to": "id_bob00002", "recipients": ["id_bob00002", "id_carol002", "id_bob00002"], "msg": "plan"}),
+        &json!({"audience": "multi", "wakeup": "all", "to": name_bob, "recipients": [name_bob, name_carol, name_bob], "msg": "plan"}),
     )
     .unwrap();
     let first_id = sent.mail_id.clone();
@@ -30205,26 +31074,21 @@ fn mailbox_group_send_reports_partial_delivery_and_rejects_unrelated_receipts() 
     );
 }
 
-/// The first team mail mints the mailbox of a member that had no address yet.
-/// Delivery follows the recipient list: the legacy `wakeup` field and the body
+/// A team built by the Host has every member's mailbox minted at creation,
+/// so the first team mail reaches the peer by its real address; delivery
+/// follows the recipient list, and the legacy `wakeup` field and the body
 /// do not change that the peer is delivered and read.
 #[test]
 fn mailbox_team_first_send_reaches_members_without_an_existing_address() {
-    let (_guard, state, sender) = mailbox_e2e_setup("team_mint");
-    let team = new_team(&state, "Fresh team");
-    let peer = register_direct_resume_capture_worker(&state, Arc::new(Mutex::new(Vec::new())));
-    for id in [&sender, &peer] {
-        handle_command(
-            &state,
-            TEST_PORT,
-            ClientCommand::SessionGroupMove {
-                session_id: id.clone(),
-                group_id: Some(team.clone()),
-            },
-        )
-        .unwrap();
-    }
-    assert!(read_local_mailbox_name(&state, &peer).is_none());
+    let (_guard, state, _unused) = mailbox_e2e_setup("team_mint");
+    let (team, sender) = routing_team_create(&state, "Fresh team", members_with(1));
+    let peer = member_of(&group_summary(&state, &team), "Worker-1")
+        .session_id
+        .clone();
+    assert!(
+        read_local_mailbox_name(&state, &peer).is_some(),
+        "the Host mints a member's address when the team is built"
+    );
     let sent = handle_mailbox_send_topic(
         &state,
         &sender,
@@ -33235,48 +34099,51 @@ fn skill_share_group_merges_into_every_group_peer_once_and_leaves_others_alone()
         )
         .unwrap();
     }
+    // A team the Host built: the admin shares, its one Worker follows.
+    let (group_id, admin) = routing_team_create(&state, "Timem dev", members_with(1));
+    let worker = new_member_of(&state, &group_id).session_id;
     {
         let mut sessions = state.sessions.lock().unwrap();
-        let session = sessions.get_mut("session_a").unwrap();
-        session.current_dir = dirs[0].display().to_string();
-        session.group_id = Some("group_1".into());
-        let session = sessions.get_mut("session_b").unwrap();
-        session.current_dir = dirs[1].display().to_string();
-        session.group_id = Some("group_1".into());
         sessions.insert(
             "session_c".to_string(),
             test_web_session("session_c", 2, "Agent 2".to_string()),
         );
-        let session = sessions.get_mut("session_c").unwrap();
-        session.current_dir = dirs[2].display().to_string();
+        for (session_id, dir) in [
+            (&admin, &dirs[0]),
+            (&worker, &dirs[1]),
+            (&"session_c".to_string(), &dirs[2]),
+        ] {
+            sessions.get_mut(session_id).unwrap().current_dir = dir.display().to_string();
+        }
     }
     handle_command_with_id(
         &state,
         TEST_PORT,
         Some("add"),
         ClientCommand::Skills {
-            session_id: "session_a".into(),
+            session_id: admin.clone(),
             action: SkillAction::AddDirectory {
                 path: "custom".into(),
             },
         },
     )
     .unwrap();
-    assert_eq!(skill_catalog_paths(&state, "session_a"), ["from-a"]);
+    assert_eq!(skill_catalog_paths(&state, &admin), ["from-a"]);
     let mut events = state.events.subscribe();
 
-    // An ungrouped Session has no group: nothing is shared, nobody is told.
-    {
-        let mut sessions = state.sessions.lock().unwrap();
-        sessions.get_mut("session_a").unwrap().group_id = Some("group_other".into());
-    }
-    let share_group = || ClientCommand::Skills {
-        session_id: "session_a".into(),
-        action: SkillAction::ShareGroup,
-    };
-    assert!(share_group().uses_global_mutation_barrier());
+    // An independent Session has no group: nothing is shared, nobody is told.
+    let alone = "session_c".to_string();
     assert!(matches!(
-        handle_command_with_id(&state, TEST_PORT, Some("alone"), share_group()).unwrap(),
+        handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some("alone"),
+            ClientCommand::Skills {
+                session_id: alone.clone(),
+                action: SkillAction::ShareGroup,
+            }
+        )
+        .unwrap(),
         Some(WireEvent::SkillResult {
             request_id,
             result: SkillResult::SharedGroup {
@@ -33287,20 +34154,15 @@ fn skill_share_group_merges_into_every_group_peer_once_and_leaves_others_alone()
         }) if request_id == "alone" && report.directories_added == 0
     ));
     assert!(events.try_recv().is_err());
-    assert_eq!(
-        skill_catalog_paths(&state, "session_b"),
-        Vec::<String>::new()
-    );
+    assert_eq!(skill_catalog_paths(&state, &worker), Vec::<String>::new());
 
-    // Same group: every peer receives the missing directory exactly once, and only
-    // those peers are asked to refresh their selection.
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .get_mut("session_a")
-        .unwrap()
-        .group_id = Some("group_1".into());
+    // Same team: the peer receives the missing directory exactly once, and
+    // only the peer is asked to refresh its selection.
+    let share_group = || ClientCommand::Skills {
+        session_id: admin.clone(),
+        action: SkillAction::ShareGroup,
+    };
+    assert!(share_group().uses_global_mutation_barrier());
     assert!(matches!(
         handle_command_with_id(&state, TEST_PORT, Some("group"), share_group()).unwrap(),
         Some(WireEvent::SkillResult {
@@ -33312,7 +34174,7 @@ fn skill_share_group_merges_into_every_group_peer_once_and_leaves_others_alone()
             ..
         }) if request_id == "group" && report.directories_added == 1
     ));
-    assert_eq!(skill_catalog_paths(&state, "session_b"), ["from-a"]);
+    assert_eq!(skill_catalog_paths(&state, &worker), ["from-a"]);
     assert_eq!(
         skill_catalog_paths(&state, "session_c"),
         Vec::<String>::new(),
@@ -33324,7 +34186,7 @@ fn skill_share_group_merges_into_every_group_peer_once_and_leaves_others_alone()
             refreshed.push(session_id);
         }
     }
-    assert_eq!(refreshed, ["session_b"]);
+    assert_eq!(refreshed, [worker]);
 
     // Sharing again adds nothing: the peer's own selection is kept.
     assert!(matches!(
@@ -34977,781 +35839,6 @@ fn fixed_settings_reject_invalid_future_conflicting_and_failed_backup() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
-    let state = routing_test_state();
-    let root = std::env::temp_dir().join(unique_web_id("timem_team_system"));
-    set_test_mem(&state, root.clone(), ".test_mem");
-    let alice_prompts = Arc::new(Mutex::new(Vec::new()));
-    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
-    let outsider_prompts = Arc::new(Mutex::new(Vec::new()));
-    let alice = register_direct_resume_capture_worker(&state, Arc::clone(&alice_prompts));
-    let bob = register_direct_resume_capture_worker(&state, Arc::clone(&bob_prompts));
-    let outsider = register_direct_resume_capture_worker(&state, Arc::clone(&outsider_prompts));
-    let create = |name: &str| {
-        let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-            &state,
-            TEST_PORT,
-            ClientCommand::SessionGroupCreate { name: name.into() },
-        )
-        .unwrap() else {
-            panic!("expected groups");
-        };
-        groups[groups.len() - 1].id.clone()
-    };
-    let team = create("Timem dev");
-    let other_team = create("Reviewers");
-    // The dialog only opens from a member; every command names that member.
-    // `get`/`update` speak for Alice; `as_member(&sid)` speaks for any member.
-    let as_member = |requester: &str| {
-        let get = {
-            let requester = requester.to_string();
-            move |group_id: &str| ClientCommand::SessionGroupSystemPromptGet {
-                session_id: requester.clone(),
-                group_id: group_id.into(),
-            }
-        };
-        let update = {
-            let requester = requester.to_string();
-            move |group_id: &str, text: &str, previous: &str| {
-                ClientCommand::SessionGroupSystemPromptUpdate {
-                    session_id: requester.clone(),
-                    group_id: group_id.into(),
-                    text: text.into(),
-                    previous: previous.into(),
-                }
-            }
-        };
-        (get, update)
-    };
-    let get = |group_id: &str| as_member(&alice).0(group_id);
-    let update =
-        |group_id: &str, text: &str, previous: &str| as_member(&alice).1(group_id, text, previous);
-    let call = |id: &str, cmd| handle_command_with_id(&state, TEST_PORT, Some(id), cmd);
-    let move_to = |sid: &str, group_id: Option<&str>| {
-        handle_command(
-            &state,
-            TEST_PORT,
-            ClientCommand::SessionGroupMove {
-                session_id: sid.into(),
-                group_id: group_id.map(str::to_string),
-            },
-        )
-        .unwrap()
-    };
-
-    // Private (never logged/replayed) and request/response (never broadcast).
-    assert!(get(&team).result_is_sensitive() && get(&team).result_is_direct());
-    assert!(
-        update(&team, "x", "").result_is_sensitive() && update(&team, "x", "").result_is_direct()
-    );
-
-    // Members join before the prompt exists; the empty read is the baseline.
-    move_to(&alice, Some(&team));
-    move_to(&bob, Some(&team));
-    assert!(
-        matches!(call("read-empty", get(&team)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult {
-        group_id, request_id, text,
-    }) if group_id == team && request_id == "read-empty" && text.is_empty())
-    );
-
-    let text = "Team rule {{CURRENT_PROTOCOL_LANG}}: answer in the team's language.";
-    let mut events = state.events.subscribe();
-    assert!(
-        matches!(call("save-team", update(&team, text, "")).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult {
-        group_id, request_id, text: saved,
-    }) if group_id == team && request_id == "save-team" && saved == text)
-    );
-    // The only broadcast is the groups list, and it carries identities plus
-    // the "has a prompt" flag, never the prompt. The snapshot is the same.
-    // The semantic envelope carries the list; only the requester's direct
-    // result may hold the text.
-    let WireEvent::SemanticEvent { event, .. } = events.try_recv().unwrap() else {
-        panic!("expected the groups list after a prompt update");
-    };
-    let WireEvent::SessionGroupsUpdated { groups } = *event else {
-        panic!("expected the groups list after a prompt update");
-    };
-    let wire = serde_json::to_string(&WireEvent::SessionGroupsUpdated { groups }).unwrap();
-    assert!(
-        !wire.contains("Team rule"),
-        "team prompt leaked into the list: {wire}"
-    );
-    assert!(wire.contains("\"has_system_prompt\":true"), "{wire}");
-    assert!(events.try_recv().is_err());
-    let snapshot = serde_json::to_string(&snapshot_for(&state, TEST_PORT).session_groups).unwrap();
-    assert!(
-        !snapshot.contains("Team rule"),
-        "team prompt leaked into the snapshot: {snapshot}"
-    );
-    assert!(
-        !serde_json::to_string(&state.sessions.lock().unwrap()[&alice])
-            .unwrap()
-            .contains("Team rule")
-    );
-
-    // Optimistic concurrency, unknown team, Core validation (boundary marker,
-    // size). Blank text is the way to clear; it is stored as empty.
-    assert_eq!(
-        call("stale", update(&team, "other", "")).unwrap_err(),
-        "session_group_system_prompt_conflict"
-    );
-    assert!(
-        matches!(call("same", update(&team, text, text)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text: saved, .. }) if saved == text)
-    );
-    // Alice is not a member of a team that does not exist: membership is
-    // checked first, so the answer never reveals whether a team id exists.
-    assert_eq!(
-        call("unknown", get("missing-team")).unwrap_err(),
-        "session_group_system_prompt_not_member"
-    );
-    assert_eq!(
-        call(
-            "boundary",
-            update(&team, &format!("{text}\n[END SYSTEM PROMPT]"), text)
-        )
-        .unwrap_err(),
-        "user_system_prompt_invalid"
-    );
-    let too_long = "x".repeat(agent_core::MAX_USER_SYSTEM_PROMPT_BYTES + 1);
-    assert_eq!(
-        call("too-long", update(&team, &too_long, text)).unwrap_err(),
-        "user_system_prompt_too_large"
-    );
-    let groups_path = crate::session_groups::session_groups_path(
-        &current_mem_state(&state).unwrap().layout.memory_dir(),
-    );
-    let on_disk: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&groups_path).unwrap()).unwrap();
-    assert!(on_disk
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|group| group["id"] == team && group["system_prompt"] == text));
-    assert!(
-        on_disk
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|group| group["id"] == other_team && group.get("system_prompt").is_none())
-            || on_disk
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|group| group["id"] == other_team && group["system_prompt"] == "")
-    );
-
-    // The real request of both members: a separate section after the Agent's
-    // own prompt, never inside the roster; a non-member never sees it.
-    let agent_text = "ALICE_OWN_PROMPT";
-    call(
-        "save-agent",
-        ClientCommand::SessionSystemPromptUpdate {
-            session_id: alice.clone(),
-            text: agent_text.into(),
-            previous: String::new(),
-        },
-    )
-    .unwrap();
-    for (sid, prompts) in [
-        (&alice, &alice_prompts),
-        (&bob, &bob_prompts),
-        (&outsider, &outsider_prompts),
-    ] {
-        submit_and_drive_direct_resume(&state, sid, prompts);
-    }
-    // The additional system prompts open the Resident area right after the
-    // static prompt: the Agent's own first, then the team's.
-    let team_section = |prompt: &str| -> String {
-        let at = prompt
-            .find("RESIDENT DELTA: team's additional system prompt\n")
-            .expect("team section");
-        let end = at
-            + prompt[at..]
-                .find("\n<BEGIN DELTA")
-                .unwrap_or(prompt[at..].len());
-        prompt[at..end].to_string()
-    };
-    {
-        let prompts = alice_prompts.lock().unwrap();
-        let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompts[0]);
-        assert!(!system.contains(agent_text));
-        let own = dynamic
-            .find("RESIDENT DELTA: user's additional system prompt\n")
-            .expect("agent section");
-        let team_at = dynamic
-            .find("RESIDENT DELTA: team's additional system prompt\n")
-            .expect("team section");
-        assert!(
-            own < team_at,
-            "the team prompt follows the Agent's own prompt"
-        );
-        assert!(
-            dynamic[own..].contains(agent_text) && !dynamic[own..team_at].contains("Team rule")
-        );
-        assert!(team_section(&prompts[0]).starts_with(
-            "RESIDENT DELTA: team's additional system prompt\nTeam rule {{CURRENT_PROTOCOL_LANG}}"
-        ));
-        assert!(
-            dynamic.contains("RESIDENT DELTA: team's additional system prompt\nTeam rule"),
-            "the team prompt follows the Agent's own prompt as a resident delta"
-        );
-        assert!(!system.contains("Team rule"));
-        assert!(
-            !prompts[0].contains("{{CURRENT_PROTOCOL_LANG}}</"),
-            "literal braces are kept"
-        );
-    }
-    assert!(team_section(&bob_prompts.lock().unwrap()[0]).contains(text));
-    assert!(
-        !bob_prompts.lock().unwrap()[0].contains(agent_text),
-        "a teammate's own prompt never leaks"
-    );
-    {
-        let prompts = outsider_prompts.lock().unwrap();
-        assert!(!prompts[0].contains("additional system prompt"));
-        assert!(!prompts[0].contains("Team rule"));
-    }
-
-    // Switching teams swaps the section on the next request; leaving removes
-    // it; the teammate that stayed keeps it; clearing removes it for good.
-    // The dialog is a member's view, so the requester must have joined the
-    // team before its prompt can be written.
-    assert_eq!(
-        call("save-other", update(&other_team, "REVIEW_RULE", "")).unwrap_err(),
-        "session_group_system_prompt_not_member"
-    );
-    move_to(&alice, Some(&other_team));
-    assert!(
-        matches!(call("save-other", update(&other_team, "REVIEW_RULE", "")).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text: saved, .. }) if saved == "REVIEW_RULE")
-    );
-    alice_prompts.lock().unwrap().clear();
-    submit_and_drive_direct_resume(&state, &alice, &alice_prompts);
-    {
-        let prompts = alice_prompts.lock().unwrap();
-        assert!(team_section(&prompts[0]).contains("REVIEW_RULE"));
-        assert!(!prompts[0].contains("Team rule"));
-    }
-    move_to(&alice, None);
-    alice_prompts.lock().unwrap().clear();
-    submit_and_drive_direct_resume(&state, &alice, &alice_prompts);
-    assert!(!alice_prompts.lock().unwrap()[0].contains("team's additional system prompt"));
-    assert!(alice_prompts.lock().unwrap()[0]
-        .contains("RESIDENT DELTA: user's additional system prompt"));
-    // Alice has left, so Bob (still a member) clears the team prompt.
-    let (bob_get, bob_update) = as_member(&bob);
-    assert!(
-        matches!(call("clear-team", bob_update(&team, " \n", text)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text: saved, .. }) if saved.is_empty())
-    );
-    bob_prompts.lock().unwrap().clear();
-    submit_and_drive_direct_resume(&state, &bob, &bob_prompts);
-    assert!(!bob_prompts.lock().unwrap()[0].contains("team's additional system prompt"));
-    assert!(!bob_prompts.lock().unwrap()[0].contains("Team rule"));
-    assert!(
-        matches!(call("read-cleared", bob_get(&team)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text, .. }) if text.is_empty())
-    );
-
-    // ③ A dialog left open on a team the Agent has left cannot read or write:
-    // the Host checks the requester's current membership, not just the id.
-    assert!(matches!(
-        call("save-team-3", update(&team, "AFTER_LEAVE", ""))
-            .unwrap_err()
-            .as_str(),
-        "session_group_system_prompt_not_member"
-    ));
-    assert_eq!(
-        call("read-after-leave", get(&team)).unwrap_err(),
-        "session_group_system_prompt_not_member"
-    );
-    assert_eq!(
-        call("read-team-3", get(&other_team)).unwrap_err(),
-        "session_group_system_prompt_not_member",
-        "leaving every team also revokes reads"
-    );
-    // A current member of that team still reads it.
-    move_to(&outsider, Some(&other_team));
-    assert!(
-        matches!(call("read-team-3", as_member(&outsider).0(&other_team)).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text, .. }) if text == "REVIEW_RULE")
-    );
-    // An unknown requester is rejected too.
-    assert_eq!(
-        handle_command_with_id(
-            &state,
-            TEST_PORT,
-            Some("ghost"),
-            ClientCommand::SessionGroupSystemPromptGet {
-                session_id: "missing-session".into(),
-                group_id: other_team.clone(),
-            },
-        )
-        .unwrap_err(),
-        "session_not_found"
-    );
-
-    // ① A rebuilt worker receives the team prompt on its very first request,
-    // not only when the Agent's own prompt differs from the restored one.
-    assert!(matches!(
-        call("save-team-4", update(&team, "REBUILT_RULE", ""))
-            .unwrap_err()
-            .as_str(),
-        "session_group_system_prompt_not_member"
-    ));
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: alice.clone(),
-            group_id: Some(team.clone()),
-        },
-    )
-    .unwrap();
-    assert!(
-        matches!(call("save-team-4", update(&team, "REBUILT_RULE", "")).unwrap(), Some(WireEvent::SessionGroupSystemPromptResult { text: saved, .. }) if saved == "REBUILT_RULE")
-    );
-    alice_prompts.lock().unwrap().clear();
-    submit_and_drive_direct_resume(&state, &alice, &alice_prompts);
-    assert!(team_section(&alice_prompts.lock().unwrap()[0]).contains("REBUILT_RULE"));
-
-    // ② The store refuses a payload the loader could not read back and keeps
-    // the previous file. Exercised on an isolated directory through the store
-    // API (the handler's write path), never on the live MEM state.
-    {
-        let store_dir = std::env::temp_dir().join(unique_web_id("timem_team_store"));
-        std::fs::create_dir_all(&store_dir).unwrap();
-        let mut groups: Vec<crate::session_groups::SessionGroup> = Vec::new();
-        let mut rejected = None;
-        // Each prompt passes the 8 KiB validation, but JSON escaping doubles
-        // every quote, so the byte bound is reached well before the 64-team
-        // limit: the save must refuse and keep the previously saved file.
-        for index in 0..40usize {
-            groups.push(crate::session_groups::SessionGroup {
-                id: unique_web_id("fill_team"),
-                name: format!("Fill {index}"),
-                system_prompt: "\"".repeat(agent_core::MAX_USER_SYSTEM_PROMPT_BYTES),
-                lead_session_id: None,
-                lead_unled_legacy: false,
-            });
-            match save_session_groups(&store_dir, &groups) {
-                Ok(()) => {}
-                Err(error) => {
-                    rejected = Some(error);
-                    groups.pop();
-                    break;
-                }
-            }
-        }
-        let rejected = rejected.expect("the byte bound is reached before the team limit");
-        assert_eq!(rejected, "session_group_store_too_large");
-        assert!(
-            groups.len() < 40,
-            "the byte bound, not the team count, stopped the loop"
-        );
-        // The last accepted file is what the loader reads back, intact.
-        let reloaded = load_session_groups(&store_dir).unwrap();
-        let reloaded_summaries: Vec<crate::session_groups::SessionGroupSummary> =
-            reloaded.iter().cloned().map(Into::into).collect();
-        let groups_summaries: Vec<crate::session_groups::SessionGroupSummary> =
-            groups.iter().cloned().map(Into::into).collect();
-        assert_eq!(reloaded_summaries, groups_summaries);
-        assert!(reloaded
-            .iter()
-            .all(|group| group.system_prompt.len() == agent_core::MAX_USER_SYSTEM_PROMPT_BYTES));
-        std::fs::remove_dir_all(&store_dir).unwrap();
-    }
-
-    shutdown_timer_workers(&state);
-    for sid in [&alice, &bob, &outsider] {
-        let dir = PathBuf::from(&state.sessions.lock().unwrap()[sid].current_dir);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-/// Team lead, end to end through the real command paths: a non-empty team
-/// without a lead is reported as `needs_lead`; the lead is set explicitly to
-/// a member (never auto-assigned, never cleared by a client); the lead
-/// leaving clears it at once and makes the choice immediate; a non-lead
-/// leaving keeps it; an empty team does not need a lead; the pre-existing
-/// unled team is distinguished from a team that just lost its lead; and the
-/// roster each member's Core receives marks the lead. Restoring teams are
-/// never reconciled or reported as needing a lead.
-#[test]
-fn team_lead_is_explicit_member_bound_cleared_on_departure_and_roster_marked() {
-    let state = routing_test_state();
-    let root = std::env::temp_dir().join(unique_web_id("timem_team_lead"));
-    set_test_mem(&state, root.clone(), ".test_mem");
-    let alice_prompts = Arc::new(Mutex::new(Vec::new()));
-    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
-    let carol_prompts = Arc::new(Mutex::new(Vec::new()));
-    let alice = register_direct_resume_capture_worker(&state, Arc::clone(&alice_prompts));
-    let bob = register_direct_resume_capture_worker(&state, Arc::clone(&bob_prompts));
-    let carol = register_direct_resume_capture_worker(&state, Arc::clone(&carol_prompts));
-    let call = |id: &str, cmd| handle_command_with_id(&state, TEST_PORT, Some(id), cmd);
-    let create = |name: &str| {
-        let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-            &state,
-            TEST_PORT,
-            ClientCommand::SessionGroupCreate { name: name.into() },
-        )
-        .unwrap() else {
-            panic!("expected groups");
-        };
-        groups[groups.len() - 1].id.clone()
-    };
-    let move_to = |sid: &str, group_id: Option<&str>| {
-        handle_command(
-            &state,
-            TEST_PORT,
-            ClientCommand::SessionGroupMove {
-                session_id: sid.into(),
-                group_id: group_id.map(str::to_string),
-            },
-        )
-        .unwrap()
-    };
-    let set_lead = |requester: &str, group_id: &str, sid: &str, previous: Option<&str>| {
-        ClientCommand::SessionGroupLeadSet {
-            requester: requester.into(),
-            group_id: group_id.into(),
-            session_id: sid.into(),
-            previous: previous.map(str::to_string),
-        }
-    };
-    let summary = |group_id: &str| {
-        session_group_summaries(&state)
-            .unwrap()
-            .into_iter()
-            .find(|group| group.id == group_id)
-            .expect("team in the projection")
-    };
-    let team = create("Timem dev");
-
-    // Private (never logged/replayed) and request/response.
-    let probe = set_lead(&alice, &team, &alice, None);
-    assert!(probe.result_is_sensitive() && probe.result_is_direct());
-    assert_eq!(
-        probe.mutation_lane().as_deref(),
-        Some("session-groups"),
-        "the lead write is serialised with moves, so membership cannot change under it"
-    );
-
-    // Empty team: no lead needed; nothing is written for a non-member.
-    assert!(!summary(&team).needs_lead, "an empty team needs no lead");
-    assert_eq!(
-        call("nobody", set_lead(&alice, &team, &alice, None)).unwrap_err(),
-        "session_group_lead_not_member",
-        "the requester must be a member"
-    );
-    assert_eq!(
-        call("ghost-team", set_lead(&alice, "missing-team", &alice, None)).unwrap_err(),
-        "session_group_lead_not_member",
-        "membership is checked first, so an unknown team id is not revealed"
-    );
-
-    // One member, no lead: needed, and never assigned automatically.
-    move_to(&alice, Some(&team));
-    let after_join = summary(&team);
-    assert!(after_join.needs_lead && after_join.lead_session_id.is_none());
-    assert!(
-        !after_join.lead_unled_legacy,
-        "a team created by this build is not a pre-existing unled team"
-    );
-    assert_eq!(
-        call("non-member-lead", set_lead(&alice, &team, &bob, None)).unwrap_err(),
-        "session_group_lead_not_member",
-        "the chosen lead must be a current member"
-    );
-    assert_eq!(
-        call(
-            "ghost-lead",
-            set_lead(&alice, &team, "missing-session", None)
-        )
-        .unwrap_err(),
-        "session_group_lead_not_member"
-    );
-    assert_eq!(
-        handle_command_with_id(
-            &state,
-            TEST_PORT,
-            Some("ghost-requester"),
-            set_lead("missing-session", &team, &alice, None),
-        )
-        .unwrap_err(),
-        "session_not_found"
-    );
-    // The move joined while the client still held an older list: `previous`
-    // must match what the client last read, or the write is a conflict.
-    assert_eq!(
-        call("stale", set_lead(&alice, &team, &alice, Some(&bob))).unwrap_err(),
-        "session_group_lead_conflict"
-    );
-    assert!(matches!(
-        call("set-alice", set_lead(&alice, &team, &alice, None)).unwrap(),
-        Some(WireEvent::SessionGroupLeadResult { group_id, request_id, lead_session_id })
-            if group_id == team && request_id == "set-alice" && lead_session_id == alice
-    ));
-    let led = summary(&team);
-    assert_eq!(led.lead_session_id.as_deref(), Some(alice.as_str()));
-    assert!(!led.needs_lead);
-    // Persisted by stable id, not by name.
-    {
-        let persisted =
-            load_session_groups(&state.mem.lock().unwrap().layout.memory_dir()).unwrap();
-        let stored = persisted.iter().find(|group| group.id == team).unwrap();
-        assert_eq!(stored.lead_session_id.as_deref(), Some(alice.as_str()));
-        assert!(!stored.lead_unled_legacy);
-    }
-    // Idempotent re-set with the matching previous value.
-    assert!(matches!(
-        call("set-alice-again", set_lead(&alice, &team, &alice, Some(&alice))).unwrap(),
-        Some(WireEvent::SessionGroupLeadResult { lead_session_id, .. }) if lead_session_id == alice
-    ));
-
-    // The roster each member's Core receives marks the lead; the lead itself
-    // is told it is the lead. The tail sentence is unchanged.
-    let roster = |sid: &str| resident_team_for(&state, sid).unwrap().0;
-    assert!(
-        roster(&alice).starts_with(
-            "You are currently in team \"Timem dev\". You are the team lead. Other members:\n- (no other members yet)\n",
-        ),
-        "{}",
-        roster(&alice)
-    );
-    move_to(&bob, Some(&team));
-    move_to(&carol, Some(&team));
-    // All three share the display name and have no minted mailbox, so the
-    // lead is the one line that is marked, and it sorts first.
-    let bob_roster = roster(&bob);
-    assert!(
-        bob_roster.contains(
-            "You are currently in team \"Timem dev\". Other members:\n- Direct resume test ((no mailbox yet)) — team lead\n"
-        ),
-        "{bob_roster}"
-    );
-    assert_eq!(
-        bob_roster
-            .lines()
-            .filter(|line| line.contains("— team lead"))
-            .count(),
-        1,
-        "exactly one lead is marked: {bob_roster}"
-    );
-    assert!(roster(&bob).ends_with(
-        "Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents."
-    ));
-    assert!(
-        roster(&alice).contains("You are the team lead.")
-            && !roster(&alice).contains("— team lead")
-    );
-
-    // A non-lead leaving keeps the lead.
-    move_to(&carol, None);
-    let after_carol = summary(&team);
-    assert_eq!(after_carol.lead_session_id.as_deref(), Some(alice.as_str()));
-    assert!(!after_carol.needs_lead);
-
-    // The lead leaving (to another team) clears it at once on the original
-    // team, makes the choice immediate (not deferred like a legacy team),
-    // and the target team neither inherits a role nor is affected.
-    let other = create("Reviewers");
-    move_to(&alice, Some(&other));
-    let after_lead_left = summary(&team);
-    assert!(after_lead_left.needs_lead && after_lead_left.lead_session_id.is_none());
-    assert!(
-        !after_lead_left.lead_unled_legacy,
-        "a lost lead is never deferred"
-    );
-    let target = summary(&other);
-    assert!(
-        target.lead_session_id.is_none() && target.needs_lead,
-        "a transfer carries no role; the target team now has one member and no lead, so it asks too: {target:?}"
-    );
-    assert!(
-        !target.lead_unled_legacy,
-        "a team built by this build is never legacy"
-    );
-    assert!(!roster(&bob).contains("— team lead"), "{}", roster(&bob));
-    {
-        let persisted =
-            load_session_groups(&state.mem.lock().unwrap().layout.memory_dir()).unwrap();
-        let stored = persisted.iter().find(|group| group.id == team).unwrap();
-        assert!(stored.lead_session_id.is_none() && !stored.lead_unled_legacy);
-    }
-    // A stale client still naming Alice (who left) as the previous lead is
-    // refused; the remaining member chooses Bob.
-    assert_eq!(
-        call(
-            "stale-after-leave",
-            set_lead(&bob, &team, &bob, Some(&alice))
-        )
-        .unwrap_err(),
-        "session_group_lead_conflict"
-    );
-    assert_eq!(
-        call("departed-lead", set_lead(&bob, &team, &alice, None)).unwrap_err(),
-        "session_group_lead_not_member",
-        "a departed member cannot be submitted as the lead"
-    );
-    assert!(matches!(
-        call("set-bob", set_lead(&bob, &team, &bob, None)).unwrap(),
-        Some(WireEvent::SessionGroupLeadResult { lead_session_id, .. }) if lead_session_id == bob
-    ));
-    assert!(
-        resident_team_for(&state, &bob).is_some(),
-        "the remaining member still has a roster"
-    );
-    assert!(
-        !roster(&bob).contains(&format!("({alice})")) && !roster(&bob).contains("— team lead"),
-        "the departed lead is gone from every roster: {}",
-        roster(&bob)
-    );
-    move_to(&alice, Some(&other));
-    assert!(roster(&alice).starts_with(
-        "You are currently in team \"Reviewers\". Other members:\n- (no other members yet)\n"
-    ));
-    assert!(!roster(&alice).contains("You are the team lead."));
-
-    // The lead deleted: the team is reconciled through the delete path.
-    // (Model workers are shut down below; the delete itself is the real path.)
-    // The last member leaving empties the team: no lead needed, nothing asked.
-    move_to(&bob, None);
-    let emptied = summary(&team);
-    assert!(!emptied.needs_lead && emptied.lead_session_id.is_none());
-
-    // A pre-existing unled team (store written before leads existed, its
-    // members restored with it) is reported as legacy: the choice is asked
-    // when the user enters that team, not at once. Its restored member is
-    // restored *with* the flag, so no join ever ran for it.
-    let mark_legacy = |group_id: &str| {
-        let mem_dir = state.mem.lock().unwrap().layout.memory_dir();
-        let mut groups = load_session_groups(&mem_dir).unwrap();
-        let stored = groups
-            .iter_mut()
-            .find(|group| group.id == group_id)
-            .unwrap();
-        stored.lead_unled_legacy = true;
-        save_session_groups(&mem_dir, &groups).unwrap();
-        state.mem.lock().unwrap().session_groups = load_session_groups(&mem_dir).unwrap();
-    };
-    mark_legacy(&team);
-    let legacy_empty = summary(&team);
-    assert!(
-        legacy_empty.lead_unled_legacy && !legacy_empty.needs_lead,
-        "empty: nothing asked"
-    );
-    // The restored member arrives as the store loads it: the flag stays.
-    state
-        .session_restore_in_progress
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    move_to(&carol, Some(&team));
-    state
-        .session_restore_in_progress
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let legacy_restored = summary(&team);
-    assert!(
-        legacy_restored.needs_lead && legacy_restored.lead_unled_legacy,
-        "a pre-existing team with its restored member is asked on entry, not at once: {legacy_restored:?}"
-    );
-    // The restore's own reconcile leaves the flag alone (no `joined`).
-    assert!(!reconcile_group_leads(&state, None).unwrap());
-    assert!(summary(&team).lead_unled_legacy);
-
-    // A real join into a pre-existing unled team is a membership change that
-    // left a non-empty team without a lead: immediate, and on the team that
-    // was joined even when another team is in focus (Bob sits in `other`).
-    mark_legacy(&other);
-    assert!(summary(&other).lead_unled_legacy, "empty legacy team");
-    move_to(&carol, Some(&other));
-    let joined_legacy = summary(&other);
-    assert!(
-        joined_legacy.needs_lead && !joined_legacy.lead_unled_legacy,
-        "a real join into a legacy team asks at once: {joined_legacy:?}"
-    );
-    {
-        let persisted =
-            load_session_groups(&state.mem.lock().unwrap().layout.memory_dir()).unwrap();
-        let stored = persisted.iter().find(|group| group.id == other).unwrap();
-        assert!(
-            !stored.lead_unled_legacy,
-            "the join cleared the deferral on disk"
-        );
-    }
-    // Still nothing assigned automatically; Carol is simply asked.
-    assert!(matches!(
-        call("set-carol", set_lead(&carol, &other, &carol, None)).unwrap(),
-        Some(WireEvent::SessionGroupLeadResult { lead_session_id, .. }) if lead_session_id == carol
-    ));
-    let legacy_resolved = summary(&other);
-    assert!(!legacy_resolved.lead_unled_legacy && !legacy_resolved.needs_lead);
-
-    // While the store restores, nothing is derived and nothing is cleared:
-    // a lead whose Session is not yet loaded must not look departed, and the
-    // projection never filters it. Carol is the lead of `other`.
-    state
-        .session_restore_in_progress
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    move_to(&carol, None);
-    let restoring = summary(&other);
-    assert!(
-        !restoring.needs_lead && restoring.lead_session_id.as_deref() == Some(carol.as_str()),
-        "a Session not yet restored must not look like a departed lead: {restoring:?}"
-    );
-    assert!(
-        !snapshot_for(&state, TEST_PORT)
-            .session_groups
-            .iter()
-            .any(|group| group.needs_lead),
-        "the snapshot uses the same projection"
-    );
-    assert!(!reconcile_group_leads(&state, None).unwrap());
-    assert_eq!(
-        call("during-restore", set_lead(&bob, &other, &bob, None)).unwrap_err(),
-        "session_group_lead_restoring"
-    );
-    // The restore's own reconcile (with the full membership) clears the lead
-    // that left meanwhile, before the Hello snapshot is built. `other` still
-    // holds Alice, so the team now needs a lead at once.
-    state
-        .session_restore_in_progress
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    assert!(reconcile_group_leads(&state, None).unwrap());
-    let after_restore = summary(&other);
-    assert!(after_restore.needs_lead, "Alice remains: {after_restore:?}");
-    assert!(after_restore.lead_session_id.is_none() && !after_restore.lead_unled_legacy);
-    {
-        let persisted =
-            load_session_groups(&state.mem.lock().unwrap().layout.memory_dir()).unwrap();
-        let stored = persisted.iter().find(|group| group.id == other).unwrap();
-        assert!(
-            stored.lead_session_id.is_none(),
-            "the departed lead is cleared on disk too"
-        );
-    }
-    // A lead that is not a member is never projected as one, even when the
-    // reconcile could not persist its clear (simulated: write the store
-    // directly, bypassing the reconcile).
-    {
-        let mem_dir = state.mem.lock().unwrap().layout.memory_dir();
-        let mut groups = load_session_groups(&mem_dir).unwrap();
-        let stored = groups.iter_mut().find(|group| group.id == other).unwrap();
-        stored.lead_session_id = Some("missing-session".into());
-        save_session_groups(&mem_dir, &groups).unwrap();
-        state.mem.lock().unwrap().session_groups = groups;
-    }
-    let filtered = summary(&other);
-    assert!(
-        filtered.lead_session_id.is_none() && filtered.needs_lead,
-        "{filtered:?}"
-    );
-
-    shutdown_timer_workers(&state);
-    for sid in [&alice, &bob, &carol] {
-        let dir = PathBuf::from(&state.sessions.lock().unwrap()[sid].current_dir);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-    std::fs::remove_dir_all(root).unwrap();
-}
-
 /// Drive a real `SessionDelete` (store included) for an Agent with a saved
 /// binding, a running child and an open claim. Returns the command result.
 #[cfg(unix)]
@@ -36114,6 +36201,7 @@ mod agent_name_uniqueness_tests {
             last_turn_id: None,
             raw_chat_history_path: history_path.display().to_string(),
             group_id: None,
+            team_pending: None,
             ordinal: 0,
             work_instruction_selected_files: None,
         }
@@ -36238,35 +36326,58 @@ mod agent_name_uniqueness_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Two name domains that never block each other: independent Agents are
+    /// unique among themselves; a team member's name is the Host's
+    /// `<role>-<index>`, unique inside its team, and the same name on an
+    /// independent Agent or in another team is allowed (they are told
+    /// apart by id). Joining a team by `session_create` is closed.
     #[test]
-    fn names_are_unique_across_teams_not_only_inside_one() {
+    fn team_member_names_and_independent_names_do_not_block_each_other() {
         let (state, root) = empty_mem_state("agent_name_across_teams");
-        let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
-            &state,
-            TEST_PORT,
-            ClientCommand::SessionGroupCreate {
-                name: "Projects".to_string(),
-            },
-        )
-        .unwrap() else {
-            panic!("expected session groups update");
-        };
-        let group_id = groups[0].id.clone();
-        let _ungrouped = create_named(&state, &root, "Build").unwrap();
-        let error = handle_command(
-            &state,
-            TEST_PORT,
-            ClientCommand::SessionCreate {
-                model_endpoint_id: None,
-                display_name: Some("build".to_string()),
-                workspace_dir: Some(root.display().to_string()),
-                group_id: Some(group_id),
-                env: BTreeMap::new(),
-            },
-        )
-        .unwrap_err();
-        assert_eq!(error, NAME_TAKEN);
-        assert_eq!(live_session_count(&state), 1);
+        // An independent Agent already called Worker-1 ...
+        let independent = create_named(&state, &root, "Worker-1").unwrap();
+        // ... does not stop a team (or two) from having its own Worker-1 ...
+        let (first, _) = routing_team_create(&state, "Projects", members_with(1));
+        let (second, _) = routing_team_create(&state, "Reviewers", members_with(1));
+        let first_worker = member_of(&group_summary(&state, &first), "Worker-1")
+            .session_id
+            .clone();
+        let second_worker = member_of(&group_summary(&state, &second), "Worker-1")
+            .session_id
+            .clone();
+        assert_ne!(first_worker, second_worker);
+        assert_ne!(first_worker, independent);
+        assert_eq!(session_row(&state, &first_worker).display_name, "Worker-1");
+        // ... and the team's Worker-1 does not stop another independent
+        // Agent from a name the first independent one does not hold.
+        let late = create_named(&state, &root, "Worker-2").unwrap();
+        assert_ne!(independent, late);
+        // Independent Agents still block each other (case-insensitively).
+        assert_eq!(
+            create_named(&state, &root, "worker-1").unwrap_err(),
+            NAME_TAKEN
+        );
+        // No path adds an existing Agent to a team.
+        assert_eq!(
+            handle_command(
+                &state,
+                TEST_PORT,
+                ClientCommand::SessionCreate {
+                    model_endpoint_id: None,
+                    display_name: Some("build".to_string()),
+                    workspace_dir: Some(root.display().to_string()),
+                    group_id: Some(first.clone()),
+                    env: BTreeMap::new(),
+                },
+            )
+            .unwrap_err(),
+            "session_group_join_disabled"
+        );
+        assert_eq!(
+            live_session_count(&state),
+            2 + 4,
+            "two independent Agents and four members"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

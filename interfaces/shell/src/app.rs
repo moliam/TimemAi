@@ -699,6 +699,7 @@ fn new_shell_session(
         session_id: session_id.clone(),
         display_name: "ShellSession".to_string(),
         group_id: None,
+        team_pending: None,
         ordinal: 0,
         work_instruction_selected_files: None,
         created_at_ms: now_ms_i64(),

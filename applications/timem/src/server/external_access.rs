@@ -588,6 +588,15 @@ const UNAVAILABLE: Failure = (
 );
 const CONFLICT: Failure = (StatusCode::CONFLICT, "external_access_conflict");
 const NOT_FOUND: Failure = (StatusCode::NOT_FOUND, "session_not_found");
+/// A frozen member (a team awaiting its mapping, an unsupported team, an
+/// archived member) keeps its saved bindings but may neither change them
+/// nor have them started: the configuration is read-only like the rest of
+/// it. The Host's reason for the freeze is carried to the client.
+fn frozen_failure(session: &super::WebSession) -> Option<Failure> {
+    session
+        .input_blocked_reason
+        .map(|reason| (StatusCode::CONFLICT, reason))
+}
 
 fn error((status, code): Failure) -> Response {
     (status, Json(json!({"error": code}))).into_response()
@@ -1145,6 +1154,11 @@ fn persist(
     let store = current_session_store(state).map_err(|_| UNAVAILABLE)?;
     let mut sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
     let session = sessions.get_mut(id).ok_or(NOT_FOUND)?;
+    // Judged under the Session lock from the Host's own projection, so no
+    // second lock order is introduced.
+    if let Some(failure) = frozen_failure(session) {
+        return Err(failure);
+    }
     saved_matches(session, previous)?;
     let mut table = state.external_access.locked().ok_or(UNAVAILABLE)?;
     let saved_before = session.external_access.clone();
@@ -1350,6 +1364,11 @@ async fn activate(
             .external_access
             .locked()
             .ok_or("external_access_unavailable")?;
+        // A frozen member's bindings start only once the member may work;
+        // the configuration itself stays saved.
+        if let Some((_, reason)) = frozen_failure(session) {
+            return Err(reason);
+        }
         if table.deleting.contains(id) || !saved_binding_matches(session, profile, app_id) {
             return Err("external_access_conflict");
         }
@@ -1851,7 +1870,9 @@ fn connectable_rows(
     for (id, session) in sessions.iter() {
         // An Agent whose deletion began is offered nothing, not even a
         // read-only row: its row is going away and must not be voted on.
-        if table.deleting.contains(id) {
+        // A frozen member is offered nothing either: its bindings stay
+        // saved, and start only once the member may work.
+        if table.deleting.contains(id) || frozen_failure(session).is_some() {
             continue;
         }
         for binding in session.external_access.feishu_bindings() {
@@ -2055,6 +2076,9 @@ async fn claim_recovery(state: &AppState, purpose: Purpose) -> Result<serde_json
     let still_current = |table: &RuntimeState, key: &Key, app_id: &Option<String>| {
         !table.deleting.contains(&key.session)
             && sessions.get(&key.session).is_some_and(|session| {
+                if frozen_failure(session).is_some() {
+                    return false;
+                }
                 let saved = session.external_access.feishu_binding(&key.profile);
                 app_id.as_deref() == saved.as_ref().and_then(|b| b.app_id.as_deref())
                     && (purpose == Purpose::Manual
@@ -2073,7 +2097,9 @@ async fn claim_recovery(state: &AppState, purpose: Purpose) -> Result<serde_json
             let id = item["session_id"].as_str().unwrap_or_default();
             let key = Key::new(id, item["profile"].as_str().unwrap_or_default());
             !table.deleting.contains(id)
-                && sessions.contains_key(id)
+                && sessions
+                    .get(id)
+                    .is_some_and(|session| frozen_failure(session).is_none())
                 && (item["feishu"].as_bool() != Some(true)
                     || still_current(&table, &key, &item["app_id"].as_str().map(str::to_owned)))
         })

@@ -1285,6 +1285,96 @@ async fn an_exited_connection_keeps_its_row_and_admits_nothing() {
     assert!(!state.sessions.lock().unwrap()["session-0"].accepts_external_input);
 }
 
+/// A frozen team member (a team awaiting its mapping, an archived member)
+/// keeps its saved bindings but may neither change them nor have them
+/// started: the PUT is refused with the Host's reason and the saved
+/// configuration is untouched, the binding is offered neither to the
+/// automatic nor to the manual recovery, and a direct start is refused.
+/// A normal Agent beside it is unaffected.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_frozen_team_member_keeps_its_bindings_but_cannot_change_or_start_them() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    let binding = ExternalAccessSettings {
+        feishu_bindings: vec![FeishuBinding {
+            profile: "team-a".to_string(),
+            app_id: Some("cli_a".to_string()),
+        }],
+        ..ExternalAccessSettings::default()
+    };
+    sessions_with(&state, |_| binding.clone(), 2);
+    // The Host's projection of the freeze, as `teams::refresh_rows` sets it.
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("session-0")
+        .unwrap()
+        .input_blocked_reason = Some("team_migration_required");
+    let epoch = *state.mem_epoch.read().unwrap();
+
+    // PUT: refused, nothing written.
+    let update: Update = serde_json::from_value(json!({
+        "mem_epoch": epoch,
+        "previous": {"feishu_profiles": ["team-a"]},
+        "feishu_profiles": ["team-b"],
+    }))
+    .unwrap();
+    let response = put(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        Path("session-0".to_owned()),
+        Query(AuthQuery { token: None }),
+        web_headers(),
+        Json(update),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let saved = state.sessions.lock().unwrap()["session-0"]
+        .external_access
+        .clone();
+    assert_eq!(saved, binding, "the saved bindings are untouched");
+
+    // Recovery, automatic and manual: the frozen member is offered nothing.
+    let before = cli.calls("auth status --json");
+    for purpose in [Purpose::Manual, Purpose::Auto] {
+        let body = claim_recovery(&state, purpose).await.unwrap();
+        assert!(
+            claimed_items(&body)
+                .iter()
+                .all(|item| item["session_id"] != "session-0"),
+            "a frozen member is offered no recovery: {body}"
+        );
+    }
+    assert_eq!(
+        cli.calls("event consume"),
+        before,
+        "offering nothing to a frozen member starts nothing"
+    );
+    // A normal Agent beside it is unaffected by the same PUT shape.
+    let update: Update = serde_json::from_value(json!({
+        "mem_epoch": epoch,
+        "previous": {"feishu_profiles": ["team-a"]},
+        "general_enabled": false,
+    }))
+    .unwrap();
+    let response = put(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        Path("session-1".to_owned()),
+        Query(AuthQuery { token: None }),
+        web_headers(),
+        Json(update),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a normal Agent still saves"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn saving_a_binding_never_starts_a_connection() {

@@ -1,154 +1,107 @@
 use super::*;
 use serde_json::json;
 
-fn peer(name: &str, mailbox: &str) -> SessionRosterEntry {
+fn member(
+    name: &str,
+    mailbox: &str,
+    role: TeamRole,
+    index: u32,
+    is_self: bool,
+) -> SessionRosterEntry {
     SessionRosterEntry {
         display_name: name.to_string(),
         mailbox: mailbox.to_string(),
-        is_lead: false,
+        role,
+        index,
+        is_self,
     }
 }
 
-/// The roster is what the model reads: team name first, then every peer with
-/// the mailbox address, then exactly one collaboration sentence. The group
-/// actions and the wake rule belong to the `mailbox` tool contract and are
-/// not repeated here.
+/// The roster is what the model reads under the four-role introduction:
+/// the team name, then every member — the reader included — as
+/// `role-index (mailbox)`, the reader's own line marked `(you)` so each
+/// Worker knows which one it is. No lead mark, no collaboration sentence
+/// and no guide pointer: the introduction and the role prompts are Core's,
+/// and the guides are reachable through the About Me skill by themselves.
 #[test]
-fn resident_team_block_names_peers_with_mailbox_ids_and_the_collaboration_rule() {
-    let block = render_resident_team(
-        "Timem dev",
-        &[peer("Frontend", "id_front1"), peer("Backend", "id_back01")],
-        false,
-    );
-    assert!(
-        block.starts_with("You are currently in team \"Timem dev\". Other members:\n"),
-        "{block}"
-    );
-    assert!(
-        block.contains("- Frontend (id_front1)\n") && block.contains("- Backend (id_back01)\n"),
-        "{block}"
-    );
-    let (_, tail) = block
-        .split_once("- Backend (id_back01)\n")
-        .expect("the last member line");
-    // The collaboration sentence is the last line of the roster. The role
-    // pointer to a guide is Core's (it depends on the skill switch), so the
-    // Host's text never names a guide.
-    let mut lines = tail.lines();
+fn resident_team_block_lists_every_member_with_mailbox_and_marks_the_reader() {
+    let members = [
+        member("管理员-1", "id_admin1", TeamRole::Admin, 1, false),
+        member("Worker-1", "id_w1", TeamRole::Worker, 1, false),
+        member("Worker-2", "id_w2", TeamRole::Worker, 2, true),
+    ];
+    let block = render_resident_team("Timem dev", &members);
     assert_eq!(
-        lines.next(),
-        Some("Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents."),
-        "the line right after the last member is the one collaboration sentence"
-    );
-    assert_eq!(
-        lines.next(),
-        None,
-        "the roster ends with that sentence: {tail}"
+        block,
+        "You are currently in team \"Timem dev\". Members:\n\
+         - 管理员-1 (id_admin1)\n\
+         - Worker-1 (id_w1)\n\
+         - Worker-2 (id_w2) (you)\n"
     );
     assert!(
-        !block.contains("Role guide") && !block.contains("timem-aboutme/guides/"),
+        !block.contains("team lead") && !block.contains("Fulfill your own responsibilities"),
+        "no legacy lead mark or collaboration sentence: {block}"
+    );
+    assert!(
+        !block.contains("Role guide") && !block.contains("timem://"),
         "{block}"
     );
-    assert!(!block.contains("no other members"), "{block}");
 }
 
-/// The roster is the same text whatever role the reader has (apart from the
-/// lead mark) and whatever skills are enabled: the role guide pointer is
-/// rendered by Core from the projected role, gated on the guide being
-/// readable. Nothing here names a guide or inlines guide text.
+/// The roster text depends on the member list only: every member reads the
+/// same text, so a role never leaks into it.
 #[test]
-fn resident_team_block_carries_no_guide_pointer_whatever_the_role() {
-    let lead = render_resident_team("Timem dev", &[peer("Frontend", "id_front1")], true);
-    let member = render_resident_team("Timem dev", &[peer("Frontend", "id_front1")], false);
-    for block in [&lead, &member] {
-        assert!(
-            !block.contains("Role guide") && !block.contains("timem://"),
-            "the Host roster names no guide: {block}"
-        );
-        assert!(
-            !block.contains("## Splitting work") && !block.contains("## Reporting back"),
-            "no guide body inlined: {block}"
-        );
-        assert!(
-            block
-                .trim_end()
-                .ends_with("collaborate effectively with other agents."),
-            "the collaboration sentence closes the roster: {block}"
-        );
-    }
-    assert!(lead.contains("You are the team lead."), "{lead}");
-    assert!(!member.contains("You are the team lead."), "{member}");
+fn resident_team_block_is_the_same_text_whatever_the_reader() {
+    let members = [
+        member("管理员-1", "id_admin1", TeamRole::Admin, 1, true),
+        member("审美家-1", "id_a1", TeamRole::Aesthetic, 1, false),
+    ];
+    let block = render_resident_team("T", &members);
+    assert_eq!(block, render_resident_team("T", &members));
+    assert!(block.contains("- 管理员-1 (id_admin1) (you)\n"), "{block}");
+    assert!(block.contains("- 审美家-1 (id_a1)\n"), "{block}");
 }
 
+/// A team of one admin lists exactly that one line (the reader itself);
+/// the cap on additions never cuts a member out of the text, because the
+/// member cut could be the reader.
 #[test]
-fn resident_team_block_summarises_large_teams_and_admits_empty_ones() {
-    let peers: Vec<SessionRosterEntry> = (0..MAX_TEAM_ROSTER_MEMBERS + 2)
-        .map(|i| peer(&format!("m{i}"), &format!("id_{i}")))
+fn resident_team_block_admits_a_lone_admin_and_never_truncates() {
+    let solo = render_resident_team(
+        "Solo",
+        &[member("管理员-1", "id_solo", TeamRole::Admin, 1, true)],
+    );
+    assert_eq!(
+        solo,
+        "You are currently in team \"Solo\". Members:\n- 管理员-1 (id_solo) (you)\n"
+    );
+    let empty = render_resident_team("Empty", &[]);
+    assert_eq!(
+        empty,
+        "You are currently in team \"Empty\". Members:\n- (no members)\n"
+    );
+    let many: Vec<SessionRosterEntry> = (0..crate::session_groups::MAX_TEAM_ACTIVE_MEMBERS + 3)
+        .map(|i| {
+            member(
+                &format!("Worker-{i}"),
+                &format!("id_{i}"),
+                TeamRole::Worker,
+                i as u32,
+                i == 26,
+            )
+        })
         .collect();
-    let block = render_resident_team("Big", &peers, false);
+    let block = render_resident_team("Big", &many);
     assert!(
-        block.contains("... and 2 more members (not listed)"),
-        "{block}"
+        block.contains("- Worker-26 (id_26) (you)\n"),
+        "the last member is listed: {block}"
     );
-    assert!(
-        !block.contains("- m24 "),
-        "members past the cap are not listed: {block}"
-    );
-    let empty = render_resident_team("Lonely", &[], false);
-    assert!(empty.contains("- (no other members yet)"), "{empty}");
-}
-
-/// MEM compatibility: the on-disk team format is exactly the group format
-/// that predates this feature, and a group file written before teams existed
-/// loads unchanged. Nothing in the team feature adds a field to it.
-#[test]
-fn session_groups_file_from_before_teams_loads_as_teams_unchanged() {
-    let dir = std::env::temp_dir().join(format!(
-        "timem_team_compat_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let legacy = json!([{"id": "session_group_legacy1", "name": "Core"}]);
-    std::fs::write(
-        crate::session_groups::session_groups_path(&dir),
-        serde_json::to_vec(&legacy).unwrap(),
-    )
-    .unwrap();
-    let groups = crate::session_groups::load_session_groups(&dir).unwrap();
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].name, "Core");
-    // A pre-existing team without a lead is marked as such, so the UI asks
-    // on entry instead of at once.
-    assert!(
-        groups[0].lead_unled_legacy,
-        "an old store is a pre-existing unled team"
-    );
-    // An older binary still understands the saved file: the only new key is
-    // the lead marker, which an unknown-field-tolerant reader skips.
-    crate::session_groups::save_session_groups(&dir, &groups).unwrap();
-    let round_trip: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(crate::session_groups::session_groups_path(&dir)).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        round_trip,
-        json!([{
-            "id": "session_group_legacy1",
-            "name": "Core",
-            "lead_unled_legacy": true,
-        }]),
-        "team persistence adds only the lead marker"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!block.contains("more members"), "no truncation: {block}");
 }
 
 fn scratch_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "timem_team_lead_{tag}_{}_{}",
+        "timem_team_store_{tag}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -159,135 +112,229 @@ fn scratch_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-fn group(id: &str, lead: Option<&str>, legacy: bool) -> crate::session_groups::SessionGroup {
-    crate::session_groups::SessionGroup {
-        id: id.to_string(),
-        name: id.to_string(),
-        system_prompt: String::new(),
-        lead_session_id: lead.map(str::to_string),
-        lead_unled_legacy: legacy,
-    }
+fn no_members(_: &str) -> Vec<(String, String)> {
+    Vec::new()
 }
 
-/// A store written before leads existed has no lead marker. Such a team is
-/// a pre-existing team without a lead (ask on entry). A store written by
-/// this build always carries the marker, and a team whose lead left is
-/// saved as `false`: a restart must not mistake it for a pre-existing team
-/// and defer the choice. A record that names a lead is never legacy.
+/// A team file written before roles existed is a pre-roles team: it loads
+/// as version 1 awaiting the user's mapping, with nothing renamed or
+/// assigned, and saving the store (another team changed) writes the old
+/// record back byte-for-byte so its pre-selection and fields survive.
 #[test]
-fn lead_marker_distinguishes_pre_existing_unled_teams_from_lost_leads() {
+fn session_groups_file_from_before_roles_loads_unchanged_and_is_never_rewritten() {
     use crate::session_groups::{load_session_groups, save_session_groups, session_groups_path};
-    let dir = scratch_dir("marker");
+    let dir = scratch_dir("legacy");
     let path = session_groups_path(&dir);
-
-    std::fs::write(&path, br#"[{"id":"g_old","name":"Old"}]"#).unwrap();
-    let loaded = load_session_groups(&dir).unwrap();
-    assert!(
-        loaded[0].lead_session_id.is_none() && loaded[0].lead_unled_legacy,
-        "an old store is a pre-existing unled team"
-    );
-
-    // A record naming a lead is never legacy, whatever the marker says.
     std::fs::write(
         &path,
-        br#"[{"id":"g_led","name":"Led","lead_session_id":"s1","lead_unled_legacy":true}]"#,
+        serde_json::to_vec(&json!([
+            {"id": "session_group_legacy1", "name": "Core", "lead_session_id": "s_lead", "lead_unled_legacy": false, "system_prompt": "keep me"}
+        ]))
+        .unwrap(),
     )
     .unwrap();
-    let loaded = load_session_groups(&dir).unwrap();
-    assert_eq!(loaded[0].lead_session_id.as_deref(), Some("s1"));
+    let groups = load_session_groups(&dir, &|group| {
+        if group == "session_group_legacy1" {
+            vec![
+                ("s_lead".to_string(), "Old Lead".to_string()),
+                ("s2".to_string(), "Old Member".to_string()),
+            ]
+        } else {
+            Vec::new()
+        }
+    })
+    .unwrap();
+    assert_eq!(groups.len(), 1);
     assert!(
-        !loaded[0].lead_unled_legacy,
-        "a team with a lead is not an unled legacy team"
-    );
-
-    // A team that lost its lead is saved with the marker `false` and stays
-    // so across a restart.
-    let lost = vec![group("g_lost", None, false)];
-    save_session_groups(&dir, &lost).unwrap();
-    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(
-        raw[0]["lead_unled_legacy"],
-        json!(false),
-        "the marker is always written"
-    );
-    let reloaded = load_session_groups(&dir).unwrap();
-    assert!(
-        !reloaded[0].lead_unled_legacy,
-        "a lost lead is not deferred after a restart"
-    );
-
-    // The lead is persisted by stable id and round-trips.
-    let led = vec![group("g_led", Some("s1"), false)];
-    save_session_groups(&dir, &led).unwrap();
-    let reloaded = load_session_groups(&dir).unwrap();
-    assert_eq!(reloaded[0].lead_session_id.as_deref(), Some("s1"));
-    assert!(!reloaded[0].lead_unled_legacy);
-
-    // A lead id must be a plausible stable id: never empty, bounded.
-    assert_eq!(
-        save_session_groups(&dir, &[group("g_bad", Some(""), false)]).unwrap_err(),
-        "session_group_lead_invalid"
+        groups[0].migration_required(),
+        "no version: awaits the mapping"
     );
     assert_eq!(
-        save_session_groups(&dir, &[group("g_bad", Some(&"x".repeat(161)), false)]).unwrap_err(),
-        "session_group_lead_invalid"
+        groups[0].legacy_preselected_admin().as_deref(),
+        Some("s_lead")
     );
+    assert_eq!(
+        groups[0].system_prompt, "keep me",
+        "the team prompt is kept"
+    );
+    // Members are listed unmapped with their current names.
+    assert_eq!(groups[0].members.len(), 2);
+    assert!(groups[0]
+        .members
+        .iter()
+        .all(|m| m.role.is_none() && m.index.is_none()));
+    assert_eq!(
+        groups[0].members[1].display_name.as_deref(),
+        Some("Old Member")
+    );
+    let summary = crate::session_groups::SessionGroupSummary::from(&groups[0]);
+    assert_eq!(summary.version, 1);
+    assert!(summary.migration_required);
+    assert_eq!(
+        summary.lead_session_id.as_deref(),
+        Some("s_lead"),
+        "pre-selection travels"
+    );
+    // Saving the store (say, another team was created) leaves the old
+    // record exactly as it was on disk.
+    let mut all = groups.clone();
+    let mut fresh =
+        crate::session_groups::new_session_group("session_group_new".into(), "New".into());
+    fresh.version = Some(crate::session_groups::SESSION_GROUP_VERSION);
+    all.push(fresh);
+    save_session_groups(&dir, &all).unwrap();
+    let round_trip: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        round_trip[0],
+        json!({"id": "session_group_legacy1", "name": "Core", "lead_session_id": "s_lead", "lead_unled_legacy": false, "system_prompt": "keep me"}),
+        "a pre-roles record is written back untouched"
+    );
+    assert_eq!(
+        round_trip[1]["version"],
+        json!(2),
+        "a new team is written with roles"
+    );
+    // Reload: the old team is still unmapped, the new one is mapped.
+    let reloaded = load_session_groups(&dir, &no_members).unwrap();
+    assert!(reloaded[0].migration_required());
+    assert!(!reloaded[1].migration_required());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The roster keeps the lead visible in a team larger than the member cap:
-/// the caller lists the lead first, and the renderer must mark it before
-/// the cap cuts the list. The reading Session that is the lead is told so
-/// in the first line; a peer lead is marked on its line.
+/// The record is branched on its `version` field, never by shape: a record
+/// from a newer build is kept as-is and refused (never migrated, never
+/// rewritten), and a corrupt v2 record is refused instead of being taken
+/// for a pre-roles team.
 #[test]
-fn resident_team_block_keeps_the_lead_visible_past_the_member_cap() {
-    // A team one over the cap whose lead sorts last by name: the caller
-    // (`resident_team_for`) lists the lead first, so it survives the cap.
-    let mut peers: Vec<SessionRosterEntry> = (0..MAX_TEAM_ROSTER_MEMBERS)
-        .map(|i| peer(&format!("m{i:02}"), &format!("id_{i}")))
-        .collect();
-    peers.push(SessionRosterEntry {
-        is_lead: true,
-        ..peer("Zed", "id_zed")
-    });
-    peers.sort_by(|a, b| {
-        b.is_lead
-            .cmp(&a.is_lead)
-            .then_with(|| a.display_name.cmp(&b.display_name))
-    });
-    let block = render_resident_team("Big", &peers, false);
-    assert!(block.contains("- Zed (id_zed) — team lead\n"), "{block}");
-    assert!(
-        block.contains("... and 1 more members (not listed)"),
-        "{block}"
-    );
-    assert!(!block.contains("- m23 "), "the cap still holds: {block}");
+fn record_version_decides_how_a_team_is_read() {
+    use crate::session_groups::{load_session_groups, save_session_groups, session_groups_path};
+    let dir = scratch_dir("version");
+    let path = session_groups_path(&dir);
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!([
+            {"id": "g_future", "name": "Future", "version": 3, "members": [], "extra_field": {"x": 1}},
+            {"id": "g_bad", "name": "Bad", "version": 2, "members": "not an array"}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        block.lines().filter(|l| l.contains("— team lead")).count(),
-        1,
-        "{block}"
+        load_session_groups(&dir, &no_members).unwrap_err(),
+        "session_group_store_invalid",
+        "a corrupt v2 record is refused, not mistaken for a pre-roles team"
     );
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!([
+            {"id": "g_future", "name": "Future", "version": 3, "members": [], "extra_field": {"x": 1}}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let groups = load_session_groups(&dir, &|group| {
+        if group == "g_future" {
+            vec![("s9".to_string(), "Someone".to_string())]
+        } else {
+            Vec::new()
+        }
+    })
+    .unwrap();
+    assert_eq!(groups[0].unsupported_version, Some(3));
+    // An unknown version is its own gate, apart from the mapping gate: the
+    // user is never asked to map a team this build cannot read, and
+    // admission refuses it before any work or mail.
+    assert!(
+        !groups[0].migration_required(),
+        "a newer record is not offered for mapping"
+    );
+    assert_eq!(
+        crate::session_groups::SessionGroupSummary::from(&groups[0]).version,
+        3,
+        "the summary tells the client which version it is"
+    );
+    // Saving writes the newer record back untouched, extra fields included.
+    save_session_groups(&dir, &groups).unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw[0]["extra_field"], json!({"x": 1}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-    let self_lead = render_resident_team("Solo", &[], true);
-    assert!(
-        self_lead.starts_with(
-            "You are currently in team \"Solo\". You are the team lead. Other members:\n- (no other members yet)\n"
-        ),
-        "{self_lead}"
+/// Structural invariants of a mapped store: one admin exactly (unless the
+/// team is empty), unique (role, index) inside a team, a Session in one
+/// team only, and no index 0. A team above the member cap stays valid.
+#[test]
+fn mapped_store_invariants() {
+    use crate::session_groups::{
+        validate_session_groups, SessionGroup, TeamMember, MAX_TEAM_ACTIVE_MEMBERS,
+    };
+    fn member(id: &str, role: TeamRole, index: u32) -> TeamMember {
+        TeamMember {
+            session_id: id.to_string(),
+            display_name: Some(crate::session_groups::member_name(role, index)),
+            role: Some(role),
+            index: Some(index),
+            archived: false,
+        }
+    }
+    fn mapped(id: &str, members: Vec<TeamMember>) -> SessionGroup {
+        let mut group = crate::session_groups::new_session_group(id.to_string(), id.to_string());
+        group.members = members;
+        group.repair_next_index();
+        group
+    }
+    let ok = mapped(
+        "g1",
+        vec![
+            member("s1", TeamRole::Admin, 1),
+            member("s2", TeamRole::Worker, 1),
+        ],
     );
-    assert!(
-        !self_lead.contains("— team lead"),
-        "the reader's own line is never listed: {self_lead}"
+    assert!(validate_session_groups(std::slice::from_ref(&ok)).is_ok());
+    assert_eq!(
+        validate_session_groups(&[mapped("g1", vec![member("s2", TeamRole::Worker, 1)])])
+            .unwrap_err(),
+        "session_group_admin_missing"
     );
-    // The collaboration sentence closes the roster; the lead's guide pointer
-    // is added by Core, not here.
-    let (roster, tail) = self_lead
-        .split_once("Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents.")
-        .expect("the collaboration sentence");
-    assert!(roster.ends_with("- (no other members yet)\n"), "{roster}");
-    assert!(
-        tail.trim().is_empty(),
-        "nothing follows the collaboration sentence: {tail}"
+    assert_eq!(
+        validate_session_groups(&[mapped(
+            "g1",
+            vec![
+                member("s1", TeamRole::Admin, 1),
+                member("s2", TeamRole::Admin, 2)
+            ]
+        )])
+        .unwrap_err(),
+        "session_group_admin_count_fixed",
+        "two admins are never valid"
     );
-    assert!(!self_lead.contains("Role guide"), "{self_lead}");
+    assert_eq!(
+        validate_session_groups(&[mapped(
+            "g1",
+            vec![
+                member("s1", TeamRole::Admin, 1),
+                member("s2", TeamRole::Worker, 1),
+                member("s3", TeamRole::Worker, 1)
+            ]
+        )])
+        .unwrap_err(),
+        "session_group_member_index_duplicate"
+    );
+    // An empty mapped team is valid (its admin is built in the same step).
+    assert!(validate_session_groups(&[mapped("g_empty", vec![])]).is_ok());
+    // Above the cap: still valid, never truncated.
+    let many: Vec<TeamMember> = (1..=MAX_TEAM_ACTIVE_MEMBERS as u32 + 5)
+        .map(|i| member(&format!("w{i}"), TeamRole::Worker, i))
+        .collect();
+    let mut big = mapped("g_big", many);
+    big.members.insert(0, member("a1", TeamRole::Admin, 1));
+    assert!(validate_session_groups(&[big]).is_ok());
+    // The same Session in two teams is refused.
+    let g1 = mapped("g1", vec![member("s1", TeamRole::Admin, 1)]);
+    let g2 = mapped("g2", vec![member("s1", TeamRole::Admin, 1)]);
+    assert_eq!(
+        validate_session_groups(&[g1, g2]).unwrap_err(),
+        "session_group_member_in_two_teams"
+    );
 }

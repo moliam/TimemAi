@@ -77,6 +77,13 @@ pub struct StoredSession {
     pub raw_chat_history_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// The team this Agent is being created for, while the team manifest
+    /// does not name it yet. The manifest is the authority: a start that
+    /// finds this marker and no manifest entry discards the Agent (it never
+    /// was a member), one that finds the entry treats it as a member and
+    /// clears the marker. Never inferred from the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_pending: Option<String>,
     #[serde(default)]
     pub ordinal: u32,
     /// Per-file resident instruction selection (sorted candidate paths).
@@ -2296,6 +2303,7 @@ pub fn new_stored_session(
         last_turn_id: None,
         raw_chat_history_path: history_path.as_ref().display().to_string(),
         group_id: None,
+        team_pending: None,
         ordinal: 0,
         work_instruction_selected_files: None,
     }
