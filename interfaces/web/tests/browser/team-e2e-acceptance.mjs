@@ -182,6 +182,18 @@ async function main() {
     assert((await browser.evaluate(`(() => { const b = document.querySelectorAll('.session-team-block')[0]; return b.querySelector('.session-group-name').textContent; })()`)) === "E2E Team", "team name");
     // Alice is teamless and stands on her own with the hover hint.
     assert(await browser.evaluate(`(() => { const row = ${rowFor("Alice")}; return !!row && !row.closest('.session-team-block') && (row.querySelector('.session')?.getAttribute('title') ?? '').includes('No team'); })()`), "Alice is teamless with the hover hint");
+    const chooseRequiredLead = async (groupId, sessionId) => {
+      const dialog = `document.querySelector('dialog.team-lead-required[open]')`;
+      const member = `[...${dialog}.querySelectorAll('input[type="radio"]')].find(input => input.value === ${JSON.stringify(sessionId)})`;
+      await waitFor(() => browser.evaluate(`!!${dialog} && !!${member}`), `required lead dialog offers ${sessionId}`);
+      await browser.evaluate(`${member}.click()`);
+      const confirm = `${dialog}.querySelector('[data-testid="team-lead-required-confirm"]')`;
+      await waitFor(() => browser.evaluate(`!${confirm}.disabled`), "selected lead can be confirmed");
+      await browser.evaluate(`${confirm}.click()`);
+      await waitFor(() => client.inbox.some(e => e.type === "session_groups_updated" && e.groups.some(group => group.id === groupId && group.lead_session_id === sessionId)), "Host projects the selected lead");
+      await waitFor(() => browser.evaluate(`!${dialog}`), "required dialog closes after Host projection");
+    };
+    await chooseRequiredLead(teamId, bob);
     // Split button: keyboard opens the menu, Escape closes it.
     await browser.evaluate(`document.querySelector('.split-button-arrow').focus()`);
     await waitFor(() => browser.evaluate(`document.activeElement?.classList.contains('split-button-arrow')`), "arrow must take focus");
@@ -215,6 +227,7 @@ async function main() {
     await waitFor(() => client.inbox.filter((e) => e.type === "session_created").length > createdBefore, "new Agent was not created through the real Host", 20000);
     const carol = client.inbox.filter((e) => e.type === "session_created").at(-1).session;
     assert(carol.group_id === secondId, `Carol must land in the new team: ${carol.group_id} vs ${secondId}`);
+    await chooseRequiredLead(secondId, carol.session_id);
     await waitFor(async () => (await browser.evaluate(`(() => { const b = Array.from(document.querySelectorAll('.session-team-block')).find((x) => x.querySelector('.session-group-name')?.textContent === 'Second'); return b?.querySelector('.session-group-count')?.textContent; })()`)) === "1", "Second counts its first member");
     // The guide is gone and does not come back after a reload (UI state only).
     assert(!(await exists(".session-team-offer")), "guide dismissed after accept");
