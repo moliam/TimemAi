@@ -433,12 +433,15 @@ async function main() {
       const el = document.querySelector('${statusCard}');
       const parties = el.querySelectorAll('.mail-party-status');
       return parties.length === 2 && parties[0].offsetTop === parties[1].offsetTop
+        && [...parties].every(p => p.textContent === '✓' && p.classList.contains('accepted') && p.getAttribute('aria-label'))
         && el.querySelector('.mail-party-separator')?.textContent.trim() === ';'
         && el.textContent.includes('id_only') && !el.textContent.includes('FORBIDDEN_BODY')
         && !el.querySelector('.system-entry-text,button');
     })()`), "outgoing status must show recipients without a body or toggle");
     const shortRow = `${statusCard} dd:last-child`;
-    await click(`document.querySelector('${shortRow}').style.width = '115px'`);
+    // With bare ✓ chips the short list is ~114px wide, so the field must be
+    // squeezed below that to exercise the real overflow path.
+    await click(`document.querySelector('${shortRow}').style.width = '60px'`);
     await waitFor(() => exists(`${shortRow} button[aria-expanded="false"]`), "narrow recipient field needs a toggle");
     await click(`document.querySelector('${shortRow} button').click()`);
     await waitFor(() => exists(`${shortRow} button[aria-expanded="true"]`), "recipient list didn't expand");
@@ -463,11 +466,12 @@ async function main() {
           labels: [...card.querySelectorAll('dt')].map(e => e.textContent),
           names: [...card.querySelectorAll('.mail-party-name')].map(e => e.textContent),
           statuses: [...card.querySelectorAll('.mail-party-status')].map(e => e.textContent),
+          acceptedNames: [...card.querySelectorAll('.mail-party-status.accepted')].map(e => e.getAttribute('aria-label') + '|' + e.title),
           body: card.querySelector('.system-entry-text-body').textContent,
           fits: [...card.querySelectorAll('.mail-party-identity, bdi')].every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1) };
       })()`);
       assert(result.fits && result.subdued && result.identities.join() === [`小明(${longMailId}a)`, `小明(${longMailId})`, "id_c"].join() && result.names.join() === "小明,小明"
-        && result.labels.join() === "发起者,接收方" && result.statuses.join() === "已投递,投递失败" && result.body === groupBody,
+        && result.labels.join() === "发起者,接收方" && result.statuses.join() === "✓,投递失败" && result.acceptedNames.join() === "已投递|已投递" && result.body === groupBody,
         `mail card at ${width}: ${JSON.stringify(result)}`);
       await click(`document.querySelectorAll('${buttons}').forEach(button => button.click())`);
     }

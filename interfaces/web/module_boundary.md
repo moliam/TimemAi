@@ -13,6 +13,9 @@ It may contain:
 - Opening and mid-turn Mail cards show `name(id)` or just the ID when unnamed.
   Separate recipients inline with semicolons. Sender and recipient lines each
   collapse independently only when they overflow; this is local display state.
+  A recipient the Host accepted shows a bare ✓ (wording kept as title/aria);
+  it means "left this Host / queued", never "read". Failed and unknown keep
+  their full wording.
   Both render the same optional `mail_card`
   v1 projection on the user entry, never the current roster or mentions. The
   Host owns historical names, recipient IDs and per-person delivery evidence.

@@ -2257,6 +2257,7 @@ body {
 .mail-party-id { font: 11px/1.35 var(--insights-mono-font); }
 .mail-party-name + .mail-party-id { opacity: .82; }
 .mail-party-status { margin-inline-start: 5px; white-space: nowrap; font-size: 11px; border-radius: 4px; padding: 0 5px; background: color-mix(in srgb, currentColor 9%, transparent); }
+.mail-party-status.accepted { padding: 0; background: transparent; font-weight: 600; opacity: .8; }
 .mail-party-status.failed { font-weight: 700; border: 1px solid currentColor; }
 .mail-card .system-entry-text { border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding: 4px 0 0; font-size: 12px; font-weight: 400; }
 @media (max-width: 480px) {

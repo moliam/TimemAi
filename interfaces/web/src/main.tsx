@@ -23242,8 +23242,16 @@ function MailPartyRow({ party, status }: { party: MailParty; status?: string }) 
         <bdi className="mail-party-id" dir="ltr">{name && name !== party.id ? `(${party.id})` : party.id}</bdi>
       </span>
       {status && (
-        <span className={`mail-party-status${status === "failed" ? " failed" : ""}`}>
-          {status === "accepted" ? t("mailbox.cardAccepted")
+        // `accepted` is the Host's "left this Host / queued for the recipient"
+        // evidence, not a read receipt: a bare ✓ keeps the row quiet, while the
+        // localized wording stays available to hover and assistive tech.
+        // Failed and unknown keep their full wording so a problem stays legible.
+        <span
+          className={`mail-party-status ${status === "failed" ? "failed" : status === "accepted" ? "accepted" : ""}`}
+          title={status === "accepted" ? t("mailbox.cardAccepted") : undefined}
+          aria-label={status === "accepted" ? t("mailbox.cardAccepted") : undefined}
+        >
+          {status === "accepted" ? "✓"
             : status === "failed" ? t("mailbox.cardFailed") : t("mailbox.cardUnknown")}
         </span>
       )}
