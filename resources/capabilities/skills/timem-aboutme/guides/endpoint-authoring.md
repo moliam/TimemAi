@@ -3,7 +3,7 @@
 Read this only when the user asks to create, inspect or edit a shared model endpoint (including custom Chat Completions mapping). It is the detailed procedure and the endpoint input-object reference the main `SKILL.md` only summarises; every save still shows its diff and waits for one confirmation.
 
 ## 模型接入点
-仅当明确要改共享接入点时使用。仍用上面的前台方式，以下均省略 `"$TIMEM_CLI"` 前缀。
+仅当明确要改共享接入点时使用。仍用父文档 `SKILL.md`「当前 Agent 运行参数（优先）」节的前台调用规则（`run_bash` 前台逐次调用、不后台、不打印通道环境变量），以下均省略 `"$TIMEM_CLI"` 前缀。
 
 1. 从文档确认最终地址、协议、精确 model id、鉴权形式、上下文和输出限制、流式/工具能力、推理字段、关闭档、续轮要求。不要根据模型名称猜测。部署文档和底层模型不同时以实际网关为准。缺必要事实先问，不用昂贵探测。忽略示例密钥，不要让用户把秘密粘贴到对话中，也不把秘密放入 URL、工具输入、扩展字段或示例。
 2. `self endpoint list`，有 `next_offset` 时 `self endpoint list <offset>`。编辑前 `self endpoint get <id>`，使用返回的 `id` 和 `revision`，不要按显示名称猜测。
