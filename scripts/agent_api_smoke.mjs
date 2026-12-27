@@ -626,17 +626,39 @@ try {
       const disabled = await settings(a, changes(reread, false, null));
       await waitFor(() => inputEvents(a).length > beforeDisable && inputEvents(a).at(-1)?.accepts_external_input === false, "disable clears the indicator");
       assert(disabled.status === 200 && !disabled.body.feishu_running && disabled.body.feishu_profile === null && (await api(`/sessions/${a}/status`)).status === 404, "disable revokes the binding and leaves ordinary API closed");
-      await rm(`${managedReplies}.stop.pid`, { force: true });
+      const stopMarker = `${managedReplies}.stop`;
+      const pidFile = `${managedReplies}.stop.pid`;
+      await rm(stopMarker, { force: true });
+      await rm(pidFile, { force: true });
       await connectSaved(a, await settings(a, changes(disabled.body, false, "smoke-profile")));
       await waitFor(() => inputEvents(a).at(-1)?.accepts_external_input === true, "reconnected indicator");
-      const pidFile = `${managedReplies}.stop.pid`;
-      const readPid = () => Number(readFileSync(pidFile, "utf8"));
-      const gatewayPid = await waitFor(() => {
-        const pid = readPid();
-        return Number.isInteger(pid) && pid > 1 && pid;
+      // The managed child is the Host's direct child (`feishu_link.rs` execs
+      // `lark-cli` with no shell), so a pid read from disk is only ever an
+      // observation target. The exit is driven through the mock's own stop
+      // marker (its consumer loop exits on it), never by signalling a pid.
+      const pidStamp = async () => {
+        const pid = Number(readFileSync(pidFile, "utf8"));
+        return { pid, mtimeMs: statSync(pidFile).mtimeMs };
+      };
+      await waitFor(async () => {
+        const { pid } = await pidStamp().catch(() => ({ pid: 0 }));
+        return Number.isInteger(pid) && pid > 1;
       }, "isolated mock reports its managed gateway PID");
-      process.kill(gatewayPid, "SIGKILL");
-      await waitFor(() => inputEvents(a).at(-1)?.accepts_external_input === false, "killed gateway clears indicator without a settings read");
+      const gateway1 = await pidStamp();
+      // Guard against the old bug ever returning: the file must name a child
+      // of this Host, never the Host itself (the mock used to print its ppid).
+      // Verify ownership from /proc before anything is driven through it: the
+      // PPid must be this Host and the cmdline must be the managed consumer.
+      const proc = (pid_, file) => readFileSync(`/proc/${pid_}/${file}`, "utf8");
+      const procStatus = (pid_) => Object.fromEntries(proc(pid_, "status").split("\n").map(l => l.split(":")).filter(l => l.length === 2).map(([k, v]) => [k.trim(), v.trim()]));
+      assert(gateway1.pid !== pid && gateway1.pid !== process.pid, `pid file must name the gateway child, got ${gateway1.pid} (host ${pid})`);
+      const owner = procStatus(gateway1.pid).PPid;
+      const cmdline = proc(gateway1.pid, "cmdline").split("\0");
+      assert(owner === String(pid), `gateway child ${gateway1.pid} is owned by ${owner}, not host ${pid}`);
+      assert(cmdline.some(arg => arg.endsWith("lark-cli")) && cmdline.includes("event") && cmdline.includes("consume"),
+        `pid ${gateway1.pid} is not a managed lark-cli consumer: ${cmdline.join(" ")}`);
+      writeFileSync(stopMarker, "stop");
+      await waitFor(() => inputEvents(a).at(-1)?.accepts_external_input === false, "exiting gateway clears indicator without a settings read");
       const disconnected = async () => {
         const { status, body } = await settings(a);
         assert(status === 200 && body.feishu_profile === "smoke-profile" && body.feishu_running === false
@@ -644,13 +666,20 @@ try {
       };
       await disconnected();
       const cursor = inputEvents(a).length;
-      // Former retries: 1s + 3s + 10s. The mock overwrites the PID even on a transient restart.
+      // Former retries: 1s + 3s + 10s. The marker is still in place, so any
+      // replacement child would exit at once; an untouched pid file proves
+      // nothing was even spawned across the old retry window.
       await sleep(16000);
-      assert(readPid() === gatewayPid && !inputEvents(a).slice(cursor).some(e => e.accepts_external_input),
+      assert(await pidStamp().then(now => now.pid === gateway1.pid && now.mtimeMs === gateway1.mtimeMs)
+        && !inputEvents(a).slice(cursor).some(e => e.accepts_external_input),
         "no replacement gateway or transient re-enable across the old retry window");
       await disconnected();
+      // The marker must be gone before an explicit reconnect, otherwise the
+      // new child would exit immediately.
+      await rm(stopMarker, { force: true });
       await connectProfile(a, "smoke-profile");
-      await waitFor(() => readPid() > 1 && readPid() !== gatewayPid && inputEvents(a).at(-1)?.accepts_external_input === true,
+      await waitFor(async () => (await pidStamp().catch(() => null))?.mtimeMs > gateway1.mtimeMs
+        && inputEvents(a).at(-1)?.accepts_external_input === true,
         "explicit reconnect starts a new managed child");
       const restored = (await settings(a)).body;
       assert(restored.feishu_running && !restored.feishu_error, "reconnected listener clears the exit error");
@@ -747,7 +776,9 @@ try {
       // The second bot's listener is gone: its child exited, and nothing else replies through it.
       const children = execFileSync("ps", ["-axo", "ppid=,args="], { encoding: "utf8" }).trim().split("\n")
         .map(line => line.trim().split(/\s+/))
-        .filter(args => Number(args[0]) === pid && args.includes("--managed") && args.some(arg => arg.startsWith("--binding-app-id=")));
+        // The Python gateway's `--managed --binding-app-id=` flags are gone;
+        // a managed binding is now a direct `lark-cli --profile <p> event consume` child.
+        .filter(args => Number(args[0]) === pid && args.includes("event") && args.includes("consume") && args.some(arg => arg.endsWith("lark-cli")));
       const profiles = children.map(args => args[args.lastIndexOf("--profile") + 1]);
       assert(profiles.length === 1 && profiles[0] === "smoke-profile", "only this Host's first gateway remains after revoke");
       await sleep(1500);

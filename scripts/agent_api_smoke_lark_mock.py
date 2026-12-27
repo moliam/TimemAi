@@ -63,8 +63,11 @@ if args[:2] == ["event", "consume"]:
     if profile and "LARK_MOCK_EVENTS" not in os.environ:
         stop = os.environ.get("LARK_MOCK_MANAGED_STOP")
         if stop:
+            # This process IS the managed gateway child (the Host execs this
+            # script as `lark-cli`), so report our own pid. Reporting the
+            # parent would name the Host itself; the smoke must never target it.
             with open(stop + ".pid", "w") as pid_file:
-                print(os.getppid(), file=pid_file)
+                print(os.getpid(), file=pid_file)
         events = os.environ.get("LARK_MOCK_MANAGED_EVENTS")
         if events:
             with open(events) as source:
