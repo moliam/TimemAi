@@ -49,7 +49,11 @@ The product Web host is split by internal responsibility under `src/server/`:
   `untitled 2` holds that slot. Deleting an Agent releases its name. While a progressive restore is
   in progress, create and rename are refused (`Agents are still restoring; please retry`) because
   only a subset of the namespace is visible; the empty-MEM bootstrap calls `create_session`
-  directly and is not subject to that gate. Legacy duplicates on disk are disambiguated once at
+  directly and is not subject to that gate. The restoring period ends only after the scan
+  completed (`finish_session_restore`): a failed scan is fail closed — the period stays on, nothing
+  is announced, and the next start scans again; a complete scan whose default Agent cannot be
+  created is diagnosed and still ends the period with an empty workspace, so the user's own create
+  reports the real failure instead of being refused forever. Legacy duplicates on disk are disambiguated once at
   restore (`disambiguate_stored_agent_names`): the newest Agent keeps the name, older ones get
   ` 2`, ` 3`, … skipping slots other Agents already hold, and the result is persisted, so a second
   restart is stable. A replacement Worker never rewrites its Agent's name (`attach_worker_to_

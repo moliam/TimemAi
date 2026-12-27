@@ -6926,6 +6926,151 @@ fn stored_session_restores_after_web_host_restart_with_fresh_worker() {
     assert!(!context_after_first_use.contains("This session was restored"));
 }
 
+/// One restore test's sandbox: a temporary HOME (the one-time spool sweep
+/// in the scan touches `$HOME/.timem/mailboxes`) and a fresh MEM with an
+/// empty session table, so `finish_session_restore` runs the production
+/// paths against nothing of the user's.
+fn restore_sandbox(label: &str) -> (MailboxE2eGuard, AppState) {
+    let lock = home_sandbox_guard();
+    let original_home = std::env::var("HOME").ok().map(PathBuf::from);
+    let fake_home = std::env::temp_dir().join(unique_web_id(label));
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::env::set_var("HOME", &fake_home);
+    let guard = MailboxE2eGuard {
+        _lock: lock,
+        original_home,
+        original_max_bytes: std::env::var("TIMEM_MAILBOX_MAX_BYTES").ok(),
+        original_max_files: std::env::var("TIMEM_MAILBOX_MAX_FILES").ok(),
+        original_orphan_grace: std::env::var("TIMEM_MAILBOX_ORPHAN_GRACE_SECS").ok(),
+    };
+    let mut state = routing_test_state();
+    // A real workspace for the retry: the default `/work` of the routing
+    // fixture does not exist here and a create would fail on it.
+    let data_dir = fake_home.join("data");
+    let space = "restore_boundary_mem";
+    let mut template = (*state.template).clone();
+    template.current_dir = fake_home.clone();
+    template.workspace_dirs = vec![fake_home];
+    template.data_dir = data_dir.clone();
+    template.initial_space = space.to_string();
+    state.template = Arc::new(template);
+    set_test_mem(&state, data_dir, space);
+    state.sessions.lock().unwrap().clear();
+    (guard, state)
+}
+
+fn restore_retry_create(state: &AppState) -> Result<Option<WireEvent>, String> {
+    handle_command(
+        state,
+        TEST_PORT,
+        ClientCommand::SessionCreate {
+            model_endpoint_id: None,
+            display_name: Some("retry".to_string()),
+            workspace_dir: None,
+            group_id: None,
+            env: BTreeMap::new(),
+        },
+    )
+}
+
+/// A failed scan is fail closed: the restoring period stays on, nothing
+/// announces a restored workspace, and the creating commands keep their
+/// restoring refusal, so a partial workspace is never presented as restored.
+#[test]
+fn a_failed_scan_keeps_the_restoring_period_on_and_announces_nothing() {
+    let (_home, state) = restore_sandbox("restore_scan_failed");
+    let mem = state.mem.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = mem.lock().unwrap();
+        panic!("poison the MEM state so the scan cannot read the store");
+    })
+    .join();
+    assert!(state.mem.lock().is_err(), "the MEM state is poisoned");
+    state
+        .session_restore_in_progress
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut receiver = state.events.subscribe();
+
+    finish_session_restore(&state);
+
+    assert!(
+        state
+            .session_restore_in_progress
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the scan did not complete, so the period stays on"
+    );
+    while let Ok(event) = receiver.try_recv() {
+        assert!(
+            !matches!(event, WireEvent::Hello { .. }),
+            "no hello announces a restored workspace after a failed scan: {event:?}"
+        );
+    }
+    assert_eq!(
+        restore_retry_create(&state).unwrap_err(),
+        "Agents are still restoring; please retry"
+    );
+}
+
+/// When the scan completes and finds no stored Agent but the default one
+/// cannot be created, the restoring period still ends: the workspace is
+/// empty, the client learns the real failure from its own `session_create`,
+/// and once the fault is gone that same command succeeds.
+#[test]
+fn a_failed_default_session_after_a_complete_scan_still_ends_the_restoring_period() {
+    let (_home, state) = restore_sandbox("restore_default_failed");
+    let sessions = state.sessions.clone();
+    let _ = std::thread::spawn(move || {
+        // The scan of an empty MEM never takes the sessions lock; creating
+        // the default Agent does (the id generator), so this fails exactly
+        // that step.
+        let _guard = sessions.lock().unwrap();
+        panic!("poison the session table so the default session cannot be minted");
+    })
+    .join();
+    assert!(
+        state.sessions.lock().is_err(),
+        "the session table is poisoned"
+    );
+    state
+        .session_restore_in_progress
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut receiver = state.events.subscribe();
+
+    finish_session_restore(&state);
+
+    assert!(
+        !state
+            .session_restore_in_progress
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the scan completed, so the period ended although the default session failed"
+    );
+    let mut restored_hello = None;
+    while let Ok(event) = receiver.try_recv() {
+        if let WireEvent::Hello { snapshot, .. } = event {
+            if !snapshot.server.restoring {
+                restored_hello = Some(snapshot);
+            }
+        }
+    }
+    let snapshot = restored_hello.expect("a hello announces the end of the restoring period");
+    assert!(
+        snapshot.sessions.is_empty(),
+        "the workspace is simply empty"
+    );
+    // The client's retry reaches the real failure, not the restoring refusal.
+    assert_eq!(
+        restore_retry_create(&state).unwrap_err(),
+        "session_store_poisoned"
+    );
+    // Once the fault is gone, the same command succeeds: nothing is stuck.
+    state.sessions.clear_poison();
+    let created = restore_retry_create(&state).unwrap();
+    assert!(
+        matches!(created, Some(WireEvent::SessionCreated { .. })),
+        "{created:?}"
+    );
+}
+
 #[test]
 fn web_host_startup_restore_appends_a_visible_raw_chat_restart_marker() {
     let _home_sandbox = home_sandbox_guard();

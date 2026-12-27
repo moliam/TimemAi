@@ -8979,45 +8979,55 @@ fn discard_unpersisted_session(state: &AppState, session_id: &str) {
 }
 
 fn spawn_background_session_restore(state: AppState) {
-    std::thread::spawn(move || {
-        let restored_sessions = match restore_stored_sessions_after_runtime_restart(&state) {
-            Ok(restored) => restored,
-            Err(error) => {
-                eprintln!(
-                    "[timem_web_session_restore_error] reason={}",
-                    friendly_memory_space_error(
-                        error,
-                        &state.template.data_dir,
-                        &state.template.initial_space,
-                    )
-                );
-                0
-            }
-        };
-        if restored_sessions == 0 {
-            if let Err(error) = create_session(&state, None, None, BTreeMap::new()) {
-                eprintln!(
-                    "[timem_web_session_restore_error] default_session_create_failed reason={error}"
-                );
-                return;
-            }
+    std::thread::spawn(move || finish_session_restore(&state));
+}
+
+/// The whole restore pass, synchronously: scan the stored Agents, create the
+/// default one when there is none, then end the restoring period. A failed
+/// scan is fail closed: the period stays on (every creating command is still
+/// refused as restoring) because a partial workspace must not be presented
+/// as restored, and the scan is retried by the next start. A failed default
+/// after a complete scan is diagnosed and the period still ends: the
+/// workspace is simply empty, and the user's own `session_create` reports the
+/// real failure instead of every command being refused forever with nothing
+/// to wait for.
+fn finish_session_restore(state: &AppState) {
+    let restored_sessions = match restore_stored_sessions_after_runtime_restart(state) {
+        Ok(restored) => restored,
+        Err(error) => {
+            eprintln!(
+                "[timem_web_session_restore_error] reason={}",
+                friendly_memory_space_error(
+                    error,
+                    &state.template.data_dir,
+                    &state.template.initial_space
+                )
+            );
+            return;
         }
-        if restored_sessions > 0 {
-            external_access::prepare_recovery(&state);
+    };
+    if restored_sessions == 0 {
+        if let Err(error) = create_session(state, None, None, BTreeMap::new()) {
+            eprintln!(
+                "[timem_web_session_restore_error] default_session_create_failed reason={error}"
+            );
         }
-        state
-            .session_restore_in_progress
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        let port = state.listen_port.load(std::sync::atomic::Ordering::SeqCst);
-        state
-            .semantic_delivery
-            .broadcast_baseline_with(|event_cursor| WireEvent::Hello {
-                snapshot: snapshot_for(&state, port),
-                event_cursor,
-                event_replay_floor: event_cursor,
-            });
-        let _ = schedule_selected_session_mcp_refreshes(&state);
-    });
+    }
+    if restored_sessions > 0 {
+        external_access::prepare_recovery(state);
+    }
+    state
+        .session_restore_in_progress
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let port = state.listen_port.load(std::sync::atomic::Ordering::SeqCst);
+    state
+        .semantic_delivery
+        .broadcast_baseline_with(|event_cursor| WireEvent::Hello {
+            snapshot: snapshot_for(state, port),
+            event_cursor,
+            event_replay_floor: event_cursor,
+        });
+    let _ = schedule_selected_session_mcp_refreshes(state);
 }
 
 fn restore_stored_sessions(state: &AppState) -> Result<usize, String> {
