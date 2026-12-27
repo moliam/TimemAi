@@ -10,7 +10,8 @@ Before changing this module, read `docs/turn-state-projection-architecture.md` f
 
 It may contain:
 
-- Opening and mid-turn Timem Mail cards render the same optional `mail_card`
+- Opening and mid-turn Mail cards show `name(id)` or just the ID when unnamed.
+  Both render the same optional `mail_card`
   v1 projection on the user entry, never the current roster or mentions. The
   Host owns historical names, recipient IDs and per-person delivery evidence.
   Legacy incoming headers supply only the sender; recipients remain unknown.

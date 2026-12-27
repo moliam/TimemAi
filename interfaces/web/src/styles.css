@@ -2245,22 +2245,23 @@ body {
 .turn-user-entry.system-triggered .mailbox-entry-glyph { width: 13px; height: 13px; }
 .mailbox-entry-head > span { margin: 0; }
 .mail-card { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
-.mail-card .mailbox-entry-head { font: 600 13px/1.5 var(--insights-title-font); letter-spacing: .015em; }
-.mail-card dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; margin: 7px 0; font-size: 12px; line-height: 1.5; }
+.mail-card .mailbox-entry-head { margin: 0; font: 500 11px/1.35 var(--insights-title-font); opacity: .8; }
+.mail-card .mailbox-entry-head .mailbox-entry-glyph { width: 1em; height: 1em; }
+.mail-card dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; margin: 3px 0; font-size: 12px; line-height: 1.35; }
 .mail-card dt { font-weight: 600; opacity: .82; }
 .mail-card dd { margin: 0; min-width: 0; }
 .mail-party { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 7px; }
-.mail-party + .mail-party { margin-top: 5px; }
-.mail-party bdi { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.mail-party + .mail-party { margin-top: 2px; }
+.mail-party-identity { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .mail-party-name { font-weight: 600; }
-.mail-party-id { font: 12px/1.5 var(--insights-mono-font); }
+.mail-party-id { font: 11px/1.35 var(--insights-mono-font); }
 .mail-party-name + .mail-party-id { opacity: .82; }
 .mail-party-status { font-size: 11px; border-radius: 4px; padding: 0 5px; background: color-mix(in srgb, currentColor 9%, transparent); }
 .mail-party-status.failed { font-weight: 700; border: 1px solid currentColor; }
-.mail-card .system-entry-text { border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding: 7px 0 0; font-size: 12px; font-weight: 400; }
+.mail-card .system-entry-text { border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding: 4px 0 0; font-size: 12px; font-weight: 400; }
 @media (max-width: 480px) {
-  .mail-card dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
-  .mail-card dd + dt { margin-top: 5px; }
+  .mail-card dl { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+  .mail-card dd + dt { margin-top: 1px; }
 }
 /* System-triggered entries on the user side (timer, mailbox delivery and
    mailbox status) are machine-injected: smaller type and the same neutral

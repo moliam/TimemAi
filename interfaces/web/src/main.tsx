@@ -23218,8 +23218,10 @@ function MailPartyRow({ party, status }: { party: MailParty; status?: string }) 
   const name = party.name?.trim();
   return (
     <div className="mail-party">
-      {name && name !== party.id && <bdi className="mail-party-name">{name}</bdi>}
-      <bdi className="mail-party-id" dir="ltr">{party.id}</bdi>
+      <span className="mail-party-identity">
+        {name && name !== party.id && <bdi className="mail-party-name">{name}</bdi>}
+        <bdi className="mail-party-id" dir="ltr">{name && name !== party.id ? `(${party.id})` : party.id}</bdi>
+      </span>
       {status && (
         <span className={`mail-party-status${status === "failed" ? " failed" : ""}`}>
           {status === "accepted" ? t("mailbox.cardAccepted")
@@ -23267,7 +23269,7 @@ function renderUserEntryMessage(entry: WebTurnUserEntry) {
     const sender = card?.sender ?? { id: mail.sender };
     return (
       <div className="mail-card">
-        <div className="mailbox-entry-head">{glyph}Timem Mail</div>
+        <div className="mailbox-entry-head">{glyph}Mail</div>
         <dl>
           <dt>{t("mailbox.cardSender")}</dt>
           <dd>{sender.id ? <MailPartyRow party={sender} /> : t("mailbox.cardUnknown")}</dd>

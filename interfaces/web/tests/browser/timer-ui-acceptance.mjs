@@ -440,14 +440,15 @@ async function main() {
       await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
       const result = await browser.evaluate(`(() => {
         const card = document.querySelector('${group}');
-        return { ids: [...card.querySelectorAll('.mail-party-id')].map(e => e.textContent),
+        return { identities: [...card.querySelectorAll('.mail-party-identity')].map(e => e.textContent),
+          subdued: parseFloat(getComputedStyle(card.querySelector('.mailbox-entry-head')).fontSize) < parseFloat(getComputedStyle(card.querySelector('.system-entry-text-body')).fontSize),
           labels: [...card.querySelectorAll('dt')].map(e => e.textContent),
           names: [...card.querySelectorAll('.mail-party-name')].map(e => e.textContent),
           statuses: [...card.querySelectorAll('.mail-party-status')].map(e => e.textContent),
           body: card.querySelector('.system-entry-text-body').textContent,
-          fits: [...card.querySelectorAll('bdi')].every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1) };
+          fits: [...card.querySelectorAll('.mail-party-identity, bdi')].every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1) };
       })()`);
-      assert(result.fits && result.ids.join() === ["id_a", longMailId, "id_c"].join() && result.names.join() === "小明,小明"
+      assert(result.fits && result.subdued && result.identities.join() === ["小明(id_a)", `小明(${longMailId})`, "id_c"].join() && result.names.join() === "小明,小明"
         && result.labels.join() === "发起者,接收方" && result.statuses.join() === "已投递,投递失败" && result.body === groupBody,
         `mail card at ${width}: ${JSON.stringify(result)}`);
     }
