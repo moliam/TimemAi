@@ -5831,9 +5831,13 @@ body.workspace-modal-open .app-shell { user-select: none; }
 .header-model-popover-toggle { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: #c2d0d6; font: inherit; font-size: 11px; cursor: pointer; }
 .header-model-popover-toggle input[type="checkbox"] { width: 11px; height: 11px; margin: 0; flex: none; accent-color: var(--selection-accent); }
 .header-model-popover-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.header-model-popover-model { min-width: 0; display: grid; gap: 1px; }
+.header-model-popover-model { min-width: 0; display: flex; align-items: center; gap: 10px; }
+.header-model-popover-model-names { min-width: 0; flex: 1 1 auto; display: grid; gap: 1px; }
 .header-model-popover-model strong { color: #e0ece8; font-family: var(--insights-title-font); font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .header-model-popover-model small { color: #8fa3aa; font-family: var(--insights-mono-font); font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Endpoint-scoped (all Agents on this model), so it sits beside the model name rather than in the per-Agent rows below. */
+.header-model-popover-native-compaction { flex: none; color: #8fa3aa; font-size: 9.5px; white-space: nowrap; }
+.header-model-popover-native-compaction:hover { color: #c2d0d6; }
 .header-model-popover-action { min-height: 23px; border: 1px solid transparent; border-radius: 5px; padding: 0 7px; background: transparent; color: #8fa3aa; font: inherit; font-size: 9.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: border-color .15s ease, background-color .15s ease, color .15s ease; }
 .header-model-popover-action:hover:not(:disabled) { border-color: #33505b; background: #18333a; color: #c2d0d6; }
 .header-model-popover-action:disabled { opacity: .38; cursor: default; }

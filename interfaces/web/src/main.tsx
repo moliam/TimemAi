@@ -17101,8 +17101,24 @@ function HeaderModelControl({
           <div className="header-model-popover-row">
             <span className="header-model-popover-label">{t("headerModel.model")}</span>
             <span className="header-model-popover-model">
-              <strong title={endpointLabel}>{endpointLabel}</strong>
-              {modelName && <small title={modelName}>{modelName}</small>}
+              <span className="header-model-popover-model-names">
+                <strong title={endpointLabel}>{endpointLabel}</strong>
+                {modelName && <small title={modelName}>{modelName}</small>}
+              </span>
+              {nativeCompactionSupported(endpoint) && (
+                <label
+                  className="header-model-popover-toggle header-model-popover-native-compaction"
+                  title={t("headerModel.nativeCompactionHint")}
+                >
+                  <input
+                    type="checkbox"
+                    checked={endpoint?.native_compaction !== false}
+                    aria-label={t("headerModel.nativeCompaction")}
+                    onChange={(event) => onNativeCompactionChange?.(event.target.checked)}
+                  />
+                  <span>{t("headerModel.nativeCompaction")}</span>
+                </label>
+              )}
             </span>
             <button
               type="button"
@@ -17255,30 +17271,6 @@ function HeaderModelControl({
               </div>
             </div>
           </div>
-          {nativeCompactionSupported(endpoint) && (
-            <div className="header-model-popover-row">
-              <span
-                className="header-model-popover-label"
-                title={t("headerModel.nativeCompactionHint")}
-              >
-                {t("headerModel.nativeCompaction")}
-              </span>
-              <label className="header-model-popover-toggle">
-                <input
-                  type="checkbox"
-                  checked={endpoint?.native_compaction !== false}
-                  aria-label={t("headerModel.nativeCompaction")}
-                  onChange={(event) => onNativeCompactionChange?.(event.target.checked)}
-                />
-                <span>
-                  {endpoint?.native_compaction === false
-                    ? t("headerModel.nativeCompactionOff")
-                    : t("headerModel.nativeCompactionOn")}
-                </span>
-              </label>
-              <span />
-            </div>
-          )}
           <div className="header-model-popover-row header-model-popover-files-row">
             <span
               className="header-model-popover-label"
