@@ -87,9 +87,11 @@ an await.
    managed accepts only `sender_type == "user"` and `chat_type == "p2p"`;
    `sender_id ∈ allow`; `message_id` matches `om_`; `content` is a string.
 3. **Dedup / backpressure** as today: `seen` with TTL, `MAX_SEEN`,
-   `MAX_WAITING_REPLIES` (a full queue answers "⏳ 正在处理太多请求" and
-   marks the message seen). `message_id` is the idempotency key; `event_id`
-   is not. `event["message_id"]` is read first and `event["id"]` (also `om_`)
+   `MAX_WAITING_REPLIES` (a full set answers "⏳ 正在处理太多请求" and
+   marks the message seen). The set is the manual gateway's whole bound as
+   one set: 4 followed at once plus 32 waiting, 36 in all, so 33 requests
+   arriving in one Turn are all admitted and the 37th is refused.
+   `message_id` is the idempotency key; `event_id` is not. `event["message_id"]` is read first and `event["id"]` (also `om_`)
    is accepted when it is absent. A text message whose content is missing,
    not a string or blank is not admitted, does not take a `seen` slot and
    gets no reaction. In the request source, `sender.open_id` is the event's

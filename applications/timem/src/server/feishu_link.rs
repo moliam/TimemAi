@@ -55,8 +55,12 @@ const FOLLOW_SLICE: Duration = Duration::from_millis(200);
 const MAX_SEEN: usize = 4096;
 const SEEN_TTL: Duration = Duration::from_secs(600);
 /// Backpressure: requests admitted whose follow has not finished. A message
-/// that finds this full is refused before it reaches the Host.
-const MAX_WAITING_REPLIES: usize = 32;
+/// that finds this full is refused before it reaches the Host. The manual
+/// gateway's bound was 4 requests followed at once plus 32 waiting (36 in
+/// flight in all); the link follows every admitted request in the same set,
+/// so one set of 36 keeps that contract: 33 requests arriving in one Turn
+/// are all admitted, the 37th is refused.
+const MAX_WAITING_REPLIES: usize = 36;
 /// Replies leave through one worker with a bounded queue, so reply children
 /// never pile up and the event loop never waits on one. A full queue drops
 /// the reply and logs it.

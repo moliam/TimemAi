@@ -307,6 +307,42 @@ async fn an_unsupported_file_is_refused_before_any_download() {
     );
 }
 
+/// The follow set holds the manual gateway's whole bound: 4 followed at once
+/// plus 32 waiting, 36 in all, as one set. Thirty-three requests arriving in
+/// one Turn are all admitted; the 37th is refused with the busy notice and
+/// takes no slot.
+#[tokio::test]
+async fn the_follow_set_holds_thirty_six_requests_and_refuses_the_thirty_seventh() {
+    let (cli, state, id, _epoch) = connected("LINK_WAIT_CAPACITY").await;
+    for index in 0..36 {
+        cli.push_event(&question(
+            &format!("om_w{index:02}"),
+            "question that waits for its reply",
+        ));
+    }
+    until(|| api::admitted(&state, &id).len() == 36).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !cli.replies()
+            .iter()
+            .any(|(_, text)| text.contains("正在处理太多请求")),
+        "nothing is refused while the set has room: {:?}",
+        cli.replies()
+    );
+    cli.push_event(&question("om_w36", "one too many"));
+    until(|| {
+        cli.replies().iter().any(|(args, text)| {
+            args.contains("--message-id om_w36") && text.contains("正在处理太多请求")
+        })
+    })
+    .await;
+    assert_eq!(
+        api::admitted(&state, &id).len(),
+        36,
+        "the 37th takes no slot"
+    );
+}
+
 /// An image the link cannot take, with no words of its own, is answered by
 /// the notice alone: a source line with no ask never reaches the model, and
 /// nothing is downloaded. The content is either lark-cli's `[Image]`
