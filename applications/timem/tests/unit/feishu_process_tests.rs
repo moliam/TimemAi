@@ -7,9 +7,6 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
-use tokio::sync::{Mutex, MutexGuard};
-
-static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 const SCRIPT: &str = r#"printf '%s\n' "$*" >> "$FAKE_DIR/log"
@@ -34,14 +31,14 @@ const VALID: &str = r#"[{"name":"team-a","appId":"cli_aaaa","user":"A","tokenSta
 struct FakeCli {
     root: PathBuf,
     previous_cli: Option<OsString>,
-    _env: MutexGuard<'static, ()>,
+    _env: std::sync::MutexGuard<'static, ()>,
 }
 
 impl FakeCli {
     /// `before` is what `profile list` reports until a user call succeeded,
     /// `after` from then on; `api_mode` is `ok`, `not_ok` (exit 0) or `fail`.
-    async fn install(before: &str, after: &str, api_mode: &str) -> Self {
-        let env = ENV_LOCK.lock().await;
+    fn install(before: &str, after: &str, api_mode: &str) -> Self {
+        let env = crate::server::external_access::tests::cli_env_lock();
         let root = std::env::temp_dir().join(format!(
             "timem-feishu-process-{}-{}",
             std::process::id(),
@@ -88,7 +85,7 @@ impl Drop for FakeCli {
 
 #[tokio::test]
 async fn refreshes_a_lapsed_user_sign_in_once_and_reports_it_ready() {
-    let cli = FakeCli::install(LAPSED, VALID, "ok").await;
+    let cli = FakeCli::install(LAPSED, VALID, "ok");
     let listed = profiles().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert!(listed[0].ready);
@@ -103,7 +100,7 @@ async fn refreshes_a_lapsed_user_sign_in_once_and_reports_it_ready() {
 #[tokio::test]
 async fn keeps_a_lapsed_profile_unready_when_the_refresh_call_does_not_succeed() {
     for mode in ["fail", "not_ok"] {
-        let cli = FakeCli::install(LAPSED, VALID, mode).await;
+        let cli = FakeCli::install(LAPSED, VALID, mode);
         let listed = profiles().await.unwrap();
         assert!(!listed[0].ready);
         assert_eq!(listed[0].token_status.as_deref(), Some("needs_refresh"));
@@ -117,7 +114,7 @@ async fn bounds_refresh_calls_per_list() {
         format!(r#"{{"name":"team-{i}","appId":"cli_{i:04}","tokenStatus":"needs_refresh"}}"#)
     };
     let six = format!("[{}]", (0..6).map(profile).collect::<Vec<_>>().join(","));
-    let cli = FakeCli::install(&six, &six, "fail").await;
+    let cli = FakeCli::install(&six, &six, "fail");
     let listed = profiles().await.unwrap();
     assert_eq!(listed.len(), 6);
     assert!(listed.iter().all(|p| !p.ready));
