@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::io::{self, Read};
 
 pub(crate) const UNAVAILABLE: &str =
-    "timem_aboutme_unavailable: use an approved foreground command with timem-aboutme enabled";
+    "timem_aboutme_unavailable: use an approved foreground command of the current Agent (the built-in timem-aboutme Skill is always on; the Host must provide the About Me path)";
 const INVALID: &str = "invalid_self_arguments: see timem self --help";
 const HELP: &str = "timem self — current Agent only, via the live foreground Skill channel
   self get | skills | mcp | timers
@@ -283,7 +283,7 @@ impl Scope {
                 let catalog = self.skills_catalog()?;
                 Ok(json!({
                     "catalog": catalog,
-                    "note": "builtin Skills are managed in system settings and are not listed; a saved toggle takes effect next Turn"
+                    "note": "builtin Skills are always on, are not listed and cannot be toggled here; a saved toggle takes effect next Turn"
                 }))
             }
             Request::ToggleSkill { id, enabled } if valid(&id) => {

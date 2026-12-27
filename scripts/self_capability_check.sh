@@ -71,11 +71,19 @@ run_exact agent_core test skill_library skill_share_is_idempotent_across_cwds_an
 run_exact agent_core test skill_library session_skills_snapshot_defaults_once_and_apply_only_on_request
 run_exact agent_core test skill_library apply_all_preserves_custom_and_same_name_local_choices
 run_exact agent_core lib "" prompt_component_tests::worker_refreshes_applied_defaults_only_on_new_tasks
-run_exact agent_core lib "" prompt_component_tests::system_builtin_changes_refresh_only_at_the_next_turn
-run_exact timem lib "" server::tests::builtin_skill_switches_invalidate_system_and_agent_views_without_bulk_apply
-run_exact agent_core test skill_library bundled_skills_follow_system_settings_and_ignore_legacy_agent_choices
-run_exact agent_core test skill_library timem_diagram_requires_the_selected_product_document_and_supports_local_off
-run_exact agent_core lib "" prompt_component_tests::diagram_skill_upgrade_and_toggle_preserve_native_tools_and_gate_document_reads
+# Built-in Skills are always on by product rule (no switch at any level), so
+# the former "builtin switch takes effect at the next Turn" test no longer
+# exists. Its direct successor below refuses the switch and proves the guide
+# and its tool stay on in the running Turn, through a same-Turn supplement
+# and in the next Turn, with nothing written. Host gating + cannot-be-
+# switched-off and the ordinary-Skill turn-boundary test complete the cover.
+run_exact agent_core lib "" prompt_component_tests::a_system_level_switch_of_a_builtin_is_refused_and_changes_nothing
+run_exact agent_core test skill_library timem_aboutme_requires_host_support_and_cannot_be_switched_off
+run_exact agent_core test skill_library skill_changes_follow_turn_boundaries_and_require_review_of_changed_files
+run_exact timem lib "" server::tests::builtin_skills_stay_on_for_every_agent_and_cannot_be_switched_at_any_level
+run_exact agent_core test skill_library bundled_skills_are_always_on_and_ignore_every_saved_opt_out
+run_exact agent_core test skill_library timem_diagram_requires_the_selected_product_document_and_cannot_be_switched_off
+run_exact agent_core lib "" prompt_component_tests::diagram_skill_upgrade_keeps_native_tools_and_cannot_be_switched_off
 run_exact agent_core lib "" prompt_component_tests::diagram_saved_native_history_restores_without_registering_or_reexecuting_calls
 run_exact agent_core lib "" prompt_component_tests::diagram_drafts_readback_and_publications_are_session_scoped
 run_exact agent_core lib "" capability::tests::readfile_advertises_session_artifact_access_without_a_drawing_skill

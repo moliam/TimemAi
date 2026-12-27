@@ -24,11 +24,11 @@ const HELP: &str = "timem diagram — check and publish a diagram in the current
   timem diagram draw svg        Read restricted UTF-8 SVG from stdin; return a checked draft ID
   timem diagram publish <id>    Publish a saved draft; return its Markdown reference
 
-Run in a foreground shell with the built-in timem_diagram Skill enabled.
+Run in an approved foreground shell of the current Agent; the built-in timem_diagram Skill is always on.
 Use the TIMEM_CLI executable provided by Timem. No workspace, session or credentials to specify.
 JSON results on stdout, errors on stderr. Never publish a failed draft.";
 pub(crate) const UNAVAILABLE: &str =
-    "diagram_unavailable: run in a foreground Timem shell with timem_diagram enabled";
+    "diagram_unavailable: run in an approved foreground Timem shell of the current Agent (the built-in timem_diagram Skill is always on; no switch is involved)";
 pub(crate) const SOURCE_LIMIT: u64 = 36000;
 
 #[derive(Serialize, Deserialize)]

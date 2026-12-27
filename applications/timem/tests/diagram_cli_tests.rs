@@ -249,21 +249,40 @@ fn diagram_cli_uses_current_session_for_parallel_approved_commands() {
     core.set_bash_approval_mode(BashApprovalMode::Approve);
     core.apply_model_response_with_action_runtime(shell(&[&noise, &publish]), &mut runtime);
     assert_eq!(runtime.published, [id.as_str(), id.as_str()]);
+    // The diagram Skill is a built-in and always on: switching it off is
+    // refused at the system level and nothing changes on disk.
     let entry = library
         .catalog(&root)
         .unwrap()
         .directories
         .into_iter()
         .flat_map(|d| d.entries)
-        .find(|e| e.enabled)
+        .find(|e| e.name == "timem_diagram")
         .unwrap();
-    store
-        .default_skills(SkillLocations::from(None).with_builtin_skills())
-        .toggle(&entry.id, false)
-        .unwrap();
+    assert_eq!(
+        store
+            .default_skills(SkillLocations::from(None).with_builtin_skills())
+            .toggle(&entry.id, false)
+            .unwrap_err(),
+        "skill_builtin_managed"
+    );
+    assert!(!store.root().join("default_skills.json").exists());
     core.bind_skill_library(library);
     core.apply_model_response_with_action_runtime(shell(&[&publish]), &mut runtime);
-    assert_eq!(runtime.published.len(), 2);
+    assert_eq!(
+        runtime.published.len(),
+        3,
+        "a refused switch-off never removes the CLI"
+    );
+    // Without the bundled document the same command is still refused: the
+    // product without the built-in never exposes the diagram channel.
+    let unstyled = store
+        .skill_library("abc123", SkillLocations::from(None))
+        .unwrap();
+    unstyled.initialize().unwrap();
+    core.bind_skill_library(unstyled);
+    core.apply_model_response_with_action_runtime(shell(&[&publish]), &mut runtime);
+    assert_eq!(runtime.published.len(), 3);
     let result = core
         .model_interaction_request("")
         .native_exchanges
@@ -452,14 +471,29 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
         .find(|e| e.name == "timem_diagram")
         .unwrap()
         .id;
-    SessionStore::new(&root)
-        .default_skills(SkillLocations::from(None).with_builtin_skills())
-        .toggle(&id, false)
-        .unwrap();
+    // Built-ins are always on: the system-level switch is refused before any
+    // write, and the CLI keeps working for this Agent.
+    assert_eq!(
+        SessionStore::new(&root)
+            .default_skills(SkillLocations::from(None).with_builtin_skills())
+            .toggle(&id, false)
+            .unwrap_err(),
+        "skill_builtin_managed"
+    );
     core.bind_skill_library(library);
+    // Positive control: the diagram CLI is reached and answers with its own
+    // argument error for a malformed id — not the unavailable refusal.
+    let out = call(&mut core, &mut runtime, "diagram publish not-an-artifact");
     assert!(
-        call(&mut core, &mut runtime, &format!("diagram publish {ID}"))
-            .contains("diagram_unavailable")
+        out.contains("invalid_artifact_id") && !out.contains("diagram_unavailable"),
+        "the always-on built-in still reaches the diagram CLI: {out}"
+    );
+    // A well-formed id that was never published reaches the artifact store:
+    // not found, not the unavailable refusal.
+    let out = call(&mut core, &mut runtime, &format!("diagram publish {ID}"));
+    assert!(
+        out.contains("artifact_not_found") && !out.contains("diagram_unavailable"),
+        "a refused switch-off never removes the CLI: {out}"
     );
     let listed = |core: &mut AgentCore, runtime: &mut Settings| {
         let out = call(core, runtime, "self skills");
@@ -467,7 +501,10 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
         // The shell tool result wraps the CLI stdout twice (tool_output → stdout string).
         let out = &out["action_result"]["tool_output"]["stdout"];
         let out = serde_json::from_str::<Value>(out.as_str().unwrap()).unwrap();
-        assert_eq!(out["note"], "builtin Skills are managed in system settings and are not listed; a saved toggle takes effect next Turn");
+        assert_eq!(
+            out["note"],
+            "builtin Skills are always on, are not listed and cannot be toggled here; a saved toggle takes effect next Turn"
+        );
         out["catalog"]["directories"]
             .as_array()
             .unwrap()
