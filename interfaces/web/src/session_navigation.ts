@@ -89,8 +89,8 @@ export type TimelineBlock =
   | { kind: "session"; session: Session };
 
 // A team moves as one block in the recent view: it sits where its most
-// active member would have sat, and every other member follows it in their
-// own activity order. Sessions outside any known team stay on their own.
+// active member would have sat. A valid lead comes first inside that block;
+// every other member follows in activity order. Unknown teams stay separate.
 // The input is the already-stable flat order, so unchanged teams keep their
 // relative position and the list does not jump on unrelated updates.
 export function timelineBlocks(rows: Position[], groups: SessionGroup[]): TimelineBlock[] {
@@ -110,7 +110,12 @@ export function timelineBlocks(rows: Position[], groups: SessionGroup[]): Timeli
     }
     if (emitted.has(group.id)) continue;
     emitted.add(group.id);
-    blocks.push({ kind: "team", group, sessions: pending.get(group.id) ?? [] });
+    const members = pending.get(group.id) ?? [];
+    const leadIndex = group.lead_session_id ? members.findIndex((member) => member.session_id === group.lead_session_id) : -1;
+    const ordered = leadIndex > 0
+      ? [members[leadIndex], ...members.slice(0, leadIndex), ...members.slice(leadIndex + 1)]
+      : members;
+    blocks.push({ kind: "team", group, sessions: ordered });
   }
   // An empty team has no member to be placed at, so it trails the list; the
   // Host's team list is the fact, and the block is where "new Agent in team"

@@ -1632,8 +1632,8 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 - 背景：旧的会话栏有「分组 / 时序」两套视图与切换按钮；分组视图靠桶承载团队操作，时序视图只显示一行「团队: X」提示。两套视图让团队语义在时序下被弱化，也让拖拽/计数等规则分叉。
 - 单视图（`main.tsx`、`session_navigation.ts`）：
-  - `timelineBlocks()`（纯函数）：按稳定的 `timelinePositions` 顺序输出块；团队是**一个块**，位置 = 块内最活跃成员；块内成员按 Host ordinal 排序；孤儿会话（`group_id` 指向不存在的团队）独立成块；**空团队追加在列表末尾**，保证其标题上的「新建 Agent / 删除」可达（团队存在是 Host 列表事实，不是客户端虚构）。
-  - 团队标题只显示裸数字计数（`sessions.teamMemberCount` 只用于 title 的无障碍描述，zh/en 都不含「人 / members」）；默认展开，预览最近 3 个成员（`TIMELINE_TEAM_PREVIEW_MEMBERS`），其余折叠为「还有 N 个 / N more」，可展开/收起。
+  - `timelineBlocks()`（纯函数）：按稳定的 `timelinePositions` 顺序输出块；团队是**一个块**，位置 = 块内最活跃成员；块内有效负责人置顶，其余按稳定活跃顺序（初始同窗口按 Host ordinal）；孤儿会话（`group_id` 指向不存在的团队）独立成块；**空团队追加在列表末尾**，保证其标题上的「新建 Agent / 删除」可达（团队存在是 Host 列表事实，不是客户端虚构）。
+  - 团队标题只显示裸数字计数（`sessions.teamMemberCount` 只用于 title 的无障碍描述，zh/en 都不含「人 / members」）；默认展开，预览至多 3 人（有效负责人优先，其余按活跃顺序；不改变选择）（`TIMELINE_TEAM_PREVIEW_MEMBERS`），其余折叠为「还有 N 个 / N more」，可展开/收起。
   - 删除：`byTime`、视图切换按钮、`sessionView` 持久化字段（读取旧值但忽略，不迁移）、`sessionBuckets`、`SortableSessionGroup`、团队→团队拖拽分支与「拖到标题移出」分支（标题不再是 droppable）。保留：会话→另一团队成员行的跨队拖拽、行内团队菜单（含「移出团队」）。同队内行间拖拽不再发送 `session_reorder`：块内成员按各自活跃度排序，手动重排没有可见效果，发命令是「假操作」；`session_groups_reorder`/`session_reorder` Host 命令保留（协议兼容），浏览器仍应用 `session_order_updated`。
   - 标题从 `position: sticky` 改为普通流：块很短（预览 3 行），sticky 标题会在列表滚动后盖住成员行，使 hover/点击落到标题上（Chrome 验收实际复现：指针落在 Bob 行却被判定在 team-web 标题上）。
   - 行的 `.session-name` 不再设置 `title`：全局 tooltip fallback 读取最近的带 title 祖先（`.session` 按钮：名称 / 团队 / ID），子元素更短的 title 会覆盖并隐藏团队行（`session-insights-acceptance.mjs` 回归）。
@@ -1756,6 +1756,7 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 替代下面 12-23 的逐行短横与固定末端补偿。`TeamBranches` 按可见行数（包括需要的折叠行）输出一个装饰性 SVG，主干和最后一支连续转弯，中途的圆角分支从同一主干切出。等高网格与 SVG 共用列表内容高度，不在逐帧更新时测量 DOM。线槽与选中底色、可拖动区域和裁切文案分开，空组无连线。
 - 团队徽标、名称、计数成组；普通 Agent、工作/未读/中断和展开箭头共用图标列，名称不随状态移动。窄栏把完整接入点留在提示中。仅成员数超过预览上限时显示折叠按钮；不改变 Host 排序、成员关系或独立会话位置。
 - `session_groups_ui.test.ts`：空组、单成员、预览和长列表的装饰路径。`team-e2e-acceptance.mjs`：真实 Host 下跟随实际徽标、图标和折叠按钮中心命中 SVG 笔画，覆盖单成员、预览、展开、再折叠和非整数设备比例。等待总人数 4 和可见人数 3 同时成立，避免第四个投影到达前误把 3 人当成 4 人预览。
+- 团队负责人排序：`session_navigation.test.ts` 验证组内提升不移动团队块、失效负责人不造行。`team-lead-acceptance.mjs` 用 Chrome 验证低活跃负责人、三人预览、换人、原负责人恢复排序、选中状态保留及完全收起。
 - Agent 改名：`team-mail-acceptance.mjs` 用真实 Chrome 与可控 Host 逐阶段验证非选中行：等待和成功 ACK 均保留原名，重名拒绝/空白失焦在侧栏可见且可重试，未改不发命令，只有 Host 改名投影才更新行名并释放成功侧的 pending。
 - `team-mail-acceptance.mjs`：中断/普通成员与独立会话对齐、空团队、窄栏深浅主题菜单边界和真实点击。`global-title-tip-scroll-acceptance.mjs`：旧布局宽度兼容、最近视图、键盘操作、滚动锚定、组内接入点、中英文切换和 Host 移组/改名。
 

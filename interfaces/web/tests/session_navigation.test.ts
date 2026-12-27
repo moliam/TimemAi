@@ -131,6 +131,21 @@ describe("timelineBlocks", () => {
     expect(blocks[2]).toMatchObject({ kind: "team", sessions: [{ session_id: "other" }] });
   });
 
+  it("promotes only the current in-team lead without reordering blocks or other members", () => {
+    const teams = [...groups, { id: "h", name: "H" }];
+    const rows = timelinePositions([], [
+      session("newest", noon, 0, "g"), session("other", noon - step, 0, "h"),
+      session("lone", noon - 2 * step), session("middle", noon - 3 * step, 1, "g"),
+      session("old", noon - 4 * step, 2, "g"),
+    ], teams);
+    const view = (lead: string | null) => timelineBlocks(rows, [{ ...teams[0], lead_session_id: lead }, teams[1]])
+      .map((block) => block.kind === "team" ? [block.group.id, ...block.sessions.map((s) => s.session_id)] : block.session.session_id);
+    expect(view("old")).toEqual([["g", "old", "newest", "middle"], ["h", "other"], "lone"]);
+    expect(view("middle")).toEqual([["g", "middle", "newest", "old"], ["h", "other"], "lone"]);
+    expect(view("other")).toEqual(view(null));
+    expect(view(null)).toEqual([["g", "newest", "middle", "old"], ["h", "other"], "lone"]);
+  });
+
   it("lists an empty team at the end so its header actions stay reachable", () => {
     const teams = [{ id: "g-empty", name: "Empty" }, { id: "g-full", name: "Full" }];
     const rows = timelinePositions([], [

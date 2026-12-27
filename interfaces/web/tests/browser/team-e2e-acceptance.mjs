@@ -365,7 +365,7 @@ async function main() {
     await browser.evaluate(`document.documentElement.dataset.theme = 'light'`);
     await browser.evaluate(`(${teamBlock("Second")}).querySelector('.session-team-more').click()`);
     await waitFor(async () => (await browser.evaluate(`(${teamBlock("Second")}).querySelectorAll('[data-session-id]').length`)) === 4, "expanded shows all 4");
-    assert(await browser.evaluate(`(${teamBlock("Second")}).querySelector('.session-team-more').textContent.startsWith('Latest')`), "fold-back label");
+    assert(await browser.evaluate(`(${teamBlock("Second")}).querySelector('.session-team-more').textContent.trim() === 'Show 3 only'`), "fold-back label");
     // The screenshot case: a hovered member directly above the active one.
     const secondMembers = `[data-team-id="${moreTeam.id}"] .session-row`;
     const activeMemberId = await browser.evaluate(`(() => {

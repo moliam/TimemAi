@@ -312,6 +312,14 @@ async function startHost() {
       for (const peer of peers) peer.send({ type: "semantic_event", event_seq: seq, event: { type: "session_group_changed", session_id: sid, group_id: groupId ?? null } });
       groupsUpdated();
     },
+    addMember(sid, groupId, at) {
+      membership.set(sid, groupId);
+      names.set(sid, sid);
+      const turn = { ...idleTurn(sid), created_at_ms: at, user_entries: [] };
+      const member = session(sid, sid, { ...sessionView(sid), created_at_ms: at, turns: [turn] });
+      const frame = { type: "semantic_event", event_seq: ++eventSeq, event: { type: "session_created", session: member } };
+      for (const peer of peers) peer.send(frame);
+    },
     /** The Host's lead fact changes elsewhere (another window chose). */
     setLead(groupId, sid) { groups.get(groupId).lead_session_id = sid; groupsUpdated(); },
     close() { return new Promise((resolve) => server.close(resolve)); },
@@ -534,6 +542,38 @@ async function main() {
     const legacySet = host.commands.filter((c) => c.type === "session_group_lead_set")[4];
     assert(legacySet.group_id === "team-2" && legacySet.session_id === "s-c" && legacySet.requester === "s-c" && legacySet.previous === undefined, `legacy payload: ${JSON.stringify(legacySet)}`);
     await waitFor(() => browser.evaluate(`!${required}`), "closed after the legacy choice");
+    // Add four older members; a new lead must not change which team block
+    // anchors the Recent list or make a fourth row in the folded preview.
+    for (const [index, sid] of ["s-e", "s-f", "s-g", "s-h"].entries()) {
+      host.addMember(sid, "team-1", now - (index + 1) * 3_600_000);
+    }
+    const team = '[data-team-id="team-1"]';
+    const rows = () => browser.evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(`${team} .session-row`)}), row => row.dataset.sessionId).join(',')`);
+    const fold = () => browser.evaluate(`document.querySelector(${JSON.stringify(`${team} .session-team-more`)}).click()`);
+    const blocks = () => browser.evaluate(`Array.from(document.querySelectorAll('.session-list .session-team-block, .session-list .session-block-single'), block => block.dataset.teamId ?? block.querySelector('[data-session-id]').dataset.sessionId).join(',')`);
+    await waitFor(() => browser.evaluate(`document.querySelector(${JSON.stringify(`${team} .session-group-count`)}).textContent === '6'`), "six members projected");
+    await fold();
+    host.setLead("team-1", "s-c");
+    await waitFor(() => browser.evaluate(`!document.querySelector(${JSON.stringify(`${team} [data-team-lead]`)})`), "cross-team lead has no mark");
+    const ordinary = (await rows()).split(",").filter((id) => id !== "s-h");
+    const before = await blocks();
+    host.setLead("team-1", "s-h");
+    await waitFor(async () => (await rows()) === ["s-h", ...ordinary].join(","), "low-activity lead first when expanded");
+    await browser.evaluate(`${sessionButton("s-g")}.click()`);
+    await waitFor(() => browser.evaluate(`${sessionButton("s-g")}.matches('[aria-current=page]')`), "select another low-activity member");
+    await fold();
+    await waitFor(async () => (await rows()) === ["s-h", ...ordinary.slice(0, 2)].join(","), "preview is lead plus the two most recent others");
+    host.setLead("team-1", "s-f");
+    await waitFor(async () => (await rows()) === ["s-f", ...ordinary.filter((id) => id !== "s-f").slice(0, 2)].join(","), "preview switches to the new lead");
+    await fold();
+    await waitFor(async () => (await rows()) === ["s-f", ...ordinary.filter((id) => id !== "s-f"), "s-h"].join(","), "former lead returns to activity order");
+    assert(await browser.evaluate(`${sessionButton("s-g")}.matches('[aria-current=page]')`), "preview never changes the selected Agent");
+    host.setLead("team-1", "s-c");
+    await waitFor(async () => (await rows()) === [...ordinary, "s-h"].join(","), "cross-team lead id does not invent a row or change order");
+    assert(await blocks() === before, "lead changes do not move teams or standalone rows");
+    await browser.evaluate(`document.querySelector(${JSON.stringify(`${team} .session-group-toggle`)}).click()`);
+    await waitFor(async () => (await rows()) === "", "whole-team disclosure still hides all rows");
+    console.log("PASS team lead order: low activity, three-row preview, selection retained, change, invalid lead, other blocks unchanged");
     console.log("PASS team lead acceptance: mandatory dialog for an unfocused team with no default and no skip (Escape/backdrop); member ids from the Host, dropped departed choice, no resurrected draft; set carries requester+previous; bold sidebar name from the Host; several teams in Host order; team tab panel with cancellable ordinary change and pending choice cleared on an external lead change; stale choice refused then closed by the projection; legacy team asked on entry only, equally mandatory");
   } finally {
     await browser.close();

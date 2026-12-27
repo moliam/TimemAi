@@ -115,7 +115,10 @@ It may contain:
 - `session_navigation.ts` presents new Host projections under one Recent
   heading. Local 45-minute windows are stable sort keys, not refresh timers.
   Unchanged Sessions reuse their keys. Runtime restarts are not conversation
-  activity. A team previews its three most recent members. Whole-team disclosure,
+  activity. A team block stays anchored by its most active member; within it an
+  in-team Host-projected lead always appears first, then the others in activity order.
+  The member preview shows the first three; whole-team collapse hides all rows.
+  Neither changes the selected Agent, even when its row is outside the preview. Whole-team disclosure,
   preview expansion and the decorative branches in `team_branches.tsx` are local
   presentation, not a separate order or roster. Only visible members participate
   in sidebar drag and drop; disclosure does not change the selected or working Agent. Creating or dragging a Session can request a team
