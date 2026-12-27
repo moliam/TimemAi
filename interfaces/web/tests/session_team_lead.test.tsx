@@ -79,7 +79,8 @@ describe("team lead client contract", () => {
 
   it("marks the lead on the Agent row from the Host's lead field, not from names or order", () => {
     expect(mainSource).toMatch(/sessionGroups\.find\(\(group\) => group\.id === session\.group_id\)\?\.lead_session_id === session\.session_id/);
-    expect(mainSource).toMatch(/data-testid="session-lead-badge"/);
+    expect(mainSource).toMatch(/<button\b(?=[^>]*data-team-lead=)(?=[^>]*aria-description=)/);
+    expect(mainSource).not.toContain("session-lead-badge");
     expect(mainSource).toMatch(/data-testid="session-group-needs-lead"/);
   });
 

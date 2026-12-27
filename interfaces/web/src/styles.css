@@ -4637,7 +4637,7 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 }
 .session-group-list[hidden] { display: none; }
 /* Inset both edges within each track so equal-track branch centers stay put. */
-.session-group-list > :is(.session-row, .session-team-more) { margin-block: 1px; }
+.session-group-list > :is(.session-row, .session-team-more) { margin-block: 0.5px; }
 .session-team-branches {
   position: absolute;
   top: 0;
@@ -4683,6 +4683,25 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   background: color-mix(in srgb, var(--management-accent) 22%, var(--management-card));
   box-shadow: none;
 }
+/* Keep the lead in the same 16px slot, including when a status replaces the robot. */
+.session[data-team-lead] .session-member-icon {
+  border-radius: 4px;
+  background: #704713;
+  box-shadow: 0 0 0 1px #e4ac56;
+}
+/* Pulse by size only: the shared animation's opacity trough would hide
+   the working dot against the amber lead backing. */
+.session[data-team-lead] .session-working-icon {
+  --agent-working-blue: #9ad9ff;
+  opacity: 1 !important;
+}
+:root[data-theme="light"] .session[data-team-lead] .session-working-icon { --agent-working-blue: #15499b; }
+.session[data-team-lead] .session-member-icon > .lucide-bot { color: #ffdf99; }
+:root[data-theme="light"] .session[data-team-lead] .session-member-icon {
+  background: #ffdf96;
+  box-shadow: 0 0 0 1px #b47a1d;
+}
+:root[data-theme="light"] .session[data-team-lead] .session-member-icon > .lucide-bot { color: #593504; }
 .session-member-icon .session-interrupted-icon,
 .session-member-icon .session-interrupted-icon svg { display: block; width: 14px; height: 14px; }
 .session-row.active .session-member-icon { color: var(--management-accent-hover); }
@@ -8303,5 +8322,4 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .team-lead-required-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 9px; background: var(--management-accent-surface); color: var(--management-accent); }
 .team-lead-required .team-lead-options, .team-lead-required .team-lead-hint, .team-lead-required .team-lead-error { margin: 14px 20px 0; }
 .team-lead-required .team-lead-actions { padding: 14px 20px 19px; }
-.session-lead-badge { display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; padding: 0 5px; border-radius: 999px; background: var(--management-accent); color: #fff; font-size: 9px; font-weight: 700; letter-spacing: .03em; vertical-align: middle; line-height: 15px; }
 .session-group-needs-lead { display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; padding: 0 6px; border-radius: 999px; background: var(--management-accent-surface); color: var(--management-accent); font-size: 10px; font-weight: 650; }

@@ -4822,6 +4822,8 @@ function TimemApp() {
                                       const groupName = session.group_id
                                         ? sessionGroupNames.get(session.group_id)
                                         : undefined;
+                                      const leadHint = session.group_id && sessionGroups.find((group) => group.id === session.group_id)?.lead_session_id === session.session_id
+                                        ? t("teamLead.badge") : undefined;
                                       const groupHint = groupName === undefined ? t("sessions.unsorted")
                                         : t("sessions.timelineGroup", { name: groupName });
                                       // Keep the ID available even when the name is truncated.
@@ -4950,6 +4952,7 @@ function TimemApp() {
                                                     ? t("sessions.locked")
                                                     : [
                                                         session.display_name,
+                                                        leadHint,
                                                         externalHint,
                                                         groupHint,
                                                         idHint,
@@ -4958,7 +4961,8 @@ function TimemApp() {
                                                           : null,
                                                       ].filter(Boolean).join("\n")
                                                 }
-                                                aria-description={externalHint ? `${groupHint}. ${externalHint}` : groupHint}
+                                                data-team-lead={leadHint ? "true" : undefined}
+                                                aria-description={[groupHint, leadHint, externalHint].filter(Boolean).join(". ")}
                                                 aria-label={
                                                   runtimeLocked
                                                     ? t("sessions.lockedFor", { name: session.display_name })
@@ -5033,13 +5037,6 @@ function TimemApp() {
                                                   >
                                                     {session.display_name}
                                                   </span>
-                                                  {/* The lead is the Host's fact (`lead_session_id` on the team
-                                                      projection), never derived from names or order. */}
-                                                  {session.group_id && sessionGroups.find((group) => group.id === session.group_id)?.lead_session_id === session.session_id && (
-                                                    <span className="session-lead-badge" data-testid="session-lead-badge" title={t("teamLead.badge")}>
-                                                      <Crown size={11} aria-hidden="true" />{t("teamLead.badge")}
-                                                    </span>
-                                                  )}
                                                 </span>
                                                 <span
                                                   className={`session-endpoint-reveal ${renamingSession ? "pending" : ""}`}
