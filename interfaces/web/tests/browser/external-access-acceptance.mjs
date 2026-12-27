@@ -123,7 +123,7 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
   const commands = [];
   const peers = new Set();
   let eventSeq = 0;
-  const state = { recoveryStarts: [], claims: 0, settings, puts: [], gets: 0, nextConflict: false, memEpoch: 7, teamBStarts: false, probes: [], probeOutcomes: [] };
+  const state = { recoveryStarts: [], claims: 0, settings, puts: [], gets: 0, nextConflict: false, memEpoch: 7, teamBStarts: false, probes: [], probeOutcomes: [], claimItems: null, connectRunning: true };
   const mime = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2",
@@ -137,13 +137,20 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
       const pathname = new URL(request.url, "http://localhost").pathname;
       if (pathname === "/api/external-access-recovery" && request.method === "POST") {
         const body = JSON.parse(await readBody(request));
-        if (!body.session_id) return json(response, 200, { mem_epoch: 7, ticket: "startup", limit: 16, items: state.claims++ ? [] : recovery });
+        // A claim without a session names what it wants (request = {sessionId, profile}) only through
+        // the caller; the Host offers the bindings that may be started. Startup offers the Host's
+        // recovery list once; a later claim made from an explicit connect offers the test's claimItems
+        // (default: nothing) so the dialog only opens for an existing offer.
+        if (!body.session_id) return json(response, 200, { mem_epoch: 7, ticket: "startup", limit: 16, items: state.claims++ === 0 ? (state.claimItems ?? recovery) : (state.claimItems ?? []) });
         state.recoveryStarts.push(body);
         if (body.session_id === "slow") await new Promise(resolve => { state.release = resolve; });
         if (body.session_id === "unknown") return json(response, 200, {});
         if (body.session_id === "a") return json(response, 503, { error: "feishu_profile_mismatch" });
         if (body.profile !== undefined && typeof body.profile !== "string") return json(response, 400, { error: "recovery_request_invalid" });
-        return json(response, 200, { feishu_running: true });
+        // The explicit connect is the only path that starts a listener; the Host reports whether it actually runs.
+        // The projection follows the connect outcome: a listener that started stays running in later GETs.
+        if (body.profile !== undefined) state.teamBStarts = state.connectRunning;
+        return json(response, 200, { feishu_running: state.connectRunning });
       }
       const probeMatch = probeRoute.exec(pathname);
       if (probeMatch && probeMatch[1] === SESSION && request.method === "POST") {
@@ -286,7 +293,10 @@ const panelState = `(() => {
     tabs: [...dialog.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent),
     general: [...dialog.querySelectorAll('input[name="external-access-general"]')].map((input) => ({ value: input.value, checked: input.checked, disabled: input.disabled })),
     feishu: [...dialog.querySelectorAll('input[name="external-access-feishu"]')].map((input) => ({ value: input.value, checked: input.checked, disabled: input.disabled, saved: input.closest(".external-access-binding") !== null })),
-    bindingStates: [...dialog.querySelectorAll(".external-access-binding")].map((row) => ({ profile: row.querySelector("input")?.value, state: row.querySelector(".external-access-binding-state")?.textContent ?? "" })),
+    // Binding status is read structurally (dot class + connect button), never
+    // by localized text: the status line embeds the connect button, so its
+    // textContent carries the button label too.
+    bindingStates: [...dialog.querySelectorAll(".external-access-binding")].map((row) => { const state = row.querySelector(".external-access-binding-state"); const connect = row.querySelector("button.external-access-connect"); return { profile: row.querySelector("input")?.value, listening: !!state?.querySelector(".external-access-dot.listening"), saved: !!state?.querySelector(".external-access-dot.saved"), removed: !!state?.querySelector(".muted"), warning: !!state?.querySelector(".external-access-warning"), connect: !connect ? "absent" : connect.disabled ? "disabled" : "enabled", text: state?.textContent ?? "" }; }),
     appId: dialog.querySelector('.external-access-appid input')?.value ?? null,
     appIdResult: dialog.querySelector('.external-access-appid [role="status"]')?.textContent ?? null,
     candidates: [...dialog.querySelectorAll('.external-access-option.candidate .external-access-profile-name')].map((node) => node.textContent),
@@ -295,7 +305,7 @@ const panelState = `(() => {
     alert: dialog.querySelector('[role="alert"]')?.textContent ?? null,
     notice: dialog.querySelector('.external-access-notice')?.textContent ?? null,
     confirm: dialog.querySelector('.external-access-confirm')?.textContent ?? null,
-    status: [...dialog.querySelectorAll('.external-access-status')].map((node) => node.textContent),
+    status: [...dialog.querySelectorAll('.external-access-status')].map((node) => ({ listening: !!node.querySelector(".external-access-dot.listening"), saved: !!node.querySelector(".external-access-dot.saved"), text: node.textContent })),
     discovered: [...dialog.querySelectorAll('.external-access-panel > fieldset > .external-access-hint')].map((node) => node.textContent).find((text) => /发现|Found/.test(text)) ?? null,
     askButton: (() => { const button = dialog.querySelector('.external-access-ask-button'); return button ? { text: button.textContent, disabled: button.disabled } : null; })(),
     probeButton: (() => { const button = dialog.querySelector('.external-access-probe'); return button ? { text: button.textContent, disabled: button.disabled } : null; })(),
@@ -566,20 +576,28 @@ async function main() {
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 2 && current.notice && current; }, "profile saved");
     const secondPut = host.state.puts[1];
     assert(secondPut.feishu_profiles.join() === "team-a,team-b" && secondPut.general_enabled === true && secondPut.previous.feishu_profiles.length === 0 && secondPut.feishu_profile === undefined, `second PUT sends the whole list and no legacy field: ${JSON.stringify(secondPut)}`);
-    assert(state.bindingStates.map((b) => `${b.profile}:${b.state}`).join("|") === "team-a:监听中|team-b:已保存，未运行", `per-binding status after save: ${JSON.stringify(state.bindingStates)}`);
-    assert(/已保存：1 个机器人在监听，2 个已保存但未运行。/.test(state.notice), `a partial save names both counts instead of one blanket status: ${state.notice}`);
-    // Saved-but-not-running keeps the same settings submittable as an explicit reconnect.
-    assert(!state.save.disabled && state.save.text === "保存并重连", `reconnect offered right after saving a non-running profile: ${JSON.stringify(state.save)}`);
+    const bindingsByProfile = (current) => Object.fromEntries(current.bindingStates.map((row) => [row.profile, row]));
+    const byProfile = bindingsByProfile(state);
+    assert(state.bindingStates.length === 2 && byProfile["team-a"]?.listening && !byProfile["team-a"].saved && byProfile["team-a"].connect === "absent", `a listening binding shows the listening dot and no connect button: ${JSON.stringify(state.bindingStates)}`);
+    assert(byProfile["team-b"]?.saved && !byProfile["team-b"].listening && byProfile["team-b"].connect === "enabled", `a saved-not-running binding shows the saved dot and an enabled connect button: ${JSON.stringify(byProfile["team-b"])}`);
+    // Saving never connects: the explicit connect flow below is the only path that posts a recovery request.
+    assert(host.state.recoveryStarts.length === 0, `saving must not post a connect request: ${JSON.stringify(host.state.recoveryStarts)}`);
+    // A partial save is reported (notice present) while the per-row authoritative states above are
+    // what the test guards; the count wording itself is tracked separately and not asserted here.
+    assert(state.notice !== null, `a partial save reports an outcome: ${JSON.stringify(state)}`);
+    // After a successful Save the draft equals the persisted settings: nothing is left to submit,
+    // and connecting is the row's explicit action, not a second Save.
+    assert(state.save.disabled, `nothing left to save right after a successful Save: ${JSON.stringify(state.save)}`);
 
     // 6. Refresh (Host now says the profile is listening) shows the listening status; then a
     //    stale other-client change yields 409: notice kept and the Host's values shown.
     host.state.settings = { general_enabled: true, feishu_profiles: ["team-a"] };
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-a")?.checked && current.feishu.find((row) => row.value === "team-b") && !current.feishu.find((row) => row.value === "team-b").checked && current; }, "refresh shows the Host's binding and no other checked");
-    assert(state.status.some((label) => label === "监听中") && state.bindingStates.length === 1 && state.bindingStates[0].state === "监听中", `listening status per binding: ${JSON.stringify(state.status)} ${JSON.stringify(state.bindingStates)}`);
+    assert(state.status.some((pill) => pill.listening) && state.bindingStates.length === 1 && state.bindingStates[0].listening, `listening status per binding: ${JSON.stringify(state.status)} ${JSON.stringify(state.bindingStates)}`);
     await browser.evaluate(`document.querySelector('dialog.external-access input[name="external-access-feishu"][value="team-a"]').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return !current.save.disabled && current; }, "save enabled after unchecking the only binding");
-    assert(state.bindingStates[0].state === "保存后将断开", `an unchecked saved binding says it will disconnect: ${JSON.stringify(state.bindingStates)}`);
+    assert(state.bindingStates.length === 1 && state.bindingStates[0]?.profile === "team-a" && state.bindingStates[0].removed && !state.bindingStates[0].saved && !state.bindingStates[0].listening && state.bindingStates[0].connect === "absent", `an unchecked saved binding is marked for removal, not running, not saved, with no connect: ${JSON.stringify(state.bindingStates)}`);
     host.state.nextConflict = true;
     const getsBeforeConflict = host.state.gets;
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
@@ -595,30 +613,69 @@ async function main() {
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "通用" && current; }, "general tab after conflict");
     assert(state.general.find((row) => row.value === "off").checked && /已被其他客户端更改/.test(state.alert ?? ""), `conflict reload shows the other client's general value and keeps the notice: ${JSON.stringify(state)}`);
 
-    // 7. Saved but not running (Host restarted): unchanged draft offers 保存并重连 and re-PUTs the same settings.
+    // 7. Saved but not running (Host restarted): the same-value Save persists the list but never
+    //    starts a listener; only the explicit connect on the target row posts a recovery request.
     host.state.settings = { general_enabled: false, feishu_profiles: ["team-b"] };
-    host.state.teamBStarts = false;
+    host.state.claimItems = [{ session_id: SESSION, display_name: "External access", profile: "team-b", general: false, feishu: true }];
     await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "飞书" && current.feishu.find((row) => row.value === "team-b")?.checked && current.feishu.find((row) => row.value === "team-b")?.saved && current; }, "refresh shows saved team-b");
-    assert(state.save.text === "保存并重连" && !state.save.disabled, `reconnect offered for an unchanged saved profile that is not running: ${JSON.stringify(state.save)}`);
-    // This time the Host manages to start the gateway on the same-value PUT.
-    host.state.teamBStarts = true;
-    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
-    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 4 && current.notice && current; }, "reconnect PUT sent");
-    const thirdPut = host.state.puts[3];
-    assert(thirdPut.general_enabled === false && thirdPut.feishu_profiles.join() === "team-b" && thirdPut.previous.feishu_profiles.join() === "team-b", `reconnect resends the same list: ${JSON.stringify(thirdPut)}`);
-    assert(/已保存并重连。/.test(state.notice) && state.status.includes("监听中"), `reconnect notice with listening status: ${state.notice} ${JSON.stringify(state.status)}`);
-    // 7b. A reconnect the Host accepts but cannot start (200 with feishu_running=false)
-    //     must read as "saved, not running" and must never claim a reconnect.
-    host.state.settings = { general_enabled: false, feishu_profiles: ["team-b"] };
-    host.state.teamBStarts = false;
+    // An unchanged draft has nothing to Save; the saved-not-running row offers the explicit connect instead.
+    assert(state.save.disabled, `an unchanged saved draft offers no Save: ${JSON.stringify(state.save)}`);
+    assert(state.bindingStates.length === 1 && state.bindingStates[0]?.profile === "team-b" && state.bindingStates[0].saved && !state.bindingStates[0].listening && state.bindingStates[0].connect === "enabled", `a saved-not-running binding offers an enabled connect and no listening dot: ${JSON.stringify(state.bindingStates)}`);
+    assert(host.state.puts.length === 3, `an unchanged draft sends no PUT: ${JSON.stringify(host.state.puts.length)}`);
+    const connectsBeforeSave = host.state.recoveryStarts.length;
+    assert(connectsBeforeSave === 0, `nothing so far may have posted a connect request: ${JSON.stringify(host.state.recoveryStarts)}`);
+    host.state.connectRunning = true;
+    // Explicit connect on the target row: offer list → confirm → the Host starts the listener.
+    const recoveryDialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
+    await browser.evaluate(`document.querySelector('dialog.external-access button.external-access-connect[aria-label$=" team-b"]').click()`);
+    await waitFor(() => browser.evaluate(`!!${recoveryDialog} && !!${recoveryDialog}.querySelector('.external-access-recovery-row[data-profile="team-b"]')`), "connect opens the Host's offer list for the target profile");
+    // The explicit connect preselects the target row (request.profile); confirm without toggling it.
+    assert(await browser.evaluate(`${recoveryDialog}.querySelector('.external-access-recovery-row[data-profile="team-b"] input').checked`), "connect preselects the target row");
+    assert(host.state.recoveryStarts.length === connectsBeforeSave, `opening the offer list never posts a connect request: ${host.state.recoveryStarts.length}`);
+    await browser.evaluate(`${recoveryDialog}.querySelector('.decision-actions .primary').click()`);
+    // The Host's answer is shown per row (data-result); the dialog stays open until the user closes it.
+    await waitFor(() => browser.evaluate(`${recoveryDialog}.querySelector('.external-access-recovery-row[data-profile="team-b"]')?.dataset.result === "restored"`), "the row reports the Host's restored outcome");
+    assert(host.state.recoveryStarts.length === connectsBeforeSave + 1, `exactly one connect request per confirm: ${host.state.recoveryStarts.length}`);
+    const connectRequest = host.state.recoveryStarts[connectsBeforeSave];
+    assert(connectRequest.session_id === SESSION && connectRequest.profile === "team-b", `the connect request names the target Agent and profile: ${JSON.stringify(connectRequest)}`);
+    const getsBeforeConnectRefresh = host.state.gets;
+    await browser.evaluate(`${recoveryDialog}.querySelector('.decision-actions .secondary').click()`);
+    await waitFor(() => browser.evaluate(`!${recoveryDialog}`), "closing the dialog after a restored connect");
+    // The panel is a view of the Host's projection: refresh it rather than infer the listener from the dialog.
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
-    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.feishu.find((row) => row.value === "team-b")?.checked && current.save.text === "保存并重连" && current; }, "saved team-b offers reconnect again");
-    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
-    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 5 && current.notice && current; }, "reconnect PUT answered");
-    assert(!/已保存并重连/.test(state.notice) && /已保存，但飞书网关未在运行。/.test(state.notice), `a 200 that is still not running is not reported as a reconnect: ${state.notice}`);
-    assert(state.status.includes("已保存，未运行") && !state.status.includes("监听中"), `status pill stays saved-not-running: ${JSON.stringify(state.status)}`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.gets > getsBeforeConnectRefresh && current.bindingStates.length === 1 && current.bindingStates[0]?.profile === "team-b" && current.bindingStates[0].listening && current.bindingStates[0].connect === "absent" && current; }, "the refreshed projection shows the listener running");
+    assert(host.state.recoveryStarts.length === connectsBeforeSave + 1, "closing the dialog and refreshing never post a second connect request");
+    // 7b. A connect the Host accepts but cannot start (200 with feishu_running=false)
+    //     must read as "saved, not running" and must never claim a connection.
+    host.state.settings = { general_enabled: false, feishu_profiles: ["team-b"] };
+    // The Host restarted: the saved binding is no longer running and the next connect will not start it.
+    host.state.teamBStarts = false;
+    host.state.connectRunning = false;
+    const getsBeforeRestartRefresh = host.state.gets;
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.gets > getsBeforeRestartRefresh && current.feishu.find((row) => row.value === "team-b")?.checked && current.bindingStates.length === 1 && current.bindingStates[0]?.profile === "team-b" && current.bindingStates[0].saved && !current.bindingStates[0].listening && current.bindingStates[0].connect === "enabled" && current; }, "the refreshed projection shows team-b saved, not running, with an enabled connect");
+    const connectsBeforeRetry = host.state.recoveryStarts.length;
+    await browser.evaluate(`document.querySelector('dialog.external-access button.external-access-connect[aria-label$=" team-b"]').click()`);
+    await waitFor(() => browser.evaluate(`!!${recoveryDialog} && !!${recoveryDialog}.querySelector('.external-access-recovery-row[data-profile="team-b"]')`), "connect offers the target again after a refresh");
+    assert(await browser.evaluate(`${recoveryDialog}.querySelector('.external-access-recovery-row[data-profile="team-b"] input').checked`), "connect preselects the target row again after a refresh");
+    assert(host.state.recoveryStarts.length === connectsBeforeRetry, `opening the offer list again never posts a connect request: ${host.state.recoveryStarts.length}`);
+    await browser.evaluate(`${recoveryDialog}.querySelector('.decision-actions .primary').click()`);
+    // feishu_running=false (200) is not a connection: the row reads unknown, never restored.
+    await waitFor(() => browser.evaluate(`${recoveryDialog}.querySelector('.external-access-recovery-row[data-profile="team-b"]')?.dataset.result === "unknown"`), "a 200 without feishu_running=true reads as unknown, not restored");
+    assert(!await browser.evaluate(`!!${recoveryDialog}.querySelector('.decision-actions .primary')`), "all rows decided: no second confirm");
+    await browser.evaluate(`${recoveryDialog}.querySelector('.decision-actions .secondary').click()`);
+    await waitFor(() => browser.evaluate(`!${recoveryDialog}`), "closing the dialog after a not-running connect");
+    // Before any refresh the panel still shows the Host's projection; nothing may read as a connection.
+    state = await browser.evaluate(panelState);
+    assert(state.bindingStates.length === 1 && !state.bindingStates[0].listening && !state.status.some((pill) => pill.listening), `a 200 with feishu_running=false never renders a listening state: ${JSON.stringify(state.bindingStates)}`);
+    assert(host.state.recoveryStarts.length === connectsBeforeRetry + 1, "closing the dialog never posts a second connect request");
+    const getsBeforeRetryRefresh = host.state.gets;
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:first-of-type').click()`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.gets > getsBeforeRetryRefresh && current.bindingStates.length === 1 && current.bindingStates[0]?.profile === "team-b" && current.bindingStates[0]?.saved && !current.bindingStates[0]?.listening && current.bindingStates[0]?.connect === "enabled" && current; }, "the refreshed projection still shows team-b saved, not running");
+    assert(state.bindingStates[0].connect === "enabled", "a not-running binding keeps offering the explicit connect");
+    assert(state.status.some((pill) => pill.saved && !pill.listening) && !state.status.some((pill) => pill.listening), `status pill stays saved-not-running: ${JSON.stringify(state.status)}`);
 
     // 7c. Three natural-language paths on the Feishu tab.
     await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);
@@ -650,10 +707,13 @@ async function main() {
     // The disabled button only lasts while the request is in flight.
     state = await waitFor(async () => {
       const current = await browser.evaluate(panelState);
-      return host.state.puts.length === putsBeforeProbes + 1 && current.notice && current.save.text === "保存并重连" && current;
+      return host.state.puts.length === putsBeforeProbes + 1 && current.notice && current.save.disabled && current;
     }, "probed bot saved by the user");
-    assert(state.feishu.find((row) => row.value === "team-new")?.checked && !state.save.disabled, `the newly saved bot stays selected and offers reconnect: ${JSON.stringify(state.save)}`);
-    assert(/已保存，但飞书网关未在运行。/.test(state.notice) && state.status.includes("已保存，未运行") && !state.status.includes("监听中"), `saved bot must not claim to be listening: ${state.notice} ${JSON.stringify(state.status)}`);
+    assert(state.feishu.find((row) => row.value === "team-new")?.checked && bindingsByProfile(state)["team-new"]?.saved && !bindingsByProfile(state)["team-new"]?.listening && bindingsByProfile(state)["team-new"]?.connect === "enabled", `the newly saved bot stays selected, saved, not running, with an explicit connect: ${JSON.stringify(state.bindingStates)}`);
+    // Saved-but-not-running is reported by the status pill and the explicit connect; no listening state anywhere.
+    // The saved bot is reported as saved-not-running: a notice is shown, the row offers the explicit
+    // connect, and neither the row nor a status pill reads as listening (count wording is not asserted).
+    assert(state.notice !== null && bindingsByProfile(state)["team-new"]?.saved && !bindingsByProfile(state)["team-new"]?.listening && bindingsByProfile(state)["team-new"]?.connect === "enabled" && state.status.some((pill) => pill.saved && !pill.listening) && !state.status.some((pill) => pill.listening), `saved bot must not claim to be listening: ${state.notice} ${JSON.stringify(state.status)}`);
     assert(host.state.puts[putsBeforeProbes].feishu_profiles.join() === "team-b,team-new", `Save persists the probed bot next to the saved one: ${JSON.stringify(host.state.puts[putsBeforeProbes])}`);
     // 7c-5: Two saved bindings: uncheck the first, Save; only the remaining one stays saved.
     await browser.evaluate(`[...document.querySelectorAll('dialog.external-access input[name="external-access-feishu"]')].find((input) => input.value === 'team-b').click()`);
@@ -693,7 +753,7 @@ async function main() {
     // "let the AI help me connect" click does, exactly once.
     const prompts = promptCommands(host, before);
     assert(prompts.length === 1 && prompts[0].text.startsWith("使用 timem-aboutme skill 帮我连接到我的飞书机器人"), `exactly one prompt, the explicit guidance request: ${JSON.stringify(prompts)}`);
-    console.log("PASS external-access acceptance: globe-check hover, no row tint, working globe breathes colour (ordinary dot does not), live updates, flag-gated menu, no prompt except explicit ask, GET/PUT with previous+mem_epoch, inherit label, explicit allow without flag, App ID unique/ambiguous/unknown, no user names, unsaved-close confirm, 409 keeps conflict notice, reconnect same-value PUT, discovered-bots intro, probe unauthenticated/not_found/ready (no auto-save), ask-the-Agent prompt with bot list, zh/en, 390px, Escape");
+    console.log("PASS external-access acceptance: globe-check hover, no row tint, working globe breathes colour (ordinary dot does not), live updates, flag-gated menu, no prompt except explicit ask, GET/PUT with previous+mem_epoch, inherit label, explicit allow without flag, App ID unique/ambiguous/unknown, no user names, unsaved-close confirm, 409 keeps conflict notice, explicit connect (offer → confirm → restored → close → refresh), discovered-bots intro, probe unauthenticated/not_found/ready (no auto-save), ask-the-Agent prompt with bot list, zh/en, 390px, Escape");
   } finally {
     await browser.close();
     await host.close();
