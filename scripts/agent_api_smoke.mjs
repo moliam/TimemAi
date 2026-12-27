@@ -509,7 +509,7 @@ try {
   }
   // Real Host (no --agent-api) + a mock lark-cli; no real Feishu subscription.
   {
-    const { sessionIds: [a, b], managedReplies, waitFor, stop, send, inputEvents, topics } = await startHost({ enabled: false, sessionCount: 2, managed: true });
+    const { sessionIds: [a, b], managedReplies, waitFor, stop, send, inputEvents, topics, pid } = await startHost({ enabled: false, sessionCount: 2, managed: true });
     const settings = async (id, changes, headers) => {
       const r = await fetch(`${localBase}/api/external-access/${id}`, {
         signal: AbortSignal.timeout(25000), headers: { "content-type": "application/json", ...headers },
