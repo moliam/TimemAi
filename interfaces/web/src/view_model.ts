@@ -544,7 +544,6 @@ export type SessionRenameDecision =
   | {
       kind: "send";
       command: Extract<ClientCommand, { type: "session_rename" }>;
-      displayName: string;
     };
 
 export type SessionCreateDecision =
@@ -933,7 +932,6 @@ export function sessionRenameDecision(
     return { kind: "skip", reason: "already_pending" };
   return {
     kind: "send",
-    displayName,
     command: {
       type: "session_rename",
       session_id: sessionId,

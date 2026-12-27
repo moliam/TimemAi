@@ -1512,7 +1512,6 @@ describe("web topic view model", () => {
       sessionRenameDecision("session_1", "  Research Agent  ", new Set()),
     ).toEqual({
       kind: "send",
-      displayName: "Research Agent",
       command: {
         type: "session_rename",
         session_id: "session_1",

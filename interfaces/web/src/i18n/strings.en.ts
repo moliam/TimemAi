@@ -313,6 +313,8 @@ export const en: Strings = {
     renameFailedTitle: "Could not rename Agent",
     errorNameTaken: "Another Agent already uses this name. Names are case-insensitive and unique across all teams; pick a different one.",
     errorAgentsRestoring: "Agents are still restoring. Wait a few seconds and try again.",
+    renameErrorEmpty: "Enter a non-blank name and try again.",
+    renameErrorDisconnected: "Reconnect to Timem Web and try again.",
     renameErrorNotFound: "This Agent no longer exists, so it cannot be renamed.",
     renameErrorGeneric: "The rename request was rejected: {error}",
   },

@@ -153,6 +153,7 @@ function makePeer(socket, onJson) {
 async function startHost() {
   let eventSequence = 0;
   const commands = [];
+  const renameReplies = new Map();
   const peers = new Set();
   const mime = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -188,6 +189,11 @@ async function startHost() {
       commands.push(command);
       if (!command.command_id) return;
       peer.send({ type: "command_ack", command_id: command.command_id, status: "accepted" });
+      if (command.type === "session_rename") {
+        renameReplies.set(command.command_id, (status, error) => peer.send({
+          type: "command_ack", command_id: command.command_id, status, error,
+        }));
+      }
       // The Host is authoritative: apply the move and announce it. The
       // browser must not place the Session before this event.
       if (command.type === "mailbox_get") {
@@ -228,7 +234,7 @@ async function startHost() {
   });
   await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
   const port = server.address().port;
-  return { url: `http://127.0.0.1:${port}/?token=ui`, commands, close: () => server.close() };
+  return { url: `http://127.0.0.1:${port}/?token=ui`, commands, renameReplies, broadcast, close: () => server.close() };
 }
 
 async function readDevToolsPort(profile) {
@@ -438,6 +444,43 @@ async function main() {
     await waitFor(() => exists(`${rowFor("session-c")} .session-rename-input`), "rename opens the inline editor");
     await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await waitFor(async () => !(await exists(`${rowFor("session-c")} .session-rename-input`)), "Escape closes the inline editor");
+    // Carol is not selected. Hold the Host response so the duplicate draft
+    // would be visible if the client mistook submission/ACK for a projection.
+    const renameRow = rowFor("session-c");
+    const renameCommands = () => host.commands.filter((c) => c.type === "session_rename");
+    const editName = async (name, blur = false) => {
+      await browser.click(`${renameRow} .session-more-button`);
+      await browser.click(`${renameRow} .session-rename-action`);
+      await waitFor(() => exists(`${renameRow} .session-rename-input`), "reopen rename editor");
+      await browser.evaluate(`document.querySelector('${renameRow} .session-rename-input').select()`);
+      await browser.call("Input.insertText", { text: name });
+      if (blur) await browser.evaluate(`document.querySelector('${renameRow} .session-rename-input').blur()`);
+      else await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    };
+    await editName("Alice");
+    await waitFor(() => renameCommands().length === 1, "rename sent once");
+    await waitFor(() => exists(`${renameRow}[aria-busy='true']`), "rename pending");
+    assert(await text(`${renameRow} .session-name`) === "Carol", "pending rename must keep the Host name");
+    host.renameReplies.get(renameCommands()[0].command_id)("rejected", "Agent name already exists");
+    await waitFor(() => text(".session-rename-notice [role='alert']").then((v) => v.includes("已被其他 Agent 使用")), "visible sidebar conflict for non-selected Agent");
+    assert(await text(`${renameRow} .session-name`) === "Carol" && !(await exists(`${renameRow}[aria-busy='true']`)), "rejection leaves original name and permits retry");
+    await editName("   ", true);
+    await waitFor(() => text(".session-rename-notice").then((v) => v.includes("不能为空")), "visible blank name failure on blur");
+    assert(renameCommands().length === 1, "blank name must not be sent");
+    await editName("Carol", true);
+    await waitFor(async () => !(await exists(`${renameRow} .session-rename-input`)), "unchanged name closes editor");
+    assert(renameCommands().length === 1 && !(await exists(".session-rename-notice")), "unchanged name is not a failure or command");
+    await editName("Carol Revised");
+    await waitFor(() => renameCommands().length === 2, "retry sent");
+    host.renameReplies.get(renameCommands()[1].command_id)("committed");
+    await browser.evaluate("new Promise(requestAnimationFrame)");
+    assert(await text(`${renameRow} .session-name`) === "Carol", "committed ACK must not project a name");
+    host.broadcast({ type: "session_renamed", session_id: "session-c", display_name: "Carol Revised" });
+    await waitFor(async () => !(await exists(`${renameRow}[aria-busy='true']`)), "projection clears pending state");
+    await waitFor(() => text(`${renameRow} .session-name`).then((v) => v === "Carol Revised"), "Host projection changes the name");
+    host.broadcast({ type: "session_renamed", session_id: "session-c", display_name: "Carol" });
+    await waitFor(() => text(`${renameRow} .session-name`).then((v) => v === "Carol"), "restore fixture name for subsequent checks");
+    console.log("PASS Agent rename: original while pending and after rejection, visible failure, retry, ACK is not projection");
     await browser.evaluate(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.copiedSessionId = text; } } })`);
     await browser.click(`${rowFor("session-c")} .session-copy-id`);
     await waitFor(() => browser.evaluate(`window.copiedSessionId === 'session-c'`), "copies the exact session ID");

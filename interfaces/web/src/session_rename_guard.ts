@@ -15,6 +15,8 @@ export function sessionRenameFailure(error: string | undefined): SessionRenameFa
   const shared = agentNameRejection(error);
   if (shared) return { title, detail: shared };
   const code = error?.trim() ?? "";
+  if (code === "rename_empty_name") return { title, detail: t("sessions.renameErrorEmpty") };
+  if (code === "rename_disconnected") return { title, detail: t("sessions.renameErrorDisconnected") };
   if (code === "session_not_found") {
     return { title, detail: t("sessions.renameErrorNotFound") };
   }

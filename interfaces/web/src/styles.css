@@ -695,6 +695,9 @@ button:disabled { cursor: not-allowed; }
 
 
 
+.session-rename-notice { display: flex; align-items: flex-start; gap: 6px; margin: 4px 8px; padding: 6px; border: 1px solid currentColor; border-radius: 5px; font-size: 12px; overflow-wrap: anywhere; }
+.session-rename-notice [role="alert"] { flex: 1; min-width: 0; }
+.session-rename-notice button { display: grid; place-items: center; border: 0; background: transparent; color: inherit; cursor: pointer; }
 .session-rename-input { min-width: 0; width: calc(100% - 12px); margin: 6px; padding: 5px 7px; border: 1px solid #4d9288; border-radius: 4px; outline: 0; background: #0e191f; color: #eef8f6; }
 .session-profile { overflow: hidden; text-overflow: ellipsis; color: #6f919c; font-size: 10px; white-space: nowrap; }
 .session-pending { overflow: hidden; text-overflow: ellipsis; color: #8fb9d5; font-size: 10px; white-space: nowrap; }

@@ -950,6 +950,7 @@ function TimemApp() {
     Set<string>
   >(() => new Set());
   const [renameDraft, setRenameDraft] = useState("");
+  const [renameFailure, setRenameFailure] = useState<ReturnType<typeof sessionRenameFailure> | null>(null);
   const [server, setServer] = useState<Snapshot["server"] | null>(null);
   const socket = useRef<WebSocket | null>(null);
   const performanceTraceRef = useRef(new BrowserPerformanceTrace());
@@ -2169,6 +2170,7 @@ function TimemApp() {
   );
 
   const beginRename = useCallback((session: Session) => {
+    setRenameFailure(null);
     setSessionMenu(null);
     setRenamingSessionId(session.session_id);
     setRenameDraft(session.display_name);
@@ -2176,6 +2178,10 @@ function TimemApp() {
 
   const finishRename = useCallback(
     (sessionId: string) => {
+      const original = sessionsRef.current.find((session) => session.session_id === sessionId)?.display_name;
+      setRenamingSessionId("");
+      setRenameDraft("");
+      if (original === renameDraft.trim()) return;
       const decision = sessionRenameDecision(
         sessionId,
         renameDraft,
@@ -2183,51 +2189,16 @@ function TimemApp() {
         pendingMemSwitch,
       );
       if (decision.kind === "skip") {
-        setRenamingSessionId("");
-        setRenameDraft("");
+        if (decision.reason === "empty_name") setRenameFailure(sessionRenameFailure("rename_empty_name"));
         return;
       }
-      if (
-        addPendingKey(
-          pendingRenameSessionIdsRef,
-          setPendingRenameSessionIds,
-          sessionId,
-        )
-      ) {
-        if (!sendCommand(decision.command)) {
-          removePendingKey(
-            pendingRenameSessionIdsRef,
-            setPendingRenameSessionIds,
-            sessionId,
-          );
-          setRenamingSessionId("");
-          setRenameDraft("");
-          reportUiError(
-            "Rename Agent failed",
-            "Reconnect to Timem Web before renaming this Agent.",
-            sessionId,
-          );
-          return;
-        }
-        setSessions((current) =>
-          current.map((session) =>
-            session.session_id === sessionId
-              ? { ...session, display_name: decision.displayName }
-              : session,
-          ),
-        );
+      if (addPendingKey(pendingRenameSessionIdsRef, setPendingRenameSessionIds, sessionId)
+          && !sendCommand(decision.command)) {
+        removePendingKey(pendingRenameSessionIdsRef, setPendingRenameSessionIds, sessionId);
+        setRenameFailure(sessionRenameFailure("rename_disconnected"));
       }
-      setRenamingSessionId("");
-      setRenameDraft("");
     },
-    [
-      addPendingKey,
-      pendingMemSwitch,
-      removePendingKey,
-      renameDraft,
-      reportUiError,
-      sendCommand,
-    ],
+    [addPendingKey, pendingMemSwitch, removePendingKey, renameDraft, sendCommand],
   );
 
   const applySnapshot = useCallback((snapshot: Snapshot) => {
@@ -2477,12 +2448,7 @@ function TimemApp() {
                 completed.session_id,
               );
             }
-            const failure = sessionRenameFailure(event.error);
-            reportUiError(
-              failure.title,
-              failure.detail,
-              completed.session_id ?? activeSessionIdRef.current ?? "system",
-            );
+            setRenameFailure(sessionRenameFailure(event.error));
           }
           if (completed?.type === "session_create") {
             window.clearTimeout(sessionCreateTimerRef.current);
@@ -5784,6 +5750,14 @@ function TimemApp() {
                 onClick={() => setFirstAgentTeam(null)}
               >
                 <X size={13} />
+              </button>
+            </div>
+          )}
+          {renameFailure && (
+            <div className="session-rename-notice">
+              <div role="alert"><strong>{renameFailure.title}</strong><div>{renameFailure.detail}</div></div>
+              <button type="button" aria-label={t("common.close")} onClick={() => setRenameFailure(null)}>
+                <X size={14} />
               </button>
             </div>
           )}

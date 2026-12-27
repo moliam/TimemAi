@@ -310,6 +310,8 @@ export const zh = {
     renameFailedTitle: "重命名 Agent 失败",
     errorNameTaken: "这个名称已被其他 Agent 使用。名称不区分大小写，所有团队内都不能重名，请换一个。",
     errorAgentsRestoring: "Agent 列表还在恢复中，请稍等几秒再试。",
+    renameErrorEmpty: "名称不能为空，请重新输入。",
+    renameErrorDisconnected: "请重新连接 Timem Web 后再试。",
     renameErrorNotFound: "这个 Agent 已不存在，无法重命名。",
     renameErrorGeneric: "重命名请求被拒绝：{error}",
   },
