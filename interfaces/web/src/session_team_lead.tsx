@@ -194,16 +194,28 @@ export function TeamLeadRequiredDialog(props: {
     const node = dialog.current!;
     if (!node.open) node.showModal();
   }, []);
+  // Fail closed: whatever closed the dialog (Escape on a browser whose cancel
+  // event is not cancelable, a close request from the platform), the choice
+  // is still mandatory while this team is mounted, so it is opened again.
+  // `closedby="none"` asks the browser not to close on Escape at all.
+  const reopenIfClosed = () => {
+    const node = dialog.current;
+    // `isConnected`: a `close` event can arrive after React detached the node
+    // (unmount/re-render window); showModal() on a detached dialog would throw.
+    if (node && node.isConnected && !node.open) node.showModal();
+  };
   const confirm = () => {
     if (chosen === null || request.busy) return;
     request.submit({ type: "session_group_lead_set", requester: props.requester, group_id: props.group.id, session_id: chosen, ...(lead ? { previous: lead } : {}) });
   };
   // Escape is the browser's own cancel on a modal dialog; the choice is
-  // mandatory, so it is swallowed (the backdrop of a modal dialog does not
-  // close it either). The dialog goes away when the Host's projection no
-  // longer reports this team as needing a lead.
+  // mandatory, so it is swallowed where the cancel event is cancelable, the
+  // browser is asked not to close on Escape (`closedby="none"`), and a close
+  // that happens anyway reopens the dialog (the backdrop of a modal dialog
+  // does not close it either). The dialog goes away only when the Host's
+  // projection no longer reports this team as needing a lead.
   return createPortal(<dialog ref={dialog} className="team-lead-required" aria-labelledby={titleId}
-    onCancel={event => event.preventDefault()}>
+    closedby="none" onCancel={event => event.preventDefault()} onClose={reopenIfClosed}>
     <header className="team-lead-required-heading">
       <span className="team-lead-required-icon"><Crown size={19} aria-hidden="true" /></span>
       <div><h2 id={titleId}>{t("teamLead.requiredTitle", { name: props.group.name })}</h2>

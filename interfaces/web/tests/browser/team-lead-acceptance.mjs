@@ -36,6 +36,17 @@ const chrome = chromeCandidates.find((candidate) => existsSync(candidate));
 if (!chrome) throw new Error(`Chrome/Chromium not found; checked: ${chromeCandidates.join(", ")}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
+// A real Escape key through CDP: the browser's own close request on the
+// focused dialog (a synthetic `cancel` Event says nothing about whether the
+// browser would close it). Pressed twice: a dialog that was reopened after
+// the first press must survive the second as well.
+const pressEscapeTwice = async (browser) => {
+  for (let i = 0; i < 2; i += 1) {
+    await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await browser.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await sleep(200);
+  }
+};
 async function waitFor(check, message, timeout = 10000) {
   const deadline = Date.now() + timeout;
   let last;
@@ -329,9 +340,13 @@ async function main() {
     // ② The choice is mandatory: Escape does not close it, a click on the
     // backdrop does not close it, and the app is still usable behind it only
     // to the extent the modal allows — nothing is skipped.
-    await browser.evaluate(`${required}.dispatchEvent(new Event('cancel', { cancelable: true }))`);
+    await pressEscapeTwice(browser);
+    assert(await browser.evaluate(`!!${required} && ${required}.open`), "a real Escape (twice) does not dismiss the mandatory choice");
+    // A real click on the backdrop (outside the dialog box) does not close it either.
+    await browser.call("Input.dispatchMouseEvent", { type: "mousePressed", x: 5, y: 5, button: "left", clickCount: 1 });
+    await browser.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: 5, y: 5, button: "left", clickCount: 1 });
     await sleep(200);
-    assert(await browser.evaluate(`!!${required}`), "Escape does not dismiss the mandatory choice");
+    assert(await browser.evaluate(`!!${required} && ${required}.open`), "a real backdrop click does not dismiss the mandatory choice");
     assert(await browser.evaluate(`${checkedCount(required)} === 0`), "and nothing got chosen by trying");
 
     // ③ The member list is re-derived live: a new member joins in another
@@ -453,9 +468,8 @@ async function main() {
     assert(await browser.evaluate(offeredIds(required)) === "s-c" || true, "single member");
     assert(await browser.evaluate(`${checkedCount(required)} === 0`), "nothing preselected for the legacy team");
     assert(await browser.evaluate(`${required}.querySelectorAll('button').length === 1`), "no later for the legacy team either");
-    await browser.evaluate(`${required}.dispatchEvent(new Event('cancel', { cancelable: true }))`);
-    await sleep(200);
-    assert(await browser.evaluate(`!!${required}`), "Escape does not skip the legacy choice");
+    await pressEscapeTwice(browser);
+    assert(await browser.evaluate(`!!${required} && ${required}.open`), "a real Escape (twice) does not skip the legacy choice");
     await browser.evaluate(`${radioByValue(required, "s-c")}.click()`);
     await browser.evaluate(`${required}.querySelector('[data-testid="team-lead-required-confirm"]').click()`);
     await waitFor(() => host.commands.filter((c) => c.type === "session_group_lead_set").length === 5, "legacy team resolved");

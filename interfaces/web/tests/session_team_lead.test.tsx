@@ -56,7 +56,12 @@ describe("team lead client contract", () => {
     expect(required).not.toMatch(/common\.later/);
     expect(required).not.toMatch(/common\.cancel/);
     expect(required).toMatch(/onCancel=\{event => event\.preventDefault\(\)\}/);
-    expect(required).not.toMatch(/onClose/);
+    expect(required).toMatch(/closedby="none"/);
+    // The dialog's only close handler reopens it (fail closed); nothing in the
+    // required dialog may close or dismiss it on the user's request.
+    expect(required).toMatch(/onClose=\{reopenIfClosed\}/);
+    expect(required).toMatch(/if \(node && node\.isConnected && !node\.open\) node\.showModal\(\)/);
+    expect(required).not.toMatch(/onClose=\{(?:close|props\.onClose|\(\) => [^}]*\.close\(\))/);
     // The Host's `needs_lead` + the legacy marker decide when the mandatory
     // dialog shows: a non-pre-existing gap at once whatever is in focus, a
     // pre-existing one on entry; the client never derives a gap from its view.
