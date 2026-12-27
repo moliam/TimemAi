@@ -71,9 +71,9 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
     live.current = true;
     const timer = window.setTimeout(async () => {
       try {
-        const { ok, data } = await post({});
+        const { ok, data } = await post({ purpose: request ? "manual" : "auto" });
         if (!ok) throw new Error("claim unavailable");
-        if (live.current && (data.overflow || (data.items?.length && data.ticket && Number.isSafeInteger(data.mem_epoch)))) {
+        if (live.current && (request || !requested.current) && (data.overflow || (data.items?.length && data.ticket && Number.isSafeInteger(data.mem_epoch)))) {
           setOffer(data);
           if (request) {
             const key = `${request.sessionId}\u0000${request.profile}`;

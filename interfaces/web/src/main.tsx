@@ -4047,6 +4047,7 @@ function TimemApp() {
         if (stopped) return;
         setConnected(false);
         setSnapshotReady(false);
+        setRecoveryRequest(null); // A new connection must not replay a manual selection.
         cancelAllPendingSessionApiKeyCommands(
           "The runtime connection closed before the credential update completed. Your input was kept; reconnect and try again.",
         );

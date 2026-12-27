@@ -419,7 +419,7 @@ async fn recovery_list_keeps_4096_candidates_and_refuses_the_4097th_instead_of_g
         },
         2049,
     );
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     let items = claimed_items(&body);
     assert_eq!(
         items.iter().filter(|item| item["feishu"] == true).count(),
@@ -460,7 +460,7 @@ async fn recovery_list_keeps_4096_candidates_and_refuses_the_4097th_instead_of_g
         2050,
     );
     state.external_access.clear();
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     assert_eq!(
         body["overflow"], true,
         "one binding too many is refused as a whole"
@@ -483,7 +483,7 @@ async fn recovery_list_keeps_4096_candidates_and_refuses_the_4097th_instead_of_g
         },
         2049,
     );
-    let again = claim_recovery(&state).await.unwrap();
+    let again = claim_recovery(&state, Purpose::Manual).await.unwrap();
     assert_eq!(again["overflow"], false);
     assert_eq!(
         claimed_items(&again)
@@ -499,7 +499,7 @@ async fn recovery_plan_ignores_agents_without_any_saved_external_binding() {
     let _cli = NoCli::install();
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| ExternalAccessSettings::default(), 3);
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     assert!(claimed_items(&body).is_empty());
     // An empty plan still issues a ticket so the dialog can close cleanly.
     assert!(body["ticket"].is_string());
@@ -528,7 +528,7 @@ async fn recovery_ticket_is_bound_to_the_claimed_plan_and_rows_stay_retryable() 
         2,
     );
     let epoch = *state.mem_epoch.read().unwrap();
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     let items = claimed_items(&body);
     assert_eq!(
         items.len(),
@@ -560,16 +560,37 @@ async fn recovery_ticket_is_bound_to_the_claimed_plan_and_rows_stay_retryable() 
         .get_mut("session-1")
         .unwrap()
         .external_access = saved_feishu_many(&[("team-a", "cli_a"), ("team-c", "cli_other")]);
-    let taken = take_recovery(&state, "session-1", "team-b", epoch, &ticket);
+    let taken = take_recovery(
+        &state,
+        "session-1",
+        "team-b",
+        epoch,
+        &ticket,
+        Purpose::Manual,
+    );
     assert!(matches!(taken, Err(CONFLICT)), "{taken:?}");
     // A stale epoch or unknown ticket never starts anything either.
     assert!(matches!(
-        take_recovery(&state, "session-0", "team-a", epoch + 1, &ticket),
+        take_recovery(
+            &state,
+            "session-0",
+            "team-a",
+            epoch + 1,
+            &ticket,
+            Purpose::Manual
+        ),
         Err(CONFLICT)
     ));
     // Taking one binding leaves the Agent's other binding pending.
-    let (profile, app_id, owner) =
-        take_recovery(&state, "session-0", "team-a", epoch, &ticket).unwrap();
+    let (profile, app_id, owner) = take_recovery(
+        &state,
+        "session-0",
+        "team-a",
+        epoch,
+        &ticket,
+        Purpose::Manual,
+    )
+    .unwrap();
     // The identity the user approved: the verified App ID, and the owner
     // scope derived from the signed-in user the CLI reported.
     assert_eq!(app_id, "cli_a", "the verified App ID, not the saved text");
@@ -589,18 +610,40 @@ async fn recovery_ticket_is_bound_to_the_claimed_plan_and_rows_stay_retryable() 
     // the same ticket without a new claim. Nothing has started for it yet,
     // so the take is not a consumption.
     assert_eq!(
-        take_recovery(&state, "session-0", "team-a", epoch, &ticket)
-            .unwrap()
-            .0,
+        take_recovery(
+            &state,
+            "session-0",
+            "team-a",
+            epoch,
+            &ticket,
+            Purpose::Manual
+        )
+        .unwrap()
+        .0,
         "team-a"
     );
-    let (profile, _, _) = take_recovery(&state, "session-0", "team-b", epoch, &ticket).unwrap();
+    let (profile, _, _) = take_recovery(
+        &state,
+        "session-0",
+        "team-b",
+        epoch,
+        &ticket,
+        Purpose::Manual,
+    )
+    .unwrap();
     assert_eq!(profile, "team-b");
     // A new claim replaces the ticket: the old one starts nothing.
-    let next = claim_recovery(&state).await.unwrap();
+    let next = claim_recovery(&state, Purpose::Manual).await.unwrap();
     assert_ne!(next["ticket"].as_str().unwrap(), ticket);
     assert!(matches!(
-        take_recovery(&state, "session-0", "team-a", epoch, &ticket),
+        take_recovery(
+            &state,
+            "session-0",
+            "team-a",
+            epoch,
+            &ticket,
+            Purpose::Manual
+        ),
         Err(CONFLICT)
     ));
     // A row whose child is running is no longer offered, so it cannot be
@@ -613,7 +656,7 @@ async fn recovery_ticket_is_bound_to_the_claimed_plan_and_rows_stay_retryable() 
             link: Some(live_link_stub()),
         },
     );
-    let after = claim_recovery(&state).await.unwrap();
+    let after = claim_recovery(&state, Purpose::Manual).await.unwrap();
     assert!(
         claimed_items(&after)
             .iter()
@@ -789,7 +832,7 @@ async fn recovery_rows_report_the_general_api_truthfully_for_dual_agents() {
         },
         4,
     );
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     let items = claimed_items(&body);
     let row = |index: usize| {
         items
@@ -1197,7 +1240,7 @@ async fn an_exited_connection_keeps_its_row_and_admits_nothing() {
     );
     // Nothing restarts by itself: the row is offered to the user again
     // through a fresh claim.
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     assert!(claimed_items(&body)
         .iter()
         .any(|item| item["session_id"] == "session-0" && item["profile"] == "team-a"));
@@ -1242,7 +1285,7 @@ async fn saving_a_binding_never_starts_a_connection() {
         before,
         "no start probe was made"
     );
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     assert!(
         claimed_items(&body)
             .iter()
@@ -1258,7 +1301,7 @@ async fn start_refuses_a_row_whose_sign_in_changed_after_the_list() {
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
     let epoch = *state.mem_epoch.read().unwrap();
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     let ticket = body["ticket"].as_str().unwrap().to_owned();
     let row = claimed_items(&body).remove(0);
     assert_eq!(row["owner"], "Alice");
@@ -1315,9 +1358,17 @@ async fn a_deleted_agent_cannot_have_a_connection_land_for_it() {
     // row, and nothing of the old instance survives.
     state.external_access.forget_deleting("session-0");
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     let ticket = body["ticket"].as_str().unwrap().to_owned();
-    assert!(take_recovery(&state, "session-0", "team-a", epoch, &ticket).is_ok());
+    assert!(take_recovery(
+        &state,
+        "session-0",
+        "team-a",
+        epoch,
+        &ticket,
+        Purpose::Manual
+    )
+    .is_ok());
     let (key, binding) = stored_binding(
         "session-0",
         "team-a",
@@ -1339,7 +1390,14 @@ async fn a_deleted_agent_cannot_have_a_connection_land_for_it() {
         .binding_failure("session-0", "team-a", epoch)
         .is_none());
     assert!(matches!(
-        take_recovery(&state, "session-0", "team-a", epoch, &ticket),
+        take_recovery(
+            &state,
+            "session-0",
+            "team-a",
+            epoch,
+            &ticket,
+            Purpose::Manual
+        ),
         Err(CONFLICT)
     ));
 }
@@ -1374,7 +1432,7 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
     let epoch = *state.mem_epoch.read().unwrap();
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     let ticket = body["ticket"].as_str().unwrap().to_owned();
     // The user approves once: the start lands and the child runs.
     let first = recover(
@@ -1398,6 +1456,14 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
         .external_access
         .running_binding("session-0", "team-a", epoch));
     assert_eq!(consume_children(&cli), 1);
+    let store = current_session_store(&state).unwrap();
+    assert!(store
+        .load_session("session-0")
+        .unwrap()
+        .unwrap()
+        .external_access
+        .reconnect_requested("team-a"));
+    assert!(claimed_items(&claim_recovery(&state, Purpose::Auto).await.unwrap()).is_empty());
     // The child exits: disconnected, row kept, nothing restarted.
     {
         state
@@ -1436,7 +1502,9 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
         .external_access
         .running_binding("session-0", "team-a", epoch));
     // A fresh approval (new claim, new ticket) connects again.
-    let next = claim_recovery(&state).await.unwrap();
+    let next = claim_recovery(&state, Purpose::Auto).await.unwrap();
+    assert_eq!(claimed_items(&next).len(), 1);
+    assert_eq!(consume_children(&cli), 1);
     let next_ticket = next["ticket"].as_str().unwrap().to_owned();
     let again = recover(
         State((state.clone(), 0)),
@@ -1468,7 +1536,7 @@ async fn a_start_overtaken_by_a_delete_while_resolving_lands_nothing() {
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
     let epoch = *state.mem_epoch.read().unwrap();
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     let ticket = body["ticket"].as_str().unwrap().to_owned();
     // Hold the start after the CLI answered and before anything is spawned.
     // The start needs no port: the connection is a Host task, so the refusal
@@ -1535,7 +1603,7 @@ async fn a_start_overtaken_by_a_delete_while_resolving_lands_nothing() {
         },
         2,
     );
-    let other = claim_recovery(&state).await.unwrap();
+    let other = claim_recovery(&state, Purpose::Manual).await.unwrap();
     assert!(claimed_items(&other)
         .iter()
         .any(|item| item["session_id"] == "session-1" && item["profile"] == "team-b"));
@@ -1548,7 +1616,7 @@ async fn a_late_start_error_for_a_finished_delete_writes_nothing_back() {
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
     let epoch = *state.mem_epoch.read().unwrap();
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     let ticket = body["ticket"].as_str().unwrap().to_owned();
     let release = test_api::pause_before_spawn(&state);
     let start = tokio::spawn({
@@ -1607,7 +1675,7 @@ async fn an_ordinary_start_failure_is_written_back_for_its_row() {
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
     let epoch = *state.mem_epoch.read().unwrap();
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     let ticket = body["ticket"].as_str().unwrap().to_owned();
     std::fs::write(cli.root.join("users"), "team-a ou_other\n").unwrap();
     let response = recover(
@@ -1661,7 +1729,7 @@ async fn a_claim_during_a_failed_start_write_back_completes() {
     let state = crate::server::tests::routing_test_state();
     sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
     let epoch = *state.mem_epoch.read().unwrap();
-    let body = claim_recovery(&state).await.unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
     let ticket = body["ticket"].as_str().unwrap().to_owned();
     let release = test_api::pause_before_spawn(&state);
     let start = tokio::spawn({
@@ -1689,7 +1757,7 @@ async fn a_claim_during_a_failed_start_write_back_completes() {
     // the start is released; the claim must replace the plan.
     let claim = tokio::spawn({
         let state = state.clone();
-        async move { claim_recovery(&state).await.unwrap() }
+        async move { claim_recovery(&state, Purpose::Manual).await.unwrap() }
     });
     release.send(()).await.unwrap();
     let response = tokio::time::timeout(std::time::Duration::from_secs(20), start)
@@ -1791,4 +1859,89 @@ async fn a_child_whose_gate_closed_before_its_landing_is_not_registered_and_dies
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+}
+
+#[test]
+fn reconnect_intent_follows_only_unchanged_bindings() {
+    let mut saved = saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")]);
+    let legacy = serde_json::to_value(&saved).unwrap();
+    assert!(legacy.get("feishu_reconnect").is_none());
+    saved = serde_json::from_value(legacy).unwrap();
+    assert!(saved.feishu_reconnect.is_empty());
+    saved.feishu_reconnect = vec!["team-a".into(), "team-b".into()];
+    let next = list_settings(
+        vec![
+            ("team-a".into(), "cli_a".into()),
+            ("team-b".into(), "cli_new".into()),
+        ],
+        &saved,
+        None,
+    )
+    .unwrap();
+    assert_eq!(next.feishu_reconnect, ["team-a"]);
+    assert!(list_settings(vec![], &saved, None)
+        .unwrap()
+        .feishu_reconnect
+        .is_empty());
+    assert!(matches!(
+        serde_json::from_value::<RecoveryRequest>(json!({})).unwrap(),
+        RecoveryRequest::Claim {
+            purpose: Purpose::Manual
+        }
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn automatic_recovery_only_lists_lost_connections_and_preserves_manual_ticket() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(
+        &state,
+        |i| {
+            if i == 0 {
+                api_only()
+            } else {
+                saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")])
+            }
+        },
+        2,
+    );
+    let epoch = *state.mem_epoch.read().unwrap();
+    let manual = claim_recovery(&state, Purpose::Manual).await.unwrap();
+    assert_eq!(claimed_items(&manual).len(), 3);
+    let ticket = manual["ticket"].as_str().unwrap();
+    assert!(claimed_items(&claim_recovery(&state, Purpose::Auto).await.unwrap()).is_empty());
+    let take =
+        |token: &str, purpose| take_recovery(&state, "session-1", "team-a", epoch, token, purpose);
+    assert!(take(ticket, Purpose::Manual).is_ok());
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("session-1")
+        .unwrap()
+        .external_access
+        .feishu_reconnect
+        .push("team-a".into());
+    let auto = claim_recovery(&state, Purpose::Auto).await.unwrap();
+    let rows = claimed_items(&auto);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(item_profile(&rows[0]), "team-a");
+    let reconnect = auto["ticket"].as_str().unwrap();
+    assert!(take(reconnect, Purpose::Auto).is_ok());
+    assert!(matches!(take(ticket, Purpose::Auto), Err(CONFLICT)));
+    assert!(matches!(take(reconnect, Purpose::Manual), Err(CONFLICT)));
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("session-1")
+        .unwrap()
+        .external_access
+        .feishu_reconnect
+        .clear();
+    assert!(matches!(take(reconnect, Purpose::Auto), Err(CONFLICT)));
+    assert!(take(ticket, Purpose::Manual).is_ok());
+    assert_eq!(consume_children(&cli), 0);
 }

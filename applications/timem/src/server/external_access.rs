@@ -93,7 +93,13 @@ struct RuntimeState {
     bindings: HashMap<Key, Binding>,
     /// Saved bindings without a listener and without retry budget.
     failures: HashMap<Key, FailureRecord>,
+    /// The manual claim (settings panel "Connect"): every saved binding
+    /// without a running child.
     recovery: Option<Recovery>,
+    /// The automatic claim (startup/reconnect prompt): only bindings the
+    /// user had connected and lost. Kept apart from `recovery` so a claim of
+    /// one purpose never replaces the other's ticket.
+    reconnect: Option<Recovery>,
     /// Agents whose deletion has begun. A connection attempt that lands
     /// after this point is refused and its child is killed; the set is
     /// cleared with the session table (MEM switch) and bounded by the
@@ -146,6 +152,9 @@ impl Runtime {
         };
         state.deleting.insert(id.to_owned());
         if let Some(plan) = state.recovery.as_mut() {
+            plan.pending.retain(|key, _| key.session != id);
+        }
+        if let Some(plan) = state.reconnect.as_mut() {
             plan.pending.retain(|key, _| key.session != id);
         }
         state.bindings.retain(|key, _| key.session != id);
@@ -691,6 +700,11 @@ fn list_settings(
             // Same rule as the list-untouched path: an omitted flag keeps
             // the saved one; an explicit value, including `null`, is written.
             general_enabled: requested_general_flag(saved, general_enabled),
+            // The reconnect intent is the Host's record of a connection the
+            // user had and lost; a client cannot write it. A binding the
+            // user kept with the same App ID keeps it; one removed or
+            // re-identified (a different bot behind the same name) loses it.
+            feishu_reconnect: ExternalAccessSettings::retain_reconnect(saved, &bindings),
             ..bindings
         }),
         Err("feishu_bindings_limit") => {
@@ -1041,16 +1055,22 @@ async fn activate(
     };
     let link =
         feishu_link::start(state, &identity, id, app_id, &scope, epoch, spawn_guarded).await?;
-    adopt(
-        state,
-        &key,
-        id,
-        epoch,
-        profile,
-        app_id,
-        &identity.app_id,
-        link,
-    )
+    let state = state.clone();
+    let app_id = app_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        adopt(
+            &state,
+            &key,
+            &key.session,
+            epoch,
+            &key.profile,
+            &app_id,
+            &identity.app_id,
+            link,
+        )
+    })
+    .await
+    .map_err(|_| "feishu_gateway_unavailable")?
 }
 
 /// Adopt a started connection: the gate is held from the read through the
@@ -1070,6 +1090,11 @@ fn adopt(
     identity_app_id: &str,
     mut link: feishu_link::Link,
 ) -> Result<(), &'static str> {
+    // The reconnect intent is persisted here (see below), so the store is
+    // opened first: the MEM lock comes before the Session lock everywhere.
+    // A store that cannot be opened still lets the connection be adopted;
+    // only the automatic prompt is lost, and that is logged.
+    let store = current_session_store(state);
     let live_epoch = state
         .mem_epoch
         .read()
@@ -1114,7 +1139,27 @@ fn adopt(
     );
     table.failures.remove(key);
     project_input(state, session, !exited);
-    drop((table, sessions, live_epoch));
+    drop(table);
+    // The connection is up: from now on an unexpected exit is a disconnect
+    // the user may be asked to reconnect. The intent is persisted before it
+    // is kept in memory, so the two never disagree; a failed write keeps the
+    // connection (the user approved it) and only loses the automatic prompt.
+    if !exited && !session.external_access.reconnect_requested(profile) {
+        let mut next = session.external_access.clone();
+        next.feishu_reconnect.push(profile.to_owned());
+        match store.and_then(|store| {
+            let mut stored = stored_session_from_web_session_with_store(&store, session);
+            stored.external_access.clone_from(&next);
+            store.upsert_session(&stored)
+        }) {
+            Ok(()) => session.external_access = next,
+            Err(error) => state.runtime_log.record(
+                "external_reconnect_intent_persistence_failed",
+                json!({ "reason": error }),
+            ),
+        }
+    }
+    drop((sessions, live_epoch));
     if exited {
         state
             .external_access
@@ -1358,6 +1403,31 @@ struct Recovery {
     ticket: Option<String>,
 }
 
+/// Why a client asked for the list. `Auto` is the startup/reconnect prompt:
+/// only a binding the user had connected and lost, and nothing else, so a
+/// healthy Agent, a General-API-only Agent, a binding that never connected
+/// and one the user stopped never produce a dialog. `Manual` is the
+/// settings panel's "Connect": every saved binding without a running child,
+/// exactly as before. The two never share a ticket, so a silent automatic
+/// claim from a second client cannot invalidate the list a first client is
+/// about to confirm by hand.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::server) enum Purpose {
+    Auto,
+    #[default]
+    Manual,
+}
+
+impl Purpose {
+    fn ticket_prefix(self) -> &'static str {
+        match self {
+            Self::Auto => "reconnect-",
+            Self::Manual => "recovery-",
+        }
+    }
+}
+
 /// Offer every saved binding that has no running child to the first
 /// authorized Web client. Bounded like the claim: at most 4096 rows.
 pub(super) fn prepare_recovery(state: &AppState) {
@@ -1384,7 +1454,12 @@ pub(super) fn prepare_recovery(state: &AppState) {
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum RecoveryRequest {
-    Claim {},
+    /// `purpose` is optional for older clients and defaults to `manual`,
+    /// which is what they always got: the full list.
+    Claim {
+        #[serde(default)]
+        purpose: Purpose,
+    },
     Start {
         ticket: String,
         mem_epoch: u64,
@@ -1396,8 +1471,13 @@ pub(super) enum RecoveryRequest {
 /// The rows a claim offers right now: saved with an App ID and without a
 /// running child, and whether one more such row exists past the cap (the
 /// claim is then refused as a whole instead of presenting a partial list).
-/// Read under MEM → sessions → table, released before any network call.
-fn connectable_rows(state: &AppState) -> Result<(u64, Vec<RecoveryRow>, bool), Failure> {
+/// `Auto` narrows that to the bindings the user had connected and lost
+/// (the Host's reconnect intent); `Manual` offers all of them. Read under
+/// MEM → sessions → table, released before any network call.
+fn connectable_rows(
+    state: &AppState,
+    purpose: Purpose,
+) -> Result<(u64, Vec<RecoveryRow>, bool), Failure> {
     let epoch = state.mem_epoch.read().map_err(|_| UNAVAILABLE)?;
     let sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
     let table = state.external_access.locked().ok_or(UNAVAILABLE)?;
@@ -1413,6 +1493,17 @@ fn connectable_rows(state: &AppState) -> Result<(u64, Vec<RecoveryRow>, bool), F
             let Some(app_id) = binding.app_id else {
                 continue;
             };
+            // Only a disconnect the user did not choose is asked about: a
+            // binding that never connected, one stopped or re-identified by
+            // the user, and records from before the intent existed are
+            // reachable by hand only.
+            if purpose == Purpose::Auto
+                && !session
+                    .external_access
+                    .reconnect_requested(&binding.profile)
+            {
+                continue;
+            }
             let key = Key::new(id, &binding.profile);
             // A running child needs no approval; an entry whose child exited
             // (or that never started) is offered.
@@ -1454,6 +1545,7 @@ struct RecoveryRow {
 /// the failure as its reason and cannot be started until it resolves.
 async fn resolve_rows(
     state: &AppState,
+    purpose: Purpose,
     rows: Vec<RecoveryRow>,
 ) -> (
     Vec<serde_json::Value>,
@@ -1532,22 +1624,27 @@ async fn resolve_rows(
         items.push(serde_json::Value::Object(item));
     }
     // Agents whose General API is on and that have no Feishu row need no
-    // action; they are listed read-only so the user sees why the list
-    // appeared. They never count against the row cap: the cap protects the
-    // user's choice among startable rows.
-    if let (Ok(sessions), Some(table)) = (state.sessions.lock(), state.external_access.locked()) {
-        for (id, session) in sessions.iter() {
-            if items.len() >= RECOVERY_ROWS + 4096 {
-                break;
-            }
-            if !table.deleting.contains(id)
-                && !agents_with_feishu.contains(id)
-                && general_enabled(&session.external_access, state.agent_api.enabled())
-            {
-                items.push(json!({
-                    "session_id": id, "display_name": session.display_name,
-                    "profile": null, "feishu": false, "general": true,
-                }));
+    // action; the manual list shows them read-only so the user sees why the
+    // list appeared. The automatic prompt never does: a healthy General-API
+    // Agent is not a disconnect and must stay silent. They never count
+    // against the row cap: the cap protects the user's choice among
+    // startable rows.
+    if purpose == Purpose::Manual {
+        if let (Ok(sessions), Some(table)) = (state.sessions.lock(), state.external_access.locked())
+        {
+            for (id, session) in sessions.iter() {
+                if items.len() >= RECOVERY_ROWS + 4096 {
+                    break;
+                }
+                if !table.deleting.contains(id)
+                    && !agents_with_feishu.contains(id)
+                    && general_enabled(&session.external_access, state.agent_api.enabled())
+                {
+                    items.push(json!({
+                        "session_id": id, "display_name": session.display_name,
+                        "profile": null, "feishu": false, "general": true,
+                    }));
+                }
             }
         }
     }
@@ -1567,55 +1664,75 @@ fn short_id(open_id: &str) -> String {
     format!("…{tail}")
 }
 
-/// Claim the list. A previous claim with no ticket (or whose ticket is
-/// already used) is replaced; a claim with a live ticket is returned as is
-/// only when it was made in this MEM epoch, otherwise it is rebuilt.
-async fn claim_recovery(state: &AppState) -> Result<serde_json::Value, Failure> {
-    let (epoch, rows, overflow) = connectable_rows(state)?;
+/// Rebuild the list, replacing only the ticket for this purpose.
+async fn claim_recovery(state: &AppState, purpose: Purpose) -> Result<serde_json::Value, Failure> {
+    let (epoch, rows, overflow) = connectable_rows(state, purpose)?;
     // One row too many refuses the whole list: resolving and presenting a
     // part of it would hide bindings the user cannot see.
-    let (items, pending, _) = if overflow {
+    let (items, pending, _) = if overflow || (purpose == Purpose::Auto && rows.is_empty()) {
         (Vec::new(), HashMap::new(), HashSet::new())
     } else {
-        resolve_rows(state, rows).await
+        resolve_rows(state, purpose, rows).await
     };
     // The listing awaited; the world may have moved. Publish only rows whose
-    // Agent still exists, is not being deleted and still saves the binding
-    // under the same MEM epoch, so a delete that ran during the listing
-    // never re-enters the claim it just left.
+    // Agent still exists, is not being deleted, still saves the binding with
+    // the same identity, whose connection did not come up meanwhile (another
+    // client confirmed it, or the user started it by hand) and — for the
+    // automatic prompt — that still holds the reconnect intent (the user
+    // may have removed the binding while the list resolved). All under the
+    // same MEM epoch, so a delete or a MEM switch that ran during the
+    // listing never re-enters the claim it just left.
     let live_epoch = state.mem_epoch.read().map_err(|_| UNAVAILABLE)?;
     let sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
     let mut table = state.external_access.locked().ok_or(UNAVAILABLE)?;
     // A MEM switch during the listing invalidates every row.
     let keep = if *live_epoch != epoch { 0 } else { usize::MAX };
-    let still_current = |key: &Key, app_id: &Option<String>| {
+    let still_current = |table: &RuntimeState, key: &Key, app_id: &Option<String>| {
         !table.deleting.contains(&key.session)
             && sessions.get(&key.session).is_some_and(|session| {
-                app_id.as_deref()
-                    == session
-                        .external_access
-                        .feishu_binding(&key.profile)
-                        .and_then(|b| b.app_id.clone())
-                        .as_deref()
+                let saved = session.external_access.feishu_binding(&key.profile);
+                app_id.as_deref() == saved.as_ref().and_then(|b| b.app_id.as_deref())
+                    && (purpose == Purpose::Manual
+                        || session.external_access.reconnect_requested(&key.profile))
             })
+            // A binding that came up while the list was resolving needs no
+            // prompt and must not be started a second time.
+            && !table
+                .bindings
+                .get(key)
+                .is_some_and(|b| b.epoch == epoch && b.listening())
     };
     let items: Vec<serde_json::Value> = items
         .into_iter()
         .filter(|item| {
             let id = item["session_id"].as_str().unwrap_or_default();
-            !table.deleting.contains(id) && sessions.contains_key(id)
+            let key = Key::new(id, item["profile"].as_str().unwrap_or_default());
+            !table.deleting.contains(id)
+                && sessions.contains_key(id)
+                && (item["feishu"].as_bool() != Some(true)
+                    || still_current(&table, &key, &item["app_id"].as_str().map(str::to_owned)))
         })
         .take(keep)
         .collect();
     let pending: HashMap<Key, (Option<String>, Option<String>, Option<String>)> = pending
         .into_iter()
-        .filter(|(key, (app_id, _, _))| *live_epoch == epoch && still_current(key, app_id))
+        .filter(|(key, (app_id, _, _))| *live_epoch == epoch && still_current(&table, key, app_id))
         .collect();
-    let ticket = token("recovery-").map_err(|_| UNAVAILABLE)?;
-    table.recovery = Some(Recovery {
-        pending,
-        ticket: Some(ticket.clone()),
-    });
+    let ticket = token(purpose.ticket_prefix()).map_err(|_| UNAVAILABLE)?;
+    match purpose {
+        Purpose::Auto => {
+            table.reconnect = Some(Recovery {
+                pending,
+                ticket: Some(ticket.clone()),
+            })
+        }
+        Purpose::Manual => {
+            table.recovery = Some(Recovery {
+                pending,
+                ticket: Some(ticket.clone()),
+            })
+        }
+    }
     drop((table, sessions, live_epoch));
     let mut items = items;
     items.sort_by(|a, b| {
@@ -1638,6 +1755,7 @@ fn take_recovery(
     profile: &str,
     epoch: u64,
     ticket: &str,
+    purpose: Purpose,
 ) -> Result<(String, String, Option<String>), Failure> {
     let live = state.mem_epoch.read().map_err(|_| UNAVAILABLE)?;
     if *live != epoch {
@@ -1651,7 +1769,24 @@ fn take_recovery(
     if table.deleting.contains(id) {
         return Err(CONFLICT);
     }
-    let plan = table.recovery.as_mut().ok_or(CONFLICT)?;
+    // Re-read under the same locks what could have changed since the list
+    // was shown: the binding is still saved (its App ID is compared with
+    // the approved one below, as before), and an automatic start still
+    // holds the reconnect intent — the user may have removed or stopped the
+    // binding after the prompt appeared.
+    if table
+        .bindings
+        .get(&Key::new(id, profile))
+        .is_some_and(|b| b.epoch == epoch && b.listening())
+        || session.external_access.feishu_binding(profile).is_none()
+        || (purpose == Purpose::Auto && !session.external_access.reconnect_requested(profile))
+    {
+        return Err(CONFLICT);
+    }
+    let plan = match purpose {
+        Purpose::Auto => table.reconnect.as_mut().ok_or(CONFLICT)?,
+        Purpose::Manual => table.recovery.as_mut().ok_or(CONFLICT)?,
+    };
     if plan.ticket.as_deref() != Some(ticket) {
         return Err(CONFLICT);
     }
@@ -1675,12 +1810,14 @@ fn take_recovery(
 /// was for one connection, so a replayed Start for the same row under the
 /// same ticket must not start a second child. A failed start consumes
 /// nothing (the row can be retried from the same claim).
-fn consume_recovery(state: &AppState, id: &str, profile: &str, ticket: &str) {
+fn consume_recovery(state: &AppState, id: &str, profile: &str, ticket: &str, purpose: Purpose) {
     if let Some(mut table) = state.external_access.locked() {
-        if let Some(plan) = table.recovery.as_mut() {
-            if plan.ticket.as_deref() == Some(ticket) {
-                plan.pending.remove(&Key::new(id, profile));
-            }
+        let plan = match purpose {
+            Purpose::Auto => table.reconnect.as_mut(),
+            Purpose::Manual => table.recovery.as_mut(),
+        };
+        if let Some(plan) = plan.filter(|plan| plan.ticket.as_deref() == Some(ticket)) {
+            plan.pending.remove(&Key::new(id, profile));
         }
     }
 }
@@ -1709,7 +1846,10 @@ pub(super) async fn recover(
         profile,
     } = request
     else {
-        return match claim_recovery(&state).await {
+        let RecoveryRequest::Claim { purpose } = request else {
+            unreachable!("a claim is the only other variant");
+        };
+        return match claim_recovery(&state, purpose).await {
             Ok(body) => ([("cache-control", "no-store")], Json(body)).into_response(),
             Err(e) => error(e),
         };
@@ -1717,8 +1857,15 @@ pub(super) async fn recover(
     let Ok(_update) = state.external_access.update.try_lock() else {
         return error((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
     };
+    // The ticket names its own claim by prefix: a start under an automatic
+    // ticket is looked up in the automatic plan, never in a manual one.
+    let purpose = if ticket.starts_with(Purpose::Auto.ticket_prefix()) {
+        Purpose::Auto
+    } else {
+        Purpose::Manual
+    };
     let (profile, app_id, owner_scope) =
-        match take_recovery(&state, &session_id, &profile, mem_epoch, &ticket) {
+        match take_recovery(&state, &session_id, &profile, mem_epoch, &ticket, purpose) {
             Ok(triple) => triple,
             Err(e) => return error(e),
         };
@@ -1733,7 +1880,7 @@ pub(super) async fn recover(
     .await
     {
         Ok(()) => {
-            consume_recovery(&state, &session_id, &profile, &ticket);
+            consume_recovery(&state, &session_id, &profile, &ticket, purpose);
             Json(json!({"feishu_running":true})).into_response()
         }
         Err(reason) => {
@@ -1758,7 +1905,7 @@ pub(super) mod test_api {
     #[cfg(unix)]
     pub(in crate::server) use super::tests::FakeCli;
     use super::*;
-    pub(in crate::server) use super::{Key, RecoveryRequest};
+    pub(in crate::server) use super::{Key, Purpose, RecoveryRequest};
 
     /// Insert a binding with a live connection for `(id, profile)` under
     /// the given App ID and epoch; returns its child pid. The task serves
@@ -1885,7 +2032,7 @@ pub(super) mod test_api {
     }
 
     pub(in crate::server) async fn claim(state: &AppState) -> serde_json::Value {
-        claim_recovery(state).await.unwrap()
+        claim_recovery(state, Purpose::Manual).await.unwrap()
     }
 
     pub(in crate::server) fn take(
@@ -1895,7 +2042,7 @@ pub(super) mod test_api {
         epoch: u64,
         ticket: &str,
     ) -> Result<(), Failure> {
-        take_recovery(state, id, profile, epoch, ticket).map(|_| ())
+        take_recovery(state, id, profile, epoch, ticket, Purpose::Manual).map(|_| ())
     }
 
     /// Whether the paused start has reached its pause point.

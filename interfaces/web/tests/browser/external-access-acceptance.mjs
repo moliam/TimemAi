@@ -137,11 +137,12 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
       const pathname = new URL(request.url, "http://localhost").pathname;
       if (pathname === "/api/external-access-recovery" && request.method === "POST") {
         const body = JSON.parse(await readBody(request));
-        // A claim without a session names what it wants (request = {sessionId, profile}) only through
-        // the caller; the Host offers the bindings that may be started. Startup offers the Host's
-        // recovery list once; a later claim made from an explicit connect offers the test's claimItems
-        // (default: nothing) so the dialog only opens for an existing offer.
-        if (!body.session_id) return json(response, 200, { mem_epoch: 7, ticket: "startup", limit: 16, items: state.claims++ === 0 ? (state.claimItems ?? recovery) : (state.claimItems ?? []) });
+        if (!body.session_id) {
+          state.claims++;
+          state.lastPurpose = body.purpose;
+          const items = body.purpose === "auto" ? recovery.filter(row => row.feishu && !row.manualOnly) : (state.claimItems ?? recovery);
+          return json(response, 200, { mem_epoch: 7, ticket: "startup", limit: 16, items });
+        }
         state.recoveryStarts.push(body);
         if (body.session_id === "slow") await new Promise(resolve => { state.release = resolve; });
         if (body.session_id === "unknown") return json(response, 200, {});
@@ -195,6 +196,7 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
     socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
     const peer = makePeer(socket, (command) => commands.push(command));
     peers.add(peer);
+    state.disconnect = () => socket.destroy();
     socket.on("error", () => peers.delete(peer));
     socket.on("close", () => peers.delete(peer));
     peer.send({ type: "hello", snapshot: makeSnapshot(supportsExternalAccess), event_cursor: 0, event_replay_floor: 0 });
@@ -326,15 +328,36 @@ async function openPanel(browser, host) {
 const promptCommands = (host, from) => host.commands.slice(from).filter((command) => ["turn", "prompt", "submit", "send_text", "user_input"].includes(command.type) || (typeof command.text === "string" && command.text));
 
 async function main() {
-  {
-    const host = await startHost({ recovery: [{ session_id: "d", display_name: "API only", general: true, feishu: false }] });
+  // Script the Host's two projections. Rust tests exercise how these are derived.
+  const silent = [
+    { session_id: "api", display_name: "API only", general: true, feishu: false },
+    { session_id: "healthy", display_name: "Healthy", general: true, feishu: false },
+    { session_id: "saved", display_name: "Never connected", profile: "team-b", feishu: true, manualOnly: true },
+    { session_id: "removed", display_name: "Stopped", general: true, feishu: false },
+  ];
+  for (const scenario of [...silent.map(row => [row]), [...silent, { session_id: "lost", display_name: "Lost", profile: "team-a", feishu: true }]]) {
+    const mixed = scenario.length > 1;
+    const host = await startHost({ recovery: scenario });
     const browser = await startBrowser(host.url);
     try {
       const dialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
-      await waitFor(() => browser.evaluate(`!!${dialog}`), "API-only overview");
-      assert(await browser.evaluate(`!${dialog}.querySelector('input, button.primary') && ${dialog}.textContent.includes('API only')`), "no Feishu action on API-only list");
-      await browser.evaluate(`${dialog}.querySelector('button.secondary').click()`);
-      assert(host.state.recoveryStarts.length === 0, "no API changes");
+      for (const phase of ["initial", "reload", "reconnect"]) {
+        const count = host.state.claims;
+        if (phase === "reload") await browser.evaluate("location.reload()");
+        if (phase === "reconnect") host.state.disconnect();
+        await waitFor(() => host.state.claims > (phase === "initial" ? 0 : count), `${phase} fresh claim`);
+        assert(host.state.lastPurpose === "auto", `${phase} requests the Host's automatic list`);
+        await waitFor(() => browser.evaluate(`performance.getEntriesByType('resource').filter(e => e.name.includes('/api/external-access-recovery')).length >= ${phase === "reconnect" ? 2 : 1}`), `${phase} received claim`);
+        await browser.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
+        if (mixed) {
+          await waitFor(() => browser.evaluate(`!!${dialog}`), `${phase} lost binding`);
+          assert(await browser.evaluate(`${dialog}.querySelectorAll('.external-access-recovery-row').length === 1 && !!${dialog}.querySelector('[data-profile="team-a"] input:not(:checked)')`), "only the lost binding, opt-in");
+          await browser.evaluate(`${dialog}.querySelector('button.secondary').click()`);
+          await waitFor(() => browser.evaluate(`!${dialog}`), "closed before next connection");
+        } else assert(await browser.evaluate(`!${dialog}`), `${phase} silent ${scenario[0].session_id}`);
+        assert(!host.state.recoveryStarts.length, "no automatic start");
+      }
+      console.log("PASS initial/reload/WS reconnect", mixed ? "mixed" : scenario[0].session_id);
     } finally { await browser.close(); await host.close(); }
   }
   {
@@ -400,7 +423,7 @@ async function main() {
       assert(await browser.evaluate(`(() => {
         const boxes = [...${dialog}.querySelectorAll('input[type=checkbox]')];
         return boxes.filter(b => !b.disabled).length === 3 && boxes.every(b => !b.checked)
-          && ${dialog}.textContent.includes('Agent d');
+          && !${dialog}.textContent.includes('Agent d');
       })()`), "only saved Feishu bindings selectable, all opt-in");
       if (!skip) {
         await browser.evaluate(`(() => {
@@ -631,6 +654,7 @@ async function main() {
     const recoveryDialog = `document.querySelector('.external-access-recovery-dialog[open]')`;
     await browser.evaluate(`document.querySelector('dialog.external-access button.external-access-connect[aria-label$=" team-b"]').click()`);
     await waitFor(() => browser.evaluate(`!!${recoveryDialog} && !!${recoveryDialog}.querySelector('.external-access-recovery-row[data-profile="team-b"]')`), "connect opens the Host's offer list for the target profile");
+    assert(host.state.lastPurpose === "manual", "settings request the full manual list");
     // The explicit connect preselects the target row (request.profile); confirm without toggling it.
     assert(await browser.evaluate(`${recoveryDialog}.querySelector('.external-access-recovery-row[data-profile="team-b"] input').checked`), "connect preselects the target row");
     assert(host.state.recoveryStarts.length === connectsBeforeSave, `opening the offer list never posts a connect request: ${host.state.recoveryStarts.length}`);

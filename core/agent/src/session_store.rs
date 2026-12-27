@@ -126,9 +126,43 @@ pub struct ExternalAccessSettings {
     /// File permissions are separate from text access and default to denied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub general_attachments_enabled: bool,
+    /// Profiles whose Feishu connection the user had and lost: the Host sets
+    /// a profile here when its connection succeeds and keeps it across an
+    /// unexpected exit, so the client may ask to reconnect only for these.
+    /// A binding that never connected, one the user removed or re-identified,
+    /// and records written before this field existed are absent: they may be
+    /// connected by hand but are never asked for automatically. Host-only:
+    /// a client's settings update never writes this list; it is derived from
+    /// the saved bindings (see `retain_reconnect`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feishu_reconnect: Vec<String>,
 }
 
 impl ExternalAccessSettings {
+    /// The reconnect intent this Agent keeps when its bindings become
+    /// `next`: every profile that still exists with the same App ID. A
+    /// removed or re-identified binding loses the intent (the user chose
+    /// that); a binding kept as it was keeps it. Bounded by the binding
+    /// count and free of duplicates, like the binding list itself.
+    pub fn retain_reconnect(saved: &Self, next: &Self) -> Vec<String> {
+        saved
+            .feishu_reconnect
+            .iter()
+            .filter(|profile| {
+                saved
+                    .feishu_binding(profile)
+                    .zip(next.feishu_binding(profile))
+                    .is_some_and(|(old, new)| old == new)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `profile` is a saved binding the user had connected.
+    pub fn reconnect_requested(&self, profile: &str) -> bool {
+        self.feishu_reconnect.iter().any(|saved| saved == profile)
+    }
+
     fn is_default(&self) -> bool {
         self == &Self::default()
     }
