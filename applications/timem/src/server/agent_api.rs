@@ -471,6 +471,17 @@ pub(super) fn submit_scoped(
     text: String,
     permit: &Access,
 ) -> Result<Option<WebTurn>, String> {
+    submit_scoped_after_stage(state, session_id, command, text, permit, |_| {})
+}
+
+fn submit_scoped_after_stage(
+    state: &AppState,
+    session_id: &str,
+    command: &str,
+    text: String,
+    permit: &Access,
+    after_stage: impl FnOnce(&str),
+) -> Result<Option<WebTurn>, String> {
     let (current, context, worker) = {
         let sessions = state
             .sessions
@@ -536,29 +547,22 @@ pub(super) fn submit_scoped(
         if scoped.contains_key(&key) {
             return Err("entropy_unavailable".into());
         }
-        scoped.insert(
+        pre_bind_row(
+            &mut scoped,
             key.clone(),
-            ScopedRequest {
-                revoked: revoked.clone(),
-                permit: Access {
-                    incoming: None,
-                    ..permit.clone()
-                },
-                files: NativeFiles::default(),
-                session: session_id.to_owned(),
-                context,
-                worker,
-                turn: current.clone().unwrap_or_default(),
-                command: command.to_owned(),
-                replies: Vec::new(),
-                closed_at: None,
-            },
+            command.to_owned(),
+            session_id,
+            context,
+            worker,
+            &revoked,
+            permit,
         );
     }
     let result = (|| {
         let files = stage(
             state,
             session_id,
+            permit.key.is_some(),
             permit
                 .incoming
                 .as_deref()
@@ -566,19 +570,9 @@ pub(super) fn submit_scoped(
                 .unwrap_or_default(),
         )?;
         let attachments = files.0.clone();
-        {
-            let mut scoped = state
-                .agent_api
-                .scoped
-                .lock()
-                .map_err(|_| "external_requests_unavailable")?;
-            let request = scoped.get_mut(&key).ok_or("external_request_closed")?;
-            if request.closed_at.is_some() {
-                return Err("external_request_closed".into());
-            }
-            request.files = files;
-        }
-        if current.is_some() {
+        install_staged_files(state, session_id, &key, files)?;
+        after_stage(&key);
+        if let Some(expected_turn) = current.as_deref() {
             let worker = super::refresh_worker_residents(state, session_id)?;
             let mut turn = None;
             let spec = {
@@ -603,10 +597,14 @@ pub(super) fn submit_scoped(
                     &key,
                     &text,
                     super::external_files_context(&attachments, spec),
-                    super::turn_image_parts(&attachments)?,
+                    super::turn_image_parts_for(state, session_id, &attachments)?,
                     Some(command.into()),
                     revoked,
                     || {
+                        // The mailbox has accepted the supplement but cannot
+                        // expose it until this callback succeeds. A closed
+                        // mailbox never binds the row to the previous turn.
+                        bind_turn(state, session_id, expected_turn, &key)?;
                         turn = Some(super::append_turn_user_entry_with_attachments_scoped(
                             state,
                             session_id,
@@ -619,7 +617,7 @@ pub(super) fn submit_scoped(
                                 worker_roles: Vec::new(),
                                 mail_card: None,
                             },
-                            current.as_deref(),
+                            Some(expected_turn),
                         )?);
                         Ok(())
                     },
@@ -645,6 +643,24 @@ pub(super) fn submit_scoped(
         }
     }
     result.map(Some)
+}
+
+fn install_staged_files(
+    state: &AppState,
+    session: &str,
+    key: &str,
+    files: NativeFiles,
+) -> Result<(), String> {
+    state
+        .agent_api
+        .scoped
+        .lock()
+        .map_err(|_| "external_requests_unavailable")?
+        .get_mut(key)
+        .filter(|r| r.session == session && r.closed_at.is_none() && !r.revoked.is_revoked())
+        .ok_or("external_request_closed")?
+        .files = files;
+    Ok(())
 }
 
 pub(super) fn bind_turn(
@@ -841,22 +857,183 @@ pub(super) struct Incoming {
 /// The content rule of `stage` for one decoded attachment: what `stage`
 /// would refuse is refused before it is offered, with the text it came
 /// with still admitted (the Feishu link) rather than the whole request.
-pub(super) fn staging_accepts(media_type: &str, name: &str, data: &[u8]) -> bool {
-    if data.is_empty() {
+///
+/// Two rule sets, by who is asking. The General HTTP API (anyone holding
+/// the token) keeps the standing narrow rule: a decodable PNG or a TXT
+/// file. A managed Feishu binding, whose user approved the connection as a
+/// whole and whose link already checked the bytes against the message's
+/// budget, may bring what the Web UI accepts locally: an image (PNG, JPEG,
+/// GIF, WebP) whose magic number and header size hold up, or any file by
+/// its bytes. Which set applies is decided by the caller from the
+/// `Access` it holds (a binding key is issued only in-process), never from
+/// anything the request says about itself.
+pub(super) fn staging_accepts(managed: bool, media_type: &str, name: &str, data: &[u8]) -> bool {
+    if data.is_empty() || data.len() > super::MAX_UPLOAD_BYTES {
         return false;
     }
-    match media_type {
-        "image/png" => name.to_ascii_lowercase().ends_with(".png") && valid_png(data),
-        "text/plain" => {
-            name.to_ascii_lowercase().ends_with(".txt")
-                && !data.contains(&0)
-                && std::str::from_utf8(data).is_ok()
+    let lower = name.to_ascii_lowercase();
+    let image = match media_type {
+        "image/png" => Some(".png"),
+        "image/jpeg" => Some(".jpg"),
+        "image/gif" => Some(".gif"),
+        "image/webp" => Some(".webp"),
+        _ => None,
+    };
+    if let Some(extension) = image {
+        if !lower.ends_with(extension) {
+            return false;
         }
+        // PNG is the standing rule for everyone; the other image formats
+        // are a managed binding's, checked by the link's own header rule.
+        return match media_type {
+            "image/png" => valid_png(data),
+            _ => managed && visual_accepts(name, data),
+        };
+    }
+    if !managed {
+        return media_type == "text/plain"
+            && lower.ends_with(".txt")
+            && !data.contains(&0)
+            && std::str::from_utf8(data).is_ok();
+    }
+    // A managed binding may bring any file by its bytes; a name that
+    // claims an image format the bytes are not (so the link kept it as a
+    // plain file, or the name was trimmed into one) is not staged as a file
+    // the visual channel would pick up by its extension.
+    super::image_media_type(name).is_none()
+}
+
+/// The pixel size of a PNG, JPEG, GIF or WebP from its header, without
+/// decoding the pixels; the visual channel is offered only within the
+/// Host's standing image limits (4096 px a side, 4 M pixels).
+fn visual_size(data: &[u8]) -> Option<(u32, u32)> {
+    match data {
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, ..] => {
+            // IHDR: length (4) + "IHDR" (4) + width (4) + height (4).
+            if data.get(12..16) != Some(b"IHDR") {
+                return None;
+            }
+            let width = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
+            let height = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
+            Some((width, height))
+        }
+        [0xFF, 0xD8, 0xFF, ..] => jpeg_size(data),
+        [b'G', b'I', b'F', b'8', ..] => {
+            let width = u16::from_le_bytes(data.get(6..8)?.try_into().ok()?) as u32;
+            let height = u16::from_le_bytes(data.get(8..10)?.try_into().ok()?) as u32;
+            Some((width, height))
+        }
+        [b'R', b'I', b'F', b'F', ..] if data.get(8..12) == Some(b"WEBP") => webp_size(data),
+        _ => None,
+    }
+}
+
+/// JPEG: walk the marker segments to SOF0..SOF15 (but not DHT/JPG/DAC) and
+/// read the frame's height and width.
+fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
+    let mut at = 2usize;
+    while at + 4 <= data.len() {
+        if data[at] != 0xFF {
+            return None;
+        }
+        let marker = data[at + 1];
+        if marker == 0xFF {
+            at += 1;
+            continue;
+        }
+        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) {
+            at += 2;
+            continue;
+        }
+        // The frame header comes before the scan; past SOS (0xDA) only
+        // entropy-coded data follows, and a frame found there would not be one.
+        if marker == 0xDA {
+            return None;
+        }
+        let length = u16::from_be_bytes(data.get(at + 2..at + 4)?.try_into().ok()?) as usize;
+        if length < 2 {
+            return None;
+        }
+        let end = at + 2 + length;
+        if (0xC0..=0xCF).contains(&marker) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+            // The whole declared segment must be in the bytes, and a frame
+            // segment is at least 8 bytes (length, precision, height, width).
+            if end > data.len() || length < 8 {
+                return None;
+            }
+            let height = u16::from_be_bytes(data.get(at + 5..at + 7)?.try_into().ok()?) as u32;
+            let width = u16::from_be_bytes(data.get(at + 7..at + 9)?.try_into().ok()?) as u32;
+            return Some((width, height));
+        }
+        if end > data.len() {
+            return None;
+        }
+        at = end;
+    }
+    None
+}
+
+/// WebP: the VP8 (simple), VP8L (lossless) or VP8X (extended) header.
+/// The first chunk must be whole: its declared size (bytes 16..20) must fit
+/// in the bytes, so a file cut short of its header is not an image.
+fn webp_size(data: &[u8]) -> Option<(u32, u32)> {
+    let chunk = data.get(12..16)?;
+    let chunk_len = u32::from_le_bytes(data.get(16..20)?.try_into().ok()?) as usize;
+    if 20 + chunk_len > data.len() {
+        return None;
+    }
+    match chunk {
+        b"VP8 " => {
+            let at = 20 + 6;
+            let width = u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?) as u32 & 0x3FFF;
+            let height =
+                u16::from_le_bytes(data.get(at + 2..at + 4)?.try_into().ok()?) as u32 & 0x3FFF;
+            Some((width, height))
+        }
+        b"VP8L" => {
+            let bits = u32::from_le_bytes(data.get(21..25)?.try_into().ok()?);
+            Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+        }
+        b"VP8X" => {
+            // The canvas size is 24 bits each at bytes 24..30 of the file;
+            // a file cut short of it is not an image the channel can take.
+            let canvas = data.get(24..30)?;
+            let width = 1 + u32::from_le_bytes([canvas[0], canvas[1], canvas[2], 0]);
+            let height = 1 + u32::from_le_bytes([canvas[3], canvas[4], canvas[5], 0]);
+            Some((width, height))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the bytes may enter the visual channel as this image type: a
+/// decodable PNG within the Host's limits (the standing rule), or a JPEG,
+/// GIF or WebP whose header size is within the same limits and whose magic
+/// number agrees with the display name's extension. This is the one image
+/// rule the Host applies to bytes it did not take itself from the Web UI.
+pub(super) fn visual_accepts(name: &str, data: &[u8]) -> bool {
+    let Some((width, height)) = visual_size(data) else {
+        return false;
+    };
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || u64::from(width) * u64::from(height) > 4_000_000
+    {
+        return false;
+    }
+    let extension = name.rsplit('.').next().unwrap_or("");
+    match extension {
+        "png" => data.starts_with(&[0x89, b'P', b'N', b'G']) && valid_png(data),
+        "jpg" | "jpeg" => data.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "gif" => data.starts_with(b"GIF8"),
+        "webp" => data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"),
         _ => false,
     }
 }
 
-fn valid_png(bytes: &[u8]) -> bool {
+pub(super) fn valid_png(bytes: &[u8]) -> bool {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
@@ -882,6 +1059,42 @@ fn valid_png(bytes: &[u8]) -> bool {
     false
 }
 
+/// The row of a request before its files are staged: bound to no turn, so
+/// the finishing of the turn that was active when the request arrived
+/// (`close_turn(Some(turn))`) neither closes it nor, once its files are in,
+/// takes them. The turn it lands in is bound by `bind_turn` after the
+/// worker takes it.
+#[allow(clippy::too_many_arguments)]
+fn pre_bind_row(
+    scoped: &mut HashMap<String, ScopedRequest>,
+    key: String,
+    command: String,
+    session_id: &str,
+    context: String,
+    worker: String,
+    revoked: &agent_core::ExternalRequestRevocation,
+    permit: &Access,
+) {
+    scoped.insert(
+        key,
+        ScopedRequest {
+            revoked: revoked.clone(),
+            permit: Access {
+                incoming: None,
+                ..permit.clone()
+            },
+            files: NativeFiles::default(),
+            session: session_id.to_owned(),
+            context,
+            worker,
+            turn: String::new(),
+            command,
+            replies: Vec::new(),
+            closed_at: None,
+        },
+    );
+}
+
 #[derive(Default)]
 struct NativeFiles(Vec<super::WebAttachment>);
 impl Drop for NativeFiles {
@@ -891,10 +1104,21 @@ impl Drop for NativeFiles {
         }
     }
 }
-fn stage(state: &AppState, id: &str, inputs: &[Incoming]) -> Result<NativeFiles, String> {
+fn stage(
+    state: &AppState,
+    id: &str,
+    managed: bool,
+    inputs: &[Incoming],
+) -> Result<NativeFiles, String> {
     use base64::Engine as _;
     let mut files = NativeFiles::default();
-    let mut remaining = 2 * 1024 * 1024usize;
+    // The General API's standing per-request total; a managed binding's
+    // total was already counted by its link while downloading.
+    let mut remaining = if managed {
+        super::MAX_UPLOAD_BYTES
+    } else {
+        2 * 1024 * 1024usize
+    };
     for item in inputs {
         let bad = "attachment_invalid";
         let name = super::sanitize_upload_name(&item.name).map_err(|_| bad)?;
@@ -908,7 +1132,7 @@ fn stage(state: &AppState, id: &str, inputs: &[Incoming]) -> Result<NativeFiles,
             .decode(&item.data_base64)
             .map_err(|_| bad)?;
         remaining = remaining.checked_sub(data.len()).ok_or(bad)?;
-        if !staging_accepts(&item.media_type, &name, &data) {
+        if !staging_accepts(managed, &item.media_type, &name, &data) {
             return Err(bad.into());
         }
         files

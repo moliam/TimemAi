@@ -145,9 +145,10 @@ case "$1" in
   api) echo "{\"ok\":true,\"identity\":\"bot\",\"data\":{\"open_id\":\"ou_bota\",\"app_name\":\"Bot A\"}}" ;;
   im)
     # The connection's short-lived calls. +messages-reply appends its
-    # arguments and the stdin text to replies.log; mget prints mget.json;
-    # the download writes payload.bin to --output (or 2 MiB + 1 bytes when
-    # `oversize` exists).
+    # arguments and the stdin text to replies.log; mget prints mget.json
+    # (the real shape: data.messages[] with the rendered `content`); the
+    # download writes payload.bin to --output (or 2 MiB + 1 bytes when
+    # `oversize` exists) and answers with data.saved_path like the CLI.
     case "$2" in
       +messages-reply)
         printf -- '--- reply\n' >> "$FAKE_DIR/replies.log"
@@ -183,17 +184,35 @@ case "$1" in
         if [ -f "$FAKE_DIR/reaction_fail" ]; then echo "reaction refused: no permission" >&2; exit 1; fi
         echo '{"ok":true}' ;;
       +messages-resources-download)
-        out=""; prev=""
-        for arg in "$@"; do [ "$prev" = "--output" ] && out="$arg"; prev="$arg"; done
+        # Like the real CLI: the resource is saved under --output (the
+        # Host names one directory per resource and a file inside it), and
+        # the reply names the saved file in data.saved_path. download_fail
+        # (or download_fail/<file-key>) fails like a CLI that lost the token
+        # (non-zero exit, no envelope); saved_path_escape names a file
+        # outside --output's directory; payloads/<file-key> is that one
+        # resource's bytes.
+        out=""; prev=""; fkey=""
+        for arg in "$@"; do
+          [ "$prev" = "--output" ] && out="$arg"
+          [ "$prev" = "--file-key" ] && fkey="$arg"
+          prev="$arg"
+        done
+        # One payload for all resources ($FAKE_DIR/payload.bin), or one per
+        # resource ($FAKE_DIR/payloads/<file-key>); download_fail/<file-key>
+        # fails just that resource.
+        if [ -f "$FAKE_DIR/download_fail" ] || [ -f "$FAKE_DIR/download_fail/$fkey" ]; then echo "download refused: token expired" >&2; exit 1; fi
+        payload="$FAKE_DIR/payload.bin"
+        [ -f "$FAKE_DIR/payloads/$fkey" ] && payload="$FAKE_DIR/payloads/$fkey"
         # Like the CLI under RLIMIT_FSIZE, a write past the limit fails the
         # child; a missing payload fails too (never a silent empty file).
         if [ -f "$FAKE_DIR/oversize" ]; then
           head -c 2097153 /dev/zero > "$out" 2>/dev/null
           [ "$(stat -c %s "$out" 2>/dev/null || echo 0)" -le 2097152 ] || { rm -f "$out"; echo "write failed: file too large" >&2; exit 1; }
         else
-          cp "$FAKE_DIR/payload.bin" "$out" || exit 1
+          cp "$payload" "$out" || exit 1
         fi
-        echo '{"ok":true}' ;;
+        if [ -f "$FAKE_DIR/saved_path_escape" ]; then saved="$FAKE_DIR/payload.bin"; else saved="$out"; fi
+        echo "{\"ok\":true,\"data\":{\"saved_path\":\"$saved\",\"size_bytes\":$(stat -c %s "$out" 2>/dev/null || echo 0)}}" ;;
       *) exit 1 ;;
     esac ;;
   *) exit 1 ;;
@@ -204,7 +223,11 @@ esac
 impl FakeCli {
     pub(in crate::server) fn install() -> Self {
         let env = cli_env_lock();
+        // One directory per process: a test that ended without dropping its
+        // fixture (a panic) leaves its logs behind, and the next test must
+        // not read them as its own.
         let root = std::env::temp_dir().join(format!("timem-fake-lark-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("script"), FAKE_SCRIPT).unwrap();
         let path = root.join("lark-cli");

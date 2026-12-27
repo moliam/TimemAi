@@ -20,7 +20,8 @@ use ring::digest::{digest, SHA256};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    io::{self, Read},
+    io,
+    path::Path,
     path::PathBuf,
     process::Stdio,
     sync::{
@@ -89,9 +90,21 @@ const REACTION_EMOJIS: [&str; 15] = [
     "Music",
 ];
 const REACTION_TOTAL_WEIGHT: u32 = 4 + 4 + 13;
-const MAX_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
+/// The attachment budget of one managed message, aligned with what the
+/// Web UI accepts for one local message: at most four attachments, a
+/// visual one at most 8 MiB, any one at most 20 MiB, and 20 MiB of raw
+/// bytes for the whole message, counted while the downloads run.
+const MAX_ATTACHMENTS: usize = 4;
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+const MAX_MESSAGE_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+/// The visual channel's standing per-turn budget (`turn_image_parts`): an
+/// image past it is kept as a file, never dropped.
+const MAX_VISUAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VISUAL_IMAGES: usize = 8;
 const DOWNLOAD_DIR_PREFIX: &str = "timem-feishu-";
 const UNSUPPORTED_ATTACHMENT: &str = "暂不支持该附件类型，请用文字。";
+const STICKER_ATTACHMENT: &str = "表情贴纸无法作为附件读取，请用文字或图片。";
 const BUSY_REPLY: &str = "⏳ 正在处理太多请求，请稍后再试。";
 const SESSION_BUSY_REPLY: &str = "⏳ 正在处理上一条，请稍后再试。";
 
@@ -729,7 +742,11 @@ impl Job {
         {
             return;
         }
-        let caption = if message_type == "text" {
+        // The words of the message, apart from its resources: a text message
+        // is all words; an attachment message's content is a placeholder or
+        // a resource descriptor, and only real words are a caption. A post
+        // (rich text) keeps the text of its segments in order as the words.
+        let caption: &str = if message_type == "text" {
             raw_caption
         } else {
             match raw_caption.to_ascii_lowercase().as_str() {
@@ -738,6 +755,9 @@ impl Job {
                 _ => raw_caption,
             }
         };
+        // A post (rich text) keeps the text of its segments in order as its
+        // words; its images and files are its resources.
+        let post_words = (message_type == "post").then(|| post_text(raw_caption));
         let now = Instant::now();
         seen.retain(|_, at| now.saturating_duration_since(*at) < SEEN_TTL);
         if seen.contains_key(message_id) || waiting.iter().any(|w| w.message_id == message_id) {
@@ -764,7 +784,8 @@ impl Job {
                 "message": {"id": message_id, "thread_id": thread, "root_id": root, "parent_id": event["reply_to"].as_str().filter(|p| id_ok(p, "om_"))},
             })
         );
-        if caption == "/status" {
+        let words = post_words.as_deref().unwrap_or(caption);
+        if words == "/status" {
             let busy = self.status_busy();
             let state = match busy {
                 Some(true) => "忙碌",
@@ -780,7 +801,7 @@ impl Job {
             );
             return;
         }
-        if caption == "/outputs" {
+        if words == "/outputs" {
             self.send(
                 message_id,
                 "outputs-disabled",
@@ -804,19 +825,30 @@ impl Job {
             self.send(message_id, "busy", BUSY_REPLY.to_owned(), false, in_thread);
             return;
         }
-        let text = if caption.is_empty() {
-            source.clone()
-        } else {
-            format!("{source}\n\n{caption}")
-        };
         let request_id = format!("feishu_{}", &message_id[3..]);
         let command = agent_api::managed_command_id(&self.scope, &request_id);
-        let (incoming, notice) = match message_type {
-            "text" => (Vec::new(), None),
-            "image" | "file" => self.attachments(message_id, message_type, caption).await,
+        let (incoming, notice, looked_up_words) = match message_type {
+            "text" => (Vec::new(), None, None),
+            "image" | "file" | "audio" | "video" | "media" | "post" => {
+                self.attachments(message_id, message_type, raw_caption)
+                    .await
+            }
             // Any other media (audio, video, sticker, …) is answered with the
             // notice on its message and admitted as nothing: a source line
             // with no words would only spend a model call on an empty ask.
+            // A sticker has no downloadable resource and is not a file the
+            // Agent could read; anything else the event stream may name is
+            // not a resource this link knows how to take.
+            "sticker" => {
+                self.send(
+                    message_id,
+                    "attachment",
+                    STICKER_ATTACHMENT.to_owned(),
+                    false,
+                    in_thread,
+                );
+                return;
+            }
             _ => {
                 self.send(
                     message_id,
@@ -828,17 +860,25 @@ impl Job {
                 return;
             }
         };
-        // An attachment that could not be taken, with no words of its own,
-        // is the same case as an unsupported media type: the notice on its
-        // message is the whole answer, and a source line with no ask is never
-        // given to the model. A caption that survived is still the user's
-        // request and is admitted on its own; a taken attachment (with or
-        // without a caption) is admitted as before.
-        if let Some(notice) = notice.filter(|_| incoming.is_empty() && caption.is_empty()) {
+        let words = if words.trim().is_empty() {
+            looked_up_words.as_deref().unwrap_or(words)
+        } else {
+            words
+        };
+        let text = if words.trim().is_empty() {
+            source.clone()
+        } else {
+            format!("{source}\n\n{}", words.trim())
+        };
+        // Nothing could be taken and the message says nothing: the notice is
+        // the whole answer. Resources that were taken, or words of the
+        // message, are still the user's request and are admitted; the
+        // notice for what failed goes on the message alongside.
+        if incoming.is_empty() && words.trim().is_empty() {
             self.send(
                 message_id,
                 "attachment",
-                notice.to_owned(),
+                notice.unwrap_or_else(|| UNSUPPORTED_ATTACHMENT.to_owned()),
                 false,
                 in_thread,
             );
@@ -883,13 +923,7 @@ impl Job {
             }
         }
         if let Some(notice) = notice {
-            self.send(
-                message_id,
-                "attachment",
-                notice.to_owned(),
-                false,
-                in_thread,
-            );
+            self.send(message_id, "attachment", notice, false, in_thread);
         }
     }
 
@@ -929,137 +963,338 @@ impl Job {
         )
     }
 
-    /// The attachments of one image or file message, and the notice to send
-    /// when they could not be taken. Two short-lived children per message:
-    /// the key lookup, then the download into a private directory under a
-    /// 2 MiB file-size limit. The Host's own staging rules decide what is
-    /// admitted; the CLI bounds only what reaches the disk.
+    /// The attachments of one image, file, audio, video, media or post
+    /// message, and the notice to send for what could not be taken as asked.
+    /// The event's own content names the resources first; the `mget`
+    /// rendering of this very message is the fallback when it only carries a
+    /// placeholder. Each resource is one download into a directory of its
+    /// own, bounded while it runs by what is left of the message budget; the
+    /// saved file is accepted only as a plain file directly inside that
+    /// directory. A resource that fails leaves the others untouched, and
+    /// every failure or downgrade is named in the notice, to the resource.
     async fn attachments(
         &self,
         message_id: &str,
         message_type: &str,
-        caption: &str,
-    ) -> (Vec<Incoming>, Option<&'static str>) {
-        let mget = match lark(
-            &self.state,
-            &self.key.profile,
-            &[
-                "im",
-                "+messages-mget",
-                "--as",
-                "bot",
-                "--message-ids",
-                message_id,
-            ],
-            None,
-            MGET_TIMEOUT,
-        )
-        .await
-        {
-            Ok(value) => value,
-            Err(code) => {
-                self.state.runtime_log.record(
-                    "feishu_attachment_failed",
-                    json!({"stage": "lookup", "reason": code}),
-                );
-                return (Vec::new(), Some(UNSUPPORTED_ATTACHMENT));
-            }
-        };
-        let item = mget["data"]["items"][0]
-            .as_object()
-            .or_else(|| mget["data"].as_object());
-        let Some(item) = item else {
-            return (Vec::new(), Some(UNSUPPORTED_ATTACHMENT));
-        };
-        let item = Value::Object(item.clone());
-        let (file_key, media_type, name) = match message_type {
-            "image" => match item["image_key"].as_str() {
-                Some(key) => (
-                    key.to_owned(),
-                    "image/png".to_owned(),
-                    "image.png".to_owned(),
-                ),
-                None => return (Vec::new(), Some(UNSUPPORTED_ATTACHMENT)),
-            },
-            _ => {
-                let Some(key) = item["file_key"].as_str() else {
-                    return (Vec::new(), Some(UNSUPPORTED_ATTACHMENT));
-                };
-                // Only TXT is staged in this version; a file by any other
-                // name is refused before anything is downloaded.
-                let name = item["file_name"].as_str().unwrap_or_default();
-                if !name.to_ascii_lowercase().ends_with(".txt") {
-                    return (Vec::new(), Some(UNSUPPORTED_ATTACHMENT));
+        raw_content: &str,
+    ) -> (Vec<Incoming>, Option<String>, Option<String>) {
+        let mut looked_up_words = None;
+        let mut resources_full = event_resources(message_type, raw_content);
+        if resources_full.is_empty() {
+            let mget = match lark(
+                &self.state,
+                &self.key.profile,
+                &[
+                    "im",
+                    "+messages-mget",
+                    "--as",
+                    "bot",
+                    "--message-ids",
+                    message_id,
+                ],
+                None,
+                MGET_TIMEOUT,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(code) => {
+                    self.state.runtime_log.record(
+                        "feishu_attachment_failed",
+                        json!({"stage": "lookup", "reason": code}),
+                    );
+                    return (Vec::new(), Some(attachment_notice("lookup_failed")), None);
                 }
-                (key.to_owned(), "text/plain".to_owned(), name.to_owned())
-            }
-        };
-        let dir = match DownloadDir::new() {
-            Ok(dir) => dir,
-            Err(_) => return (Vec::new(), Some(UNSUPPORTED_ATTACHMENT)),
-        };
-        let out = dir.path.join("item");
-        let download = run_cli(
-            &self.key.profile,
-            &[
-                "im",
-                "+messages-resources-download",
-                "--as",
-                "bot",
-                "--message-id",
-                message_id,
-                "--file-key",
-                &file_key,
-                "--type",
-                if message_type == "image" {
-                    "image"
-                } else {
-                    "file"
-                },
-                "--output",
-                &out.display().to_string(),
-            ],
-            None,
-            CLI_OUTPUT_LIMIT,
-            DOWNLOAD_TIMEOUT,
-            Some(MAX_ATTACHMENT_BYTES as u64),
-        )
-        .await;
-        // The Host's own staging rule is applied before the bytes become a
-        // permit: a file that `stage` would reject is refused here, so the
-        // words of the message are still admitted and the user is told,
-        // instead of `stage` refusing the whole request with its text.
-        let taken = match download {
-            Ok(finished) if finished.status.success() => match take_file(&out) {
-                Ok(bytes) if agent_api::staging_accepts(&media_type, &name, &bytes) => Some(bytes),
-                Ok(_) => None,
-                Err(_) => None,
-            },
-            _ => None,
-        };
-        drop(dir);
-        match taken {
-            Some(data) => {
-                use base64::Engine as _;
-                let data_base64 = base64::engine::general_purpose::STANDARD.encode(&data);
-                (
-                    vec![Incoming {
-                        name,
-                        media_type,
-                        data_base64,
-                    }],
-                    None,
-                )
-            }
-            None => {
+            };
+            let Some(message) = mget_message(&mget, message_id) else {
                 self.state.runtime_log.record(
                     "feishu_attachment_failed",
-                    json!({"stage": "download", "type": message_type, "caption_chars": caption.chars().count()}),
+                    json!({"stage": "lookup", "reason": "message_not_returned"}),
                 );
-                (Vec::new(), Some(UNSUPPORTED_ATTACHMENT))
+                return (Vec::new(), Some(attachment_notice("lookup_failed")), None);
+            };
+            let rendered = message["content"].as_str().unwrap_or_default();
+            if message_type == "post" {
+                let mut words = String::new();
+                let mut end = 0;
+                resources_full = scan_rendered_resources(rendered, |start, next| {
+                    words.push_str(&rendered[end..start]);
+                    end = next;
+                });
+                words.push_str(&rendered[end..]);
+                looked_up_words = Some(words.trim().to_owned());
+            } else {
+                resources_full = rendered_resources(rendered);
+            }
+            if resources_full.is_empty() {
+                self.state.runtime_log.record(
+                    "feishu_attachment_failed",
+                    json!({"stage": "lookup", "reason": "no_resource"}),
+                );
+                return (
+                    Vec::new(),
+                    Some(attachment_notice("no_resource")),
+                    looked_up_words,
+                );
             }
         }
+        let mut failures: Vec<(&str, &Resource)> = Vec::new();
+        // More resources than one message may carry are named in the notice
+        // rather than dropped silently; the first `MAX_ATTACHMENTS` are taken.
+        let resources = &resources_full[..resources_full.len().min(MAX_ATTACHMENTS)];
+        failures.extend(
+            resources_full[MAX_ATTACHMENTS.min(resources_full.len())..]
+                .iter()
+                .map(|r| ("too_many_attachments", r)),
+        );
+        let mut taken = Vec::new();
+        let mut downgraded = Vec::new();
+        let mut visual_bytes = 0usize;
+        let mut visual_count = 0usize;
+        let mut budget = MAX_MESSAGE_ATTACHMENT_BYTES;
+        let mut seen_keys = std::collections::BTreeSet::new();
+        for resource in resources.iter() {
+            if !seen_keys.insert(resource.key.as_str()) {
+                continue;
+            }
+            let cap = MAX_ATTACHMENT_BYTES.min(budget);
+            if cap == 0 {
+                failures.push(("message_attachment_budget", resource));
+                continue;
+            }
+            let Ok(dir) = DownloadDir::new() else {
+                failures.push(("download_dir_failed", resource));
+                continue;
+            };
+            let out = dir.path.join("item");
+            let download = run_cli(
+                &self.key.profile,
+                &[
+                    "im",
+                    "+messages-resources-download",
+                    "--as",
+                    "bot",
+                    "--message-id",
+                    message_id,
+                    "--file-key",
+                    &resource.key,
+                    "--type",
+                    resource.kind,
+                    "--output",
+                    &out.display().to_string(),
+                ],
+                None,
+                CLI_OUTPUT_LIMIT,
+                DOWNLOAD_TIMEOUT,
+                Some(cap as u64),
+            )
+            .await;
+            let finished = match download {
+                Ok(finished) if finished.status.success() => finished,
+                Ok(_) => {
+                    failures.push(("download_failed", resource));
+                    continue;
+                }
+                Err(reason) => {
+                    failures.push((reason, resource));
+                    continue;
+                }
+            };
+            // The CLI may append the type's extension to the requested path
+            // and names the result in its reply; that path is followed only
+            // when it is a plain file directly inside this resource's own
+            // directory, and the read is bounded by the cap, never by the
+            // file's reported length.
+            let bytes = match saved_file(&finished.out, &dir.path).and_then(|path| match path {
+                Some(path) => read_bounded(&path, cap),
+                None => Ok(None),
+            }) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    failures.push(("download_no_file", resource));
+                    continue;
+                }
+                Err(reason) => {
+                    failures.push((reason, resource));
+                    continue;
+                }
+            };
+            budget = budget.saturating_sub(bytes.len());
+            let Some((name, media_type)) =
+                classify(resource.name.as_deref(), &resource.key, &bytes)
+            else {
+                failures.push(("not_the_named_image", resource));
+                continue;
+            };
+            let mut as_file = false;
+            if media_type.starts_with("image/") {
+                // The visual channel has its own per-turn budget (what the
+                // Web UI's `turn_image_parts` allows). An image past it, or
+                // one whose bytes do not hold up as that image format, is
+                // kept as a plain file instead of being dropped: its name
+                // loses the image extension so no image part is made of it,
+                // and the Agent can still open it from the upload directory.
+                let within_visual = bytes.len() <= MAX_IMAGE_BYTES
+                    && visual_bytes.saturating_add(bytes.len()) <= MAX_VISUAL_BYTES
+                    && visual_count < MAX_VISUAL_IMAGES
+                    && agent_api::visual_accepts(&name, &bytes);
+                if within_visual {
+                    visual_bytes += bytes.len();
+                    visual_count += 1;
+                } else {
+                    as_file = true;
+                }
+            }
+            let stem = Path::new(&name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("attachment");
+            let name = if as_file {
+                format!("{stem}.image")
+            } else {
+                name
+            };
+            // A name the Host could not stage would refuse the whole
+            // message at `stage`; it is refused here, per item, after the
+            // name is final (a downgrade may have lengthened it).
+            if name.contains(['/', '\\'])
+                || name.chars().any(char::is_control)
+                || name.chars().count() > 160
+            {
+                failures.push(("name_refused", resource));
+                continue;
+            }
+            taken.push(Incoming {
+                name,
+                media_type: if as_file {
+                    "application/octet-stream".to_owned()
+                } else {
+                    media_type
+                },
+                data_base64: {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                },
+            });
+            if as_file {
+                downgraded.push(resource.label().to_owned());
+            }
+        }
+        if !failures.is_empty() {
+            self.state.runtime_log.record(
+                "feishu_attachment_failed",
+                json!({"stage": "download", "failures": failures.len(), "taken": taken.len()}),
+            );
+        }
+        let mut notice = None;
+        if !failures.is_empty() {
+            notice = Some(attachment_failures_notice(&failures));
+        }
+        if !downgraded.is_empty() {
+            let line = format!(
+                "{} 超出单条消息的图片预算或未能通过图片校验，已作为文件保留，Agent 仍可读取。",
+                downgraded.join("、")
+            );
+            notice = Some(match notice {
+                Some(text) => format!("{text}\n{line}"),
+                None => line,
+            });
+        }
+        (taken, notice, looked_up_words)
     }
+}
+
+impl Resource {
+    /// What the user called it, or its kind when the event named nothing.
+    fn label(&self) -> String {
+        self.name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| match self.kind {
+                "image" => "图片".to_owned(),
+                _ => "文件".to_owned(),
+            })
+    }
+}
+
+/// The file the CLI saved for this resource: its reported `saved_path` when
+/// that is a plain file directly inside the resource's own directory, else
+/// the single plain file that directory holds. A link, a directory, a path
+/// through `..` or anything outside is refused; the CLI's word is never
+/// followed on its own.
+fn saved_file(
+    reply: &[u8],
+    dir: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, &'static str> {
+    let direct = |path: &std::path::Path| -> bool {
+        path.parent() == Some(dir)
+            && std::fs::symlink_metadata(path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+    };
+    if let Ok(value) = serde_json::from_slice::<Value>(reply) {
+        if let Some(reported) = value["data"]["saved_path"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+        {
+            if !direct(&reported) {
+                return Err("download_path_refused");
+            }
+            return Ok(Some(reported));
+        }
+    }
+    let entries: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|_| "download_no_file")?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| direct(p))
+        .collect();
+    Ok((entries.len() == 1).then(|| entries[0].clone()))
+}
+
+/// Read at most `cap` bytes of a plain file; one byte more is a refusal,
+/// whatever the file's reported length says.
+fn read_bounded(path: &std::path::Path, cap: usize) -> Result<Option<Vec<u8>>, &'static str> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|_| "download_no_file")?;
+    let mut bytes = Vec::with_capacity(cap.min(1 << 20));
+    let mut limited = (&mut file).take(cap as u64 + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|_| "download_no_file")?;
+    if bytes.len() > cap {
+        return Err("attachment_size");
+    }
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn attachment_notice(reason: &str) -> String {
+    format!("附件读取失败（{reason}），请重发或用文字说明。")
+}
+
+/// The notice for the resources that could not be taken, one line per
+/// failed resource with the reason in the user's words and nothing of the
+/// resource's key or the CLI's output.
+fn attachment_failures_notice(failures: &[(&str, &Resource)]) -> String {
+    let mut out = String::from("以下附件未能读取：");
+    for (reason, resource) in failures {
+        let why = match *reason {
+            "too_many_attachments" => "超过单条消息附件数量上限",
+            "message_attachment_budget" | "attachment_size" => "超过单条消息附件总大小限制",
+            "not_the_named_image" => "文件内容与图片后缀不符",
+            "name_refused" => "文件名无法作为附件名使用",
+            "download_path_refused" => "下载结果不在预期位置",
+            "download_no_file" | "download_dir_failed" => "下载未产生文件",
+            _ => "下载失败",
+        };
+        out.push_str(&format!("\n- {}：{why}", resource.label()));
+    }
+    out
 }
 
 /// What one bounded read returned. `Overlong` is its own variant, not an
@@ -1152,18 +1387,330 @@ impl Drop for DownloadDir {
 
 /// The size check after the limit: the file is read only within the bound,
 /// then removed before the bytes are returned.
-fn take_file(path: &std::path::Path) -> io::Result<Vec<u8>> {
-    let len = path.metadata()?.len();
-    if len == 0 || len > MAX_ATTACHMENT_BYTES as u64 {
-        let _ = std::fs::remove_file(path);
-        return Err(io::Error::other("attachment_size"));
+/// One resource of a message as the event stream names it: the kind the
+/// download command takes (`image` or `file`), the resource key, and the
+/// display name when the event carries one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Resource {
+    kind: &'static str,
+    key: String,
+    name: Option<String>,
+}
+
+/// The resources of a message, from the event's own content first (the raw
+/// Feishu event names `image_key` / `file_key` directly; a post names each
+/// embedded part in order), and from the `mget` rendering when the event
+/// content is only a placeholder. A key is taken only as a key (letters,
+/// digits, `_` and `-`), from the event as from the rendering. A rendering
+/// is parsed for every
+/// `![…](img_…)` and `<file key="…" name="…"/>` in place, so a rich text
+/// keeps the order of its mixed parts; a folder is not a resource.
+fn event_resources(message_type: &str, content: &str) -> Vec<Resource> {
+    if let Ok(Value::String(raw)) = serde_json::from_str::<Value>(content) {
+        return event_resources(message_type, &raw);
     }
-    let mut file = std::fs::File::open(path)?;
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.read_to_end(&mut bytes)?;
-    drop(file);
-    let _ = std::fs::remove_file(path);
-    Ok(bytes)
+    if let Ok(value) = serde_json::from_str::<Value>(content) {
+        let mut found = Vec::new();
+        match message_type {
+            "image" => {
+                if let Some(key) = value["image_key"].as_str().filter(|k| resource_key_ok(k)) {
+                    found.push(Resource {
+                        kind: "image",
+                        key: key.to_owned(),
+                        name: None,
+                    });
+                }
+            }
+            "file" | "audio" | "video" | "media" => {
+                if let Some(key) = value["file_key"].as_str().filter(|k| resource_key_ok(k)) {
+                    found.push(Resource {
+                        kind: "file",
+                        key: key.to_owned(),
+                        name: value["file_name"].as_str().map(str::to_owned),
+                    });
+                }
+            }
+            "post" => {
+                // A post is a titled rich text whose body is a list of
+                // paragraphs, each a list of segments; an image segment
+                // names an `image_key`, a file segment (or a media one) a
+                // `file_key` with its `file_name`.
+                for line in value["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_array)
+                    .flatten()
+                {
+                    let tag = line["tag"].as_str().unwrap_or_default();
+                    match tag {
+                        "img" => {
+                            if let Some(key) =
+                                line["image_key"].as_str().filter(|k| resource_key_ok(k))
+                            {
+                                found.push(Resource {
+                                    kind: "image",
+                                    key: key.to_owned(),
+                                    name: None,
+                                });
+                            }
+                        }
+                        "file" | "media" => {
+                            if let Some(key) =
+                                line["file_key"].as_str().filter(|k| resource_key_ok(k))
+                            {
+                                found.push(Resource {
+                                    kind: "file",
+                                    key: key.to_owned(),
+                                    name: line["file_name"].as_str().map(str::to_owned),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if message_type == "post" {
+            for file in value["files"].as_array().into_iter().flatten() {
+                if let Some(key) = file["file_key"].as_str().filter(|k| resource_key_ok(k)) {
+                    if !found.iter().any(|r| r.key == key) {
+                        found.push(Resource {
+                            kind: "file",
+                            key: key.to_owned(),
+                            name: file["file_name"].as_str().map(str::to_owned),
+                        });
+                    }
+                }
+            }
+        }
+        return found;
+    }
+    rendered_resources(content)
+}
+
+/// The resources of an `mget` rendering: every `![alt](img_…)` image and
+/// every `<file key="…" name="…"/>` in place, in the order they appear. The
+/// rendering is the CLI's own text form, so the two shapes are scanned for
+/// literally; nothing else in it names a resource.
+fn rendered_resources(rendered: &str) -> Vec<Resource> {
+    scan_rendered_resources(rendered, |_, _| {})
+}
+
+fn scan_rendered_resources(
+    rendered: &str,
+    mut resource_span: impl FnMut(usize, usize),
+) -> Vec<Resource> {
+    let mut found = Vec::new();
+    let mut rest = rendered;
+    let mut consumed = 0usize;
+    loop {
+        let image_at = rest.find("![");
+        let file_at = rest.find("<file ");
+        let (at, is_image) = match (image_at, file_at) {
+            (None, None) => break,
+            (Some(a), None) => (a, true),
+            (None, Some(b)) => (b, false),
+            (Some(a), Some(b)) if a < b => (a, true),
+            (Some(_), Some(b)) => (b, false),
+        };
+        let (resource, width) = if is_image {
+            let Some(close) = rest[at..].find(")") else {
+                break;
+            };
+            let inner = &rest[at + 2..at + close];
+            let Some((_, url)) = inner.rsplit_once("](") else {
+                consumed += at + close + 1;
+                rest = &rest[at + close + 1..];
+                continue;
+            };
+            let url = url.trim();
+            (
+                url.strip_prefix("img_")
+                    .filter(|k| resource_key_ok(k))
+                    .map(|k| Resource {
+                        kind: "image",
+                        key: format!("img_{k}"),
+                        name: None,
+                    }),
+                close + 1,
+            )
+        } else {
+            let Some(close) = rest[at..].find("/>") else {
+                break;
+            };
+            let tag = &rest[at..at + close];
+            let key = tag
+                .find("key=\"")
+                .and_then(|i| tag[i + 5..].find('"').map(|j| &tag[i + 5..i + 5 + j]))
+                .filter(|k| k.strip_prefix("file_").is_some_and(resource_key_ok))
+                .map(str::to_owned);
+            let name = tag
+                .find("name=\"")
+                .and_then(|i| tag[i + 6..].find('"').map(|j| &tag[i + 6..i + 6 + j]))
+                .map(str::to_owned);
+            (
+                key.map(|key| Resource {
+                    kind: "file",
+                    key,
+                    name,
+                }),
+                close + 2,
+            )
+        };
+        let width = if width == 0 { 1 } else { width };
+        if let Some(resource) = resource {
+            resource_span(consumed + at, consumed + at + width);
+            found.push(resource);
+        }
+        consumed += at + width;
+        rest = &rendered[consumed.min(rendered.len())..];
+    }
+    // Same key twice in one rendering is one resource; the first position wins.
+    let mut seen = std::collections::BTreeSet::new();
+    found.retain(|r| seen.insert(r.key.clone()));
+    found
+}
+
+/// The words of a post (rich text) event: the text of its segments in
+/// order, as the user wrote them. Images and files of the post are its
+/// resources, not its words, and are not replaced by placeholders here: a
+/// post with no words is a message of attachments only.
+fn post_text(raw_content: &str) -> String {
+    // A post's content is its JSON; a placeholder in its place (the event
+    // names only the type, the rendering has the parts) has no words.
+    let Ok(value) = serde_json::from_str::<Value>(raw_content) else {
+        return match raw_content.trim().to_ascii_lowercase().as_str() {
+            "" | "[post]" | "[rich text]" | "[富文本]" | "[图片]" | "[文件]" | "[image]"
+            | "[file]" => String::new(),
+            _ => raw_content.trim().to_owned(),
+        };
+    };
+    if let Value::String(raw) = value {
+        return post_text(&raw);
+    }
+    let mut lines = Vec::new();
+    for paragraph in value["content"].as_array().into_iter().flatten() {
+        let mut line = String::new();
+        for segment in paragraph.as_array().into_iter().flatten() {
+            match segment["tag"].as_str().unwrap_or_default() {
+                "text" => line.push_str(segment["text"].as_str().unwrap_or_default()),
+                "a" => {
+                    line.push_str(segment["text"].as_str().unwrap_or_default());
+                    if let Some(href) = segment["href"].as_str() {
+                        line.push_str(&format!(" ({href})"));
+                    }
+                }
+                "at" => line.push_str(segment["user_name"].as_str().unwrap_or_default()),
+                _ => {}
+            }
+        }
+        if !line.trim().is_empty() {
+            lines.push(line);
+        }
+    }
+    if let Some(title) = value["title"].as_str().filter(|t| !t.trim().is_empty()) {
+        lines.insert(0, title.to_owned());
+    }
+    lines.join("\n")
+}
+
+/// A resource key as the CLI names it: a letter or digit first, then
+/// letters, digits, `_` and `-`, at most 128 bytes; so a crafted event or
+/// rendering cannot slip a path, a space or an option into the download
+/// command.
+fn resource_key_ok(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && key
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+}
+
+/// The message of an `mget` reply that carries this very `message_id`, from
+/// `data.messages[]`; never the first item, never one of `thread_replies`.
+fn mget_message<'a>(mget: &'a Value, message_id: &str) -> Option<&'a Value> {
+    mget["data"]["messages"]
+        .as_array()?
+        .iter()
+        .find(|message| message["message_id"].as_str() == Some(message_id))
+}
+
+/// The media type of downloaded bytes, by magic number first and by the
+/// display name's extension otherwise; `None` for an image name whose bytes
+/// are not that image format (a renamed file must not reach the visual
+/// channel). The returned name carries the extension of the real type.
+fn classify(name_hint: Option<&str>, key: &str, data: &[u8]) -> Option<(String, String)> {
+    let sniffed = match data {
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some(("image/png", "png")),
+        [0xFF, 0xD8, 0xFF, ..] => Some(("image/jpeg", "jpg")),
+        [b'G', b'I', b'F', b'8', ..] => Some(("image/gif", "gif")),
+        [b'R', b'I', b'F', b'F', ..] if data.get(8..12) == Some(b"WEBP") => {
+            Some(("image/webp", "webp"))
+        }
+        _ => None,
+    };
+    let stem = name_hint
+        .map(Path::new)
+        .and_then(Path::file_stem)
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            // The key is already a plain identifier (letters, digits, `_`
+            // and `-`); it is the name, or its tail when it is so long
+            // that the stem would crowd the extension.
+            key.chars()
+                .rev()
+                .take(48)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        });
+    if let Some((media_type, extension)) = sniffed {
+        return Some((format!("{stem}.{extension}"), media_type.to_owned()));
+    }
+    // Not an image by magic number: a name that claims to be one is refused
+    // before it could be presented as an image part.
+    let name = name_hint.unwrap_or("");
+    let lower = name.to_ascii_lowercase();
+    if [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+    {
+        return None;
+    }
+    let media_type = match Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "log" | "csv" | "tsv") => "text/plain",
+        Some("json") => "application/json",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    };
+    Some((
+        if name.is_empty() {
+            format!("{stem}.bin")
+        } else {
+            name.to_owned()
+        },
+        media_type.to_owned(),
+    ))
 }
 
 struct Finished {

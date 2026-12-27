@@ -206,6 +206,17 @@ async fn commands_answer_locally_and_foreign_senders_are_ignored() {
 /// A valid 1×1 PNG: the same fixture the HTTP attachment tests stage.
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\xf8\xcf\x00\x00\x02\x02\x01\x00{\t\x81x\x00\x00\x00\x00IEND\xaeB`\x82";
 
+/// How many of the fake CLI's calls carry `part` anywhere in their
+/// arguments (the shared `calls` matches a suffix, which a download call
+/// never has: it ends in its `--output` path).
+fn calls_with(cli: &FakeCli, part: &str) -> usize {
+    std::fs::read_to_string(cli.root.join("log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(part))
+        .count()
+}
+
 fn download_dirs() -> usize {
     std::fs::read_dir(std::env::temp_dir())
         .unwrap()
@@ -214,12 +225,37 @@ fn download_dirs() -> usize {
         .count()
 }
 
+/// The `mget` reply in the real CLI's shape: `data.messages[]`, each with
+/// the message's `message_id`, `msg_type` and the rendered `content`; a
+/// thread's replies ride along under the first message and must never be
+/// taken for the message asked about.
+fn mget_reply(messages: &[(&str, &str, &str)]) -> serde_json::Value {
+    json!({
+        "ok": true,
+        "data": {
+            "messages": messages
+                .iter()
+                .map(|(id, kind, content)| json!({
+                    "message_id": id,
+                    "msg_type": kind,
+                    "content": content,
+                }))
+                .collect::<Vec<_>>(),
+            "total": messages.len(),
+        }
+    })
+}
+
 #[tokio::test]
 async fn a_png_image_follows_the_text_through_two_cli_hops() {
     let (cli, state, id, _epoch) = connected("LINK_PNG").await;
     std::fs::write(
         cli.root.join("mget.json"),
-        r#"{"ok":true,"data":{"items":[{"message_id":"om_p1","msg_type":"image","image_key":"img_key1"}]}}"#,
+        mget_reply(&[
+            ("om_other", "image", "![Image](img_not_asked_for)"),
+            ("om_p1", "image", "![Image](img_key1)"),
+        ])
+        .to_string(),
     )
     .unwrap();
     std::fs::write(cli.root.join("payload.bin"), PNG).unwrap();
@@ -242,7 +278,12 @@ async fn a_png_image_follows_the_text_through_two_cli_hops() {
     );
     assert!(
         log.contains("--file-key img_key1 --type image --output /"),
-        "{log}"
+        "the message's own key, not the first message's: {log}"
+    );
+    assert_eq!(
+        calls_with(&cli, "+messages-resources-download"),
+        1,
+        "one download for one image"
     );
     assert_eq!(download_dirs(), 0, "the download directory is removed");
     assert!(
@@ -256,7 +297,12 @@ async fn an_oversize_download_is_refused_and_its_directory_is_removed() {
     let (cli, state, id, _epoch) = connected("LINK_OVERSIZE").await;
     std::fs::write(
         cli.root.join("mget.json"),
-        r#"{"ok":true,"data":{"items":[{"message_id":"om_b1","msg_type":"file","file_key":"file_key1","file_name":"notes.txt"}]}}"#,
+        mget_reply(&[(
+            "om_b1",
+            "file",
+            "<file key=\"file_key1\" name=\"notes.txt\"/>",
+        )])
+        .to_string(),
     )
     .unwrap();
     std::fs::write(cli.root.join("oversize"), "").unwrap();
@@ -272,9 +318,14 @@ async fn an_oversize_download_is_refused_and_its_directory_is_removed() {
     until(|| {
         cli.replies()
             .iter()
-            .any(|(_, text)| text.contains("暂不支持该附件类型"))
+            .any(|(_, text)| text.contains("以下附件未能读取") && text.contains("notes.txt"))
     })
     .await;
+    let (_, notice) = cli.replies().into_iter().next().unwrap();
+    assert!(
+        notice.contains("下载失败"),
+        "a failed CLI call is a failed download, in the user's words: {notice}"
+    );
     // RLIMIT_FSIZE cut the write short: the CLI failed, nothing stays behind.
     assert_eq!(
         download_dirs(),
@@ -283,28 +334,38 @@ async fn an_oversize_download_is_refused_and_its_directory_is_removed() {
     );
 }
 
+/// A file the Web UI would accept locally (a PDF, not a PNG or TXT) reaches
+/// the Agent as its bytes under its own name: a managed binding's user
+/// approved the connection as a whole, and the General API's narrow rule
+/// is not what gates it. The event's own content names the key, so no
+/// `mget` is needed.
 #[tokio::test]
-async fn an_unsupported_file_is_refused_before_any_download() {
-    let (cli, _state, _id, _epoch) = connected("LINK_PDF").await;
-    std::fs::write(
-        cli.root.join("mget.json"),
-        r#"{"ok":true,"data":{"items":[{"message_id":"om_d1","msg_type":"file","file_key":"file_key2","file_name":"paper.pdf"}]}}"#,
-    )
-    .unwrap();
+async fn a_pdf_file_follows_the_text_and_reaches_the_agent_as_its_bytes() {
+    let (cli, state, id, _epoch) = connected("LINK_PDF").await;
+    let pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n";
+    std::fs::write(cli.root.join("payload.bin"), pdf).unwrap();
+    // A file message carries no words: its content is the descriptor alone.
     let mut event = question("om_d1", "");
     event["message_type"] = json!("file");
+    event["content"] = json!(r#"{"file_key":"file_key2","file_name":"paper.pdf"}"#);
     cli.push_event(&event);
-    until(|| {
-        cli.replies()
-            .iter()
-            .any(|(_, text)| text.contains("暂不支持该附件类型"))
-    })
-    .await;
-    assert_eq!(
-        cli.calls("+messages-resources-download"),
-        0,
-        "nothing was downloaded"
+    let (_key, text, files) = first_admission(&state, &id).await;
+    assert!(
+        text.starts_with("飞书请求来源: ")
+            && !text.contains("file_key2")
+            && !text.contains("paper.pdf"),
+        "the descriptor is not the words: {text}"
     );
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].ends_with("paper.pdf"), "{}", files[0]);
+    assert_eq!(std::fs::read(&files[0]).unwrap(), pdf);
+    assert_eq!(
+        calls_with(&cli, "+messages-mget"),
+        0,
+        "the event named the key"
+    );
+    assert_eq!(download_dirs(), 0, "the download directory is removed");
+    assert!(cli.replies().is_empty(), "no notice for a taken file");
 }
 
 /// The follow set holds the manual gateway's whole bound: 4 followed at once
@@ -343,57 +404,122 @@ async fn the_follow_set_holds_thirty_six_requests_and_refuses_the_thirty_seventh
     );
 }
 
-/// An image the link cannot take, with no words of its own, is answered by
-/// the notice alone: a source line with no ask never reaches the model, and
-/// nothing is downloaded. The content is either lark-cli's `[Image]`
-/// placeholder or the raw resource descriptor, and neither is a caption.
+/// An image whose key nothing names: the event carries only the placeholder
+/// and the `mget` reply has no image either. Nothing is taken, nothing is
+/// downloaded, and the notice alone answers the wordless message.
 #[tokio::test]
-async fn an_untaken_image_without_words_is_answered_by_the_notice_alone() {
-    for content in ["[Image]", r#"{"image_key":"img_v3_general"}"#] {
-        let (cli, state, id, _epoch) = connected("LINK_IMAGE_UNTAKEN").await;
-        let mut event = question("om_img_bare", "");
-        event["message_type"] = json!("image");
-        event["content"] = json!(content);
-        cli.push_event(&event);
-        until(|| {
-            cli.replies()
-                .iter()
-                .any(|(_, text)| text.contains("暂不支持该附件类型"))
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            api::admitted(&state, &id).is_empty(),
-            "{content}: a wordless untaken image is not submitted"
-        );
-        assert_eq!(
-            cli.replies().len(),
-            1,
-            "{content}: the notice is the whole answer"
-        );
-        assert_eq!(cli.calls("+messages-resources-download"), 0, "{content}");
-    }
-}
-
-/// A caption that survives an untaken attachment is still the user's request:
-/// the notice goes on the message and the words are admitted on their own,
-/// with no attachment.
-#[tokio::test]
-async fn an_untaken_image_keeps_its_caption_as_the_request() {
-    let (cli, state, id, _epoch) = connected("LINK_IMAGE_CAPTION").await;
-    let mut event = question("om_img_caption", "");
+async fn a_wordless_image_nothing_names_is_answered_by_the_notice_alone() {
+    let (cli, state, id, _epoch) = connected("LINK_IMAGE_UNTAKEN").await;
+    std::fs::write(
+        cli.root.join("mget.json"),
+        mget_reply(&[("om_img_bare", "image", "[Image]")]).to_string(),
+    )
+    .unwrap();
+    let mut event = question("om_img_bare", "");
     event["message_type"] = json!("image");
-    event["content"] = json!("看看这张图里的表格");
+    event["content"] = json!("[Image]");
     cli.push_event(&event);
-    let (_key, text, files) = first_admission(&state, &id).await;
-    assert!(text.ends_with("看看这张图里的表格"), "{text}");
-    assert!(files.is_empty(), "{files:?}");
     until(|| {
         cli.replies()
             .iter()
-            .any(|(_, text)| text.contains("暂不支持该附件类型"))
+            .any(|(_, text)| text.contains("附件读取失败"))
     })
     .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        api::admitted(&state, &id).is_empty(),
+        "a wordless image nothing names is not submitted"
+    );
+    assert_eq!(
+        cli.replies().len(),
+        1,
+        "the notice is the whole answer: {:?}",
+        cli.replies()
+    );
+    assert_eq!(calls_with(&cli, "+messages-resources-download"), 0);
+}
+
+/// An image the event names by its raw key, with no words: the image alone
+/// is the request. It is downloaded and reaches the Agent as an image part
+/// (its name carries the image extension the bytes confirm), and no notice
+/// is sent.
+#[tokio::test]
+async fn a_wordless_image_named_by_the_event_is_admitted_on_its_own() {
+    let (cli, state, id, _epoch) = connected("LINK_IMAGE_BARE").await;
+    std::fs::write(cli.root.join("payload.bin"), PNG).unwrap();
+    let mut event = question("om_img_raw", "");
+    event["message_type"] = json!("image");
+    // The event content is the raw Feishu JSON *string*.
+    event["content"] = json!(r#"{"image_key":"img_v3_general"}"#);
+    cli.push_event(&event);
+    let (_key, text, files) = first_admission(&state, &id).await;
+    assert!(
+        text.starts_with("飞书请求来源: ") && !text.contains("img_v3_general"),
+        "{text}"
+    );
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].ends_with(".png"), "{}", files[0]);
+    assert_eq!(std::fs::read(&files[0]).unwrap(), PNG);
+    assert_eq!(
+        calls_with(&cli, "+messages-mget"),
+        0,
+        "the event named the key"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(cli.replies().is_empty(), "{:?}", cli.replies());
+}
+
+/// A caption that survives a failed attachment is still the user's request:
+/// the notice goes on the message and the words are admitted on their own,
+/// with no attachment.
+#[tokio::test]
+async fn a_failed_download_keeps_its_caption_as_the_request() {
+    let (cli, state, id, _epoch) = connected("LINK_IMAGE_CAPTION").await;
+    std::fs::write(
+        cli.root.join("mget.json"),
+        mget_reply(&[("om_img_caption", "image", "![Image](img_cap1)")]).to_string(),
+    )
+    .unwrap();
+    std::fs::write(cli.root.join("download_fail"), "").unwrap();
+    let mut event = question("om_img_caption", "看看这张图里的表格");
+    event["message_type"] = json!("image");
+    cli.push_event(&event);
+    let (key, text, files) = first_admission(&state, &id).await;
+    assert!(text.ends_with("看看这张图里的表格"), "{text}");
+    assert!(files.is_empty(), "{files:?}");
+    assert_eq!(api::staged_files(&state, &key), 0);
+    until(|| {
+        cli.replies().iter().any(|(_, text)| {
+            text.contains("以下附件未能读取") && text.contains("下载失败") && text.contains("图片")
+        })
+    })
+    .await;
+    assert_eq!(download_dirs(), 0, "the download directory is removed");
+}
+
+/// A placeholder with no caption and a download that fails: nothing is
+/// taken and nothing is admitted; the notice alone answers.
+#[tokio::test]
+async fn a_wordless_placeholder_with_a_failed_download_admits_nothing() {
+    let (cli, state, id, _epoch) = connected("LINK_IMAGE_UNTAKEN_FAIL").await;
+    std::fs::write(
+        cli.root.join("mget.json"),
+        mget_reply(&[("om_img_fail", "image", "![Image](img_cap1)")]).to_string(),
+    )
+    .unwrap();
+    std::fs::write(cli.root.join("download_fail"), "").unwrap();
+    let mut event = question("om_img_fail", "");
+    event["message_type"] = json!("image");
+    event["content"] = json!("[Image]");
+    cli.push_event(&event);
+    until(|| {
+        cli.replies()
+            .iter()
+            .any(|(_, text)| text.contains("下载失败"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(api::admitted(&state, &id).is_empty(), "nothing admitted");
 }
 
 #[tokio::test]
@@ -864,8 +990,8 @@ async fn a_failed_reaction_is_recorded_and_the_request_still_answered() {
 }
 
 /// `id` in place of `message_id` is accepted; a text with missing or
-/// whitespace content, and any media other than text/image/file, are not
-/// admitted (the other media still get the notice on their message).
+/// whitespace content, and a sticker, are not admitted (the sticker still
+/// gets the notice on its message).
 #[tokio::test]
 async fn id_only_events_are_accepted_and_empty_text_or_other_media_are_not_admitted() {
     let (cli, state, id, _epoch) = connected("LINK_SHAPE").await;
@@ -884,17 +1010,13 @@ async fn id_only_events_are_accepted_and_empty_text_or_other_media_are_not_admit
         blank["content"] = content;
         cli.push_event(&blank);
     }
-    // Other media: answered with the notice, admitted as nothing.
-    let mut audio = question("om_a1", "");
-    audio["message_type"] = json!("audio");
-    audio["content"] = json!("");
-    cli.push_event(&audio);
-    until(|| {
-        cli.replies()
-            .iter()
-            .any(|(_, text)| text.contains("暂不支持该附件类型"))
-    })
-    .await;
+    // Other media: a sticker is answered with the notice and admitted as
+    // nothing (it has no downloadable resource).
+    let mut sticker = question("om_a1", "");
+    sticker["message_type"] = json!("sticker");
+    sticker["content"] = json!("");
+    cli.push_event(&sticker);
+    until(|| cli.replies().iter().any(|(_, text)| text.contains("表情"))).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         api::admitted(&state, &id).len(),
@@ -908,4 +1030,612 @@ async fn id_only_events_are_accepted_and_empty_text_or_other_media_are_not_admit
         "by-id and audio get one each; blanks none: {reactions:?}"
     );
     assert!(reactions.iter().any(|m| m == "om_i1") && reactions.iter().any(|m| m == "om_a1"));
+}
+
+// ---------------------------------------------------------------------------
+// Attachments: what the event and the `mget` rendering name, how the bytes
+// are classified, and what the link does with each kind of resource.
+// ---------------------------------------------------------------------------
+
+/// A 1×1 GIF87a.
+const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+/// A complete lossless WebP: a VP8L chunk of exactly the 6 bytes it
+/// declares (the signature byte, the 14+14-bit size of 1×1, and one pixel
+/// byte); the smallest the header rule can walk, as the Web UI accepts.
+const WEBP: &[u8] = b"RIFF\x12\x00\x00\x00WEBPVP8L\x06\x00\x00\x00\x2f\x00\x00\x00\x00\x00";
+/// A JPEG with a short APP0 segment before a baseline SOF0 of the given
+/// size and nothing after it: every segment declares exactly the bytes it
+/// holds, so the header rule can walk to the frame; not a decodable picture.
+fn jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8];
+    out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46]); // APP0: length 4, 2 bytes
+    out.push(0xFF);
+    out.push(0xC0); // SOF0
+    out.extend_from_slice(&11u16.to_be_bytes()); // length: 2 + precision + h + w + 1 + 3
+    out.push(8); // precision
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&[1, 0x11, 0, 0]); // one component, its sampling and table
+    out
+}
+
+#[test]
+fn the_event_names_its_resources_by_type_and_a_post_keeps_the_order_of_its_parts() {
+    use crate::server::feishu_link::{event_resources, post_text};
+    let image = event_resources("image", r#"{"image_key":"img_a"}"#);
+    assert_eq!(image.len(), 1);
+    assert_eq!((image[0].kind, image[0].key.as_str()), ("image", "img_a"));
+    assert!(image[0].name.is_none(), "an image has no name");
+    let file = event_resources("file", r#"{"file_key":"file_b","file_name":"report.pdf"}"#);
+    assert_eq!(file.len(), 1);
+    assert_eq!(file[0].key, "file_b");
+    assert_eq!(file[0].name.as_deref(), Some("report.pdf"));
+    // audio/video carry a file_key like a file and are taken as files.
+    for kind in ["audio", "video", "media"] {
+        assert_eq!(
+            event_resources(kind, r#"{"file_key":"file_c","file_name":"clip.mp4"}"#)[0].kind,
+            "file",
+            "{kind}"
+        );
+    }
+    // A post: two paragraphs, text then image then file then text.
+    let post = json!({
+        "title": "周报",
+        "content": [
+            [{"tag":"text","text":"第一段"},{"tag":"img","image_key":"img_p1"}],
+            [{"tag":"file","file_key":"file_p1","file_name":"a.pdf"},{"tag":"text","text":"见附件"}]
+        ],
+        "files": [{"file_key":"file_p1","file_name":"a.pdf"},{"file_key":"file_p2","file_name":"b.csv"}]
+    })
+    .to_string();
+    let resources = event_resources("post", &post);
+    let keys: Vec<_> = resources.iter().map(|r| (r.kind, r.key.as_str())).collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("image", "img_p1"),
+            ("file", "file_p1"),
+            ("file", "file_p2")
+        ],
+        "in place, images and files alike"
+    );
+    assert_eq!(resources[1].name.as_deref(), Some("a.pdf"));
+    assert_eq!(post_text(&post), "周报\n第一段\n见附件");
+    // A post of only a title and an image has no words.
+    let bare = json!({"content":[[{"tag":"img","image_key":"img_p2"}]]}).to_string();
+    assert_eq!(post_text(&bare), "");
+    for placeholder in ["", "[post]", "[富文本]", "[图片]", "[文件]", "  [Post]  "] {
+        assert_eq!(post_text(placeholder), "", "{placeholder:?}");
+    }
+    // Placeholders and text name nothing.
+    for content in [
+        "[Image]",
+        "[File]",
+        "[图片]",
+        "看看这个",
+        "",
+        "[[不是资源]]",
+    ] {
+        assert!(event_resources("image", content).is_empty(), "{content:?}");
+    }
+    // A key that is not a key (a path, an option) names nothing.
+    assert!(event_resources("image", r#"{"image_key":"../x"}"#).is_empty());
+    for not_a_key in ["--output", "-x", "_x", "a b", "a/b", "img_\u{00e9}"] {
+        assert!(
+            event_resources("file", &json!({"file_key": not_a_key}).to_string()).is_empty(),
+            "{not_a_key:?}"
+        );
+    }
+}
+
+#[test]
+fn the_mget_rendering_is_read_in_place_and_only_the_message_asked_for() {
+    use crate::server::feishu_link::{mget_message, rendered_resources};
+    let rendered = "看这个 ![Image](img_r1) 和 <file key=\"file_r1\" name=\"notes.csv\"/>，还有 ![Image](img_r1) 再来 <file key=\"file_r2\"/>";
+    let resources = rendered_resources(rendered);
+    let found: Vec<_> = resources
+        .iter()
+        .map(|r| (r.kind, r.key.as_str(), r.name.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("image", "img_r1", None),
+            ("file", "file_r1", Some("notes.csv")),
+            ("file", "file_r2", None),
+        ],
+        "in order, the repeated key once"
+    );
+    // Not resources: a folder, a link, a sticker, a malformed tag.
+    for text in [
+        "<folder key=\"file_f\" name=\"assets\"/>",
+        "[链接](https://x/img_1)",
+        "![Image](https://download/abc)",
+        "<file key=\"../etc\" name=\"x\"/>",
+        "<file name=\"x\"/>",
+    ] {
+        assert!(rendered_resources(text).is_empty(), "{text}");
+    }
+    // mget: the message by its id, never the first one, never a reply.
+    let mget = json!({"data":{"messages":[
+        {"message_id":"om_x","msg_type":"image","content":"![Image](img_other)"},
+        {"message_id":"om_y","msg_type":"image","content":"![Image](img_y)","thread_replies":[
+            {"message_id":"om_z","msg_type":"image","content":"![Image](img_z)"}
+        ]}
+    ]}});
+    assert!(mget_message(&mget, "om_missing").is_none());
+    let y = mget_message(&mget, "om_y").unwrap();
+    assert_eq!(y["content"], "![Image](img_y)");
+    assert_eq!(
+        rendered_resources(y["content"].as_str().unwrap())[0].key,
+        "img_y"
+    );
+    // The old shape (`items`) is not the CLI's and names nothing.
+    assert!(mget_message(&json!({"data":{"items":[{"message_id":"om_y"}]}}), "om_y").is_none());
+}
+
+#[test]
+fn bytes_are_classified_by_magic_number_and_an_image_name_must_match_them() {
+    use crate::server::feishu_link::classify;
+    // A PNG is a PNG whatever it was called; the name keeps its stem.
+    let (name, media) = classify(Some("photo.jpg"), "img_x", PNG).unwrap();
+    assert_eq!((name.as_str(), media.as_str()), ("photo.png", "image/png"));
+    // A JPEG whose name has no stem of its own takes the key's tail.
+    let (name, media) = classify(None, "img_v3_abcdef12", &jpeg(3, 2)).unwrap();
+    assert_eq!(name, "img_v3_abcdef12.jpg");
+    assert_eq!(media, "image/jpeg");
+    let (_, media) = classify(Some("a.gif"), "img_x", GIF).unwrap();
+    assert_eq!(media, "image/gif");
+    let (_, media) = classify(Some("a.webp"), "img_x", WEBP).unwrap();
+    assert_eq!(media, "image/webp");
+    // A file that is not an image keeps its name; its type is by extension.
+    let (name, media) = classify(Some("paper.pdf"), "file_x", b"%PDF-1.4").unwrap();
+    assert_eq!(
+        (name.as_str(), media.as_str()),
+        ("paper.pdf", "application/pdf")
+    );
+    let (_, media) = classify(Some("notes.csv"), "file_x", b"a,b\n1,2\n").unwrap();
+    assert_eq!(media, "text/plain");
+    let (_, media) = classify(Some("data.json"), "file_x", b"{}").unwrap();
+    assert_eq!(media, "application/json");
+    let (name, media) = classify(Some("blob.bin"), "file_x", b"\x00\x01").unwrap();
+    assert_eq!(
+        (name.as_str(), media.as_str()),
+        ("blob.bin", "application/octet-stream")
+    );
+    // A file with no name takes the key's tail.
+    let (name, _) = classify(None, "file_v3_12345678", b"\x00\x01").unwrap();
+    assert_eq!(name, "file_v3_12345678.bin");
+    // A key longer than a name has room for keeps its tail, so two
+    // resources of one message still differ.
+    let long = format!("img_v3_{}aaaa", "0".repeat(44));
+    let (name, _) = classify(None, &long, PNG).unwrap();
+    assert_eq!(name, format!("{}.png", &long[long.len() - 48..]));
+    // A renamed file: not the image its name claims, refused before the
+    // visual channel could take it.
+    for claimed in ["fake.png", "fake.jpg", "fake.JPEG", "fake.gif", "fake.webp"] {
+        assert!(
+            classify(Some(claimed), "file_x", b"MZ\x90\x00 not an image").is_none(),
+            "{claimed}"
+        );
+    }
+}
+
+#[test]
+fn the_visual_rule_reads_the_size_from_the_header_and_refuses_what_is_cut_short() {
+    use crate::server::agent_api::visual_accepts;
+    assert!(visual_accepts("a.png", PNG));
+    assert!(
+        visual_accepts("a.jpg", &jpeg(4096, 976)),
+        "at the pixel budget"
+    );
+    assert!(!visual_accepts("a.jpg", &jpeg(4097, 1)), "too wide");
+    assert!(
+        !visual_accepts("a.jpg", &jpeg(2049, 2049)),
+        "too many pixels"
+    );
+    assert!(!visual_accepts("a.jpg", &jpeg(0, 1)), "no size");
+    assert!(visual_accepts("a.gif", GIF));
+    assert!(visual_accepts("a.webp", WEBP));
+    // The name must agree with the bytes.
+    assert!(!visual_accepts("a.png", &jpeg(2, 2)));
+    assert!(!visual_accepts("a.jpg", PNG));
+    assert!(!visual_accepts("a.webp", GIF));
+    assert!(!visual_accepts("a.txt", PNG));
+    // Cut short: every byte the header rule reads must be there.
+    for len in 0..jpeg(2, 2).len() {
+        assert!(!visual_accepts("a.jpg", &jpeg(2, 2)[..len]), "cut at {len}");
+    }
+    for len in 0..WEBP.len() {
+        assert!(!visual_accepts("a.webp", &WEBP[..len]), "cut at {len}");
+    }
+    for len in 0..GIF.len().min(10) {
+        assert!(!visual_accepts("a.gif", &GIF[..len]), "cut at {len}");
+    }
+    // VP8X (extended): a file that ends before the canvas size is not an image.
+    let vp8x = b"RIFF\x14\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    for len in 0..vp8x.len() {
+        assert!(!visual_accepts("a.webp", &vp8x[..len]), "cut at {len}");
+    }
+    // A JPEG whose frame segment declares more than the file holds.
+    let mut overlong = jpeg(2, 2);
+    overlong[9] = 0xFF; // SOF0 length 0xFF11: more than the file holds
+    overlong[10] = 0x11;
+    assert!(!visual_accepts("a.jpg", &overlong));
+    // A JPEG with no frame before the scan.
+    let scan_only = [
+        0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02,
+        0x00, 0x02, 0x01, 0x01, 0x11, 0x00, 0x00, 0x00,
+    ];
+    assert!(!visual_accepts("a.jpg", &scan_only));
+    // A PNG is decoded whole: the signature alone, or a broken stream, is not enough.
+    assert!(!visual_accepts("a.png", &PNG[..PNG.len() - 12]));
+}
+
+#[test]
+fn the_general_api_keeps_its_narrow_rule_whatever_the_managed_binding_may_bring() {
+    use crate::server::agent_api::staging_accepts;
+    let pdf = b"%PDF-1.4";
+    assert!(!staging_accepts(false, "application/pdf", "p.pdf", pdf));
+    assert!(!staging_accepts(
+        false,
+        "application/octet-stream",
+        "a.bin",
+        b"\x00"
+    ));
+    assert!(!staging_accepts(false, "text/plain", "n.csv", b"a,b"));
+    assert!(!staging_accepts(false, "text/plain", "n.txt", b"a\x00b"));
+    assert!(!staging_accepts(false, "text/plain", "n.txt", b"\xff"));
+    assert!(staging_accepts(
+        false,
+        "text/plain",
+        "n.txt",
+        "你好".as_bytes()
+    ));
+    assert!(staging_accepts(false, "image/png", "a.png", PNG));
+    assert!(!staging_accepts(false, "image/jpeg", "a.jpg", &jpeg(2, 2)));
+    // Managed: the same PNG, plus what the Web UI takes locally.
+    assert!(staging_accepts(true, "image/png", "a.png", PNG));
+    assert!(staging_accepts(true, "image/jpeg", "a.jpg", &jpeg(2, 2)));
+    assert!(staging_accepts(true, "application/pdf", "p.pdf", pdf));
+    assert!(staging_accepts(true, "text/plain", "n.csv", b"a,b"));
+    assert!(staging_accepts(
+        true,
+        "application/octet-stream",
+        "a.bin",
+        b"\x00\x01"
+    ));
+    // Managed, but still not an image: wrong extension for the type, a
+    // non-image under an image type, or a file whose name claims an image.
+    assert!(!staging_accepts(true, "image/jpeg", "a.png", &jpeg(2, 2)));
+    assert!(!staging_accepts(true, "image/png", "a.png", &jpeg(2, 2)));
+    assert!(!staging_accepts(
+        true,
+        "application/octet-stream",
+        "a.png",
+        PNG
+    ));
+    assert!(!staging_accepts(
+        true,
+        "application/octet-stream",
+        "x.jpeg",
+        PNG
+    ));
+    assert!(!staging_accepts(
+        true,
+        "application/octet-stream",
+        "a.jpg",
+        b"MZ"
+    ));
+    // A downgraded image (name without an image extension) is a file.
+    assert!(staging_accepts(
+        true,
+        "application/octet-stream",
+        "a.image",
+        PNG
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Attachments through the link: what reaches the Agent, in what order, and
+// what the user is told about what did not.
+// ---------------------------------------------------------------------------
+
+/// The name a staged file was given, without the Host's own
+/// `upload_<ts>_<n>_` prefix.
+fn staged_name(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    // `upload_<ts>_<n>_<name>`: the name is the fourth `_`-separated part,
+    // and keeps every `_` of its own.
+    let mut parts = file.splitn(4, '_');
+    let (_upload, _ts, _n) = (parts.next(), parts.next(), parts.next());
+    parts.next().unwrap_or(file).to_owned()
+}
+
+/// Stage one resource's bytes for the fake CLI, under its key.
+fn payload(cli: &FakeCli, key: &str, bytes: &[u8]) {
+    let dir = cli.root.join("payloads");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(key), bytes).unwrap();
+}
+
+/// A post (rich text) event: text, an image, a file, more text. The words
+/// are the request in their order, both resources are taken in their
+/// order under names the bytes confirm, and nothing is refused.
+#[tokio::test]
+async fn a_post_keeps_its_words_and_takes_its_image_and_file_in_order() {
+    let (cli, state, id, _epoch) = connected("LINK_POST_MIXED").await;
+    let csv = "name,value\na,1\n".as_bytes();
+    payload(&cli, "img_m1", PNG);
+    payload(&cli, "file_m1", csv);
+    let post = json!({
+        "title": "本周数据",
+        "content": [
+            [{"tag":"text","text":"先看图："},{"tag":"img","image_key":"img_m1"}],
+            [{"tag":"text","text":"再核对表："},{"tag":"file","file_key":"file_m1","file_name":"data.csv"}]
+        ]
+    });
+    let mut event = question("om_m1", "");
+    event["message_type"] = json!("post");
+    event["content"] = json!(post.to_string());
+    cli.push_event(&event);
+    let (_key, text, files) = first_admission(&state, &id).await;
+    assert!(
+        text.ends_with("本周数据\n先看图：\n再核对表："),
+        "the words in order, no placeholders: {text}"
+    );
+    let names: Vec<_> = files.iter().map(|f| staged_name(f)).collect();
+    assert_eq!(
+        names,
+        vec!["img_m1.png", "data.csv"],
+        "in place, named by their bytes"
+    );
+    assert_eq!(std::fs::read(&files[0]).unwrap(), PNG);
+    assert_eq!(std::fs::read(&files[1]).unwrap(), csv);
+    assert_eq!(
+        calls_with(&cli, "+messages-mget"),
+        0,
+        "the post named everything"
+    );
+    let log = std::fs::read_to_string(cli.root.join("log")).unwrap();
+    assert!(
+        log.contains("--file-key img_m1 --type image")
+            && log.contains("--file-key file_m1 --type file"),
+        "{log}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        cli.replies().is_empty(),
+        "nothing to tell: {:?}",
+        cli.replies()
+    );
+}
+
+/// More resources than one message may carry: the first four are taken and
+/// the rest are named in the notice, each by what the user called it.
+#[tokio::test]
+async fn the_fifth_resource_of_a_message_is_refused_by_name_and_the_first_four_taken() {
+    let (cli, state, id, _epoch) = connected("LINK_FIVE_FILES").await;
+    for index in 1..=5 {
+        payload(
+            &cli,
+            &format!("file_f{index}"),
+            format!("file {index}\n").as_bytes(),
+        );
+    }
+    let files: Vec<_> = (1..=5)
+        .map(|i| {
+            json!({"tag":"file","file_key":format!("file_f{i}"),"file_name":format!("part{i}.txt")})
+        })
+        .collect();
+    let post = json!({"content": [[{"tag":"text","text":"五份文件"}], files]});
+    let mut event = question("om_f5", "");
+    event["message_type"] = json!("post");
+    event["content"] = json!(post.to_string());
+    cli.push_event(&event);
+    let (_key, text, files) = first_admission(&state, &id).await;
+    assert!(text.ends_with("五份文件"), "{text}");
+    assert_eq!(files.len(), 4, "{files:?}");
+    for (index, file) in files.iter().enumerate() {
+        assert!(file.ends_with(&format!("part{}.txt", index + 1)), "{file}");
+    }
+    until(|| {
+        cli.replies().iter().any(|(_, text)| {
+            text.contains("以下附件未能读取")
+                && text.contains("part5.txt")
+                && text.contains("超过单条消息附件数量上限")
+                && !text.contains("part1.txt")
+        })
+    })
+    .await;
+    assert_eq!(calls_with(&cli, "+messages-resources-download"), 4);
+}
+
+/// One resource fails and the others are taken: the failure is named with
+/// its reason, and the taken ones reach the Agent.
+#[tokio::test]
+async fn one_failed_download_leaves_the_other_resources_taken_and_names_the_reason() {
+    let (cli, state, id, _epoch) = connected("LINK_PARTIAL").await;
+    payload(&cli, "img_ok1", PNG);
+    std::fs::create_dir_all(cli.root.join("download_fail")).unwrap();
+    std::fs::write(cli.root.join("download_fail/bad_key1"), "").unwrap();
+    let post = json!({"content":[[
+        {"tag":"text","text":"两张图对比一下"},
+        {"tag":"img","image_key":"img_ok1"},
+        {"tag":"img","image_key":"bad_key1"}
+    ]]});
+    let mut event = question("om_mix2", "");
+    event["message_type"] = json!("post");
+    event["content"] = json!(post.to_string());
+    cli.push_event(&event);
+    let (_key, text, files) = first_admission(&state, &id).await;
+    assert!(text.ends_with("两张图对比一下"), "{text}");
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].ends_with(".png"));
+    until(|| {
+        cli.replies().iter().any(|(_, text)| {
+            text.contains("以下附件未能读取")
+                && text.contains("图片：下载失败")
+                && text.lines().count() == 2
+        })
+    })
+    .await;
+}
+
+/// The CLI's `saved_path` is followed only inside the resource's own
+/// directory: a path elsewhere is refused as a download that produced
+/// nothing usable, nothing of that path reaches the user, and a wordless
+/// image message is admitted as nothing.
+#[tokio::test]
+async fn a_saved_path_outside_the_resource_directory_is_refused() {
+    let (cli, state, id, _epoch) = connected("LINK_ESCAPE").await;
+    std::fs::write(cli.root.join("payload.bin"), PNG).unwrap();
+    std::fs::write(cli.root.join("saved_path_escape"), "").unwrap();
+    std::fs::write(
+        cli.root.join("mget.json"),
+        mget_reply(&[("om_esc", "image", "![Image](img_esc1)")]).to_string(),
+    )
+    .unwrap();
+    let mut event = question("om_esc", "");
+    event["message_type"] = json!("image");
+    event["content"] = json!("[Image]");
+    cli.push_event(&event);
+    until(|| {
+        cli.replies().iter().any(|(_, text)| {
+            text.contains("图片：下载结果不在预期位置") && !text.contains("payload.bin")
+        })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(api::admitted(&state, &id).is_empty(), "nothing admitted");
+    assert_eq!(cli.replies().len(), 1, "{:?}", cli.replies());
+    assert_eq!(download_dirs(), 0, "the download directory is removed");
+}
+
+/// A post with words whose one file is saved outside its directory: the
+/// words are admitted on their own and the file is named with the reason.
+#[tokio::test]
+async fn a_post_word_survives_a_file_saved_outside_its_directory() {
+    let (cli, state, id, _epoch) = connected("LINK_ESCAPE_POST").await;
+    std::fs::write(cli.root.join("payload.bin"), b"secret").unwrap();
+    std::fs::write(cli.root.join("saved_path_escape"), "").unwrap();
+    let post = json!({
+        "content": [[
+            {"tag":"text","text":"请审阅"},
+            {"tag":"file","file_key":"file_esc2","file_name":"plan.docx"}
+        ]]
+    });
+    let mut event = question("om_esc2", "");
+    event["message_type"] = json!("post");
+    event["content"] = json!(post.to_string());
+    cli.push_event(&event);
+    let (key, text, files) = first_admission(&state, &id).await;
+    assert!(text.ends_with("请审阅"), "{text}");
+    assert!(files.is_empty(), "{files:?}");
+    assert_eq!(api::staged_files(&state, &key), 0);
+    until(|| {
+        cli.replies().iter().any(|(_, text)| {
+            text.contains("plan.docx：下载结果不在预期位置") && !text.contains("secret")
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_renamed_file_is_refused_and_a_misnamed_image_keeps_its_real_type() {
+    // The second case needs a JPEG the visual rule accepts.
+    let (cli, state, id, _epoch) = connected("LINK_RENAMED").await;
+    payload(&cli, "file_fake1", b"MZ\x90\x00 not a picture");
+    payload(&cli, "img_real1", &jpeg(2, 2));
+    let post = json!({
+        "content": [[
+            {"tag":"text","text":"两张都看看"},
+            {"tag":"file","file_key":"file_fake1","file_name":"photo.jpg"},
+            {"tag":"img","image_key":"img_real1"}
+        ]]
+    });
+    let mut event = question("om_rn1", "");
+    event["message_type"] = json!("post");
+    event["content"] = json!(post.to_string());
+    cli.push_event(&event);
+    let (_key, text, files) = first_admission(&state, &id).await;
+    assert!(text.ends_with("两张都看看"), "{text}");
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].ends_with(".jpg"), "{}", files[0]);
+    until(|| {
+        cli.replies()
+            .iter()
+            .any(|(_, text)| text.contains("photo.jpg：文件内容与图片后缀不符"))
+    })
+    .await;
+}
+
+/// An image past the visual budget (one byte over the per-image limit) is
+/// kept as a plain file under a name no image rule will pick up, and the
+/// user is told so; the request itself is admitted with it.
+#[tokio::test]
+async fn an_image_past_the_visual_budget_is_kept_as_a_file_and_the_user_is_told() {
+    let (cli, state, id, _epoch) = connected("LINK_OVER_BUDGET").await;
+    // A PNG whose IDAT is padded well past 8 MiB: the signature and header
+    // are real, the size is not what the visual channel takes.
+    let mut big = PNG.to_vec();
+    big.extend(std::iter::repeat_n(0u8, 8 * 1024 * 1024 + 16));
+    payload(&cli, "img_big1", &big);
+    std::fs::write(
+        cli.root.join("mget.json"),
+        mget_reply(&[("om_big", "image", "![Image](img_big1)")]).to_string(),
+    )
+    .unwrap();
+    // An image message carries no words: the image alone is the request.
+    let mut event = question("om_big", "");
+    event["message_type"] = json!("image");
+    event["content"] = json!("[Image]");
+    cli.push_event(&event);
+    let (_key, text, files) = first_admission(&state, &id).await;
+    assert!(text.starts_with("飞书请求来源: "), "{text}");
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].ends_with(".image"), "{}", files[0]);
+    assert_eq!(
+        std::fs::metadata(&files[0]).unwrap().len(),
+        big.len() as u64
+    );
+    until(|| {
+        cli.replies()
+            .iter()
+            .any(|(_, text)| text.contains("已作为文件保留") && text.contains("图片"))
+    })
+    .await;
+}
+
+/// A file with no name at all is given one from its key, and a file whose
+/// name the Host could not stage (a path in it) is refused by name while
+/// the rest of the message is taken.
+#[tokio::test]
+async fn a_file_without_a_name_gets_one_from_its_key_and_a_bad_name_is_refused_alone() {
+    let (cli, state, id, _epoch) = connected("LINK_NAMES").await;
+    payload(&cli, "file_nn1", b"plain\n");
+    payload(&cli, "file_bn1", b"other\n");
+    std::fs::write(
+        cli.root.join("mget.json"),
+        mget_reply(&[(
+            "om_nn1",
+            "post",
+            "<file key=\"file_nn1\"/> <file key=\"file_bn1\" name=\"../escape.txt\"/>",
+        )])
+        .to_string(),
+    )
+    .unwrap();
+    let mut event = question("om_nn1", "");
+    event["message_type"] = json!("post");
+    event["content"] = json!("[文件]");
+    cli.push_event(&event);
+    let (_key, _text, files) = first_admission(&state, &id).await;
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(staged_name(&files[0]), "file_nn1.bin", "{}", files[0]);
+    until(|| {
+        cli.replies().iter().any(|(_, text)| {
+            text.contains("../escape.txt：文件名无法作为附件名使用") && !text.contains("file_nn1")
+        })
+    })
+    .await;
 }

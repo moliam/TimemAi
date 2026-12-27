@@ -3,6 +3,15 @@
 
 Emits one NDJSON event per line of the file $LARK_MOCK_EVENTS on `event consume`;
 records `im +messages-reply` calls (one JSON per line) into $LARK_MOCK_REPLIES.
+
+Attachments follow the real CLI's contract: `im +messages-mget` answers with
+`data.messages[]` (the message by its id, `content` the rendered text), and
+`im +messages-resources-download` writes the resource to `--output` and
+answers with `data.saved_path` / `data.size_bytes`. What a message's
+resources are comes from $LARK_MOCK_RESOURCES (a JSON object: message id ->
+{"content": rendered text, "files": {file key: path}}); a key with no file
+fails like a token that expired, and LARK_MOCK_DOWNLOAD_FAIL makes every
+download fail that way. $LARK_MOCK_MGET_FAIL fails every lookup instead.
 """
 import json
 import os
@@ -108,13 +117,41 @@ if args[:2] == ["event", "consume"]:
                     sys.exit(0)
     sys.exit(0)
 if args[:2] == ["im", "+messages-mget"]:
-    # No attachment lookup in this mock: the Host's two-hop attachment path
-    # starts here and must take its local refusal branch, so the call fails
-    # the way a real `lark-cli` reports an unreachable message.
-    sys.stderr.write("[mget] mock has no message lookup\n")
-    sys.stderr.flush()
-    print(json.dumps({"ok": False, "error": {"code": 234006, "msg": "message not found"}}))
-    sys.exit(1)
+    # Like the real CLI: `data.messages[]`, the message by its id, with the
+    # rendered `content` (an image `![Image](img_...)`, a file
+    # `<file key="file_..." name="..."/>`), and the thread's replies, if any,
+    # under the host message — never in place of it.
+    if os.environ.get("LARK_MOCK_MGET_FAIL"):
+        sys.stderr.write("[mget] mock: message not found\n")
+        sys.stderr.flush()
+        print(json.dumps({"ok": False, "error": {"code": 234006, "msg": "message not found"}}))
+        sys.exit(1)
+    ids = args[args.index("--message-ids") + 1].split(",") if "--message-ids" in args else []
+    table = json.load(open(os.environ["LARK_MOCK_RESOURCES"])) if os.environ.get("LARK_MOCK_RESOURCES") else {}
+    messages = [{"message_id": (table.get(m) or {}).get("returned_id", m), "msg_type": "post", "content": (table.get(m) or {}).get("content", "")} for m in ids]
+    print(json.dumps({"ok": True, "data": {"messages": messages, "total": len(messages)}}))
+    sys.exit(0)
+if args[:2] == ["im", "+messages-resources-download"]:
+    # Like the real CLI: the resource is saved at --output and the reply names
+    # it; a key the table does not hold, or any key under
+    # LARK_MOCK_DOWNLOAD_FAIL, fails like a lost token (non-zero, no envelope).
+    key = args[args.index("--file-key") + 1] if "--file-key" in args else ""
+    out = args[args.index("--output") + 1] if "--output" in args else ""
+    if os.environ.get("LARK_MOCK_DOWNLOAD_LOG"):
+        with open(os.environ["LARK_MOCK_DOWNLOAD_LOG"], "a") as log:
+            print(key, file=log)
+    table = json.load(open(os.environ["LARK_MOCK_RESOURCES"])) if os.environ.get("LARK_MOCK_RESOURCES") else {}
+    source = None
+    for entry in table.values():
+        source = (entry.get("files") or {}).get(key, source)
+    if os.environ.get("LARK_MOCK_DOWNLOAD_FAIL") or source is None or not out:
+        sys.stderr.write("[download] mock: token expired\n")
+        sys.stderr.flush()
+        sys.exit(1)
+    import shutil
+    shutil.copyfile(source, out)
+    print(json.dumps({"ok": True, "data": {"saved_path": out, "size_bytes": os.path.getsize(out)}}))
+    sys.exit(0)
 if args[:3] == ["im", "reactions", "create"]:
     assert args[args.index("--as") + 1] == "bot"
     rec = {"message_id": args[args.index("--message-id") + 1], "profile": profile,

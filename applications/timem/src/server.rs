@@ -189,7 +189,7 @@ const MAX_MEM_TEMPORARY_ITEMS: usize = 100;
 const MAX_SESSION_MESSAGES: usize = 2_000;
 const MAX_SESSION_TURNS: usize = 200;
 const MAX_TURN_USER_ENTRIES: usize = 200;
-const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 /// Hard cap for a persisted per-session prompt context snapshot. When the
 /// serialized snapshot exceeds it, the context is not restored after restart
 /// (the session starts from an empty dynamic context instead of failing).
@@ -14984,7 +14984,7 @@ fn send_queued_message_now(
                 return Err(error);
             }
         };
-        let images = match turn_image_parts(&payload.attachments) {
+        let images = match turn_image_parts_for(state, session_id, &payload.attachments) {
             Ok(images) => images,
             Err(error) => {
                 reject_queued_dispatch(state, session_id, &item.command_id, &payload.turn_id);
@@ -15033,7 +15033,7 @@ fn send_queued_message_now(
     let uploaded_context = uploaded_files_context(&item.payload.attachments, spec);
     let role_context = worker_roles_context(&item.payload.worker_roles);
     let image_context = image_attachments_note(&item.payload.attachments);
-    let supplement_images = turn_image_parts(&item.payload.attachments)?;
+    let supplement_images = turn_image_parts_for(state, session_id, &item.payload.attachments)?;
     let additional_context = combine_additional_contexts([
         uploaded_context.as_deref(),
         image_context.as_deref(),
@@ -15409,14 +15409,16 @@ fn dispatch_next_turn_intent_if_ready(state: &AppState, session_id: &str) {
             return;
         }
     };
-    if let Err(error) = turn_image_parts(&payload.attachments).and_then(|images| {
-        worker.run_turn_with_command_id_and_images(
-            payload.text,
-            context,
-            Some(intent.command_id.clone()),
-            images,
-        )
-    }) {
+    if let Err(error) =
+        turn_image_parts_for(state, session_id, &payload.attachments).and_then(|images| {
+            worker.run_turn_with_command_id_and_images(
+                payload.text,
+                context,
+                Some(intent.command_id.clone()),
+                images,
+            )
+        })
+    {
         reject_queued_dispatch(state, session_id, &intent.command_id, &payload.turn_id);
         publish_core_semantic(
             state,
@@ -15992,7 +15994,7 @@ fn redeliver_recorded_turn(
     } else {
         let context =
             session_context_with_roles(state, session_id, &entry.attachments, &entry.worker_roles)?;
-        let images = turn_image_parts(&entry.attachments)?;
+        let images = turn_image_parts_for(state, session_id, &entry.attachments)?;
         worker.run_turn_with_command_id_and_images(
             entry.text.clone(),
             context,
@@ -16159,7 +16161,7 @@ fn try_append_scoped_turn_supplement(
     // anchored to this supplement's user block; before this they only rode as
     // a filename and the model had to guess it could not see them.
     let image_context = image_attachments_note(&selected_attachments);
-    let supplement_images = turn_image_parts(&selected_attachments)?;
+    let supplement_images = turn_image_parts_for(state, session_id, &selected_attachments)?;
     let additional_context = combine_additional_contexts([
         uploaded_context.as_deref(),
         image_context.as_deref(),
@@ -17083,7 +17085,7 @@ fn submit_turn_with_kind_and_scope_with_mail_card(
                     &attachments,
                     &session_prompt_boundaries(state, session_id)?,
                 );
-                let external_images = turn_image_parts(&attachments)?;
+                let external_images = turn_image_parts_for(state, session_id, &attachments)?;
                 let mut supplement = agent_core::UserSupplement::runtime(text, external_context)
                     .with_images(external_images);
                 supplement.external_request_id = Some(key.to_string());
@@ -17110,7 +17112,7 @@ fn submit_turn_with_kind_and_scope_with_mail_card(
                 command_id.map(str::to_string),
             )
         } else {
-            turn_image_parts(&attachments).and_then(|images| {
+            turn_image_parts_for(state, session_id, &attachments).and_then(|images| {
                 worker.run_turn_with_command_id_and_images(
                     text,
                     additional_context,
@@ -17332,7 +17334,7 @@ fn resolve_work_instruction_decision(
                 &pending.attachments,
                 &session_prompt_boundaries(state, session_id)?,
             );
-            let images = turn_image_parts(&pending.attachments)?;
+            let images = turn_image_parts_for(state, session_id, &pending.attachments)?;
             let token = agent_api::revocation_token(state, session_id, &key)?;
             let mut supplement =
                 agent_core::UserSupplement::runtime(pending.text, context).with_images(images);
@@ -17374,7 +17376,7 @@ fn resolve_work_instruction_decision(
             pending.command_id,
         )?;
     } else {
-        let images = turn_image_parts(&pending.attachments)?;
+        let images = turn_image_parts_for(state, session_id, &pending.attachments)?;
         worker.run_turn_with_command_id_and_images(
             pending.text,
             additional_context,
@@ -18572,6 +18574,55 @@ fn model_endpoint_native_tools_knowledge(endpoint: &ModelEndpointConfig) -> Opti
         agent_core::model_catalog::FunctionCallingSupport::Unsupported
         | agent_core::model_catalog::FunctionCallingSupport::Unknown => None,
     }
+}
+
+/// Whether the catalog documents this endpoint's model as taking image
+/// input: `Some(false)` only when the entry the endpoint names (by catalog
+/// id) matches the endpoint's model and provider and does not list `image`
+/// among its input modalities. The base URL is not part of the match: the
+/// capability is the model's, and a local proxy to the same model has the
+/// same one. `None` for anything the catalog does not say (a model it does
+/// not name is never assumed text-only, and never assumed to see).
+fn model_endpoint_images_knowledge(endpoint: &ModelEndpointConfig) -> Option<bool> {
+    let template = endpoint.catalog_id.as_deref().and_then(|id| {
+        agent_core::model_catalog::models()
+            .iter()
+            .find(|model| model.id == id)
+    })?;
+    let provider = endpoint
+        .requirements
+        .provider
+        .as_deref()
+        .unwrap_or(template.provider.as_str());
+    if endpoint.model != template.model || provider != template.provider {
+        return None;
+    }
+    Some(template.input_modalities.iter().any(|m| m == "image"))
+}
+
+/// Whether images may enter this Agent's model as image parts: what the
+/// catalog documents for the Agent's bound endpoint, and yes when nothing
+/// is documented (a model the catalog does not name is not guessed at).
+fn session_takes_images(state: &AppState, session_id: &str) -> bool {
+    let endpoint_id = {
+        let Ok(sessions) = state.sessions.lock() else {
+            return true;
+        };
+        sessions
+            .get(session_id)
+            .and_then(|session| session.runtime.model_endpoint_id.clone())
+    };
+    let Some(endpoint_id) = endpoint_id else {
+        return true;
+    };
+    let Ok(mem) = state.mem.lock() else {
+        return true;
+    };
+    mem.model_endpoints
+        .iter()
+        .find(|endpoint| endpoint.id == endpoint_id)
+        .and_then(model_endpoint_images_knowledge)
+        .unwrap_or(true)
 }
 
 fn project_model_endpoint_capability(
@@ -22128,6 +22179,28 @@ fn image_attachments_note(attachments: &[WebAttachment]) -> Option<String> {
 /// oversized or unreadable images instead of silently dropping them; only
 /// bounded raster formats become vision input, other files keep their
 /// text-path listing. Callers must invoke this once per turn start.
+/// The image parts of a turn's attachments, or none when the Agent's model
+/// is documented as text-only (the images stay as files in the attachments
+/// context, named and readable, never dropped and never sent as images).
+fn turn_image_parts_for(
+    state: &AppState,
+    session_id: &str,
+    attachments: &[WebAttachment],
+) -> Result<Vec<agent_core::ModelImagePart>, String> {
+    // Nothing to decide for a message without images: no lock is taken.
+    if attachments.is_empty()
+        || !attachments
+            .iter()
+            .any(|a| image_media_type(&a.name).is_some())
+    {
+        return turn_image_parts(attachments);
+    }
+    if !session_takes_images(state, session_id) {
+        return Ok(Vec::new());
+    }
+    turn_image_parts(attachments)
+}
+
 fn turn_image_parts(
     attachments: &[WebAttachment],
 ) -> Result<Vec<agent_core::ModelImagePart>, String> {
@@ -24239,7 +24312,7 @@ fn submit_unconsumed_supplement_handoff(
         }
         Ok((
             external_files_context(&files, &boundaries),
-            turn_image_parts(&files)?,
+            turn_image_parts_for(state, session_id, &files)?,
         ))
     };
     // Mailbox/timer handoffs start a real model request (often the first one
@@ -24278,7 +24351,7 @@ fn submit_unconsumed_supplement_handoff(
                     additional_context,
                     None,
                     external,
-                    turn_image_parts(&attachments)?,
+                    turn_image_parts_for(state, session_id, &attachments)?,
                     &tokens,
                 )
             }
@@ -24288,7 +24361,7 @@ fn submit_unconsumed_supplement_handoff(
             // question. Mailbox/timer handoffs carry no images.
             worker.run_system_turn_with_command_id(input, additional_context, None)
         } else {
-            turn_image_parts(&attachments).and_then(|images| {
+            turn_image_parts_for(state, session_id, &attachments).and_then(|images| {
                 // The original command IDs were already accepted by Core when
                 // the supplements entered the finishing turn. Preserve them on
                 // the Web entries, but use an internal handoff (no external

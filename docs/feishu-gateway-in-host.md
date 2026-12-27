@@ -11,13 +11,17 @@ what was replaced. What the implementation adds on top of the design:
   the same gate a delete closes. The runtime table is the baseline's single
   `Runtime::locked()` state; `retire_link` and `with_key` use it.
 - A downloaded file is checked against the Host's own staging rule
-  (`agent_api::staging_accepts`, the rule `stage` applies) **before** it
-  becomes a permit. A file `stage` would refuse (not a PNG, text with NUL,
-  wrong extension) is refused by the link, the message text is still
-  admitted and the user gets the "unsupported attachment" notice. Without
-  this, `stage` refused the whole request together with its text.
-- The fake `lark-cli` download propagates the size-limit failure as a
-  non-zero exit, as the real CLI does under `RLIMIT_FSIZE`.
+  (`agent_api::staging_accepts`, the rule `stage` applies, split by who is
+  asking: the General API's narrow PNG/TXT rule, or what the Web UI accepts
+  locally for a managed binding) **before** it becomes a permit. A file
+  `stage` would refuse is refused by the link per item, the other resources
+  and the message text are still admitted, and the user gets a notice naming
+  the file and the reason.
+- The fake `lark-cli` speaks the real contract: `+messages-mget` answers
+  `data.messages[]` by id (with `thread_replies` as a distractor) and
+  `+messages-resources-download` writes the resource and answers
+  `data.saved_path`; `$FAKE_DIR/payloads/<file-key>` is one resource's bytes
+  and `$FAKE_DIR/download_fail[/<file-key>]` fails it.
 
 ## Goal
 
@@ -134,38 +138,69 @@ an await.
    restarts it (E6 semantics A and B). `supervise_gateways` is removed: the
    task's own completion is the exit signal.
 
-### Attachments (E6 semantic D, first version: PNG and TXT only)
+### Attachments (E6 semantic D: images and files through the managed binding)
 
-`event consume` renders an image or file message's `content` as human
-readable text without a resource key, so an attachment costs two extra
-short-lived children:
+An image, file, audio, video, media or post message carries its resources
+as keys. The event's own `content` names them first — the raw Feishu JSON
+(`image_key` / `file_key` + `file_name`), or a post's segments in order
+(`img` → `image_key`, `file` / `media` → `file_key`, then unique files in `files[]`) — and only when it is a
+placeholder (`[Image]`, `[富文本]`, …) is the message looked up:
 
 1. `lark-cli [--profile P] im +messages-mget --as bot --message-ids om_…`
-   returns the message with its `image_key` / `file_key`. (`--download-resources`
-   is never used: it writes into a cwd-relative directory.)
-2. `lark-cli … im +messages-resources-download --as bot --message-id om_…
-   --file-key img_… --type image --output /tmp/timem-feishu-<random>/item`
-   writes into a directory the task created for this one download, with
-   `RLIMIT_FSIZE = 2 MiB` on the child.
+   answers `data.messages[]`; the message is found **by its `message_id`**,
+   never the first item, never one of `thread_replies`. Its `content` is the
+   CLI's rendering and is scanned in place for every `![…](img_…)` and
+   `<file key="…" name="…"/>`, so a rich text keeps the order of its mixed
+   parts. A key is taken only as a key (a letter or digit first, then
+   letters, digits, `_`, `-`; at most 128 bytes), from the event as from the
+   rendering.
+2. Each resource is one `lark-cli … im +messages-resources-download --as bot
+   --message-id om_… --file-key … --type image|file --output
+   /tmp/timem-feishu-<random>/item` child into a directory of its own, with
+   `RLIMIT_FSIZE` on the child set to what is left of the message budget.
+   The reply's `data.saved_path` is followed only when it is a plain file
+   directly inside that directory (a link, a directory, `..` or anything
+   outside is refused); otherwise the single plain file in the directory is
+   taken. The read is bounded by the cap, never by the file's reported
+   length, and the directory is removed on every path.
 
-Then: `metadata().len() ≤ 2 MiB` is checked again, the bytes are read, the
-file and its directory are removed, and the bytes are base64-encoded into an
-`Incoming { name, media_type, data_base64 }`. The existing `stage` rules
-apply unchanged: at most 4 attachments per request, 2 MiB of decoded bytes
-in total, PNG magic / ≤ 4096 px a side / ≤ 4 M pixels, TXT UTF-8 without NUL.
-Other media types answer "暂不支持该附件类型，请用文字" and are not admitted.
-The message's content is a caption only when it is real words: lark-cli's
-`[Image]` / `[File]` placeholder, its Feishu-client spellings and the raw
-resource descriptor (a JSON object naming the `image_key` / `file_key`) are
-machine data and read as no caption. An attachment the link could not take
-(`mget` failed, unsupported type, oversize) with no caption is answered by the
-notice alone and nothing is submitted — a source line with no ask never
-reaches the model; the same failure under a real caption sends the notice and
-admits the words on their own; a taken attachment is admitted with or without
-a caption as before.
+**What is taken** (the managed binding's user approved the connection as a
+whole; the General HTTP API's rule — a decodable PNG or a TXT file, 2 MiB —
+is unchanged and applies only to it):
+
+- At most **4 resources per message**; the rest are named in the notice.
+- **8 MiB per image, 20 MiB per file, 20 MiB per message in total**, counted
+  while downloading.
+- The bytes are classified by **magic number first** (PNG, JPEG, GIF, WebP),
+  then by the display name's extension (PDF, CSV/TSV/MD/LOG as `text/plain`,
+  JSON, Office, else `application/octet-stream`). A file whose name claims
+  an image format the bytes are not is refused ("文件内容与图片后缀不符"),
+  so a renamed file never reaches the visual channel; an image under the
+  wrong image name is taken as what it is.
+- An image enters the visual channel only when its header holds up (size
+  read from the header, ≤ 4096 px a side, ≤ 4 M pixels; a PNG is decoded
+  whole) and within the per-turn image budget (16 MiB, 8 images); otherwise
+  it is **kept as a plain file** under `<stem>.image` and the user is told.
+- **The Agent's model decides whether an image is sent as an image part**:
+  when the catalog documents the bound endpoint's model as text-only
+  (catalog id + model + provider match; the base URL is not part of it, so a
+  local proxy to the same model counts), no image part is made and the
+  image stays a named file in the attachments context. A model the catalog
+  does not vouch for is never assumed text-only.
+- A file with no name gets one from its key; a name the Host could not
+  stage (a path, a control character, over 160 chars) is refused **per
+  item**, never the whole message.
+
+**What the user is told**: resources that failed are listed on the message
+by what the user called them, with the reason in the user's words (too many,
+size, not the named image, download failed, path refused, name refused) —
+never the key or the CLI's output. A post keeps its words as the request in
+order, including placeholder posts whose words come from the exact `mget` rendering; a wordless image or file message is a request of its own. Nothing
+taken and no words: the notice alone is the answer and nothing is submitted.
+Stickers have no downloadable resource and answer with their own notice.
 
 `RLIMIT_FSIZE` is set with the `pre_exec` pattern the repository already uses
-(`core/platform/src/linux.rs:170`): `libc::setrlimit(RLIMIT_FSIZE, 2 MiB)` in the
+(`core/platform/src/linux.rs:170`): `libc::setrlimit(RLIMIT_FSIZE, remaining_message_budget)` in the
 child before `exec`. Every `lark-cli` child (consume, probe, mget, download, reply) is a plain
 `tokio::process::Command` with `process_group(0)`, as today, so it stays in the Host's cgroup;
 `process_group` changes the session/process group only.
@@ -244,8 +279,7 @@ Two fakes exist today and both need the real-consume shape:
 - `feishu_process_tests.rs` `SCRIPT` only knows `profile`/`api`; unchanged unless a test
   there starts a link.
 
-The real-consume half lives in `tests/unit/feishu_fake_cli.sh` (embedded with `include_str!`
-so a baseline switch never conflicts), selected through `TIMEM_FEISHU_CLI_PATH`, extended with:
+The real-consume fixture is selected through `TIMEM_FEISHU_CLI_PATH`:
 
 - `event consume`: prints the ready marker on stderr, then the lines of
   `$FAKE_DIR/events.ndjson` on stdout, then blocks reading stdin (exits on
@@ -257,9 +291,9 @@ so a baseline switch never conflicts), selected through `TIMEM_FEISHU_CLI_PATH`,
   arguments to `$FAKE_DIR/reactions.log`; with `$FAKE_DIR/reaction_hold`
   it blocks until `reaction_release`, with `$FAKE_DIR/reaction_fail` it
   exits non-zero.
-- `im +messages-mget`: prints `$FAKE_DIR/mget.json`.
-- `im +messages-resources-download`: writes `$FAKE_DIR/payload.bin` to the
-  `--output` path (or more than 2 MiB when `$FAKE_DIR/oversize` exists).
+- `im +messages-mget`: prints `$FAKE_DIR/mget.json` using `data.messages[]`.
+- `im +messages-resources-download`: selects the key, writes to `--output`,
+  and returns `data.saved_path`.
 
 Cases: ready line gates the landing; a text event is admitted through the
 binding and its replies reach `+messages-reply` once per seq with the

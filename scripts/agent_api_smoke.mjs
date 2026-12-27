@@ -48,6 +48,10 @@ const bulkRounds = [];
 // scenario before the Host starts), never in admission order.
 let bulkOneOrder = [];
 const scopedPrompts = [];
+// Set by the attachments scenario: where the Agent's uploads are and what
+// was there when the model first read them.
+let attachmentUploadsDir = null;
+const attachmentsSeen = [];
 let legacyHttpMessages;
 let localUserMessages;
 let releaseRevocation;
@@ -74,6 +78,18 @@ const model = createServer(async (req, res) => {
     if (parsed.tools.some((t) => t.function?.name === "external_reply")) {
       const frames = JSON.stringify(parsed.messages);
       scopedPrompts.push(frames);
+      // The attachments are on disk while the model reads them (they are
+      // removed with the Turn); record what was there when it asked.
+      if (typeof attachmentUploadsDir === "string" && /om_managed_(?:pdf|image|post)/.test(frames)) {
+        try {
+          for (const name of readdirSync(attachmentUploadsDir)) {
+            const named = name.replace(/^upload_[0-9]+_[0-9]+_/, "");
+            if (!attachmentsSeen.some(([n]) => n === named)) {
+              attachmentsSeen.push([named, readFileSync(join(attachmentUploadsDir, name))]);
+            }
+          }
+        } catch { /* the directory is gone already: nothing to record */ }
+      }
       const keys = [...new Set(Array.from(frames.matchAll(/EXTERNAL_REQUEST_WHILE_WORKING request_id=(req_[0-9a-f]{32})/g), (m) => m[1]))];
       if (frames.includes("first-scoped-marker") && keys.length === 1 && !sentScoped.has(keys[0] + ":final")) {
         await holdFirstScoped;
@@ -112,12 +128,12 @@ const model = createServer(async (req, res) => {
       const key = keys.find((id) => !sentScoped.has(id + ":final") && !bulkReplies.has(id));
       if (key) {
         const part = frames.split(`request_id=${key}`)[1];
-        const tag = part.split("EXTERNAL_REQUEST_WHILE_WORKING")[0].match(/first-scoped-marker|second-scoped-marker|hello from managed feishu|hello from second feishu|multi-http-marker|held-before-revoke|queued-before-revoke|fresh-after-regrant/)?.[0];
+        const tag = part.split("EXTERNAL_REQUEST_WHILE_WORKING")[0].match(/first-scoped-marker|second-scoped-marker|hello from managed feishu|hello from second feishu|multi-http-marker|held-before-revoke|queued-before-revoke|fresh-after-regrant|om_managed_(?:image|post|pdf)/)?.[0];
         assert(tag, `expected known scoped text for ${key}`);
         if (tag === "held-before-revoke") await revocationGate;
         const final = tag !== "first-scoped-marker" || sentScoped.has(key + ":progress");
         sentScoped.add(key + (final ? ":final" : ":progress"));
-        const reply = tag === "hello from managed feishu" ? finished : `${tag}:${final ? "answer" : "receipt"}`;
+        const reply = tag === "hello from managed feishu" || tag.startsWith("om_managed_") ? finished : `${tag}:${final ? "answer" : "receipt"}`;
         return sse({ tool_calls: [{ index: 0, id: `call_${key}_${final}`, type: "function", function: { name: "external_reply", arguments: JSON.stringify({ request_id: key, reply, final }) } }] }, "tool_call");
       }
     }
@@ -170,7 +186,7 @@ const run = async (args, base = localBase, token) => {
 };
 const endpoint = (id) => ({ id, name: id, model: "agent-api-smoke", api_protocol: "openai-compatible", response_protocol: "xml", base_url: `http://127.0.0.1:${model.address().port}/v1`, api_key: "dummy", max_llm_input_tokens: 100000, max_llm_output_tokens: 2000, stream: true });
 
-async function startHost({ reuseMem, publicMode = false, enabled = true, sessionCount = 1, managed = false, advertisedHost = publicHost, secondProfile = false, managedEvents = null } = {}) {
+async function startHost({ reuseMem, publicMode = false, enabled = true, sessionCount = 1, managed = false, advertisedHost = publicHost, secondProfile = false, managedEvents = null, managedEnv = {} } = {}) {
   const mem = reuseMem ?? await mkdtemp(join(tmpdir(), "timem-agent-api-"));
   const args = ["--no-open", "--space", mem, "--port", String(PORT)];
   if (enabled) args.push("--agent-api");
@@ -184,7 +200,7 @@ async function startHost({ reuseMem, publicMode = false, enabled = true, session
     cwd: mem,
     env: { PATH: managed ? `${join(mem, "bin")}:${process.env.PATH}` : process.env.PATH, ...(managed ? { LARK_MOCK_REPLIES: managedReplies, LARK_MOCK_MANAGED_STOP: `${managedReplies}.stop` } : {}),
         ...(secondProfile ? { LARK_MOCK_SECOND_PROFILE: "second-profile" } : {}),
-        ...(managedEvents ? { LARK_MOCK_MANAGED_EVENTS: managedEvents } : {}), HOME: mem, USERPROFILE: mem, XDG_RUNTIME_DIR: mem, TIMEM_NO_INDEPENDENT_SCOPE: "1", TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native", TIMEM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, TIMEM_MODEL: "agent-api-smoke", TIMEM_WORK_INSTRUCTIONS: "off" },
+        ...(managedEvents ? { LARK_MOCK_MANAGED_EVENTS: managedEvents } : {}), ...(managed ? managedEnv : {}), HOME: mem, USERPROFILE: mem, XDG_RUNTIME_DIR: mem, TIMEM_NO_INDEPENDENT_SCOPE: "1", TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native", TIMEM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, TIMEM_MODEL: "agent-api-smoke", TIMEM_WORK_INSTRUCTIONS: "off" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let logs = "";
@@ -787,23 +803,44 @@ try {
       summary.multiSource = "two-bots+http-same-turn, per-source-replies, legacy-put-refused, general-only-put-both-ways, revoke-isolated";
     } finally { await stop(); }
   }
-  // General file access on: a managed binding still carries no attachment.
-  // The Host does take image/file messages through two CLI hops (lookup, then
-  // download); the mock's `+messages-mget` fails explicitly (no lookup here),
-  // so the Host refuses the attachment. An image with no words of its own then
-  // gets only the local notice on its own message — a bare source line is
-  // never handed to the model — and the text sent after it is answered on its
-  // own message. The General switch grants nothing to the managed binding.
+  // Attachments through the managed binding: an image and a file reach the
+  // model (the image as an image part carrying the real bytes, the file
+  // under its own name in the Agent's upload directory), a wordless image is
+  // a request of its own, a download that fails is named on its message with
+  // the reason and nothing of it reaches the model, and a post keeps its
+  // words and takes its parts in order. The General switch is not what
+  // admits them: the managed binding's own approval is.
   {
-    // The mock model answers only its known markers; reuse the managed one.
-    // lark-cli renders an image message's content as the placeholder "[Image]".
-    const imageEvent = { type: "im.message.receive_v1", message_type: "image", message_id: "om_managed_image", sender_id: "ou_owner",
-      chat_type: "p2p", chat_id: "oc_managed", sender_type: "user", content: "[Image]" };
-    const textEvent = { type: "im.message.receive_v1", message_type: "text", message_id: "om_managed_owner", sender_id: "ou_owner",
-      chat_type: "p2p", chat_id: "oc_managed", sender_type: "user", content: "hello from managed feishu" };
+    // A 1×1 PNG and a CSV the mock serves by key; a PDF the event names
+    // directly. The events arrive in one stream, each on its own message.
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+    const csv = "name,value\na,1\n";
+    const pdf = "%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n";
+    const pngFile = join(tmpdir(), `timem-agent-api-attach-${process.pid}.png`);
+    const csvFile = join(tmpdir(), `timem-agent-api-attach-${process.pid}.csv`);
+    const pdfFile = join(tmpdir(), `timem-agent-api-attach-${process.pid}.pdf`);
+    writeFileSync(pngFile, png); writeFileSync(csvFile, csv); writeFileSync(pdfFile, pdf);
+    const resources = { "om_managed_image": { "content": "![Image](img_smoke_png)", "files": { img_smoke_png: pngFile } },
+      "om_managed_post": { "content": "看这个 <file key=\"file_smoke_csv\" name=\"data.csv\"/> 再比较上一份", "files": { file_smoke_csv: csvFile } },
+      "om_managed_wrong_id": { "returned_id": "om_other_message", "content": "![Image](img_wrong_message)", "files": { img_wrong_message: pngFile } },
+      "om_managed_pdf": { "files": { file_smoke_pdf: pdfFile } }, "om_managed_broken": { "content": "![Image](img_smoke_gone)", "files": {} } };
+    const resourcesFile = join(tmpdir(), `timem-agent-api-attach-resources-${process.pid}.json`);
+    writeFileSync(resourcesFile, JSON.stringify(resources));
+    const event = (type, id, content) => ({ type: "im.message.receive_v1", message_type: type, message_id: id, sender_id: "ou_owner",
+      chat_type: "p2p", chat_id: "oc_managed", sender_type: "user", content });
+    const pdfEvent = event("file", "om_managed_pdf", JSON.stringify({ file_key: "file_smoke_pdf", file_name: "paper.pdf" }));
+    const imageEvent = event("image", "om_managed_image", "[Image]");
+    const postEvent = event("post", "om_managed_post", "[富文本]");
+    const brokenEvent = event("image", "om_managed_broken", "[Image]");
+    const wrongIdEvent = event("image", "om_managed_wrong_id", "[Image]");
+    const downloadLog = `${resourcesFile}.downloads`;
+    const textEvent = event("text", "om_managed_owner", "hello from managed feishu after attachments");
     const eventsFile = join(tmpdir(), `timem-agent-api-general-attach-events-${process.pid}.ndjson`);
-    writeFileSync(eventsFile, [imageEvent, textEvent].map((e) => JSON.stringify(e)).join("\n") + "\n");
-    const { sessionId: a, managedReplies, waitFor, stop } = await startHost({ enabled: false, managed: true, managedEvents: eventsFile });
+    writeFileSync(eventsFile, [pdfEvent, imageEvent, postEvent, brokenEvent, wrongIdEvent, textEvent].map((e) => JSON.stringify(e)).join("\n") + "\n");
+    const { sessionId: a, mem, managedReplies, waitFor, stop } = await startHost({ enabled: false, managed: true, managedEvents: eventsFile,
+      managedEnv: { LARK_MOCK_RESOURCES: resourcesFile, LARK_MOCK_DOWNLOAD_LOG: downloadLog } });
+    attachmentsSeen.length = 0;
+    attachmentUploadsDir = join(mem, "web_uploads", a);
     const settings = async (id, changes) => {
       const r = await fetch(`${localBase}/api/external-access/${id}`, { signal: AbortSignal.timeout(25000),
         headers: { "content-type": "application/json" }, ...(changes ? { method: "PUT", body: JSON.stringify(changes) } : {}) });
@@ -815,36 +852,66 @@ try {
     try {
       const initial = await settings(a);
       assert(initial.body.general_attachments_enabled === false, `file access defaults to denied: ${JSON.stringify(initial.body)}`);
-      // General text access is what authorizes files; both are turned on together
-      // and the managed binding is saved next to them.
+      // General file access stays OFF: the managed binding's attachments are
+      // admitted by the binding's own approval, not by the General switch.
       const saved = await settings(a, { mem_epoch: initial.body.mem_epoch,
         previous: { general_enabled: initial.body.general_enabled, feishu_profiles: [], general_attachments_enabled: false },
-        general_enabled: true, feishu_profiles: ["smoke-profile"], general_attachments_enabled: true });
+        general_enabled: true, feishu_profiles: ["smoke-profile"], general_attachments_enabled: false });
       await connectSaved(a, saved);
-      assert(saved.status === 200 && saved.body.general_attachments_enabled === true && saved.body.general_enabled === true,
-        `General file access saved next to the managed binding: ${JSON.stringify(saved.body)}`);
-      const reread = (await settings(a)).body;
-      assert(reread.general_attachments_enabled === true && reread.general_enabled === true, "file access reads back from the Host");
-      // The image arrives first: its attachment is refused with one local
-      // notice on om_managed_image and nothing of it reaches the model (no
-      // source line, no attachment, no request); the text after it gets its
-      // own final reply on its own message.
-      await waitFor(() => replies().some((r) => r.message_id === "om_managed_owner" && r.key.endsWith(":seq1") && r.text === finished), "text after the image is answered on its own message");
+      assert(saved.status === 200 && saved.body.general_attachments_enabled === false, `General file access stays off: ${JSON.stringify(saved.body)}`);
+      await waitFor(() => replies().some((r) => r.message_id === "om_managed_owner" && r.key.endsWith(":seq1") && r.text === finished), "the text after the attachments is answered on its own message");
       await waitFor(async () => (await api(`/sessions/${a}/status`)).body.busy === false, "Turn finished");
       await sleep(600);
-      const imageReplies = replies().filter((r) => r.message_id === "om_managed_image");
-      assert(imageReplies.length === 1 && imageReplies[0].text === "暂不支持该附件类型，请用文字。" && imageReplies[0].key.endsWith(":attachment") && imageReplies[0].flag === "--text",
-        `exactly one plain-text local refusal notice on the image message: ${JSON.stringify(replies())}`);
-      assert(replies().filter((r) => r.message_id === "om_managed_owner").length === 1, `exactly one reply for the text: ${JSON.stringify(replies())}`);
+      // The four requests (PDF, wordless image, post, text) may share one
+      // Turn and so one or more model rounds; the last round's cumulative
+      // prompt carries all of them. What matters is what each request
+      // carries, read from the round that holds it.
       const scopedSince = scopedPrompts.slice(promptsBefore);
-      assert(!scopedSince.some((f) => f.includes("om_managed_image") || f.includes("飞书附件")), `a wordless refused image never reaches the model: ${JSON.stringify(scopedSince.map((f) => f.slice(0, 160)))}`);
-      assert(scopedSince.some(f => f.includes("hello from managed feishu")) && sentScoped.size === repliesBefore + 1, "exactly one scoped answer for the text after the image");
-      const off = await settings(a, { mem_epoch: reread.mem_epoch,
-        previous: { general_enabled: true, feishu_profiles: ["smoke-profile"], general_attachments_enabled: true },
+      assert(scopedSince.length >= 1, `at least one scoped round: ${scopedSince.length}`);
+      const last = scopedSince.at(-1);
+      for (const id of ["om_managed_pdf", "om_managed_image", "om_managed_post", "hello from managed feishu after attachments"]) {
+        assert(last.includes(id), `the last round carries ${id}: ${last.slice(0, 200)}`);
+      }
+      assert(!last.includes("om_managed_broken") && !last.includes("img_smoke_gone"), `the broken image reaches no request`);
+      // The image is an image part with the real bytes; the PDF and the CSV
+      // are files by name, never image parts.
+      // The image is an image part with the real bytes in the round it
+      // enters; later rounds of the same Turn refer to it by id (the
+      // standing `keep_attachments` rule), which is the model loop's own.
+      const imageRounds = scopedSince.filter((f) => f.includes("om_managed_image"));
+      assert(imageRounds.length >= 1, "the image message reached the model");
+      assert(imageRounds.some((f) => f.includes(`data:image/png;base64,${png.toString("base64")}`)), "the round it enters carries the real bytes as an image part");
+      assert(scopedSince.every((f) => !f.includes("img_smoke_png.png\": image/png") || f.includes("data:image/png;base64,")), "a named image is an image part wherever it is named");
+      assert(last.includes("看这个") && last.includes("再比较上一份") && last.indexOf("看这个") < last.indexOf("再比较上一份"), "the looked-up post retains its words in order");
+      assert(last.includes("paper.pdf") && last.includes("data.csv"), "the PDF and the CSV are named as files");
+      assert(!last.includes("data:application/pdf") && !last.includes("data:text/csv"), "files are not sent as inline data");
+      assert(sentScoped.size === repliesBefore + 4, `four scoped answers (three attachments and the text): ${sentScoped.size - repliesBefore}`);
+      // The files were in the Agent's upload directory under their own
+      // names when the model read them, with the bytes the mock served.
+      const seen = new Map(attachmentsSeen.map(([n, b]) => [n, b]));
+      assert(["img_smoke_png.png", "data.csv", "paper.pdf"].every((n) => seen.has(n)), `the three attachments are staged by name: ${[...seen.keys()]}`);
+      assert(seen.get("paper.pdf").toString("utf8") === pdf, "the PDF's bytes are the file's");
+      assert(seen.get("data.csv").toString("utf8") === csv, "the CSV's bytes are the file's");
+      assert(seen.get("img_smoke_png.png").equals(png), "the image's bytes are the file's");
+      // The broken image: one plain-text notice on its message naming the
+      // reason, and nothing admitted for it (no words of its own).
+      const broken = replies().filter((r) => r.message_id === "om_managed_broken");
+      assert(broken.length === 1 && broken[0].key.endsWith(":attachment") && broken[0].flag === "--text", `exactly one plain-text notice on the broken image's message: ${JSON.stringify(replies())}`);
+      assert(broken[0].text.includes("以下附件未能读取") && broken[0].text.includes("图片") && broken[0].text.includes("下载失败") && !broken[0].text.includes("img_smoke_gone"),
+        `the notice names the resource and the reason, not the key: ${broken[0].text}`);
+      const wrongId = replies().filter((r) => r.message_id === "om_managed_wrong_id");
+      assert(wrongId.length === 1 && wrongId[0].key.endsWith(":attachment") && wrongId[0].text.includes("lookup_failed"), "wrong mget ID is refused on the source message");
+      const attempted = readFileSync(downloadLog, "utf8").trim().split("\n");
+      assert(attempted.includes("img_smoke_gone") && !attempted.includes("img_wrong_message"), `only matching mget resources reach download: ${attempted}`);
+      assert(scopedSince.every((f) => !f.includes("om_managed_wrong_id")), "wrong-ID message never reaches the model");
+      assert(replies().filter((r) => r.message_id === "om_managed_image" && r.key.endsWith(":attachment")).length === 0, "no notice for the taken image");
+      assert(replies().filter((r) => r.message_id === "om_managed_post").length === 1 && replies().find((r) => r.message_id === "om_managed_post").key.endsWith(":seq1"), "the post is answered once by the model");
+      const off = await settings(a, { mem_epoch: (await settings(a)).body.mem_epoch,
+        previous: { general_enabled: true, feishu_profiles: ["smoke-profile"], general_attachments_enabled: false },
         general_enabled: true, feishu_profiles: ["smoke-profile"], general_attachments_enabled: false });
-      assert(off.status === 200 && off.body.general_attachments_enabled === false, "file access can be turned back off");
-      summary.generalAttachments = "managed-binding-refuses-attachment-while-general-files-on, wordless-image-never-reaches-model, text-after-it-answers-on-own-message";
-    } finally { await stop(); await rm(eventsFile, { force: true }); }
+      assert(off.status === 200, "settings still save");
+      summary.attachments = "image-as-image-part-with-real-bytes, pdf-and-csv-as-files-by-name, post-keeps-words-in-order, wordless-image-is-its-own-request, failed-download-named-by-reason-and-not-admitted, wrong-mget-id-not-downloaded, general-switch-not-involved";
+    } finally { await stop(); for (const f of [eventsFile, resourcesFile, downloadLog, pngFile, csvFile, pdfFile]) await rm(f, { force: true }); }
   }
   // Real gateway, one bot: four requests are held by the model, two later
   // ones are answered first through the round-robin wait slices; then 33

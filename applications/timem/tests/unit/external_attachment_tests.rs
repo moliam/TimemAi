@@ -1,5 +1,6 @@
 //! General HTTP file staging and admission compensation.
 use super::*;
+use crate::server::ModelEndpointConfig;
 use agent_core::session_store::{ExternalAccessSettings, FeishuBinding};
 use external_access::Key;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ fn native_staging_rolls_back_partial_batches_and_enforces_decoded_limits() {
         data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
     };
     let exact = item("exact.txt", &vec![b'x'; 2 * 1024 * 1024]);
-    assert!(stage(&state, "session_a", &[exact]).is_ok());
+    assert!(stage(&state, "session_a", false, &[exact]).is_ok());
     let first = || item("report.txt", "合成内容".as_bytes());
     for invalid in [
         item("../wrong.txt", b"x"),
@@ -28,7 +29,7 @@ fn native_staging_rolls_back_partial_batches_and_enforces_decoded_limits() {
         },
     ] {
         assert_eq!(
-            stage(&state, "session_a", &[first(), invalid])
+            stage(&state, "session_a", false, &[first(), invalid])
                 .err()
                 .as_deref(),
             Some("attachment_invalid")
@@ -36,7 +37,7 @@ fn native_staging_rolls_back_partial_batches_and_enforces_decoded_limits() {
         let uploads = state.template.data_dir.join("web_uploads/session_a");
         assert!(std::fs::read_dir(uploads).unwrap().next().is_none());
     }
-    let staged = stage(&state, "session_a", &[first()]).unwrap();
+    let staged = stage(&state, "session_a", false, &[first()]).unwrap();
     let path = std::path::PathBuf::from(&staged.0[0].path);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "合成内容");
     drop(staged);
@@ -111,7 +112,7 @@ fn ask_failure(fault: &str) {
         )
     };
     let (_, token) = revocation_token(&state, &id, &key).unwrap();
-    let sibling = stage(&state, &id, permit.incoming.as_ref().unwrap()).unwrap();
+    let sibling = stage(&state, &id, true, permit.incoming.as_ref().unwrap()).unwrap();
     let expected = match fault {
         "shutdown" => {
             crate::server::primary_worker_handle(&state, &id)
@@ -328,4 +329,302 @@ async fn immediate_scoped_bind_failure_closes_the_recorded_turn() {
     }
     assert_eq!(sequence, ["update", "finish"]);
     assert_eq!(restored.last().unwrap().completion, turn.completion);
+}
+
+// ---------------------------------------------------------------------------
+// What the model may see: the catalog's word on the Agent's endpoint.
+// ---------------------------------------------------------------------------
+
+/// A valid 1×1 PNG.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\xf8\xcf\x00\x00\x02\x02\x01\x00{\t\x81x\x00\x00\x00\x00IEND\xaeB`\x82";
+
+/// An endpoint as the Host stores it, with the identity the catalog would
+/// have to match: model, provider and base URL as the entry documents them.
+fn endpoint(
+    id: &str,
+    catalog_id: Option<&str>,
+    model: &str,
+    base_url: &str,
+) -> ModelEndpointConfig {
+    ModelEndpointConfig {
+        native_compaction: false,
+        native_compaction_observation: None,
+        requirements: Default::default(),
+        catalog_id: catalog_id.map(str::to_owned),
+        id: id.to_owned(),
+        name: id.to_owned(),
+        model: model.to_owned(),
+        api_protocol: "openai-compatible".to_owned(),
+        response_protocol: "xml".to_owned(),
+        base_url: base_url.to_owned(),
+        max_llm_input_tokens: 100_000,
+        max_llm_output_tokens: 10_000,
+        stream: false,
+        allow_cross_origin_redirects: false,
+        private_ca_pem: String::new(),
+        api_key: String::new(),
+        http_headers: Default::default(),
+        request_fields: Default::default(),
+        reasoning_effort: None,
+        capability_probe: None,
+        function_calling: true,
+    }
+}
+
+/// The Agent's endpoint decides whether an image reaches the model as an
+/// image part: a model the catalog documents as text-only gets none (the
+/// image stays a named file in the attachments), a model documented for
+/// images gets it, and a model the catalog does not vouch for (no entry,
+/// or one whose model/provider/URL does not match) is never assumed
+/// text-only.
+#[test]
+fn a_text_only_model_gets_no_image_parts_and_keeps_the_image_as_a_file() {
+    use base64::Engine as _;
+    let state = crate::server::tests::routing_test_state();
+    let id = crate::server::tests::register_real_worker(&state, "session_images");
+    let png = Incoming {
+        name: "shot.png".into(),
+        media_type: "image/png".into(),
+        data_base64: base64::engine::general_purpose::STANDARD.encode(PNG),
+    };
+    let files = stage(&state, id.as_str(), true, &[png]).unwrap();
+    let attachments = files.0.clone();
+    assert_eq!(attachments.len(), 1);
+    let text_only = endpoint(
+        "ds",
+        Some("ds-v4-pro"),
+        "deepseek-v4-pro",
+        "https://api.deepseek.com",
+    );
+    let sees = endpoint(
+        "glm",
+        agent_core::model_catalog::models()
+            .iter()
+            .find(|m| m.input_modalities.iter().any(|x| x == "image"))
+            .map(|m| m.id.as_str()),
+        // The entry's own model and URL, so the catalog vouches for it.
+        agent_core::model_catalog::models()
+            .iter()
+            .find(|m| m.input_modalities.iter().any(|x| x == "image"))
+            .map(|m| m.model.as_str())
+            .unwrap(),
+        agent_core::model_catalog::models()
+            .iter()
+            .find(|m| m.input_modalities.iter().any(|x| x == "image"))
+            .and_then(|m| m.protocols.first())
+            .map(|p| p.base_url.as_str())
+            .unwrap(),
+    );
+    let mut mem = state.mem.lock().unwrap();
+    mem.model_endpoints = vec![
+        text_only,
+        sees.clone(),
+        // The catalog id of a text-only entry on an endpoint whose model is
+        // not that entry's: the catalog says nothing about this endpoint.
+        endpoint(
+            "mismatch",
+            Some("ds-v4-pro"),
+            "some-other-model",
+            "https://api.deepseek.com",
+        ),
+    ];
+    drop(mem);
+    let bind = |endpoint_id: &str| {
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(id.as_str())
+            .unwrap()
+            .runtime
+            .model_endpoint_id = Some(endpoint_id.to_owned());
+    };
+    // A documented text-only model: no image part, and the file is still
+    // there for the Agent to open.
+    bind("ds");
+    assert!(
+        super::super::turn_image_parts_for(&state, id.as_str(), &attachments)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(std::path::Path::new(&attachments[0].path).exists());
+    // A documented vision model: the image part, with the real bytes.
+    bind("glm");
+    let parts = super::super::turn_image_parts_for(&state, id.as_str(), &attachments).unwrap();
+    assert_eq!(parts.len(), 1, "{:?}", parts.len());
+    // An endpoint the catalog does not vouch for is not guessed at.
+    bind("mismatch");
+    assert_eq!(
+        super::super::turn_image_parts_for(&state, id.as_str(), &attachments)
+            .unwrap()
+            .len(),
+        1
+    );
+    // No endpoint bound at all: the standing rule, images go.
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(id.as_str())
+        .unwrap()
+        .runtime
+        .model_endpoint_id = None;
+    assert_eq!(
+        super::super::turn_image_parts_for(&state, id.as_str(), &attachments)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Fix the interleaving at the staging boundary: the Host saw a busy
+/// turn, but its worker mailbox is already closed when admission tries it.
+/// Close that turn before enqueueing and require the real fallback to take
+/// the original file. Ask keeps the new turn from starting asynchronously.
+#[tokio::test]
+async fn a_staged_row_keeps_its_bytes_when_a_closed_busy_turn_falls_back() {
+    use crate::server::{tests, WorkInstructionLoadMode};
+    use base64::Engine as _;
+    let state = tests::routing_test_state();
+    let id = tests::register_real_worker(&state, "stage_gap");
+    let old_turn = "old_busy_turn";
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&id).unwrap();
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
+        session.external_access.general_enabled = Some(true);
+        session.external_access.general_attachments_enabled = true;
+        std::fs::write(
+            std::path::Path::new(&session.current_dir).join("AGENTS.md"),
+            "guide",
+        )
+        .unwrap();
+        session.active_turn_id = Some(old_turn.into());
+        session.turns.push(WebTurn {
+            preview: None,
+            turn_id: old_turn.into(),
+            state: "running".into(),
+            created_at_ms: 1,
+            interrupted_at_ms: None,
+            user_entries: Vec::new(),
+            events: Vec::new(),
+            final_answer: None,
+            completion: None,
+            events_slimmed: false,
+            history_event_count: 0,
+            file_changes: None,
+            work_diagrams: Default::default(),
+            file_change_state: Default::default(),
+        });
+    }
+    let permit = Access {
+        epoch: *state.mem_epoch.read().unwrap(),
+        key: None,
+        binding: None,
+        file_generation: state.sessions.lock().unwrap()[&id].file_generation.clone(),
+        result_scope: None,
+        requires_files: true,
+        incoming: Some(Arc::new(vec![Incoming {
+            name: "shot.png".into(),
+            media_type: "image/png".into(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(PNG),
+        }])),
+    };
+    let mut staged = None;
+    let new_turn = super::submit_scoped_after_stage(
+        &state,
+        &id,
+        &permit.command_id("stage_gap"),
+        "with attachment".into(),
+        &permit,
+        |key| {
+            let path = state.agent_api.scoped.lock().unwrap()[key].files.0[0]
+                .path
+                .clone();
+            assert_eq!(std::fs::read(&path).unwrap(), PNG);
+            super::close_turn(&state, &id, Some(old_turn));
+            {
+                let mut sessions = state.sessions.lock().unwrap();
+                let session = sessions.get_mut(&id).unwrap();
+                session.active_turn_id = None;
+                session.turns[0].state = "interrupted".into();
+            }
+            assert_eq!(
+                std::fs::read(&path).expect("old turn released a newly staged file"),
+                PNG
+            );
+            staged = Some((key.to_owned(), path));
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_ne!(new_turn.turn_id, old_turn);
+    let (key, path) = staged.unwrap();
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let pending = sessions[&id]
+            .pending_work_instruction_turn
+            .as_ref()
+            .unwrap();
+        assert_eq!(pending.external_key.as_deref(), Some(key.as_str()));
+        assert_eq!(pending.attachments[0].path, path);
+    }
+    assert_eq!(
+        state.agent_api.scoped.lock().unwrap()[&key].turn,
+        new_turn.turn_id
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), PNG);
+    super::close_turn(&state, &id, Some(&new_turn.turn_id));
+    assert!(!std::path::Path::new(&path).exists());
+}
+
+#[test]
+fn session_wide_close_refuses_staging_install_and_never_revives_the_row() {
+    use base64::Engine as _;
+    let state = crate::server::tests::routing_test_state();
+    let id = "session_a";
+    let (context, worker) = crate::server::primary_worker_scope(&state, id).unwrap();
+    let token = agent_core::ExternalRequestRevocation::new();
+    let permit = Access {
+        epoch: *state.mem_epoch.read().unwrap(),
+        key: None,
+        binding: None,
+        file_generation: Default::default(),
+        result_scope: None,
+        requires_files: false,
+        incoming: None,
+    };
+    super::pre_bind_row(
+        &mut state.agent_api.scoped.lock().unwrap(),
+        "request".into(),
+        "command".into(),
+        id,
+        context,
+        worker,
+        &token,
+        &permit,
+    );
+    let files = stage(
+        &state,
+        id,
+        true,
+        &[Incoming {
+            name: "shot.png".into(),
+            media_type: "image/png".into(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(PNG),
+        }],
+    )
+    .unwrap();
+    let path = std::path::PathBuf::from(&files.0[0].path);
+    super::close_turn(&state, id, None);
+    assert_eq!(
+        super::install_staged_files(&state, id, "request", files).unwrap_err(),
+        "external_request_closed"
+    );
+    assert_eq!(
+        super::bind_turn(&state, id, "new", "request").unwrap_err(),
+        "external_request_closed"
+    );
+    assert!(token.is_revoked());
+    assert!(!path.exists());
 }
