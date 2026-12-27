@@ -120,6 +120,8 @@ import {
   X,
   AlarmClock,
   NotebookPen,
+  ArrowDownLeft,
+  ArrowUpRight,
   Mail,
   Pause,
   Play,
@@ -23328,7 +23330,8 @@ function renderUserEntryMessage(entry: WebTurnUserEntry) {
       ? entry.mail_card : undefined;
     const mail = outgoing ? { sender: "", body: entry.kind === "mailbox_out" && card ? entry.text : "" }
       : entry.kind === "mailbox_status" ? null : parseMailboxEntryText(entry.text);
-    const glyph = <Mail className="mailbox-entry-glyph" size={12} strokeWidth={1.75} aria-hidden="true" />;
+    const Glyph = !mail ? Mail : outgoing ? ArrowUpRight : ArrowDownLeft;
+    const glyph = <Glyph className="mailbox-entry-glyph" size={12} strokeWidth={2} aria-hidden="true" />;
     if (!mail) {
       return (
         <div className="mailbox-entry-head">
@@ -23341,7 +23344,9 @@ function renderUserEntryMessage(entry: WebTurnUserEntry) {
     const sender = card?.sender ?? { id: mail.sender };
     return (
       <div className="mail-card">
-        <div className="mailbox-entry-head">{glyph}Mail</div>
+        <div className="mailbox-entry-head">
+          {glyph}{outgoing ? t("mailbox.cardOutgoing") : t("mailbox.cardIncoming")}
+        </div>
         <dl>
           <MailPartyLine label={t("mailbox.cardSender")}>
             {sender.id ? <MailPartyRow party={sender} /> : t("mailbox.cardUnknown")}

@@ -396,13 +396,13 @@ async function main() {
     assert(await exists(`${plain} .user-supplement-line .mailbox-entry-head`), "mid-turn mail missing from the work stream");
     const streamMail = await browser.evaluate(`Array.from(document.querySelectorAll('${plain} .user-supplement-line')).filter(line => line.querySelector('.mailbox-entry-head')).map(line => line.textContent)`);
     assert(streamMail.length === 2, `expected the mail and its receipt in the stream: ${JSON.stringify(streamMail)}`);
-    assert(streamMail.some(text => text.includes("id_peer") && text.includes("请顺便检查 README。")), `mail sender/body missing: ${JSON.stringify(streamMail)}`);
+    assert(streamMail.some(text => text.startsWith("收件") && text.includes("id_peer") && text.includes("请顺便检查 README。")), `mail sender/body missing: ${JSON.stringify(streamMail)}`);
     assert(streamMail.includes("已读通知"), `mailbox receipt missing or duplicated: ${JSON.stringify(streamMail)}`);
     assert(await browser.evaluate(`Array.from(document.querySelectorAll('.mailbox-entry-head')).every(head => {
       const icon = head.firstElementChild;
       return icon?.matches('svg.mailbox-entry-glyph') && icon.getAttribute('aria-hidden') === 'true'
         && getComputedStyle(icon).display === 'inline-block' && !head.querySelector('.mailbox-entry-badge');
-    })`), "mail cards and receipts must lead with a small inline envelope");
+    })`), "mail cards and receipts must lead with a small inline icon");
     const streamMailBounds = async (expanded) => {
       const line = `${plain} .user-supplement-line:has(.mailbox-entry-head)`;
       if (expanded) await browser.evaluate(`document.querySelector('${line} .system-entry-toggle')?.click()`);
@@ -432,7 +432,8 @@ async function main() {
     assert(await browser.evaluate(`(() => {
       const el = document.querySelector('${statusCard}');
       const parties = el.querySelectorAll('.mail-party-status');
-      return parties.length === 2 && parties[0].offsetTop === parties[1].offsetTop
+      return el.querySelector('.mailbox-entry-head').textContent === '发件'
+        && parties.length === 2 && parties[0].offsetTop === parties[1].offsetTop
         && [...parties].every(p => p.textContent === '✓' && p.classList.contains('accepted') && p.getAttribute('aria-label'))
         && el.querySelector('.mail-party-separator')?.textContent.trim() === ';'
         && el.textContent.includes('id_only') && !el.textContent.includes('FORBIDDEN_BODY')
@@ -461,7 +462,9 @@ async function main() {
       assert(await browser.evaluate(`[...document.querySelectorAll('${group} .mail-parties')].every(e => e.clientHeight > 24 && e.scrollWidth <= e.clientWidth + 1) && !document.querySelector('${group} .system-entry-text.expanded')`), "unfolded identities must wrap without opening the body");
       const result = await browser.evaluate(`(() => {
         const card = document.querySelector('${group}');
-        return { identities: [...card.querySelectorAll('.mail-party-identity')].map(e => e.textContent),
+        const head = card.querySelector('.mailbox-entry-head');
+        return { direction: head.textContent, headFits: head.scrollWidth <= head.clientWidth + 1,
+          identities: [...card.querySelectorAll('.mail-party-identity')].map(e => e.textContent),
           subdued: parseFloat(getComputedStyle(card.querySelector('.mailbox-entry-head')).fontSize) < parseFloat(getComputedStyle(card.querySelector('.system-entry-text-body')).fontSize),
           labels: [...card.querySelectorAll('dt')].map(e => e.textContent),
           names: [...card.querySelectorAll('.mail-party-name')].map(e => e.textContent),
@@ -470,12 +473,23 @@ async function main() {
           body: card.querySelector('.system-entry-text-body').textContent,
           fits: [...card.querySelectorAll('.mail-party-identity, bdi')].every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1) };
       })()`);
-      assert(result.fits && result.subdued && result.identities.join() === [`小明(${longMailId}a)`, `小明(${longMailId})`, "id_c"].join() && result.names.join() === "小明,小明"
+      assert(result.direction === "收件" && result.headFits && result.fits && result.subdued && result.identities.join() === [`小明(${longMailId}a)`, `小明(${longMailId})`, "id_c"].join() && result.names.join() === "小明,小明"
         && result.labels.join() === "发起者,接收方" && result.statuses.join() === "✓,投递失败" && result.acceptedNames.join() === "img|已投递|已投递" && result.body === groupBody,
         `mail card at ${width}: ${JSON.stringify(result)}`);
       await click(`document.querySelectorAll('${buttons}').forEach(button => button.click())`);
     }
     await browser.call("Emulation.clearDeviceMetricsOverride", {});
+
+    // The same recipients and delivery evidence can occur in either direction.
+    const sent = groupTurn();
+    const sentEntry = sent.user_entries[0];
+    sentEntry.kind = "mailbox_out";
+    sentEntry.mail_card.direction = "out";
+    sentEntry.text = groupBody;
+    host.broadcast({ type: "turn_updated", session_id: "session-1", turn: sent });
+    await waitFor(() => browser.evaluate(`document.querySelector('${group} .mailbox-entry-head')?.textContent === '发件'`), "outgoing body must be labelled as outgoing");
+    host.broadcast({ type: "turn_updated", session_id: "session-1", turn: groupTurn() });
+    await waitFor(() => browser.evaluate(`document.querySelector('${group} .mailbox-entry-head')?.textContent === '收件'`), "replayed incoming mail must restore its direction");
 
     // Dynamic content: the Host re-projects the same turn with a different
     // party list. A field that no longer overflows must drop its toggle (even

@@ -1274,6 +1274,8 @@ export const zh = {
     sessionIdLabel: "本 Agent ID",
     headerHint: "在 AI 提示词中提供 Agent ID，即可与其他 Agent 协作。",
     entryTag: "邮箱",
+    cardIncoming: "收件",
+    cardOutgoing: "发件",
     cardSender: "发起者",
     cardRecipients: "接收方",
     cardUnknown: "未知",

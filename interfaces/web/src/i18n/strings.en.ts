@@ -1268,6 +1268,8 @@ export const en: Strings = {
     sessionIdLabel: "This Agent’s ID",
     headerHint: "Cross-Agent info: mention an Agent ID in the AI prompt to collaborate across Agents.",
     entryTag: "Mailbox",
+    cardIncoming: "Incoming",
+    cardOutgoing: "Outgoing",
     cardSender: "Sender",
     cardRecipients: "Recipients",
     cardUnknown: "Unknown",

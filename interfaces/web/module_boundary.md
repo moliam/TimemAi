@@ -11,6 +11,8 @@ Before changing this module, read `docs/turn-state-projection-architecture.md` f
 It may contain:
 
 - Opening and mid-turn Mail cards show `name(id)` or just the ID when unnamed.
+  Use the Host entry kind for the localized incoming (↙) or outgoing (↗)
+  heading, including outbound metadata-only cards. Receipt notices keep their envelope.
   Separate recipients inline with semicolons. Sender and recipient lines each
   collapse independently only when they overflow; this is local display state.
   A recipient the Host accepted shows a bare ✓ (`role="img"` so assistive tech names it from aria-label; wording kept as title/aria);
