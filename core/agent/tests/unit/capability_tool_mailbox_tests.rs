@@ -305,6 +305,9 @@ fn mailbox_send_reports_the_runtime_assigned_id() {
     );
     let sent = runtime.topics.first().expect("send topic");
     assert_eq!(sent.payload["op"], "send");
+    // The send topic names its calling tool so the Host can show a body only
+    // for mail the model wrote here (never an emit_content forward).
+    assert_eq!(sent.payload["source"], "mailbox", "{sent:?}");
     assert!(
         sent.payload.get("mail_id").is_none(),
         "the tool must not invent a mail id: {sent:?}"

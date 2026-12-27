@@ -1361,6 +1361,11 @@ struct WebTurnUserEntry {
     delivery_state: Option<ChatCommandDeliveryState>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     worker_roles: Vec<WorkerRole>,
+    /// Structured mail identity for interfaces that draw a sender/recipients
+    /// card; present only for entries the Host could prove (see
+    /// `StoredMailCard`). Never inferred from the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mail_card: Option<agent_core::session_store::StoredMailCard>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -9609,6 +9614,7 @@ fn interrupted_turn_from_queued_message(
                 command_id: Some(item.command_id.clone()),
                 delivery_state: Some(ChatCommandDeliveryState::Recorded),
                 worker_roles: payload.worker_roles.clone(),
+                mail_card: None,
             }],
             events: Vec::new(),
             final_answer: None,
@@ -10049,6 +10055,7 @@ fn append_runtime_restart_history_marker(state: &AppState, session_id: &str) -> 
             kind: Some(RUNTIME_RESTART_HISTORY_KIND.to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: RUNTIME_RESTART_HISTORY_CONTENT.to_string(),
         },
     )
@@ -10374,6 +10381,7 @@ fn restored_turns_from_history_records(records: Vec<ChatHistoryRecord>) -> Vec<W
                 kind,
                 command_id,
                 delivery_state,
+                mail_card,
                 content,
             } => {
                 if role == ChatHistoryRole::System {
@@ -10423,6 +10431,7 @@ fn restored_turns_from_history_records(records: Vec<ChatHistoryRecord>) -> Vec<W
                         command_id,
                         delivery_state,
                         worker_roles: Vec::new(),
+                        mail_card,
                     }),
                     ChatHistoryRole::Assistant => {
                         turn.final_answer = Some(content);
@@ -10652,6 +10661,8 @@ fn history_user_entry_kind(kind: Option<&str>) -> &str {
             | "timer"
             | "mailbox"
             | "mailbox_status"
+            | "mailbox_out"
+            | "mailbox_out_status"
             | "resource_observation"
             | "choice_timeout"
             | agent_api::EXTERNAL_SUPPLEMENT_KIND),
@@ -13242,7 +13253,15 @@ fn mailbox_tick(state: &AppState) {
                     .and_then(|worker| worker.queue_runtime_note(prompt))
                     .is_ok()
             } else {
-                deliver_mailbox_prompt(state, &session_id, &prompt, "mailbox").is_ok()
+                deliver_incoming_mail_with_card(
+                    state,
+                    &session_id,
+                    &prompt,
+                    &self_name,
+                    &mail.from,
+                    &mail.id,
+                )
+                .is_ok()
             };
             if delivered {
                 mailbox.entries[index].state = "read".to_string();
@@ -13324,6 +13343,236 @@ fn mailbox_tick(state: &AppState) {
 
 /// Mailbox delivery mirrors the timer immediate branch: an active turn
 /// receives the prompt as a supplement; an idle session starts a fresh turn.
+/// Outgoing card for one send the Host just performed. Recipient status comes
+/// only from the per-recipient loop (`failed_recipients`) and the spool writes
+/// that succeeded; `unresolved_team_members` never yields a card because the
+/// whole send was refused before any recipient. `body` is `Some` only when the
+/// send topic proved it came from the `mailbox` tool; `emit_content` forwards
+/// and pre-`source` events get a card without a body. The entry joins the
+/// turn that is active right now or is not shown at all: an out card is never
+/// appended to a finished or "most recent" turn.
+fn attach_outgoing_mail_card(
+    state: &AppState,
+    session_id: &str,
+    sender_mailbox: &str,
+    mail_id: &str,
+    recipients: &[String],
+    failed_recipients: &[String],
+    body: Option<&str>,
+) {
+    let card = agent_core::session_store::StoredMailCard {
+        version: 1,
+        direction: agent_core::session_store::StoredMailDirection::Out,
+        mail_id: mail_id.to_string(),
+        sender: agent_core::session_store::StoredMailParty {
+            id: sender_mailbox.to_string(),
+            name: state.sessions.lock().ok().and_then(|sessions| {
+                sessions
+                    .get(session_id)
+                    .map(|session| session.display_name.clone())
+            }),
+            status: agent_core::session_store::StoredMailStatus::Unknown,
+        },
+        recipients: recipients
+            .iter()
+            .map(|recipient| {
+                let name = local_display_name_by_mailbox(state, recipient);
+                agent_core::session_store::StoredMailParty {
+                    id: recipient.clone(),
+                    name,
+                    status: if failed_recipients.contains(recipient) {
+                        agent_core::session_store::StoredMailStatus::Failed
+                    } else {
+                        agent_core::session_store::StoredMailStatus::Accepted
+                    },
+                }
+            })
+            .collect(),
+    };
+    let text = body.unwrap_or_default().to_string();
+    let entry_kind = if body.is_some() {
+        "mailbox_out"
+    } else {
+        "mailbox_out_status"
+    };
+    // Display only: the card is appended to the active turn directly, never
+    // queued as a model supplement (the model already wrote this mail). The
+    // expected turn id pins it to the turn that was active when the card was
+    // built, so a turn that finished in between leaves the card unshown.
+    let active_turn_id = state.sessions.lock().ok().and_then(|sessions| {
+        sessions
+            .get(session_id)
+            .and_then(current_turn_id)
+            .map(str::to_string)
+    });
+    let appended = active_turn_id.and_then(|expected| {
+        append_turn_user_entry_with_attachments_scoped(
+            state,
+            session_id,
+            TurnUserEntryInput {
+                kind: entry_kind,
+                text,
+                // Display-only card: `Some(&[])` selects no attachment. `None`
+                // means "take every pending attachment" and would bind the
+                // user's not-yet-sent composer files to the card and clear them.
+                attachments: Vec::new(),
+                attachment_ids: Some(&[]),
+                command_id: None,
+                worker_roles: Vec::new(),
+                mail_card: Some(card),
+            },
+            Some(&expected),
+        )
+        .ok()
+    });
+    if let Some(turn) = appended {
+        publish_semantic(
+            state,
+            WireEvent::TurnUpdated {
+                session_id: session_id.to_string(),
+                turn,
+            },
+        );
+    } else {
+        state.runtime_log.record(
+            "mailbox_out_card_without_active_turn",
+            json!({ "session_id": session_id, "mail_id": mail_id }),
+        );
+    }
+}
+
+/// Display name of the local Agent that owns `mailbox_name`, as the Host sees
+/// it now. One lock, then at most one cached mailbox-state read per session
+/// until the first hit; `None` for a cross-instance or deleted sender so the
+/// interface shows the raw id instead of a guess. Never call it while holding
+/// the sessions lock.
+fn local_display_name_by_mailbox(state: &AppState, mailbox_name: &str) -> Option<String> {
+    let bare = crate::mailbox::normalize_mailbox_id(mailbox_name);
+    let session_ids: Vec<String> = {
+        let sessions = state.sessions.lock().ok()?;
+        sessions
+            .values()
+            .map(|session| session.session_id.clone())
+            .collect()
+    };
+    for session_id in session_ids {
+        if load_mailbox_state(state, &session_id)
+            .ok()
+            .is_some_and(|mailbox| {
+                crate::mailbox::normalize_mailbox_id(&mailbox.mailbox_name) == bare
+            })
+        {
+            let sessions = state.sessions.lock().ok()?;
+            return sessions
+                .get(&session_id)
+                .map(|session| session.display_name.clone());
+        }
+    }
+    None
+}
+
+/// The card for one incoming mail: the reader (this Agent) is the only
+/// recipient whose delivery the Host performed, so it is the only `accepted`
+/// party; the sender carries its display name snapshot. Nothing is inferred
+/// from the thread list or the body.
+fn incoming_mail_card(
+    state: &AppState,
+    session_id: &str,
+    self_name: &str,
+    sender_id: &str,
+    mail_id: &str,
+) -> agent_core::session_store::StoredMailCard {
+    let self_display = state
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|sessions| {
+            sessions
+                .get(session_id)
+                .map(|session| session.display_name.clone())
+        })
+        .filter(|_| !self_name.is_empty());
+    let sender_name = if sender_id.is_empty() {
+        None
+    } else {
+        local_display_name_by_mailbox(state, sender_id)
+    };
+    agent_core::session_store::StoredMailCard {
+        version: 1,
+        direction: agent_core::session_store::StoredMailDirection::In,
+        mail_id: mail_id.to_string(),
+        sender: agent_core::session_store::StoredMailParty {
+            id: sender_id.to_string(),
+            name: sender_name,
+            status: agent_core::session_store::StoredMailStatus::Unknown,
+        },
+        recipients: vec![agent_core::session_store::StoredMailParty {
+            id: self_name.to_string(),
+            name: self_display,
+            status: agent_core::session_store::StoredMailStatus::Accepted,
+        }],
+    }
+}
+
+/// `deliver_mailbox_prompt` for one incoming mail whose identity the Host
+/// holds; the card rides both the fresh-turn entry and the busy-turn
+/// supplement, and its history record.
+fn deliver_incoming_mail_with_card(
+    state: &AppState,
+    session_id: &str,
+    text: &str,
+    self_name: &str,
+    sender_id: &str,
+    mail_id: &str,
+) -> Result<(), String> {
+    let card = incoming_mail_card(state, session_id, self_name, sender_id, mail_id);
+    let turn_active = state
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|sessions| {
+            sessions
+                .get(session_id)
+                .map(|session| current_turn_id(session).is_some())
+        })
+        .unwrap_or(false);
+    if turn_active {
+        // The busy supplement takes a clone: on refusal (turn just ended,
+        // mailbox full) `card` is still owned here and rides the fresh turn.
+        // `Some(&[])` never selects the user's pending composer attachments.
+        if let Ok(Some(turn)) = try_append_turn_supplement_with_kind_and_mail_card(
+            state,
+            session_id,
+            text.to_string(),
+            Some(&[]),
+            None,
+            Vec::new(),
+            "mailbox",
+            Some(card.clone()),
+        ) {
+            publish_semantic(
+                state,
+                WireEvent::TurnUpdated {
+                    session_id: session_id.to_string(),
+                    turn,
+                },
+            );
+            return Ok(());
+        }
+    }
+    submit_turn_with_selected_attachments_and_kind_with_mail_card(
+        state,
+        session_id,
+        text.to_string(),
+        Some(&[]),
+        None,
+        Vec::new(),
+        "mailbox",
+        Some(card),
+    )
+    .map(|_| ())
+}
+
 fn deliver_mailbox_prompt(
     state: &AppState,
     session_id: &str,
@@ -13341,11 +13590,13 @@ fn deliver_mailbox_prompt(
         })
         .unwrap_or(false);
     if turn_active {
+        // Runtime-injected (mail, receipt) never carries the user's pending
+        // composer attachments: `None` would mean "take them all".
         if let Ok(Some(turn)) = try_append_turn_supplement_with_kind(
             state,
             session_id,
             text.to_string(),
-            None,
+            Some(&[]),
             None,
             Vec::new(),
             entry_kind,
@@ -13364,7 +13615,7 @@ fn deliver_mailbox_prompt(
         state,
         session_id,
         text.to_string(),
-        None,
+        Some(&[]),
         None,
         Vec::new(),
         entry_kind,
@@ -13623,7 +13874,14 @@ fn deliver_local_mailbox_mail_with_policy(
             .queue_runtime_note(prompt)
             .map_err(|error| format!("recipient_runtime_note_rejected:{error}"))?;
     } else {
-        deliver_mailbox_prompt(state, recipient_session_id, &prompt, "mailbox")?;
+        deliver_incoming_mail_with_card(
+            state,
+            recipient_session_id,
+            &prompt,
+            &self_name,
+            &mail.from,
+            &mail.id,
+        )?;
     }
     let mailbox = {
         let mut mailbox = mailbox;
@@ -13840,6 +14098,10 @@ fn handle_mailbox_send_topic_with_mailbox(
     }
     let audience = payload["audience"].as_str().unwrap_or("direct");
     let wakeup = payload["wakeup"].as_str().unwrap_or("all");
+    // Only the `mailbox` tool's send carries a body the model wrote for the
+    // recipient; `emit_content` forwards assembled content and an event
+    // without the field predates the distinction. Either way: no card body.
+    let explicit_tool_body = payload["source"].as_str() == Some("mailbox");
     let Ok(mut sender_mailbox) = load_mailbox_state(state, session_id) else {
         return None;
     };
@@ -14012,6 +14274,9 @@ fn handle_mailbox_send_topic_with_mailbox(
     // One body, one id, shared by every recipient: a thread stays one mail
     // (visible in `reply`) instead of N private copies.
     let silent = wakeup == "mention" && audience != "direct";
+    // The tool body is moved into `MemMail`; capture the card text first so
+    // the card never borrows a moved value.
+    let card_body = explicit_tool_body.then(|| msg.clone());
     let mail = MemMail {
         id: mail_id.clone(),
         from: sender_mailbox.mailbox_name.clone(),
@@ -14036,12 +14301,16 @@ fn handle_mailbox_send_topic_with_mailbox(
     };
     let mut failed_recipients: Vec<String> = Vec::new();
     let mut read_recipients: Vec<String> = Vec::new();
+    // True only when the per-recipient delivery loop ran: the out card's
+    // per-recipient status is meaningful only for recipients that were tried.
+    let mut delivery_attempted = false;
     if !body_stored {
         // Keep a terminal metadata entry so the sending session receives a
         // failure notice; no body or spool envelope is fabricated at capacity.
     } else if status != "sent" {
         // Refused before delivery (oversized body): nothing leaves the Host.
     } else {
+        delivery_attempted = true;
         for recipient in &recipients {
             // A self-send would deliver through a second snapshot of this
             // mailbox, then overwrite that incoming entry with the outgoing one.
@@ -14147,6 +14416,22 @@ fn handle_mailbox_send_topic_with_mailbox(
         recipients: recipients.clone(),
         silent: None,
     });
+    // A card is shown only when at least one recipient was actually attempted.
+    // A global refusal (duplicate id, storage failure, oversized body) never
+    // reaches the delivery loop, so `failed_recipients` is empty and a card
+    // would wrongly show every recipient as Accepted; the failure notice in
+    // the ledger and the action result already carries that outcome.
+    if delivery_attempted {
+        attach_outgoing_mail_card(
+            state,
+            session_id,
+            &sender_mailbox.mailbox_name,
+            &mail_id,
+            &recipients,
+            &failed_recipients,
+            card_body.as_deref(),
+        );
+    }
     if !failed_recipients.is_empty() {
         state.runtime_log.record(
             "mailbox_group_send_partial_failure",
@@ -14263,7 +14548,9 @@ fn deliver_timer_fire(
                 state,
                 session_id,
                 fire_text.to_string(),
-                None,
+                // Timer fire is runtime input; pending composer attachments
+                // stay with the user's next explicit submit.
+                Some(&[]),
                 None,
                 Vec::new(),
             ) {
@@ -14296,7 +14583,7 @@ fn deliver_timer_fire(
             state,
             session_id,
             fire_text.to_string(),
-            None,
+            Some(&[]),
             None,
             Vec::new(),
             "timer",
@@ -14332,7 +14619,7 @@ fn deliver_timer_fire(
             state,
             session_id,
             fire_text.to_string(),
-            None,
+            Some(&[]),
             None,
             Vec::new(),
             "timer",
@@ -14397,7 +14684,9 @@ fn enqueue_timer_fire(
         session_id,
         &command_id,
         fire_text,
-        None,
+        // Queued timer input must not bind the user's pending composer
+        // attachments at enqueue time either.
+        Some(&[]),
         Vec::new(),
         dispatch_deadline_ms,
     ) {
@@ -14583,6 +14872,7 @@ fn send_queued_message_now(
                         attachment_ids: Some(&[]),
                         command_id: Some(command_id),
                         worker_roles: removed.payload.worker_roles,
+                        mail_card: None,
                     },
                 ) {
                     Ok(turn) => appended = Some(turn),
@@ -15368,6 +15658,30 @@ fn try_append_turn_supplement_with_kind(
     worker_roles: Vec<WorkerRole>,
     entry_kind: &str,
 ) -> Result<Option<WebTurn>, String> {
+    try_append_turn_supplement_with_kind_and_mail_card(
+        state,
+        session_id,
+        text,
+        attachment_ids,
+        command_id,
+        worker_roles,
+        entry_kind,
+        None,
+    )
+}
+
+/// `try_append_turn_supplement_with_kind` for a mailbox entry whose card the
+/// Host could prove; the card rides the entry and its history record.
+fn try_append_turn_supplement_with_kind_and_mail_card(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    attachment_ids: Option<&[String]>,
+    command_id: Option<&str>,
+    worker_roles: Vec<WorkerRole>,
+    entry_kind: &str,
+    mail_card: Option<agent_core::session_store::StoredMailCard>,
+) -> Result<Option<WebTurn>, String> {
     try_append_scoped_turn_supplement(
         state,
         session_id,
@@ -15377,6 +15691,7 @@ fn try_append_turn_supplement_with_kind(
         worker_roles,
         entry_kind,
         None,
+        mail_card,
     )
 }
 
@@ -15390,6 +15705,7 @@ fn try_append_scoped_turn_supplement(
     worker_roles: Vec<WorkerRole>,
     entry_kind: &str,
     expected_turn_id: Option<&str>,
+    mail_card: Option<agent_core::session_store::StoredMailCard>,
 ) -> Result<Option<WebTurn>, String> {
     if !session_has_active_turn(state, session_id)? {
         state.runtime_log.record(
@@ -15460,6 +15776,7 @@ fn try_append_scoped_turn_supplement(
                 attachment_ids,
                 command_id,
                 worker_roles: worker_roles.clone(),
+                mail_card: mail_card.clone(),
             },
             expected_turn_id,
         )?);
@@ -15754,7 +16071,9 @@ fn request_session_context_compress(
             state,
             session_id,
             String::new(),
-            None,
+            // Runtime resume, not a user submit: never drain pending
+            // composer attachments (the Web already refuses this combo).
+            Some(&[]),
             None,
             Vec::new(),
             "resume_directly",
@@ -16108,7 +16427,32 @@ fn submit_turn_with_selected_attachments_and_kind(
     worker_roles: Vec<WorkerRole>,
     entry_kind: &str,
 ) -> Result<WebTurn, String> {
-    submit_turn_with_kind_and_scope(
+    submit_turn_with_selected_attachments_and_kind_with_mail_card(
+        state,
+        session_id,
+        text,
+        attachment_ids,
+        command_id,
+        worker_roles,
+        entry_kind,
+        None,
+    )
+}
+
+/// `submit_turn_with_selected_attachments_and_kind` for a mailbox entry whose
+/// card the Host could prove; the card rides the first user entry and its
+/// history record.
+fn submit_turn_with_selected_attachments_and_kind_with_mail_card(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    attachment_ids: Option<&[String]>,
+    command_id: Option<&str>,
+    worker_roles: Vec<WorkerRole>,
+    entry_kind: &str,
+    mail_card: Option<agent_core::session_store::StoredMailCard>,
+) -> Result<WebTurn, String> {
+    submit_turn_with_kind_and_scope_with_mail_card(
         state,
         session_id,
         text,
@@ -16119,6 +16463,7 @@ fn submit_turn_with_selected_attachments_and_kind(
         None,
         false,
         Vec::new(),
+        mail_card,
     )
 }
 
@@ -16161,10 +16506,39 @@ fn submit_turn_with_kind_and_scope(
     entry_kind: &str,
     external_key: Option<&str>,
     legacy_external: bool,
+    native_attachments: Vec<WebAttachment>,
+) -> Result<WebTurn, String> {
+    submit_turn_with_kind_and_scope_with_mail_card(
+        state,
+        session_id,
+        text,
+        attachment_ids,
+        command_id,
+        worker_roles,
+        entry_kind,
+        external_key,
+        legacy_external,
+        native_attachments,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_turn_with_kind_and_scope_with_mail_card(
+    state: &AppState,
+    session_id: &str,
+    text: String,
+    attachment_ids: Option<&[String]>,
+    command_id: Option<&str>,
+    worker_roles: Vec<WorkerRole>,
+    entry_kind: &str,
+    external_key: Option<&str>,
+    legacy_external: bool,
     // Host-native files of an external request (already stored by the
     // caller). They ride the entry directly, bypass the pending (Web
     // upload picker) pool, and are never refilled on rollback.
     native_attachments: Vec<WebAttachment>,
+    mail_card: Option<agent_core::session_store::StoredMailCard>,
 ) -> Result<WebTurn, String> {
     validate_session_model_service_config(state, session_id)?;
     // Only an explicit user Turn revives a fully stopped Session. Timer,
@@ -16203,6 +16577,7 @@ fn submit_turn_with_kind_and_scope(
         worker_roles.clone(),
         entry_kind,
         native_attachments,
+        mail_card,
     )?;
     let start = || -> Result<(), String> {
         // Publish the authoritative turn before allowing Core to emit activity for
@@ -19911,6 +20286,7 @@ fn start_web_turn_with_selected_attachments_and_roles(
         worker_roles,
         entry_kind,
         Vec::new(),
+        None,
     )
 }
 
@@ -19928,6 +20304,7 @@ fn start_web_turn_with_native_attachments(
     worker_roles: Vec<WorkerRole>,
     entry_kind: &str,
     native_attachments: Vec<WebAttachment>,
+    mail_card: Option<agent_core::session_store::StoredMailCard>,
 ) -> Result<WebTurn, String> {
     ensure_restart_cwd_resolved(state, session_id)?;
     let mut sessions = state
@@ -19964,6 +20341,9 @@ fn start_web_turn_with_native_attachments(
             command_id: command_id.map(str::to_string),
             delivery_state: command_id.map(|_| ChatCommandDeliveryState::Recorded),
             worker_roles,
+            // The history write below needs the card too; the entry owns a
+            // clone so both paths persist the same identity.
+            mail_card: mail_card.clone(),
         }],
         events: Vec::new(),
         final_answer: None,
@@ -19996,7 +20376,7 @@ fn start_web_turn_with_native_attachments(
     let turn_id = turn.turn_id.clone();
     let created_at_ms = turn.created_at_ms as i64;
     drop(sessions);
-    let persist_result = append_chat_history_message(
+    let persist_result = append_chat_history_message_with_card(
         state,
         session_id,
         &turn_id,
@@ -20005,6 +20385,7 @@ fn start_web_turn_with_native_attachments(
         command_id,
         created_at_ms,
         text.to_string(),
+        mail_card,
     )
     .and_then(|()| {
         append_worker_roles_history(
@@ -20133,6 +20514,7 @@ fn start_web_toolgen_turn(
                 command_id: command_id.map(str::to_string),
                 delivery_state: command_id.map(|_| ChatCommandDeliveryState::Recorded),
                 worker_roles: Vec::new(),
+                mail_card: None,
             }]
         })
         .unwrap_or_default();
@@ -20211,6 +20593,7 @@ fn append_turn_user_entry(
             attachment_ids: Some(&[]),
             command_id: None,
             worker_roles: Vec::new(),
+            mail_card: None,
         },
     )
 }
@@ -20253,6 +20636,7 @@ fn append_turn_supplement_with_selected_attachments(
             attachment_ids,
             command_id,
             worker_roles,
+            mail_card: None,
         },
     )
 }
@@ -20264,6 +20648,7 @@ struct TurnUserEntryInput<'a> {
     attachment_ids: Option<&'a [String]>,
     command_id: Option<&'a str>,
     worker_roles: Vec<WorkerRole>,
+    mail_card: Option<agent_core::session_store::StoredMailCard>,
 }
 
 fn append_turn_user_entry_with_attachments(
@@ -20287,6 +20672,7 @@ fn append_turn_user_entry_with_attachments_scoped(
         attachment_ids,
         command_id,
         worker_roles,
+        mail_card,
     } = input;
     let mut sessions = state
         .sessions
@@ -20329,6 +20715,7 @@ fn append_turn_user_entry_with_attachments_scoped(
         command_id: command_id.map(str::to_string),
         delivery_state: command_id.map(|_| ChatCommandDeliveryState::Recorded),
         worker_roles,
+        mail_card,
     });
     if turn.user_entries.len() > MAX_TURN_USER_ENTRIES {
         let excess = turn.user_entries.len() - MAX_TURN_USER_ENTRIES;
@@ -20362,8 +20749,11 @@ fn append_turn_user_entry_with_attachments_scoped(
         .as_ref()
         .map(|entry| entry.worker_roles.clone())
         .unwrap_or_default();
+    let history_mail_card = last_entry
+        .as_ref()
+        .and_then(|entry| entry.mail_card.clone());
     drop(sessions);
-    let persist_result = append_chat_history_message(
+    let persist_result = append_chat_history_message_with_card(
         state,
         session_id,
         &active_turn_id,
@@ -20374,6 +20764,7 @@ fn append_turn_user_entry_with_attachments_scoped(
             .and_then(|entry| entry.command_id.as_deref()),
         created_at_ms,
         content,
+        history_mail_card,
     )
     .and_then(|()| {
         append_worker_roles_history(
@@ -20587,6 +20978,33 @@ fn append_chat_history_message(
     created_at_ms: i64,
     content: String,
 ) -> Result<(), String> {
+    append_chat_history_message_with_card(
+        state,
+        session_id,
+        turn_id,
+        role,
+        kind,
+        command_id,
+        created_at_ms,
+        content,
+        None,
+    )
+}
+
+/// `append_chat_history_message` for a user entry that renders a mail; the
+/// card is persisted on the same record as the body so reload and reconnect
+/// draw the same card as the live event.
+fn append_chat_history_message_with_card(
+    state: &AppState,
+    session_id: &str,
+    turn_id: &str,
+    role: &str,
+    kind: Option<&str>,
+    command_id: Option<&str>,
+    created_at_ms: i64,
+    content: String,
+    mail_card: Option<agent_core::session_store::StoredMailCard>,
+) -> Result<(), String> {
     let role = match role {
         "user" => ChatHistoryRole::User,
         "assistant" => ChatHistoryRole::Assistant,
@@ -20603,6 +21021,7 @@ fn append_chat_history_message(
             kind: kind.map(ToString::to_string),
             command_id: command_id.map(str::to_string),
             delivery_state: command_id.map(|_| ChatCommandDeliveryState::Recorded),
+            mail_card,
             content,
         },
     )
@@ -21901,6 +22320,7 @@ fn activate_core_started_turn(
                     command_id: Some(command_id.to_string()),
                     delivery_state: Some(ChatCommandDeliveryState::CoreAccepted),
                     worker_roles: payload.worker_roles.clone(),
+                    mail_card: None,
                 }],
                 events: Vec::new(),
                 final_answer: None,
@@ -23225,7 +23645,7 @@ fn submit_unconsumed_supplement_handoff(
                 state,
                 session_id,
                 String::new(),
-                None,
+                Some(&[]),
                 None,
                 Vec::new(),
                 "resume_directly",
@@ -23294,6 +23714,7 @@ fn submit_unconsumed_supplement_handoff(
                 command_id: supplement.command_id.clone(),
                 delivery_state: Some(ChatCommandDeliveryState::CoreAccepted),
                 worker_roles: original.map(|entry| entry.worker_roles).unwrap_or_default(),
+                mail_card: None,
             });
         }
         turn = WebTurn {

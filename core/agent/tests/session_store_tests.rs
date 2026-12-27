@@ -1,7 +1,8 @@
 use agent_core::session_store::{
     chat_history_prompt_format_hint, conversation_record_tier, new_stored_session,
     read_all_history_records, read_history_page_from_path, ChatHistoryEventKind, ChatHistoryRecord,
-    ChatHistoryRole, ChatHistoryTier, SessionResumeNotice, SessionStore, StoredSessionProfile,
+    ChatHistoryRole, ChatHistoryTier, SessionResumeNotice, SessionStore, StoredMailCard,
+    StoredMailDirection, StoredMailParty, StoredMailStatus, StoredSessionProfile,
     StoredSessionState,
 };
 
@@ -30,6 +31,7 @@ fn chat_history_message_command_id_round_trips_for_exactly_once_recovery() {
         kind: Some("task".to_string()),
         command_id: Some("command_1".to_string()),
         delivery_state: None,
+        mail_card: None,
         content: "run once".to_string(),
     };
     let encoded = serde_json::to_string(&record).unwrap();
@@ -117,6 +119,7 @@ fn message(turn: usize) -> ChatHistoryRecord {
         kind: None,
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: format!("message {turn}"),
     }
 }
@@ -136,6 +139,7 @@ fn chat_history_records_round_trip_as_jsonl() {
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "hello".to_string(),
         },
         ChatHistoryRecord::Event {
@@ -172,6 +176,7 @@ fn temporary_retention_prunes_only_selected_old_events() {
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "old user message must remain".to_string(),
         },
         ChatHistoryRecord::Event {
@@ -300,6 +305,7 @@ fn command_delivery_rows_parse_and_expire_as_temporary_events() {
                 kind: None,
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "durable user message".to_string(),
             },
         )
@@ -371,6 +377,7 @@ fn temporary_retention_serializes_with_concurrent_appends_without_losing_message
                         kind: None,
                         command_id: None,
                         delivery_state: None,
+                        mail_card: None,
                         content: format!("durable message {index}"),
                     },
                 )
@@ -436,6 +443,7 @@ fn chat_history_user_entry_kind_is_optional_and_round_trips() {
         kind: None,
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: "plain task".to_string(),
     };
     let text = serde_json::to_string(&without_kind).unwrap();
@@ -448,6 +456,7 @@ fn chat_history_user_entry_kind_is_optional_and_round_trips() {
         kind: Some("supplement".to_string()),
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: "extra instruction".to_string(),
     };
     let value = serde_json::to_value(&with_kind).unwrap();
@@ -456,6 +465,122 @@ fn chat_history_user_entry_kind_is_optional_and_round_trips() {
         serde_json::from_value::<ChatHistoryRecord>(value).unwrap(),
         with_kind
     );
+}
+
+fn mailbox_record(turn_id: &str, mail_id: &str, created_at_ms: i64) -> ChatHistoryRecord {
+    ChatHistoryRecord::Message {
+        role: ChatHistoryRole::User,
+        turn_id: turn_id.to_string(),
+        created_at_ms,
+        kind: Some("mailbox".to_string()),
+        command_id: None,
+        delivery_state: None,
+        mail_card: Some(StoredMailCard {
+            version: 1,
+            direction: StoredMailDirection::In,
+            mail_id: mail_id.to_string(),
+            sender: StoredMailParty {
+                id: "sender_box".to_string(),
+                name: Some("Sender Agent".to_string()),
+                status: StoredMailStatus::Unknown,
+            },
+            recipients: vec![StoredMailParty {
+                id: "reader_box".to_string(),
+                name: None,
+                status: StoredMailStatus::Accepted,
+            }],
+        }),
+        content: "[mailbox] sender_box 发来 mail:\nsame body".to_string(),
+    }
+}
+
+#[test]
+fn mail_card_on_history_message_round_trips_and_old_lines_stay_cardless() {
+    // A record written before the field existed has no `mail_card` key at all
+    // and must read back as `None`: nothing is inferred from the body.
+    let legacy_line = r#"{"type":"message","role":"user","turn_id":"turn_old","created_at_ms":1,"kind":"mailbox","content":"[mailbox] sender_box 发来 mail:\nold body"}"#;
+    let legacy: ChatHistoryRecord = serde_json::from_str(legacy_line).unwrap();
+    match &legacy {
+        ChatHistoryRecord::Message { mail_card, .. } => assert!(mail_card.is_none()),
+        other => panic!("unexpected record: {other:?}"),
+    }
+
+    let with_card = mailbox_record("turn_1", "mail_a", 10);
+    let text = serde_json::to_string(&with_card).unwrap();
+    assert!(text.contains("\"mail_card\""));
+    assert!(text.contains("\"mail_id\":\"mail_a\""));
+    // No copy of the body inside the card: the body lives in `content` only.
+    assert_eq!(text.matches("same body").count(), 1);
+    let value = serde_json::to_value(&with_card).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ChatHistoryRecord>(value).unwrap(),
+        with_card
+    );
+
+    // A mailbox entry the Host could not prove carries no card, and the key
+    // is omitted so new lines stay byte-compatible with an older Host.
+    let unproven = match with_card.clone() {
+        ChatHistoryRecord::Message {
+            role,
+            turn_id,
+            created_at_ms,
+            kind,
+            command_id,
+            delivery_state,
+            content,
+            ..
+        } => ChatHistoryRecord::Message {
+            role,
+            turn_id,
+            created_at_ms,
+            kind,
+            command_id,
+            delivery_state,
+            mail_card: None,
+            content,
+        },
+        other => panic!("unexpected record: {other:?}"),
+    };
+    assert!(!serde_json::to_string(&unproven)
+        .unwrap()
+        .contains("\"mail_card\""));
+
+    // Party status and direction are snake_case on the wire; a missing status
+    // is unknown, never accepted.
+    let party: StoredMailParty = serde_json::from_value(serde_json::json!({ "id": "x" })).unwrap();
+    assert_eq!(party.status, StoredMailStatus::Unknown);
+    assert!(party.name.is_none());
+    assert_eq!(
+        serde_json::to_value(StoredMailDirection::Out).unwrap(),
+        serde_json::json!("out")
+    );
+}
+
+#[test]
+fn two_identical_mail_bodies_in_one_turn_are_told_apart_by_mail_id() {
+    let root = tmp_dir("mail_card_same_turn");
+    let store = SessionStore::new(&root);
+    let records = vec![
+        mailbox_record("turn_1", "mail_a", 10),
+        mailbox_record("turn_1", "mail_b", 11),
+    ];
+    for record in &records {
+        store.append_history_record("session_a", record).unwrap();
+    }
+    let path = store.history_path_for_session("session_a");
+    let loaded = read_all_history_records(&path).unwrap();
+    assert_eq!(loaded, records);
+    let ids: Vec<String> = loaded
+        .iter()
+        .filter_map(|record| match record {
+            ChatHistoryRecord::Message {
+                mail_card: Some(card),
+                ..
+            } => Some(card.mail_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, vec!["mail_a".to_string(), "mail_b".to_string()]);
 }
 
 fn edit_history_record(topic: &str, key: &str, diff: &str) -> ChatHistoryRecord {
@@ -904,6 +1029,7 @@ fn history_pages_never_restore_a_supplement_without_its_turn_task() {
             kind: Some("task".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "original milestone request".to_string(),
         },
         ChatHistoryRecord::Event {
@@ -921,6 +1047,7 @@ fn history_pages_never_restore_a_supplement_without_its_turn_task() {
             kind: Some("supplement".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "还有一个 tar_log，下面是 clp 压缩的日志".to_string(),
         },
         ChatHistoryRecord::Event {
@@ -938,6 +1065,7 @@ fn history_pages_never_restore_a_supplement_without_its_turn_task() {
             kind: Some("task".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "latest task".to_string(),
         },
     ];
@@ -1336,6 +1464,7 @@ fn deleting_one_history_message_rewrites_raw_chat_and_preserves_other_records() 
             kind: Some("task".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "keep first user entry".to_string(),
         },
         ChatHistoryRecord::Message {
@@ -1345,6 +1474,7 @@ fn deleting_one_history_message_rewrites_raw_chat_and_preserves_other_records() 
             kind: Some("supplement".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "delete second user entry".to_string(),
         },
         ChatHistoryRecord::Event {
@@ -1362,6 +1492,7 @@ fn deleting_one_history_message_rewrites_raw_chat_and_preserves_other_records() 
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "keep assistant".to_string(),
         },
     ];
@@ -1568,6 +1699,7 @@ fn conversation_capacity_prunes_complete_oldest_turns() {
                     kind: None,
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: content.to_string(),
                 },
             )
@@ -1599,6 +1731,7 @@ fn block_ordered_pruning_reports_oldest_block_and_prunes_before_cutoff() {
                     kind: None,
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: content.to_string(),
                 },
             )
@@ -1702,6 +1835,7 @@ fn restart_notices_do_not_displace_legacy_chat_turns_from_history_page() {
                     kind: Some("runtime_restart".to_string()),
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: "restart".to_string(),
                 },
             )
@@ -1810,6 +1944,7 @@ fn restart_notice_coalescing_preserves_separate_runs_and_old_cursors() {
                     kind: Some("runtime_restart".to_string()),
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: "restart".to_string(),
                 },
             )
@@ -1860,6 +1995,7 @@ fn action_events_split_consecutive_restart_notice_runs() {
                     kind: Some("runtime_restart".to_string()),
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: "restart".to_string(),
                 },
             )
@@ -1900,6 +2036,7 @@ fn persisted_history_index_survives_store_restart_and_extends_incrementally() {
         kind: None,
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: "appended after restart".to_string(),
     };
     let mut line = serde_json::to_vec(&tail).unwrap();
@@ -1962,6 +2099,7 @@ fn conversation_record_tier_classifies_dialogue_recovery_and_process() {
         kind: kind.map(str::to_string),
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: "content".to_string(),
     };
     let event = |kind: ChatHistoryEventKind| ChatHistoryRecord::Event {
@@ -2037,6 +2175,7 @@ fn prune_process_records_oldest_reclaims_oldest_process_lines_and_keeps_dialogue
         kind: Some("task".to_string()),
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: "user input".to_string(),
     });
     append(&ChatHistoryRecord::Message {
@@ -2046,6 +2185,7 @@ fn prune_process_records_oldest_reclaims_oldest_process_lines_and_keeps_dialogue
         kind: None,
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: "final answer".to_string(),
     });
     append(&ChatHistoryRecord::Event {

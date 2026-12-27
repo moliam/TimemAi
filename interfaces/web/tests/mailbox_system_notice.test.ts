@@ -43,9 +43,10 @@ describe("mailbox system notices", () => {
     expect(systemEntryKind({ kind, text, created_at_ms: 0 })).toBe(expected);
   });
 
-  it("keeps the small mail icon on the system card", () => {
-    expect(main).toContain('className="mailbox-entry-badge"');
-    expect(main).toContain("<Mail size={11} />");
+  it("keeps the mail glyph in the text flow rather than in a standalone badge", () => {
+    expect(main).toContain('className="mailbox-entry-glyph"');
+    expect(main).not.toContain('className="mailbox-entry-badge"');
+    expect(styles).toMatch(/\.mailbox-entry-glyph \{[^}]*display: inline-block/);
   });
 
   it("uses the neutral system background and smaller type", () => {

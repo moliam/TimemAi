@@ -2240,15 +2240,32 @@ body {
 .turn-user-entry.mailbox { background: #cdd4da; color: #262f38; }
 .turn-user-entry.timer > span,
 .turn-user-entry.mailbox > span { color: #52606a; }
-.mailbox-entry-head { display: flex; align-items: center; gap: 7px; margin: 0 0 5px; }
+.mailbox-entry-head { margin: 0 0 5px; overflow-wrap: anywhere; }
+.mailbox-entry-glyph { display: inline-block; vertical-align: -.13em; margin-inline-end: 5px; color: inherit; opacity: .8; }
+.turn-user-entry.system-triggered .mailbox-entry-glyph { width: 13px; height: 13px; }
 .mailbox-entry-head > span { margin: 0; }
-.turn-user-entry .mailbox-entry-badge { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 17px; height: 17px; border-radius: 5px; background: #2563eb; color: #fff; box-shadow: inset 0 -1px 0 #ffffff26; }
-.mailbox-entry-badge svg { display: block; }
+.mail-card { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.mail-card .mailbox-entry-head { font: 600 13px/1.5 var(--insights-title-font); letter-spacing: .015em; }
+.mail-card dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; margin: 7px 0; font-size: 12px; line-height: 1.5; }
+.mail-card dt { font-weight: 600; opacity: .82; }
+.mail-card dd { margin: 0; min-width: 0; }
+.mail-party { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 7px; }
+.mail-party + .mail-party { margin-top: 5px; }
+.mail-party bdi { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.mail-party-name { font-weight: 600; }
+.mail-party-id { font: 12px/1.5 var(--insights-mono-font); }
+.mail-party-name + .mail-party-id { opacity: .82; }
+.mail-party-status { font-size: 11px; border-radius: 4px; padding: 0 5px; background: color-mix(in srgb, currentColor 9%, transparent); }
+.mail-party-status.failed { font-weight: 700; border: 1px solid currentColor; }
+.mail-card .system-entry-text { border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding: 7px 0 0; font-size: 12px; font-weight: 400; }
+@media (max-width: 480px) {
+  .mail-card dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .mail-card dd + dt { margin-top: 5px; }
+}
 /* System-triggered entries on the user side (timer, mailbox delivery and
    mailbox status) are machine-injected: smaller type and the same neutral
    system-prompt card, never the hand-typed user bubble. */
 .turn-user-entry.system-triggered { font-size: 12px; line-height: 1.5; }
-.turn-user-entry.system-triggered .mailbox-entry-badge { width: 15px; height: 15px; }
 /* System-triggered entry bodies stay one truncated line by default; the
    inline toggle reveals the full text without stealing attention. */
 /* Content lines render in a lighter, slightly smaller face so the system

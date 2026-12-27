@@ -55,6 +55,26 @@ const timerFiredTurn = () => ({
   }],
   events: [], final_answer: "已汇报。", completion: { stop_reason: "TurnComplete" },
 });
+const groupBody = "  @id_fake\n**正文**\t👋  \n";
+const longMailId = "id_" + "x".repeat(70);
+const statusTurn = () => ({
+  ...plainTaskTurn(), turn_id: "mail-status", user_entries: [{
+    kind: "mailbox_out_status", created_at_ms: now, text: "FORBIDDEN_BODY",
+    mail_card: { version: 1, mail_id: "mail_status", direction: "out",
+      sender: { id: "id_sender" }, recipients: [{ id: "id_only", status: "accepted" }] },
+  }],
+});
+const groupTurn = () => ({
+  ...plainTaskTurn(), turn_id: "mail-group", user_entries: [{
+    kind: "mailbox", created_at_ms: now,
+    text: `[mailbox] id_a 发来 mail (also sent to: id_plan):\n${groupBody}`,
+    mail_card: { version: 1, mail_id: "mail_group", direction: "in",
+      sender: { id: "id_a", name: "小明" }, recipients: [
+        { id: longMailId, name: "小明", status: "accepted" },
+        { id: "id_c", name: null, status: "failed" },
+      ] },
+  }],
+});
 const plainTaskTurn = () => ({
   turn_id: "turn-plain-task", state: "finished", created_at_ms: now,
   user_entries: [
@@ -87,7 +107,7 @@ const session = () => ({
   timers: authoritativeTimers,
   contexts: [{ context_id: "context-1", current_dir: "/work", worker_ids: ["worker-1"] }],
   workers: [worker("ready")], active_context_id: "context-1", primary_worker_id: "worker-1",
-  attachments: [], roles: [], messages: [], turns: [plainTaskTurn(), timerFiredTurn(), resumeTurn()],
+  attachments: [], roles: [], messages: [], turns: [plainTaskTurn(), groupTurn(), statusTurn(), timerFiredTurn(), resumeTurn()],
   history_before_cursor: null, history_has_more: false,
   active_turn_id: null, cancelling_turn_id: null, pending_turn_id: null,
   message_queue: {
@@ -378,6 +398,11 @@ async function main() {
     assert(streamMail.length === 2, `expected the mail and its receipt in the stream: ${JSON.stringify(streamMail)}`);
     assert(streamMail.some(text => text.includes("id_peer") && text.includes("请顺便检查 README。")), `mail sender/body missing: ${JSON.stringify(streamMail)}`);
     assert(streamMail.includes("已读通知"), `mailbox receipt missing or duplicated: ${JSON.stringify(streamMail)}`);
+    assert(await browser.evaluate(`Array.from(document.querySelectorAll('.mailbox-entry-head')).every(head => {
+      const icon = head.firstElementChild;
+      return icon?.matches('svg.mailbox-entry-glyph') && icon.getAttribute('aria-hidden') === 'true'
+        && getComputedStyle(icon).display === 'inline-block' && !head.querySelector('.mailbox-entry-badge');
+    })`), "mail cards and receipts must lead with a small inline envelope");
     const streamMailBounds = async (expanded) => {
       const line = `${plain} .user-supplement-line:has(.mailbox-entry-head)`;
       if (expanded) await browser.evaluate(`document.querySelector('${line} .system-entry-toggle')?.click()`);
@@ -402,6 +427,31 @@ async function main() {
       && expandedMail.geometry.withinViewport && expandedMail.geometry.bodyWhiteSpace === "pre-wrap",
       `expanded long mail must wrap inside its card: ${JSON.stringify(expandedMail.geometry)}`);
     await streamMailBounds(false);
+    const statusCard = '[data-turn-id="mail-status"] .mail-card';
+    await waitFor(() => exists(statusCard), "metadata-only outgoing mail missing");
+    assert(await browser.evaluate(`(() => {
+      const el = document.querySelector('${statusCard}');
+      return el.textContent.includes('id_only') && !el.textContent.includes('FORBIDDEN_BODY')
+        && !el.querySelector('.system-entry-text,button');
+    })()`), "outgoing status must show recipients without a body or toggle");
+    const group = '[data-turn-id="mail-group"] .mail-card';
+    await waitFor(() => exists(group), "opening mail card missing");
+    for (const width of [1280, 390, 320]) {
+      await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+      const result = await browser.evaluate(`(() => {
+        const card = document.querySelector('${group}');
+        return { ids: [...card.querySelectorAll('.mail-party-id')].map(e => e.textContent),
+          labels: [...card.querySelectorAll('dt')].map(e => e.textContent),
+          names: [...card.querySelectorAll('.mail-party-name')].map(e => e.textContent),
+          statuses: [...card.querySelectorAll('.mail-party-status')].map(e => e.textContent),
+          body: card.querySelector('.system-entry-text-body').textContent,
+          fits: [...card.querySelectorAll('bdi')].every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1) };
+      })()`);
+      assert(result.fits && result.ids.join() === ["id_a", longMailId, "id_c"].join() && result.names.join() === "小明,小明"
+        && result.labels.join() === "发起者,接收方" && result.statuses.join() === "已投递,投递失败" && result.body === groupBody,
+        `mail card at ${width}: ${JSON.stringify(result)}`);
+    }
+    await browser.call("Emulation.clearDeviceMetricsOverride", {});
     assert(await exists('[data-turn-id="turn-timer-fired"] .turn-user-entry.timer'), "timer-only turn must keep its bubble entry");
     const observation = await browser.evaluate(`document.querySelector('.turn-user-entry.resource_observation .system-entry-text-body')?.textContent`);
     assert(observation === "资源使用提醒", "resource notification body missing");
@@ -814,7 +864,7 @@ async function main() {
         `getComputedStyle(document.querySelector('.turn-user-entry.task')).backgroundColor`,
       );
       const bubbleBg = await browser.evaluate(
-        `getComputedStyle(document.querySelector('.turn-user-content')).backgroundColor`,
+        `getComputedStyle(document.querySelector('[data-turn-id=turn-plain-task] .turn-user-content')).backgroundColor`,
       );
       assert(timerBg && timerBg !== "rgba(0, 0, 0, 0)" && timerBg !== plainBg,
         `timer entry must tint: theme=${theme} timer=${timerBg} plain=${plainBg}`);

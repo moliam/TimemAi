@@ -617,6 +617,7 @@ pub(super) fn submit_scoped(
                                 attachment_ids: Some(&[]),
                                 command_id: Some(command),
                                 worker_roles: Vec::new(),
+                                mail_card: None,
                             },
                             current.as_deref(),
                         )?);

@@ -189,6 +189,7 @@ import {
   VersionedTurnProjection,
   WebTurn,
   WebTurnEvent,
+  MailParty,
   WebTurnUserEntry,
   WireEvent,
   WorkerRole,
@@ -23221,6 +23222,22 @@ function RuntimeUnavailableDialog({
   );
 }
 
+function MailPartyRow({ party, status }: { party: MailParty; status?: string }) {
+  const name = party.name?.trim();
+  return (
+    <div className="mail-party">
+      {name && name !== party.id && <bdi className="mail-party-name">{name}</bdi>}
+      <bdi className="mail-party-id" dir="ltr">{party.id}</bdi>
+      {status && (
+        <span className={`mail-party-status${status === "failed" ? " failed" : ""}`}>
+          {status === "accepted" ? t("mailbox.cardAccepted")
+            : status === "failed" ? t("mailbox.cardFailed") : t("mailbox.cardUnknown")}
+        </span>
+      )}
+    </div>
+  );
+}
+
 function renderUserEntryMessage(entry: WebTurnUserEntry) {
   const systemKind = systemEntryKind(entry);
   if (systemKind === "timer") {
@@ -23240,22 +23257,37 @@ function renderUserEntryMessage(entry: WebTurnUserEntry) {
     );
   }
   if (systemKind === "mailbox") {
-    // Deliveries split into sender and body; status notices have only a header.
-    const mail = parseMailboxEntryText(entry.text);
-    return (
-      <>
+    const outgoing = entry.kind === "mailbox_out" || entry.kind === "mailbox_out_status";
+    const card = entry.mail_card?.version === 1 && entry.mail_card.direction === (outgoing ? "out" : "in")
+      ? entry.mail_card : undefined;
+    const mail = outgoing ? { sender: "", body: entry.kind === "mailbox_out" && card ? entry.text : "" }
+      : entry.kind === "mailbox_status" ? null : parseMailboxEntryText(entry.text);
+    const glyph = <Mail className="mailbox-entry-glyph" size={12} strokeWidth={1.75} aria-hidden="true" />;
+    if (!mail) {
+      return (
         <div className="mailbox-entry-head">
-          <span className="mailbox-entry-badge" aria-hidden="true">
-            <Mail size={11} />
-          </span>
-          <span>
-            {mail
-              ? t("mailbox.mailFrom", { sender: mail.sender })
-              : entry.text.replace(/^\[mailbox\]\s*/, "")}
-          </span>
+          {glyph}<span>{entry.text.replace(/^\[mailbox\]\s*/, "")}</span>
         </div>
-        {mail?.body && <CollapsibleSystemEntryText text={mail.body} />}
-      </>
+      );
+    }
+    // Only Host evidence can identify recipients. Never join historical mail
+    // against a mutable roster or interpret mentions as delivery outcomes.
+    const sender = card?.sender ?? { id: mail.sender };
+    return (
+      <div className="mail-card">
+        <div className="mailbox-entry-head">{glyph}Timem Mail</div>
+        <dl>
+          <dt>{t("mailbox.cardSender")}</dt>
+          <dd>{sender.id ? <MailPartyRow party={sender} /> : t("mailbox.cardUnknown")}</dd>
+          <dt>{t("mailbox.cardRecipients")}</dt>
+          <dd>
+            {card?.recipients?.length ? card.recipients.map((party, index) => (
+              <MailPartyRow key={`${party.id}:${index}`} party={party} status={party.status} />
+            )) : t("mailbox.cardUnknown")}
+          </dd>
+        </dl>
+        {mail.body && <CollapsibleSystemEntryText text={mail.body} />}
+      </div>
     );
   }
   if (systemKind === "resource_observation" || systemKind === "choice_timeout") {

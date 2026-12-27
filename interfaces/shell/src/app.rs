@@ -901,6 +901,7 @@ fn append_shell_history_message(
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: content.to_string(),
         },
     );

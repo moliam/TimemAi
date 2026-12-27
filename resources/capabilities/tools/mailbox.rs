@@ -19,9 +19,14 @@ pub(crate) fn execute_action(
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
     match action.input_lower("action").as_str() {
-        "" | "send" | "send_team" | "send_multi" | "reply" => {
-            execute_send(core, action, runtime, &action.input_str("msg"), None)
-        }
+        "" | "send" | "send_team" | "send_multi" | "reply" => execute_send(
+            core,
+            action,
+            runtime,
+            &action.input_str("msg"),
+            None,
+            crate::host::MailSendSource::Mailbox,
+        ),
         "list" => ActionExecution::Completed(execute_list(core, action)),
         "search" => ActionExecution::Completed(execute_search(core, action)),
         "read" => ActionExecution::Completed(execute_read(core, action)),
@@ -97,6 +102,7 @@ pub(crate) fn execute_send(
     runtime: &mut dyn ActionRuntime,
     msg: &str,
     confirmed: Option<&mut Vec<String>>,
+    source: crate::host::MailSendSource,
 ) -> ActionExecution {
     let kind = action.input_lower("action");
     let kind = if kind.is_empty() {
@@ -219,6 +225,7 @@ pub(crate) fn execute_send(
         queue_timeout,
         resp_timeout,
         &mailbox_send_request_id(),
+        source,
     )) {
         Some(reply) => reply,
         None => {

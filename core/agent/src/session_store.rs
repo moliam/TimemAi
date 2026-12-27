@@ -246,6 +246,14 @@ pub enum ChatHistoryRecord {
         command_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery_state: Option<ChatCommandDeliveryState>,
+        /// Structured identity of the mail this entry renders, for interfaces
+        /// that draw a sender/recipients card. Evidence only: no copy of the
+        /// body (the `content` already carries it), names are the Host's
+        /// snapshot at delivery time so a replay shows the same card as the
+        /// live event, and `None` on every record written before the field
+        /// existed (interfaces must not infer participants from the text).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mail_card: Option<StoredMailCard>,
         content: String,
     },
     Event {
@@ -264,6 +272,52 @@ pub enum ChatHistoryRecord {
 pub enum ChatCommandDeliveryState {
     Recorded,
     CoreAccepted,
+}
+
+/// One participant of a mail as the Host could prove it when the entry was
+/// written. `name` is the Agent display name at that moment; `None` when the
+/// id did not resolve locally (cross-instance, deleted), and interfaces show
+/// the raw id rather than guessing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredMailParty {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub status: StoredMailStatus,
+}
+
+/// What the Host could prove about one party. `Accepted` only for a recipient
+/// whose delivery this Host performed or observed; never inferred from a
+/// planned recipient list, the body text or the team roster.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredMailStatus {
+    Accepted,
+    Failed,
+    /// Missing on the wire: never read as accepted.
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredMailDirection {
+    In,
+    Out,
+}
+
+/// The mail a `ChatHistoryRecord::Message` renders. Persisted on the same
+/// record as the body so reload, reconnect and the live event draw one card;
+/// `mail_id` is the spool id and is what makes two identical bodies in one
+/// turn distinguishable.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredMailCard {
+    pub version: u8,
+    pub direction: StoredMailDirection,
+    pub mail_id: String,
+    pub sender: StoredMailParty,
+    pub recipients: Vec<StoredMailParty>,
 }
 
 impl ChatHistoryRecord {
@@ -2157,6 +2211,7 @@ pub fn chat_history_prompt_format_hint(path: &Path) -> String {
         kind: None,
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: "...".to_string(),
     };
     let event = ChatHistoryRecord::Event {

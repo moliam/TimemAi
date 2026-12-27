@@ -1428,7 +1428,7 @@ export function parseMailboxEntryText(
   const stripped = text.replace(/^\[mailbox\]\s*/, "");
   // "\u53d1\u6765" is the host protocol word anchoring the mail-delivery
   // header; escaped so no raw CJK literal ships inside view-model code.
-  const match = /^(\S+) \u53d1\u6765 mail:\n?([\s\S]*)$/.exec(stripped);
+  const match = /^(\S+) \u53d1\u6765 mail(?: \(also sent to: [^\r\n]*?\))?:\n?([\s\S]*)$/.exec(stripped);
   if (!match) return null;
   return { sender: match[1], body: match[2] };
 }

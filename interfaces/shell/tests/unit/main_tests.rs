@@ -2916,6 +2916,7 @@ fn shell_can_resume_web_style_session_history() {
                 kind: None,
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "web user question".to_string(),
             },
         )
@@ -2946,6 +2947,7 @@ fn shell_can_resume_web_style_session_history() {
                 kind: None,
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "web final answer".to_string(),
             },
         )

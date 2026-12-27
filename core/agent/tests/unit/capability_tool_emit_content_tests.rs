@@ -98,6 +98,13 @@ fn mailbox_preserves_data_boundaries_and_does_not_replay_payload() {
     assert_eq!(sink.events.len(), 1);
     assert_eq!(sink.events[0]["msg"], format!(" 开头\n{body}"));
     assert_eq!(sink.events[0]["to"], "id_ab1234");
+    // The forwarded content is not mail the model wrote for the recipient:
+    // the topic says so, so the Host never shows it as a chat entry body.
+    assert_eq!(
+        sink.events[0]["source"], "emit_content",
+        "{:?}",
+        sink.events[0]
+    );
     assert!(!out.text.contains("原文"));
     fs::remove_dir_all(root).unwrap();
 }

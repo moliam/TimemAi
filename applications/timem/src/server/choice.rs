@@ -262,6 +262,9 @@ fn deliver(state: &AppState, delivery: &ChoiceDelivery) -> Result<bool, String> 
                 "supplement"
             },
             Some(&card.turn_id),
+            // A choice reply carries no mail identity; only a proven delivery
+            // gets a card.
+            None,
         )?,
         Some(_) => return Ok(false),
         None => Some(submit_turn_with_selected_attachments_and_kind(

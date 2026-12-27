@@ -10,6 +10,13 @@ Before changing this module, read `docs/turn-state-projection-architecture.md` f
 
 It may contain:
 
+- Opening and mid-turn Timem Mail cards render the same optional `mail_card`
+  v1 projection on the user entry, never the current roster or mentions. The
+  Host owns historical names, recipient IDs and per-person delivery evidence.
+  Legacy incoming headers supply only the sender; recipients remain unknown.
+  Display the original body as text, stripping only the incoming envelope;
+  `mailbox_out` must contain only Host-authorized visible text. `mailbox_out_status` renders metadata only. Receipts stay notices.
+
 - The settings gear and About share one Host upgrade status reader. Read on
   connection and foreground, follow active work and refresh while About is
   visible. Only `update_available` shows the localized hover/focus indicator.

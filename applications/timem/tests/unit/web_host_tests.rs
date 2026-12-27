@@ -961,6 +961,7 @@ fn diagram_preview_restores_only_confirmed_images_through_bounded_history_and_sn
         kind: Some("final_answer".into()),
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: format!("```timem-svg\n{id}\n```"),
     });
     let restored = restored_turns_from_history_records(records);
@@ -1022,6 +1023,7 @@ fn restored_long_turns_keep_every_file_in_the_turn_summary() {
         kind: Some("task".to_string()),
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: "edit many files".to_string(),
     }];
     let edited_paths = [
@@ -1171,6 +1173,7 @@ fn restored_action_events_keep_the_file_edit_evidence() {
             kind: Some("task".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "edit files".to_string(),
         },
         ChatHistoryRecord::Event {
@@ -2958,6 +2961,7 @@ fn stale_turn_started_cannot_revive_an_interrupted_turn_but_new_pending_turn_can
                 command_id: Some(stale_command_id.to_string()),
                 delivery_state: Some(ChatCommandDeliveryState::CoreAccepted),
                 worker_roles: Vec::new(),
+                mail_card: None,
             }],
             events: Vec::new(),
             final_answer: None,
@@ -5848,6 +5852,7 @@ fn session_delete_stops_workers_and_removes_persisted_session() {
                 kind: None,
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "delete this history".to_string(),
             },
         )
@@ -6460,6 +6465,7 @@ fn missing_workspace_session_restores_with_silent_fallback_without_losing_metada
                 kind: Some("task".to_string()),
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "preserve this history".to_string(),
             },
         )
@@ -7241,6 +7247,7 @@ fn restored_web_session_keeps_original_task_with_supplement_in_an_oversized_turn
                 kind: Some("task".to_string()),
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "generate the VLA parking milestones".to_string(),
             },
         )
@@ -7270,6 +7277,7 @@ fn restored_web_session_keeps_original_task_with_supplement_in_an_oversized_turn
                 kind: Some("supplement".to_string()),
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "还有一个 tar_log，下面是 clp 压缩的日志".to_string(),
             },
         )
@@ -7509,6 +7517,7 @@ fn restored_web_turns_follow_history_time_not_turn_id_lexical_order() {
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "first by time".to_string(),
         },
         ChatHistoryRecord::Message {
@@ -7518,6 +7527,7 @@ fn restored_web_turns_follow_history_time_not_turn_id_lexical_order() {
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "first answer".to_string(),
         },
         ChatHistoryRecord::Message {
@@ -7527,6 +7537,7 @@ fn restored_web_turns_follow_history_time_not_turn_id_lexical_order() {
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "second by time".to_string(),
         },
         ChatHistoryRecord::Message {
@@ -7536,6 +7547,7 @@ fn restored_web_turns_follow_history_time_not_turn_id_lexical_order() {
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "second answer".to_string(),
         },
     ];
@@ -7567,6 +7579,7 @@ fn restored_web_turns_recover_terminal_completion_without_an_assistant_message()
             kind: Some("task".to_string()),
             command_id: Some("accepted_command".to_string()),
             delivery_state: Some(ChatCommandDeliveryState::CoreAccepted),
+            mail_card: None,
             content: "task that ended without a final answer".to_string(),
         },
         ChatHistoryRecord::Event {
@@ -7600,6 +7613,7 @@ fn restored_web_turns_preserve_user_entry_kinds() {
             kind: Some("task".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "original task".to_string(),
         },
         ChatHistoryRecord::Message {
@@ -7609,6 +7623,7 @@ fn restored_web_turns_preserve_user_entry_kinds() {
             kind: Some("supplement".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "mid-turn supplement".to_string(),
         },
         ChatHistoryRecord::Message {
@@ -7618,6 +7633,7 @@ fn restored_web_turns_preserve_user_entry_kinds() {
             kind: Some("approval".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "approved request".to_string(),
         },
         ChatHistoryRecord::Message {
@@ -7627,6 +7643,7 @@ fn restored_web_turns_preserve_user_entry_kinds() {
             kind: Some("unknown_legacy_kind".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "legacy text".to_string(),
         },
         ChatHistoryRecord::Message {
@@ -7636,6 +7653,7 @@ fn restored_web_turns_preserve_user_entry_kinds() {
             kind: Some("queued_interrupted".to_string()),
             command_id: Some("queued_cmd".to_string()),
             delivery_state: Some(ChatCommandDeliveryState::Recorded),
+            mail_card: None,
             content: "queued input never dispatched".to_string(),
         },
         ChatHistoryRecord::Message {
@@ -7645,6 +7663,7 @@ fn restored_web_turns_preserve_user_entry_kinds() {
             kind: Some("mailbox".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "[mailbox] notice".to_string(),
         },
     ];
@@ -7802,6 +7821,7 @@ fn session_turn_locate_loads_one_page_ending_at_the_requested_turn_directly() {
                     kind: None,
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: format!("line {index}"),
                 },
             )
@@ -7930,6 +7950,7 @@ fn history_page_command_loads_older_records_by_cursor() {
                     kind: None,
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: format!("line {index}"),
                 },
             )
@@ -8004,6 +8025,7 @@ fn history_page_command_skips_malformed_records_without_breaking_cursor() {
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "first valid".to_string(),
         })
         .unwrap(),
@@ -8015,6 +8037,7 @@ fn history_page_command_skips_malformed_records_without_breaking_cursor() {
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "second valid".to_string(),
         })
         .unwrap(),
@@ -8025,6 +8048,7 @@ fn history_page_command_skips_malformed_records_without_breaking_cursor() {
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "third valid".to_string(),
         })
         .unwrap(),
@@ -9279,6 +9303,7 @@ fn corrupt_snapshot_degrades_to_history_only_restore_without_blocking_session() 
                 kind: Some("task".to_string()),
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "history survives unreadable snapshot".to_string(),
             },
         )
@@ -9441,6 +9466,7 @@ fn mem_temporary_retention_is_mem_scoped_persisted_and_applies_to_all_temporary_
             kind: Some("task".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "old user message stays forever".to_string(),
         },
         ChatHistoryRecord::Event {
@@ -9576,6 +9602,7 @@ fn ordinary_history_append_does_not_require_or_run_temporary_maintenance() {
             kind: None,
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "hi".to_string(),
         },
     )
@@ -9869,6 +9896,7 @@ fn conversation_capacity_skips_running_session_and_prunes_another_session() {
                             kind: None,
                             command_id: None,
                             delivery_state: None,
+                            mail_card: None,
                             content: "capacity payload ".repeat(64),
                         },
                     )
@@ -11080,6 +11108,7 @@ fn session_turns_load_delivers_turns_directly_with_or_without_command_id() {
             kind: Some("task".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "most recent task".to_string(),
         },
         ChatHistoryRecord::Message {
@@ -11089,6 +11118,7 @@ fn session_turns_load_delivers_turns_directly_with_or_without_command_id() {
             kind: Some("task".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "older task".to_string(),
         },
     ];
@@ -12241,6 +12271,7 @@ fn normal_completion_hands_unconsumed_supplement_off_before_ordinary_queue() {
                 command_id: Some("supplement-command".to_string()),
                 delivery_state: Some(ChatCommandDeliveryState::CoreAccepted),
                 worker_roles: vec![role.clone()],
+                mail_card: None,
             });
         session
             .message_queue
@@ -21783,6 +21814,373 @@ fn task_finished_outcome_persists_assistant_history_and_turn_final_answer() {
 }
 
 #[test]
+fn mail_card_survives_history_restore_and_old_mail_entries_stay_cardless() {
+    use agent_core::session_store::{
+        StoredMailCard, StoredMailDirection, StoredMailParty, StoredMailStatus,
+    };
+    let _home_sandbox = home_sandbox_guard();
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let store = current_session_store(&state).unwrap();
+    let card = StoredMailCard {
+        version: 1,
+        direction: StoredMailDirection::In,
+        mail_id: "mail_restore_1".to_string(),
+        sender: StoredMailParty {
+            id: "peer_box".to_string(),
+            name: Some("Peer Agent".to_string()),
+            status: StoredMailStatus::Unknown,
+        },
+        recipients: vec![StoredMailParty {
+            id: "session_a_box".to_string(),
+            name: Some("Session A".to_string()),
+            status: StoredMailStatus::Accepted,
+        }],
+    };
+    append_chat_history_message_with_card(
+        &state,
+        session_id,
+        "turn_mail_card",
+        "user",
+        Some("mailbox"),
+        None,
+        1_000,
+        "[mailbox] peer_box 发来 mail:\nbody one".to_string(),
+        Some(card.clone()),
+    )
+    .unwrap();
+    // A mailbox entry from before the field existed: no card, same body text.
+    append_chat_history_message(
+        &state,
+        session_id,
+        "turn_mail_legacy",
+        "user",
+        Some("mailbox"),
+        None,
+        2_000,
+        "[mailbox] peer_box 发来 mail:\nbody one".to_string(),
+    )
+    .unwrap();
+    // Then persist the wire shape once more, as a reload would, so the card
+    // is proven to travel through the record and not an in-memory struct.
+    let records = read_all_history_records(&store.history_path_for_session(session_id)).unwrap();
+    let lines = records
+        .iter()
+        .map(|record| serde_json::to_string(record).unwrap())
+        .collect::<Vec<_>>();
+    let reloaded = lines
+        .iter()
+        .map(|line| serde_json::from_str::<ChatHistoryRecord>(line).unwrap())
+        .collect::<Vec<_>>();
+    let restored = restored_turns_from_history_records(reloaded);
+    let entry = |turn_id: &str| {
+        restored
+            .iter()
+            .find(|turn| turn.turn_id == turn_id)
+            .and_then(|turn| turn.user_entries.first())
+            .cloned()
+            .unwrap_or_else(|| panic!("turn {turn_id} not restored"))
+    };
+    let with_card = entry("turn_mail_card");
+    assert_eq!(with_card.kind, "mailbox");
+    assert_eq!(with_card.mail_card.as_ref(), Some(&card));
+    assert!(with_card.text.contains("body one"));
+    // The entry's wire shape is what C2 renders: direction/mail_id/sender/
+    // recipients with per-party status, and no copy of the body in the card.
+    let wire = serde_json::to_value(&with_card).unwrap();
+    assert_eq!(wire["mail_card"]["version"], 1);
+    assert_eq!(wire["mail_card"]["direction"], "in");
+    assert_eq!(wire["mail_card"]["mail_id"], "mail_restore_1");
+    assert_eq!(wire["mail_card"]["sender"]["name"], "Peer Agent");
+    assert_eq!(wire["mail_card"]["sender"]["status"], "unknown");
+    assert_eq!(wire["mail_card"]["recipients"][0]["status"], "accepted");
+    assert_eq!(
+        wire["text"].as_str().unwrap().matches("body one").count(),
+        1
+    );
+
+    let legacy = entry("turn_mail_legacy");
+    assert_eq!(legacy.kind, "mailbox");
+    // Nothing is inferred from the body: the legacy entry has no card at all.
+    assert!(legacy.mail_card.is_none());
+    assert!(serde_json::to_value(&legacy)
+        .unwrap()
+        .get("mail_card")
+        .is_none());
+}
+
+/// Pending composer attachment parked on `session_id` as if the user had
+/// picked a file but not yet submitted; returns it for identity checks.
+fn park_pending_composer_attachment(state: &AppState, session_id: &str) -> WebAttachment {
+    let attachment = WebAttachment {
+        id: "draft_upload".to_string(),
+        name: "draft.md".to_string(),
+        path: format!("/tmp/data/web_uploads/{session_id}/draft_upload_draft.md"),
+        bytes: 7,
+    };
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(session_id)
+        .unwrap()
+        .attachments
+        .push(attachment.clone());
+    attachment
+}
+
+fn pending_attachments(state: &AppState, session_id: &str) -> Vec<WebAttachment> {
+    state.sessions.lock().unwrap()[session_id]
+        .attachments
+        .clone()
+}
+
+/// The turn that is active right now on `session_id`.
+fn active_web_turn(state: &AppState, session_id: &str) -> WebTurn {
+    let sessions = state.sessions.lock().unwrap();
+    let session = &sessions[session_id];
+    let active = current_turn_id(session).expect("active turn");
+    session
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == active)
+        .cloned()
+        .expect("active turn in session.turns")
+}
+
+#[test]
+fn runtime_injected_mail_turns_never_take_the_pending_composer_attachment() {
+    // Root cause of "a draft attachment is carried away by a mail turn":
+    // every runtime-triggered submit passed `attachment_ids: None`, which
+    // means "take every pending attachment". Mail, receipts and timer fires
+    // must leave the composer pool untouched; only an explicit user submit
+    // consumes it. The real receiving entry (`deliver_incoming_mail_with_card`)
+    // is driven on a registered worker so both the fresh-turn and the
+    // busy-supplement paths are the production ones.
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "mail_attachment_guard");
+    let parked = park_pending_composer_attachment(&state, &session_id);
+
+    // Idle session: the mail opens a fresh turn and the card rides it.
+    deliver_incoming_mail_with_card(
+        &state,
+        &session_id,
+        "[mailbox] peer_box 发来 mail:\nhi",
+        &session_id,
+        "peer_box",
+        "mail_in_1",
+    )
+    .unwrap();
+    let idle_turn = active_web_turn(&state, &session_id);
+    let mail_entry = idle_turn
+        .user_entries
+        .iter()
+        .find(|entry| entry.kind == "mailbox")
+        .cloned()
+        .expect("mail entry on the fresh turn");
+    assert!(mail_entry.attachments.is_empty());
+    assert_eq!(
+        mail_entry
+            .mail_card
+            .as_ref()
+            .map(|card| card.mail_id.as_str()),
+        Some("mail_in_1")
+    );
+    assert_eq!(
+        pending_attachments(&state, &session_id),
+        vec![parked.clone()]
+    );
+
+    // Busy session: a second mail rides the same turn as a supplement. No
+    // explicit user submit happens in between (that would legitimately
+    // consume the pending attachment).
+    deliver_incoming_mail_with_card(
+        &state,
+        &session_id,
+        "[mailbox] peer_box 发来 mail:\nsecond",
+        &session_id,
+        "peer_box",
+        "mail_in_2",
+    )
+    .unwrap();
+    let busy_turn = active_web_turn(&state, &session_id);
+    assert_eq!(
+        busy_turn.turn_id, idle_turn.turn_id,
+        "the busy delivery must supplement the same turn"
+    );
+    let second = busy_turn
+        .user_entries
+        .iter()
+        .find(|entry| {
+            entry.kind == "mailbox"
+                && entry
+                    .mail_card
+                    .as_ref()
+                    .is_some_and(|card| card.mail_id == "mail_in_2")
+        })
+        .cloned()
+        .expect("second mail entry as a supplement");
+    assert!(second.attachments.is_empty());
+    assert_eq!(pending_attachments(&state, &session_id), vec![parked]);
+}
+
+#[test]
+fn timer_fire_leaves_the_pending_composer_attachment_for_the_users_next_submit() {
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "timer_attachment_guard");
+    let parked = park_pending_composer_attachment(&state, &session_id);
+
+    // Immediate mode, idle: starts a fresh timer turn.
+    assert!(deliver_timer_fire(
+        &state,
+        &session_id,
+        "timer_1",
+        "tick",
+        0
+    ));
+    let timer_turn = active_web_turn(&state, &session_id);
+    assert!(timer_turn
+        .user_entries
+        .iter()
+        .any(|entry| entry.kind == "timer"));
+    assert!(timer_turn
+        .user_entries
+        .iter()
+        .all(|entry| entry.attachments.is_empty()));
+    assert_eq!(
+        pending_attachments(&state, &session_id),
+        vec![parked.clone()]
+    );
+
+    // Immediate mode, busy: rides as a supplement on the same turn.
+    assert!(deliver_timer_fire(
+        &state,
+        &session_id,
+        "timer_1",
+        "tick again",
+        0
+    ));
+    let busy_turn = active_web_turn(&state, &session_id);
+    assert_eq!(busy_turn.turn_id, timer_turn.turn_id);
+    // The busy fire rides as an ordinary supplement (`kind == "supplement"`,
+    // not "timer"): identify it by its text and pin it to this turn.
+    let tick_again = busy_turn
+        .user_entries
+        .iter()
+        .find(|entry| entry.text == "tick again")
+        .cloned()
+        .expect("the busy timer fire landed on the active turn");
+    assert_eq!(tick_again.kind, "supplement");
+    assert!(tick_again.attachments.is_empty());
+    // The original timer entry from the idle fire is still on this turn.
+    assert!(busy_turn
+        .user_entries
+        .iter()
+        .any(|entry| entry.kind == "timer" && entry.text == "tick"));
+    assert!(busy_turn
+        .user_entries
+        .iter()
+        .all(|entry| entry.attachments.is_empty()));
+    assert_eq!(
+        pending_attachments(&state, &session_id),
+        vec![parked.clone()]
+    );
+
+    // Queue mode while busy: the fire is enqueued; the queue item must not
+    // bind the pending attachment at enqueue time either.
+    assert!(deliver_timer_fire(
+        &state,
+        &session_id,
+        "timer_1",
+        "queued tick",
+        30
+    ));
+    assert_eq!(
+        pending_attachments(&state, &session_id),
+        vec![parked.clone()]
+    );
+    // Scope the sessions guard: the final `pending_attachments` takes the
+    // same (non-reentrant) lock.
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let items = &sessions[&session_id].message_queue.projection().items;
+        assert!(!items.is_empty(), "queue mode parked the fire");
+        assert!(items.iter().all(|item| item.payload.attachments.is_empty()));
+    }
+    assert_eq!(pending_attachments(&state, &session_id), vec![parked]);
+}
+
+#[test]
+fn outgoing_mail_card_never_binds_the_pending_composer_attachment() {
+    let (_guard, state, session_id) = mailbox_e2e_setup("out_card_attachment_guard");
+    let receiver = register_real_worker(&state, "out_card_receiver");
+    let receiver_name = load_mailbox_state(&state, &receiver).unwrap().mailbox_name;
+    // The user's explicit submit opens the turn first (legitimately with no
+    // pending attachment); the draft is parked afterwards, as it would be
+    // when a mail is sent while the user is still composing.
+    start_web_turn(&state, &session_id, "send a mail").unwrap();
+    let parked = park_pending_composer_attachment(&state, &session_id);
+
+    let outcome = handle_mailbox_send_topic(
+        &state,
+        &session_id,
+        &json!({
+            "to": receiver_name,
+            "msg": "hello from the tool",
+            "source": "mailbox",
+        }),
+    )
+    .expect("send should succeed");
+    let mail_id = outcome.mail_id.clone();
+    let turn = active_web_turn(&state, &session_id);
+    let card_entry = turn
+        .user_entries
+        .iter()
+        .find(|entry| {
+            entry.kind == "mailbox_out"
+                && entry
+                    .mail_card
+                    .as_ref()
+                    .is_some_and(|card| card.mail_id == mail_id)
+        })
+        .cloned()
+        .expect("out card on the active turn");
+    assert!(card_entry.attachments.is_empty());
+    assert_eq!(
+        pending_attachments(&state, &session_id),
+        vec![parked.clone()]
+    );
+
+    // A global refusal (oversized body) never reaches the delivery loop: no
+    // card is shown at all, and the pending attachment is still untouched.
+    let oversized = "x".repeat(MAILBOX_MAX_MSG_BYTES + 1);
+    let before = state.sessions.lock().unwrap()[&session_id]
+        .turns
+        .iter()
+        .flat_map(|turn| turn.user_entries.iter())
+        .filter(|entry| entry.kind.starts_with("mailbox_out"))
+        .count();
+    let outcome = handle_mailbox_send_topic(
+        &state,
+        &session_id,
+        &json!({ "to": receiver_name, "msg": oversized, "source": "mailbox" }),
+    );
+    let refused_id = outcome.map(|outcome| outcome.mail_id).unwrap_or_default();
+    let after = state.sessions.lock().unwrap()[&session_id]
+        .turns
+        .iter()
+        .flat_map(|turn| turn.user_entries.iter())
+        .filter(|entry| entry.kind.starts_with("mailbox_out"))
+        .count();
+    assert_eq!(before, after, "a refused send shows no card");
+    assert!(
+        !refused_id.is_empty(),
+        "the refusal still carries the mail id for the failure notice"
+    );
+    assert_eq!(pending_attachments(&state, &session_id), vec![parked]);
+}
+
+#[test]
 fn queued_message_turn_uses_consume_time_not_enqueue_time_for_chat_order() {
     let _home_sandbox = home_sandbox_guard();
     let state = routing_test_state();
@@ -21965,6 +22363,7 @@ async fn background_restore_publishes_sessions_newest_first() {
                     kind: Some("task".into()),
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: format!("task {index}"),
                 },
             )
@@ -22662,6 +23061,7 @@ fn restored_history_keeps_sequence_across_trimmed_events_and_supplements() {
                 kind: Some(if index == 0 { "task" } else { "supplement" }.into()),
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: format!("entry {index}"),
             });
         }
@@ -22820,6 +23220,7 @@ fn restart_heavy_history_restores_chat_and_only_latest_consecutive_notice() {
                     kind: None,
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: text.to_string(),
                 },
             )
@@ -22836,6 +23237,7 @@ fn restart_heavy_history_restores_chat_and_only_latest_consecutive_notice() {
                     kind: Some("runtime_restart".to_string()),
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: "Runtime restarted".to_string(),
                 },
             )
@@ -24314,6 +24716,7 @@ fn restored_history_message_ids_stay_unique_for_same_millisecond_entries() {
         kind: kind.map(str::to_string),
         command_id: None,
         delivery_state: None,
+        mail_card: None,
         content: content.to_string(),
     };
     let records = vec![
@@ -28598,6 +29001,7 @@ fn storage_usage_query_splits_dialogue_and_process_tiers() {
                 kind: Some("task".to_string()),
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "user input".to_string(),
             },
         )
@@ -28612,6 +29016,7 @@ fn storage_usage_query_splits_dialogue_and_process_tiers() {
                 kind: None,
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "final answer".to_string(),
             },
         )
@@ -28814,6 +29219,7 @@ fn conversation_rolling_eviction_reclaims_process_first_and_spares_dormant_dialo
                     kind: None,
                     command_id: None,
                     delivery_state: None,
+                    mail_card: None,
                     content: "x".repeat(1024 * 1024),
                 },
             )
@@ -28852,6 +29258,7 @@ fn conversation_rolling_eviction_reclaims_process_first_and_spares_dormant_dialo
                 kind: None,
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "x".repeat(1024 * 1024),
             },
         )
@@ -30811,6 +31218,7 @@ mod session_work_file_update_persistence_tests {
                     command_id: None,
                     delivery_state: None,
                     worker_roles: Vec::new(),
+                    mail_card: None,
                 }],
                 events: Vec::new(),
                 final_answer: Some("done".to_string()),
@@ -30894,6 +31302,7 @@ mod session_work_file_update_persistence_tests {
             kind: Some("work_file_update".to_string()),
             command_id: None,
             delivery_state: None,
+            mail_card: None,
             content: "Session work notes updated.".to_string(),
         }];
 
@@ -32673,6 +33082,7 @@ fn session_model_telemetry_restores_whole_history_beyond_snapshot_event_window()
                 kind: Some("task".to_string()),
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "long session task".to_string(),
             },
         )

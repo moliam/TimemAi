@@ -5434,6 +5434,12 @@ describe("parseTimerEntryText", () => {
 
 
 describe("parseMailboxEntryText", () => {
+  it("strips the legacy group header only, preserving literal body and whitespace", () => {
+    const body = "  @id_fake\n[mailbox] id_x 发来 mail:\n**hello**\t\n";
+    expect(parseMailboxEntryText(`[mailbox] id_a 发来 mail (also sent to: id_b, id_c):\n${body}`))
+      .toEqual({ sender: "id_a", body });
+  });
+
   it("splits the runtime header from the mail body", () => {
     expect(parseMailboxEntryText("mb-keepo0 发来 mail:\n你好，请查看附件")).toEqual({
       sender: "mb-keepo0",

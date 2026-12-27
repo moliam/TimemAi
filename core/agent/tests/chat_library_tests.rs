@@ -56,6 +56,7 @@ fn prepare() -> (PathBuf, SessionStore) {
                 kind: None,
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "请设计 local search".into(),
             },
         )
@@ -70,6 +71,7 @@ fn prepare() -> (PathBuf, SessionStore) {
                 kind: None,
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "Local Search 架构方案".into(),
             },
         )
@@ -84,6 +86,7 @@ fn prepare() -> (PathBuf, SessionStore) {
                 kind: None,
                 command_id: None,
                 delivery_state: None,
+                mail_card: None,
                 content: "另一份 search 结果".into(),
             },
         )

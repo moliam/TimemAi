@@ -488,7 +488,17 @@ export type WebTurnFileChanges = {
 };
 
 
+export type MailParty = { id: string; name?: string | null };
+export type MailCard = {
+  version: 1;
+  mail_id: string;
+  direction: "in" | "out";
+  sender: MailParty;
+  recipients: (MailParty & { status: "accepted" | "failed" | "unknown" })[];
+};
+
 export type WebTurnUserEntry = {
+  mail_card?: MailCard;
   command_id?: string;
   kind: "task" | "supplement" | "approval" | string;
   text: string;

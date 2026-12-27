@@ -30,6 +30,8 @@ export function systemEntryKind(
   // Legacy mail history has only the [mailbox] marker.
   if (
     entry.kind === "mailbox" ||
+    entry.kind === "mailbox_out" ||
+    entry.kind === "mailbox_out_status" ||
     entry.kind === "mailbox_status" ||
     entry.text.startsWith("[mailbox] ")
   ) {
@@ -88,7 +90,7 @@ export function userMessageHistoryItems(
     // 仍保留一条可跳转的目标，避免索引与 anchor 数不一致。
     const primary = humanEntries.length > 0 ? humanEntries : entries;
     const text = primary
-      .map((entry) => entry.text.trim())
+      .map((entry) => entry.kind === "mailbox_out_status" ? "" : entry.text.trim())
       .filter(Boolean)
       .join("\n\n");
     items.push({

@@ -319,6 +319,7 @@ impl Plan {
                     runtime,
                     &data,
                     Some(&mut recipients),
+                    crate::host::MailSendSource::EmitContent,
                 );
                 let target = if mail["action"] == "send_team" {
                     "current team".into()

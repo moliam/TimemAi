@@ -1135,7 +1135,10 @@ pub fn mailbox_send_topic_event(
 /// Multi-recipient form of the same intent. `recipients` is non-empty and
 /// deduplicated; the first entry is mirrored into `to` so a Host that predates
 /// team mail still delivers to one address. `recipients` and `wakeup` are
-/// additive payload fields.
+/// additive payload fields. This legacy wrapper carries no provenance, so it
+/// is tagged `EmitContent`: the Host shows a body-less card rather than
+/// guessing that the text came from the `mailbox` tool. Production callers
+/// pass the source explicitly through `mailbox_audience_send_topic_event`.
 pub fn mailbox_group_send_topic_event(
     session_id: impl Into<String>,
     recipients: &[String],
@@ -1153,6 +1156,7 @@ pub fn mailbox_group_send_topic_event(
         queue_timeout_secs,
         resp_timeout_secs,
         request_id,
+        MailSendSource::EmitContent,
     )
 }
 
@@ -1160,6 +1164,25 @@ pub fn mailbox_group_send_topic_event(
 /// expands `recipients` from the sender's membership (the list arrives
 /// empty). `wakeup` is `all` (wake every recipient) or `mention` (deliver
 /// silently unless the body mentions a recipient or `@all`).
+/// Which tool asked for a mail send. Only `Mailbox` carries a body the model
+/// wrote for the recipient; `EmitContent` forwards assembled content, which a
+/// Host must not display as a chat entry. Persisted on the send topic so the
+/// Host can prove the origin instead of guessing from the payload shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailSendSource {
+    Mailbox,
+    EmitContent,
+}
+
+impl MailSendSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MailSendSource::Mailbox => "mailbox",
+            MailSendSource::EmitContent => "emit_content",
+        }
+    }
+}
+
 pub fn mailbox_audience_send_topic_event(
     session_id: impl Into<String>,
     recipients: &[String],
@@ -1169,10 +1192,12 @@ pub fn mailbox_audience_send_topic_event(
     queue_timeout_secs: i64,
     resp_timeout_secs: i64,
     request_id: &str,
+    source: MailSendSource,
 ) -> CoreTopicEvent {
     let mut payload = json!({
         "op": "send",
         "request_id": request_id,
+        "source": source.as_str(),
         "to": recipients.first().map(String::as_str).unwrap_or(""),
         "msg": msg,
         "queue_timeout_secs": queue_timeout_secs,
