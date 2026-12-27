@@ -191,12 +191,12 @@ async function startBrowser(url) {
         try { socket.close(); } catch {}
         child.kill("SIGKILL");
         await new Promise((resolve) => child.once("exit", resolve));
-        await rm(profile, { recursive: true, force: true });
+        await rm(profile, { recursive: true, force: true, maxRetries: 3 });
       },
     };
   } catch (error) {
     child.kill("SIGKILL");
-    await rm(profile, { recursive: true, force: true });
+    await rm(profile, { recursive: true, force: true, maxRetries: 3 });
     throw error;
   }
 }
@@ -291,6 +291,15 @@ async function startHost() {
     commands, groups, membership,
     /** Re-broadcast the team list after a scripted Host-side change. */
     groupsUpdated,
+    status(sid, state, external) {
+      const update = session(sid, names.get(sid), { ...sessionView(sid), state, accepts_external_input: external });
+      if (state === "working") {
+        update.active_turn_id = `turn-${sid}`;
+        update.turns = [{ ...idleTurn(sid), state, final_answer: null, completion: null }];
+      }
+      const frame = { type: "semantic_event", event_seq: ++eventSeq, event: { type: "session_updated", session: update } };
+      for (const peer of peers) peer.send(frame);
+    },
     /** A member moves (another window): the Host appends after the team's last
      * member and re-projects. The client's member list is re-derived from the
      * Host's membership events (a snapshot session carries its `ordinal`). */
@@ -381,6 +390,9 @@ async function main() {
     await waitFor(() => browser.evaluate(`document.querySelectorAll('[data-team-lead]').length === 1`), "one lead mark");
     assert(await browser.evaluate(`${sessionButton("Alice")}.hasAttribute('data-team-lead')`), "the mark is on Alice's row");
     assert(await browser.evaluate(`${sessionButton("Bob")}.getAttribute('data-team-lead') === null`), "not on Bob's");
+    const weight = name => `getComputedStyle(${sessionButton(name)}.querySelector('.session-name')).fontWeight`;
+    await browser.evaluate(`${sessionButton("Standalone")}.click()`);
+    await waitFor(() => browser.evaluate(`${sessionButton("Standalone")}.matches('[aria-current=page]') && ${weight("Standalone")} === '400'`), "selected standalone name stays regular");
     for (const active of [false, true]) {
       const target = sessionButton(active ? "Alice" : "Bob");
       await browser.evaluate(`${target}.click()`);
@@ -394,7 +406,8 @@ async function main() {
             const rect = button.getBoundingClientRect();
             return { top: rect.top, height: rect.height, active: button.matches('[aria-current=page]'),
               x: name.getBoundingClientRect().left, slot: icon.offsetWidth, bot: icon.querySelector('.lucide-bot')?.getBoundingClientRect().width,
-              fill: getComputedStyle(icon).backgroundColor, description: button.getAttribute('aria-description'),
+              weight: getComputedStyle(name).fontWeight, fill: getComputedStyle(icon).backgroundColor,
+              shadow: getComputedStyle(icon).boxShadow, description: button.getAttribute('aria-description'),
               single: name.parentElement.offsetHeight === name.offsetHeight && !button.querySelector('.lucide-crown') };
           });
           if (old === null) root.removeAttribute('data-theme'); else root.dataset.theme = old;
@@ -402,9 +415,27 @@ async function main() {
         })()`);
         const [lead, peer] = metrics;
         assert(lead.active === active && metrics.every(row => row.single && row.height === 24 && row.slot === 16 && row.bot === 14)
-          && lead.x === peer.x && Math.abs(peer.top - lead.top) === 25 && lead.fill !== peer.fill
+          && lead.x === peer.x && Math.abs(peer.top - lead.top) === 25 && lead.weight === "700" && peer.weight === "400"
+          && metrics.every(row => row.fill === "rgba(0, 0, 0, 0)" && row.shadow === "none")
           && /负责人|Lead/.test(lead.description) && !/负责人|Lead/.test(peer.description), `compact lead ${theme} ${JSON.stringify(metrics)}`);
-        console.log("PASS lead geometry", theme, active, lead.height, Math.abs(peer.top - lead.top), lead.fill);
+        console.log("PASS lead geometry", theme, active, lead.height, Math.abs(peer.top - lead.top), lead.weight, peer.weight);
+      }
+      for (const [state, external, selector] of [
+        ["working", false, ".session-working-icon"], ["interrupted", false, ".session-interrupted-icon"],
+        ["working", true, ".session-external-icon"], ["ready", false, ".lucide-bot"],
+      ]) {
+        host.status("s-a", state, external);
+        host.status("s-b", state, external);
+        if (state === "ready") {
+          // The unfocused member now has an unread completion. Read it before
+          // checking that both idle rows return to the ordinary robot.
+          const other = sessionButton(active ? "Bob" : "Alice");
+          await waitFor(() => browser.evaluate(`!!${other}.querySelector('.session-unread-dot')`), "unread completion");
+          assert(await browser.evaluate(`${weight("Alice")} === '700' && ${weight("Bob")} === '400'`), "unread preserves weights");
+          await browser.evaluate(`${other}.click()`);
+        }
+        await waitFor(() => browser.evaluate(`[${sessionButton("Alice")}, ${sessionButton("Bob")}].every(button => !!button.querySelector('${selector}'))`), `both members show ${selector}`);
+        assert(await browser.evaluate(`${weight("Alice")} === '700' && ${weight("Bob")} === '400'`), `role weights survive ${selector}`);
       }
     }
 
@@ -450,7 +481,7 @@ async function main() {
     await waitFor(() => browser.evaluate(`${checkedCount(leadPanel)} === 0`), "the pending choice is cleared when the lead changed elsewhere");
     assert(await browser.evaluate(`${leadPanel}.querySelector('[data-testid="team-lead-confirm"]').disabled`), "nothing to confirm after the reset");
     // Now an explicit change Dave → Bob carries previous = Dave (what the
-    // user sees), and the sidebar icon moves.
+    // user sees), and the bold sidebar name moves.
     await browser.evaluate(`${radioByValue(leadPanel, "s-b")}.click()`);
     await browser.evaluate(`${leadPanel}.querySelector('[data-testid="team-lead-confirm"]').click()`);
     const change = await waitFor(() => host.commands.filter((c) => c.type === "session_group_lead_set").length === 3, "change sent");
@@ -458,6 +489,7 @@ async function main() {
     assert(third.requester === "s-b" && third.session_id === "s-b" && third.previous === "s-d", `change payload: ${JSON.stringify(third)}`);
     await waitFor(() => browser.evaluate(`${leadPanel}.querySelector('.team-lead-current').textContent.includes('Bob')`), "the panel shows the new lead");
     await waitFor(() => browser.evaluate(`${sessionButton("Bob")}.hasAttribute('data-team-lead') && ${sessionButton("Alice")}.getAttribute('data-team-lead') === null`), "the mark moved to Bob");
+    assert(await browser.evaluate(`${weight("Bob")} === '700' && ${weight("Alice")} === '400'`), "bold name follows the new lead");
     await browser.evaluate(`${dialog}.querySelector('.session-system-prompt-heading button.icon-button').click()`);
     await waitFor(() => browser.evaluate(`!${dialog}`), "dialog closes");
 
@@ -502,7 +534,7 @@ async function main() {
     const legacySet = host.commands.filter((c) => c.type === "session_group_lead_set")[4];
     assert(legacySet.group_id === "team-2" && legacySet.session_id === "s-c" && legacySet.requester === "s-c" && legacySet.previous === undefined, `legacy payload: ${JSON.stringify(legacySet)}`);
     await waitFor(() => browser.evaluate(`!${required}`), "closed after the legacy choice");
-    console.log("PASS team lead acceptance: mandatory dialog for an unfocused team with no default and no skip (Escape/backdrop); member ids from the Host, dropped departed choice, no resurrected draft; set carries requester+previous; sidebar icon from the Host; several teams in Host order; team tab panel with cancellable ordinary change and pending choice cleared on an external lead change; stale choice refused then closed by the projection; legacy team asked on entry only, equally mandatory");
+    console.log("PASS team lead acceptance: mandatory dialog for an unfocused team with no default and no skip (Escape/backdrop); member ids from the Host, dropped departed choice, no resurrected draft; set carries requester+previous; bold sidebar name from the Host; several teams in Host order; team tab panel with cancellable ordinary change and pending choice cleared on an external lead change; stale choice refused then closed by the projection; legacy team asked on entry only, equally mandatory");
   } finally {
     await browser.close();
     await host.close();
