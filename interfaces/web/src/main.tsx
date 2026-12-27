@@ -58,10 +58,8 @@ import {
   ArrowBigDown,
   ArrowBigUp,
   ArrowDown,
-  ArrowDownLeft,
   ArrowDownToLine,
   ArrowLeftRight,
-  ArrowUpRight,
   BookText,
   Bot,
   BriefcaseBusiness,
@@ -23271,7 +23269,7 @@ function MailPartyRow({ party, status }: { party: MailParty; status?: string }) 
   );
 }
 
-function MailPartyLine({ label, children }: { label: string; children: ReactNode }) {
+function MailPartyLine({ label, prefix, children }: { label: string; prefix?: ReactNode; children: ReactNode }) {
   const id = useId();
   const line = useRef<HTMLDivElement>(null);
   const [overflow, setOverflow] = useState(false);
@@ -23300,7 +23298,7 @@ function MailPartyLine({ label, children }: { label: string; children: ReactNode
   const action = expanded ? t("systemEntry.collapse") : t("systemEntry.expand");
   return (
     <>
-      <dt>{label}</dt>
+      <dt className={prefix ? "mailbox-entry-head" : undefined}>{prefix}{label}</dt>
       <dd>
         <div id={id} ref={line} className={`mail-parties${expanded ? " expanded" : ""}`}>{children}</div>
         {overflow && (
@@ -23312,6 +23310,51 @@ function MailPartyLine({ label, children }: { label: string; children: ReactNode
         )}
       </dd>
     </>
+  );
+}
+
+function MailboxEntryMessage({ entry }: { entry: WebTurnUserEntry }) {
+  // Historical turns can stay memoized across a language change.
+  useT();
+  const outgoing = entry.kind === "mailbox_out" || entry.kind === "mailbox_out_status";
+  const card = entry.mail_card?.version === 1 && entry.mail_card.direction === (outgoing ? "out" : "in")
+    ? entry.mail_card : undefined;
+  const mail = outgoing ? { sender: "", body: entry.kind === "mailbox_out" && card ? entry.text : "" }
+    : entry.kind === "mailbox_status" ? null : parseMailboxEntryText(entry.text);
+  const Glyph = outgoing ? Send : Mail;
+  const glyph = <Glyph className="mailbox-entry-glyph" size={12} strokeWidth={2} aria-hidden="true" />;
+  if (!mail) {
+    return (
+      <div className="mailbox-entry-head">
+        {glyph}<span>{entry.text.replace(/^\[mailbox\]\s*/, "")}</span>
+      </div>
+    );
+  }
+  // Only Host evidence can identify recipients. Never join historical mail
+  // against a mutable roster or interpret mentions as delivery outcomes.
+  const sender = card?.sender ?? { id: mail.sender };
+  return (
+    <div className="mail-card">
+      <dl>
+        {!outgoing && (
+          <MailPartyLine prefix={glyph} label={t("mailbox.cardSender")}>
+            {sender.id ? <MailPartyRow party={sender} /> : t("mailbox.cardUnknown")}
+          </MailPartyLine>
+        )}
+        <MailPartyLine
+          prefix={outgoing && <>{glyph}<span>{t("mailbox.cardOutgoing")}</span></>}
+          label={t("mailbox.cardRecipients")}
+        >
+          {card?.recipients?.length ? card.recipients.map((party, index) => (
+            <Fragment key={`${party.id}:${index}`}>
+              {index > 0 && <span className="mail-party-separator">; </span>}
+              <MailPartyRow party={party} status={party.status} />
+            </Fragment>
+          )) : t("mailbox.cardUnknown")}
+        </MailPartyLine>
+      </dl>
+      {mail.body && <CollapsibleSystemEntryText text={mail.body} />}
+    </div>
   );
 }
 
@@ -23333,46 +23376,7 @@ function renderUserEntryMessage(entry: WebTurnUserEntry) {
       </>
     );
   }
-  if (systemKind === "mailbox") {
-    const outgoing = entry.kind === "mailbox_out" || entry.kind === "mailbox_out_status";
-    const card = entry.mail_card?.version === 1 && entry.mail_card.direction === (outgoing ? "out" : "in")
-      ? entry.mail_card : undefined;
-    const mail = outgoing ? { sender: "", body: entry.kind === "mailbox_out" && card ? entry.text : "" }
-      : entry.kind === "mailbox_status" ? null : parseMailboxEntryText(entry.text);
-    const Glyph = !mail ? Mail : outgoing ? ArrowUpRight : ArrowDownLeft;
-    const glyph = <Glyph className="mailbox-entry-glyph" size={12} strokeWidth={2} aria-hidden="true" />;
-    if (!mail) {
-      return (
-        <div className="mailbox-entry-head">
-          {glyph}<span>{entry.text.replace(/^\[mailbox\]\s*/, "")}</span>
-        </div>
-      );
-    }
-    // Only Host evidence can identify recipients. Never join historical mail
-    // against a mutable roster or interpret mentions as delivery outcomes.
-    const sender = card?.sender ?? { id: mail.sender };
-    return (
-      <div className="mail-card">
-        <div className="mailbox-entry-head">
-          {glyph}{outgoing ? t("mailbox.cardOutgoing") : t("mailbox.cardIncoming")}
-        </div>
-        <dl>
-          <MailPartyLine label={t("mailbox.cardSender")}>
-            {sender.id ? <MailPartyRow party={sender} /> : t("mailbox.cardUnknown")}
-          </MailPartyLine>
-          <MailPartyLine label={t("mailbox.cardRecipients")}>
-            {card?.recipients?.length ? card.recipients.map((party, index) => (
-              <Fragment key={`${party.id}:${index}`}>
-                {index > 0 && <span className="mail-party-separator">; </span>}
-                <MailPartyRow party={party} status={party.status} />
-              </Fragment>
-            )) : t("mailbox.cardUnknown")}
-          </MailPartyLine>
-        </dl>
-        {mail.body && <CollapsibleSystemEntryText text={mail.body} />}
-      </div>
-    );
-  }
+  if (systemKind === "mailbox") return <MailboxEntryMessage entry={entry} />;
   if (systemKind === "resource_observation" || systemKind === "choice_timeout") {
     // Host-authored notice (e.g. the user did not answer in time): plain text, no user styling.
     return entry.text && <CollapsibleSystemEntryText text={entry.text} />;

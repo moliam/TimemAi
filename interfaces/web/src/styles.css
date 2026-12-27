@@ -2248,10 +2248,11 @@ body {
 .turn-user-entry.system-triggered .mailbox-entry-glyph { width: 13px; height: 13px; }
 .mailbox-entry-head > span { margin: 0; }
 .mail-card { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
-.mail-card .mailbox-entry-head { margin: 0; font: 600 11px/1.35 var(--insights-title-font); white-space: nowrap; }
+.mail-card .mailbox-entry-head { margin: 0; }
+.mail-card .mailbox-entry-head > span { margin-inline-end: 8px; }
 .mail-card .mailbox-entry-head .mailbox-entry-glyph { width: 1.2em; height: 1.2em; opacity: 1; vertical-align: -.22em; margin-inline-end: 3px; }
-.mail-card dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; margin: 3px 0; font-size: 12px; line-height: 1.35; }
-.mail-card dt { font-weight: 600; opacity: .82; }
+.mail-card dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 3px; align-items: baseline; margin: 0 0 3px; font-size: 12px; line-height: 1.35; }
+.mail-card dt { font: 600 11px/1.35 var(--insights-title-font); white-space: nowrap; text-align: end; }
 .mail-card dd { margin: 0; min-width: 0; display: flex; align-items: baseline; gap: 4px; }
 .mail-parties { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mail-parties.expanded:not(.measuring) { white-space: normal; overflow-wrap: anywhere; }
@@ -2263,10 +2264,6 @@ body {
 .mail-party-status.accepted { padding: 0; background: transparent; font-weight: 600; opacity: .8; }
 .mail-party-status.failed { font-weight: 700; border: 1px solid currentColor; }
 .mail-card .system-entry-text { border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding: 4px 0 0; font-size: 12px; font-weight: 400; }
-@media (max-width: 480px) {
-  .mail-card dl { grid-template-columns: minmax(0, 1fr); gap: 1px; }
-  .mail-card dd + dt { margin-top: 1px; }
-}
 /* System-triggered entries on the user side (timer, mailbox delivery and
    mailbox status) are machine-injected: smaller type and the same neutral
    system-prompt card, never the hand-typed user bubble. */

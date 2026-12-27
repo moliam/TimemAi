@@ -396,7 +396,7 @@ async function main() {
     assert(await exists(`${plain} .user-supplement-line .mailbox-entry-head`), "mid-turn mail missing from the work stream");
     const streamMail = await browser.evaluate(`Array.from(document.querySelectorAll('${plain} .user-supplement-line')).filter(line => line.querySelector('.mailbox-entry-head')).map(line => line.textContent)`);
     assert(streamMail.length === 2, `expected the mail and its receipt in the stream: ${JSON.stringify(streamMail)}`);
-    assert(streamMail.some(text => text.startsWith("收件") && text.includes("id_peer") && text.includes("请顺便检查 README。")), `mail sender/body missing: ${JSON.stringify(streamMail)}`);
+    assert(streamMail.some(text => text.startsWith("来自：") && text.includes("id_peer") && text.includes("请顺便检查 README。")), `mail sender/body missing: ${JSON.stringify(streamMail)}`);
     assert(streamMail.includes("已读通知"), `mailbox receipt missing or duplicated: ${JSON.stringify(streamMail)}`);
     assert(await browser.evaluate(`Array.from(document.querySelectorAll('.mailbox-entry-head')).every(head => {
       const icon = head.firstElementChild;
@@ -432,7 +432,8 @@ async function main() {
     assert(await browser.evaluate(`(() => {
       const el = document.querySelector('${statusCard}');
       const parties = el.querySelectorAll('.mail-party-status');
-      return el.querySelector('.mailbox-entry-head').textContent === '发件'
+      return el.querySelector('.mailbox-entry-head').textContent === '发送接收：'
+        && el.querySelector('dt .lucide-send') && el.querySelectorAll('dd').length === 1 && !el.textContent.includes('id_sender')
         && parties.length === 2 && parties[0].offsetTop === parties[1].offsetTop
         && [...parties].every(p => p.textContent === '✓' && p.classList.contains('accepted') && p.getAttribute('aria-label'))
         && el.querySelector('.mail-party-separator')?.textContent.trim() === ';'
@@ -450,10 +451,25 @@ async function main() {
     await waitFor(async () => !await exists(`${shortRow} button`), "a widened field must release its toggle");
     const group = '[data-turn-id="mail-group"] .mail-card';
     await waitFor(() => exists(group), "opening mail card missing");
+    const checkHeader = async (selector, outgoing, labels) => {
+      const result = await browser.evaluate(`(() => {
+        const card = document.querySelector('${selector}');
+        const terms = [...card.querySelectorAll('dt')], fields = [...card.querySelectorAll('dd')];
+        return { labels: terms.map(t => t.textContent),
+          inline: terms.every((t,i) => Math.abs(t.getBoundingClientRect().top - fields[i].getBoundingClientRect().top) < 5),
+          rows: card.querySelector('dl').offsetHeight, overflow: card.scrollWidth - card.clientWidth,
+          icon: !!terms[0].querySelector('${outgoing ? ".lucide-send" : ".lucide-mail"}'),
+          standalone: !!card.querySelector(':scope > .mailbox-entry-head') };
+      })()`);
+      assert(result.labels.join() === labels && result.inline && result.icon && !result.standalone && result.overflow <= 1
+        && result.rows <= (outgoing ? 24 : 48), `mail header: ${JSON.stringify(result)}`);
+    };
     for (const width of [1280, 390, 320]) {
       await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
       const buttons = `${group} dd button`;
       await waitFor(() => browser.evaluate(`document.querySelectorAll('${buttons}[aria-expanded="false"]').length === 2`), `long mail fields not folded at ${width}`);
+      await checkHeader(group, false, "来自：,接收：");
+      await checkHeader(statusCard, true, "发送接收：");
       assert(await browser.evaluate(`[...document.querySelectorAll('${group} .mail-parties')].every(e => e.clientHeight < 24 && e.scrollWidth > e.clientWidth)`), "fields must default to one line");
       for (const index of [1, 0]) {
         await click(`document.querySelectorAll('${buttons}')[${index}].click()`);
@@ -473,8 +489,8 @@ async function main() {
           body: card.querySelector('.system-entry-text-body').textContent,
           fits: [...card.querySelectorAll('.mail-party-identity, bdi')].every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1) };
       })()`);
-      assert(result.direction === "收件" && result.headFits && result.fits && result.subdued && result.identities.join() === [`小明(${longMailId}a)`, `小明(${longMailId})`, "id_c"].join() && result.names.join() === "小明,小明"
-        && result.labels.join() === "发起者,接收方" && result.statuses.join() === "✓,投递失败" && result.acceptedNames.join() === "img|已投递|已投递" && result.body === groupBody,
+      assert(result.direction === "来自：" && result.headFits && result.fits && result.subdued && result.identities.join() === [`小明(${longMailId}a)`, `小明(${longMailId})`, "id_c"].join() && result.names.join() === "小明,小明"
+        && result.labels.join() === "来自：,接收：" && result.statuses.join() === "✓,投递失败" && result.acceptedNames.join() === "img|已投递|已投递" && result.body === groupBody,
         `mail card at ${width}: ${JSON.stringify(result)}`);
       await click(`document.querySelectorAll('${buttons}').forEach(button => button.click())`);
     }
@@ -487,9 +503,30 @@ async function main() {
     sentEntry.mail_card.direction = "out";
     sentEntry.text = groupBody;
     host.broadcast({ type: "turn_updated", session_id: "session-1", turn: sent });
-    await waitFor(() => browser.evaluate(`document.querySelector('${group} .mailbox-entry-head')?.textContent === '发件'`), "outgoing body must be labelled as outgoing");
+    await waitFor(() => browser.evaluate(`document.querySelector('${group} .mailbox-entry-head')?.textContent === '发送接收：'`), "outgoing body must be labelled as outgoing");
+    const switchLocale = async (locale) => browser.evaluate(`(() => {
+      const key = 'timem-web-locale-v1'; localStorage.setItem(key, '${locale}');
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue: '${locale}' }));
+    })()`);
+    await browser.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 900, deviceScaleFactor: 1, mobile: false });
+    await switchLocale("en");
+    await waitFor(() => browser.evaluate(`document.querySelector('${group} dt')?.textContent === 'SentTo:'`), "English sent label");
+    await checkHeader(group, true, "SentTo:");
+    assert(await browser.evaluate(`(() => {
+      const card = document.querySelector('${group}');
+      return card.querySelectorAll('dd').length === 1 && card.querySelectorAll('.mail-party-id').length === 2
+        && !card.textContent.includes('${longMailId}a') && card.querySelector('.system-entry-text-body').textContent === ${JSON.stringify(groupBody)};
+    })()`), "outgoing card has recipients and body, no sender");
+    await click(`document.querySelector('${group} dd button').click()`);
+    await waitFor(() => exists(`${group} dd button[aria-expanded="true"]`), "outgoing recipient expansion");
+    assert(await browser.evaluate(`!document.querySelector('${group} .system-entry-text.expanded')`), "body is independent");
+    await click(`document.querySelector('${group} dd button').click()`);
     host.broadcast({ type: "turn_updated", session_id: "session-1", turn: groupTurn() });
-    await waitFor(() => browser.evaluate(`document.querySelector('${group} .mailbox-entry-head')?.textContent === '收件'`), "replayed incoming mail must restore its direction");
+    await waitFor(() => browser.evaluate(`document.querySelector('${group} dt')?.textContent === 'From:'`), "English incoming label");
+    await checkHeader(group, false, "From:,To:");
+    await switchLocale("zh");
+    await browser.call("Emulation.clearDeviceMetricsOverride", {});
+    await waitFor(() => browser.evaluate(`document.querySelector('${group} .mailbox-entry-head')?.textContent === '来自：'`), "replayed incoming mail must restore its direction");
 
     // Dynamic content: the Host re-projects the same turn with a different
     // party list. A field that no longer overflows must drop its toggle (even
