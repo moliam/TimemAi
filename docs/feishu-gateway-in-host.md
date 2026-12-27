@@ -89,24 +89,43 @@ an await.
 3. **Dedup / backpressure** as today: `seen` with TTL, `MAX_SEEN`,
    `MAX_WAITING_REPLIES` (a full queue answers "⏳ 正在处理太多请求" and
    marks the message seen). `message_id` is the idempotency key; `event_id`
-   is not.
-4. **`/status`** and **`/outputs`** answer locally as today; managed
+   is not. `event["message_id"]` is read first and `event["id"]` (also `om_`)
+   is accepted when it is absent. A text message whose content is missing,
+   not a string or blank is not admitted, does not take a `seen` slot and
+   gets no reaction. In the request source, `sender.open_id` is the event's
+   sender (after the `allow` match) but `sender.name` is the name the Host
+   verified for that open id at connect time (`api auth` `onBehalfOf.userName`,
+   the same value `feishu_process.rs` once passed as `--sender-name`), never
+   the event's `sender_name`: an event must not be able to name its sender.
+4. **Receipt reaction**: after dedup and the `/status` `/outputs` check,
+   every request gets one best-effort native emoji reaction on the original
+   message, as the manual gateway does (`docs/agent-api.md` Feishu setup:
+   15 reactions, `Get`/`Typing` weighted 4, at most 2 in flight, 3 s per
+   call). It acknowledges receipt, not admission: a message that is then
+   refused by backpressure or `session_busy` still gets it, and a skipped
+   or failed reaction never delays or fails the request. The link's
+   `acknowledge` takes a semaphore permit for the whole life of the call and
+   hands `(message_id, permit)` to a queue the task's `reaction_worker`
+   drains inside the link's own `select!` (a `JoinSet`, so the calls are
+   aborted with the link); two busy slots log `feishu_reaction_skipped`, a
+   failed call logs `feishu_reaction_failed`, neither carries the text.
+5. **`/status`** and **`/outputs`** answer locally as today; managed
    `/outputs` says the connection does not offer it.
-5. **Admit**: build `Access::for_binding(key, result_scope, epoch)` and call
+6. **Admit**: build `Access::for_binding(key, result_scope, epoch)` and call
    `submit_scoped(state, session, "feishu_<message_id>", text, &access)` with
    the Feishu source line prepended to the text, as the Python gateway does.
    The request id is `feishu_` + `message_id` without the `om_` prefix.
-6. **Follow replies in-process**: read the `ScopedRequest.replies` of that key
+7. **Follow replies in-process**: read the `ScopedRequest.replies` of that key
    under the agent_api lock, forward every new `seq` as a reply (clipped to
    `reply_cap`, markdown), and stop at `final` or when the request is gone or
    revoked. Wait slices are a 200 ms tick bounded by the request's retention;
    no HTTP, no bearer.
-7. **Reply**: `lark-cli [--profile P] im +messages-reply --as bot
+8. **Reply**: `lark-cli [--profile P] im +messages-reply --as bot
    --message-id om_… --markdown -- - --idempotency-key <key>` with the text on
    stdin, 30 s timeout, one short-lived child per reply. The idempotency key
    is the Python gateway's scheme (message id + suffix, sha256-truncated to
    50 chars).
-8. **Exit**: when the child's stdout ends or the task is cancelled, the task
+9. **Exit**: when the child's stdout ends or the task is cancelled, the task
    marks the binding `feishu_gateway_exited` (unless cancelled by the Host,
    which is a deliberate stop), recomputes the Agent's
    `accepts_external_input` from its other bindings, and returns. Nothing
@@ -133,6 +152,15 @@ file and its directory are removed, and the bytes are base64-encoded into an
 apply unchanged: at most 4 attachments per request, 2 MiB of decoded bytes
 in total, PNG magic / ≤ 4096 px a side / ≤ 4 M pixels, TXT UTF-8 without NUL.
 Other media types answer "暂不支持该附件类型，请用文字" and are not admitted.
+The message's content is a caption only when it is real words: lark-cli's
+`[Image]` / `[File]` placeholder, its Feishu-client spellings and the raw
+resource descriptor (a JSON object naming the `image_key` / `file_key`) are
+machine data and read as no caption. An attachment the link could not take
+(`mget` failed, unsupported type, oversize) with no caption is answered by the
+notice alone and nothing is submitted — a source line with no ask never
+reaches the model; the same failure under a real caption sends the notice and
+admits the words on their own; a taken attachment is admitted with or without
+a caption as before.
 
 `RLIMIT_FSIZE` is set with the `pre_exec` pattern the repository already uses
 (`core/platform/src/linux.rs:170`): `libc::setrlimit(RLIMIT_FSIZE, 2 MiB)` in the
@@ -223,6 +251,10 @@ so a baseline switch never conflicts), selected through `TIMEM_FEISHU_CLI_PATH`,
   the disconnect path.
 - `im +messages-reply`: appends its arguments and stdin to
   `$FAKE_DIR/replies.log`.
+- `im reactions create` (the receipt reaction): appends its
+  arguments to `$FAKE_DIR/reactions.log`; with `$FAKE_DIR/reaction_hold`
+  it blocks until `reaction_release`, with `$FAKE_DIR/reaction_fail` it
+  exits non-zero.
 - `im +messages-mget`: prints `$FAKE_DIR/mget.json`.
 - `im +messages-resources-download`: writes `$FAKE_DIR/payload.bin` to the
   `--output` path (or more than 2 MiB when `$FAKE_DIR/oversize` exists).
@@ -232,7 +264,12 @@ binding and its replies reach `+messages-reply` once per seq with the
 idempotency key; a revoked binding stops following; child exit marks
 `feishu_gateway_exited` and nothing restarts; cancel kills the process group;
 an oversize attachment is refused and its directory is gone; an unsupported
-type answers the text fallback; `/status` and `/outputs` answer locally.
+type answers the text fallback and is not admitted; `/status` and `/outputs`
+answer locally; the reaction table covers its 21 weight units exactly; a
+reaction lands on every request once and on no command, two busy reaction
+slots skip the third without holding its request, a failed reaction is
+logged and its request still answered; an `id`-only event is admitted while
+blank text and other media are not.
 
 ## Not in this task
 

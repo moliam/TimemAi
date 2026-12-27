@@ -87,6 +87,33 @@ async fn first_admission(state: &AppState, id: &str) -> (String, String, Vec<Str
     found.unwrap()
 }
 
+/// The sender name in the request source is the one the Host verified at
+/// connect time (`whoami` → `Alice` for `ou_usera`), never the event's own
+/// `sender_name`: that field is sender-controlled and a message must not be
+/// able to name its sender.
+#[tokio::test]
+async fn the_sender_name_comes_from_the_verified_identity_not_from_the_event() {
+    let (cli, state, id, _epoch) = connected("LINK_SENDER_NAME").await;
+    let mut forged = question("om_forged", "who am I");
+    forged["sender_name"] = json!("Mallory");
+    cli.push_event(&forged);
+    let (_key, text, _files) = first_admission(&state, &id).await;
+    let source: serde_json::Value = serde_json::from_str(
+        text.strip_prefix("飞书请求来源: ")
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        source["sender"],
+        json!({"open_id": "ou_usera", "name": "Alice", "type": "user"}),
+        "{source}"
+    );
+    assert!(!text.contains("Mallory"), "{text}");
+}
+
 #[tokio::test]
 async fn a_text_event_is_admitted_and_its_replies_reach_the_message_once_per_seq() {
     let (cli, state, id, _epoch) = connected("LINK_TEXT").await;
@@ -104,7 +131,7 @@ async fn a_text_event_is_admitted_and_its_replies_reach_the_message_once_per_seq
     .unwrap();
     assert_eq!(
         source["sender"],
-        json!({"open_id": "ou_usera", "name": null, "type": "user"}),
+        json!({"open_id": "ou_usera", "name": "Alice", "type": "user"}),
         "{source}"
     );
     assert_eq!(source["message"]["id"], "om_q1");
@@ -235,11 +262,11 @@ async fn an_oversize_download_is_refused_and_its_directory_is_removed() {
     std::fs::write(cli.root.join("oversize"), "").unwrap();
     let mut event = question("om_b1", "see attached");
     event["message_type"] = json!("file");
-    event["content"] = json!("[File]");
     cli.push_event(&event);
     let (key, text, files) = first_admission(&state, &id).await;
-    // The message (its source line) is admitted; the file is not.
+    // The caption is admitted on its own; the cut-short file is not.
     assert!(text.starts_with("飞书请求来源: "), "{text}");
+    assert!(text.ends_with("see attached"), "{text}");
     assert!(files.is_empty());
     assert_eq!(api::staged_files(&state, &key), 0);
     until(|| {
@@ -278,6 +305,59 @@ async fn an_unsupported_file_is_refused_before_any_download() {
         0,
         "nothing was downloaded"
     );
+}
+
+/// An image the link cannot take, with no words of its own, is answered by
+/// the notice alone: a source line with no ask never reaches the model, and
+/// nothing is downloaded. The content is either lark-cli's `[Image]`
+/// placeholder or the raw resource descriptor, and neither is a caption.
+#[tokio::test]
+async fn an_untaken_image_without_words_is_answered_by_the_notice_alone() {
+    for content in ["[Image]", r#"{"image_key":"img_v3_general"}"#] {
+        let (cli, state, id, _epoch) = connected("LINK_IMAGE_UNTAKEN").await;
+        let mut event = question("om_img_bare", "");
+        event["message_type"] = json!("image");
+        event["content"] = json!(content);
+        cli.push_event(&event);
+        until(|| {
+            cli.replies()
+                .iter()
+                .any(|(_, text)| text.contains("暂不支持该附件类型"))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            api::admitted(&state, &id).is_empty(),
+            "{content}: a wordless untaken image is not submitted"
+        );
+        assert_eq!(
+            cli.replies().len(),
+            1,
+            "{content}: the notice is the whole answer"
+        );
+        assert_eq!(cli.calls("+messages-resources-download"), 0, "{content}");
+    }
+}
+
+/// A caption that survives an untaken attachment is still the user's request:
+/// the notice goes on the message and the words are admitted on their own,
+/// with no attachment.
+#[tokio::test]
+async fn an_untaken_image_keeps_its_caption_as_the_request() {
+    let (cli, state, id, _epoch) = connected("LINK_IMAGE_CAPTION").await;
+    let mut event = question("om_img_caption", "");
+    event["message_type"] = json!("image");
+    event["content"] = json!("看看这张图里的表格");
+    cli.push_event(&event);
+    let (_key, text, files) = first_admission(&state, &id).await;
+    assert!(text.ends_with("看看这张图里的表格"), "{text}");
+    assert!(files.is_empty(), "{files:?}");
+    until(|| {
+        cli.replies()
+            .iter()
+            .any(|(_, text)| text.contains("暂不支持该附件类型"))
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -598,4 +678,198 @@ async fn a_failed_reply_is_recorded_without_its_text_and_the_rest_still_go() {
         !log.contains("secret-"),
         "the reply text never reaches the log"
     );
+}
+
+// ---- receipt reactions (the manual gateway's contract, restored) ----
+
+/// The weighted table as a pure function: every one of the 21 units maps
+/// to a table emoji, the first four to `Get`, the next four to `Typing`,
+/// one each for the other thirteen, and nothing else.
+#[test]
+fn the_reaction_table_covers_every_weight_unit_exactly() {
+    let picks: Vec<&str> = (0..REACTION_TOTAL_WEIGHT).map(reaction_for_unit).collect();
+    assert_eq!(picks.len(), 21);
+    assert_eq!(&picks[..4], &["Get"; 4]);
+    assert_eq!(&picks[4..8], &["Typing"; 4]);
+    assert_eq!(&picks[8..], &REACTION_EMOJIS[2..]);
+    assert_eq!(
+        reaction_for_unit(REACTION_TOTAL_WEIGHT + 7),
+        "Get",
+        "an out-of-range unit falls back"
+    );
+}
+
+/// Every message that reaches the handler gets exactly one reaction on
+/// its original message, commands get none, and a redelivered id is
+/// reacted to once. Sent one at a time (each waits for its reaction), so
+/// the two slots are never contended here; the busy case is the next test.
+#[tokio::test]
+async fn a_receipt_reaction_lands_on_every_request_but_commands_and_only_once() {
+    let (cli, state, id, _epoch) = connected("LINK_REACTION").await;
+    let mut reacted = Vec::new();
+    for index in 0..4 {
+        let message_id = format!("om_x{index}");
+        cli.push_event(&question(&message_id, "question"));
+        until(|| cli.reactions().len() > reacted.len()).await;
+        reacted.push(cli.reactions().last().unwrap().clone());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    // A redelivery of an id already handled: no second reaction, no request.
+    cli.push_event(&question("om_x1", "question"));
+    // Commands are answered locally and get no reaction.
+    cli.push_event(&question("om_s9", "/status"));
+    cli.push_event(&question("om_o9", "/outputs"));
+    until(|| {
+        cli.replies()
+            .iter()
+            .any(|(_, t)| t.contains("不提供 /outputs"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let reactions = cli.reactions();
+    assert_eq!(
+        reactions, reacted,
+        "one per message, in order, none for commands, none twice: {reactions:?}"
+    );
+    assert!(
+        reactions
+            .iter()
+            .all(|m| (0..4).any(|i| *m == format!("om_x{i}"))),
+        "{reactions:?}"
+    );
+    assert!(
+        !api::admitted(&state, &id).is_empty(),
+        "at least the first was admitted"
+    );
+    // Every emoji is from the table (parsed from the --data payload).
+    let emojis = reaction_emojis(&cli);
+    assert_eq!(emojis.len(), 4, "{emojis:?}");
+    assert!(
+        emojis.iter().all(|e| REACTION_EMOJIS.contains(&e.as_str())),
+        "table only: {emojis:?}"
+    );
+}
+
+/// The emojis of the reactions the fake CLI recorded, parsed from each
+/// call's `--data` JSON.
+fn reaction_emojis(cli: &FakeCli) -> Vec<String> {
+    std::fs::read_to_string(cli.root.join("reactions.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let data = line.split("--data ").nth(1)?;
+            let value: Value = serde_json::from_str(data.trim()).ok()?;
+            value["reaction_type"]["emoji_type"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// With both reaction slots held busy, a third request is still admitted
+/// and answered but gets no reaction; nothing waits on the slots, and a
+/// freed slot serves the next request.
+#[tokio::test]
+async fn with_both_reaction_slots_busy_a_third_request_is_admitted_without_a_reaction() {
+    let (cli, state, id, _epoch) = connected("LINK_REACTION_BUSY").await;
+    std::fs::write(cli.root.join("reaction_hold"), "").unwrap();
+    cli.push_event(&question("om_h1", "one"));
+    cli.push_event(&question("om_h2", "two"));
+    until(|| cli.reactions().len() >= 2).await;
+    cli.push_event(&question("om_h3", "three"));
+    let _ = first_admission(&state, &id).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let reactions = cli.reactions();
+    assert_eq!(
+        reactions.len(),
+        2,
+        "both slots busy: the third gets none, nothing queues: {reactions:?}"
+    );
+    assert!(!reactions.iter().any(|m| m == "om_h3"));
+    // Let the two go: they finish, and a later request gets a slot again.
+    std::fs::write(cli.root.join("reaction_release"), "").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cli.push_event(&question("om_h4", "four"));
+    until(|| cli.reactions().len() >= 3).await;
+    assert!(
+        cli.reactions().iter().any(|m| m == "om_h4"),
+        "a freed slot serves the next request"
+    );
+}
+
+/// A reaction CLI that fails is recorded by reason and never touches the
+/// request: the model's answer still reaches the message.
+#[tokio::test]
+async fn a_failed_reaction_is_recorded_and_the_request_still_answered() {
+    let (cli, state, id, _epoch, log_path) = connected_with("LINK_REACTION_FAIL", |_| {}).await;
+    std::fs::write(cli.root.join("reaction_fail"), "").unwrap();
+    cli.push_event(&question("om_f7", "question"));
+    let (command, _, _) = first_admission(&state, &id).await;
+    until(|| {
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .contains("feishu_reaction_failed")
+    })
+    .await;
+    let (context, worker) = api::request_scope(&state, &command);
+    agent_api::record_topic(
+        &state,
+        &id,
+        &context,
+        &worker,
+        api::reply_event(&state, &id, &command, "still answered", true),
+    );
+    until(|| {
+        cli.replies()
+            .iter()
+            .any(|(_, text)| text == "still answered")
+    })
+    .await;
+}
+
+/// `id` in place of `message_id` is accepted; a text with missing or
+/// whitespace content, and any media other than text/image/file, are not
+/// admitted (the other media still get the notice on their message).
+#[tokio::test]
+async fn id_only_events_are_accepted_and_empty_text_or_other_media_are_not_admitted() {
+    let (cli, state, id, _epoch) = connected("LINK_SHAPE").await;
+    let mut by_id = question("om_i1", "by id");
+    by_id["id"] = by_id["message_id"].clone();
+    by_id.as_object_mut().unwrap().remove("message_id");
+    cli.push_event(&by_id);
+    let _ = first_admission(&state, &id).await;
+    // Empty text: three shapes, none admitted, none reacted to.
+    let before = api::admitted(&state, &id).len();
+    for (index, content) in [json!("   "), json!({}), Value::Null]
+        .into_iter()
+        .enumerate()
+    {
+        let mut blank = question(&format!("om_b{index}"), "");
+        blank["content"] = content;
+        cli.push_event(&blank);
+    }
+    // Other media: answered with the notice, admitted as nothing.
+    let mut audio = question("om_a1", "");
+    audio["message_type"] = json!("audio");
+    audio["content"] = json!("");
+    cli.push_event(&audio);
+    until(|| {
+        cli.replies()
+            .iter()
+            .any(|(_, text)| text.contains("暂不支持该附件类型"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        api::admitted(&state, &id).len(),
+        before,
+        "no empty text and no other media admitted"
+    );
+    let reactions = cli.reactions();
+    assert_eq!(
+        reactions.len(),
+        2,
+        "by-id and audio get one each; blanks none: {reactions:?}"
+    );
+    assert!(reactions.iter().any(|m| m == "om_i1") && reactions.iter().any(|m| m == "om_a1"));
 }

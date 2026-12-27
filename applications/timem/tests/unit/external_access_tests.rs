@@ -171,6 +171,17 @@ case "$1" in
         fi
         echo '{"ok":true}' ;;
       +messages-mget) cat "$FAKE_DIR/mget.json" ;;
+      reactions)
+        # reactions create: one JSON line per call in reactions.log; with
+        # $FAKE_DIR/reaction_hold every call hangs until reaction_release,
+        # so a test can keep both slots busy.
+        printf '%s\n' "$*" >> "$FAKE_DIR/reactions.log"
+        if [ -f "$FAKE_DIR/reaction_hold" ]; then
+          while [ ! -f "$FAKE_DIR/reaction_release" ]; do sleep 0.02; done
+        fi
+        # reaction_fail: the CLI lost the permission (non-zero exit, no envelope).
+        if [ -f "$FAKE_DIR/reaction_fail" ]; then echo "reaction refused: no permission" >&2; exit 1; fi
+        echo '{"ok":true}' ;;
       +messages-resources-download)
         out=""; prev=""
         for arg in "$@"; do [ "$prev" = "--output" ] && out="$arg"; prev="$arg"; done
@@ -271,6 +282,20 @@ impl FakeCli {
     }
 
     #[allow(dead_code)]
+    /// The receipt reactions the fake CLI was asked for, in order.
+    pub(in crate::server) fn reactions(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("reactions.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                line.split("--message-id ")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub(in crate::server) fn calls(&self, tail: &str) -> usize {
         std::fs::read_to_string(self.root.join("log"))
             .unwrap_or_default()

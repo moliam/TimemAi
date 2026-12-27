@@ -61,6 +61,30 @@ const MAX_WAITING_REPLIES: usize = 32;
 /// never pile up and the event loop never waits on one. A full queue drops
 /// the reply and logs it.
 const REPLY_QUEUE: usize = 64;
+/// The receipt reaction on the original message: at most this many CLI
+/// calls in flight; a message that finds both slots busy gets none.
+const MAX_PENDING_REACTIONS: usize = 2;
+const REACTION_TIMEOUT: Duration = Duration::from_secs(3);
+/// The receipt reactions, weighted: `Get` and `Typing` four times as
+/// often as each of the others (the same table the manual gateway uses).
+const REACTION_EMOJIS: [&str; 15] = [
+    "Get",
+    "Typing",
+    "WAVE",
+    "SMILE",
+    "EatingFood",
+    "Coffee",
+    "BubbleTea",
+    "Lemon",
+    "CANDIEDHAWS",
+    "StickyRiceBalls",
+    "BEAR",
+    "MoonRabbit",
+    "Snowman",
+    "HEADSET",
+    "Music",
+];
+const REACTION_TOTAL_WEIGHT: u32 = 4 + 4 + 13;
 const MAX_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
 const DOWNLOAD_DIR_PREFIX: &str = "timem-feishu-";
 const UNSUPPORTED_ATTACHMENT: &str = "暂不支持该附件类型，请用文字。";
@@ -235,12 +259,16 @@ pub(super) async fn start(
     let id = NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed);
     let child = Arc::new(Mutex::new(child));
     let (replies, queue) = mpsc::channel(REPLY_QUEUE);
+    let reactions = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_REACTIONS));
+    let (reaction_queue, reaction_rx) =
+        mpsc::channel::<(String, tokio::sync::OwnedSemaphorePermit)>(MAX_PENDING_REACTIONS);
     let job = Job {
         state: state.clone(),
         key: Key::new(session, &verified.profile),
         app_id: app_id.to_owned(),
         scope: scope.to_owned(),
         allow: verified.user_open_id.clone(),
+        allow_name: verified.user_name.clone(),
         bot: json!({
             "app_id": verified.app_id,
             "open_id": verified.bot_open_id,
@@ -250,11 +278,13 @@ pub(super) async fn start(
         link_id: id,
         child: child.clone(),
         replies,
+        reactions,
+        reaction_queue,
         stdout: Some(stdout),
         stderr: Some(stderr),
         _stdin: stdin,
     };
-    let handle = tokio::spawn(job.run(queue));
+    let handle = tokio::spawn(job.run(queue, reaction_rx));
     Ok(Link { child, handle, id })
 }
 
@@ -286,6 +316,120 @@ fn idempotency_key(message_id: &str, suffix: &str) -> String {
         .chars()
         .take(50)
         .collect()
+}
+
+impl Job {
+    /// Put one receipt reaction on `message_id`, as a task of this link's
+    /// runtime: a permit is taken for the reaction's whole life and released
+    /// when it ends, so at most `MAX_PENDING_REACTIONS` CLI calls are in
+    /// flight; a message that finds both taken gets none, and nothing waits.
+    /// A failed or timed-out call is recorded by reason class and changes
+    /// nothing else: the request and its replies never depended on it.
+    fn acknowledge(&self, message_id: &str) {
+        let Ok(permit) = self.reactions.clone().try_acquire_owned() else {
+            self.state.runtime_log.record(
+                "feishu_reaction_skipped",
+                json!({"reason": "reaction_slots_busy"}),
+            );
+            return;
+        };
+        if self
+            .reaction_queue
+            .try_send((message_id.to_owned(), permit))
+            .is_err()
+        {
+            // Unreachable while the channel bound equals the slot count (a
+            // permit is only outstanding while its id is queued or running);
+            // dropping the permit here would still free the slot correctly.
+            self.state.runtime_log.record(
+                "feishu_reaction_skipped",
+                json!({"reason": "reaction_queue_closed"}),
+            );
+        }
+    }
+}
+
+/// Run the ready receipt reactions, each holding its permit until its
+/// CLI call ends. The in-flight set is a `JoinSet` owned by this future:
+/// dropped with the link's task, it aborts every call in it, so a revoked
+/// binding starts none afterwards. A failed or timed-out call is recorded
+/// by reason class and changes nothing else.
+async fn reaction_worker(
+    state: AppState,
+    profile: String,
+    mut queue: mpsc::Receiver<(String, tokio::sync::OwnedSemaphorePermit)>,
+) {
+    let mut in_flight = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            ready = queue.recv() => {
+                let Some((message_id, permit)) = ready else { break };
+                let state = state.clone();
+                let profile = profile.clone();
+                in_flight.spawn(async move {
+                    let _permit = permit;
+                    let data = json!({"reaction_type": {"emoji_type": pick_reaction()}});
+                    let args = [
+                        "im",
+                        "reactions",
+                        "create",
+                        "--as",
+                        "bot",
+                        "--message-id",
+                        &message_id,
+                        "--data",
+                        &data.to_string(),
+                    ];
+                    if let Err(reason) = lark(&state, &profile, &args, None, REACTION_TIMEOUT).await {
+                        state.runtime_log.record(
+                            "feishu_reaction_failed",
+                            json!({"reason": reason, "message_id": message_id}),
+                        );
+                    }
+                });
+            }
+            _ = in_flight.join_next(), if !in_flight.is_empty() => {}
+        }
+    }
+}
+
+/// Whether an attachment message's content is the resource descriptor rather
+/// than words: a JSON object whose every field is part of the raw event's
+/// descriptor (`image_key`, `file_key`, `file_name`; the shape lark-cli
+/// otherwise renders as `[Image]` / `[File]`). Any other field makes the
+/// content something else, and it stays a caption.
+fn resource_descriptor(content: &str) -> bool {
+    const DESCRIPTOR_FIELDS: [&str; 3] = ["image_key", "file_key", "file_name"];
+    serde_json::from_str::<Value>(content).is_ok_and(|value| {
+        matches!(value, Value::Object(ref fields)
+            if !fields.is_empty()
+                && fields.keys().all(|key| DESCRIPTOR_FIELDS.contains(&key.as_str())))
+    })
+}
+
+/// One reaction per the weighted table: `SystemRandom` picks a weight unit.
+fn pick_reaction() -> &'static str {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 4];
+    let unit = SystemRandom::new()
+        .fill(&mut bytes)
+        .map(|_| u32::from_be_bytes(bytes) % REACTION_TOTAL_WEIGHT)
+        .unwrap_or(0);
+    reaction_for_unit(unit)
+}
+
+/// The weighted table as a pure function of one unit in `0..21`:
+/// units 0–3 → `Get`, 4–7 → `Typing`, then one unit per emoji in order.
+fn reaction_for_unit(unit: u32) -> &'static str {
+    let mut lo = 0u32;
+    for (index, emoji) in REACTION_EMOJIS.iter().enumerate() {
+        let weight = if index < 2 { 4 } else { 1 };
+        if unit < lo + weight {
+            return emoji;
+        }
+        lo += weight;
+    }
+    REACTION_EMOJIS[0]
 }
 
 /// Send the queued replies one at a time. A reply that fails is not retried
@@ -351,11 +495,24 @@ struct Job {
     app_id: String,
     scope: String,
     allow: String,
+    /// The name the Host verified for `allow` at connect time (`api auth`
+    /// `onBehalfOf.userName`, or the display name the CLI reports for that
+    /// open id). The event stream's own `sender_name` is never used: it is
+    /// sender-controlled and would let a message name its sender.
+    allow_name: Option<String>,
     bot: Value,
     epoch: u64,
     link_id: u64,
     child: Arc<Mutex<feishu_process::Gateway>>,
     replies: mpsc::Sender<ReplyJob>,
+    /// The receipt-reaction slots: a permit is taken in `acknowledge` for
+    /// the reaction's whole life (through its CLI exit), so at most
+    /// `MAX_PENDING_REACTIONS` are ever in flight and a message that finds
+    /// them taken gets none — never a queue, never a wait.
+    reactions: Arc<tokio::sync::Semaphore>,
+    /// Reactions ready to run: the permit travels with the id, so the
+    /// channel never holds more than the slot count.
+    reaction_queue: mpsc::Sender<(String, tokio::sync::OwnedSemaphorePermit)>,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<BufReader<tokio::process::ChildStderr>>,
     /// Held open for the task's life: closing it is how lark-cli is told to
@@ -403,7 +560,11 @@ impl Job {
     }
 
     /// The task: the reply worker beside the event loop, then the exit path.
-    async fn run(mut self, queue: mpsc::Receiver<ReplyJob>) {
+    async fn run(
+        mut self,
+        queue: mpsc::Receiver<ReplyJob>,
+        reaction_queue: mpsc::Receiver<(String, tokio::sync::OwnedSemaphorePermit)>,
+    ) {
         // The reply worker runs inline beside the event loop, as a future
         // of this same task: there is no spawned handle to detach. Whichever
         // side ends first drops the other (a dropped future never resumes),
@@ -413,9 +574,12 @@ impl Job {
         let replies = self.replies.clone();
         tokio::select! {
             _ = reply_worker(self.state.clone(), queue, replies) => {}
+            _ = reaction_worker(self.state.clone(), self.key.profile.clone(), reaction_queue) => {}
             _ = self.run_loop() => {}
         }
         drop(self.replies);
+        drop(self.reaction_queue);
+        drop(self.reactions);
         self.state
             .external_access
             .retire_link(&self.state, &self.key, self.epoch, self.link_id);
@@ -534,7 +698,13 @@ impl Job {
         if event["sender_type"] != "user" || event["chat_type"] != "p2p" {
             return;
         }
-        let Some(message_id) = event["message_id"].as_str().filter(|id| id_ok(id, "om_")) else {
+        // lark-cli names the message `message_id`; a raw Feishu frame may
+        // still say `id`. Both must be a well-formed `om_` id.
+        let Some(message_id) = event["message_id"]
+            .as_str()
+            .or_else(|| event["id"].as_str())
+            .filter(|id| id_ok(id, "om_"))
+        else {
             return;
         };
         let Some(sender) = event["sender_id"].as_str().filter(|s| *s == self.allow) else {
@@ -543,15 +713,24 @@ impl Job {
         let Some(message_type) = event["message_type"].as_str() else {
             return;
         };
-        // An image or file message renders its content as a placeholder
-        // (lark-cli: "[Image]", "[File]"; Feishu clients: "[图片]", "[文件]");
-        // only real words are a caption.
+        // A text message must say something: content that is missing, not a
+        // string, or whitespace is not a request and takes no dedup slot. An
+        // image or file message renders its content as a placeholder
+        // (lark-cli: "[Image]", "[File]"; Feishu clients: "[图片]", "[文件]"),
+        // as the raw resource descriptor (a JSON object naming the
+        // `image_key` / `file_key`) or carries nothing; only real words are a
+        // caption. The descriptor is machine data, never the user's text.
         let raw_caption = event["content"].as_str().unwrap_or_default().trim();
+        if message_type == "text" && (event["content"].as_str().is_none() || raw_caption.is_empty())
+        {
+            return;
+        }
         let caption = if message_type == "text" {
             raw_caption
         } else {
             match raw_caption.to_ascii_lowercase().as_str() {
                 "" | "[image]" | "[file]" | "[图片]" | "[文件]" => "",
+                _ if resource_descriptor(raw_caption) => "",
                 _ => raw_caption,
             }
         };
@@ -576,7 +755,7 @@ impl Job {
             json!({
                 "platform": "feishu",
                 "bot": self.bot,
-                "sender": {"open_id": sender, "name": event["sender_name"].as_str(), "type": "user"},
+                "sender": {"open_id": sender, "name": self.allow_name.as_deref(), "type": "user"},
                 "conversation": {"type": "p2p", "id": event["chat_id"].as_str().filter(|c| id_ok(c, "oc_")), "group_id": null, "group_name": null},
                 "message": {"id": message_id, "thread_id": thread, "root_id": root, "parent_id": event["reply_to"].as_str().filter(|p| id_ok(p, "om_"))},
             })
@@ -607,6 +786,11 @@ impl Job {
             );
             return;
         }
+        // The receipt acknowledges the message, not its admission: it goes on
+        // the original message before any decision below, like the manual
+        // gateway, and a full slot set or a failed call never holds the
+        // request up. The dedup table already covers redelivery.
+        self.acknowledge(message_id);
         // Backpressure is decided before admission: the bounded follow set is
         // the only queue, and a message that finds it full is refused here.
         if waiting.len() >= MAX_WAITING_REPLIES {
@@ -626,8 +810,36 @@ impl Job {
         let (incoming, notice) = match message_type {
             "text" => (Vec::new(), None),
             "image" | "file" => self.attachments(message_id, message_type, caption).await,
-            _ => (Vec::new(), Some(UNSUPPORTED_ATTACHMENT)),
+            // Any other media (audio, video, sticker, …) is answered with the
+            // notice on its message and admitted as nothing: a source line
+            // with no words would only spend a model call on an empty ask.
+            _ => {
+                self.send(
+                    message_id,
+                    "attachment",
+                    UNSUPPORTED_ATTACHMENT.to_owned(),
+                    false,
+                    in_thread,
+                );
+                return;
+            }
         };
+        // An attachment that could not be taken, with no words of its own,
+        // is the same case as an unsupported media type: the notice on its
+        // message is the whole answer, and a source line with no ask is never
+        // given to the model. A caption that survived is still the user's
+        // request and is admitted on its own; a taken attachment (with or
+        // without a caption) is admitted as before.
+        if let Some(notice) = notice.filter(|_| incoming.is_empty() && caption.is_empty()) {
+            self.send(
+                message_id,
+                "attachment",
+                notice.to_owned(),
+                false,
+                in_thread,
+            );
+            return;
+        }
         let permit = self.permit(incoming);
         let submitted =
             agent_api::submit_scoped(&self.state, &self.key.session, &command, text, &permit);
