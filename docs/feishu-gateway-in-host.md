@@ -135,13 +135,54 @@ an await.
    stdin, 30 s timeout, one short-lived child per reply. The idempotency key
    is the Python gateway's scheme (message id + suffix, sha256-truncated to
    50 chars).
-9. **Exit**: when the child's stdout ends or the task is cancelled, the task
-   marks the binding `feishu_gateway_exited` (unless cancelled by the Host,
-   which is a deliberate stop), recomputes the Agent's per-channel
-   `external_input` projection (and with it `accepts_external_input`) from
-   its other bindings, and returns. Nothing
-   restarts it (E6 semantics A and B). `supervise_gateways` is removed: the
-   task's own completion is the exit signal.
+9. **Restore in place**: when the child's stream ends or the child exits
+   while the user's approval still stands — the connection was adopted in
+   this process and its profile is still in `feishu_reconnect` — the task
+   reaps the child first (kills its process group and waits, so a CLI that
+   lost its bus but stayed alive is gone before anything replaces it),
+   republishes the projection (the row shows the exit: nothing claims a
+   connection that is down), then starts the next child for the same
+   binding after a bounded backoff (1, 2, 4, 8, 16, 32, 60, 60 s; eight
+   entries, and the budget resets only after a replacement served 60 s, so
+   a stream that keeps dropping is not restarted forever). Every proof a
+   first start makes is made again (`spawn_ready`: the identity the user
+   approved, no other consumer, the ready marker), and the gate is read
+   under the Host's locks before the spawn and again after the ready
+   marker: same epoch, not deleting, the binding still saved with that
+   App ID, the reconnect intent still kept, the row still this task's
+   link, and admission around its own row (its App ID and its place stay
+   taken while it is down, so no other binding takes either). A dropped
+   row, a changed identity or authorization, a MEM switch or a Host exit
+   ends the task for good. A restore that fails for a reason only the user
+   can settle ends the task at once with that reason (`feishu_profile_not_found`,
+   `feishu_profile_mismatch`, `feishu_profile_not_authenticated`,
+   `feishu_profile_unverified`, `feishu_consumer_conflict`,
+   `feishu_subscription_unavailable`, `feishu_cli_incompatible`,
+   `external_access_conflict`); any other failure spends one entry, and
+   the eighth leaves the row retired as `feishu_reconnect_exhausted`. A
+   child the reap cannot end within the start budget is never overlapped
+   (`feishu_gateway_unreapable` is logged, the row retires as exited). The
+   seen-event set and the followed requests live across the children: an
+   event the CLI delivers again after it reconnected is answered once.
+   Nothing is followed and no reply goes out while the connection is down
+   (the profile's identity is not proven again until the replacement is
+   up); a request admitted before the drop keeps its replies recording
+   (`Access::allows_in_flight`: the row still stands) and is read once the
+   connection is back. A new event is admitted only by a live connection.
+   Log stages: `feishu_gateway_retry`, `feishu_gateway_retry_failed`,
+   `feishu_gateway_restored`, `feishu_gateway_retry_stopped` (reason and
+   attempt only; never an identity).
+10. **Exit**: when the restore is given up, the approval no longer stands,
+    or the task is cancelled, the task retires its row with the reason it
+    ended with (`feishu_gateway_exited` for a plain exit, the final reason
+    above, or `feishu_reconnect_exhausted`), recomputes the Agent's
+    per-channel `external_input` projection (and with it
+    `accepts_external_input`) from its other bindings, and returns. A
+    cancelled task (a deliberate stop: the settings PUT that removed the
+    binding, the Agent's deletion, a MEM switch, the Host's exit) records
+    nothing: `Link`'s drop aborts it and kills the process group.
+    `supervise_gateways` is removed: the task's own completion is the exit
+    signal.
 
 ### Attachments (E6 semantic D: images and files through the managed binding)
 
@@ -302,8 +343,15 @@ The real-consume fixture is selected through `TIMEM_FEISHU_CLI_PATH`:
 
 Cases: ready line gates the landing; a text event is admitted through the
 binding and its replies reach `+messages-reply` once per seq with the
-idempotency key; a revoked binding stops following; child exit marks
-`feishu_gateway_exited` and nothing restarts; cancel kills the process group;
+idempotency key; a revoked binding stops following; a killed consumer is
+restored in place (one replacement child, the row down meanwhile, a
+redelivered event admitted once); a changed identity ends the restore with
+`feishu_profile_mismatch`; a consumer that keeps failing spends all eight
+entries and retires as `feishu_reconnect_exhausted`; a consumer alive after
+its stream ended is reaped before its replacement; a binding removed during
+a restore lands nothing; a connection without the reconnect intent (a link
+a test landed directly) retires as `feishu_gateway_exited` and nothing
+restarts; cancel kills the process group;
 an oversize attachment is refused and its directory is gone; an unsupported
 type answers the text fallback and is not admitted; `/status` and `/outputs`
 answer locally; the reaction table covers its 21 weight units exactly; a

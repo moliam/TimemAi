@@ -53,15 +53,17 @@ pub(in crate::server) struct Binding {
 
 impl Binding {
     /// Authoritative: the task is still serving a live child.
-    fn running(&mut self) -> bool {
+    fn running(&self) -> bool {
         self.link
-            .as_mut()
+            .as_ref()
             .is_some_and(feishu_link::Link::is_running)
     }
 
-    /// Whether this binding owns a connection. The task retires its own
-    /// exit, so a `true` here may lag an exit by at most one read; admission
-    /// and authorization use `running()` instead.
+    /// Whether this binding holds a row with a link: its App ID and its
+    /// place are taken (admission and identity), whether or not a child is
+    /// being served right now. A connection down for an in-place restore
+    /// still holds them, so no other binding takes either meanwhile; the
+    /// projection of what is live uses `running()`.
     fn listening(&self) -> bool {
         self.link.is_some()
     }
@@ -127,6 +129,9 @@ pub(super) struct Runtime {
 #[derive(Default)]
 pub(super) struct TestHooks {
     pub(super) before_spawn: Option<tokio::sync::mpsc::Receiver<()>>,
+    /// Holds the next in-place restore after its reap, before its first
+    /// attempt: where a test interleaves a removal or a re-save.
+    pub(super) before_restore: Option<tokio::sync::mpsc::Receiver<()>>,
 }
 
 impl Runtime {
@@ -134,6 +139,16 @@ impl Runtime {
     /// every caller then refuses or finds nothing, never grants.
     fn locked(&self) -> Option<std::sync::MutexGuard<'_, RuntimeState>> {
         self.state.lock().ok()
+    }
+
+    /// Take the restore's pause point, if a test armed one: the receiver
+    /// the task waits on until the test releases it.
+    #[cfg(test)]
+    pub(super) fn take_restore_pause(&self) -> Option<tokio::sync::mpsc::Receiver<()>> {
+        self.test_hooks
+            .lock()
+            .ok()
+            .and_then(|mut hooks| hooks.before_restore.take())
     }
 
     pub(super) fn clear(&self) {
@@ -216,8 +231,10 @@ impl Runtime {
         })
     }
 
-    /// The failure code of one binding of an Agent under this epoch: an
-    /// entry whose child exited, else the recorded failure.
+    /// The failure code of one binding of an Agent under this epoch: the
+    /// reason its task ended with when the row is retired (a gateway exit,
+    /// or what ended its restore), else the exit itself for a connection
+    /// that is down for a restore, else a recorded start failure.
     pub(super) fn binding_failure(
         &self,
         id: &str,
@@ -227,13 +244,16 @@ impl Runtime {
         let key = Key::new(id, profile);
         // An entry under this epoch: its child decides (a live one shows no
         // failure). No entry: the recorded failure of this epoch, if any.
-        self.locked().and_then(|mut state| {
-            state
-                .bindings
-                .get_mut(&key)
-                .filter(|b| b.epoch == epoch)
-                .and_then(|b| (!b.running()).then_some("feishu_gateway_exited"))
-                .or_else(|| Self::failure_reason(&state, &key, epoch))
+        self.locked().and_then(|state| {
+            // A row of this epoch whose link was retired carries the reason
+            // its task ended with (the exit, or what ended its restore);
+            // a row still holding a link that is not running is a
+            // connection down for a restore, shown as the exit it is.
+            let recorded = Self::failure_reason(&state, &key, epoch);
+            match state.bindings.get(&key).filter(|b| b.epoch == epoch) {
+                Some(binding) if !binding.running() => recorded.or(Some("feishu_gateway_exited")),
+                _ => recorded,
+            }
         })
     }
 
@@ -245,9 +265,27 @@ impl Runtime {
         binding.running().then(|| f(binding))
     }
 
-    /// Whether the binding `key` is a live connection under `epoch`.
+    /// Whether the binding `key` is a live connection under `epoch`: the
+    /// gate a new event passes. A connection down for an in-place restore
+    /// admits nothing.
     pub(super) fn allows_key(&self, key: &Key, epoch: u64) -> bool {
         self.with_key(key, epoch, |_| ()).is_some()
+    }
+
+    /// Whether the binding `key` is still the row a request was admitted
+    /// through under `epoch`: the gate a request's own replies pass. It
+    /// holds while the row holds its link, including the span a dead child
+    /// is being replaced — work the Agent already accepted is not dropped
+    /// for a transient loss — and ends the moment the row is taken away
+    /// (a revoked binding, a changed identity, a deleted Agent, a MEM
+    /// switch). It grants admission to nothing new.
+    pub(super) fn holds_key(&self, key: &Key, epoch: u64) -> bool {
+        self.locked().is_some_and(|state| {
+            state
+                .bindings
+                .get(key)
+                .is_some_and(|b| b.epoch == epoch && b.listening())
+        })
     }
 
     /// The task of `key` ended: take its connection out and record why,
@@ -255,7 +293,156 @@ impl Runtime {
     /// Agent's `accepts_external_input` is recomputed from its other
     /// bindings and General API. Lock order MEM → sessions → bindings, the
     /// one the adoption uses; the link is dropped outside every lock.
-    pub(super) fn retire_link(&self, state: &AppState, key: &Key, epoch: u64, link_id: u64) {
+    /// Whether the task of `key` may restore the connection that just
+    /// ended under it: the MEM epoch is unchanged, the Agent is not being
+    /// deleted, it still saves `profile` with exactly `app_id` and still
+    /// keeps the reconnect intent, and the row under `key` is still the
+    /// one this task holds (`link_id`). A user's explicit start that
+    /// replaced the row, a re-save, a removal or a MEM switch all end the
+    /// restore here; nothing is granted that the user did not approve.
+    pub(super) fn restart_allowed(
+        &self,
+        state: &AppState,
+        key: &Key,
+        epoch: u64,
+        link_id: u64,
+        app_id: &str,
+    ) -> bool {
+        let Ok(live_epoch) = state.mem_epoch.read() else {
+            return false;
+        };
+        let Ok(sessions) = state.sessions.lock() else {
+            return false;
+        };
+        let Some(table) = self.locked() else {
+            return false;
+        };
+        Self::restart_allowed_in(&table, &sessions, key, epoch, link_id, *live_epoch, app_id)
+    }
+
+    /// The same decision under a table and a session table the caller
+    /// already holds (the restore's spawn guard).
+    fn restart_allowed_in(
+        table: &RuntimeState,
+        sessions: &std::collections::BTreeMap<String, super::WebSession>,
+        key: &Key,
+        epoch: u64,
+        link_id: u64,
+        live_epoch: u64,
+        app_id: &str,
+    ) -> bool {
+        if live_epoch != epoch || table.deleting.contains(&key.session) {
+            return false;
+        }
+        let Some(session) = sessions.get(&key.session) else {
+            return false;
+        };
+        if !saved_binding_matches(session, &key.profile, app_id)
+            || !session.external_access.reconnect_requested(&key.profile)
+        {
+            return false;
+        }
+        // The row must still be this task's: a restore never lands in a row
+        // a user's explicit start (or a re-save) now owns.
+        table.bindings.get(key).is_some_and(|binding| {
+            binding.epoch == epoch
+                && binding
+                    .link
+                    .as_ref()
+                    .is_some_and(|link| link.id() == link_id)
+        })
+    }
+
+    /// Recompute and publish the Agent's external-input projection for the
+    /// row `key` while the task still holds it (`link_id`): a connection
+    /// that is down for a restore shows as down at once, and as up again
+    /// once its replacement is served, without waiting for the retirement
+    /// of the row. A row that is no longer this task's publishes nothing.
+    pub(super) fn publish(&self, state: &AppState, key: &Key, epoch: u64, link_id: u64) {
+        let Ok(live_epoch) = state.mem_epoch.read() else {
+            return;
+        };
+        let Ok(mut sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(table) = self.locked() else {
+            return;
+        };
+        if !table
+            .bindings
+            .get(key)
+            .is_some_and(|b| b.epoch == epoch && b.link.as_ref().is_some_and(|l| l.id() == link_id))
+        {
+            return;
+        }
+        if *live_epoch == epoch {
+            if let Some(session) = sessions.get_mut(&key.session) {
+                project_input(state, session, &table, epoch);
+            }
+        }
+    }
+
+    /// The spawn guard of an in-place restore, for `feishu_link::spawn_ready`
+    /// to call after its last await: MEM → sessions → table are taken in the
+    /// Host's order, the restore gate and the admission are read under them
+    /// (the same App ID must not have been bound elsewhere while the
+    /// connection was down, and the Host must still have room), and the
+    /// child is spawned while they are still held — so a delete, a MEM
+    /// switch or a re-save that landed meanwhile refuses it.
+    pub(super) fn spawn_replacement<'a>(
+        state: &'a AppState,
+        key: &Key,
+        epoch: u64,
+        link_id: u64,
+        app_id: &str,
+    ) -> impl FnOnce(&mut tokio::process::Command) -> Result<tokio::process::Child, &'static str> + 'a
+    {
+        let key = key.clone();
+        let app_id = app_id.to_owned();
+        move |command: &mut tokio::process::Command| {
+            // Locks: MEM → sessions → table, held for the check and the
+            // synchronous spawn only (no await).
+            let live_epoch = state
+                .mem_epoch
+                .read()
+                .map_err(|_| "external_access_unavailable")?;
+            let sessions = state
+                .sessions
+                .lock()
+                .map_err(|_| "external_access_unavailable")?;
+            let table = state
+                .external_access
+                .locked()
+                .ok_or("external_access_unavailable")?;
+            if !Self::restart_allowed_in(
+                &table,
+                &sessions,
+                &key,
+                epoch,
+                link_id,
+                *live_epoch,
+                &app_id,
+            ) {
+                return Err("external_access_conflict");
+            }
+            // The row being replaced keeps its App ID and its place (it is
+            // why no other binding took either while the connection was
+            // down), so it is not counted against itself.
+            if let Some(reason) = admission_failure_excluding(&table.bindings, &key, &app_id) {
+                return Err(reason);
+            }
+            command.spawn().map_err(|_| "feishu_gateway_unavailable")
+        }
+    }
+
+    pub(super) fn retire_link(
+        &self,
+        state: &AppState,
+        key: &Key,
+        epoch: u64,
+        link_id: u64,
+        reason: &'static str,
+    ) {
         // Locks: MEM → sessions → table, the order every writer uses. The
         // dead link is taken out under the table and dropped (which aborts
         // its finished task and kills the process group) outside every lock.
@@ -279,7 +466,7 @@ impl Runtime {
                     key.clone(),
                     FailureRecord {
                         epoch,
-                        reason: "feishu_gateway_exited",
+                        reason,
                         recorded_at: Instant::now(),
                     },
                 );
@@ -746,16 +933,16 @@ impl ExternalInputProjection {
     }
 }
 
-/// Count the bindings of `id` under `epoch` that hold a live connection.
-/// Call under the table lock. Only the Agent's own bindings under the live
-/// epoch count; a stale entry of a previous MEM never does. A row only
-/// holds a link once its consumer was adopted alive, and the task takes the
-/// link out at its exit, so a counted row is a listener.
+/// Count the bindings of `id` under `epoch` that serve a live connection
+/// right now. Call under the table lock. Only the Agent's own bindings
+/// under the live epoch count; a stale entry of a previous MEM never does,
+/// and a row whose child is down for an in-place restore does not either
+/// (its row stays, so the App ID stays taken, but nothing is listening).
 fn listening_bindings(table: &RuntimeState, id: &str, epoch: u64) -> usize {
     table
         .bindings
         .iter()
-        .filter(|(key, binding)| key.session == id && binding.epoch == epoch && binding.listening())
+        .filter(|(key, binding)| key.session == id && binding.epoch == epoch && binding.running())
         .count()
 }
 
@@ -1072,18 +1259,49 @@ fn identity_conflict(
 /// identity; a binding of another Agent with the same App ID is in use; a
 /// full Host is out of capacity. A stopped binding under the same key is
 /// reusable and does not count.
+/// `skip` is the one row an in-place restore is about to fill again: it
+/// holds the very place (App ID, capacity) the restore needs, so it is
+/// left out of both the identity check and the capacity count. A first
+/// start passes `None`.
 fn admission_failure(
     bindings: &HashMap<Key, Binding>,
     key: &Key,
     app_id: &str,
 ) -> Option<&'static str> {
+    admission_around(bindings, key, None, app_id)
+}
+
+fn admission_failure_excluding(
+    bindings: &HashMap<Key, Binding>,
+    key: &Key,
+    app_id: &str,
+) -> Option<&'static str> {
+    admission_around(bindings, key, Some(key), app_id)
+}
+
+fn admission_around(
+    bindings: &HashMap<Key, Binding>,
+    key: &Key,
+    skip: Option<&Key>,
+    app_id: &str,
+) -> Option<&'static str> {
     for (other, binding) in bindings {
+        if skip.is_some_and(|skipped| skipped == other) {
+            continue;
+        }
         if let Some(reason) = identity_conflict(other, binding, key, app_id) {
             return Some(reason);
         }
     }
-    gateway_capacity_exhausted(bindings.values().filter(|b| b.listening()).count())
-        .then_some("feishu_gateway_limit")
+    gateway_capacity_exhausted(
+        bindings
+            .iter()
+            .filter(|(other, binding)| {
+                !skip.is_some_and(|skipped| skipped == *other) && binding.listening()
+            })
+            .count(),
+    )
+    .then_some("feishu_gateway_limit")
 }
 
 /// Start (or restart) one binding's gateway and adopt it. Everything that
@@ -1232,7 +1450,7 @@ fn adopt(
     profile: &str,
     app_id: &str,
     identity_app_id: &str,
-    mut link: feishu_link::Link,
+    link: feishu_link::Link,
 ) -> Result<(), &'static str> {
     // The reconnect intent is persisted here (see below), so the store is
     // opened first: the MEM lock comes before the Session lock everywhere.
@@ -2197,21 +2415,72 @@ pub(super) mod test_api {
         link.is_running()
     }
 
-    /// Whether the task of `(id, profile)` has retired its own row: the
-    /// connection is gone and the exit is recorded.
+    /// Whether the task of `(id, profile)` has retired its own row for
+    /// good: the link is out of the table (a connection down for an
+    /// in-place restore keeps its link, so it is not retired yet) and the
+    /// exit is recorded.
     pub(in crate::server) async fn wait_retired(
         state: &AppState,
         id: &str,
         profile: &str,
         epoch: u64,
     ) -> bool {
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        wait_retired_for(
+            state,
+            id,
+            profile,
+            epoch,
+            "feishu_gateway_exited",
+            std::time::Duration::from_secs(10),
+        )
+        .await
+    }
+
+    /// `wait_retired` for a row retired with `reason`, with the caller's
+    /// deadline: a restore that spends its whole budget before the row is
+    /// retired takes longer than the default.
+    pub(in crate::server) async fn wait_retired_for(
+        state: &AppState,
+        id: &str,
+        profile: &str,
+        epoch: u64,
+        reason: &str,
+        budget: std::time::Duration,
+    ) -> bool {
+        let deadline = Instant::now() + budget;
         loop {
-            let gone = !state.external_access.running_binding(id, profile, epoch)
-                && state.external_access.binding_failure(id, profile, epoch)
-                    == Some("feishu_gateway_exited");
+            let gone = !state
+                .external_access
+                .holds_key(&Key::new(id, profile), epoch)
+                && state.external_access.binding_failure(id, profile, epoch) == Some(reason);
             if gone || Instant::now() >= deadline {
                 return gone;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Whether the task of `(id, profile)` restored its connection after
+    /// the child died: the row is running again under the same epoch.
+    pub(in crate::server) async fn wait_restored(
+        state: &AppState,
+        id: &str,
+        profile: &str,
+        epoch: u64,
+    ) -> bool {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        // First the exit must be seen (the killed child is noticed by the
+        // task's own read), then the replacement running: a row that still
+        // reads as running right after the kill is the old child.
+        let mut seen_down = false;
+        loop {
+            let running = state.external_access.running_binding(id, profile, epoch);
+            if running && seen_down {
+                return true;
+            }
+            seen_down |= !running;
+            if Instant::now() >= deadline {
+                return false;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -2228,6 +2497,24 @@ pub(super) mod test_api {
             .external_access
             .locked()
             .is_none_or(|table| table.bindings.is_empty())
+    }
+
+    /// Republish the Agent's projection for a row a test landed directly
+    /// (as a settings PUT would have done for a start it adopted).
+    pub(in crate::server) fn publish_binding(state: &AppState, key: &Key, epoch: u64) {
+        let Ok(live_epoch) = state.mem_epoch.read() else {
+            return;
+        };
+        let Ok(mut sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(table) = state.external_access.locked() else {
+            return;
+        };
+        if let Some(session) = sessions.get_mut(&key.session) {
+            project_input(state, session, &table, *live_epoch);
+        }
+        let _ = epoch;
     }
 
     /// Land a started link in the table directly, as a test fixture.
@@ -2291,6 +2578,30 @@ pub(super) mod test_api {
             .test_hooks
             .lock()
             .is_ok_and(|hooks| hooks.before_spawn.is_none())
+    }
+
+    /// Hold the next in-place restore right after its reap; returns the
+    /// sender the test uses to release it.
+    pub(in crate::server) fn pause_before_restore(
+        state: &AppState,
+    ) -> tokio::sync::mpsc::Sender<()> {
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        state
+            .external_access
+            .test_hooks
+            .lock()
+            .unwrap()
+            .before_restore = Some(receive);
+        send
+    }
+
+    /// Whether the paused restore has reached its pause point.
+    pub(in crate::server) fn restore_is_paused(state: &AppState) -> bool {
+        state
+            .external_access
+            .test_hooks
+            .lock()
+            .is_ok_and(|hooks| hooks.before_restore.is_none())
     }
 
     /// Hold the next start right before its child is spawned; returns the

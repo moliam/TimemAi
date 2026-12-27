@@ -309,7 +309,15 @@ impl Gateway {
     /// Kill the process group now, without waiting: for a row the Host is
     /// taking away under a lock.
     pub(super) fn kill(&mut self) {
-        self.terminate();
+        self.terminate_group();
+    }
+
+    /// Kill the process group now and report whether the leader is still
+    /// there: for a task that must reap its own child without holding the
+    /// handle's lock across an await.
+    pub(super) fn kill_and_report(&mut self) -> bool {
+        self.terminate_group();
+        self.is_running()
     }
 
     /// The child's pid, for tests that must observe the process from outside.
@@ -332,6 +340,10 @@ impl Gateway {
     }
 
     fn terminate(&mut self) {
+        self.terminate_group();
+    }
+
+    fn terminate_group(&mut self) {
         // Private process group, still inside the original process cgroup.
         // Never signal an id once Tokio has reaped the leader.
         #[cfg(unix)]

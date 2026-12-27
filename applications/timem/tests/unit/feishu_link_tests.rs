@@ -1645,3 +1645,265 @@ async fn a_file_without_a_name_gets_one_from_its_key_and_a_bad_name_is_refused_a
     })
     .await;
 }
+
+// ---- in-place restore: a connection the user approved and that was
+// ---- running is restarted after a transient loss; nothing else is.
+
+/// `connected`, with the reconnect intent kept as `adopt` keeps it: the
+/// state a connection is in once the user approved it and it ran.
+async fn approved_connected(
+    name: &'static str,
+) -> (FakeCli, AppState, String, u64, std::path::PathBuf) {
+    approved_connected_with(name, |_| {}).await
+}
+
+/// `approved_connected`, with a hook on the fake CLI's root before the
+/// link starts.
+async fn approved_connected_with(
+    name: &'static str,
+    before_link: impl FnOnce(&FakeCli),
+) -> (FakeCli, AppState, String, u64, std::path::PathBuf) {
+    let (cli, state, id, epoch, log) = {
+        let cli = FakeCli::install();
+        before_link(&cli);
+        let mut state = tests::routing_test_state();
+        let log_path = cli.root.join("runtime.log");
+        state.runtime_log = RuntimeLog::with_path_and_limit(log_path.clone(), 64 * 1024);
+        let id = tests::register_real_worker(&state, name);
+        let epoch = *state.mem_epoch.read().unwrap();
+        {
+            let mut sessions = state.sessions.lock().unwrap();
+            sessions.get_mut(&id).unwrap().external_access =
+                ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
+                    profile: "team-a".into(),
+                    app_id: Some("cli_a".into()),
+                }])
+                .unwrap();
+            sessions
+                .get_mut(&id)
+                .unwrap()
+                .external_access
+                .feishu_reconnect
+                .push("team-a".into());
+        }
+        let link = test_api::live_link(&state, &id, "team-a", "cli_a", epoch).await;
+        test_api::insert_binding(
+            &state,
+            Key::new(&id, "team-a"),
+            Binding {
+                app_id: "cli_a".into(),
+                epoch,
+                link: Some(link),
+            },
+        );
+        test_api::publish_binding(&state, &Key::new(&id, "team-a"), epoch);
+        (cli, state, id, epoch, log_path)
+    };
+    (cli, state, id, epoch, log)
+}
+
+/// Whether the Agent's projection says it takes external input now.
+fn accepts_external_input(state: &AppState, id: &str) -> bool {
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get(id)
+        .is_some_and(|session| session.accepts_external_input)
+}
+
+fn log_stages(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|line| line["stage"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The consumer dies while the approval stands: the task restores the
+/// connection in place — one replacement child, the row running again
+/// under the same epoch, the projection down meanwhile and up after — and
+/// an event the CLI delivers again after it reconnects is answered once.
+#[tokio::test]
+async fn a_dead_consumer_is_restored_in_place_and_a_redelivered_event_is_answered_once() {
+    let (cli, state, id, epoch, log) = approved_connected("LINK_RESTORE").await;
+    assert!(
+        accepts_external_input(&state, &id),
+        "connected: accepts external input"
+    );
+    // Delivered, and answered, while the first consumer is up.
+    cli.push_event(&question("om_again", "hello again"));
+    let (_key, _text, _files) = first_admission(&state, &id).await;
+    let before = consume_children(&cli);
+    test_api::kill_binding(&state, &Key::new(&id, "team-a"));
+    // Down first: the projection must not keep reading a dead child as up.
+    until(|| !accepts_external_input(&state, &id)).await;
+    assert!(!state
+        .external_access
+        .allows_key(&Key::new(&id, "team-a"), epoch));
+    assert!(state
+        .external_access
+        .holds_key(&Key::new(&id, "team-a"), epoch));
+    // Then up again, with exactly one replacement child.
+    until(|| state.external_access.running_binding(&id, "team-a", epoch)).await;
+    assert_eq!(consume_children(&cli), before + 1, "one replacement child");
+    until(|| accepts_external_input(&state, &id)).await;
+    // The CLI delivers the same event again after it reconnected: what
+    // the first consumer saw is still known, so it is not admitted twice.
+    cli.push_event(&question("om_again", "hello again"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        api::admitted(&state, &id).len(),
+        1,
+        "the redelivery is not admitted again"
+    );
+    let stages = log_stages(&log);
+    assert_eq!(
+        stages
+            .iter()
+            .filter(|s| *s == "feishu_gateway_restored")
+            .count(),
+        1,
+        "{stages:?}"
+    );
+    assert!(
+        !stages.contains(&"feishu_gateway_retry_stopped".to_owned()),
+        "{stages:?}"
+    );
+}
+
+/// The identity behind the profile changed while the connection was down:
+/// the restore proves it, refuses, and the task ends with that reason —
+/// nothing is retried against an identity the user did not approve.
+#[tokio::test]
+async fn a_restore_ends_when_the_identity_changed() {
+    let (cli, state, id, epoch, log) = approved_connected("LINK_RESTORE_IDENTITY").await;
+    let before = consume_children(&cli);
+    // A different user signed in under the same profile.
+    std::fs::write(cli.root.join("users"), "team-a ou_someone_else\n").unwrap();
+    test_api::kill_binding(&state, &Key::new(&id, "team-a"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if state.external_access.binding_failure(&id, "team-a", epoch)
+            == Some("feishu_profile_mismatch")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the identity change ended the restore: stages={:?} failure={:?} running={}",
+            log_stages(&log),
+            state.external_access.binding_failure(&id, "team-a", epoch),
+            state.external_access.running_binding(&id, "team-a", epoch)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!state.external_access.running_binding(&id, "team-a", epoch));
+    assert_eq!(consume_children(&cli), before, "no child was spawned");
+    let stages = log_stages(&log);
+    assert_eq!(
+        stages
+            .iter()
+            .filter(|s| *s == "feishu_gateway_retry_failed")
+            .count(),
+        1,
+        "{stages:?}"
+    );
+    assert!(
+        !stages.contains(&"feishu_gateway_retry_stopped".to_owned()),
+        "{stages:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(consume_children(&cli), before, "nothing is retried");
+}
+
+/// A consumer that cannot be started at all spends the whole budget, one
+/// entry per failure, and then the connection stays down: the task is not
+/// an endless loop around a CLI that keeps refusing.
+#[tokio::test]
+async fn a_consumer_that_keeps_failing_exhausts_the_budget_and_stops() {
+    let (cli, state, id, epoch, log) = approved_connected("LINK_RESTORE_BUDGET").await;
+    std::fs::write(cli.root.join("consume_fail"), "").unwrap();
+    test_api::kill_binding(&state, &Key::new(&id, "team-a"));
+    // Eight attempts, each a resolve and a refused start: well past the
+    // default deadline.
+    assert!(
+        test_api::wait_retired_for(
+            &state,
+            &id,
+            "team-a",
+            epoch,
+            "feishu_reconnect_exhausted",
+            Duration::from_secs(90),
+        )
+        .await,
+        "the budget ends with the row retired"
+    );
+    let stages = log_stages(&log);
+    assert_eq!(
+        stages
+            .iter()
+            .filter(|s| *s == "feishu_gateway_retry_failed")
+            .count(),
+        8,
+        "{stages:?}"
+    );
+    assert!(
+        stages.iter().any(|s| s == "feishu_gateway_retry_stopped"),
+        "{stages:?}"
+    );
+    let children = consume_children(&cli);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(consume_children(&cli), children, "nothing after the budget");
+}
+
+/// The consumer's stream ended while its process stayed alive (a CLI that
+/// lost its bus keeps running). The task reaps it before replacing it, so
+/// the old consumer is gone by the time the new one is up: never two
+/// consumers of one stream.
+#[tokio::test]
+async fn a_consumer_alive_after_its_stream_ended_is_reaped_before_it_is_replaced() {
+    let (cli, state, id, epoch, _log) = approved_connected_with("LINK_RESTORE_EOF", |cli| {
+        std::fs::write(cli.root.join("ready_then_eof"), "").unwrap();
+    })
+    .await;
+    let old_pid: u32 = std::fs::read_to_string(cli.root.join("consume_pid.team-a"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(alive(old_pid));
+    std::fs::write(cli.root.join("close_stream"), "").unwrap();
+    until(|| !alive(old_pid)).await;
+    // First the EOF is seen (the child is reaped: dead), then the replacement.
+    until(|| state.external_access.running_binding(&id, "team-a", epoch)).await;
+    let new_pid: u32 = std::fs::read_to_string(cli.root.join("consume_pid.team-a"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_ne!(new_pid, old_pid, "a new consumer");
+    assert!(alive(new_pid));
+}
+
+/// The user removes the binding while the connection is down for a
+/// restore: the row is taken away, and the pending restore lands nothing.
+#[tokio::test]
+async fn a_binding_removed_during_a_restore_is_not_restored() {
+    let (cli, state, id, epoch, _log) = approved_connected("LINK_RESTORE_REVOKED").await;
+    let before = consume_children(&cli);
+    // Hold the restore after its reap so the removal lands before any
+    // attempt; the projection already shows the connection down.
+    let _release = test_api::pause_before_restore(&state);
+    test_api::kill_binding(&state, &Key::new(&id, "team-a"));
+    until(|| test_api::restore_is_paused(&state)).await;
+    assert!(!accepts_external_input(&state, &id));
+    assert!(test_api::take_binding(&state, &Key::new(&id, "team-a")));
+    // Release: the approval no longer stands, nothing is attempted.
+    drop(_release);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!state.external_access.running_binding(&id, "team-a", epoch));
+    assert!(test_api::bindings_empty(&state));
+    assert_eq!(consume_children(&cli), before, "no child was spawned");
+}

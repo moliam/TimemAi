@@ -211,7 +211,10 @@ pub(super) fn record_topic(
             || session.primary_worker_id != worker_id
             || super::current_turn_id(session) != Some(&request.turn)
             || session.cancelling_turn_id.as_deref() == Some(&request.turn)
-            || !request.permit.allows(state, session_id, session)
+            // Replies of a request already admitted: the row it came
+            // through still stands (a connection down for a restore keeps
+            // answering what it took); everything else here is unchanged.
+            || !request.permit.allows_in_flight(state, session_id, session)
         {
             return Some("request_closed");
         }
@@ -434,6 +437,24 @@ impl Access {
         allowed
             && (self.key.is_some()
                 || std::sync::Arc::ptr_eq(&self.file_generation, &session.file_generation))
+    }
+
+    /// Whether a request already admitted through this permit may still
+    /// record its replies. Every constraint `allows` applies to a managed
+    /// or a General API request stays (the files generation, the General
+    /// API flag); only the binding check differs — the row the request
+    /// came through still stands, which holds while the connection is down
+    /// for an in-place restore (the work the Agent took is not dropped for
+    /// a transient loss) and ends the moment the row is taken away. It
+    /// admits nothing new.
+    fn allows_in_flight(&self, state: &AppState, id: &str, session: &WebSession) -> bool {
+        match &self.key {
+            Some(key) => {
+                (!self.requires_files || self.files_allowed(session))
+                    && state.external_access.holds_key(key, self.epoch)
+            }
+            None => self.allows(state, id, session),
+        }
     }
 
     fn allows(&self, state: &AppState, _id: &str, session: &WebSession) -> bool {

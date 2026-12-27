@@ -9,10 +9,16 @@
 //! Lifetime: the binding table owns the `Link`; dropping the row drops the
 //! link, which cancels the task and kills the child's process group. When
 //! the child ends on its own, the task retires its own row through
-//! `external_access::retire_link` and records why. Nothing restarts it.
+//! `external_access::retire_link` and records why — unless the connection
+//! was running under the user's approval and may be restored in place
+//! (`serve`): then the task starts the next child for the same binding
+//! after a bounded backoff, proving identity, authorization and the row it
+//! holds again, exactly as a first start does. A dropped row, a changed
+//! identity or authorization, a MEM switch or a Host exit ends the task
+//! for good; nothing here ever starts a connection the user did not have.
 use super::{
     agent_api::{self, Access, Incoming},
-    external_access::Key,
+    external_access::{self, Key},
     AppState,
 };
 use crate::server::feishu_process::{self, Identity};
@@ -39,6 +45,54 @@ use tokio::{
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(12);
+/// The wait before each in-place restore of a connection that ended on its
+/// own. The list is the whole budget: a connection that is still down after
+/// its last entry stays down as `feishu_gateway_exited`, as before, so a
+/// child that keeps failing is not retried forever.
+#[cfg(not(test))]
+const RECONNECT_BACKOFF: [Duration; 8] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(32),
+    Duration::from_secs(60),
+    Duration::from_secs(60),
+];
+/// Why a restore must not be retried: the identity or the authorization the
+/// user approved no longer holds, or another consumer took the event
+/// stream. Only the user can settle any of these, so the task ends.
+const FINAL: [&str; 8] = [
+    "feishu_profile_not_found",
+    "feishu_profile_mismatch",
+    "feishu_profile_not_authenticated",
+    "feishu_profile_unverified",
+    "feishu_consumer_conflict",
+    "feishu_subscription_unavailable",
+    "feishu_cli_incompatible",
+    "external_access_conflict",
+];
+
+fn final_reason(reason: &str) -> bool {
+    FINAL.contains(&reason)
+}
+/// How long a restored child must serve before the connection counts as
+/// stable again and the retry budget is reset. A child that is ready at
+/// once and dies right after (a stream the CLI keeps dropping, or another
+/// consumer winning the stream) spends one entry per death like any other
+/// failure, so it can never be restarted endlessly.
+#[cfg(not(test))]
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+/// The same two budgets under `cfg(test)`: the waits are short enough for
+/// a test to see several attempts, and the stable bar is still far above
+/// the backoff, so "a child that serves" and "a child that dies at once"
+/// stay distinguishable.
+#[cfg(test)]
+const RECONNECT_BACKOFF: [Duration; 8] = [Duration::from_millis(100); 8];
+#[cfg(test)]
+const STABLE_AFTER: Duration = Duration::from_secs(2);
+
 /// One line of `event consume` output. lark-cli renders an image or file
 /// message's content as text, so no event ever carries bytes.
 const MAX_LINE: usize = 64 * 1024;
@@ -125,7 +179,7 @@ pub(super) struct Link {
 impl Link {
     /// Authoritative: the task is still serving, and the child it reads
     /// has not exited.
-    pub(super) fn is_running(&mut self) -> bool {
+    pub(super) fn is_running(&self) -> bool {
         !self.handle.is_finished()
             && self
                 .child
@@ -196,21 +250,27 @@ fn ready_marker(event: &str) -> String {
     format!("{READY_PREFIX}{event}")
 }
 
-/// Start the consumer for `identity` and its task. The identity is resolved
-/// again and the consumer gate checked exactly as every start is; the child
-/// must print the ready marker on stderr within the start budget, and a child
-/// that does not is killed and reported as a start failure. The caller lands
-/// the link in the binding table (`external_access::adopt`); the task itself
-/// never touches the table before its exit.
-pub(super) async fn start(
-    state: &AppState,
+/// One consumer child that printed its ready marker, with its pipes and
+/// the identity the start proved.
+struct Started {
+    verified: Identity,
+    child: feishu_process::Gateway,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    stderr: BufReader<tokio::process::ChildStderr>,
+}
+
+/// Resolve `identity` again, prove no other consumer holds the event
+/// stream, spawn the consumer through `spawn_guarded` and wait for its
+/// ready marker within the start budget; a child that prints none is killed
+/// and reported as a start failure. A first start and an in-place restore
+/// both come through here, so a restore proves exactly what a first start
+/// proves. The command is built after the last await, and `spawn_guarded`
+/// is what spawns it, under the caller's locks.
+async fn spawn_ready(
     identity: &Identity,
-    session: &str,
-    app_id: &str,
-    scope: &str,
-    epoch: u64,
     spawn_guarded: impl FnOnce(&mut Command) -> Result<Child, &'static str>,
-) -> Result<Link, &'static str> {
+) -> Result<Started, &'static str> {
     if !cfg!(unix) {
         return Err("feishu_managed_platform_unavailable");
     }
@@ -295,6 +355,34 @@ pub(super) async fn start(
             });
         }
     }
+    Ok(Started {
+        verified,
+        child,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
+/// Start the consumer for `identity` and its task. The caller lands the
+/// link in the binding table (`external_access::adopt`); the task itself
+/// never touches the table before its exit.
+pub(super) async fn start(
+    state: &AppState,
+    identity: &Identity,
+    session: &str,
+    app_id: &str,
+    scope: &str,
+    epoch: u64,
+    spawn_guarded: impl FnOnce(&mut Command) -> Result<Child, &'static str>,
+) -> Result<Link, &'static str> {
+    let Started {
+        verified,
+        child,
+        stdin,
+        stdout,
+        stderr,
+    } = spawn_ready(identity, spawn_guarded).await?;
     let id = NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed);
     let child = Arc::new(Mutex::new(child));
     let (replies, queue) = mpsc::channel(REPLY_QUEUE);
@@ -611,25 +699,242 @@ impl Job {
         // afterwards, and a loop that ended on its own stops the worker
         // before the row is retired.
         let replies = self.replies.clone();
+        let mut reason = "feishu_gateway_exited";
         tokio::select! {
             _ = reply_worker(self.state.clone(), queue, replies) => {}
             _ = reaction_worker(self.state.clone(), self.key.profile.clone(), reaction_queue) => {}
-            _ = self.run_loop() => {}
+            r = self.serve() => reason = r,
         }
         drop(self.replies);
         drop(self.reaction_queue);
         drop(self.reactions);
-        self.state
+        let state = self.state.clone();
+        state
             .external_access
-            .retire_link(&self.state, &self.key, self.epoch, self.link_id);
+            .retire_link(&state, &self.key, self.epoch, self.link_id, reason);
     }
 
-    async fn run_loop(&mut self) {
+    /// The event loop across every child this task holds: one child's loop,
+    /// then — while the user's approval of this exact binding still stands —
+    /// the next child after a bounded backoff. The seen-event set and the
+    /// followed requests live across the children, so an event the CLI
+    /// delivers again after it reconnects is answered once, and a request
+    /// admitted before the drop keeps being followed to its end. Returns
+    /// why the connection is finally down.
+    async fn serve(&mut self) -> &'static str {
+        let mut seen: HashMap<String, Instant> = HashMap::new();
+        let mut waiting: Vec<Waiter> = Vec::new();
+        // Each failure (an exit, a refused restore) spends one entry. The
+        // budget is reset only by a child that served `STABLE_AFTER`, so a
+        // stream that keeps dropping cannot restart the connection forever.
+        let mut attempt = 0usize;
+        loop {
+            let served = self.run_loop(&mut seen, &mut waiting).await;
+            if served >= STABLE_AFTER {
+                attempt = 0;
+            }
+            // The child's stream ended; the child itself may well be alive
+            // (a CLI that lost its bus keeps running). Reap it before
+            // anything else, so the row shows no running connection, the
+            // next start finds no consumer of its own to conflict with,
+            // and no second child is ever live at once.
+            if !self.reap().await {
+                self.state.runtime_log.record(
+                    "feishu_gateway_retry_stopped",
+                    json!({ "reason": "feishu_gateway_unreapable", "attempt": attempt }),
+                );
+                return "feishu_gateway_exited";
+            }
+            // The row shows the connection down from here until a
+            // replacement is served: the panel must not read a restoring
+            // connection as running.
+            self.publish();
+            // Tests may hold the restore here to interleave a removal or a
+            // re-save (the hook is taken once, and is empty in production).
+            #[cfg(test)]
+            if let Some(mut release) = self.state.external_access.take_restore_pause() {
+                release.recv().await;
+            }
+            if !self.approval_stands() {
+                return "feishu_gateway_exited";
+            }
+            let reason = loop {
+                if attempt >= RECONNECT_BACKOFF.len() {
+                    break "feishu_reconnect_exhausted";
+                }
+                let backoff = RECONNECT_BACKOFF[attempt];
+                attempt += 1;
+                self.state.runtime_log.record(
+                    "feishu_gateway_retry",
+                    json!({
+                        "reason": "feishu_gateway_exited",
+                        "attempt": attempt,
+                        "backoff_ms": backoff.as_millis() as u64,
+                    }),
+                );
+                // The row keeps showing its exit while the restore is
+                // pending: nothing claims a connection that is not up.
+                self.wait(backoff).await;
+                if !self.approval_stands() {
+                    return "feishu_gateway_exited";
+                }
+                match self.restart().await {
+                    Ok(()) => {
+                        self.state
+                            .runtime_log
+                            .record("feishu_gateway_restored", json!({ "attempt": attempt }));
+                        self.publish();
+                        break "";
+                    }
+                    Err(reason) => {
+                        self.state.runtime_log.record(
+                            "feishu_gateway_retry_failed",
+                            json!({ "reason": reason, "attempt": attempt }),
+                        );
+                        // Identity, authorization or the event stream:
+                        // only the user can settle it.
+                        if final_reason(reason) {
+                            return reason;
+                        }
+                    }
+                }
+            };
+            if !reason.is_empty() {
+                self.state.runtime_log.record(
+                    "feishu_gateway_retry_stopped",
+                    json!({ "reason": reason, "attempt": attempt }),
+                );
+                return reason;
+            }
+            // The new child may deliver an event the old one delivered
+            // just before it died; what the old one saw within the TTL is
+            // still known, the rest is dropped so the set stays bounded.
+            seen.retain(|_, seen_at| seen_at.elapsed() < SEEN_TTL);
+        }
+    }
+
+    /// Wait `backoff` before the next restore attempt. Nothing is followed
+    /// meanwhile: the profile's identity is not proven again until the
+    /// replacement is up, and no reply goes out under an identity that
+    /// may have changed. The followed requests keep their place and are
+    /// read once the connection is back; the budget's waits alone sum to
+    /// about three minutes, inside a request's wait and retention.
+    async fn wait(&self, backoff: Duration) {
+        tokio::time::sleep(backoff).await;
+    }
+
+    /// Kill the current child and wait until it is gone, so a restore
+    /// never overlaps a live consumer of the same stream. The child's lock
+    /// is taken for synchronous calls only: the binding table reads it.
+    /// `false` when the leader outlived the start budget: a replacement
+    /// must then not be started (it would find this consumer on the stream).
+    async fn reap(&mut self) -> bool {
+        let mut alive = {
+            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            child.kill_and_report()
+        };
+        let mut waited = Duration::ZERO;
+        while alive && waited < START_TIMEOUT {
+            tokio::time::sleep(FOLLOW_SLICE).await;
+            waited += FOLLOW_SLICE;
+            alive = self
+                .child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_running();
+        }
+        !alive
+    }
+
+    /// Republish the Agent's projection for this row (down while a restore
+    /// is pending, up again once its replacement is served).
+    fn publish(&self) {
+        self.state
+            .external_access
+            .publish(&self.state, &self.key, self.epoch, self.link_id);
+    }
+
+    /// Whether the user's approval of this connection still stands: same
+    /// epoch, the Agent still saves this binding with this App ID, the
+    /// reconnect intent still kept, the row under this key still this
+    /// link's. Read under the Host's lock order, for the decision only.
+    fn approval_stands(&self) -> bool {
+        self.state.external_access.restart_allowed(
+            &self.state,
+            &self.key,
+            self.epoch,
+            self.link_id,
+            &self.app_id,
+        )
+    }
+
+    /// Start the next child for this same binding and move the task onto
+    /// it. Everything a first start proves is proved again: the identity
+    /// the user approved, no other consumer on the stream, the ready
+    /// marker. The spawn happens under the Host's locks after the last
+    /// await, and the ready marker is awaited after that — so the gate is
+    /// read once more under the same locks before the child is served: a
+    /// delete, a MEM switch, a re-save or a user's explicit start that
+    /// landed meanwhile ends the restore (the child is killed here, and
+    /// nothing was ever published about it).
+    async fn restart(&mut self) -> Result<(), &'static str> {
+        let approved = Identity {
+            profile: self.key.profile.clone(),
+            app_id: self.app_id.clone(),
+            user_open_id: self.allow.clone(),
+            user_name: self.allow_name.clone(),
+            bot_open_id: self.bot["open_id"]
+                .as_str()
+                .ok_or("feishu_profile_mismatch")?
+                .to_owned(),
+            bot_name: self.bot["name"].as_str().unwrap_or_default().to_owned(),
+        };
+        let state = self.state.clone();
+        let key = self.key.clone();
+        let epoch = self.epoch;
+        let link_id = self.link_id;
+        let app_id = self.app_id.clone();
+        // The spawn happens under the Host's locks after the last await,
+        // behind the same gate a first start passes plus the check that the
+        // row is still this link's (so a user's explicit start that
+        // replaced it is never doubled).
+        let spawn_guarded =
+            external_access::Runtime::spawn_replacement(&state, &key, epoch, link_id, &app_id);
+        let Started {
+            child,
+            stdin,
+            stdout,
+            stderr,
+            ..
+        } = spawn_ready(&approved, spawn_guarded).await?;
+        let landed = state
+            .external_access
+            .restart_allowed(&state, &key, epoch, link_id, &app_id);
+        if !landed {
+            drop(child);
+            return Err("external_access_conflict");
+        }
+        {
+            let mut old = self.child.lock().map_err(|_| "feishu_gateway_exited")?;
+            // The old child was reaped; dropping its handle kills nothing
+            // live. The new one is what the task serves from now on.
+            *old = child;
+        }
+        self.stdout = Some(stdout);
+        self.stderr = Some(stderr);
+        self._stdin = stdin;
+        Ok(())
+    }
+
+    async fn run_loop(
+        &mut self,
+        seen: &mut HashMap<String, Instant>,
+        waiting: &mut Vec<Waiter>,
+    ) -> Duration {
+        let since = Instant::now();
         let stdout = self.stdout.take().expect("stdout is taken once");
         let mut stderr = BufReader::new(self.stderr.take().expect("stderr is taken once"));
         let mut stdout = BufReader::with_capacity(MAX_LINE, stdout);
-        let mut seen: HashMap<String, Instant> = HashMap::new();
-        let mut waiting: Vec<Waiter> = Vec::new();
         // Drain stderr so the child never blocks on it, with a fixed buffer:
         // its content is the CLI's diagnostics, not protocol, and is never
         // kept. A line past MAX_LINE (or a read error) ends the drain; the
@@ -679,7 +984,7 @@ impl Job {
                         .and_then(|text| serde_json::from_str::<Value>(text).ok());
                     line.clear();
                     if let Some(event) = parsed {
-                        self.handle(event, &mut seen, &mut waiting).await;
+                        self.handle(event, seen, waiting).await;
                     }
                 }
                 None => {}
@@ -687,9 +992,10 @@ impl Job {
             if self.stopped() {
                 break;
             }
-            self.follow(&mut waiting).await;
+            self.follow(waiting).await;
         }
         drain.abort();
+        since.elapsed()
     }
 
     /// Forward what is new for every followed request and drop the finished

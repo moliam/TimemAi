@@ -110,7 +110,9 @@ case "$1" in
              # nothing may be written or read after it that a test relies on.
              if [ -f "$FAKE_DIR/ready_key" ]; then rk="$(cat "$FAKE_DIR/ready_key")"; else rk="$3"; fi
              echo "$$" > "$FAKE_DIR/consume_pid.$P"
-             [ -f "$FAKE_DIR/ready_then_eof" ] && armed=1 || armed=0
+             # ready_then_eof arms one consumer only: the marker is consumed
+             # here, so a replacement the Host starts later serves normally.
+             if [ -f "$FAKE_DIR/ready_then_eof" ]; then armed=1; rm -f "$FAKE_DIR/ready_then_eof"; else armed=0; fi
              echo "[event] ready event_key=$rk" >&2
              # Armed: the event stream ends when the test writes close_stream,
              # while the process stays alive.
@@ -1499,7 +1501,10 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
         .external_access
         .reconnect_requested("team-a"));
     assert!(claimed_items(&claim_recovery(&state, Purpose::Auto).await.unwrap()).is_empty());
-    // The child exits: disconnected, row kept, nothing restarted.
+    // The child dies on its own while the approval stands: the task
+    // restores the connection in place (one more child, the row running
+    // again) without any new approval — a transient loss is not a
+    // disconnect the user has to settle.
     {
         state
             .external_access
@@ -1513,13 +1518,14 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
             .unwrap()
             .kill_for_test();
     }
-    // The task, not a tick, takes the connection out and records why.
     assert!(
-        test_api::wait_retired(&state, "session-0", "team-a", epoch).await,
-        "the task retired the exit on its own"
+        test_api::wait_restored(&state, "session-0", "team-a", epoch).await,
+        "the task restored the connection on its own"
     );
+    assert_eq!(consume_children(&cli), 2, "exactly one replacement child");
     // The same approved Start arrives again (replay, retry, double click):
-    // that approval was spent on the first connection, so nothing starts.
+    // that approval was spent on the first connection, so nothing starts
+    // beside the restored one.
     let replay = recover(
         State((state.clone(), 0)),
         ConnectInfo(loopback()),
@@ -1532,14 +1538,10 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
         StatusCode::CONFLICT,
         "a spent approval starts nothing"
     );
-    assert_eq!(consume_children(&cli), 1, "no second child was spawned");
-    assert!(!state
-        .external_access
-        .running_binding("session-0", "team-a", epoch));
-    // A fresh approval (new claim, new ticket) connects again.
+    // The restored connection shows as running, so a new claim has no row
+    // for it and nothing can start a second consumer of the same stream.
     let next = claim_recovery(&state, Purpose::Auto).await.unwrap();
-    assert_eq!(claimed_items(&next).len(), 1);
-    assert_eq!(consume_children(&cli), 1);
+    assert!(claimed_items(&next).is_empty());
     let next_ticket = next["ticket"].as_str().unwrap().to_owned();
     let again = recover(
         State((state.clone(), 0)),
@@ -1548,20 +1550,11 @@ async fn one_approval_starts_one_connection_and_a_replayed_start_lands_nothing()
         Json(start_request(&next_ticket, epoch, "session-0", "team-a")),
     )
     .await;
-    assert_eq!(again.status(), StatusCode::OK);
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+    assert_eq!(consume_children(&cli), 2, "no third child was spawned");
     assert!(state
         .external_access
         .running_binding("session-0", "team-a", epoch));
-    assert_eq!(consume_children(&cli), 2);
-    // The spent row is gone from the new claim too: no third start.
-    let third = recover(
-        State((state.clone(), 0)),
-        ConnectInfo(loopback()),
-        web_headers(),
-        Json(start_request(&next_ticket, epoch, "session-0", "team-a")),
-    )
-    .await;
-    assert_eq!(third.status(), StatusCode::CONFLICT);
 }
 
 #[cfg(unix)]
@@ -2616,7 +2609,8 @@ async fn a_stream_that_ends_after_ready_retires_the_listener_and_keeps_the_other
     connect(&state, "session-0", "team-a", "cli_a").await;
     std::fs::write(cli.root.join("ready_then_eof"), "").unwrap();
     connect(&state, "session-0", "team-b", "cli_b").await;
-    std::fs::remove_file(cli.root.join("ready_then_eof")).unwrap();
+    // The marker is consumed by the consumer it armed (it arms one child).
+    let _ = std::fs::remove_file(cli.root.join("ready_then_eof"));
     assert_eq!(
         projection_of(&state, "session-0").0.feishu,
         FeishuListeners {
@@ -2670,7 +2664,8 @@ async fn an_adopt_of_a_consumer_that_already_ended_lands_nothing_and_answers_not
     // adoption, then run the real adoption.
     std::fs::write(cli.root.join("ready_then_eof"), "").unwrap();
     let mut link = test_api::live_link(&state, "session-0", "team-b", "cli_b", epoch).await;
-    std::fs::remove_file(cli.root.join("ready_then_eof")).unwrap();
+    // The marker is consumed by the consumer it armed (it arms one child).
+    let _ = std::fs::remove_file(cli.root.join("ready_then_eof"));
     std::fs::write(cli.root.join("close_stream"), "").unwrap();
     // The child's stream ends; the task notices and its link is dead.
     // (The task's retire finds no row and writes nothing: the link is
