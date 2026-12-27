@@ -23236,7 +23236,7 @@ function RuntimeUnavailableDialog({
 function MailPartyRow({ party, status }: { party: MailParty; status?: string }) {
   const name = party.name?.trim();
   return (
-    <div className="mail-party">
+    <span className="mail-party">
       <span className="mail-party-identity">
         {name && name !== party.id && <bdi className="mail-party-name">{name}</bdi>}
         <bdi className="mail-party-id" dir="ltr">{name && name !== party.id ? `(${party.id})` : party.id}</bdi>
@@ -23247,7 +23247,51 @@ function MailPartyRow({ party, status }: { party: MailParty; status?: string }) 
             : status === "failed" ? t("mailbox.cardFailed") : t("mailbox.cardUnknown")}
         </span>
       )}
-    </div>
+    </span>
+  );
+}
+
+function MailPartyLine({ label, children }: { label: string; children: ReactNode }) {
+  const id = useId();
+  const line = useRef<HTMLDivElement>(null);
+  const [overflow, setOverflow] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  useLayoutEffect(() => {
+    const content = line.current;
+    const row = content?.parentElement;
+    if (!content || !row) return;
+    const measure = () => {
+      if (!row.clientWidth) return;
+      // Compare the unwrapped list with the whole row, not the space left by
+      // the button. Otherwise the button itself can keep a short list clipped.
+      const wrapped = content.classList.contains("expanded");
+      if (wrapped) content.classList.add("measuring");
+      const clipped = content.scrollWidth > row.clientWidth;
+      if (wrapped) content.classList.remove("measuring");
+      setOverflow(clipped);
+      if (!clipped) setExpanded(false);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(row);
+    return () => observer.disconnect();
+  }, [children]);
+  const action = expanded ? t("systemEntry.collapse") : t("systemEntry.expand");
+  return (
+    <>
+      <dt>{label}</dt>
+      <dd>
+        <div id={id} ref={line} className={`mail-parties${expanded ? " expanded" : ""}`}>{children}</div>
+        {overflow && (
+          <button type="button" className="system-entry-toggle" aria-controls={id}
+            aria-expanded={expanded} aria-label={`${action} ${label}`} onClick={() => setExpanded(!expanded)}>
+            {expanded ? <ChevronUp size={11} aria-hidden="true" /> : <ChevronDown size={11} aria-hidden="true" />}
+            {action}
+          </button>
+        )}
+      </dd>
+    </>
   );
 }
 
@@ -23290,14 +23334,17 @@ function renderUserEntryMessage(entry: WebTurnUserEntry) {
       <div className="mail-card">
         <div className="mailbox-entry-head">{glyph}Mail</div>
         <dl>
-          <dt>{t("mailbox.cardSender")}</dt>
-          <dd>{sender.id ? <MailPartyRow party={sender} /> : t("mailbox.cardUnknown")}</dd>
-          <dt>{t("mailbox.cardRecipients")}</dt>
-          <dd>
+          <MailPartyLine label={t("mailbox.cardSender")}>
+            {sender.id ? <MailPartyRow party={sender} /> : t("mailbox.cardUnknown")}
+          </MailPartyLine>
+          <MailPartyLine label={t("mailbox.cardRecipients")}>
             {card?.recipients?.length ? card.recipients.map((party, index) => (
-              <MailPartyRow key={`${party.id}:${index}`} party={party} status={party.status} />
+              <Fragment key={`${party.id}:${index}`}>
+                {index > 0 && <span className="mail-party-separator">; </span>}
+                <MailPartyRow party={party} status={party.status} />
+              </Fragment>
             )) : t("mailbox.cardUnknown")}
-          </dd>
+          </MailPartyLine>
         </dl>
         {mail.body && <CollapsibleSystemEntryText text={mail.body} />}
       </div>

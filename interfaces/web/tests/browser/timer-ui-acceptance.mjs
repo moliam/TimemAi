@@ -56,12 +56,12 @@ const timerFiredTurn = () => ({
   events: [], final_answer: "已汇报。", completion: { stop_reason: "TurnComplete" },
 });
 const groupBody = "  @id_fake\n**正文**\t👋  \n";
-const longMailId = "id_" + "x".repeat(70);
+const longMailId = "id_" + "x".repeat(160);
 const statusTurn = () => ({
   ...plainTaskTurn(), turn_id: "mail-status", user_entries: [{
     kind: "mailbox_out_status", created_at_ms: now, text: "FORBIDDEN_BODY",
     mail_card: { version: 1, mail_id: "mail_status", direction: "out",
-      sender: { id: "id_sender" }, recipients: [{ id: "id_only", status: "accepted" }] },
+      sender: { id: "id_sender" }, recipients: [{ id: "id_only", status: "accepted" }, { id: "id_b", status: "accepted" }] },
   }],
 });
 const groupTurn = () => ({
@@ -69,7 +69,7 @@ const groupTurn = () => ({
     kind: "mailbox", created_at_ms: now,
     text: `[mailbox] id_a 发来 mail (also sent to: id_plan):\n${groupBody}`,
     mail_card: { version: 1, mail_id: "mail_group", direction: "in",
-      sender: { id: "id_a", name: "小明" }, recipients: [
+      sender: { id: longMailId + "a", name: "小明" }, recipients: [
         { id: longMailId, name: "小明", status: "accepted" },
         { id: "id_c", name: null, status: "failed" },
       ] },
@@ -267,7 +267,7 @@ async function startHost() {
   });
   await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
   const port = server.address().port;
-  return { url: `http://127.0.0.1:${port}/?token=ui`, commands, close: () => server.close() };
+  return { url: `http://127.0.0.1:${port}/?token=ui`, commands, broadcast, close: () => server.close() };
 }
 
 async function readDevToolsPort(profile) {
@@ -431,13 +431,31 @@ async function main() {
     await waitFor(() => exists(statusCard), "metadata-only outgoing mail missing");
     assert(await browser.evaluate(`(() => {
       const el = document.querySelector('${statusCard}');
-      return el.textContent.includes('id_only') && !el.textContent.includes('FORBIDDEN_BODY')
+      const parties = el.querySelectorAll('.mail-party-status');
+      return parties.length === 2 && parties[0].offsetTop === parties[1].offsetTop
+        && el.querySelector('.mail-party-separator')?.textContent.trim() === ';'
+        && el.textContent.includes('id_only') && !el.textContent.includes('FORBIDDEN_BODY')
         && !el.querySelector('.system-entry-text,button');
     })()`), "outgoing status must show recipients without a body or toggle");
+    const shortRow = `${statusCard} dd:last-child`;
+    await click(`document.querySelector('${shortRow}').style.width = '115px'`);
+    await waitFor(() => exists(`${shortRow} button[aria-expanded="false"]`), "narrow recipient field needs a toggle");
+    await click(`document.querySelector('${shortRow} button').click()`);
+    await waitFor(() => exists(`${shortRow} button[aria-expanded="true"]`), "recipient list didn't expand");
+    await click(`document.querySelector('${shortRow}').style.removeProperty('width')`);
+    await waitFor(async () => !await exists(`${shortRow} button`), "a widened field must release its toggle");
     const group = '[data-turn-id="mail-group"] .mail-card';
     await waitFor(() => exists(group), "opening mail card missing");
     for (const width of [1280, 390, 320]) {
       await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+      const buttons = `${group} dd button`;
+      await waitFor(() => browser.evaluate(`document.querySelectorAll('${buttons}[aria-expanded="false"]').length === 2`), `long mail fields not folded at ${width}`);
+      assert(await browser.evaluate(`[...document.querySelectorAll('${group} .mail-parties')].every(e => e.clientHeight < 24 && e.scrollWidth > e.clientWidth)`), "fields must default to one line");
+      for (const index of [1, 0]) {
+        await click(`document.querySelectorAll('${buttons}')[${index}].click()`);
+        await waitFor(() => browser.evaluate(`document.querySelectorAll('${buttons}[aria-expanded="true"]').length === ${2-index}`), "fields should expand independently");
+      }
+      assert(await browser.evaluate(`[...document.querySelectorAll('${group} .mail-parties')].every(e => e.clientHeight > 24 && e.scrollWidth <= e.clientWidth + 1) && !document.querySelector('${group} .system-entry-text.expanded')`), "unfolded identities must wrap without opening the body");
       const result = await browser.evaluate(`(() => {
         const card = document.querySelector('${group}');
         return { identities: [...card.querySelectorAll('.mail-party-identity')].map(e => e.textContent),
@@ -448,11 +466,46 @@ async function main() {
           body: card.querySelector('.system-entry-text-body').textContent,
           fits: [...card.querySelectorAll('.mail-party-identity, bdi')].every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1) };
       })()`);
-      assert(result.fits && result.subdued && result.identities.join() === ["小明(id_a)", `小明(${longMailId})`, "id_c"].join() && result.names.join() === "小明,小明"
+      assert(result.fits && result.subdued && result.identities.join() === [`小明(${longMailId}a)`, `小明(${longMailId})`, "id_c"].join() && result.names.join() === "小明,小明"
         && result.labels.join() === "发起者,接收方" && result.statuses.join() === "已投递,投递失败" && result.body === groupBody,
         `mail card at ${width}: ${JSON.stringify(result)}`);
+      await click(`document.querySelectorAll('${buttons}').forEach(button => button.click())`);
     }
     await browser.call("Emulation.clearDeviceMetricsOverride", {});
+
+    // Dynamic content: the Host re-projects the same turn with a different
+    // party list. A field that no longer overflows must drop its toggle (even
+    // if it was expanded), and one that starts overflowing must gain it, while
+    // the sibling field and the body toggle keep their own state.
+    const groupDd = `${group} dd`;
+    const shortRecipients = () => ({ ...groupTurn(), state: "finished", user_entries: [{
+      ...groupTurn().user_entries[0],
+      mail_card: { ...groupTurn().user_entries[0].mail_card,
+        recipients: [{ id: "id_short", name: null, status: "accepted" }] },
+    }] });
+    const toggles = () => browser.evaluate(`document.querySelectorAll('${groupDd} button').length`);
+    assert(await toggles() === 2, "long sender and recipients must both be folded before the replay");
+    // Expand the recipients first so the replay has to collapse an open list.
+    await click(`document.querySelectorAll('${groupDd} button')[1].click()`);
+    await waitFor(async () => browser.evaluate(`document.querySelectorAll('${groupDd} button[aria-expanded="true"]').length === 1`), "recipients did not expand before replay");
+    host.broadcast({ type: "turn_updated", session_id: "session-1", turn: shortRecipients() });
+    const replayState = () => browser.evaluate(`(() => {
+      const dd = document.querySelectorAll('${groupDd}');
+      return { sender: dd[0].querySelectorAll('button').length,
+        recipients: dd[1].querySelectorAll('button').length,
+        ids: [...dd[1].querySelectorAll('.mail-party-id')].map(e => e.textContent),
+        bodyOpen: !!document.querySelector('${group} .system-entry-text.expanded') };
+    })()`);
+    await waitFor(async () => {
+      const state = await replayState();
+      return state.sender === 1 && state.recipients === 0 && state.ids.join() === "id_short" && !state.bodyOpen;
+    }, "a short recipient list must drop its toggle while the long sender keeps its own");
+    // A later projection that overflows again must bring the toggle back, folded.
+    host.broadcast({ type: "turn_updated", session_id: "session-1", turn: groupTurn() });
+    await waitFor(() => browser.evaluate(`(() => {
+      const b = document.querySelectorAll('${groupDd} button');
+      return b.length === 2 && [...b].every(e => e.getAttribute('aria-expanded') === 'false');
+    })()`), "a long recipient list must regain a folded toggle");
     assert(await exists('[data-turn-id="turn-timer-fired"] .turn-user-entry.timer'), "timer-only turn must keep its bubble entry");
     const observation = await browser.evaluate(`document.querySelector('.turn-user-entry.resource_observation .system-entry-text-body')?.textContent`);
     assert(observation === "资源使用提醒", "resource notification body missing");
