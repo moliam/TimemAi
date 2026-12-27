@@ -13,7 +13,7 @@ It may contain:
 - Opening and mid-turn Mail cards show `name(id)` or just the ID when unnamed.
   Separate recipients inline with semicolons. Sender and recipient lines each
   collapse independently only when they overflow; this is local display state.
-  A recipient the Host accepted shows a bare ✓ (wording kept as title/aria);
+  A recipient the Host accepted shows a bare ✓ (`role="img"` so assistive tech names it from aria-label; wording kept as title/aria);
   it means "left this Host / queued", never "read". Failed and unknown keep
   their full wording.
   Both render the same optional `mail_card`

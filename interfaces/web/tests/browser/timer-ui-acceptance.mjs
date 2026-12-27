@@ -466,12 +466,12 @@ async function main() {
           labels: [...card.querySelectorAll('dt')].map(e => e.textContent),
           names: [...card.querySelectorAll('.mail-party-name')].map(e => e.textContent),
           statuses: [...card.querySelectorAll('.mail-party-status')].map(e => e.textContent),
-          acceptedNames: [...card.querySelectorAll('.mail-party-status.accepted')].map(e => e.getAttribute('aria-label') + '|' + e.title),
+          acceptedNames: [...card.querySelectorAll('.mail-party-status.accepted')].map(e => e.getAttribute('role') + '|' + e.getAttribute('aria-label') + '|' + e.title),
           body: card.querySelector('.system-entry-text-body').textContent,
           fits: [...card.querySelectorAll('.mail-party-identity, bdi')].every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1) };
       })()`);
       assert(result.fits && result.subdued && result.identities.join() === [`小明(${longMailId}a)`, `小明(${longMailId})`, "id_c"].join() && result.names.join() === "小明,小明"
-        && result.labels.join() === "发起者,接收方" && result.statuses.join() === "✓,投递失败" && result.acceptedNames.join() === "已投递|已投递" && result.body === groupBody,
+        && result.labels.join() === "发起者,接收方" && result.statuses.join() === "✓,投递失败" && result.acceptedNames.join() === "img|已投递|已投递" && result.body === groupBody,
         `mail card at ${width}: ${JSON.stringify(result)}`);
       await click(`document.querySelectorAll('${buttons}').forEach(button => button.click())`);
     }
@@ -498,11 +498,13 @@ async function main() {
       return { sender: dd[0].querySelectorAll('button').length,
         recipients: dd[1].querySelectorAll('button').length,
         ids: [...dd[1].querySelectorAll('.mail-party-id')].map(e => e.textContent),
+        accepted: [...dd[1].querySelectorAll('.mail-party-status.accepted')].map(e => e.textContent + '|' + e.getAttribute('role') + '|' + e.getAttribute('aria-label') + '|' + e.title),
         bodyOpen: !!document.querySelector('${group} .system-entry-text.expanded') };
     })()`);
     await waitFor(async () => {
       const state = await replayState();
-      return state.sender === 1 && state.recipients === 0 && state.ids.join() === "id_short" && !state.bodyOpen;
+      return state.sender === 1 && state.recipients === 0 && state.ids.join() === "id_short" && !state.bodyOpen
+        && state.accepted.join() === "✓|img|已投递|已投递";
     }, "a short recipient list must drop its toggle while the long sender keeps its own");
     // A later projection that overflows again must bring the toggle back, folded.
     host.broadcast({ type: "turn_updated", session_id: "session-1", turn: groupTurn() });

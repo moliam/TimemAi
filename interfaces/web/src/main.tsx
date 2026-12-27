@@ -23248,6 +23248,7 @@ function MailPartyRow({ party, status }: { party: MailParty; status?: string }) 
         // Failed and unknown keep their full wording so a problem stays legible.
         <span
           className={`mail-party-status ${status === "failed" ? "failed" : status === "accepted" ? "accepted" : ""}`}
+          role={status === "accepted" ? "img" : undefined}
           title={status === "accepted" ? t("mailbox.cardAccepted") : undefined}
           aria-label={status === "accepted" ? t("mailbox.cardAccepted") : undefined}
         >
