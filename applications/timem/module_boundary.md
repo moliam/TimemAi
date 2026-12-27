@@ -41,31 +41,38 @@ The product Web host is split by internal responsibility under `src/server/`:
 - `server.rs` remains the parent composition module while further behavior-preserving extraction is
   performed incrementally. New code should enter the narrowest existing submodule rather than
   rebuilding these responsibilities in the parent.
-- Agent names are unique inside one MEM namespace, and the Host is the only authority. Create and
-  rename take the `agent_name_gate` (serialize name writers only; the session table is not held
-  across creation I/O) and refuse a name that any other Agent holds after trimming, compared
-  ASCII-case-insensitively across every team, with one stable error (`Agent name already exists`);
-  a conflict returns before anything is inserted, so no row, worker or persisted record remains.
-  An unnamed create takes the lowest free `Untitled N` over the same comparison, so an explicit
-  `untitled 2` holds that slot. Deleting an Agent releases its name. While a progressive restore is
-  in progress, create and rename are refused (`Agents are still restoring; please retry`) because
-  only a subset of the namespace is visible; the empty-MEM bootstrap calls `create_session`
-  directly and is not subject to that gate. The restoring period ends only after the scan
-  completed (`finish_session_restore`): a failed scan is fail closed — the period stays on, nothing
-  is announced, and the next start scans again; a complete scan whose default Agent cannot be
-  created is diagnosed and still ends the period with an empty workspace, so the user's own create
-  reports the real failure instead of being refused forever. Legacy duplicates on disk are disambiguated once at
-  restore (`disambiguate_stored_agent_names`): the newest Agent keeps the name, older ones get
-  ` 2`, ` 3`, … skipping slots other Agents already hold, and the result is persisted, so a second
-  restart is stable. A replacement Worker never rewrites its Agent's name (`attach_worker_to_
-  session_context` ignores `display_name`): the name belongs to the Agent row, not to the worker.
-  Rollback of any failed mutation (`restore_previous_session`) restores the mutation's snapshot
-  only for an Agent that still exists and keeps the name it has now — the name is the gate's, not
-  the mutation's — so a concurrent rename is never undone into a duplicate and a deleted Agent is
-  never resurrected. An Agent whose persistence fails after admission is discarded whole
-  (`discard_unpersisted_session`: workers shut down, row removed), releasing its name. The shell
-  mode is outside this rule: it owns one fixed Agent (`shell_default` / `ShellSession`) and never
-  renames or creates another.
+- Agent names have two domains that never block each other, and the Host is the only authority.
+  An independent Agent's name is unique among the independent Agents of one MEM namespace; a
+  team member's name (`<role>-<index>`, given by the Host when the member is created or when a
+  pre-roles team is mapped) is unique inside its own team only, so two teams may each have a
+  `Worker-1`, and neither an independent Agent nor another team's member is ever renamed or
+  refused because of a member's name. Create and rename of an independent Agent take the
+  `agent_name_gate` (serialize name writers only; the session table is not held across creation
+  I/O) and refuse a name another independent Agent holds after trimming, compared
+  ASCII-case-insensitively, with one stable error (`Agent name already exists`); a conflict
+  returns before anything is inserted, so no row, worker or persisted record remains. An unnamed
+  create takes the lowest free `Untitled N` over the same comparison, so an explicit `untitled 2`
+  holds that slot. Deleting an Agent releases its name. A member is never renamed by a command:
+  its name belongs to the team's manifest, so the gate is consulted for a member only when the
+  team command creates one (`ensure_agent_name_available_in` scoped to the team). While a
+  progressive restore is in progress, create and rename are refused (`Agents are still restoring;
+  please retry`) because only a subset of the namespace is visible; the empty-MEM bootstrap calls
+  `create_session` directly and is not subject to that gate. The restoring period ends only after
+  the scan completed (`finish_session_restore`): a failed scan is fail closed — the period stays
+  on, nothing is announced, and the next start scans again; a complete scan whose default Agent
+  cannot be created is diagnosed and still ends the period with an empty workspace, so the user's
+  own create reports the real failure instead of being refused forever. Legacy duplicates on disk
+  are disambiguated once at restore (`disambiguate_stored_agent_names`), among independent Agents
+  only: the newest keeps the name, older ones get ` 2`, ` 3`, … skipping slots other independent
+  Agents already hold, and the result is persisted, so a second restart is stable. A replacement
+  Worker never rewrites its Agent's name (`attach_worker_to_session_context` ignores
+  `display_name`): the name belongs to the Agent row, not to the worker. Rollback of any failed
+  mutation (`restore_previous_session`) restores the mutation's snapshot only for an Agent that
+  still exists and keeps the name it has now — the name is the gate's, not the mutation's — so a
+  concurrent rename is never undone into a duplicate and a deleted Agent is never resurrected. An
+  Agent whose persistence fails after admission is discarded whole (`discard_unpersisted_session`:
+  workers shut down, row removed), releasing its name. The shell mode is outside this rule: it
+  owns one fixed Agent (`shell_default` / `ShellSession`) and never renames or creates another.
 
 - `src/server/file_preview/` is the read-only workspace preview component. `detect.rs` only chooses a view from
   extension/type and never widens access; `reader.rs` owns the page shell and source view; `code.rs` shares
@@ -258,17 +265,24 @@ roster and the team prompt to every listed member's primary worker; every
 membership change (move, rename, delete, bind, restore) already goes through
 it, so a moved member never keeps the old team's prompt.
 
-The roster block (`session_teams.rs::render_resident_team`) is team name,
-peers with mailbox ids, the lead mark and the closing collaboration rule, and
-nothing else: it never names a guide. `resident_team_for` returns the roster
-together with the Host-projected `self_is_lead`, and `sync_team_rosters` hands
-both to Core (`SessionTeamUpdated { team, self_is_lead }`), which renders the
-one `Role guide` pointer line itself — only while the Host provides the About
-Me authoring path that makes the guide readable (the built-in skill itself is
-always on and cannot be switched off). A lead change or a departure withdraws
-the pointer with the next projection; opening or closing the authoring path
-withdraws or restores it inside Core without any roster re-sync; an Agent
-outside every team has no roster and no pointer. The pointer names a resource and grants nothing.
+The roster block (`session_teams.rs::render_resident_team`) is the team name
+and every active member as `role-index (mailbox)`, the reading Session's own
+line marked `(you)` so each `Worker-N` knows which one it is, and nothing
+else: no lead mark, no collaboration sentence, no guide name. `resident_team_for`
+returns the roster together with the Host-projected `self_role`
+(`TeamRole`: `admin | aesthetic | worker | quality`), and `sync_team_rosters`
+hands both to Core (`SessionTeamUpdated { team, self_role }`). Core owns the
+wording: it opens the `resident_team` slot with the four-role introduction
+(`TEAM_ROLE_INTRO`, product text, verbatim) ahead of the roster, and renders the
+reader's own role prompt (`TeamRole::prompt`, verbatim) at the head of the
+runtime guidance slot from the member's first request. A member whose team
+has not confirmed its roles yet is projected without a roster and without a
+role (`None`, `None`), so nothing invents a role for it; an Agent outside
+every team has neither. A team member reads its own address on its `(you)`
+line, so the one-shot `Current session's mailbox is:` reminder is not
+repeated for it; an independent Agent keeps it. No `Role guide` pointer is
+appended any more: the About Me skill lists its role guides by occasion on
+its own.
 The external-reception pointer is Core's as well
 (`EXTERNAL_RECEPTION_GUIDE_POINTER`), rendered from the Host's channel
 projection; the Host never edits resident slots from messages.

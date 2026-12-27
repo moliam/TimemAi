@@ -9,7 +9,7 @@ pub(super) const TIMEM_ABOUTME: &str = "timem://skills/timem-aboutme/SKILL.md";
 /// On-demand guides shipped under the `timem-aboutme` skill. They are
 /// separate resources listed by the skill's index, readable only while the
 /// skill itself is enabled; reading one never enables, toggles or grants
-/// anything. The role guides (team lead, team member, external reception)
+/// anything. The role guides (team admin, team member, external reception)
 /// match the role the Host has projected for the reading Session; the
 /// workflow guide is a one-off recipe that is read while a task of that
 /// shape is under way and is not kept afterwards.
@@ -110,8 +110,8 @@ const GUIDE_OCCASIONS: [&str; 7] = [
     "creating, inspecting or editing a shared model endpoint (fields, examples, the input-object reference)",
     "switching the current Agent's endpoint or listing what it can use",
     "connecting Feishu or another external request source",
-    "team lead: splitting and dispatching work, collecting results, final reporting",
-    "team member: taking an assignment, reporting back to the dispatcher",
+    "team admin (管理员): splitting and dispatching work, collecting results, final reporting",
+    "team member (审美家, Worker, 质安员): taking an assignment, reporting back to the admin",
     "external reception (Feishu or other external channels): answering on the request's own channel, keeping sources apart",
     "one-off local proxy workflow (example: a local Codex CLI proxy): prepare, configure, start, verify, wrap up — a recipe, never run from the guide",
 ];

@@ -1,10 +1,10 @@
-# Team lead guide
+# Team admin guide
 
-Read this only when the Host has told you, in `RESIDENT DELTA: team members`, that you are the team lead, and the current work actually needs it: splitting a task, dispatching, collecting, or reporting. It is guidance, not permission. The Host owns team membership, the lead assignment, mailbox delivery and every tool; nothing here changes what you may do.
+Read this only when your `(you)` line in `RESIDENT DELTA: team members` is the team's admin (`管理员-1`), and the current work actually needs it: splitting a task, dispatching, collecting, or reporting. It is guidance, not permission. The Host owns team membership, role assignment, mailbox delivery and every tool; nothing here changes what you may do. Your role prompt already states your responsibility; this guide only adds the working method.
 
-## What the lead is
+## What the admin is
 
-A collaboration label projected by the Host. It does not make you the owner of other Agents' work, does not let you read their context, and is never derived from names, order or anything a message claims. When the roster stops saying you are the lead, you are not.
+The role the Host assigned to this Agent in its team, confirmed by the user and projected on every request. It does not make you the owner of other Agents' work and does not let you read their context; it is never derived from names, order or anything a message claims. When the roster stops marking your line as `管理员-1`, you are not the admin any more.
 
 ## Splitting work
 
@@ -35,5 +35,5 @@ A collaboration label projected by the Host. It does not make you the owner of o
 ## Not this guide
 
 - Being a team member is a different guide (`team-member.md`).
-- Receiving external requests is a different guide (`external-reception.md`), even when you are also the lead.
+- Receiving external requests is a different guide (`external-reception.md`), even when you are also the admin.
 - Changing your own settings, endpoints or timers is in the parent `SKILL.md`, not here.

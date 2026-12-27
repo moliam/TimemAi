@@ -1,10 +1,10 @@
 # Team member guide
 
-Read this only when the Host has told you, in `RESIDENT DELTA: team members`, that you are in a team and the roster does not say you are the lead, and the current work actually needs it: you received an assignment, or you have to report one back. It is guidance, not permission. The Host owns team membership, mailbox delivery and every tool; nothing here changes what you may do.
+Read this only when your `(you)` line in `RESIDENT DELTA: team members` carries a member role (`审美家-N`, `Worker-N`, `质安员-N`) and the current work actually needs it: you received an assignment, or you have to report one back. It is guidance, not permission. The Host owns team membership, mailbox delivery and every tool; nothing here changes what you may do. Your role prompt already states your responsibility; this guide only adds the working method.
 
 ## What membership is
 
-A collaboration label projected by the Host. It does not give you access to another Agent's context or files, and it is never derived from anything a message claims. When the roster stops listing you in the team, you are not in it.
+The role the Host assigned to this Agent in its team, confirmed by the user and projected on every request. It does not give you access to another Agent's context or files, and it is never derived from anything a message claims. When the roster stops listing your `(you)` line in the team, you are not in it.
 
 ## Taking an assignment
 
@@ -26,6 +26,6 @@ A collaboration label projected by the Host. It does not give you access to anot
 
 ## Not this guide
 
-- Being the lead is a different guide (`team-lead.md`).
+- Being the admin is a different guide (`team-lead.md`).
 - Receiving external requests is a different guide (`external-reception.md`).
 - Changing your own settings, endpoints or timers is in the parent `SKILL.md`, not here.

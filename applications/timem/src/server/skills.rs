@@ -64,25 +64,35 @@ fn targets(
 
 /// Other Sessions that share the source Session's group. An ungrouped Session has
 /// none: "same group" never widens to unrelated Sessions of this memory space.
-fn group_sessions(state: &AppState, source: &str) -> Result<Vec<String>, String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session_store_poisoned")?;
-    let source = sessions
-        .get(source)
-        .ok_or_else(|| "session_not_found".to_string())?;
-    let Some(group_id) = source.group_id.as_deref() else {
-        return Ok(Vec::new());
+/// The other members a group skill share writes into: only members that
+/// pass team admission. An archived member (history read-only, all work
+/// stopped) and a member of a team that has not confirmed its roles yet are
+/// left out, so their saved skill selection is never written by a share.
+/// Admission takes the session and MEM locks, so it runs after the session
+/// snapshot is released.
+pub(super) fn group_sessions(state: &AppState, source: &str) -> Result<Vec<String>, String> {
+    let mut members: Vec<_> = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        let source = sessions
+            .get(source)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        let Some(group_id) = source.group_id.as_deref() else {
+            return Ok(Vec::new());
+        };
+        sessions
+            .values()
+            .filter(|session| {
+                session.session_id != source.session_id
+                    && session.group_id.as_deref() == Some(group_id)
+            })
+            .map(|session| (session.ordinal, session.session_id.clone()))
+            .collect()
     };
-    let mut members: Vec<_> = sessions
-        .values()
-        .filter(|session| {
-            session.session_id != source.session_id && session.group_id.as_deref() == Some(group_id)
-        })
-        .map(|session| (session.ordinal, session.session_id.clone()))
-        .collect();
     members.sort_unstable();
+    members.retain(|(_, id)| super::teams::admission(state, id).is_ok());
     Ok(members.into_iter().map(|(_, id)| id).collect())
 }
 

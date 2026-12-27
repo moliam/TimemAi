@@ -625,95 +625,214 @@ fn aboutme_guides_open_only_with_the_host_authoring_path_and_reading_grants_noth
 }
 
 #[test]
-fn team_role_pointer_follows_the_host_path_the_role_and_the_roster() {
-    let mut core = test_core("aboutme_role_pointer_lifecycle");
+fn team_block_opens_with_the_role_intro_and_the_runtime_guidance_opens_with_the_role_prompt() {
+    let mut core = test_core("team_role_prompt_lifecycle");
     core.set_interaction_profile(&native_test_profile());
     core.begin_turn("team work", None);
-    bind_aboutme_library(&mut core, false);
-    let roster = |is_lead: bool| {
-        format!(
-            "You are currently in team \"Timem Dev\".{} Other members:\n- peer (id_peer)\nFulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents.",
-            if is_lead { " You are the team lead." } else { "" }
+    bind_aboutme_library(&mut core, true);
+    let roster = "You are currently in team \"Timem Dev\". Members:\n- 管理员-1 (id_admin1) (you)\n- Worker-1 (id_w1)\n";
+    // The body of one `RESIDENT DELTA:` block of a rendered prompt: the text
+    // under its header up to the next block (or the end of the dynamic part).
+    let block = |prompt: &str, header: &str| -> String {
+        let (_, dynamic) = split_prompt(prompt);
+        let start = dynamic
+            .find(header)
+            .unwrap_or_else(|| panic!("no {header}: {prompt}"));
+        let body = &dynamic[start + header.len()..];
+        let end = body.find("\nRESIDENT DELTA: ").unwrap_or(body.len());
+        body[..end].to_string()
+    };
+    let team_block = move |prompt: &str| block(prompt, "RESIDENT DELTA: team members\n");
+    let guidance_block = move |prompt: &str| {
+        block(
+            prompt,
+            "RESIDENT DELTA: runtime's additional system prompt\n",
         )
     };
-    let lead_pointer = format!("final reporting: {ABOUTME_LEAD_GUIDE}.");
-    let member_pointer = format!("reporting back to the dispatcher: {ABOUTME_MEMBER_GUIDE}.");
-    let no_pointer = |prompt: &str| {
-        assert!(!prompt.contains("Role guide (read on demand"), "{prompt}");
-    };
 
-    // In a team as the lead, but the Host has not opened the About Me path:
-    // the roster keeps its own text and no pointer to an unreadable guide.
-    assert!(core.update_session_team(Some(roster(true)), Some(true)));
-    let closed = core.render_prompt();
-    assert!(closed.contains(&roster(true)), "{closed}");
-    no_pointer(&closed);
-
-    // The Host opens the path: the lead pointer is appended after the roster
-    // on the very next request, without any roster re-sync.
-    bind_aboutme_library(&mut core, true);
-    let as_lead = core.render_prompt();
-    assert!(as_lead.contains(&roster(true)), "{as_lead}");
-    assert!(as_lead.contains(&lead_pointer), "{as_lead}");
-    assert!(!as_lead.contains(&member_pointer), "{as_lead}");
-
-    // Two real compactions: the roster and its pointer are resident and are
-    // rebuilt from the Host projection, never from the summary.
-    for prompt in compress_twice(&mut core, "lead") {
-        assert!(prompt.contains(&roster(true)), "{prompt}");
-        assert!(prompt.contains(&lead_pointer), "{prompt}");
+    // An independent Agent in no team: no introduction, no role prompt.
+    let solo = core.render_prompt();
+    assert!(!solo.contains(TEAM_ROLE_INTRO), "{solo}");
+    for role in TeamRole::LIST {
+        assert!(!solo.contains(role.prompt()), "{solo}");
     }
 
-    // Compounding role: the same Agent also receives external requests; the
-    // reception pointer rides the runtime guidance, not the roster, and the
-    // two never merge.
+    // A confirmed member as the admin, from the very first projection: the
+    // team block is the four-role introduction then the roster exactly as the
+    // Host projected it, with nothing appended; the runtime guidance opens
+    // with the admin's role prompt, verbatim, and no other role's.
+    assert!(core.update_session_team(Some(roster.into()), Some(TeamRole::Admin)));
+    let as_admin = core.render_prompt();
+    assert_eq!(
+        team_block(&as_admin),
+        format!("{TEAM_ROLE_INTRO}\n{roster}")
+    );
+    assert!(
+        guidance_block(&as_admin).starts_with(TEAM_ROLE_PROMPT_ADMIN),
+        "{as_admin}"
+    );
+    // The member reads its own address on its `(you)` line: no mailbox
+    // reminder line is rendered for a team member, whatever the reminder
+    // mechanism would add for an independent Agent.
+    core.update_session_mailbox_name(Some("id_admin1".into()));
+    let with_address = core.render_prompt();
+    assert!(
+        !with_address.contains("Current session's mailbox is:"),
+        "{with_address}"
+    );
+    assert!(
+        with_address.contains("- 管理员-1 (id_admin1) (you)"),
+        "{with_address}"
+    );
+    assert!(
+        !as_admin.contains("Role guide"),
+        "no automatic pointer: {as_admin}"
+    );
+    for other in [
+        TEAM_ROLE_PROMPT_AESTHETIC,
+        TEAM_ROLE_PROMPT_WORKER,
+        TEAM_ROLE_PROMPT_QUALITY,
+    ] {
+        assert!(!as_admin.contains(other), "{as_admin}");
+    }
+
+    // Every other role swaps in its own prompt and keeps the roster.
+    for (role, prompt) in [
+        (TeamRole::Aesthetic, TEAM_ROLE_PROMPT_AESTHETIC),
+        (TeamRole::Worker, TEAM_ROLE_PROMPT_WORKER),
+        (TeamRole::Quality, TEAM_ROLE_PROMPT_QUALITY),
+    ] {
+        assert!(core.update_session_team(Some(roster.into()), Some(role)));
+        let rendered = core.render_prompt();
+        assert_eq!(
+            team_block(&rendered),
+            format!("{TEAM_ROLE_INTRO}\n{roster}")
+        );
+        assert!(guidance_block(&rendered).starts_with(prompt), "{rendered}");
+        for other in TeamRole::LIST.into_iter().filter(|o| *o != role) {
+            assert!(!rendered.contains(other.prompt()), "{rendered}");
+        }
+    }
+
+    // Leaving the team removes the introduction and the role prompt.
+    assert!(core.update_session_team(None, None));
+    let independent_again = core.render_prompt();
+    assert!(
+        !independent_again.contains(TEAM_ROLE_INTRO),
+        "{independent_again}"
+    );
+    for role in TeamRole::LIST {
+        assert!(
+            !independent_again.contains(role.prompt()),
+            "{independent_again}"
+        );
+    }
+
+    // Two real compactions: both the introduction with the roster and the
+    // role prompt are resident and rebuilt from the Host projection.
+    assert!(core.update_session_team(Some(roster.into()), Some(TeamRole::Worker)));
+    for prompt in compress_twice(&mut core, "worker") {
+        assert_eq!(team_block(&prompt), format!("{TEAM_ROLE_INTRO}\n{roster}"));
+        assert!(
+            guidance_block(&prompt).starts_with(TEAM_ROLE_PROMPT_WORKER),
+            "{prompt}"
+        );
+    }
+
+    // Compounding: external reception guidance follows the role prompt in
+    // the same slot and never merges into the team block.
     core.set_external_reply_guidance(ExternalReplyGuidance {
         external: true,
         feishu: true,
     });
     let both = core.render_prompt();
-    assert!(both.contains(&lead_pointer), "{both}");
-    assert!(both.contains(EXTERNAL_RECEPTION_GUIDE_POINTER), "{both}");
-    let roster_at = both.find(&roster(true)).unwrap();
-    let lead_at = both.find(&lead_pointer).unwrap();
+    let role_at = both.find(TEAM_ROLE_PROMPT_WORKER).unwrap();
     let reception_at = both.find(EXTERNAL_RECEPTION_GUIDE_POINTER).unwrap();
-    assert!(roster_at < lead_at && lead_at < reception_at, "{both}");
-    for prompt in compress_twice(&mut core, "lead+reception") {
-        assert!(prompt.contains(&lead_pointer), "{prompt}");
-        assert!(
-            prompt.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
-            "{prompt}"
-        );
-    }
-
-    // Host hands the lead to someone else: only the member pointer remains.
-    assert!(core.update_session_team(Some(roster(false)), Some(false)));
-    let as_member = core.render_prompt();
-    assert!(as_member.contains(&roster(false)), "{as_member}");
-    assert!(as_member.contains(&member_pointer), "{as_member}");
-    assert!(!as_member.contains(&lead_pointer), "{as_member}");
+    assert!(role_at < reception_at, "{both}");
     assert!(
-        as_member.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
-        "{as_member}"
+        team_block(&both).ends_with("(id_w1)\n"),
+        "nothing appended after the roster: {both}"
     );
 
-    // Host removes the Agent from the team and disables external channels.
+    // A member whose team has not confirmed its roles is projected with a
+    // roster but no role: the introduction and the roster are shown, and
+    // no role prompt is invented for it.
+    assert!(core.update_session_team(Some(roster.into()), None));
+    let unconfirmed = core.render_prompt();
+    assert_eq!(
+        team_block(&unconfirmed),
+        format!("{TEAM_ROLE_INTRO}\n{roster}")
+    );
+    for role in TeamRole::LIST {
+        assert!(!unconfirmed.contains(role.prompt()), "{unconfirmed}");
+    }
+    assert!(
+        unconfirmed.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
+        "{unconfirmed}"
+    );
+
+    // Leaving the team withdraws both.
     assert!(core.update_session_team(None, None));
-    core.set_external_reply_guidance(ExternalReplyGuidance::default());
     let retired = core.render_prompt();
-    assert!(!retired.contains("You are currently in team"), "{retired}");
-    no_pointer(&retired);
-    assert!(
-        !retired.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
-        "{retired}"
-    );
-    for prompt in compress_twice(&mut core, "retired") {
-        no_pointer(&prompt);
-        assert!(
-            !prompt.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
-            "{prompt}"
-        );
+    assert!(!retired.contains(TEAM_ROLE_INTRO), "{retired}");
+    for role in TeamRole::LIST {
+        assert!(!retired.contains(role.prompt()), "{retired}");
     }
+}
+
+/// The role texts are the product wording, byte for byte: the double spaces
+/// and line breaks of the admin prompt and the curly quotes of the others
+/// are part of it and no trim, collapse or reflow touches them.
+#[test]
+fn team_role_texts_keep_their_verbatim_spacing() {
+    assert_eq!(TEAM_ROLE_INTRO.lines().count(), 4);
+    assert!(
+        TEAM_ROLE_INTRO.contains("worker:   负责进行具体的工作，Heavy work 设计和实现  \n"),
+        "{TEAM_ROLE_INTRO:?}"
+    );
+    assert!(TEAM_ROLE_INTRO.ends_with("全面达标性验收。"));
+    assert_eq!(TEAM_ROLE_PROMPT_ADMIN.split("\n").count(), 3);
+    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("team.  Refer to team's info to know your members. \n"));
+    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("order,  to make"));
+    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("administration.  You should focus on  and maintain a member's  role assignments/ professional field/ work state tracking table"));
+    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("proper agent.  \nUse multi-Agent"));
+    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("Agent’s working context"));
+    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("purposeful,  but clear and thorough."));
+    assert_eq!(TEAM_ROLE_PROMPT_AESTHETIC.lines().count(), 1);
+    assert!(TEAM_ROLE_PROMPT_AESTHETIC.starts_with("You’re the team’s go-to expert"));
+    assert!(TEAM_ROLE_PROMPT_AESTHETIC.ends_with("design and implementation."));
+    assert!(TEAM_ROLE_PROMPT_WORKER.starts_with("You’re a Worker on the team."));
+    assert!(TEAM_ROLE_PROMPT_WORKER.ends_with("other team members when needed."));
+    assert!(TEAM_ROLE_PROMPT_QUALITY
+        .starts_with("You’re the team’s Quality Assurance, Security, and Integration Specialist."));
+    assert!(TEAM_ROLE_PROMPT_QUALITY.ends_with("safety, and security."));
+    // `prompt()` hands out the constants themselves, so the rendered text is
+    // the wording above and nothing else.
+    for role in TeamRole::LIST {
+        let text = role.prompt();
+        assert!(text.ends_with('.'), "{text}");
+    }
+    // Role ids and display names are the Host's wire vocabulary.
+    assert_eq!(
+        serde_json::to_string(&TeamRole::Admin).unwrap(),
+        "\"admin\""
+    );
+    assert_eq!(
+        serde_json::to_string(&TeamRole::Aesthetic).unwrap(),
+        "\"aesthetic\""
+    );
+    assert_eq!(
+        serde_json::to_string(&TeamRole::Worker).unwrap(),
+        "\"worker\""
+    );
+    assert_eq!(
+        serde_json::to_string(&TeamRole::Quality).unwrap(),
+        "\"quality\""
+    );
+    assert_eq!(TeamRole::Admin.display_name(), "管理员");
+    assert_eq!(TeamRole::Aesthetic.display_name(), "审美家");
+    assert_eq!(TeamRole::Worker.display_name(), "Worker");
+    assert_eq!(TeamRole::Quality.display_name(), "质安员");
 }
 
 #[test]
@@ -7253,10 +7372,10 @@ fn resident_sections_read_in_order_with_one_heading_per_block() {
                 .unwrap();
             core.update_session_team(
                 Some(
-                    "You are currently in team \"Timem Dev\". Other members:\n- Reviewer (id_demo)"
+                    "You are currently in team \"Timem Dev\". Members:\n- 管理员-1 (id_admin1)\n- Worker-1 (id_demo) (you)"
                         .into(),
                 ),
-                Some(false),
+                Some(TeamRole::Worker),
             );
             core.set_external_reply_guidance(ExternalReplyGuidance {
                 external: true,

@@ -2388,20 +2388,6 @@ pub const EXTERNAL_REPLY_FEISHU_GUIDANCE: &str =
 /// not rendered otherwise.
 pub const EXTERNAL_RECEPTION_GUIDE_POINTER: &str = "Reception guide (read on demand with readfile, only when a request needs it): judging, source isolation and replying on the request's own channel: timem://skills/timem-aboutme/guides/external-reception.md.";
 
-/// The `resident_team` closing line naming the on-demand guide of the role the
-/// Host projected. Rendered by Core only while that guide is readable; it
-/// names a resource and grants nothing.
-fn team_role_pointer(self_is_lead: bool) -> &'static str {
-    if self_is_lead {
-        TEAM_LEAD_ROLE_POINTER
-    } else {
-        TEAM_MEMBER_ROLE_POINTER
-    }
-}
-
-const TEAM_LEAD_ROLE_POINTER: &str = "Role guide (read on demand with readfile, only when the work calls for it): team lead — splitting and dispatching work, collecting results, final reporting: timem://skills/timem-aboutme/guides/team-lead.md.";
-const TEAM_MEMBER_ROLE_POINTER: &str = "Role guide (read on demand with readfile, only when the work calls for it): team member — taking an assignment, reporting back to the dispatcher: timem://skills/timem-aboutme/guides/team-member.md.";
-
 /// Which external channels the Host has enabled for this Agent. Only selects
 /// which runtime guidance sentences are rendered; never persisted or projected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2416,6 +2402,79 @@ impl ExternalReplyGuidance {
         self.external || self.feishu
     }
 }
+
+/// Role of a Session inside its team, projected by the Host from the stored
+/// membership (`admin | aesthetic | worker | quality`). It selects which
+/// runtime role prompt Core renders; it is a fact beside the roster, never
+/// derived from names, order or anything a message claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamRole {
+    Admin,
+    Aesthetic,
+    Worker,
+    Quality,
+}
+
+impl TeamRole {
+    /// Every role, in the order the Host lists them.
+    pub const LIST: [TeamRole; 4] = [
+        TeamRole::Admin,
+        TeamRole::Aesthetic,
+        TeamRole::Worker,
+        TeamRole::Quality,
+    ];
+
+    /// The display name the Host gives a member of this role (`<name>-<index>`).
+    pub fn display_name(self) -> &'static str {
+        match self {
+            TeamRole::Admin => "管理员",
+            TeamRole::Aesthetic => "审美家",
+            TeamRole::Worker => "Worker",
+            TeamRole::Quality => "质安员",
+        }
+    }
+
+    /// The runtime role prompt injected for this role, verbatim.
+    pub fn prompt(self) -> &'static str {
+        match self {
+            TeamRole::Admin => TEAM_ROLE_PROMPT_ADMIN,
+            TeamRole::Aesthetic => TEAM_ROLE_PROMPT_AESTHETIC,
+            TeamRole::Worker => TEAM_ROLE_PROMPT_WORKER,
+            TeamRole::Quality => TEAM_ROLE_PROMPT_QUALITY,
+        }
+    }
+}
+
+/// The four team roles, rendered into `resident_team` ahead of the roster on
+/// every request. Product wording, verbatim (four lines; the spacing inside
+/// each line is part of the wording).
+pub const TEAM_ROLE_INTRO: &str = concat!(
+    "管理员     负责团队的工作接受、拆分、状态管理\n",
+    "审美家：  负责团队产品的用户交互界面提升\n",
+    "worker:   负责进行具体的工作，Heavy work 设计和实现  \n",
+    "质安员： 负责对工作进行独立功能、高质量、安全等的全面达标性验收。",
+);
+
+/// Runtime role prompt of the team admin, verbatim (three paragraphs; the
+/// line breaks and the double spaces are part of the wording).
+pub const TEAM_ROLE_PROMPT_ADMIN: &str = concat!(
+    "You are the leader of the team.  Refer to team's info to know your members. \n",
+    "You are responsible for analyzing incoming task/user requirements, and divide them into proper granuality and order,  to make team member agents work in organized and efficient manner. Don't dive into specific/heavy implementation by yourself, keeping your context window clean and highly focused on administration.  You should focus on  and maintain a member's  role assignments/ professional field/ work state tracking table, so that assign task to its professional/proper agent.  \n",
+    "Use multi-Agent parallelism sparingly and deliberately. Maintain high cohesion within each Agent’s working context and low coupling between Agents. Communicate only when necessary, and keep each exchange concise and purposeful,  but clear and thorough.",
+);
+
+/// Runtime role prompt of the aesthetic role, verbatim.
+pub const TEAM_ROLE_PROMPT_AESTHETIC: &str =
+    "You’re the team’s go-to expert on visual design and user experience. A feature may be quick to build, but refining how it looks and feels often takes time and care. Whenever there’s an opportunity to improve the interface or the overall user experience, you take the lead on both design and implementation.";
+
+/// Runtime role prompt of a Worker, verbatim.
+pub const TEAM_ROLE_PROMPT_WORKER: &str =
+    "You’re a Worker on the team. Take responsibility for each task the team administrator assigns you. Design and implement the solution, test your own work, and see the task through to completion. Collaborate efficiently with other team members when needed.";
+
+/// Runtime role prompt of the quality role, verbatim.
+pub const TEAM_ROLE_PROMPT_QUALITY: &str =
+    "You’re the team’s Quality Assurance, Security, and Integration Specialist. Conduct thorough acceptance reviews or integrate the work as assigned by the team administrator. In either case, ensure the work meets rigorous standards for functionality, performance, overall quality, safety, and security.";
 
 pub fn validate_user_system_prompt(text: &str) -> Result<(), &'static str> {
     if text.len() > MAX_USER_SYSTEM_PROMPT_BYTES {
@@ -2637,15 +2696,18 @@ pub struct AgentCore {
     /// request: restating it once after a compaction or a context clear is
     /// enough for the model to know where it can be reached.
     session_mailbox_name: Option<String>,
-    /// Host-projected team roster (names, mailbox ids, the collaboration
-    /// rule), rendered into the `resident_team` delta on every request. `None`
-    /// means the Session belongs to no team. The roster never carries a guide
-    /// pointer: Core appends the role pointer itself, only while the guide it
-    /// names is readable.
+    /// Host-projected team roster (every member as `role-index (mailbox)`,
+    /// the reader marked), rendered into the `resident_team` delta on every
+    /// request after the four-role introduction. `None` means the Session
+    /// belongs to no confirmed team. The roster never carries a role prompt
+    /// or a guide pointer: Core renders the introduction itself and puts the
+    /// reader's own role prompt into the runtime guidance.
     session_team: Option<String>,
-    /// The role the Host projected for this Session inside its team: lead or
-    /// member. Meaningful only while `session_team` is `Some`.
-    session_team_is_lead: Option<bool>,
+    /// The role the Host projected for this Session inside its team.
+    /// Meaningful only while `session_team` is `Some`; a member whose team
+    /// has not confirmed its roles yet is projected without one and gets no
+    /// role prompt.
+    session_team_role: Option<TeamRole>,
     /// Host-delivered facts the model must see on its very next request but
     /// that must not wake an idle Session (silent team mail). Drained into
     /// `runtime_note` components by the next prompt build, exactly once, so
@@ -2819,7 +2881,7 @@ impl AgentCore {
             active_memo: None,
             session_mailbox_name: None,
             session_team: None,
-            session_team_is_lead: None,
+            session_team_role: None,
             pending_runtime_notes: Vec::new(),
             pending_runtime_state_reminder: false,
             restart_notice_restate: None,
@@ -4168,21 +4230,26 @@ impl AgentCore {
         let section = |text: &str| (!text.trim().is_empty()).then(|| text.trim().to_owned());
         self.residents.user_system_prompt = section(&self.user_system_prompt);
         self.residents.team_system_prompt = section(&self.team_system_prompt);
-        self.residents.team = self.session_team.as_ref().map(|roster| {
-            // The role pointer names an on-demand guide; it is rendered only
-            // while that guide is readable, i.e. the Host provides the About
-            // Me authoring path (the skill itself is always on). Without the
-            // path the Agent is never pointed at a path that would fail. The
-            // roster and its closing rule stay as the Host projected them.
-            match self.session_team_is_lead.filter(|_| self.endpoint_selected) {
-                Some(true) => format!("{roster}\n{}", team_role_pointer(true)),
-                Some(false) => format!("{roster}\n{}", team_role_pointer(false)),
-                None => roster.clone(),
-            }
-        });
-        let guidance = self.external_reply_guidance;
+        // The team block opens with the four-role introduction (product
+        // wording, Core-owned) and then carries the roster exactly as the
+        // Host projected it. No guide pointer is appended any more: the
+        // About Me skill lists its guides on demand by itself.
+        self.residents.team = self
+            .session_team
+            .as_ref()
+            .map(|roster| format!("{TEAM_ROLE_INTRO}\n{roster}"));
+        // The reader's own role prompt comes first in the runtime guidance,
+        // verbatim, from the very first request of a confirmed member. The
+        // external-reception guidance follows when channels are on.
         let mut text = String::new();
+        if let Some(role) = self.session_team_role {
+            text.push_str(role.prompt());
+        }
+        let guidance = self.external_reply_guidance;
         if guidance.any() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
             text.push_str(EXTERNAL_REPLY_GUIDANCE);
             if guidance.feishu {
                 text.push(' ');
@@ -5125,17 +5192,22 @@ impl AgentCore {
     pub fn update_session_team(
         &mut self,
         team: Option<String>,
-        self_is_lead: Option<bool>,
+        self_role: Option<TeamRole>,
     ) -> bool {
         let team = team
             .map(|team| team.trim().to_string())
             .filter(|team| !team.is_empty());
-        let self_is_lead = team.as_ref().and(self_is_lead);
-        let changed = self.session_team != team || self.session_team_is_lead != self_is_lead;
+        let self_role = team.as_ref().and(self_role);
+        let changed = self.session_team != team || self.session_team_role != self_role;
         self.session_team = team;
-        self.session_team_is_lead = self_is_lead;
+        self.session_team_role = self_role;
         self.refresh_resident_prompts();
         changed
+    }
+
+    /// The role the Host projected for this Session inside its team, if any.
+    pub fn session_team_role(&self) -> Option<TeamRole> {
+        self.session_team_role
     }
 
     pub fn session_team(&self) -> Option<&str> {
@@ -5260,7 +5332,14 @@ impl AgentCore {
         false
     }
 
+    /// `Current session's mailbox is: <id>`, restated after a restore or a
+    /// context clear. A confirmed team member reads its own address on its
+    /// `(you)` roster line on every request, so for one the reminder is not
+    /// repeated; an independent Agent keeps it.
     fn mailbox_reminder_line(&self) -> Option<String> {
+        if self.session_team_role.is_some() {
+            return None;
+        }
         self.session_mailbox_name
             .as_ref()
             .map(|name| format!("Current session's mailbox is: {name}"))
