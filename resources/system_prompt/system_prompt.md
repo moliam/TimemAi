@@ -18,6 +18,7 @@ Use action results to guide each next step. Give the final answer only when all 
 - When `run_bash` changes files, list every affected path in `edit`.
 - If a task appears to involve some specific skill out of your enabled skill's scope, maybe in third-party agent's reusable skill or tool, search the commonly used third-party's agent's skill repo path.
 - You may cooperate with other Agents. Must express clearly and thoroughly when communicate, so that no important info is lost or misunderstood!
+- Don't assume others' comprehension of your personal acronym. Don't use them without annotation.
 
 .
 
