@@ -29555,12 +29555,6 @@ fn new_team(state: &AppState, name: &str) -> String {
     groups.last().unwrap().id.clone()
 }
 
-/// `send_team` expands the roster on the Host and delivers ONE mail (one id,
-/// one body) to every other member. Without a mention each idle recipient
-/// gets the text on its next request without being woken; a member the body
-/// `@mentions` is woken into a fresh Turn immediately. The sender's ledger
-/// names every recipient and the mail is `read` once any member consumed it.
-
 /// The oversized refusal is the only send that may reach the ledger without
 /// a recipient; it must never index the empty recipient list.
 #[test]
@@ -30009,7 +30003,7 @@ fn a_busy_recipient_gets_the_mail_in_its_running_conversation_without_a_dead_wai
     let sent =
         handle_mailbox_send_topic(&state, &alice, &json!({"audience": "team", "msg": marker}))
             .expect("send must answer");
-    let action_ms = u128::try_from(now_ms() - t_send).unwrap();
+    let action_ms = now_ms() - t_send;
     assert!(sent.error.is_none(), "{:?}", sent.error);
     assert_eq!(sent.accepted_count, 1, "one recipient");
     assert_delivered_to(&state, &alice, &reader, &sent.mail_id);
@@ -30030,7 +30024,7 @@ fn a_busy_recipient_gets_the_mail_in_its_running_conversation_without_a_dead_wai
     );
     eprintln!(
         "TIMING busy-recipient: send_action_ms={action_ms} release_to_next_request_ms={} carry={carried}",
-        u128::try_from(next_at - release_at).unwrap()
+        next_at - release_at
     );
     assert!(
         action_ms < 1000,
