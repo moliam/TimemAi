@@ -124,18 +124,33 @@ fn static_prompt_uses_full_shared_v1_resource() {
     assert!(!STATIC_PROMPT.contains("Every model response must score"));
     let (_, context) = STATIC_PROMPT.split_once("## Prompt context").unwrap();
     let context = context.split("Example:").next().unwrap();
-    let ids = context
-        .lines()
-        .find(|line| line.contains("`delta_id`"))
-        .unwrap();
-    assert!(ids.contains("History") && ids.contains("temporary"));
+    // The section states the delta contract the shared resource carries: a
+    // named resident section persists across turns and compression, history
+    // deltas (`pd_*`) are the only ones `keep`/`offload` accept, and temporary
+    // deltas (`temp_*`) last one request. The rendered example and the
+    // dynamic `[BEGIN DELTA delta_id: …]` markers come from the protocol
+    // suite, not from this template.
     let maintenance = context
         .lines()
         .find(|line| line.contains("`keep`"))
         .unwrap();
-    assert!(maintenance.contains("Only history") && maintenance.contains("`pd_*`"));
-    assert!(maintenance.contains("`offload`") && !maintenance.contains("RESIDENT DELTA:"));
+    assert!(
+        maintenance.contains("History deltas (`pd_*`) are the only ones")
+            && maintenance.contains("`offload`")
+            && !maintenance.contains("RESIDENT DELTA:"),
+        "{maintenance}"
+    );
     assert!(context.contains("`RESIDENT DELTA: <name>`") && context.contains("`temp_*`"));
+    // The structure and the example are the protocol suite's to render: the
+    // shared template carries the placeholders, never a concrete marker.
+    assert!(
+        STATIC_PROMPT.contains("{{PROMPT_CONTEXT_STRUCTURE}}")
+            && STATIC_PROMPT.contains("{{PROMPT_DELTA_EXAMPLE}}")
+    );
+    assert!(
+        !STATIC_PROMPT.contains("[BEGIN DELTA"),
+        "the dynamic marker is rendered by the protocol suite, not the template"
+    );
     assert!(!STATIC_PROMPT.contains("\"json_protocol\""));
     assert!(!STATIC_PROMPT.contains("\"evidence_guard\""));
     assert!(!STATIC_PROMPT.contains("\"action_result_guard\""));
