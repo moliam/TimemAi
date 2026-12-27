@@ -289,6 +289,11 @@ export const zh = {
     createErrorWorkspaceMustBeAbsolute: "工作区路径必须是绝对路径。",
     createErrorWorkspaceNotDirectory: "该路径不是目录。",
     createErrorGeneric: "创建请求被拒绝：{error}",
+    renameFailedTitle: "重命名 Agent 失败",
+    errorNameTaken: "这个名称已被其他 Agent 使用。名称不区分大小写，所有团队内都不能重名，请换一个。",
+    errorAgentsRestoring: "Agent 列表还在恢复中，请稍等几秒再试。",
+    renameErrorNotFound: "这个 Agent 已不存在，无法重命名。",
+    renameErrorGeneric: "重命名请求被拒绝：{error}",
   },
   newSession: {
     eyebrow: "Agent",

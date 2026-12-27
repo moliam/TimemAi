@@ -292,6 +292,11 @@ export const en: Strings = {
     createErrorWorkspaceMustBeAbsolute: "The workspace path must be absolute.",
     createErrorWorkspaceNotDirectory: "That path is not a directory.",
     createErrorGeneric: "The create request was rejected: {error}",
+    renameFailedTitle: "Could not rename Agent",
+    errorNameTaken: "Another Agent already uses this name. Names are case-insensitive and unique across all teams; pick a different one.",
+    errorAgentsRestoring: "Agents are still restoring. Wait a few seconds and try again.",
+    renameErrorNotFound: "This Agent no longer exists, so it cannot be renamed.",
+    renameErrorGeneric: "The rename request was rejected: {error}",
   },
   newSession: {
     eyebrow: "NEW AGENT",

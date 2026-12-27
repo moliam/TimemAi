@@ -15,6 +15,7 @@ import { EndpointSharePanel, type ShareTransport, type ShareResult } from "./end
 import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, parseEndpointWire, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, nativeCompactionSupported, toggleEndpointNativeCompaction, type ProviderSpec } from "./model_endpoints";
 import { persistComposerDraftTexts, readComposerDraftTexts } from "./composer_drafts";
 import { SESSION_CREATE_CONFIRM_TIMEOUT_MS, sessionCreateFailure, sessionCreateUnconfirmed } from "./session_create_guard";
+import { sessionRenameFailure } from "./session_rename_guard";
 import { createComposerWriteThrough, type ComposerWriteThrough } from "./composer_input";
 import type { CatalogModel } from "./model_endpoints";
 import { applyBetaDebugDefault, setBetaPreference, useBetaPreference } from "./beta_preferences";
@@ -2460,6 +2461,24 @@ function TimemApp() {
           );
         }
         if (event.status === "rejected") {
+          if (completed?.type === "session_rename") {
+            // Only `session_renamed` (the committed projection) released the
+            // pending flag before, so a Host rejection left the rename
+            // spinner stuck. Release it here and explain the Host's decision.
+            if (completed.session_id) {
+              removePendingKey(
+                pendingRenameSessionIdsRef,
+                setPendingRenameSessionIds,
+                completed.session_id,
+              );
+            }
+            const failure = sessionRenameFailure(event.error);
+            reportUiError(
+              failure.title,
+              failure.detail,
+              completed.session_id ?? activeSessionIdRef.current ?? "system",
+            );
+          }
           if (completed?.type === "session_create") {
             window.clearTimeout(sessionCreateTimerRef.current);
             sessionCreateTimerRef.current = undefined;

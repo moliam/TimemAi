@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import { agentNameRejection } from "./agent_name_guard";
 
 // Session creation must always end in a definite state. The host rejects an
 // invalid workspace synchronously (non-existent directory, relative path), and
@@ -13,6 +14,10 @@ export type SessionCreateFailure = { title: string; detail: string };
 /// surfaced verbatim so diagnostics are never swallowed.
 export function sessionCreateFailure(error: string | undefined): SessionCreateFailure {
   const code = error?.trim() ?? "";
+  const title = t("sessions.createFailedTitle");
+  // Name uniqueness and the restore window are shared with rename.
+  const shared = agentNameRejection(code);
+  if (shared) return { title, detail: shared };
   if (code === "session_group_not_found") {
     return { title: t("sessions.createFailedTitle"), detail: t("newSession.groupMissing") };
   }
