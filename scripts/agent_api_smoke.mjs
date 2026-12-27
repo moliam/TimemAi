@@ -788,14 +788,17 @@ try {
     } finally { await stop(); }
   }
   // General file access on: a managed binding still carries no attachment.
-  // The 3efe231b gateway has no attachment path at all, so an image event is
-  // silently ignored exactly as before — no reply, no model frame — and the
-  // text sent after it is answered on its own message. The General switch
-  // grants nothing to the managed binding.
+  // The Host does take image/file messages through two CLI hops (lookup, then
+  // download); the mock's `+messages-mget` fails explicitly (no lookup here),
+  // so the Host refuses the attachment. An image with no words of its own then
+  // gets only the local notice on its own message — a bare source line is
+  // never handed to the model — and the text sent after it is answered on its
+  // own message. The General switch grants nothing to the managed binding.
   {
     // The mock model answers only its known markers; reuse the managed one.
+    // lark-cli renders an image message's content as the placeholder "[Image]".
     const imageEvent = { type: "im.message.receive_v1", message_type: "image", message_id: "om_managed_image", sender_id: "ou_owner",
-      chat_type: "p2p", chat_id: "oc_managed", sender_type: "user", content: JSON.stringify({ image_key: "img_v3_general" }) };
+      chat_type: "p2p", chat_id: "oc_managed", sender_type: "user", content: "[Image]" };
     const textEvent = { type: "im.message.receive_v1", message_type: "text", message_id: "om_managed_owner", sender_id: "ou_owner",
       chat_type: "p2p", chat_id: "oc_managed", sender_type: "user", content: "hello from managed feishu" };
     const eventsFile = join(tmpdir(), `timem-agent-api-general-attach-events-${process.pid}.ndjson`);
@@ -822,21 +825,25 @@ try {
         `General file access saved next to the managed binding: ${JSON.stringify(saved.body)}`);
       const reread = (await settings(a)).body;
       assert(reread.general_attachments_enabled === true && reread.general_enabled === true, "file access reads back from the Host");
-      // The image arrives first and is dropped by the gateway; the text after it
-      // still gets its own final reply on its own message.
+      // The image arrives first: its attachment is refused with one local
+      // notice on om_managed_image and nothing of it reaches the model (no
+      // source line, no attachment, no request); the text after it gets its
+      // own final reply on its own message.
       await waitFor(() => replies().some((r) => r.message_id === "om_managed_owner" && r.key.endsWith(":seq1") && r.text === finished), "text after the image is answered on its own message");
       await waitFor(async () => (await api(`/sessions/${a}/status`)).body.busy === false, "Turn finished");
       await sleep(600);
-      assert(!replies().some((r) => r.message_id === "om_managed_image"), `the image event is silently ignored, no reply at all: ${JSON.stringify(replies())}`);
+      const imageReplies = replies().filter((r) => r.message_id === "om_managed_image");
+      assert(imageReplies.length === 1 && imageReplies[0].text === "暂不支持该附件类型，请用文字。" && imageReplies[0].key.endsWith(":attachment") && imageReplies[0].flag === "--text",
+        `exactly one plain-text local refusal notice on the image message: ${JSON.stringify(replies())}`);
       assert(replies().filter((r) => r.message_id === "om_managed_owner").length === 1, `exactly one reply for the text: ${JSON.stringify(replies())}`);
-      const imageFrames = scopedPrompts.slice(promptsBefore).filter((f) => f.includes("img_v3_general") || f.includes("om_managed_image") || f.includes("飞书附件"));
-      assert(imageFrames.length === 0, `attachment never reaches the model: ${JSON.stringify(imageFrames.slice(0, 2))}`);
-      assert(scopedPrompts.slice(promptsBefore).some(f => f.includes("hello from managed feishu")) && sentScoped.size === repliesBefore + 1, "exactly one scoped answer for the text after the image");
+      const scopedSince = scopedPrompts.slice(promptsBefore);
+      assert(!scopedSince.some((f) => f.includes("om_managed_image") || f.includes("飞书附件")), `a wordless refused image never reaches the model: ${JSON.stringify(scopedSince.map((f) => f.slice(0, 160)))}`);
+      assert(scopedSince.some(f => f.includes("hello from managed feishu")) && sentScoped.size === repliesBefore + 1, "exactly one scoped answer for the text after the image");
       const off = await settings(a, { mem_epoch: reread.mem_epoch,
         previous: { general_enabled: true, feishu_profiles: ["smoke-profile"], general_attachments_enabled: true },
         general_enabled: true, feishu_profiles: ["smoke-profile"], general_attachments_enabled: false });
       assert(off.status === 200 && off.body.general_attachments_enabled === false, "file access can be turned back off");
-      summary.generalAttachments = "managed-binding-ignores-attachments-while-general-files-on, text-after-it-answers-on-own-message";
+      summary.generalAttachments = "managed-binding-refuses-attachment-while-general-files-on, wordless-image-never-reaches-model, text-after-it-answers-on-own-message";
     } finally { await stop(); await rm(eventsFile, { force: true }); }
   }
   // Real gateway, one bot: four requests are held by the model, two later

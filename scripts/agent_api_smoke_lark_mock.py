@@ -107,6 +107,14 @@ if args[:2] == ["event", "consume"]:
                 if limit and sent >= limit:
                     sys.exit(0)
     sys.exit(0)
+if args[:2] == ["im", "+messages-mget"]:
+    # No attachment lookup in this mock: the Host's two-hop attachment path
+    # starts here and must take its local refusal branch, so the call fails
+    # the way a real `lark-cli` reports an unreachable message.
+    sys.stderr.write("[mget] mock has no message lookup\n")
+    sys.stderr.flush()
+    print(json.dumps({"ok": False, "error": {"code": 234006, "msg": "message not found"}}))
+    sys.exit(1)
 if args[:3] == ["im", "reactions", "create"]:
     assert args[args.index("--as") + 1] == "bot"
     rec = {"message_id": args[args.index("--message-id") + 1], "profile": profile,
@@ -117,10 +125,18 @@ if args[:3] == ["im", "reactions", "create"]:
     sys.exit(0)
 if args[:2] == ["im", "+messages-reply"]:
     message_id = args[args.index("--message-id") + 1]
-    flag = "--text" if message_id in {"om_status", "om_group_outputs", "om_managed_outputs"} else "--markdown"
-    assert [a for a in args if a in ("--text", "--markdown")] == [flag]
+    # The Host's own words go out as plain text under their own idempotency-key
+    # suffix — every `feishu_link.rs` `send(.., false, ..)` kind: status,
+    # outputs-disabled, busy, attachment notice, err — while model answers
+    # (`reply(.., "seq<N>", .., true)`) go out as markdown. The mock pins that
+    # contract by key suffix, the field the Host derives it from, never by
+    # message id.
+    key = args[args.index("--idempotency-key") + 1]
+    suffix = key.rsplit(":", 1)[-1]
+    flag = "--text" if suffix in {"status", "outputs-disabled", "busy", "attachment", "err"} else "--markdown"
+    assert [a for a in args if a in ("--text", "--markdown")] == [flag], (message_id, key, args)
     assert args[args.index(flag) + 1] == "-"
-    rec = {"message_id": message_id, "text": sys.stdin.read(), "key": args[args.index("--idempotency-key") + 1]}
+    rec = {"message_id": message_id, "text": sys.stdin.read(), "key": key, "flag": flag}
     if profile:
         rec["profile"] = profile
     rec["in_thread"] = "--reply-in-thread" in args
