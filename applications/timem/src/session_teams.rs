@@ -5,7 +5,10 @@
 //! renders the Host-owned roster into the text Core places in its
 //! `resident_team` delta, so every member's next model request sees the
 //! current team and the mailbox address of every peer. The roster lists
-//! members; it never lists the reading Session itself.
+//! members; it never lists the reading Session itself. The team lead is
+//! marked on its line (or announced when the reader is the lead): the lead
+//! is a collaboration label, not a permission. The caller lists the lead
+//! first among the peers, so the member cap never drops it.
 
 use crate::server::SessionRosterEntry;
 
@@ -14,11 +17,25 @@ use crate::server::SessionRosterEntry;
 pub const MAX_TEAM_ROSTER_MEMBERS: usize = 24;
 
 /// The resident block Core renders for one Session. `None` when the Session
-/// is in no team (Unsorted / no `group_id`).
-pub fn render_resident_team(team_name: &str, peers: &[SessionRosterEntry]) -> String {
-    let mut out = format!("You are currently in team \"{team_name}\". Other members:\n");
+/// is in no team (Unsorted / no `group_id`). `self_is_lead` is true when the
+/// reading Session is the team lead.
+pub fn render_resident_team(
+    team_name: &str,
+    peers: &[SessionRosterEntry],
+    self_is_lead: bool,
+) -> String {
+    let role = if self_is_lead {
+        " You are the team lead."
+    } else {
+        ""
+    };
+    let mut out = format!("You are currently in team \"{team_name}\".{role} Other members:\n");
     for peer in peers.iter().take(MAX_TEAM_ROSTER_MEMBERS) {
-        out.push_str(&format!("- {} ({})\n", peer.display_name, peer.mailbox));
+        let lead = if peer.is_lead { " — team lead" } else { "" };
+        out.push_str(&format!(
+            "- {} ({}){lead}\n",
+            peer.display_name, peer.mailbox
+        ));
     }
     if peers.len() > MAX_TEAM_ROSTER_MEMBERS {
         out.push_str(&format!(

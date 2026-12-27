@@ -8239,11 +8239,15 @@ fn session_group_validation_rejects_case_insensitive_duplicate_names() {
             id: "group-a".to_string(),
             name: "Work".to_string(),
             system_prompt: String::new(),
+            lead_session_id: None,
+            lead_unled_legacy: false,
         },
         SessionGroup {
             id: "group-b".to_string(),
             name: "work".to_string(),
             system_prompt: String::new(),
+            lead_session_id: None,
+            lead_unled_legacy: false,
         },
     ];
     assert_eq!(
@@ -8298,7 +8302,12 @@ fn session_groups_create_session_in_group_persist_and_reject_delete_while_nonemp
         Some(group_id.as_str())
     );
     let snapshot = snapshot_for(&state, TEST_PORT);
-    assert_eq!(snapshot.session_groups, groups);
+    // The creation event listed the empty team; after the join the same
+    // projection reports the one member without a lead. Everything else
+    // about the team is unchanged.
+    let mut joined = groups.clone();
+    joined[0].needs_lead = true;
+    assert_eq!(snapshot.session_groups, joined);
     assert_eq!(
         snapshot
             .sessions
@@ -8319,15 +8328,19 @@ fn session_groups_create_session_in_group_persist_and_reject_delete_while_nonemp
     )
     .unwrap_err();
     assert_eq!(error, "session_group_not_empty");
-    // The event carried identities only; the MEM state still holds the teams.
-    let summaries: Vec<crate::session_groups::SessionGroupSummary> = current_mem_state(&state)
+    // The MEM state still holds the teams (identities only; `needs_lead` is
+    // derived by the Host and is not part of the stored record).
+    let stored: Vec<crate::session_groups::SessionGroupSummary> = current_mem_state(&state)
         .unwrap()
         .session_groups
         .iter()
         .cloned()
         .map(Into::into)
         .collect();
-    assert_eq!(summaries, groups);
+    assert_eq!(stored.len(), groups.len());
+    assert_eq!(stored[0].id, groups[0].id);
+    assert_eq!(stored[0].name, groups[0].name);
+    assert!(!stored[0].has_system_prompt);
     assert!(state.sessions.lock().unwrap().contains_key(&session_id));
     assert_eq!(
         current_session_store(&state)
@@ -8426,6 +8439,8 @@ fn session_group_reorder_rejects_changed_membership() {
                 id: "unknown".to_string(),
                 name: "Unknown".to_string(),
                 system_prompt: String::new(),
+                lead_session_id: None,
+                lead_unled_legacy: false,
             }],
         },
     )
@@ -35011,6 +35026,8 @@ fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
                 id: unique_web_id("fill_team"),
                 name: format!("Fill {index}"),
                 system_prompt: "\"".repeat(agent_core::MAX_USER_SYSTEM_PROMPT_BYTES),
+                lead_session_id: None,
+                lead_unled_legacy: false,
             });
             match save_session_groups(&store_dir, &groups) {
                 Ok(()) => {}
@@ -35042,6 +35059,391 @@ fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
 
     shutdown_timer_workers(&state);
     for sid in [&alice, &bob, &outsider] {
+        let dir = PathBuf::from(&state.sessions.lock().unwrap()[sid].current_dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Team lead, end to end through the real command paths: a non-empty team
+/// without a lead is reported as `needs_lead`; the lead is set explicitly to
+/// a member (never auto-assigned, never cleared by a client); the lead
+/// leaving clears it at once and makes the choice immediate; a non-lead
+/// leaving keeps it; an empty team does not need a lead; the pre-existing
+/// unled team is distinguished from a team that just lost its lead; and the
+/// roster each member's Core receives marks the lead. Restoring teams are
+/// never reconciled or reported as needing a lead.
+#[test]
+fn team_lead_is_explicit_member_bound_cleared_on_departure_and_roster_marked() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_lead"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let alice_prompts = Arc::new(Mutex::new(Vec::new()));
+    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
+    let carol_prompts = Arc::new(Mutex::new(Vec::new()));
+    let alice = register_direct_resume_capture_worker(&state, Arc::clone(&alice_prompts));
+    let bob = register_direct_resume_capture_worker(&state, Arc::clone(&bob_prompts));
+    let carol = register_direct_resume_capture_worker(&state, Arc::clone(&carol_prompts));
+    let call = |id: &str, cmd| handle_command_with_id(&state, TEST_PORT, Some(id), cmd);
+    let create = |name: &str| {
+        let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupCreate { name: name.into() },
+        )
+        .unwrap() else {
+            panic!("expected groups");
+        };
+        groups[groups.len() - 1].id.clone()
+    };
+    let move_to = |sid: &str, group_id: Option<&str>| {
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupMove {
+                session_id: sid.into(),
+                group_id: group_id.map(str::to_string),
+            },
+        )
+        .unwrap()
+    };
+    let set_lead = |requester: &str, group_id: &str, sid: &str, previous: Option<&str>| {
+        ClientCommand::SessionGroupLeadSet {
+            requester: requester.into(),
+            group_id: group_id.into(),
+            session_id: sid.into(),
+            previous: previous.map(str::to_string),
+        }
+    };
+    let summary = |group_id: &str| {
+        session_group_summaries(&state)
+            .unwrap()
+            .into_iter()
+            .find(|group| group.id == group_id)
+            .expect("team in the projection")
+    };
+    let team = create("Timem dev");
+
+    // Private (never logged/replayed) and request/response.
+    let probe = set_lead(&alice, &team, &alice, None);
+    assert!(probe.result_is_sensitive() && probe.result_is_direct());
+    assert_eq!(
+        probe.mutation_lane().as_deref(),
+        Some("session-groups"),
+        "the lead write is serialised with moves, so membership cannot change under it"
+    );
+
+    // Empty team: no lead needed; nothing is written for a non-member.
+    assert!(!summary(&team).needs_lead, "an empty team needs no lead");
+    assert_eq!(
+        call("nobody", set_lead(&alice, &team, &alice, None)).unwrap_err(),
+        "session_group_lead_not_member",
+        "the requester must be a member"
+    );
+    assert_eq!(
+        call("ghost-team", set_lead(&alice, "missing-team", &alice, None)).unwrap_err(),
+        "session_group_lead_not_member",
+        "membership is checked first, so an unknown team id is not revealed"
+    );
+
+    // One member, no lead: needed, and never assigned automatically.
+    move_to(&alice, Some(&team));
+    let after_join = summary(&team);
+    assert!(after_join.needs_lead && after_join.lead_session_id.is_none());
+    assert!(
+        !after_join.lead_unled_legacy,
+        "a team created by this build is not a pre-existing unled team"
+    );
+    assert_eq!(
+        call("non-member-lead", set_lead(&alice, &team, &bob, None)).unwrap_err(),
+        "session_group_lead_not_member",
+        "the chosen lead must be a current member"
+    );
+    assert_eq!(
+        call(
+            "ghost-lead",
+            set_lead(&alice, &team, "missing-session", None)
+        )
+        .unwrap_err(),
+        "session_group_lead_not_member"
+    );
+    assert_eq!(
+        handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some("ghost-requester"),
+            set_lead("missing-session", &team, &alice, None),
+        )
+        .unwrap_err(),
+        "session_not_found"
+    );
+    // The move joined while the client still held an older list: `previous`
+    // must match what the client last read, or the write is a conflict.
+    assert_eq!(
+        call("stale", set_lead(&alice, &team, &alice, Some(&bob))).unwrap_err(),
+        "session_group_lead_conflict"
+    );
+    assert!(matches!(
+        call("set-alice", set_lead(&alice, &team, &alice, None)).unwrap(),
+        Some(WireEvent::SessionGroupLeadResult { group_id, request_id, lead_session_id })
+            if group_id == team && request_id == "set-alice" && lead_session_id == alice
+    ));
+    let led = summary(&team);
+    assert_eq!(led.lead_session_id.as_deref(), Some(alice.as_str()));
+    assert!(!led.needs_lead);
+    // Persisted by stable id, not by name.
+    {
+        let persisted =
+            load_session_groups(&state.mem.lock().unwrap().layout.memory_dir()).unwrap();
+        let stored = persisted.iter().find(|group| group.id == team).unwrap();
+        assert_eq!(stored.lead_session_id.as_deref(), Some(alice.as_str()));
+        assert!(!stored.lead_unled_legacy);
+    }
+    // Idempotent re-set with the matching previous value.
+    assert!(matches!(
+        call("set-alice-again", set_lead(&alice, &team, &alice, Some(&alice))).unwrap(),
+        Some(WireEvent::SessionGroupLeadResult { lead_session_id, .. }) if lead_session_id == alice
+    ));
+
+    // The roster each member's Core receives marks the lead; the lead itself
+    // is told it is the lead. The tail sentence is unchanged.
+    let roster = |sid: &str| resident_team_for(&state, sid).unwrap();
+    assert!(
+        roster(&alice).starts_with(
+            "You are currently in team \"Timem dev\". You are the team lead. Other members:\n- (no other members yet)\n",
+        ),
+        "{}",
+        roster(&alice)
+    );
+    move_to(&bob, Some(&team));
+    move_to(&carol, Some(&team));
+    // All three share the display name and have no minted mailbox, so the
+    // lead is the one line that is marked, and it sorts first.
+    let bob_roster = roster(&bob);
+    assert!(
+        bob_roster.contains(
+            "You are currently in team \"Timem dev\". Other members:\n- Direct resume test ((no mailbox yet)) — team lead\n"
+        ),
+        "{bob_roster}"
+    );
+    assert_eq!(
+        bob_roster
+            .lines()
+            .filter(|line| line.contains("— team lead"))
+            .count(),
+        1,
+        "exactly one lead is marked: {bob_roster}"
+    );
+    assert!(roster(&bob).ends_with(
+        "Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents."
+    ));
+    assert!(
+        roster(&alice).contains("You are the team lead.")
+            && !roster(&alice).contains("— team lead")
+    );
+
+    // A non-lead leaving keeps the lead.
+    move_to(&carol, None);
+    let after_carol = summary(&team);
+    assert_eq!(after_carol.lead_session_id.as_deref(), Some(alice.as_str()));
+    assert!(!after_carol.needs_lead);
+
+    // The lead leaving (to another team) clears it at once on the original
+    // team, makes the choice immediate (not deferred like a legacy team),
+    // and the target team neither inherits a role nor is affected.
+    let other = create("Reviewers");
+    move_to(&alice, Some(&other));
+    let after_lead_left = summary(&team);
+    assert!(after_lead_left.needs_lead && after_lead_left.lead_session_id.is_none());
+    assert!(
+        !after_lead_left.lead_unled_legacy,
+        "a lost lead is never deferred"
+    );
+    let target = summary(&other);
+    assert!(
+        target.lead_session_id.is_none() && target.needs_lead,
+        "a transfer carries no role; the target team now has one member and no lead, so it asks too: {target:?}"
+    );
+    assert!(
+        !target.lead_unled_legacy,
+        "a team built by this build is never legacy"
+    );
+    assert!(!roster(&bob).contains("— team lead"), "{}", roster(&bob));
+    {
+        let persisted =
+            load_session_groups(&state.mem.lock().unwrap().layout.memory_dir()).unwrap();
+        let stored = persisted.iter().find(|group| group.id == team).unwrap();
+        assert!(stored.lead_session_id.is_none() && !stored.lead_unled_legacy);
+    }
+    // A stale client still naming Alice (who left) as the previous lead is
+    // refused; the remaining member chooses Bob.
+    assert_eq!(
+        call(
+            "stale-after-leave",
+            set_lead(&bob, &team, &bob, Some(&alice))
+        )
+        .unwrap_err(),
+        "session_group_lead_conflict"
+    );
+    assert_eq!(
+        call("departed-lead", set_lead(&bob, &team, &alice, None)).unwrap_err(),
+        "session_group_lead_not_member",
+        "a departed member cannot be submitted as the lead"
+    );
+    assert!(matches!(
+        call("set-bob", set_lead(&bob, &team, &bob, None)).unwrap(),
+        Some(WireEvent::SessionGroupLeadResult { lead_session_id, .. }) if lead_session_id == bob
+    ));
+    assert!(
+        resident_team_for(&state, &bob).is_some(),
+        "the remaining member still has a roster"
+    );
+    assert!(
+        !roster(&bob).contains(&format!("({alice})")) && !roster(&bob).contains("— team lead"),
+        "the departed lead is gone from every roster: {}",
+        roster(&bob)
+    );
+    move_to(&alice, Some(&other));
+    assert!(roster(&alice).starts_with(
+        "You are currently in team \"Reviewers\". Other members:\n- (no other members yet)\n"
+    ));
+    assert!(!roster(&alice).contains("You are the team lead."));
+
+    // The lead deleted: the team is reconciled through the delete path.
+    // (Model workers are shut down below; the delete itself is the real path.)
+    // The last member leaving empties the team: no lead needed, nothing asked.
+    move_to(&bob, None);
+    let emptied = summary(&team);
+    assert!(!emptied.needs_lead && emptied.lead_session_id.is_none());
+
+    // A pre-existing unled team (store written before leads existed, its
+    // members restored with it) is reported as legacy: the choice is asked
+    // when the user enters that team, not at once. Its restored member is
+    // restored *with* the flag, so no join ever ran for it.
+    let mark_legacy = |group_id: &str| {
+        let mem_dir = state.mem.lock().unwrap().layout.memory_dir();
+        let mut groups = load_session_groups(&mem_dir).unwrap();
+        let stored = groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+            .unwrap();
+        stored.lead_unled_legacy = true;
+        save_session_groups(&mem_dir, &groups).unwrap();
+        state.mem.lock().unwrap().session_groups = load_session_groups(&mem_dir).unwrap();
+    };
+    mark_legacy(&team);
+    let legacy_empty = summary(&team);
+    assert!(
+        legacy_empty.lead_unled_legacy && !legacy_empty.needs_lead,
+        "empty: nothing asked"
+    );
+    // The restored member arrives as the store loads it: the flag stays.
+    state
+        .session_restore_in_progress
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    move_to(&carol, Some(&team));
+    state
+        .session_restore_in_progress
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let legacy_restored = summary(&team);
+    assert!(
+        legacy_restored.needs_lead && legacy_restored.lead_unled_legacy,
+        "a pre-existing team with its restored member is asked on entry, not at once: {legacy_restored:?}"
+    );
+    // The restore's own reconcile leaves the flag alone (no `joined`).
+    assert!(!reconcile_group_leads(&state, None).unwrap());
+    assert!(summary(&team).lead_unled_legacy);
+
+    // A real join into a pre-existing unled team is a membership change that
+    // left a non-empty team without a lead: immediate, and on the team that
+    // was joined even when another team is in focus (Bob sits in `other`).
+    mark_legacy(&other);
+    assert!(summary(&other).lead_unled_legacy, "empty legacy team");
+    move_to(&carol, Some(&other));
+    let joined_legacy = summary(&other);
+    assert!(
+        joined_legacy.needs_lead && !joined_legacy.lead_unled_legacy,
+        "a real join into a legacy team asks at once: {joined_legacy:?}"
+    );
+    {
+        let persisted =
+            load_session_groups(&state.mem.lock().unwrap().layout.memory_dir()).unwrap();
+        let stored = persisted.iter().find(|group| group.id == other).unwrap();
+        assert!(
+            !stored.lead_unled_legacy,
+            "the join cleared the deferral on disk"
+        );
+    }
+    // Still nothing assigned automatically; Carol is simply asked.
+    assert!(matches!(
+        call("set-carol", set_lead(&carol, &other, &carol, None)).unwrap(),
+        Some(WireEvent::SessionGroupLeadResult { lead_session_id, .. }) if lead_session_id == carol
+    ));
+    let legacy_resolved = summary(&other);
+    assert!(!legacy_resolved.lead_unled_legacy && !legacy_resolved.needs_lead);
+
+    // While the store restores, nothing is derived and nothing is cleared:
+    // a lead whose Session is not yet loaded must not look departed, and the
+    // projection never filters it. Carol is the lead of `other`.
+    state
+        .session_restore_in_progress
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    move_to(&carol, None);
+    let restoring = summary(&other);
+    assert!(
+        !restoring.needs_lead && restoring.lead_session_id.as_deref() == Some(carol.as_str()),
+        "a Session not yet restored must not look like a departed lead: {restoring:?}"
+    );
+    assert!(
+        !snapshot_for(&state, TEST_PORT)
+            .session_groups
+            .iter()
+            .any(|group| group.needs_lead),
+        "the snapshot uses the same projection"
+    );
+    assert!(!reconcile_group_leads(&state, None).unwrap());
+    assert_eq!(
+        call("during-restore", set_lead(&bob, &other, &bob, None)).unwrap_err(),
+        "session_group_lead_restoring"
+    );
+    // The restore's own reconcile (with the full membership) clears the lead
+    // that left meanwhile, before the Hello snapshot is built. `other` still
+    // holds Alice, so the team now needs a lead at once.
+    state
+        .session_restore_in_progress
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(reconcile_group_leads(&state, None).unwrap());
+    let after_restore = summary(&other);
+    assert!(after_restore.needs_lead, "Alice remains: {after_restore:?}");
+    assert!(after_restore.lead_session_id.is_none() && !after_restore.lead_unled_legacy);
+    {
+        let persisted =
+            load_session_groups(&state.mem.lock().unwrap().layout.memory_dir()).unwrap();
+        let stored = persisted.iter().find(|group| group.id == other).unwrap();
+        assert!(
+            stored.lead_session_id.is_none(),
+            "the departed lead is cleared on disk too"
+        );
+    }
+    // A lead that is not a member is never projected as one, even when the
+    // reconcile could not persist its clear (simulated: write the store
+    // directly, bypassing the reconcile).
+    {
+        let mem_dir = state.mem.lock().unwrap().layout.memory_dir();
+        let mut groups = load_session_groups(&mem_dir).unwrap();
+        let stored = groups.iter_mut().find(|group| group.id == other).unwrap();
+        stored.lead_session_id = Some("missing-session".into());
+        save_session_groups(&mem_dir, &groups).unwrap();
+        state.mem.lock().unwrap().session_groups = groups;
+    }
+    let filtered = summary(&other);
+    assert!(
+        filtered.lead_session_id.is_none() && filtered.needs_lead,
+        "{filtered:?}"
+    );
+
+    shutdown_timer_workers(&state);
+    for sid in [&alice, &bob, &carol] {
         let dir = PathBuf::from(&state.sessions.lock().unwrap()[sid].current_dir);
         std::fs::remove_dir_all(dir).unwrap();
     }

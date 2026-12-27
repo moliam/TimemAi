@@ -1670,6 +1670,13 @@ enum WireEvent {
         request_id: String,
         text: String,
     },
+    /// Result of a `session_group_lead_set` command. The authoritative team
+    /// list arrives separately as `session_groups_updated`.
+    SessionGroupLeadResult {
+        group_id: String,
+        request_id: String,
+        lead_session_id: String,
+    },
     SessionWorkInstructionUpdated {
         session_id: String,
         work_instruction: WebWorkInstructionView,
@@ -2158,6 +2165,17 @@ enum ClientCommand {
     SessionGroupMove {
         session_id: String,
         group_id: Option<String>,
+    },
+    /// Sets the lead of `group_id` to `session_id`, on behalf of the member
+    /// `requester`. `previous` is the lead the client last read (optimistic
+    /// concurrency). A non-empty team's lead cannot be cleared from a client;
+    /// only the Host clears it when the lead leaves. The requester and the
+    /// new lead must both be current members.
+    SessionGroupLeadSet {
+        requester: String,
+        group_id: String,
+        session_id: String,
+        previous: Option<String>,
     },
     SessionReorder {
         #[serde(default)]
@@ -2649,6 +2667,7 @@ impl ClientCommand {
             | Self::SessionGroupMove { .. }
             | Self::SessionGroupSystemPromptGet { .. }
             | Self::SessionGroupSystemPromptUpdate { .. }
+            | Self::SessionGroupLeadSet { .. }
             | Self::SessionReorder { .. } => Some("session-groups".to_string()),
             Self::SessionCreate {
                 group_id: Some(_), ..
@@ -2758,6 +2777,7 @@ impl ClientCommand {
                 | Self::SessionSystemPromptUpdate { .. }
                 | Self::SessionGroupSystemPromptGet { .. }
                 | Self::SessionGroupSystemPromptUpdate { .. }
+                | Self::SessionGroupLeadSet { .. }
                 | Self::SessionApiKeyReveal { .. }
                 | Self::McpServerSecretsReveal { .. }
                 | Self::ModelEndpointSecretReveal { .. }
@@ -2773,6 +2793,7 @@ impl ClientCommand {
                 | Self::SessionSystemPromptUpdate { .. }
                 | Self::SessionGroupSystemPromptGet { .. }
                 | Self::SessionGroupSystemPromptUpdate { .. }
+                | Self::SessionGroupLeadSet { .. }
                 | Self::TurnHistoryPage { .. }
                 | Self::HistoryPage { .. }
                 | Self::SessionTurnLocate { .. }
@@ -5188,6 +5209,9 @@ fn handle_command_with_external_access(
             model_endpoint_id,
             env,
         } => {
+            // The team joined, if any: a pre-existing unled team that receives
+            // a new member must choose immediately (not deferred).
+            let joined = group_id.clone();
             let session_id = create_session_in_group(
                 state,
                 display_name,
@@ -5206,8 +5230,9 @@ fn handle_command_with_external_access(
             if let Some(event) = work_instruction_notice_event(state, &session_id) {
                 publish_semantic(state, event);
             }
-            // A new member changes every teammate's roster; the new
-            // Session's own roster is pushed when its worker binds.
+            // A new member changes every teammate's roster and may leave
+            // the team without a lead; the new Session's own roster is pushed
+            // when its worker binds.
             let teammates = {
                 let sessions = state
                     .sessions
@@ -5229,7 +5254,7 @@ fn handle_command_with_external_access(
                     })
                     .unwrap_or_default()
             };
-            let _ = sync_team_rosters(state, &teammates);
+            let _ = membership_changed(state, &teammates, joined.as_deref());
             let event = WireEvent::SessionCreated {
                 session: Box::new(session),
             };
@@ -5353,7 +5378,7 @@ fn handle_command_with_external_access(
         }
         ClientCommand::SessionGroupCreate { name } => {
             let name = normalize_session_group_name(&name)?;
-            let groups = mutate_session_groups(state, |groups| {
+            mutate_session_groups(state, |groups| {
                 if groups.len() >= MAX_SESSION_GROUPS {
                     return Err("session_group_limit_reached".to_string());
                 }
@@ -5362,18 +5387,20 @@ fn handle_command_with_external_access(
                     id: unique_web_id("session_group"),
                     name,
                     system_prompt: String::new(),
+                    lead_session_id: None,
+                    lead_unled_legacy: false,
                 });
                 Ok(())
             })?;
             let event = WireEvent::SessionGroupsUpdated {
-                groups: groups.iter().map(SessionGroupSummary::from).collect(),
+                groups: session_group_summaries(state)?,
             };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
         ClientCommand::SessionGroupUpdate { group_id, name } => {
             let name = normalize_session_group_name(&name)?;
-            let groups = mutate_session_groups(state, |groups| {
+            mutate_session_groups(state, |groups| {
                 ensure_unique_session_group_name(groups, &name, Some(&group_id))?;
                 let group = groups
                     .iter_mut()
@@ -5386,7 +5413,7 @@ fn handle_command_with_external_access(
             let members = group_members(state, &group_id);
             let _ = sync_team_rosters(state, &members);
             let event = WireEvent::SessionGroupsUpdated {
-                groups: groups.iter().map(SessionGroupSummary::from).collect(),
+                groups: session_group_summaries(state)?,
             };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
@@ -5411,7 +5438,7 @@ fn handle_command_with_external_access(
                     return Err("session_group_not_empty".to_string());
                 }
             }
-            let groups = mutate_session_groups(state, |groups| {
+            mutate_session_groups(state, |groups| {
                 let before = groups.len();
                 groups.retain(|group| group.id != group_id);
                 if before == groups.len() {
@@ -5420,7 +5447,7 @@ fn handle_command_with_external_access(
                 Ok(())
             })?;
             let event = WireEvent::SessionGroupsUpdated {
-                groups: groups.iter().map(SessionGroupSummary::from).collect(),
+                groups: session_group_summaries(state)?,
             };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
@@ -5448,12 +5475,12 @@ fn handle_command_with_external_access(
             {
                 return Err("session_group_reorder_content_changed".to_string());
             }
-            let groups = mutate_session_groups(state, |current| {
+            let _groups = mutate_session_groups(state, |current| {
                 *current = groups;
                 Ok(())
             })?;
             let event = WireEvent::SessionGroupsUpdated {
-                groups: groups.iter().map(SessionGroupSummary::from).collect(),
+                groups: session_group_summaries(state)?,
             };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
@@ -5508,7 +5535,7 @@ fn handle_command_with_external_access(
             // Outside the session lock: the helper takes it itself.
             let targets = team_sync_targets(state, &session_id, before.as_deref());
             persist_web_session(state, &session_id)?;
-            sync_team_rosters(state, &targets)?;
+            membership_changed(state, &targets, group_id.as_deref())?;
             let event = WireEvent::SessionGroupChanged {
                 session_id,
                 group_id,
@@ -5801,7 +5828,7 @@ fn handle_command_with_external_access(
                     cache.remove(&path);
                 }
             }
-            let _ = sync_team_rosters(state, &former_teammates);
+            let _ = membership_changed(state, &former_teammates, None);
             let event = WireEvent::SessionDeleted { session_id };
             publish_semantic(state, event.clone());
             return Ok(Some(event));
@@ -6885,6 +6912,26 @@ fn handle_command_with_external_access(
                 group_id,
                 request_id: request_id.into(),
                 text,
+            }));
+        }
+        ClientCommand::SessionGroupLeadSet {
+            requester,
+            group_id,
+            session_id,
+            previous,
+        } => {
+            let request_id = command_id.ok_or("session_group_lead_request_id_required")?;
+            set_session_group_lead(
+                state,
+                &requester,
+                &group_id,
+                &session_id,
+                previous.as_deref(),
+            )?;
+            return Ok(Some(WireEvent::SessionGroupLeadResult {
+                group_id,
+                request_id: request_id.into(),
+                lead_session_id: session_id,
             }));
         }
         ClientCommand::SessionGroupSystemPromptUpdate {
@@ -9019,6 +9066,13 @@ fn finish_session_restore(state: &AppState) {
     state
         .session_restore_in_progress
         .store(false, std::sync::atomic::Ordering::SeqCst);
+    // With the full membership loaded, a lead that is no longer a member (a
+    // Session deleted while the Host was down) is cleared before the Hello
+    // snapshot and the first rosters carry it. Publish is skipped: the Hello
+    // baseline that follows carries the reconciled list.
+    if let Err(error) = reconcile_group_leads(state, None) {
+        eprintln!("[timem_web_warning] session_groups_lead_reconcile_failed: {error}");
+    }
     let port = state.listen_port.load(std::sync::atomic::Ordering::SeqCst);
     state
         .semantic_delivery
@@ -13782,21 +13836,23 @@ fn sync_worker_mailbox_name(
 pub(crate) struct SessionRosterEntry {
     pub display_name: String,
     pub mailbox: String,
+    /// This peer is the team lead.
+    pub is_lead: bool,
 }
 
 /// The Host-owned team roster for `session_id`: the team name and every
 /// other member with its mailbox address. Members that never minted a
 /// mailbox are listed with a placeholder so the model does not guess ids.
 fn resident_team_for(state: &AppState, session_id: &str) -> Option<String> {
-    let (group_name, peers) = {
+    let (group_name, peers, self_is_lead) = {
         let sessions = state.sessions.lock().ok()?;
         let session = sessions.get(session_id)?;
         let group_id = session.group_id.clone()?;
-        let group_name = with_session_groups(state, |groups| {
+        let (group_name, lead_session_id) = with_session_groups(state, |groups| {
             groups
                 .iter()
                 .find(|group| group.id == group_id)
-                .map(|group| group.name.clone())
+                .map(|group| (group.name.clone(), group.lead_session_id.clone()))
         })??;
         let mut peers: Vec<SessionRosterEntry> = sessions
             .values()
@@ -13807,12 +13863,20 @@ fn resident_team_for(state: &AppState, session_id: &str) -> Option<String> {
                 display_name: peer.display_name.clone(),
                 mailbox: read_local_mailbox_name(state, &peer.session_id)
                     .unwrap_or_else(|| "(no mailbox yet)".to_string()),
+                is_lead: lead_session_id.as_deref() == Some(peer.session_id.as_str()),
             })
             .collect();
-        peers.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-        (group_name, peers)
+        // The lead sorts first so the roster cap below can never cut it out
+        // of a large team; the rest keep their display-name order.
+        peers.sort_by(|a, b| {
+            b.is_lead
+                .cmp(&a.is_lead)
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+        let self_is_lead = lead_session_id.as_deref() == Some(session_id);
+        (group_name, peers, self_is_lead)
     };
-    Some(render_resident_team(&group_name, &peers))
+    Some(render_resident_team(&group_name, &peers, self_is_lead))
 }
 
 /// Pushes the current roster of each listed Session's team into its primary
@@ -13852,6 +13916,29 @@ fn sync_team_rosters(state: &AppState, session_ids: &[String]) -> Result<(), Str
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// A membership change (create into a team, move, delete, restore): the
+/// lead of every affected team is reconciled first, so no lead that is no
+/// longer a member survives into the rosters re-rendered below; then the
+/// team list is published (the derived `needs_lead` changes with membership
+/// even when no persisted field does), then the rosters. Failures of the
+/// lead step are reported, never fatal; the next membership change repairs.
+fn membership_changed(
+    state: &AppState,
+    session_ids: &[String],
+    joined: Option<&str>,
+) -> Result<(), String> {
+    match reconcile_group_leads(state, joined) {
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("[timem_web_warning] session_groups_lead_reconcile_failed: {error}");
+        }
+    }
+    if let Err(error) = publish_groups_updated(state) {
+        eprintln!("[timem_web_warning] session_groups_lead_publish_failed: {error}");
+    }
+    sync_team_rosters(state, session_ids)
 }
 
 /// Members of one team by id, for roster re-rendering after a Host-side
@@ -15509,7 +15596,29 @@ fn team_prompt_for(state: &AppState, session_id: &str) -> Option<String> {
 }
 
 /// Team identities for a broadcast or snapshot; never the prompt text.
+/// `needs_lead` is derived here from current membership: a non-empty team
+/// without a lead. While the store is still restoring, membership is not
+/// final, so no team is reported as needing a lead yet.
 fn session_group_summaries(state: &AppState) -> Result<Vec<SessionGroupSummary>, String> {
+    let members: BTreeMap<String, Vec<String>> = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned".to_string())?;
+        let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for session in sessions.values() {
+            if let Some(group_id) = session.group_id.as_deref() {
+                members
+                    .entry(group_id.to_string())
+                    .or_default()
+                    .push(session.session_id.clone());
+            }
+        }
+        members
+    };
+    let restoring = state
+        .session_restore_in_progress
+        .load(std::sync::atomic::Ordering::SeqCst);
     let mem = state
         .mem
         .lock()
@@ -15517,8 +15626,175 @@ fn session_group_summaries(state: &AppState) -> Result<Vec<SessionGroupSummary>,
     Ok(mem
         .session_groups
         .iter()
-        .map(SessionGroupSummary::from)
+        .map(|group| {
+            let mut summary = SessionGroupSummary::from(group);
+            let team_members = members.get(&group.id).map(Vec::as_slice).unwrap_or(&[]);
+            // A lead who is not a member is never shown as one, even when the
+            // reconcile could not persist its clear: the next membership
+            // change retries the write. Outside the restore period only, since
+            // a Session not yet loaded is not a departed lead.
+            if !restoring
+                && summary
+                    .lead_session_id
+                    .as_deref()
+                    .is_some_and(|lead| !team_members.contains(&lead.to_string()))
+            {
+                summary.lead_session_id = None;
+            }
+            summary.needs_lead =
+                !restoring && summary.lead_session_id.is_none() && !team_members.is_empty();
+            summary
+        })
         .collect())
+}
+
+/// Clears the lead of every team whose lead is no longer a member (the lead
+/// was moved out, deleted, or moved to another team) and marks the team as
+/// having lost its lead through a membership change, so the choice becomes
+/// immediate rather than deferred like a pre-existing team's. A pre-existing
+/// unled team that just received a member (`joined`) also loses its deferral:
+/// the join is a membership change that left a non-empty team without a lead,
+/// and the choice is immediate even when that team is not the one in focus.
+/// Idempotent; persists and broadcasts only when something changed. The
+/// Session guard is held through the check and the write, with the MEM lock
+/// taken inside it (the Session → MEM order every roster path uses), so a
+/// lead set on another lane between the membership read and the write can
+/// never be cleared by a stale read.
+fn reconcile_group_leads(state: &AppState, joined: Option<&str>) -> Result<bool, String> {
+    // While the store restores, Sessions not yet loaded look absent; their
+    // teams must not lose their lead, and restored members joining their
+    // pre-existing team is not a membership change. The restore's own
+    // reconcile (after the flag clears) runs this again with the full
+    // membership and no `joined`.
+    if state
+        .session_restore_in_progress
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Ok(false);
+    }
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned".to_string())?;
+    let team_of =
+        |session_id: &str| -> Option<String> { sessions.get(session_id)?.group_id.clone() };
+    let mut mem = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned".to_string())?;
+    let mut groups = mem.session_groups.clone();
+    let mut changed = false;
+    for group in groups.iter_mut() {
+        if let Some(lead) = group.lead_session_id.clone() {
+            if team_of(&lead).as_deref() != Some(group.id.as_str()) {
+                // The lead left (moved out, deleted, or moved on): clear at
+                // once, and this is a membership-caused gap, not a team that
+                // predates leads.
+                group.lead_session_id = None;
+                group.lead_unled_legacy = false;
+                changed = true;
+            }
+        } else if group.lead_unled_legacy {
+            if joined == Some(group.id.as_str()) {
+                // A member just joined a pre-existing unled team: the team is
+                // non-empty and without a lead because of this join, so the
+                // choice is immediate (and applies to this team even when
+                // another team is in focus).
+                group.lead_unled_legacy = false;
+                changed = true;
+            } else if !sessions
+                .values()
+                .any(|session| session.group_id.as_deref() == Some(group.id.as_str()))
+            {
+                // The last member of a pre-existing unled team left: the team
+                // is now empty, and whoever joins next joins a fresh, empty
+                // team whose choice is immediate rather than deferred.
+                group.lead_unled_legacy = false;
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    save_session_groups(&mem.layout.memory_dir(), &groups)?;
+    mem.session_groups = groups;
+    // Released by the caller after this returns; the broadcast must not run
+    // under the MEM lock (a snapshot path may take it too).
+    Ok(true)
+}
+
+/// Publishes the team list after a lead or membership change. Callers hold
+/// no lock (the projection takes both locks itself).
+fn publish_groups_updated(state: &AppState) -> Result<(), String> {
+    let event = WireEvent::SessionGroupsUpdated {
+        groups: session_group_summaries(state)?,
+    };
+    publish_semantic(state, event);
+    Ok(())
+}
+
+/// The validated lead write. The Session guard is held through the whole
+/// check-and-write, and the MEM lock is taken inside it (the Session → MEM
+/// order every roster path uses), so no move or delete can land between the
+/// membership check and the write. Under the two guards the requester, the
+/// chosen lead and `previous` are verified and the write is persisted; a
+/// candidate who is not a member (never joined, already left, or deleted)
+/// is refused and the current lead stays untouched. The team list is
+/// published once, after both guards are released.
+fn set_session_group_lead(
+    state: &AppState,
+    requester: &str,
+    group_id: &str,
+    session_id: &str,
+    previous: Option<&str>,
+) -> Result<(), String> {
+    if state
+        .session_restore_in_progress
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err("session_group_lead_restoring".into());
+    }
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned".to_string())?;
+    let is_member = |id: &str| {
+        sessions
+            .get(id)
+            .is_some_and(|session| session.group_id.as_deref() == Some(group_id))
+    };
+    if !sessions.contains_key(requester) {
+        return Err("session_not_found".into());
+    }
+    if !is_member(requester) || !is_member(session_id) {
+        return Err("session_group_lead_not_member".into());
+    }
+    let mut mem = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned".to_string())?;
+    let mut groups = mem.session_groups.clone();
+    let group = groups
+        .iter_mut()
+        .find(|group| group.id == group_id)
+        .ok_or_else(|| "session_group_not_found".to_string())?;
+    if group.lead_session_id.as_deref() != previous {
+        return Err("session_group_lead_conflict".to_string());
+    }
+    if group.lead_session_id.as_deref() == Some(session_id) && !group.lead_unled_legacy {
+        return Ok(());
+    }
+    group.lead_session_id = Some(session_id.to_string());
+    group.lead_unled_legacy = false;
+    save_session_groups(&mem.layout.memory_dir(), &groups)?;
+    mem.session_groups = groups;
+    drop(mem);
+    drop(sessions);
+    // Outside both locks: the projection and the rosters re-read the state.
+    publish_groups_updated(state)?;
+    let members = group_members(state, group_id);
+    sync_team_rosters(state, &members)
 }
 
 fn persist_web_session(state: &AppState, session_id: &str) -> Result<(), String> {
@@ -24339,19 +24615,15 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             include_reasoning_in_context: default_include_reasoning_in_context(),
             restore_prompt_context_on_startup: default_restore_prompt_context_on_startup(),
         });
-    let (role_library, session_groups) = state
+    let role_library = state
         .mem
         .lock()
-        .map(|mem| {
-            (
-                mem.role_library.clone(),
-                mem.session_groups
-                    .iter()
-                    .map(SessionGroupSummary::from)
-                    .collect(),
-            )
-        })
+        .map(|mem| mem.role_library.clone())
         .unwrap_or_default();
+    // The same projection as every `session_groups_updated` broadcast, so a
+    // reconnecting client never derives a different lead state from the
+    // snapshot than the live events carry.
+    let session_groups = session_group_summaries(state).unwrap_or_default();
     WebSnapshot {
         choices: choice::snapshot(state),
         server: ServerInfo {

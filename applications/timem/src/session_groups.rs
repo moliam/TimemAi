@@ -27,6 +27,16 @@ pub struct SessionGroup {
     /// field existed; validated on load so a corrupt value cannot reach a
     /// prompt. Blank means "no team prompt".
     pub system_prompt: String,
+    /// The team lead by stable Session id. `None` while the team has no lead
+    /// (empty team, or a non-empty team whose lead left and whose members
+    /// have not yet chosen a new one). The Host alone clears it (a lead that
+    /// leaves); a client may only set it to a current member.
+    pub lead_session_id: Option<String>,
+    /// True only for a team that already existed without a lead when this
+    /// binary first read the store. Such a team is asked to choose on entry
+    /// (not on every screen); any membership change that leaves a non-empty
+    /// team without a lead clears this flag so the choice becomes immediate.
+    pub lead_unled_legacy: bool,
 }
 
 /// Wire shape of a team: identity only, plus whether a team prompt exists so
@@ -37,6 +47,18 @@ pub struct SessionGroupSummary {
     pub name: String,
     #[serde(default)]
     pub has_system_prompt: bool,
+    /// The lead by stable Session id; absent when the team has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_session_id: Option<String>,
+    /// Derived by the Host from membership, never stored: a non-empty team
+    /// without a lead. The client asks for a choice; the Host still verifies
+    /// membership and the previous value when the choice arrives.
+    #[serde(default)]
+    pub needs_lead: bool,
+    /// A pre-existing team that had no lead before leads existed: ask on
+    /// entry rather than immediately.
+    #[serde(default)]
+    pub lead_unled_legacy: bool,
 }
 
 impl From<SessionGroup> for SessionGroupSummary {
@@ -51,6 +73,10 @@ impl From<&SessionGroup> for SessionGroupSummary {
             id: group.id.clone(),
             name: group.name.clone(),
             has_system_prompt: !group.system_prompt.is_empty(),
+            lead_session_id: group.lead_session_id.clone(),
+            // Membership is not known here; the Host fills this in.
+            needs_lead: false,
+            lead_unled_legacy: group.lead_unled_legacy,
         }
     }
 }
@@ -66,6 +92,21 @@ struct StoredSessionGroup {
     /// an older binary still understands the file.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     system_prompt: String,
+    /// Absent in stores written before leads existed; omitted while none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lead_session_id: Option<String>,
+    /// Always written. A record from before leads existed has no such field
+    /// and deserialises to `true`: that team predates leads and, if it also
+    /// has no lead, is a pre-existing team without a lead. A team that lost
+    /// its lead through a membership change is saved with `false`, so a
+    /// restart does not mistake it for a pre-existing one and keeps asking
+    /// for the choice immediately.
+    #[serde(default = "legacy_unled_default")]
+    lead_unled_legacy: bool,
+}
+
+fn legacy_unled_default() -> bool {
+    true
 }
 
 impl From<SessionGroup> for StoredSessionGroup {
@@ -74,6 +115,8 @@ impl From<SessionGroup> for StoredSessionGroup {
             id: group.id,
             name: group.name,
             system_prompt: group.system_prompt,
+            lead_session_id: group.lead_session_id,
+            lead_unled_legacy: group.lead_unled_legacy,
         }
     }
 }
@@ -84,6 +127,8 @@ impl From<StoredSessionGroup> for SessionGroup {
             id: stored.id,
             name: stored.name,
             system_prompt: stored.system_prompt,
+            lead_session_id: stored.lead_session_id,
+            lead_unled_legacy: stored.lead_unled_legacy,
         }
     }
 }
@@ -109,6 +154,8 @@ impl<'de> Deserialize<'de> for SessionGroup {
             id: wire.id,
             name: wire.name,
             system_prompt: String::new(),
+            lead_session_id: None,
+            lead_unled_legacy: false,
         })
     }
 }
@@ -159,6 +206,11 @@ pub fn validate_session_groups(groups: &[SessionGroup]) -> Result<(), String> {
         }
         agent_core::validate_user_system_prompt(&group.system_prompt)
             .map_err(|_| "session_group_system_prompt_invalid".to_string())?;
+        if let Some(lead) = group.lead_session_id.as_deref() {
+            if lead.is_empty() || lead.len() > MAX_SESSION_GROUP_ID_BYTES {
+                return Err("session_group_lead_invalid".into());
+            }
+        }
     }
     Ok(())
 }
@@ -189,7 +241,14 @@ pub fn load_session_groups(memory_dir: &Path) -> Result<Vec<SessionGroup>, Strin
     let groups = serde_json::from_slice::<Vec<StoredSessionGroup>>(&bytes)
         .map_err(|_| "session_group_store_parse_failed".to_string())?
         .into_iter()
-        .map(SessionGroup::from)
+        .map(|stored| {
+            // Only a record that neither names a lead nor was saved by a
+            // build that knows leads is "pre-existing without a lead"; a
+            // team whose lead left is saved as `false` and must stay so.
+            let mut group = SessionGroup::from(stored);
+            group.lead_unled_legacy = group.lead_session_id.is_none() && group.lead_unled_legacy;
+            group
+        })
         .collect::<Vec<_>>();
     validate_session_groups(&groups)?;
     Ok(groups)
