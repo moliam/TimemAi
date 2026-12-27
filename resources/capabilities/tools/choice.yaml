@@ -2,7 +2,7 @@ kind: tool
 id: choice
 binding_type: builtin
 binding_name: choice
-summary: Ask the user to pick one of the options you list; the pick arrives later as a new user message.
+summary: Ask a user in to pick one of the options you list in local UI; the pick arrives later as a new user message. Not suitable for agent cooperating scenario.
 description: |
   Use this when the work requires decision from the user and the
   options are clear enough to list.

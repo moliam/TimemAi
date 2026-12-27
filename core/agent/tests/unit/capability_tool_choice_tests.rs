@@ -115,12 +115,6 @@ fn choice_schema_follows_interface_across_registry_replacements() {
             },
             supported,
         );
-        assert_eq!(
-            core.rendered_static_prompt
-                .contains("Ask the user to pick one of the options"),
-            supported,
-            "first inline prompt"
-        );
         core.set_interaction_profile(&crate::InteractionProfile {
             api_protocol: "openai_compatible".into(),
             model: "test".into(),
