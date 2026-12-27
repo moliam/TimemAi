@@ -1591,22 +1591,13 @@ describe("web topic view model", () => {
     });
   });
 
-  it("uses explicit runtime-exit wording for disconnected interaction locks", () => {
-    expect(sessionInteractionLockReason(false, false, true)).toBe(
-      "Connection lost. Reconnecting…",
-    );
-    expect(sessionInteractionLockReason(false, false, true, 3)).toBe(
-      "Runtime unavailable. Restart timem.",
-    );
-    expect(sessionInteractionLockReason(false, false, false)).toBe(
-      "Waiting for runtime snapshot…",
-    );
-    expect(sessionInteractionLockReason(true, false, true)).toBe(
-      "Mem switch is in progress",
-    );
-    expect(sessionInteractionLockReason(true, true, true)).toBe(
-      "Mem switch is in progress",
-    );
+  it("names each interaction lock with a stable key the interface translates", () => {
+    // Keys, not copy: the lock never ships an English sentence into the UI.
+    expect(sessionInteractionLockReason(false, false, true)).toBe("reconnecting");
+    expect(sessionInteractionLockReason(false, false, true, 3)).toBe("unavailable");
+    expect(sessionInteractionLockReason(false, false, false)).toBe("loading");
+    expect(sessionInteractionLockReason(true, false, true)).toBe("mem_switch");
+    expect(sessionInteractionLockReason(true, true, true)).toBe("mem_switch");
   });
 
   it("reports connection state without hiding a runtime exit behind reconnect text", () => {

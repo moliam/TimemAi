@@ -268,13 +268,17 @@ async function main() {
     await waitFor(() => browser.evaluate(`${textarea}.value === 'MEMBER_AGENT_PROMPT'`), "agent prompt loaded for the member");
     const sentAgentGet = await waitFor(() => host.commands.find((c) => c.type === "session_system_prompt_get" && c.session_id === "s-member"), "agent get sent");
     assert(sentAgentGet, "agent get sent");
+    assert(await browser.evaluate(`${scope} === null`), "no personal scope sentence is rendered");
 
     // Switch to the team tab: it loads through the group command, shows the
-    // team prompt and a team-specific scope line, and never the Agent text.
+    // team prompt, and never the Agent text or a scope sentence.
     await browser.evaluate(`${tabs}[1].click()`);
     await waitFor(() => browser.evaluate(`${tabs}[1].getAttribute('aria-selected') === 'true' && ${tabs}[0].getAttribute('aria-selected') === 'false'`), "team tab selected");
     await waitFor(() => browser.evaluate(`${textarea}.value === 'TEAM_RULE_TEXT'`), "team prompt loaded");
-    assert(await browser.evaluate(`${scope}.textContent.includes('所有 Agent')`), "team scope explains it applies to every Agent");
+    // No scope sentence on either tab: the tab itself (label and users icon)
+    // names the scope, and the editor references no removed text.
+    assert(await browser.evaluate(`${scope} === null`), "no team scope sentence is rendered");
+    assert(await browser.evaluate(`(() => { const ids = (${textarea}.getAttribute('aria-describedby') ?? '').split(/\\s+/).filter(Boolean); return ids.every((id) => document.getElementById(id) !== null); })()`), "the editor references only existing descriptions");
     assert(await browser.evaluate(`!${textarea}.value.includes('MEMBER_AGENT_PROMPT')`), "team editor never holds the Agent text");
     assert(await browser.evaluate(`${tabs}[1].querySelector('svg') !== null`), "team tab carries the users icon");
 

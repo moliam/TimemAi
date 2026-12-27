@@ -57,7 +57,15 @@ describe("external access submit rules", () => {
     expect(feishuState(mixed)).toBe("listening");
     // The down binding is connected by its own Connect action, never by Save.
     expect(canSubmit({ general_enabled: null, feishu_profiles: ["team-a", "team-b"] }, mixed)).toEqual({ edited: false });
-    expect(runningSplit(mixed)).toEqual({ saved: 2, running: 1 });
+    expect(runningSplit(mixed)).toEqual({ saved: 2, running: 1, notRunning: 1 });
+    // The notice counts only what is still not running, never the total.
+    const mostly = projection({ feishu_bindings: [
+      { profile: "team-a", running: true, error: null }, { profile: "team-b", running: true, error: null }, { profile: "team-c", running: false, error: null }] });
+    expect(runningSplit(mostly)).toEqual({ saved: 3, running: 2, notRunning: 1 });
+    // Boundaries: nothing saved, none running and all running never reach the partial notice.
+    expect(runningSplit(projection({ feishu_bindings: [] })).notRunning).toBe(0);
+    expect(runningSplit(projection({ feishu_bindings: [{ profile: "team-a", running: false, error: null }] }))).toEqual({ saved: 1, running: 0, notRunning: 1 });
+    expect(runningSplit(projection({ feishu_bindings: [{ profile: "team-a", running: true, error: null }] }))).toEqual({ saved: 1, running: 1, notRunning: 0 });
   });
 });
 

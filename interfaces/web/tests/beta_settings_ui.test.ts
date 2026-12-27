@@ -107,12 +107,15 @@ describe("System settings UI contract", () => {
       "context_compress_threshold_percent: ContextCompressThresholdPercent",
     );
     expect(zh.system.contextCompressThresholdTitle).toBe("上下文压缩阈值");
-    expect(zh.system.contextCompressThresholdDesc).toContain("当前 MEM 保存");
+    // The description keeps the trigger and when it takes effect, and no
+    // longer names the internal store that persists it.
+    expect(zh.system.contextCompressThresholdDesc).toContain("达到所选比例时开始自动压缩");
+    expect(zh.system.contextCompressThresholdDesc).not.toMatch(/MEM|存储|保存/);
     expect(zh.system.contextCompressThresholdDesc).toContain("下一次模型请求");
     expect(en.system.contextCompressThresholdTitle).toBe(
       "Context compression threshold",
     );
-    expect(en.system.contextCompressThresholdDesc).toContain("current MEM");
+    expect(en.system.contextCompressThresholdDesc).not.toMatch(/\bMEM\b|stored|saved/i);
     expect(en.system.contextCompressThresholdDesc).toContain("next model request");
   });
 

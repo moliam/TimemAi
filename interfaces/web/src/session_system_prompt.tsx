@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
-import { FilePenLine, LoaderCircle, LockKeyhole, RotateCcw, Users, X } from "lucide-react";
+import { FilePenLine, LoaderCircle, RotateCcw, Users, X } from "lucide-react";
 import { useT, type StringKey } from "./i18n";
 import { clientId, type ClientCommand, type Session, type SessionGroup, type WireEvent } from "./protocol";
 import { TeamLeadPanel, teamMembers, type LeadReply } from "./session_team_lead";
@@ -148,7 +148,6 @@ type EditorProps = {
 
 function PromptEditor({ scope, team, selected, transport: { disabled, send, forget, reply, sessionId } }: EditorProps) {
   const t = useT();
-  const detailId = useId();
   const inputId = useId();
   const isTeam = scope.kind === "team";
   const groupId = isTeam ? scope.groupId : undefined;
@@ -229,10 +228,6 @@ function PromptEditor({ scope, team, selected, transport: { disabled, send, forg
     event.preventDefault();
     if (edited && !disabled && !busy && !mustReload && bytes <= MAX_BYTES) request(draft, original);
   }}>
-    <p id={detailId} className="session-system-prompt-scope">
-      {isTeam ? <Users size={14} aria-hidden="true" /> : <LockKeyhole size={14} aria-hidden="true" />}
-      {isTeam ? t("systemPrompt.teamScope", { name: team?.name ?? "" }) : t("systemPrompt.scope")}
-    </p>
     <label htmlFor={inputId}>{isTeam ? t("systemPrompt.teamLabel") : t("systemPrompt.label")}</label>
     <textarea id={inputId} dir="auto" rows={8} spellCheck={false} autoComplete="off" value={draft}
       placeholder={isTeam ? t("systemPrompt.teamPlaceholder") : t("systemPrompt.placeholder")}

@@ -96,7 +96,7 @@ export function ExternalAccessPanel(props: Props) {
         // running", never a reconnect.
         const split = runningSplit(body);
         if (split.saved > 0 && split.running === 0) setNotice("externalAccess.savedNotRunning");
-        else if (split.running > 0 && split.running < split.saved) { setNoticeParam({ running: split.running, saved: split.saved }); setNotice("externalAccess.savedPartial"); }
+        else if (split.running > 0 && split.running < split.saved) { setNoticeParam({ running: split.running, inactive: split.notRunning }); setNotice("externalAccess.savedPartial"); }
         else setNotice("externalAccess.saved");
       } else if (status === 409) {
         // Another client changed the settings: reload the Host's latest values

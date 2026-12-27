@@ -6,7 +6,7 @@ import { useThrottledValue } from "./use_throttled_value";
 import { DefaultSkillSettings, SkillButton, type SkillCommand, type SkillListener, type SkillTransport } from "./skill_panel";
 import { GlobeCheck } from "./globe_check_icon";
 import { externalInputMark, type ExternalInputMark } from "./view_model";
-import { t as i18nT, type TFunction } from "./i18n";
+import { t as i18nT, type StringKey, type TFunction } from "./i18n";
 import { ExternalAccessPanel } from "./external_access_panel";
 import { ChoiceCard, type ChoiceReply } from "./choice_card";
 import { compactThinkingTail } from "./thinking_preview";
@@ -288,6 +288,7 @@ import {
   sessionContextCompressPending,
   sessionCreateDecision,
   sessionInteractionLockReason as sessionInteractionLockReasonForState,
+  type SessionInteractionLock,
   sessionRenameDecision,
   sessionTurnKey,
   sessionVisuallyWorking,
@@ -448,6 +449,15 @@ type PendingSessionApiKeyCommand = {
  * only while the Host counts a listener, and the count is shown; the General
  * API is named only when it is effective. `legacy` (an older Host's single
  * bit) and `none` claim nothing. */
+/** The copy key of each interaction lock (`SessionInteractionLock`). Typed
+ * against the i18n key union, so a new lock cannot ship untranslated. */
+const sessionInteractionLockKey = {
+  mem_switch: "sessions.lockMemSwitch",
+  reconnecting: "sessions.lockReconnecting",
+  unavailable: "sessions.lockUnavailable",
+  loading: "sessions.lockLoading",
+} as const satisfies Record<SessionInteractionLock, StringKey>;
+
 function externalMarkText(mark: ExternalInputMark, t: TFunction): string | undefined {
   switch (mark.kind) {
     case "feishu":
@@ -4545,12 +4555,14 @@ function TimemApp() {
     }, 1000);
     return () => window.clearInterval(timer);
   }, [runtimeUnavailable]);
-  const sessionInteractionLockReason = sessionInteractionLockReasonForState(
+  const sessionInteractionLockState = sessionInteractionLockReasonForState(
     pendingMemSwitch,
     connected,
     runtimeEverConnected,
     reconnectAttempt,
   );
+  // The state function names the lock; the copy is the user's language.
+  const sessionInteractionLockReason = t(sessionInteractionLockKey[sessionInteractionLockState]);
   const runtimeReady = connected && snapshotReady;
   const runtimeLocked = pendingMemSwitch || !runtimeReady;
   const restartCwdDecision = activeSession?.restart_cwd_decision ?? null;
@@ -11821,7 +11833,7 @@ function TimemThread({
     [decisions],
   );
   const historyButtonLabel = sessionInteractionLocked
-    ? `${sessionInteractionLockReason} · earlier history is locked`
+    ? `${sessionInteractionLockReason} · ${t("sessions.lockHistoryLocked")}`
     : loadingHistory
       ? "Loading earlier history…"
       : `Load ${STORED_HISTORY_PAGE_SIZE} older stored tasks`;
@@ -13768,7 +13780,7 @@ function TimemThread({
                   const removeLabel = removing
                     ? `Removing ${attachment.name}`
                     : sessionInteractionLocked
-                      ? `${sessionInteractionLockReason} · cannot remove ${attachment.name}`
+                      ? `${sessionInteractionLockReason} · ${t("sessions.lockCannotRemove", { name: attachment.name })}`
                       : `Remove ${attachment.name}`;
                   return (
                     <div

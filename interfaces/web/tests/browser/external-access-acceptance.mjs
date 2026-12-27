@@ -608,9 +608,19 @@ async function main() {
     assert(byProfile["team-b"]?.saved && !byProfile["team-b"].listening && byProfile["team-b"].connect === "enabled", `a saved-not-running binding shows the saved dot and an enabled connect button: ${JSON.stringify(byProfile["team-b"])}`);
     // Saving never connects: the explicit connect flow below is the only path that posts a recovery request.
     assert(host.state.recoveryStarts.length === 0, `saving must not post a connect request: ${JSON.stringify(host.state.recoveryStarts)}`);
-    // A partial save is reported (notice present) while the per-row authoritative states above are
-    // what the test guards; the count wording itself is tracked separately and not asserted here.
-    assert(state.notice !== null, `a partial save reports an outcome: ${JSON.stringify(state)}`);
+    // The partial notice counts what is saved but not running, not the total.
+    // 2 saved with 1 listening is the pair [1, 1] in Chinese and in English:
+    // switch the runtime locale in place, without opening another panel.
+    const numbers = (text) => (text.match(/\d+/g) ?? []).map(Number);
+    assert(numbers(state.notice).join() === "1,1", `2 saved / 1 listening must count 1 inactive: ${JSON.stringify(state.notice)}`);
+    const getsBeforeEnglishCount = host.state.gets;
+    await browser.evaluate(`(() => { const key = 'timem-web-locale-v1'; localStorage.setItem(key, 'en'); window.dispatchEvent(new StorageEvent('storage', { key, oldValue: 'zh', newValue: 'en' })); })()`);
+    await waitFor(async () => (await browser.evaluate(panelState))?.tab === "Feishu", "panel switched to English");
+    const englishNotice = (await browser.evaluate(panelState)).notice;
+    assert(/listening/.test(englishNotice ?? "") && numbers(englishNotice).join() === "1,1", `English partial notice counts 1 inactive: ${JSON.stringify(englishNotice)}`);
+    await browser.evaluate(`(() => { const key = 'timem-web-locale-v1'; localStorage.setItem(key, 'zh'); window.dispatchEvent(new StorageEvent('storage', { key, oldValue: 'en', newValue: 'zh' })); })()`);
+    await waitFor(async () => (await browser.evaluate(panelState))?.tab === "飞书", "panel back to Chinese");
+    assert(host.state.gets === getsBeforeEnglishCount, "the locale switch re-reads nothing from the Host");
     // After a successful Save the draft equals the persisted settings: nothing is left to submit,
     // and connecting is the row's explicit action, not a second Save.
     assert(state.save.disabled, `nothing left to save right after a successful Save: ${JSON.stringify(state.save)}`);

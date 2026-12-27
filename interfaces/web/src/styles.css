@@ -8283,8 +8283,6 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .system-prompt-tabs [role="tab"] { display: inline-flex; align-items: center; gap: 6px; flex: 1; justify-content: center; min-height: 30px; padding: 0 10px; border: 1px solid transparent; border-radius: 7px; background: none; color: var(--management-muted); font: inherit; font-weight: 600; cursor: pointer; }
 .system-prompt-tabs [role="tab"][aria-selected="true"] { background: var(--management-card); color: var(--management-text); border-color: var(--management-border); }
 .session-system-prompt-form { padding: 16px 20px 19px; display: grid; gap: 8px; }
-.session-system-prompt-scope { margin: 0 0 7px; display: flex; align-items: center; gap: 7px; padding: 9px 10px; background: var(--management-panel-soft); border-radius: 8px; color: var(--management-muted); font-size: 12px; line-height: 1.5; }
-.session-system-prompt-scope svg { flex: none; color: var(--management-accent); }
 .session-system-prompt-form label { font-size: 12px; font-weight: 650; }
 .session-system-prompt-form textarea { box-sizing: border-box; width: 100%; min-height: 168px; max-height: 46dvh; resize: vertical; border: 1px solid var(--management-border); border-radius: 9px; padding: 10px 12px; background: var(--management-panel-soft); color: inherit; font: inherit; font-size: 14px; line-height: 1.55; }
 .session-system-prompt :focus-visible { outline: 2px solid var(--management-accent); outline-offset: 2px; }

@@ -498,19 +498,25 @@ export function runtimeConnectionLabel(
   return snapshotReady ? "Runtime connected" : "Syncing runtime…";
 }
 
+/** Which fact locks a control while the runtime is not usable. A stable key,
+ * not copy: the interface renders it in the user's language. */
+export type SessionInteractionLock =
+  | "mem_switch"
+  | "reconnecting"
+  | "unavailable"
+  | "loading";
+
 export function sessionInteractionLockReason(
   pendingMemSwitch: boolean,
   connected: boolean,
   runtimeEverConnected: boolean,
   reconnectAttempt = 0,
-) {
-  if (pendingMemSwitch) return "Mem switch is in progress";
+): SessionInteractionLock {
+  if (pendingMemSwitch) return "mem_switch";
   if (!connected && runtimeEverConnected) {
-    return reconnectAttempt >= 3
-      ? "Runtime unavailable. Restart timem."
-      : "Connection lost. Reconnecting…";
+    return reconnectAttempt >= 3 ? "unavailable" : "reconnecting";
   }
-  return "Waiting for runtime snapshot…";
+  return "loading";
 }
 
 export type ComposerSendDecision =

@@ -70,7 +70,10 @@ describe("optimistic worker role UI", () => {
     expect(source).toContain('aria-label={expandLabel}');
     expect(zh.roles.expandDescEditor).toBe("展开编辑 Role 描述");
     expect(zh.composer.expandEditUserMessage).toBe("展开编辑用户信息");
-    expect(zh.composer.editCommitNote).toBe("输入内容会在完成编辑时一次性同步；不会自动保存或发送。");
+    // The note tells the user when an edit takes effect and that nothing is
+    // saved or sent by itself; it no longer describes the one-shot sync.
+    expect(zh.composer.editCommitNote).toBe("完成编辑即生效；不会自动保存或发送。");
+    expect(en.composer.editCommitNote).not.toMatch(/sync/i);
     expect(source).toContain('const [draft, setDraft] = useState(value);');
     expect(source).toMatch(/const finish = \(\) => \{\s*onCommit\(draft\);\s*onClose\(\);\s*\};/);
     expect(source).toMatch(/spellCheck=\{false\}\s+placeholder=\{placeholder\}\s+onChange=\{\(event\) => setDraft\(event\.target\.value\)\}/);

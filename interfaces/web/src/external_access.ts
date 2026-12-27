@@ -48,9 +48,13 @@ export function feishuState(projection: ExternalAccessProjection): "off" | "save
 }
 
 /** Which bindings run after a save, so the notice can say exactly what happened. */
-export function runningSplit(projection: ExternalAccessProjection): { saved: number; running: number } {
+/** The saved-binding counts behind the panel's save notice. `notRunning` is
+ * the number a user would still have to connect, derived here so the copy can
+ * never bind the total where it means "saved but not running". */
+export function runningSplit(projection: ExternalAccessProjection): { saved: number; running: number; notRunning: number } {
   const bindings = projectedBindings(projection);
-  return { saved: bindings.length, running: bindings.filter(b => b.running).length };
+  const running = bindings.filter(b => b.running).length;
+  return { saved: bindings.length, running, notRunning: bindings.length - running };
 }
 
 // The panel may submit when the draft differs from the Host projection, or when
