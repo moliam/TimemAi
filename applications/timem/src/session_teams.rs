@@ -29,12 +29,11 @@ pub fn render_resident_team(team_name: &str, peers: &[SessionRosterEntry]) -> St
     if peers.is_empty() {
         out.push_str("- (no other members yet)\n");
     }
+    // One sentence after the roster; the mailbox tool's own contract
+    // (`resources/capabilities/tools/mailbox.yaml`) carries the group actions
+    // and the wake rule, so the roster does not repeat them.
     out.push_str(
-        "When the user needs it, you can divide work effectively with the other team members: \
-         use the mailbox tool (`send_team` to reach the whole team, `send_multi` to pick members, \
-         `reply` to answer a mail in the shared thread). A team mail wakes only members it \
-         @mentions (`@all` for everyone), so mention deliberately; otherwise they see it on \
-         their next request.",
+        "Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents.",
     );
     out
 }

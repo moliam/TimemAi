@@ -9,8 +9,9 @@ fn peer(name: &str, mailbox: &str) -> SessionRosterEntry {
 }
 
 /// The roster is what the model reads: team name first, then every peer with
-/// the address `send_multi`/`reply` accept, then the collaboration guidance
-/// that names the three group actions and the mention rule.
+/// the mailbox address, then exactly one collaboration sentence. The group
+/// actions and the wake rule belong to the `mailbox` tool contract and are
+/// not repeated here.
 #[test]
 fn resident_team_block_names_peers_with_mailbox_ids_and_the_collaboration_rule() {
     let block = render_resident_team(
@@ -25,13 +26,13 @@ fn resident_team_block_names_peers_with_mailbox_ids_and_the_collaboration_rule()
         block.contains("- Frontend (id_front1)\n") && block.contains("- Backend (id_back01)\n"),
         "{block}"
     );
-    assert!(
-        block.contains("send_team") && block.contains("send_multi") && block.contains("`reply`"),
-        "{block}"
-    );
-    assert!(
-        block.contains("@all") && block.contains("@mentions"),
-        "{block}"
+    let (_, tail) = block
+        .split_once("- Backend (id_back01)\n")
+        .expect("the last member line");
+    assert_eq!(
+        tail,
+        "Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents.",
+        "the roster ends with exactly one collaboration sentence and nothing of the tool contract"
     );
     assert!(!block.contains("no other members"), "{block}");
 }

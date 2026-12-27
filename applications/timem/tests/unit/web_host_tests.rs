@@ -8563,6 +8563,8 @@ fn resident_team_block_follows_membership_renames_and_leaving() {
     let roster_at = prompt
         .find("\nRESIDENT DELTA: team members\n")
         .expect("resident_team slot");
+    // Only the rendered roster is asserted, never the prompt after it: the
+    // sentence is read as the one line right after the member line.
     let roster = &prompt[roster_at..];
     assert!(
         roster.contains("You are currently in team \"Timem dev\". Other members:"),
@@ -8573,9 +8575,13 @@ fn resident_team_block_follows_membership_renames_and_leaving() {
         !roster.contains("- Alice"),
         "a roster never lists its reader: {roster}"
     );
-    assert!(
-        roster.contains("send_team") && roster.contains("@all"),
-        "{roster}"
+    let (_, after_member) = roster
+        .split_once("- Bob (id_bob00001)\n")
+        .expect("the member line");
+    assert_eq!(
+        after_member.lines().next(),
+        Some("Fulfill your own responsibilities according to the team's role assignments (if any), and collaborate effectively with other agents."),
+        "the line right after the member line is the one collaboration sentence"
     );
 
     // Renaming Bob re-renders Alice's block on her next request.
