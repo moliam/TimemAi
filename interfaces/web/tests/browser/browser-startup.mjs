@@ -110,6 +110,19 @@ export function createStartupDiagnostics(child, executable, {
 
 // Match the visible name, not the multi-line tooltip (which can also contain
 // the group and Session ID, and disappears while the tooltip is open).
+// The Host refuses `session_create`/`session_rename` while a progressive
+// restore is running and broadcasts a fresh `hello` when it finishes, so the
+// newest `hello` on this connection is the authoritative readiness signal:
+// `snapshot.server.restoring === false`. A connection that opens after the
+// restore already finished passes on its first `hello`; nothing here sleeps,
+// and a command ACK is never treated as readiness. Real Host only: the fake
+// hosts (multi-session-cpu, team-mail-acceptance) project no `restoring`
+// field and never refuse, so waiting here against them would never pass.
+export function hostRestored(inbox) {
+  const hello = inbox.findLast((e) => e.type === "hello");
+  return hello?.snapshot?.server?.restoring === false;
+}
+
 export function sessionButton(name) {
   return `[...document.querySelectorAll('button.session')].find(b => b.querySelector('.session-name')?.textContent === ${JSON.stringify(name)})`;
 }

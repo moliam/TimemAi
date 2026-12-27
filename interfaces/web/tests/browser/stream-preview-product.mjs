@@ -1,4 +1,5 @@
 import { prepareDefaultServers, setupSkills, verifySkills } from "./skills-product.mjs";
+import { hostRestored } from "./browser-startup.mjs";
 import { createStartupDiagnostics, sessionButton } from "./browser-startup.mjs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -848,6 +849,9 @@ async function main() {
     let sessionId;
     socket.addEventListener("message",({data})=>{let e=JSON.parse(String(data)); received.push(e); if(e.type==="semantic_event")e=e.event; if(e.type==="session_created")sessionId=e.session.session_id;});
     await new Promise((resolve,reject)=>{socket.addEventListener("open",resolve,{once:true});socket.addEventListener("error",reject,{once:true});});
+    // Wait for the Host's authoritative restore-complete projection before
+    // creating: during a progressive restore it rejects session_create.
+    await waitFor(()=>hostRestored(received),"Host restore did not finish",30000);
     socket.send(JSON.stringify({type:"session_create",command_id:"fixture-session",display_name:"HTTP streaming acceptance",workspace_dir:mem}));
     await waitFor(()=>sessionId,"session creation failed");
     socket.send(JSON.stringify({type:"model_endpoint_upsert",command_id:"fixture-endpoint",endpoint:{id:"e2e-stream",name:"E2E stream",model:"preview-test",api_protocol:responses?"openai-responses":"openai-compatible",response_protocol:protocol==="native"?"xml":protocol,base_url:`http://127.0.0.1:${model.address().port}/v1`,api_key:"dummy",max_llm_input_tokens:100000,max_llm_output_tokens:10000,stream:true,...(selfFixture ? {reasoning_effort:"medium",requirements:{version:1,allowed_reasoning:["medium","high"],adaptive_reasoning:false}} : {})}}));

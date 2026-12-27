@@ -7,6 +7,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { hostRestored } from "./browser-startup.mjs";
 import { createServer } from "node:http";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -89,6 +90,9 @@ try {
     await waitFor(() => finishedTurns() > before, `${label} turn never finished`, 60000);
   };
 
+  // The Host rejects session_create during a progressive restore; its fresh
+  // `hello` with `server.restoring === false` is the readiness signal.
+  await waitFor(() => hostRestored(received), "Host restore did not finish", 30000);
   send({ type: "session_create", command_id: "rc-session", display_name: "Reasoning context", workspace_dir: mem });
   await waitFor(() => sessionId, "session creation failed");
   send({ type: "model_endpoint_upsert", command_id: "rc-endpoint", endpoint: { id: "rc-endpoint", name: "Reasoning mock", model: "reasoning-test", api_protocol: "openai-compatible", response_protocol: "xml", base_url: `http://127.0.0.1:${model.address().port}/v1`, api_key: "dummy", max_llm_input_tokens: 100000, max_llm_output_tokens: 10000, stream: true } });

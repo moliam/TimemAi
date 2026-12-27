@@ -4,7 +4,7 @@
 // blocks, the split button and first-Agent guide against the real Host, and
 // that every model request carries a current `RESIDENT DELTA: team members` roster
 // (including a teammate's mailbox minted after the last membership event).
-import { createStartupDiagnostics } from "./browser-startup.mjs";
+import { createStartupDiagnostics, hostRestored } from "./browser-startup.mjs";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -93,6 +93,9 @@ async function main() {
   try {
     await waitFor(async () => { try { return (await fetch(`http://127.0.0.1:${PORT}/`)).ok; } catch { return false; } }, () => `product did not start:\n${logs.slice(-2000)}`, 30000);
     const client = socketFor(); await client.open();
+    // Session creation (below) is refused during a progressive restore; wait
+    // for the Host's restore-complete `hello` projection first.
+    await waitFor(() => hostRestored(client.inbox), "Host restore did not finish", 30000);
     const send = (ws, command) => ws.send(JSON.stringify({ ...command, command_id: command.command_id ?? `c-${Math.random().toString(36).slice(2)}` }));
     const waitAck = (inbox, id) => waitFor(() => inbox.some((e) => e.type === "command_ack" && e.command_id === id && e.status !== "rejected" && e.status !== "failed"), async () => `ack ${id} missing: ${JSON.stringify(inbox.filter((e) => e.type === "command_ack" || e.type === "host_error").slice(-5))}`);
     send(client.ws, { type: "model_endpoint_upsert", command_id: "endpoint", endpoint: { id: "e2e", name: "E2E", model: "team-e2e", api_protocol: "openai-compatible", response_protocol: "xml", base_url: `http://127.0.0.1:${model.address().port}/v1`, api_key: "dummy", max_llm_input_tokens: 100000, max_llm_output_tokens: 2000, stream: true } });
