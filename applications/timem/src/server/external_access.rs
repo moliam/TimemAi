@@ -406,6 +406,63 @@ fn error((status, code): Failure) -> Response {
     (status, Json(json!({"error": code}))).into_response()
 }
 
+/// One diagnostic line for the external-access routes. The log is the only
+/// local evidence a user without the source tree can hand over, so the
+/// route, its outcome code and its cost are recorded; identities never are.
+/// The fields are an allow-list by construction: there is no parameter for
+/// a profile, App ID, open_id, owner label or ticket, so a later edit cannot
+/// leak one by passing it here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Ok,
+    /// A code the route answers with (one of the `Failure` constants of this
+    /// module or a `feishu_*` resolution/start code); never free text.
+    Code(&'static str),
+}
+
+impl Outcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Code(code) => code,
+        }
+    }
+}
+
+fn note(
+    state: &AppState,
+    route: &'static str,
+    session_id: Option<&str>,
+    outcome: Outcome,
+    started: Instant,
+    rows: Option<(usize, usize)>,
+) {
+    let mut fields = json!({
+        "outcome": outcome.label(),
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    });
+    if let Some(id) = session_id {
+        fields["session_id"] = json!(id);
+    }
+    if let Some((offered, unavailable)) = rows {
+        fields["rows"] = json!(offered);
+        fields["unavailable"] = json!(unavailable);
+    }
+    state.runtime_log.record(route, fields);
+}
+
+/// The session key a diagnostic line may carry: the request's own id is
+/// request text, so it is echoed only when the Host has a session under
+/// exactly that key. Anything else (a forged profile, open_id or ticket
+/// sent as the path) is recorded as no session at all.
+fn known_session<'a>(state: &AppState, id: &'a str) -> Option<&'a str> {
+    state
+        .sessions
+        .lock()
+        .map(|sessions| sessions.contains_key(id).then_some(id))
+        .unwrap_or(None)
+}
+
 fn authorized(state: &AppState, auth: &AuthQuery, headers: &HeaderMap, peer: SocketAddr) -> bool {
     (state.public_access || (peer.ip().is_loopback() && host_is_loopback(headers)))
         && authorized_api_request(state, auth.token.as_deref(), headers, peer)
@@ -530,6 +587,7 @@ pub(super) async fn get(
     Query(auth): Query<AuthQuery>,
     headers: HeaderMap,
 ) -> Response {
+    let started = Instant::now();
     if !authorized(&state, &auth, &headers, peer) {
         return error((StatusCode::UNAUTHORIZED, "unauthorized"));
     }
@@ -538,12 +596,33 @@ pub(super) async fn get(
         Err(_) => return error(UNAVAILABLE),
     };
     let Ok(_probe) = state.external_access.discovery.try_lock() else {
+        note(
+            &state,
+            "external_access_get",
+            known_session(&state, &id),
+            Outcome::Code("external_access_busy"),
+            started,
+            None,
+        );
         return error((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
     };
     let (profiles, failure) = match feishu_process::profiles().await {
         Ok(profiles) => (profiles, None),
         Err(failure) => (Vec::new(), Some(failure)),
     };
+    // The panel reads this on every open, so a success is not logged; the
+    // discovery failure is, because the panel shows it as the binding's
+    // error and the user has no other way to name it.
+    if let Some(failure) = failure {
+        note(
+            &state,
+            "external_access_get",
+            known_session(&state, &id),
+            Outcome::Code(failure),
+            started,
+            None,
+        );
+    }
     projection(&state, &id, epoch, profiles, failure)
 }
 
@@ -1901,10 +1980,19 @@ pub(super) async fn recover(
     {
         return error((StatusCode::UNAUTHORIZED, "unauthorized"));
     }
+    let started = Instant::now();
     if state
         .session_restore_in_progress
         .load(std::sync::atomic::Ordering::SeqCst)
     {
+        note(
+            &state,
+            "external_access_recover",
+            None,
+            Outcome::Code(CONFLICT.1),
+            started,
+            None,
+        );
         return error(CONFLICT);
     }
     let RecoveryRequest::Start {
@@ -1918,11 +2006,45 @@ pub(super) async fn recover(
             unreachable!("a claim is the only other variant");
         };
         return match claim_recovery(&state, purpose).await {
-            Ok(body) => ([("cache-control", "no-store")], Json(body)).into_response(),
-            Err(e) => error(e),
+            Ok(body) => {
+                let items = body["items"].as_array().map(Vec::len).unwrap_or(0);
+                let unavailable = body["items"]
+                    .as_array()
+                    .map(|rows| rows.iter().filter(|row| row["unavailable"] == true).count())
+                    .unwrap_or(0);
+                note(
+                    &state,
+                    "external_access_claim",
+                    None,
+                    Outcome::Ok,
+                    started,
+                    Some((items, unavailable)),
+                );
+                ([("cache-control", "no-store")], Json(body)).into_response()
+            }
+            Err(e) => {
+                note(
+                    &state,
+                    "external_access_claim",
+                    None,
+                    Outcome::Code(e.1),
+                    started,
+                    None,
+                );
+                error(e)
+            }
         };
     };
+    let route = "external_access_start";
     let Ok(_update) = state.external_access.update.try_lock() else {
+        note(
+            &state,
+            route,
+            known_session(&state, &session_id),
+            Outcome::Code("external_access_busy"),
+            started,
+            None,
+        );
         return error((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
     };
     // The ticket names its own claim by prefix: a start under an automatic
@@ -1935,9 +2057,19 @@ pub(super) async fn recover(
     let (profile, app_id, owner_scope) =
         match take_recovery(&state, &session_id, &profile, mem_epoch, &ticket, purpose) {
             Ok(triple) => triple,
-            Err(e) => return error(e),
+            Err(e) => {
+                note(
+                    &state,
+                    route,
+                    known_session(&state, &session_id),
+                    Outcome::Code(e.1),
+                    started,
+                    None,
+                );
+                return error(e);
+            }
         };
-    match activate(
+    let outcome = match activate(
         &state,
         &session_id,
         mem_epoch,
@@ -1949,7 +2081,7 @@ pub(super) async fn recover(
     {
         Ok(()) => {
             consume_recovery(&state, &session_id, &profile, &ticket, purpose);
-            Json(json!({"feishu_running":true})).into_response()
+            Outcome::Ok
         }
         Err(reason) => {
             // A conflict means the Agent's row or its deletion made the start
@@ -1959,8 +2091,17 @@ pub(super) async fn recover(
             if reason != "external_access_conflict" {
                 record_activation_failure(&state, &session_id, mem_epoch, &profile, reason);
             }
-            error((StatusCode::SERVICE_UNAVAILABLE, reason))
+            Outcome::Code(reason)
         }
+    };
+    // Which step of the approval failed (resolution, consumer gate, child
+    // start) and how long it took: a start that exceeds a budget is
+    // indistinguishable from a refused one without the elapsed time.
+    note(&state, route, Some(&session_id), outcome, started, None);
+    if outcome == Outcome::Ok {
+        Json(json!({"feishu_running":true})).into_response()
+    } else {
+        error((StatusCode::SERVICE_UNAVAILABLE, outcome.label()))
     }
 }
 

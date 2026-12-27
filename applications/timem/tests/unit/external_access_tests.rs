@@ -1896,6 +1896,322 @@ async fn a_child_whose_gate_closed_before_its_landing_is_not_registered_and_dies
     }
 }
 
+/// The restart case (a field report): the Host comes back with the Agent
+/// restored from disk — the reconnect intent kept, the binding table empty —
+/// and the user approves the automatic prompt. The start must land on the
+/// first try, and a failure of any step must come back as its own code.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_restart_with_kept_intent_recovers_on_the_first_approval() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(
+        &state,
+        |_| {
+            let mut saved = saved_feishu("team-a", "cli_a");
+            saved.feishu_reconnect = vec!["team-a".to_owned()];
+            saved
+        },
+        1,
+    );
+    let epoch = *state.mem_epoch.read().unwrap();
+    // Nothing is running after the restart: the table is empty and the
+    // projection says 0 of 1 listeners.
+    assert!(state.external_access.locked().unwrap().bindings.is_empty());
+    assert_eq!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-a", epoch),
+        None,
+        "a restart leaves no stale failure behind"
+    );
+    let body = claim_recovery(&state, Purpose::Auto).await.unwrap();
+    let rows = claimed_items(&body);
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(item_profile(&rows[0]), "team-a");
+    assert!(rows[0].get("unavailable").is_none(), "{rows:?}");
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    let started = recover(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    if started.status() != StatusCode::OK {
+        let body = axum::body::to_bytes(started.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let log = std::fs::read_to_string(cli.root.join("log")).unwrap_or_default();
+        panic!(
+            "restart recovery failed: {}\nCLI LOG:\n{log}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    assert!(state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    assert_eq!(consume_children(&cli), 1);
+    // The intent is kept (a later restart asks again) and the row is consumed
+    // so a replayed approval lands nothing.
+    assert!(state.sessions.lock().unwrap()["session-0"]
+        .external_access
+        .reconnect_requested("team-a"));
+    let replay = recover(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    assert_eq!(consume_children(&cli), 1, "a replay starts nothing");
+}
+
+/// The diagnostic lines of the routes carry the outcome, the cost and the
+/// session — never an identity. A start the CLI refuses is logged with its
+/// code and nothing that names the profile, App ID, owner or ticket; a
+/// successful approval is logged as `ok`. This is the only local evidence a
+/// user without the source tree can hand over when a reconnect fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn route_diagnostics_name_the_outcome_and_never_an_identity() {
+    let cli = FakeCli::install();
+    let mut state = crate::server::tests::routing_test_state();
+    let log_path = cli.root.join("runtime.log");
+    state.runtime_log =
+        crate::runtime_log::RuntimeLog::with_path_and_limit(log_path.clone(), 64 * 1024);
+    sessions_with(
+        &state,
+        |_| {
+            let mut saved = saved_feishu("team-a", "cli_a");
+            saved.feishu_reconnect = vec!["team-a".to_owned()];
+            saved
+        },
+        1,
+    );
+    let epoch = *state.mem_epoch.read().unwrap();
+    let lines = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    };
+    // The panel's read succeeds: the hot path stays out of the log.
+    let body = get(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        Path("session-0".to_owned()),
+        Query(AuthQuery { token: None }),
+        web_headers(),
+    )
+    .await;
+    assert_eq!(body.status(), StatusCode::OK);
+    assert!(lines().is_empty(), "a successful panel read logs nothing");
+
+    // The sign-in changes between the approval and the start: the owner the
+    // user approved no longer matches, so the start is refused by code.
+    let claim = claim_recovery(&state, Purpose::Auto).await.unwrap();
+    let ticket = claim["ticket"].as_str().unwrap().to_owned();
+    std::fs::write(cli.root.join("users"), "team-a ou_someone_else\n").unwrap();
+    let refused = recover(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let refused_body = axum::body::to_bytes(refused.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let code = serde_json::from_slice::<serde_json::Value>(&refused_body).unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let logged = lines();
+    let start = logged
+        .iter()
+        .find(|line| line["stage"] == "external_access_start")
+        .expect("the refused start is logged");
+    assert_eq!(start["fields"]["outcome"], code, "{start}");
+    assert_eq!(start["fields"]["session_id"], "session-0");
+    assert!(start["fields"]["elapsed_ms"].is_u64());
+    let text = serde_json::to_string(&logged).unwrap();
+    for secret in ["team-a", "cli_a", "ou_someone_else", &ticket] {
+        assert!(
+            !text.contains(secret),
+            "the log names an identity: {secret}"
+        );
+    }
+    assert!(
+        logged
+            .iter()
+            .filter(|line| line["stage"] == "external_access_start")
+            .count()
+            == 1,
+        "one line per start"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_early_refusal_of_a_start_is_logged_by_its_code() {
+    let cli = FakeCli::install();
+    let mut state = crate::server::tests::routing_test_state();
+    let log_path = cli.root.join("runtime.log");
+    state.runtime_log =
+        crate::runtime_log::RuntimeLog::with_path_and_limit(log_path.clone(), 64 * 1024);
+    sessions_with(
+        &state,
+        |_| {
+            let mut saved = saved_feishu("team-a", "cli_a");
+            saved.feishu_reconnect = vec!["team-a".to_owned()];
+            saved
+        },
+        1,
+    );
+    let epoch = *state.mem_epoch.read().unwrap();
+    let lines = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    };
+    fn starts(lines: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        lines
+            .iter()
+            .filter(|line| line["stage"] == "external_access_start")
+            .collect()
+    }
+
+    // A start naming a session the Host does not own answers 404 before the
+    // ticket is looked at, and the line names that refusal; the id it names is
+    // the line carries no session at all, whatever the request sent.
+    let forged_path = "cli_forged-ticket-ou_forged";
+    let refused = recover(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(
+            "ticket-never-issued",
+            epoch,
+            forged_path,
+            "team-a",
+        )),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+    let logged = lines();
+    let early = starts(&logged);
+    assert_eq!(early.len(), 1, "{logged:?}");
+    assert_eq!(early[0]["fields"]["outcome"], "session_not_found");
+    assert!(early[0]["fields"]["session_id"].is_null(), "{logged:?}");
+    assert!(
+        !serde_json::to_string(&logged).unwrap().contains("forged"),
+        "the log names a request identity: {logged:?}"
+    );
+
+    // The row is approved and started; the same request replayed under the
+    // same ticket is refused as a conflict (one approval, one connection).
+    let claim = claim_recovery(&state, Purpose::Auto).await.unwrap();
+    let ticket = claim["ticket"].as_str().unwrap().to_owned();
+    let started = recover(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let replay = recover(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    let logged = lines();
+    let starts = starts(&logged);
+    assert_eq!(starts.len(), 3, "{logged:?}");
+    assert_eq!(starts[0]["fields"]["outcome"], "session_not_found");
+    assert_eq!(starts[1]["fields"]["outcome"], "ok");
+    assert_eq!(
+        starts[2]["fields"]["outcome"], "external_access_conflict",
+        "the replay is refused by code"
+    );
+    assert_eq!(starts[2]["fields"]["session_id"], "session-0");
+    let text = serde_json::to_string(&logged).unwrap();
+    for secret in ["team-a", "cli_a", &ticket] {
+        assert!(
+            !text.contains(secret),
+            "the log names an identity: {secret}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_failure_logs_no_request_identity() {
+    let cli = FakeCli::install();
+    let mut state = crate::server::tests::routing_test_state();
+    let log_path = cli.root.join("runtime.log");
+    state.runtime_log =
+        crate::runtime_log::RuntimeLog::with_path_and_limit(log_path.clone(), 64 * 1024);
+    let lines = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    };
+    // A path is request text: a forged identity sent there is refused by
+    // the discovery failure and never echoed.
+    let forged_path = "cli_forged-ticket-ou_forged";
+    let _held = state.external_access.discovery.lock().await;
+    let busy = get(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        Path(forged_path.to_owned()),
+        Query(AuthQuery { token: None }),
+        web_headers(),
+    )
+    .await;
+    assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    let logged = lines();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0]["stage"], "external_access_get");
+    assert_eq!(logged[0]["fields"]["outcome"], "external_access_busy");
+    assert!(logged[0]["fields"]["session_id"].is_null(), "{logged:?}");
+    drop(_held);
+
+    // A known key is echoed, so the user can tell which Agent's panel read
+    // failed; a successful read still logs nothing.
+    sessions_with(&state, |_| api_only(), 1);
+    let _held = state.external_access.discovery.lock().await;
+    let busy = get(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        Path("session-0".to_owned()),
+        Query(AuthQuery { token: None }),
+        web_headers(),
+    )
+    .await;
+    assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    let logged = lines();
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert_eq!(logged[1]["fields"]["session_id"], "session-0");
+    drop(_held);
+    let text = serde_json::to_string(&logged).unwrap();
+    assert!(
+        !text.contains("forged"),
+        "the log names a request identity: {text}"
+    );
+}
+
 #[test]
 fn reconnect_intent_follows_only_unchanged_bindings() {
     let mut saved = saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")]);
