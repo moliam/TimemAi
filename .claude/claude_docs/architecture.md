@@ -1,8 +1,9 @@
 # 权威状态、Turn 与跨层职责
-<!-- Topic: architecture | Created: 2026-12-21 | Updated: 2026-12-26 -->
-<!-- Size: ~66 lines | Archive at: 600 lines -->
+<!-- Topic: architecture | Created: 2026-12-21 | Updated: 2026-12-27 -->
+<!-- Size: ~67 lines | Archive at: 600 lines -->
 
 ## §Quick Reference
+- 按无 Timem 源码环境交付：工具、资源、诊断恢复只依赖交付物与明示前置条件；仓库外用全新空间实测，见 AGENTS.md §5–6。
 - 语义链路 `Interface ↔ Bridge ↔ Core`；Application 选模式、注入依赖、把领域状态对接到客户端。
 - 判断谁决定事实：Core 决定准入和终态，Host 发布权威投影，客户端只展示。
 - `TurnToken` 标识本轮；`command_id` 去重；`enqueue_seq` 排队；`event_seq` 排序事件。四者不可互换。
@@ -63,4 +64,4 @@ Related: [api_overview.md §有序事件] [testing.md §Rust 定位]
 Related: [api_overview.md §有序事件] [testing.md §Web 验收]
 
 ---
-*Updated: 2026-12-26 | Reason: 纠正 choice 展示位置与投递时机的关系*
+*Updated: 2026-12-27 | Reason: 明确无源码交付与验收边界*
