@@ -10664,6 +10664,7 @@ pub(crate) fn routing_test_state() -> AppState {
         model_endpoint_imports: Arc::new(Mutex::new(Vec::new())),
         model_endpoint_health: Arc::new(Mutex::new(BTreeMap::new())),
         events: events.clone(),
+        agent_name_gate: Default::default(),
         sessions: Arc::new(Mutex::new(sessions)),
         command_dedup: Arc::new(Mutex::new(CommandDedupCache::default())),
         semantic_delivery: Arc::new(SemanticEventDelivery::new(events.clone())),
@@ -35139,4 +35140,555 @@ fn make_read_only(path: &std::path::Path) {
 fn make_writable(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+// Agent names are unique inside one MEM namespace. The Host is the only
+// authority: it compares trimmed names case-insensitively across every
+// team, rejects create/rename collisions with one stable error, and keeps
+// restored legacy duplicates stable across restarts.
+mod agent_name_uniqueness_tests {
+    use super::*;
+
+    const NAME_TAKEN: &str = "Agent name already exists";
+
+    fn agent_name_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(unique_web_id(label));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A fresh MEM with no live sessions and a real workspace, so create
+    /// goes through the production path (worker + persistence).
+    fn empty_mem_state(label: &str) -> (AppState, PathBuf) {
+        let mut state = routing_test_state();
+        let root = agent_name_root(label);
+        let data_dir = root.join("data");
+        let space = "name_uniqueness_mem";
+        let mut template = (*state.template).clone();
+        template.current_dir = root.clone();
+        template.workspace_dirs = vec![root.clone()];
+        template.data_dir = data_dir.clone();
+        template.initial_space = space.to_string();
+        state.template = Arc::new(template);
+        set_test_mem(&state, data_dir, space);
+        state.sessions.lock().unwrap().clear();
+        (state, root)
+    }
+
+    fn create_named(state: &AppState, root: &Path, name: &str) -> Result<String, String> {
+        handle_command(
+            state,
+            TEST_PORT,
+            ClientCommand::SessionCreate {
+                model_endpoint_id: None,
+                display_name: Some(name.to_string()),
+                workspace_dir: Some(root.display().to_string()),
+                group_id: None,
+                env: BTreeMap::new(),
+            },
+        )
+        .map(|event| match event {
+            Some(WireEvent::SessionCreated { session }) => session.session_id,
+            _ => panic!("expected SessionCreated"),
+        })
+    }
+
+    fn rename(state: &AppState, session_id: &str, name: &str) -> Result<Option<WireEvent>, String> {
+        handle_command(
+            state,
+            TEST_PORT,
+            ClientCommand::SessionRename {
+                session_id: session_id.to_string(),
+                display_name: name.to_string(),
+            },
+        )
+    }
+
+    fn display_name(state: &AppState, session_id: &str) -> String {
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|session| session.display_name.clone())
+            .unwrap_or_default()
+    }
+
+    fn live_session_count(state: &AppState) -> usize {
+        state.sessions.lock().unwrap().len()
+    }
+
+    fn stored_display_name(state: &AppState, session_id: &str) -> Option<String> {
+        current_session_store(state)
+            .unwrap()
+            .load_session(session_id)
+            .unwrap()
+            .map(|stored| stored.display_name)
+    }
+
+    fn stored_session(
+        state: &AppState,
+        session_id: &str,
+        name: &str,
+        updated_at_ms: i64,
+    ) -> StoredSession {
+        let history_path = current_session_store(state)
+            .unwrap()
+            .history_path_for_session(session_id);
+        StoredSession {
+            user_system_prompt: String::new(),
+            external_access: Default::default(),
+            model_endpoint_id: None,
+            model_endpoint_ids: Vec::new(),
+            reasoning_effort_override: None,
+            endpoint_reasoning_efforts: BTreeMap::new(),
+            endpoint_reasoning_auto_adjust: BTreeMap::new(),
+            endpoint_max_input_tokens: BTreeMap::new(),
+            telemetry_reset_at_ms: None,
+            session_id: session_id.to_string(),
+            display_name: name.to_string(),
+            created_at_ms: updated_at_ms.saturating_sub(1),
+            updated_at_ms,
+            current_dir: std::env::temp_dir().display().to_string(),
+            profile: StoredSessionProfile::default(),
+            env: BTreeMap::new(),
+            env_overrides: None,
+            mcp_server_ids: Vec::new(),
+            mcp_selection_customized: false,
+            state: StoredSessionState::Ready,
+            last_turn_id: None,
+            raw_chat_history_path: history_path.display().to_string(),
+            group_id: None,
+            ordinal: 0,
+            work_instruction_selected_files: None,
+        }
+    }
+
+    fn write_legacy_sessions(state: &AppState, sessions: &[(&str, &str, i64)]) {
+        let store = current_session_store(state).unwrap();
+        for (session_id, name, updated_at_ms) in sessions {
+            store
+                .upsert_session(&stored_session(state, session_id, name, *updated_at_ms))
+                .unwrap();
+        }
+    }
+
+    fn restored_state(source: &AppState, root: &Path) -> AppState {
+        let mut restarted = routing_test_state();
+        restarted.template = source.template.clone();
+        restarted.sessions.lock().unwrap().clear();
+        set_test_mem(&restarted, root.join("data"), "name_uniqueness_mem");
+        restarted
+    }
+
+    #[test]
+    fn explicit_create_and_rename_reject_a_taken_name_case_insensitively() {
+        let (state, root) = empty_mem_state("agent_name_create_rename");
+        let first = create_named(&state, &root, "Build").unwrap();
+        let second = create_named(&state, &root, "Review").unwrap();
+
+        for variant in ["Build", " build ", "BUILD"] {
+            assert_eq!(
+                create_named(&state, &root, variant).unwrap_err(),
+                NAME_TAKEN,
+                "explicit create must reject {variant:?}"
+            );
+        }
+        assert_eq!(
+            live_session_count(&state),
+            2,
+            "a rejected create leaves no session behind"
+        );
+        assert!(current_session_store(&state)
+            .unwrap()
+            .load_session("build")
+            .unwrap()
+            .is_none());
+
+        assert_eq!(rename(&state, &second, "BUILD").unwrap_err(), NAME_TAKEN);
+        assert_eq!(
+            display_name(&state, &second),
+            "Review",
+            "a rejected rename keeps the old name"
+        );
+        assert_eq!(
+            stored_display_name(&state, &second).as_deref(),
+            Some("Review")
+        );
+
+        // Renaming to your own name is a no-op, not a collision.
+        assert!(matches!(
+            rename(&state, &first, "Build").unwrap(),
+            Some(WireEvent::SessionRenamed { .. })
+        ));
+        // Once the owner releases the name it becomes available again.
+        assert!(matches!(
+            rename(&state, &first, "Build renamed").unwrap(),
+            Some(WireEvent::SessionRenamed { .. })
+        ));
+        assert!(matches!(
+            rename(&state, &second, "build").unwrap(),
+            Some(WireEvent::SessionRenamed { .. })
+        ));
+        assert_eq!(display_name(&state, &second), "build");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unnamed_agents_skip_taken_untitled_slots_and_treat_untitled_as_reserved() {
+        let (state, root) = empty_mem_state("agent_name_untitled");
+        let explicit = create_named(&state, &root, "untitled 2").unwrap();
+        let auto = create_named(&state, &root, "").unwrap();
+        let next = create_named(&state, &root, "").unwrap();
+        let third = create_named(&state, &root, "").unwrap();
+
+        assert_eq!(display_name(&state, &auto), "Untitled 1");
+        assert_eq!(display_name(&state, &next), "Untitled 3");
+        assert_eq!(display_name(&state, &third), "Untitled 4");
+        assert_eq!(display_name(&state, &explicit), "untitled 2");
+
+        // An auto name is as reserved as an explicit one.
+        assert_eq!(
+            create_named(&state, &root, "Untitled 3").unwrap_err(),
+            NAME_TAKEN
+        );
+        assert_eq!(
+            rename(&state, &third, " untitled 1 ").unwrap_err(),
+            NAME_TAKEN
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deleted_agent_releases_its_name() {
+        let (state, root) = empty_mem_state("agent_name_delete_reuse");
+        let first = create_named(&state, &root, "Build").unwrap();
+        assert!(matches!(
+            handle_command(
+                &state,
+                TEST_PORT,
+                ClientCommand::SessionDelete {
+                    session_id: first.clone(),
+                },
+            )
+            .unwrap(),
+            Some(WireEvent::SessionDeleted { .. })
+        ));
+        let reused = create_named(&state, &root, "build").unwrap();
+        assert_ne!(reused, first);
+        assert_eq!(display_name(&state, &reused), "build");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn names_are_unique_across_teams_not_only_inside_one() {
+        let (state, root) = empty_mem_state("agent_name_across_teams");
+        let Some(WireEvent::SessionGroupsUpdated { groups }) = handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionGroupCreate {
+                name: "Projects".to_string(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected session groups update");
+        };
+        let group_id = groups[0].id.clone();
+        let _ungrouped = create_named(&state, &root, "Build").unwrap();
+        let error = handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionCreate {
+                model_endpoint_id: None,
+                display_name: Some("build".to_string()),
+                workspace_dir: Some(root.display().to_string()),
+                group_id: Some(group_id),
+                env: BTreeMap::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, NAME_TAKEN);
+        assert_eq!(live_session_count(&state), 1);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_creates_with_one_name_admit_exactly_one() {
+        let (state, root) = empty_mem_state("agent_name_concurrent");
+        let state = Arc::new(state);
+        let workers = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+        let handles = (0..workers)
+            .map(|index| {
+                let state = state.clone();
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    create_named(&state, &root, "Contested").map(|id| (index, id))
+                })
+            })
+            .collect::<Vec<_>>();
+        let admitted = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .partition::<Vec<_>, _>(|result| result.is_ok());
+        assert_eq!(admitted.0.len(), 1, "exactly one creator wins the name");
+        assert_eq!(admitted.1.len(), workers - 1);
+        for error in admitted.1.into_iter().map(|result| result.unwrap_err()) {
+            assert_eq!(error, NAME_TAKEN);
+        }
+        let sessions = state.sessions.lock().unwrap();
+        assert_eq!(sessions.len(), 1, "rejected creates leave no residue");
+        assert_eq!(sessions.values().next().unwrap().display_name, "Contested");
+        drop(sessions);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_renames_onto_one_name_admit_exactly_one_and_keep_losers_intact() {
+        let (state, root) = empty_mem_state("agent_name_concurrent_rename");
+        let first = create_named(&state, &root, "First").unwrap();
+        let second = create_named(&state, &root, "Second").unwrap();
+        let third = create_named(&state, &root, "Third").unwrap();
+        let state = Arc::new(state);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let handles = [first.clone(), second.clone(), third.clone()]
+            .into_iter()
+            .map(|session_id| {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    rename(&state, &session_id, "Winner")
+                })
+            })
+            .collect::<Vec<_>>();
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "exactly one rename wins: {results:?}"
+        );
+        for error in results.iter().filter_map(|result| result.as_ref().err()) {
+            assert_eq!(error, NAME_TAKEN);
+        }
+        let winners = [first.as_str(), second.as_str(), third.as_str()]
+            .into_iter()
+            .filter(|session_id| display_name(&state, session_id) == "Winner")
+            .collect::<Vec<_>>();
+        assert_eq!(winners.len(), 1);
+        for session_id in [first.as_str(), second.as_str(), third.as_str()] {
+            if !winners.contains(&session_id) {
+                assert_eq!(
+                    stored_display_name(&state, session_id).as_deref(),
+                    Some(display_name(&state, session_id).as_str()),
+                    "a rejected rename must not touch persistence"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rename_failure_rolls_back_to_the_previous_name_without_overwriting_the_new_one() {
+        let (state, root) = empty_mem_state("agent_name_rollback");
+        let first = create_named(&state, &root, "First").unwrap();
+        let keeper = create_named(&state, &root, "Keeper").unwrap();
+
+        // A stale id fails before any name is written.
+        assert_eq!(
+            rename(&state, "session_missing", "Fresh").unwrap_err(),
+            "session_not_found"
+        );
+        assert_eq!(
+            stored_display_name(&state, &first).as_deref(),
+            Some("First")
+        );
+
+        // A collision after the gate passes (another writer took the name
+        // between the availability check and the write) must surface the
+        // stable error and leave both sessions as they were.
+        {
+            let mut sessions = state.sessions.lock().unwrap();
+            sessions.get_mut(&keeper).unwrap().display_name = "Target".to_string();
+        }
+        assert_eq!(rename(&state, &first, "target").unwrap_err(), NAME_TAKEN);
+        assert_eq!(display_name(&state, &first), "First");
+        assert_eq!(display_name(&state, &keeper), "Target");
+        assert_eq!(
+            stored_display_name(&state, &first).as_deref(),
+            Some("First")
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_duplicates_keep_the_newest_name_and_suffix_older_ones_skipping_taken_slots() {
+        let (state, root) = empty_mem_state("agent_name_legacy");
+        write_legacy_sessions(
+            &state,
+            &[
+                ("legacy_old", "Build", 10),
+                ("legacy_middle", "Build", 20),
+                ("legacy_newest", "Build", 30),
+                ("legacy_occupied", "Build 2", 25),
+                ("legacy_case", "review", 40),
+                ("legacy_case_newer", "REVIEW", 50),
+                ("legacy_unique", "Unique", 5),
+            ],
+        );
+        let restarted = restored_state(&state, &root);
+        assert_eq!(
+            restore_stored_sessions_after_runtime_restart(&restarted).unwrap(),
+            7
+        );
+        let expected = [
+            ("legacy_newest", "Build"),
+            ("legacy_middle", "Build 3"),
+            ("legacy_old", "Build 4"),
+            ("legacy_occupied", "Build 2"),
+            ("legacy_case_newer", "REVIEW"),
+            ("legacy_case", "review 2"),
+            ("legacy_unique", "Unique"),
+        ];
+        for (session_id, name) in expected {
+            assert_eq!(display_name(&restarted, session_id), name, "{session_id}");
+        }
+        // The disambiguated names are persisted, so a second restart is stable
+        // and does not append another suffix.
+        let again = restored_state(&state, &root);
+        assert_eq!(
+            restore_stored_sessions_after_runtime_restart(&again).unwrap(),
+            7
+        );
+        for (session_id, name) in expected {
+            assert_eq!(
+                display_name(&again, session_id),
+                name,
+                "second restart {session_id}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn create_and_rename_wait_while_agents_are_restoring() {
+        let (state, root) = empty_mem_state("agent_name_restoring");
+        state
+            .session_restore_in_progress
+            .store(true, Ordering::SeqCst);
+        let restoring = "Agents are still restoring; please retry";
+        assert_eq!(
+            create_named(&state, &root, "During restore").unwrap_err(),
+            restoring
+        );
+        assert_eq!(live_session_count(&state), 0);
+        assert_eq!(
+            rename(&state, "session_a", "During restore").unwrap_err(),
+            restoring
+        );
+        state
+            .session_restore_in_progress
+            .store(false, Ordering::SeqCst);
+        assert!(create_named(&state, &root, "After restore").is_ok());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+    /// The shared rollback helper (`restore_previous_session`) is what every
+    /// failed mutation goes through. Its contract under the name rule: the
+    /// Agent's name is not the mutation's to restore, so a rename that landed
+    /// meanwhile is kept and no duplicate is recreated; an Agent deleted
+    /// meanwhile is not resurrected.
+    #[test]
+    fn a_failed_mutation_rollback_keeps_the_current_name_and_never_resurrects() {
+        let (state, root) = empty_mem_state("agent_name_rollback");
+        let a = create_named(&state, &root, "X").unwrap();
+        // The mutation's snapshot of A, taken under the old name.
+        let previous = state.sessions.lock().unwrap()[&a].clone();
+        // Meanwhile: A is renamed to Y, and another Agent takes X.
+        rename(&state, &a, "Y").unwrap();
+        let b = create_named(&state, &root, "X").unwrap();
+        assert_eq!(display_name(&state, &b), "X");
+        // The mutation fails and rolls back.
+        restore_previous_session(&state, &a, previous);
+        assert_eq!(display_name(&state, &a), "Y", "the newer name is kept");
+        assert_eq!(
+            display_name(&state, &b),
+            "X",
+            "the other Agent is untouched"
+        );
+        let mut names: Vec<String> = state
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| s.display_name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["X", "Y"], "{names:?}");
+        // B is deleted, a stale snapshot of B is rolled back: B stays gone.
+        let stale_b = state.sessions.lock().unwrap()[&b].clone();
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::SessionDelete {
+                session_id: b.clone(),
+            },
+        )
+        .unwrap();
+        restore_previous_session(&state, &b, stale_b);
+        assert!(
+            !state.sessions.lock().unwrap().contains_key(&b),
+            "not resurrected"
+        );
+        assert_eq!(stored_display_name(&state, &b), None, "not on disk either");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An Agent admitted with a name whose persistence then fails holds
+    /// nothing: its workers are shut down, its row is gone, and the name is
+    /// free for the next create.
+    #[cfg(unix)]
+    #[test]
+    fn a_create_whose_persistence_fails_leaves_no_worker_no_row_and_a_free_name() {
+        let (state, root) = empty_mem_state("agent_name_persist_fail");
+        // One persisted Agent first, so the store's directory exists (it is
+        // created lazily) and the counts below have a known baseline.
+        let seed = create_named(&state, &root, "Seed").unwrap();
+        let workers_before = state.manager.lock().unwrap().worker_count();
+        let sessions_dir = current_session_store(&state).unwrap().sessions_dir();
+        assert!(sessions_dir.is_dir());
+        make_read_only(&sessions_dir);
+        let failed = create_named(&state, &root, "Ephemeral");
+        make_writable(&sessions_dir);
+        assert!(failed.is_err(), "the disk failure surfaces: {failed:?}");
+        assert_eq!(live_session_count(&state), 1, "only the seed remains");
+        assert!(state.sessions.lock().unwrap().contains_key(&seed));
+        assert_eq!(
+            state.manager.lock().unwrap().worker_count(),
+            workers_before,
+            "no worker was left behind"
+        );
+        assert!(stored_display_name(&state, "Ephemeral").is_none());
+        // The name was never held: the same create succeeds afterwards.
+        let again = create_named(&state, &root, "Ephemeral").unwrap();
+        assert_eq!(display_name(&state, &again), "Ephemeral");
+        assert_eq!(
+            stored_display_name(&state, &again).as_deref(),
+            Some("Ephemeral")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

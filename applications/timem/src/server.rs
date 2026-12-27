@@ -257,6 +257,9 @@ struct AppState {
     /// process restart gives every endpoint a clean slate.
     model_endpoint_health: Arc<Mutex<BTreeMap<String, ModelEndpointHealthState>>>,
     events: broadcast::Sender<WireEvent>,
+    // Creation and rename use different command lanes. Serialize only name
+    // writers, without holding the session table across creation I/O.
+    agent_name_gate: Arc<Mutex<()>>,
     sessions: Arc<Mutex<BTreeMap<String, WebSession>>>,
     /// 客户端上报的会话选中时间（ms）。仅视图排序元数据——供快照 LRU 排序与
     /// turns 预算使用，绝不承载领域状态；持久化为 mem 目录下的有界 JSON。
@@ -2968,6 +2971,7 @@ pub async fn run(
         model_endpoint_imports: Arc::new(Mutex::new(Vec::new())),
         model_endpoint_health: Arc::new(Mutex::new(BTreeMap::new())),
         events: events.clone(),
+        agent_name_gate: Default::default(),
         sessions,
         session_view_focus: Arc::new(Mutex::new(load_session_view_focus(
             &session_view_focus_memory_dir,
@@ -5161,6 +5165,15 @@ fn handle_command_with_external_access(
     command: ClientCommand,
     external: Option<&agent_api::Access>,
 ) -> Result<Option<WireEvent>, String> {
+    // A progressive restore exposes only a subset of the MEM namespace.
+    // Internal empty-MEM bootstrap still needs to create the first Agent.
+    if matches!(
+        &command,
+        ClientCommand::SessionCreate { .. } | ClientCommand::SessionRename { .. }
+    ) && state.session_restore_in_progress.load(Ordering::SeqCst)
+    {
+        return Err("Agents are still restoring; please retry".into());
+    }
     match command {
         ClientCommand::DefaultSkills { action } => {
             return skills::handle_defaults(state, command_id, action)
@@ -5246,6 +5259,10 @@ fn handle_command_with_external_access(
             display_name,
         } => {
             let display_name = nonempty_text(display_name, "session display name")?;
+            let name_gate = state
+                .agent_name_gate
+                .lock()
+                .map_err(|_| "agent_name_gate_poisoned")?;
             let (primary_worker_id, workers) = {
                 let sessions = state
                     .sessions
@@ -5254,6 +5271,7 @@ fn handle_command_with_external_access(
                 let session = sessions
                     .get(&session_id)
                     .ok_or_else(|| "session_not_found".to_string())?;
+                ensure_agent_name_available(&sessions, &display_name, Some(&session_id))?;
                 (
                     session.primary_worker_id.clone(),
                     session
@@ -5263,27 +5281,47 @@ fn handle_command_with_external_access(
                         .collect::<Vec<_>>(),
                 )
             };
-            let assistant_speaker_name = assistant_speaker_name();
-            for (worker_id, worker_display_name) in workers {
-                let handle = session_worker_handle(state, &session_id, Some(&worker_id))?;
-                let updated_display_name = if worker_id == primary_worker_id {
-                    display_name.clone()
-                } else {
-                    worker_display_name
-                };
-                handle.rename_with_assistant_speaker_name(
-                    updated_display_name,
-                    Some(assistant_speaker_name.clone()),
-                )?;
+            let handles = workers
+                .into_iter()
+                .map(|(id, name)| {
+                    let handle = session_worker_handle(state, &session_id, Some(&id))?;
+                    Ok::<_, String>((
+                        id == primary_worker_id,
+                        handle,
+                        if id == primary_worker_id {
+                            display_name.clone()
+                        } else {
+                            name
+                        },
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let store = current_session_store(state)?;
+            {
+                let mut sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned")?;
+                let session = sessions.get_mut(&session_id).ok_or("session_not_found")?;
+                let mut stored = stored_session_from_web_session_with_store(&store, session);
+                stored.display_name.clone_from(&display_name);
+                store.upsert_session(&stored)?;
+                // Rename is a queue send, not a wait for a worker callback. Only
+                // the primary changes identity; send to it last for rollback.
+                let mut handles = handles;
+                handles.sort_by_key(|(primary, _, _)| *primary);
+                for (_, handle, name) in handles {
+                    if let Err(error) = handle
+                        .rename_with_assistant_speaker_name(name, Some(assistant_speaker_name()))
+                    {
+                        stored.display_name.clone_from(&session.display_name);
+                        store.upsert_session(&stored)?;
+                        return Err(error);
+                    }
+                }
+                session.display_name.clone_from(&display_name);
             }
-            state
-                .sessions
-                .lock()
-                .map_err(|_| "session_store_poisoned")?
-                .get_mut(&session_id)
-                .ok_or_else(|| "session_not_found".to_string())?
-                .display_name = display_name.clone();
-            persist_web_session(state, &session_id)?;
+            drop(name_gate);
             // A roster lists peers by display name, so a rename re-renders
             // every teammate's block (the renamed Session's own block never
             // lists itself and is unchanged).
@@ -6336,9 +6374,7 @@ fn handle_command_with_external_access(
             };
             if let Some((previous_session, cancelled_session)) = projection_update {
                 if let Err(error) = persist_web_session(state, &session_id) {
-                    if let Ok(mut sessions) = state.sessions.lock() {
-                        sessions.insert(session_id.clone(), previous_session);
-                    }
+                    restore_previous_session(state, &session_id, previous_session);
                     return Err(error);
                 }
                 if let Some(turn_id) = cancelled_session.cancelling_turn_id.as_deref() {
@@ -8636,9 +8672,48 @@ fn mcp_updated_event(state: &AppState, session_id: Option<String>) -> Result<Wir
     })
 }
 
+fn ensure_agent_name_available(
+    sessions: &BTreeMap<String, WebSession>,
+    name: &str,
+    except: Option<&str>,
+) -> Result<(), String> {
+    if sessions.values().any(|s| {
+        Some(s.session_id.as_str()) != except
+            && s.display_name.trim().eq_ignore_ascii_case(name.trim())
+    }) {
+        return Err("Agent name already exists".into());
+    }
+    Ok(())
+}
+
+// Input is newest last. Reserve every original name before allocating suffixes,
+// so an older Agent called “Build 2” never loses its name to a duplicate “Build”.
+fn disambiguate_stored_agent_names(stored: &mut [StoredSession]) {
+    let mut used = stored
+        .iter()
+        .map(|s| s.display_name.trim().to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut next = BTreeMap::new();
+    for session in stored.iter_mut().rev() {
+        let base = session.display_name.trim();
+        let key = base.to_ascii_lowercase();
+        let suffix = next.entry(key.clone()).or_insert(1usize);
+        if *suffix == 1 {
+            *suffix = 2;
+            continue;
+        }
+        while !used.insert(format!("{key} {suffix}")) {
+            *suffix += 1;
+        }
+        session.display_name = format!("{base} {suffix}");
+        *suffix += 1;
+    }
+}
+
 fn next_untitled_session_name<'a>(display_names: impl Iterator<Item = &'a str>) -> String {
     let used = display_names
-        .filter_map(|name| name.strip_prefix("Untitled "))
+        .filter_map(|name| name.trim().split_once(' '))
+        .filter_map(|(prefix, suffix)| prefix.eq_ignore_ascii_case("Untitled").then_some(suffix))
         .filter_map(|suffix| suffix.parse::<u64>().ok())
         .filter(|number| *number > 0)
         .collect::<BTreeSet<_>>();
@@ -8729,6 +8804,20 @@ fn create_session_in_group(
     let endpoint = model_endpoint_id
         .map(|id| model_endpoint_config(state, id))
         .transpose()?;
+    let name_gate = state
+        .agent_name_gate
+        .lock()
+        .map_err(|_| "agent_name_gate_poisoned")?;
+    let display_name = display_name
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty());
+    if let Some(name) = display_name.as_deref() {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        ensure_agent_name_available(&sessions, name, None)?;
+    }
     let session_id = generate_session_id(state)?;
     let tool_repo = session_tool_repo(state, &session_id)?;
     let current_dir = state
@@ -8785,18 +8874,9 @@ fn create_session_in_group(
             .unwrap_or(0);
         let (mcp_config_revision, applied_mcp_config_revision) =
             initial_mcp_revisions(&mcp_server_ids);
-        let session_display_name = display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                next_untitled_session_name(
-                    sessions
-                        .values()
-                        .map(|session| session.display_name.as_str()),
-                )
-            });
+        let session_display_name = display_name.clone().unwrap_or_else(|| {
+            next_untitled_session_name(sessions.values().map(|s| s.display_name.as_str()))
+        });
         sessions.insert(
             session_id.clone(),
             WebSession {
@@ -8863,16 +8943,39 @@ fn create_session_in_group(
             },
         );
     }
+    drop(name_gate);
     if let Err(error) =
         create_context_with_worker(state, &session_id, current_dir, display_name, None, true)
     {
-        if let Ok(mut sessions) = state.sessions.lock() {
-            sessions.remove(&session_id);
-        }
+        discard_unpersisted_session(state, &session_id);
         return Err(error);
     }
-    persist_web_session(state, &session_id)?;
+    if let Err(error) = persist_web_session(state, &session_id) {
+        // The Agent was admitted with its name but never reached the disk:
+        // leaving it would hold the name with nothing to restore, so it is
+        // taken back out whole (workers first, then the row) and the name
+        // is free again.
+        discard_unpersisted_session(state, &session_id);
+        return Err(error);
+    }
     Ok(session_id)
+}
+
+/// Remove an Agent that was created in this process but never persisted:
+/// its workers are shut down and its row dropped. Nothing else can refer
+/// to it yet (no timer, mailbox, tool data or external binding), so this
+/// is the whole undo of `create_session_in_group`.
+fn discard_unpersisted_session(state: &AppState, session_id: &str) {
+    if let Ok(worker_ids) = session_worker_ids(state, session_id) {
+        if let Ok(mut manager) = state.manager.lock() {
+            for worker_id in worker_ids {
+                let _ = manager.shutdown_worker(&worker_id);
+            }
+        }
+    }
+    if let Ok(mut sessions) = state.sessions.lock() {
+        sessions.remove(session_id);
+    }
 }
 
 fn spawn_background_session_restore(state: AppState) {
@@ -9245,6 +9348,7 @@ fn restore_stored_sessions_with_runtime_restart_marker(
     // an older session may finish its disk reads first on another thread.
     // This serial first item makes newest-first visibility deterministic while
     // preserving bounded parallel restore for the remaining sessions.
+    disambiguate_stored_agent_names(&mut stored_sessions);
     let newest = stored_sessions.pop();
     let restored = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     if let Some(stored) = newest {
@@ -14735,9 +14839,7 @@ where
     if let Err(error) = persist_message_queue(state, session_id)
         .and_then(|()| persist_web_session(state, session_id))
     {
-        if let Ok(mut sessions) = state.sessions.lock() {
-            sessions.insert(session_id.to_string(), previous);
-        }
+        restore_previous_session(state, session_id, previous);
         let _ = persist_message_queue(state, session_id);
         return Err(error);
     }
@@ -15114,9 +15216,7 @@ fn enqueue_next_turn_intent(
     if let Err(error) = persist_message_queue(state, session_id)
         .and_then(|()| persist_web_session(state, session_id))
     {
-        if let Ok(mut sessions) = state.sessions.lock() {
-            sessions.insert(session_id.to_string(), previous_session);
-        }
+        restore_previous_session(state, session_id, previous_session);
         let _ = persist_message_queue(state, session_id);
         return Err(error);
     }
@@ -15421,6 +15521,22 @@ fn persist_web_session(state: &AppState, session_id: &str) -> Result<(), String>
     let session = sessions.get(session_id).ok_or("session_not_found")?;
     let store = current_session_store(state)?;
     store.upsert_session(&stored_session_from_web_session_with_store(&store, session))
+}
+
+/// Roll a failed mutation back to `previous`, but only for an Agent that
+/// still exists: one deleted meanwhile is not resurrected. The Agent's name
+/// is not the mutating writer's to restore either — it belongs to the name
+/// gate (`create_session_in_group` / `SessionRename`) — so the Agent keeps
+/// the name it has now, and a rename that landed during the mutation is not
+/// undone into a duplicate.
+fn restore_previous_session(state: &AppState, session_id: &str, previous: WebSession) {
+    if let Ok(mut sessions) = state.sessions.lock() {
+        if let Some(current) = sessions.get_mut(session_id) {
+            let display_name = std::mem::take(&mut current.display_name);
+            *current = previous;
+            current.display_name = display_name;
+        }
+    }
 }
 
 fn persist_web_session_candidate(state: &AppState, session: &WebSession) -> Result<(), String> {
@@ -16288,11 +16404,6 @@ fn attach_worker_to_session_context(
     let workspace = state
         .template
         .workspace_at(&mem, &current_dir, runtime.env.clone());
-    let requested_display_name = display_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string);
     let worker_id = state
         .manager
         .lock()
@@ -16376,10 +16487,8 @@ fn attach_worker_to_session_context(
         parent_worker_id: identity.parent_worker_id,
     });
     if primary {
+        // A replacement Worker must never reclaim the Agent’s previous name.
         session.primary_worker_id = worker_id.clone();
-        if let Some(display_name) = requested_display_name {
-            session.display_name = display_name;
-        }
     }
     Ok(worker_id)
 }
@@ -20398,9 +20507,7 @@ fn start_web_turn_with_native_attachments(
     })
     .and_then(|()| persist_web_session(state, session_id));
     if let Err(error) = persist_result {
-        if let Ok(mut sessions) = state.sessions.lock() {
-            sessions.insert(session_id.to_string(), previous_session);
-        }
+        restore_previous_session(state, session_id, previous_session);
         return Err(error);
     }
     Ok(turn)
@@ -20777,9 +20884,7 @@ fn append_turn_user_entry_with_attachments_scoped(
     })
     .and_then(|()| persist_web_session(state, session_id));
     if let Err(error) = persist_result {
-        if let Ok(mut sessions) = state.sessions.lock() {
-            sessions.insert(session_id.to_string(), previous_session);
-        }
+        restore_previous_session(state, session_id, previous_session);
         return Err(error);
     }
     Ok(turn_snapshot)
@@ -23784,9 +23889,7 @@ fn submit_unconsumed_supplement_handoff(
         })
         .and_then(|()| persist_web_session(state, session_id));
     if let Err(error) = persist_result {
-        if let Ok(mut sessions) = state.sessions.lock() {
-            sessions.insert(session_id.to_string(), previous_session);
-        }
+        restore_previous_session(state, session_id, previous_session);
         return Err(error);
     }
 
@@ -23911,9 +24014,7 @@ fn submit_unconsumed_supplement_handoff(
     });
     if let Err(error) = enqueue {
         agent_api::close_turn(state, session_id, Some(&turn.turn_id));
-        if let Ok(mut sessions) = state.sessions.lock() {
-            sessions.insert(session_id.to_string(), previous_session);
-        }
+        restore_previous_session(state, session_id, previous_session);
         let _ = persist_web_session(state, session_id);
         return Err(error);
     }

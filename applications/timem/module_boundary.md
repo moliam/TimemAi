@@ -40,6 +40,27 @@ The product Web host is split by internal responsibility under `src/server/`:
 - `server.rs` remains the parent composition module while further behavior-preserving extraction is
   performed incrementally. New code should enter the narrowest existing submodule rather than
   rebuilding these responsibilities in the parent.
+- Agent names are unique inside one MEM namespace, and the Host is the only authority. Create and
+  rename take the `agent_name_gate` (serialize name writers only; the session table is not held
+  across creation I/O) and refuse a name that any other Agent holds after trimming, compared
+  ASCII-case-insensitively across every team, with one stable error (`Agent name already exists`);
+  a conflict returns before anything is inserted, so no row, worker or persisted record remains.
+  An unnamed create takes the lowest free `Untitled N` over the same comparison, so an explicit
+  `untitled 2` holds that slot. Deleting an Agent releases its name. While a progressive restore is
+  in progress, create and rename are refused (`Agents are still restoring; please retry`) because
+  only a subset of the namespace is visible; the empty-MEM bootstrap calls `create_session`
+  directly and is not subject to that gate. Legacy duplicates on disk are disambiguated once at
+  restore (`disambiguate_stored_agent_names`): the newest Agent keeps the name, older ones get
+  ` 2`, ` 3`, … skipping slots other Agents already hold, and the result is persisted, so a second
+  restart is stable. A replacement Worker never rewrites its Agent's name (`attach_worker_to_
+  session_context` ignores `display_name`): the name belongs to the Agent row, not to the worker.
+  Rollback of any failed mutation (`restore_previous_session`) restores the mutation's snapshot
+  only for an Agent that still exists and keeps the name it has now — the name is the gate's, not
+  the mutation's — so a concurrent rename is never undone into a duplicate and a deleted Agent is
+  never resurrected. An Agent whose persistence fails after admission is discarded whole
+  (`discard_unpersisted_session`: workers shut down, row removed), releasing its name. The shell
+  mode is outside this rule: it owns one fixed Agent (`shell_default` / `ShellSession`) and never
+  renames or creates another.
 
 - `src/server/file_preview/` is the read-only workspace preview component. `detect.rs` only chooses a view from
   extension/type and never widens access; `reader.rs` owns the page shell and source view; `code.rs` shares
