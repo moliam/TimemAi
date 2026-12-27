@@ -472,6 +472,33 @@ async function main() {
     await browser.evaluate(`(() => { const el = document.querySelector('dialog.external-access .external-access-appid input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'cli_smoke'); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await waitFor(() => checked("external-access-feishu", "smoke-profile"), "CLI application ID selects local profile");
     await save();
+    // Saving a binding never starts it (explicit connection): the row must
+    // first read back as saved and not listening, then the user connects it
+    // through the panel's own button and confirms the Host's offer list.
+    // The connect button's accessible name is the localized verb plus the
+    // profile; match on the profile suffix so the step does not depend on locale.
+    const connectButton = (profile) => `document.querySelector('dialog.external-access .external-access-connect[aria-label$=" ${profile}"]')`;
+    const idleProbe = async () => ({ c: await checked("external-access-feishu", "smoke-profile"), l: await exists("dialog.external-access .external-access-dot.listening"), b: await browser.evaluate(`!!${connectButton("smoke-profile")}`) });
+    let lastProbe;
+    await waitFor(async () => { lastProbe = await idleProbe(); return lastProbe.c && !lastProbe.l && lastProbe.b; },
+      () => `saved Feishu binding stays idle and offers an explicit connect: ${JSON.stringify(lastProbe)}`);
+    await browser.evaluate(`${connectButton("smoke-profile")}.click()`);
+    await waitFor(() => exists("dialog.external-access-recovery-dialog .external-access-recovery-row[data-profile=\"smoke-profile\"]"), "connect opens the Host's offer list");
+    const offerRow = `dialog.external-access-recovery-dialog .external-access-recovery-row[data-session-id="${zoe}"][data-profile="smoke-profile"]`;
+    await waitFor(() => exists(offerRow), "Zoe's saved binding is offered for connection");
+    const offered = await browser.evaluate(`(() => { const row = document.querySelector(${JSON.stringify(offerRow)}); return { text: row.textContent, checked: row.querySelector('input[type=checkbox]')?.checked === true }; })()`);
+    assert(offered.checked && offered.text.includes("Mock Owner") && offered.text.includes("cli_smoke"), `offer row names the verified owner and App ID: ${JSON.stringify(offered)}`);
+    await browser.evaluate(`document.querySelector('dialog.external-access-recovery-dialog .decision-actions .primary').click()`);
+    await waitFor(() => exists(`${offerRow}[data-result="restored"]`),
+      async () => `Feishu connection not restored: ${JSON.stringify(await browser.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(offerRow)}); return { result: r?.dataset.result ?? 'row-missing', error: r?.querySelector('.external-access-recovery-error')?.textContent ?? null, statuses: [...document.querySelectorAll('dialog.external-access-recovery-dialog .external-access-recovery-status')].map((e) => e.textContent) }; })()`))}`);
+    // Close and refresh by structure, not by localized wording: the recovery
+    // dialog's titlebar holds one icon-button (Close), and the panel heading's
+    // first icon-button is Refresh (the only icon-button in that header).
+    const closeOffer = () => browser.evaluate(`(() => { const btn = document.querySelector('dialog.external-access-recovery-dialog .modal-titlebar .icon-button'); if (!btn) return 'no-button'; btn.click(); return 'clicked'; })()`);
+    assert(await closeOffer() === "clicked", "recovery dialog has a titlebar close button");
+    await waitFor(async () => !(await exists("dialog.external-access-recovery-dialog")), "offer list closes after the connection is restored");
+    // The panel re-reads settings on mount only, so refresh it before asserting the dot.
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button')?.click()`);
     await waitFor(() => exists("dialog.external-access .external-access-dot.listening"), "Host reports Feishu listening");
     assert(await status(zoe) === 404, "Feishu works with General disabled");
     await waitFor(async () => (await readFile(replies, "utf8")).split("\n").filter(Boolean).map(JSON.parse).some(r => r.message_id === "om_managed_owner" && r.text === "ok"), "Feishu mock receives reply from its own request");
