@@ -108,8 +108,24 @@ export type WorkerRoleLibrary = {
 };
 /** A team as listed to clients: identity only. The team prompt is read and
  * written only through the `session_group_system_prompt_*` commands, so list
- * broadcasts, snapshots and replays never carry it. */
-export type SessionGroup = { id: string; name: string; has_system_prompt?: boolean };
+ * broadcasts, snapshots and replays never carry it.
+ *
+ * Lead fields (older Hosts omit them): `lead_session_id` names the lead by
+ * stable Agent id (absent when the team has none); `needs_lead` is derived by
+ * the Host from current membership — a non-empty team without a lead, which
+ * the client must ask the user to resolve by an explicit choice;
+ * `lead_unled_legacy` marks a team that existed before leads did and still has
+ * none: the choice is asked when the user enters that team rather than at
+ * once. All three arrive only through the Host's projection; the client never
+ * derives them from its own view. */
+export type SessionGroup = {
+  id: string;
+  name: string;
+  has_system_prompt?: boolean;
+  lead_session_id?: string;
+  needs_lead?: boolean;
+  lead_unled_legacy?: boolean;
+};
 
 export type TurnToken = {
   session_id: string;
@@ -894,6 +910,9 @@ export type SkillResult =
 export type WireEvent =
   | { type: "session_system_prompt_result"; session_id: string; request_id: string; text: string }
   | { type: "session_group_system_prompt_result"; group_id: string; request_id: string; text: string }
+  /** Result of `session_group_lead_set`; the authoritative team list arrives
+   * separately as `session_groups_updated`. */
+  | { type: "session_group_lead_result"; group_id: string; request_id: string; lead_session_id: string }
   | { type: "default_skill_result"; request_id: string; result: SkillResult }
   | { type: "default_skills_changed"; sessions_changed?: boolean; template_changed?: boolean }
   | { type: "skill_result"; session_id: string; request_id: string; result: SkillResult }
@@ -1183,6 +1202,13 @@ export type ClientCommand =
   | { type: "session_system_prompt_update"; session_id: string; text: string; previous: string }
   | { type: "session_group_system_prompt_get"; session_id: string; group_id: string }
   | { type: "session_group_system_prompt_update"; session_id: string; group_id: string; text: string; previous: string }
+  /** Sets the lead of a team to `session_id`, on behalf of the member
+   * `requester` (the Agent through whose dialog the choice was made).
+   * `previous` is the lead the client last read (absent = none): a stale
+   * value is refused with `session_group_lead_conflict`. A non-empty team's
+   * lead is never cleared from the client; only the Host clears it when the
+   * lead leaves. */
+  | { type: "session_group_lead_set"; requester: string; group_id: string; session_id: string; previous?: string }
   | { type: "default_skills"; action: DefaultSkillAction }
   | { type: "skills"; session_id: string; action: SkillAction }
   | {

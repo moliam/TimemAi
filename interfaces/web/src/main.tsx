@@ -1,4 +1,5 @@
 import { SessionSystemPromptButton, type PromptReply } from "./session_system_prompt";
+import { TeamLeadRequiredDialog, teamMembers } from "./session_team_lead";
 import { ArtifactScope, PublishedArtifact } from "./published_artifact";
 import { confirmedDrawings, ConfirmedDiagrams, probeDiagram, renderProbe, SVG_REVIEW, SVG_RESULT, type DiagramReply } from "./svg_diagram";
 import { useThrottledValue } from "./use_throttled_value";
@@ -53,14 +54,17 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
+  AlarmClock,
   ArrowBigDown,
   ArrowBigUp,
   ArrowDown,
+  ArrowDownLeft,
   ArrowDownToLine,
   ArrowLeftRight,
-  BriefcaseBusiness,
+  ArrowUpRight,
   BookText,
   Bot,
+  BriefcaseBusiness,
   Check,
   CheckCheck,
   ChevronDown,
@@ -70,61 +74,59 @@ import {
   CircleStop,
   CircleX,
   ClipboardCheck,
-  ClockAlert,
   Clock8,
+  ClockAlert,
   Copy,
   CornerDownRight,
   CornerUpLeft,
   Cpu,
+  Crown,
   Database,
   Ellipsis,
   Eye,
   EyeOff,
+  FolderInput,
   FolderOpen,
   Gauge,
-  Infinity as InfinityIcon,
   GripVertical,
+  Infinity as InfinityIcon,
   Info,
   KeyRound,
   Layers,
   LoaderCircle,
+  Mail,
   Maximize2,
   Menu,
   MessageSquareText,
   MessagesSquare,
   Minimize2,
+  Minus,
+  NotebookPen,
+  PackageOpen,
   Palette,
-  FolderInput,
   Paperclip,
+  Pause,
   Pencil,
+  Play,
   Plug,
   Plus,
-  Minus,
   RefreshCw,
   RotateCcw,
   Search,
   Send,
-  Share2,
   Settings,
-  PackageOpen,
+  Share2,
   Shield,
   Sparkles,
+  SquareTerminal,
   Star,
   Terminal,
-  SquareTerminal,
-  TriangleAlert,
-  Users,
   Trash2,
+  TriangleAlert,
   User,
+  Users,
   Wrench,
   X,
-  AlarmClock,
-  NotebookPen,
-  ArrowDownLeft,
-  ArrowUpRight,
-  Mail,
-  Pause,
-  Play,
 } from "lucide-react";
 import {
   createContext,
@@ -2391,7 +2393,8 @@ function TimemApp() {
         );
         return;
       }
-      if (event.type === "session_system_prompt_result" || event.type === "session_group_system_prompt_result") {
+      if (event.type === "session_system_prompt_result" || event.type === "session_group_system_prompt_result"
+        || event.type === "session_group_lead_result") {
         if (!fromSemantic) {
           sentCommandsRef.current.delete(event.request_id);
           systemPromptReply.current.get(event.request_id)?.(event);
@@ -5029,6 +5032,13 @@ function TimemApp() {
                                                   >
                                                     {session.display_name}
                                                   </span>
+                                                  {/* The lead is the Host's fact (`lead_session_id` on the team
+                                                      projection), never derived from names or order. */}
+                                                  {session.group_id && sessionGroups.find((group) => group.id === session.group_id)?.lead_session_id === session.session_id && (
+                                                    <span className="session-lead-badge" data-testid="session-lead-badge" title={t("teamLead.badge")}>
+                                                      <Crown size={11} aria-hidden="true" />{t("teamLead.badge")}
+                                                    </span>
+                                                  )}
                                                 </span>
                                                 <span
                                                   className={`session-endpoint-reveal ${renamingSession ? "pending" : ""}`}
@@ -5263,6 +5273,11 @@ function TimemApp() {
               <span className="session-group-name">{group.name}</span>
               {/* Count only: no "members"/"人" wording. */}
               <span className="session-group-count" title={t("sessions.teamMemberCount", { count: members.length })}>{members.length}</span>
+              {group.needs_lead && !group.lead_unled_legacy && (
+                <span className="session-group-needs-lead" data-testid="session-group-needs-lead" title={t("teamLead.requiredTitle", { name: group.name })}>
+                  <Crown size={12} aria-hidden="true" />{t("teamLead.needsLeadShort")}
+                </span>
+              )}
               {hasUnreadCompletion && <span className="session-group-unread-dot" aria-label={t("sessions.unreadBadge")} />}
               {hasMembers && (collapsed
                 ? <ChevronRight className="session-group-chevron" size={12} aria-hidden="true" />
@@ -6188,8 +6203,10 @@ function TimemApp() {
                   team={(() => {
                     const id = activeSession.group_id;
                     const group = id ? sessionGroups.find((candidate) => candidate.id === id) : undefined;
-                    return group ? { id: group.id, name: group.name } : undefined;
+                    return group ? { id: group.id, name: group.name, has_system_prompt: group.has_system_prompt,
+                      lead_session_id: group.lead_session_id, needs_lead: group.needs_lead, lead_unled_legacy: group.lead_unled_legacy } : undefined;
                   })()}
+                  sessions={sessions}
                   disabled={!connected || !snapshotReady || runtimeLocked}
                   send={sendCommand}
                   forget={(id) => sentCommandsRef.current.delete(id)}
@@ -6985,6 +7002,26 @@ function TimemApp() {
           <ExternalAccessRecoveryDialog key={server.mem.space_dir}
             request={recoveryRequest} onClose={() => setRecoveryRequest(null)} />
         )}
+        {runtimeReady && !server?.restoring && (() => {
+          // The Host says which team needs a lead. A gap that is not
+          // pre-existing is asked at once, whatever the user is looking at;
+          // several such teams are resolved in the Host's order, one dialog
+          // at a time. A pre-existing unled team is asked when the user
+          // enters it (its Agent is the active one). The choice is mandatory
+          // in both cases: the dialog has no "later" and no Escape.
+          const entered = activeSession?.group_id ?? null;
+          const team = sessionGroups.find((group) => group.needs_lead
+            && (!group.lead_unled_legacy || group.id === entered));
+          if (!team) return null;
+          const members = teamMembers(sessions, team.id);
+          const requester = members.some(({ session_id }) => session_id === activeSession?.session_id)
+            ? activeSession!.session_id
+            : members[0]?.session_id;
+          if (!requester) return null;
+          return <TeamLeadRequiredDialog key={`${team.id}:${requester}`} group={team} requester={requester} members={members}
+            transport={{ disabled: runtimeLocked, send: sendCommand, forget: (id) => sentCommandsRef.current.delete(id),
+              reply: systemPromptReply as React.MutableRefObject<Map<string, (reply: never) => boolean>> }} />;
+        })()}
         {deleteEndpointCandidates.length > 0 && (
           <ModelEndpointDeleteDialog
             endpoints={deleteEndpointCandidates}

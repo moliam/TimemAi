@@ -2,20 +2,26 @@ import { useEffect, useId, useRef, useState, type MutableRefObject } from "react
 import { createPortal } from "react-dom";
 import { FilePenLine, LoaderCircle, LockKeyhole, RotateCcw, Users, X } from "lucide-react";
 import { useT, type StringKey } from "./i18n";
-import { clientId, type ClientCommand, type WireEvent } from "./protocol";
+import { clientId, type ClientCommand, type Session, type SessionGroup, type WireEvent } from "./protocol";
+import { TeamLeadPanel, teamMembers, type LeadReply } from "./session_team_lead";
 
 const MAX_BYTES = 8192;
 export type PromptReply =
   | Extract<WireEvent, { type: "session_system_prompt_result" }>
   | Extract<WireEvent, { type: "session_group_system_prompt_result" }>
+  | LeadReply
   | { request_id: string; error: string };
 
 type Props = {
   sessionId: string;
   sessionName: string;
   /** The Agent's team per the Host's current projection; `undefined` when
-   * it belongs to none. A change (move, leave) re-derives the tabs. */
-  team?: { id: string; name: string };
+   * it belongs to none. A change (move, leave) re-derives the tabs. The lead
+   * fields come with the Host's projection only. */
+  team?: SessionGroup;
+  /** Every Agent, for the team's member list (filtered to the team on each
+   * render; the Host's membership is the only source). */
+  sessions: readonly Pick<Session, "session_id" | "display_name" | "group_id" | "ordinal">[];
   disabled: boolean;
   send: (command: ClientCommand, id: string) => boolean;
   forget: (id: string) => void;
@@ -59,7 +65,7 @@ export function SessionSystemPromptButton(props: Props) {
   </>;
 }
 
-function PromptDialog({ sessionId, sessionName, team, onClose, ...transport }: Props & { onClose: () => void }) {
+function PromptDialog({ sessionId, sessionName, team, sessions, onClose, ...transport }: Props & { onClose: () => void }) {
   const t = useT();
   const titleId = useId();
   const baseId = useId();
@@ -125,6 +131,8 @@ function PromptDialog({ sessionId, sessionName, team, onClose, ...transport }: P
         aria-labelledby={scopes.length > 1 ? `${baseId}-tab-${scopes.indexOf(scope)}` : undefined}
         hidden={!selected}>
         <PromptEditor scope={scope} team={team} selected={selected} transport={{ ...transport, sessionId }} />
+        {scope.kind === "team" && team && <TeamLeadPanel group={team} requester={sessionId} members={teamMembers(sessions, team.id)}
+          transport={{ disabled: transport.disabled, send: transport.send, forget: transport.forget, reply: transport.reply as Props["reply"] }} />}
       </div>;
     })}
   </dialog>, document.body);
@@ -201,11 +209,13 @@ function PromptEditor({ scope, team, selected, transport: { disabled, send, forg
     const current = stopWaiting();
     setBusy(false);
     if ("error" in response) setError(errorLabel(response.error));
-    else {
+    else if ("text" in response) {
       setOriginal(response.text);
       setDraft(response.text);
       setSaved(current?.save === true);
     }
+    // Any other reply shape (a lead result, never registered under this
+    // editor's id) is ignored here; the request was disposed above.
     return true;
   };
   useEffect(() => {
