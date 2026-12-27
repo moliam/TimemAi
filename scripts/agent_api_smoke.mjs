@@ -136,6 +136,24 @@ await new Promise((r) => model.listen(0, "127.0.0.1", r));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const assert = (c, m) => { if (!c) throw new Error(`assert: ${m}`); };
+const claim = (body = {}, origin = localBase) => fetch(`${localBase}/api/external-access-recovery`, {
+  method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(25000),
+});
+async function connectProfile(session_id, profile, expectedError = null) {
+  const offer = await claim();
+  const { items, ticket, mem_epoch } = await offer.json();
+  assert(offer.ok && ticket && items.some(i => i.session_id === session_id && i.profile === profile && i.feishu),
+    `saved binding offered for connection: ${profile}`);
+  const start = await claim({ session_id, profile, ticket, mem_epoch });
+  const body = await start.json();
+  assert(expectedError ? start.status === 503 && body.error === expectedError : start.ok && body.feishu_running === true,
+    `explicit connect ${profile}: ${start.status} ${body.error ?? ""}`);
+}
+async function connectSaved(id, { status, body }, profiles = ["smoke-profile"]) {
+  assert(status === 200 && body.feishu_running === false && body.feishu_bindings?.length === profiles.length
+    && profiles.every(p => body.feishu_bindings.some(b => b.profile === p && b.running === false)), "save records bindings without starting them");
+  for (const profile of profiles) await connectProfile(id, profile);
+}
 const api = async (path, init = {}, base = localBase) => {
   const r = await fetch(`${base}/api/agent/v1${path}`, {
     signal: AbortSignal.timeout(10000), ...init,
@@ -571,12 +589,15 @@ try {
       await waitFor(() => localUserMessages, "local WebUI input reached model");
       assert(localUserMessages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("local-input-origin-marker")), "WebUI input retains the local user role even while HTTP access is enabled");
       await waitFor(async () => (await api(`/sessions/${a}/status`)).body.busy === false, "local Turn finished");
-      const connected = await settings(a, changes(general.body, false, "cli_smoke"));
-      assert(connected.status === 200 && connected.body.feishu_profile === "smoke-profile" && connected.body.feishu_running, `app ID resolves to running profile: ${JSON.stringify(connected)}`);
+      const saved = await settings(a, changes(general.body, false, "cli_smoke"));
+      assert(saved.body.feishu_profile === "smoke-profile" && !existsSync(`${managedReplies}.stop.pid`), `app ID resolves without spawning a listener: ${saved.status} ${saved.body.error} ${saved.body.feishu_profile} ${saved.body.feishu_running}`);
+      await connectSaved(a, saved);
       assert((await api(`/sessions/${a}/status`)).status === 404, "Feishu-only does not open general access");
       const bDefault = (await settings(b)).body;
       const conflict = await settings(b, changes(bDefault, false, "smoke-profile"));
-      assert(conflict.status === 200 && !conflict.body.feishu_running && conflict.body.feishu_error === "feishu_app_in_use", "same app cannot listen twice in one Host");
+      assert(conflict.status === 200 && conflict.body.feishu_running === false, "a conflicting binding can be saved");
+      await connectProfile(b, "smoke-profile", "feishu_app_in_use");
+      assert((await settings(b)).body.feishu_error === "feishu_app_in_use", "same app cannot listen twice in one Host");
       const snapshot = await (await fetch(`${localBase}/api/snapshot`)).json();
       const row = id => snapshot.sessions.find(s => s.session_id === id);
       assert(row(a).accepts_external_input && !row(b).accepts_external_input && !inputEvents(b).length, "only running Feishu bindings appear enabled on reconnect");
@@ -606,27 +627,36 @@ try {
       await waitFor(() => inputEvents(a).length > beforeDisable && inputEvents(a).at(-1)?.accepts_external_input === false, "disable clears the indicator");
       assert(disabled.status === 200 && !disabled.body.feishu_running && disabled.body.feishu_profile === null && (await api(`/sessions/${a}/status`)).status === 404, "disable revokes the binding and leaves ordinary API closed");
       await rm(`${managedReplies}.stop.pid`, { force: true });
-      const restarted = await settings(a, changes(disabled.body, false, "smoke-profile"));
-      assert(restarted.body.feishu_running, "restart managed listener for exit test");
+      await connectSaved(a, await settings(a, changes(disabled.body, false, "smoke-profile")));
       await waitFor(() => inputEvents(a).at(-1)?.accepts_external_input === true, "reconnected indicator");
+      const pidFile = `${managedReplies}.stop.pid`;
+      const readPid = () => Number(readFileSync(pidFile, "utf8"));
       const gatewayPid = await waitFor(() => {
-        const pid = Number(readFileSync(`${managedReplies}.stop.pid`, "utf8"));
+        const pid = readPid();
         return Number.isInteger(pid) && pid > 1 && pid;
       }, "isolated mock reports its managed gateway PID");
       process.kill(gatewayPid, "SIGKILL");
       await waitFor(() => inputEvents(a).at(-1)?.accepts_external_input === false, "killed gateway clears indicator without a settings read");
-      await waitFor(() => inputEvents(a).at(-1)?.accepts_external_input === true, "Host automatically restarts the listener without a PUT");
-      assert((await settings(a)).body.feishu_running, "recovered listener is reported running");
-      assert(Number(readFileSync(`${managedReplies}.stop.pid`, "utf8")) !== gatewayPid, "recovery starts a new gateway process");
-      writeFileSync(`${managedReplies}.stop`, "stop");
-      await waitFor(() => inputEvents(a).at(-1)?.accepts_external_input === false, "second exit");
-      const down = (await settings(a)).body;
-      assert(down.feishu_error === "feishu_gateway_reconnecting", "pending retry is visible");
-      assert((await settings(a, changes(down, false, null))).body.feishu_profile === null, "disable cancels pending recovery");
-      await rm(`${managedReplies}.stop`);
-      await sleep(3500);
-      assert(inputEvents(a).at(-1)?.accepts_external_input === false && !(await settings(a)).body.feishu_running, "explicit disable does not resurrect listener");
-      summary.externalAccess = ["sidebar-events", "listener-auto-restart", "disable-cancels-restart", "default-off", "general-per-Agent", "cross-origin", "stale-conflict", "app-id-resolution", "Feishu-only", "duplicate-app-refused", "owner-only", "no-shared-output", "readback", "disable"];
+      const disconnected = async () => {
+        const { status, body } = await settings(a);
+        assert(status === 200 && body.feishu_profile === "smoke-profile" && body.feishu_running === false
+          && body.feishu_error === "feishu_gateway_exited", "saved binding reports a disconnected gateway");
+      };
+      await disconnected();
+      const cursor = inputEvents(a).length;
+      // Former retries: 1s + 3s + 10s. The mock overwrites the PID even on a transient restart.
+      await sleep(16000);
+      assert(readPid() === gatewayPid && !inputEvents(a).slice(cursor).some(e => e.accepts_external_input),
+        "no replacement gateway or transient re-enable across the old retry window");
+      await disconnected();
+      await connectProfile(a, "smoke-profile");
+      await waitFor(() => readPid() > 1 && readPid() !== gatewayPid && inputEvents(a).at(-1)?.accepts_external_input === true,
+        "explicit reconnect starts a new managed child");
+      const restored = (await settings(a)).body;
+      assert(restored.feishu_running && !restored.feishu_error, "reconnected listener clears the exit error");
+      assert((await settings(a, changes(restored, false, null))).body.feishu_profile === null, "remove reconnected binding");
+      await waitFor(() => inputEvents(a).at(-1)?.accepts_external_input === false, "remove clears reconnected indicator");
+      summary.externalAccess = ["sidebar-events", "save-only", "no-auto-restart", "explicit-reconnect", "default-off", "general-per-Agent", "cross-origin", "stale-conflict", "app-id-resolution", "Feishu-only", "duplicate-app-refused", "owner-only", "no-shared-output", "readback", "disable"];
     } finally { await stop(); }
   }
   // One Agent, two bots and the General API at once: every request answers back to its own source.
@@ -648,7 +678,9 @@ try {
       assert(initial.body.profiles.length === 2 && initial.body.feishu_bindings.length === 0, `two local bots discovered: ${JSON.stringify(initial.body.profiles)}`);
       // Same request text reaches the Agent from the first bot and from the second bot; the
       // model sees them as two requests and answers each under its own key.
-      const both = await settings(a, multi(initial.body, true, ["smoke-profile", "second-profile"]));
+      const saved = await settings(a, multi(initial.body, true, ["smoke-profile", "second-profile"]));
+      await connectSaved(a, saved, ["smoke-profile", "second-profile"]);
+      const both = await settings(a);
       assert(both.status === 200 && both.body.feishu_bindings.length === 2 && binding(both.body, "smoke-profile")?.running && binding(both.body, "second-profile")?.running && both.body.general_enabled === true && both.body.feishu_running,
         `both bots listen next to General API: ${JSON.stringify(both.body.feishu_bindings)}`);
       const list = (old) => multi(old, true, ["smoke-profile", "second-profile"]);
@@ -754,7 +786,8 @@ try {
       const saved = await settings(a, { mem_epoch: initial.body.mem_epoch,
         previous: { general_enabled: initial.body.general_enabled, feishu_profiles: [], general_attachments_enabled: false },
         general_enabled: true, feishu_profiles: ["smoke-profile"], general_attachments_enabled: true });
-      assert(saved.status === 200 && saved.body.general_attachments_enabled === true && saved.body.general_enabled === true && saved.body.feishu_bindings?.[0]?.running,
+      await connectSaved(a, saved);
+      assert(saved.status === 200 && saved.body.general_attachments_enabled === true && saved.body.general_enabled === true,
         `General file access saved next to the managed binding: ${JSON.stringify(saved.body)}`);
       const reread = (await settings(a)).body;
       assert(reread.general_attachments_enabled === true && reread.general_enabled === true, "file access reads back from the Host");
@@ -798,7 +831,8 @@ try {
       const initial = await settings(a);
       const saved = await settings(a, { mem_epoch: initial.body.mem_epoch, previous: { general_enabled: initial.body.general_enabled, feishu_profiles: [] },
         general_enabled: false, feishu_profiles: ["smoke-profile"] });
-      assert(saved.status === 200 && saved.body.feishu_bindings?.[0]?.running, `bulk bot listens: ${JSON.stringify(saved.body.feishu_bindings)}`);
+      await connectSaved(a, saved);
+      assert(saved.status === 200, `bulk bot listens: ${JSON.stringify(saved.body.feishu_bindings)}`);
       // Six messages arrive in event order; the gateway submits all six without
       // waiting for a free waiter (4 slots + queue), the model holds 1-4.
       await waitFor(() => scopedPrompts.filter((f) => f.includes("bulk-hold-marker-4")).length > 0 && scopedPrompts.some((f) => f.includes("bulk-fast-marker-9")), "all six bulk requests reached the model");
@@ -842,7 +876,8 @@ try {
       const initial = await settings(a);
       const saved = await settings(a, { mem_epoch: initial.body.mem_epoch, previous: { general_enabled: initial.body.general_enabled, feishu_profiles: [] },
         general_enabled: false, feishu_profiles: ["smoke-profile"] });
-      assert(saved.status === 200 && saved.body.feishu_bindings?.[0]?.running, `33-burst bot listens: ${JSON.stringify(saved.body.feishu_bindings)}`);
+      await connectSaved(a, saved);
+      assert(saved.status === 200, `33-burst bot listens: ${JSON.stringify(saved.body.feishu_bindings)}`);
       // The gateway's bound is 4 waiters + 32 queued = 36 in flight, so all 33
       // are admitted without a busy refusal; the model sees them in rounds.
       await waitFor(() => answered().length === 33, "all 33 requests answered", 120000);
@@ -866,9 +901,7 @@ try {
   {
     let host = await startHost({ enabled: false, managed: true, sessionCount: 2 });
     const [a, b] = host.sessionIds;
-    const claim = (body = {}, origin = localBase) => fetch(`${localBase}/api/external-access-recovery`, {
-      method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(25000),
-    });
+
     const settings = id => `${localBase}/api/external-access/${id}`;
     try {
       for (const id of [a, b]) {
@@ -882,9 +915,9 @@ try {
       await host.stop(true);
       host = await startHost({ reuseMem: host.mem, enabled: false, managed: true, sessionCount: 0 });
       assert((await claim({}, "https://other.test")).status === 401, "cross-origin cannot consume prompt");
-      const offers = await Promise.all([claim(), claim()].map(async r => (await r).json()));
-      const { items, ticket, mem_epoch } = offers.find(o => o.items.length);
-      assert(offers.filter(o => !o.items.length).length === 1 && items.length === 2, "only one browser receives recovery");
+      const offered = await (await claim()).json();
+      const { items, ticket, mem_epoch } = await (await claim()).json();
+      assert(offered.items.length === 2 && items.length === 2, "reopening the list still offers disconnected bindings");
       assert(items.some(i => i.session_id === a && i.feishu && !i.general) && items.some(i => i.session_id === b && i.general && !i.feishu), "distinguish saved listener and live API");
       assert(!(await (await fetch(settings(a))).json()).feishu_running, "claim does not connect");
       // Recovery rows are per binding: a start names the Agent and the local profile.

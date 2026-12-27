@@ -256,6 +256,10 @@ blocked so it cannot reveal the latest answer from an unrelated message.
   submit, duplicate, busy 409, outputs, bounded wait, final answer and Feishu
   private-text filtering/redelivery, sender names, follow-up context, group mention
   filtering, thread replies, `/status` and `/outputs` with a mock `lark-cli`.
+  The managed-listener test saves without connecting, explicitly confirms
+  the saved profile, kills only the disposable mock gateway, then waits 16 s
+  (past the former 1 + 3 + 10 s retries) before reconnecting explicitly.
+  Allow for this quiet interval; no real Feishu account is required.
 
 ### Non-loopback TCP and concurrent submissions (Linux)
 
