@@ -217,12 +217,22 @@ fn calls_with(cli: &FakeCli, part: &str) -> usize {
         .count()
 }
 
-fn download_dirs() -> usize {
-    std::fs::read_dir(std::env::temp_dir())
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with("timem-feishu-"))
-        .count()
+/// Check only the directories assigned to this fixture's downloads. The
+/// shared temp directory can contain artifacts from other tests or Hosts.
+fn assert_download_dirs_removed(cli: &FakeCli, expected: usize) {
+    let log = std::fs::read_to_string(cli.root.join("downloads.log")).unwrap();
+    assert_eq!(log.lines().count(), expected, "download paths: {log:?}");
+    for path in log.lines().map(std::path::Path::new) {
+        assert!(
+            path.is_absolute(),
+            "expected an absolute output path: {path:?}"
+        );
+        let dir = path.parent().expect("download output has no parent");
+        assert!(
+            !dir.try_exists().unwrap(),
+            "download directory not removed: {dir:?}"
+        );
+    }
 }
 
 /// The `mget` reply in the real CLI's shape: `data.messages[]`, each with
@@ -285,7 +295,7 @@ async fn a_png_image_follows_the_text_through_two_cli_hops() {
         1,
         "one download for one image"
     );
-    assert_eq!(download_dirs(), 0, "the download directory is removed");
+    assert_download_dirs_removed(&cli, 1);
     assert!(
         cli.replies().is_empty(),
         "no notice for a supported attachment"
@@ -327,11 +337,7 @@ async fn an_oversize_download_is_refused_and_its_directory_is_removed() {
         "a failed CLI call is a failed download, in the user's words: {notice}"
     );
     // RLIMIT_FSIZE cut the write short: the CLI failed, nothing stays behind.
-    assert_eq!(
-        download_dirs(),
-        0,
-        "the download directory is removed on every path"
-    );
+    assert_download_dirs_removed(&cli, 1);
 }
 
 /// A file the Web UI would accept locally (a PDF, not a PNG or TXT) reaches
@@ -364,7 +370,7 @@ async fn a_pdf_file_follows_the_text_and_reaches_the_agent_as_its_bytes() {
         0,
         "the event named the key"
     );
-    assert_eq!(download_dirs(), 0, "the download directory is removed");
+    assert_download_dirs_removed(&cli, 1);
     assert!(cli.replies().is_empty(), "no notice for a taken file");
 }
 
@@ -494,7 +500,7 @@ async fn a_failed_download_keeps_its_caption_as_the_request() {
         })
     })
     .await;
-    assert_eq!(download_dirs(), 0, "the download directory is removed");
+    assert_download_dirs_removed(&cli, 1);
 }
 
 /// A placeholder with no caption and a download that fails: nothing is
@@ -1509,7 +1515,7 @@ async fn a_saved_path_outside_the_resource_directory_is_refused() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(api::admitted(&state, &id).is_empty(), "nothing admitted");
     assert_eq!(cli.replies().len(), 1, "{:?}", cli.replies());
-    assert_eq!(download_dirs(), 0, "the download directory is removed");
+    assert_download_dirs_removed(&cli, 1);
 }
 
 /// A post with words whose one file is saved outside its directory: the

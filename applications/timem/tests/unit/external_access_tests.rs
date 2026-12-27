@@ -197,6 +197,9 @@ case "$1" in
           [ "$prev" = "--file-key" ] && fkey="$arg"
           prev="$arg"
         done
+        # Record this fixture's exact output path before either success or failure.
+        [ -n "$out" ] || exit 1
+        printf '%s\n' "$out" >> "$FAKE_DIR/downloads.log" || exit 1
         # One payload for all resources ($FAKE_DIR/payload.bin), or one per
         # resource ($FAKE_DIR/payloads/<file-key>); download_fail/<file-key>
         # fails just that resource.
