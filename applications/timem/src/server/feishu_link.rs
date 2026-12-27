@@ -187,6 +187,15 @@ impl Drop for Link {
     }
 }
 
+/// The prefix of the stderr line `lark-cli event consume <event>` prints
+/// once it is subscribed; the whole line is compared exactly against
+/// `ready_marker`, so a ready marker for another event key never passes.
+const READY_PREFIX: &str = "[event] ready event_key=";
+
+fn ready_marker(event: &str) -> String {
+    format!("{READY_PREFIX}{event}")
+}
+
 /// Start the consumer for `identity` and its task. The identity is resolved
 /// again and the consumer gate checked exactly as every start is; the child
 /// must print the ready marker on stderr within the start budget, and a child
@@ -247,18 +256,27 @@ pub(super) async fn start(
     let mut stderr = BufReader::new(stderr);
     let ready = timeout(START_TIMEOUT, async {
         let mut line = Vec::new();
+        let expected = ready_marker(feishu_process::EVENT);
         loop {
             line.clear();
             // Bounded before it reads: a child that prints without a newline
             // cannot make the Host allocate past MAX_LINE.
             match read_bounded_line(&mut stderr, &mut line, MAX_LINE).await {
                 Ok(LineRead::Complete) => {}
-                Ok(LineRead::Eof | LineRead::Overlong) | Err(_) => return Err(()),
+                Ok(LineRead::Eof | LineRead::Overlong) | Err(_) => return Err(false),
             }
             let text = String::from_utf8_lossy(&line);
             let text = text.trim_end_matches(['\r', '\n']);
-            if text.starts_with("[event] ready event_key=") {
+            // Exactly the subscription this Host asked for. A ready marker
+            // for another event key means the consumer is subscribed to
+            // something this Agent does not serve: it ends the start at
+            // once instead of waiting out the budget for a line that never
+            // comes. Other lines are the CLI's diagnostics and are skipped.
+            if text == expected {
                 return Ok(());
+            }
+            if text.starts_with(READY_PREFIX) {
+                return Err(true);
             }
         }
     })
@@ -269,6 +287,10 @@ pub(super) async fn start(
             child.stop().await;
             return Err(match ready {
                 Err(_) => "feishu_gateway_start_timeout",
+                // A subscription to another event is a CLI that no longer
+                // serves the contract; name it apart from a child that
+                // printed nothing usable.
+                Ok(Err(true)) => "feishu_gateway_event_mismatch",
                 _ => "feishu_gateway_start_failed",
             });
         }

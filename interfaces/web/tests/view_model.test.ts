@@ -101,6 +101,7 @@ import {
   upsertTurn,
   sameWorkspaceSessions,
   suggestSessionWorkspaces,
+  externalInputMark,
 } from "../src/view_model";
 
 const activeProjection = (
@@ -6288,5 +6289,21 @@ describe("sessionContextReading", () => {
     active.events = [responseEvent(10, { prompt_tokens: "x" }), responseEvent(11, { prompt_tokens: 1, parts: "no" })];
     current.turns = [active];
     expect(sessionContextReading(current)?.composition).toBeUndefined();
+  });
+});
+
+describe("external input mark", () => {
+  const session = (extra: Record<string, unknown>) => ({ session_id: "s", state: "ready", ...extra }) as unknown as Session;
+  it("claims a channel only from the Host's projection", () => {
+    expect(externalInputMark(session({ external_input: { general_api: false, feishu: { listening: 2, total: 2 } } }))).toEqual({ kind: "feishu", listening: 2, total: 2, general_api: false });
+    expect(externalInputMark(session({ external_input: { general_api: true, feishu: { listening: 1, total: 3 } } }))).toEqual({ kind: "feishu-partial", listening: 1, total: 3, general_api: true });
+    expect(externalInputMark(session({ external_input: { general_api: false, feishu: { listening: 0, total: 1 } } }))).toEqual({ kind: "feishu-stopped", total: 1, general_api: false });
+    expect(externalInputMark(session({ external_input: { general_api: true, feishu: { listening: 0, total: 0 } } }))).toEqual({ kind: "api" });
+    expect(externalInputMark(session({ external_input: { general_api: false, feishu: { listening: 0, total: 0 } } }))).toEqual({ kind: "none" });
+  });
+  it("reads the single bit as no channel, whatever it says", () => {
+    expect(externalInputMark(session({ accepts_external_input: true }))).toEqual({ kind: "legacy", accepts: true });
+    expect(externalInputMark(session({ accepts_external_input: false }))).toEqual({ kind: "legacy", accepts: false });
+    expect(externalInputMark(session({}))).toEqual({ kind: "legacy", accepts: false });
   });
 });

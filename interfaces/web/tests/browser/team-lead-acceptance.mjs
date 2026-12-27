@@ -292,7 +292,9 @@ async function startHost() {
     /** Re-broadcast the team list after a scripted Host-side change. */
     groupsUpdated,
     status(sid, state, external) {
-      const update = session(sid, names.get(sid), { ...sessionView(sid), state, accepts_external_input: external });
+      // `external` is a Feishu listener the Host projects (1/1), so the mark
+      // stays while the row works; a bare bit would be an older Host's.
+      const update = session(sid, names.get(sid), { ...sessionView(sid), state, accepts_external_input: external, external_input: { general_api: false, feishu: { listening: external ? 1 : 0, total: external ? 1 : 0 } } });
       if (state === "working") {
         update.active_turn_id = `turn-${sid}`;
         update.turns = [{ ...idleTurn(sid), state, final_answer: null, completion: null }];

@@ -71,12 +71,16 @@ impl Drop for Link { /* cancel + SIGKILL the private process group, as today */ 
 as `feishu_process::start` does today, then spawns
 `lark-cli [--profile P] event consume im.message.receive_v1 --as bot` with
 stdin piped (closing it ends the child), stdout piped (one JSON per line),
-stderr piped (the task blocks on the `[event] ready event_key=…` line within
+stderr piped (the task blocks for the exact line `[event] ready event_key=im.message.receive_v1` — a ready line for any other key ends the start at once as `feishu_gateway_event_mismatch` — within
 the existing 12 s start budget; `--quiet` is never passed because it hides
 that marker; `--timeout`/`--max-events` are never passed because a bounded
 run ignores stdin EOF). Only after the ready line does `activate` land the
 binding, so a child that never becomes ready is killed and recorded as
-`feishu_gateway_start_failed`.
+`feishu_gateway_start_failed` (or `feishu_gateway_event_mismatch` when it
+reports a ready line for another event key). A child that ends between its
+ready line and that landing is never adopted: `adopt` refuses it with
+`feishu_gateway_exited`, records no row and no reconnect intent, and the
+start answers not running.
 
 ### The task body
 
@@ -133,8 +137,9 @@ an await.
    50 chars).
 9. **Exit**: when the child's stdout ends or the task is cancelled, the task
    marks the binding `feishu_gateway_exited` (unless cancelled by the Host,
-   which is a deliberate stop), recomputes the Agent's
-   `accepts_external_input` from its other bindings, and returns. Nothing
+   which is a deliberate stop), recomputes the Agent's per-channel
+   `external_input` projection (and with it `accepts_external_input`) from
+   its other bindings, and returns. Nothing
    restarts it (E6 semantics A and B). `supervise_gateways` is removed: the
    task's own completion is the exit signal.
 

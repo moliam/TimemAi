@@ -211,9 +211,22 @@ export type SessionModelTelemetryProjection = {
   };
 };
 
+/** Host-computed external input, per channel. `feishu.listening` counts the
+ * bindings whose consumer confirmed its subscription and has not exited;
+ * `feishu.total` counts every saved binding, connected or not. Older Hosts
+ * omit the whole object: the client then shows no channel mark (the single
+ * `accepts_external_input` bit names no channel, and unknown is not
+ * listening). */
+export type ExternalInputProjection = {
+  general_api: boolean;
+  feishu: { listening: number; total: number };
+};
+
 export type Session = {
   session_id: string;
+  /** Any channel admits a request; kept for older Hosts and older clients. */
   accepts_external_input?: boolean;
+  external_input?: ExternalInputProjection;
   /** Host creation time; older Hosts may omit it. */
   created_at_ms?: number;
   /** Latest turn activity when the hello budget omits turns. Not view focus. */
@@ -932,7 +945,12 @@ export type WireEvent =
     }
   | { type: "session_created"; session: Session }
   | { type: "session_updated"; session: Session }
-  | { type: "session_external_input_changed"; session_id: string; accepts_external_input: boolean }
+  | {
+      type: "session_external_input_changed";
+      session_id: string;
+      accepts_external_input: boolean;
+      external_input?: ExternalInputProjection;
+    }
   | { type: "session_renamed"; session_id: string; display_name: string }
   | {
       type: "session_memo_updated";

@@ -4691,9 +4691,37 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .session-row.accepts-external-input { --external-ink: #81bef7; --external-breath: #4fe3c4; }
 :root[data-theme="light"] .session-row.accepts-external-input { --external-ink: #2166a5; --external-breath: #0f8f7a; }
 .session-row.accepts-external-input .session-external-icon {
+  position: relative;
   width: 16px;
   height: 16px;
   color: var(--external-ink);
+}
+/* The General API alone: the code glyph in the same slot, a different ink so
+   it is never read as a Feishu listener. */
+.session-row.accepts-external-input .session-external-icon.external-api { color: var(--management-accent); }
+/* A saved Feishu binding that is not listening: the broken link, muted; with
+   the General API open the code glyph is kept and the badge carries the
+   "not listening" part. */
+.session-row.accepts-external-input .session-external-icon.external-stopped { color: var(--management-muted); }
+/* The badge of a mark that is only partly there: a small hollow ring at the
+   glyph's corner, inside the 16px slot (no row growth), a shape and not a
+   colour alone. */
+.session-external-badge {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 6px;
+  height: 6px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: var(--management-card);
+  border: 1.5px solid var(--external-breath);
+}
+.session-external-icon.external-stopped .session-external-badge {
+  border-color: var(--management-muted);
+  /* A dash, not a ring: "none listening" reads differently from "some". */
+  border-radius: 1px;
+  transform: rotate(-45deg);
 }
 /* A working external-input Agent keeps its globe mark and breathes through a
    slow colour cycle instead of the amber working dot every other Agent shows. */

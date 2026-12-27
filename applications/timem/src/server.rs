@@ -850,6 +850,9 @@ struct WebSession {
     #[serde(skip)]
     file_generation: Arc<()>,
     // Effective Host projection only. A saved Feishu profile is not a listener.
+    // The per-channel projection the sidebar shows; `accepts_external_input`
+    // is its "any channel" bit, kept for older clients.
+    external_input: external_access::ExternalInputProjection,
     accepts_external_input: bool,
     contexts: Vec<WebContext>,
     workers: Vec<WebWorker>,
@@ -1563,6 +1566,7 @@ enum WireEvent {
     SessionExternalInputChanged {
         session_id: String,
         accepts_external_input: bool,
+        external_input: external_access::ExternalInputProjection,
     },
     SessionRenamed {
         session_id: String,
@@ -8932,6 +8936,13 @@ fn create_session_in_group(
                 user_system_prompt: String::new(),
                 external_access: Default::default(),
                 file_generation: Default::default(),
+                external_input: external_access::ExternalInputProjection {
+                    general_api: state.agent_api.enabled(),
+                    feishu: external_access::FeishuListeners {
+                        listening: 0,
+                        total: 0,
+                    },
+                },
                 accepts_external_input: state.agent_api.enabled(),
                 created_at_ms: now_ms_i64(),
                 omitted_turn_activity_at_ms: None,
@@ -10028,6 +10039,19 @@ fn restore_stored_session(
                 user_system_prompt: stored.user_system_prompt.clone(),
                 external_access: stored.external_access.clone(),
                 file_generation: Default::default(),
+                // Cold restore: nothing has a listener until the user
+                // reconnects, and the saved bindings count as `total`.
+                external_input: external_access::ExternalInputProjection {
+                    general_api: external_access::general_enabled(
+                        &stored.external_access,
+                        state.agent_api.enabled(),
+                    ),
+                    feishu: external_access::FeishuListeners {
+                        listening: 0,
+                        total: u32::try_from(stored.external_access.feishu_bindings().len())
+                            .unwrap_or(u32::MAX),
+                    },
+                },
                 accepts_external_input: external_access::general_enabled(
                     &stored.external_access,
                     state.agent_api.enabled(),
@@ -18919,6 +18943,7 @@ fn commit_model_endpoint_candidate(
             "session_not_found".to_string(),
         ));
     };
+    candidate.external_input = session.external_input;
     candidate.accepts_external_input = session.accepts_external_input;
     candidate
         .external_access

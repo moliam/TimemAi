@@ -15,6 +15,9 @@ export { getLocale, setLocale, useLocale, LOCALE_STORAGE_KEY } from "./locale";
 
 export type TParams = Record<string, string | number>;
 
+/** The translation function as helpers outside React receive it. */
+export type TFunction = (key: StringKey, params?: TParams) => string;
+
 function interpolate(template: string, params: TParams | undefined): string {
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, name: string) =>

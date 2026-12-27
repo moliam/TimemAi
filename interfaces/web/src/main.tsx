@@ -5,6 +5,8 @@ import { confirmedDrawings, ConfirmedDiagrams, probeDiagram, renderProbe, SVG_RE
 import { useThrottledValue } from "./use_throttled_value";
 import { DefaultSkillSettings, SkillButton, type SkillCommand, type SkillListener, type SkillTransport } from "./skill_panel";
 import { GlobeCheck } from "./globe_check_icon";
+import { externalInputMark, type ExternalInputMark } from "./view_model";
+import { t as i18nT, type TFunction } from "./i18n";
 import { ExternalAccessPanel } from "./external_access_panel";
 import { ChoiceCard, type ChoiceReply } from "./choice_card";
 import { compactThinkingTail } from "./thinking_preview";
@@ -65,6 +67,7 @@ import {
   BriefcaseBusiness,
   Check,
   CheckCheck,
+  Code2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -107,6 +110,7 @@ import {
   Pencil,
   Play,
   Plug,
+  Unplug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -440,6 +444,76 @@ type PendingSessionApiKeyCommand = {
   sessionId: string;
   timeoutId: number;
 };
+/** The sidebar text of an Agent's external-input mark. Feishu is "listening"
+ * only while the Host counts a listener, and the count is shown; the General
+ * API is named only when it is effective. `legacy` (an older Host's single
+ * bit) and `none` claim nothing. */
+function externalMarkText(mark: ExternalInputMark, t: TFunction): string | undefined {
+  switch (mark.kind) {
+    case "feishu":
+    case "feishu-partial":
+      return t("externalAccess.feishuListening", {
+        listening: mark.listening,
+        total: mark.total,
+        api: t(mark.general_api ? "externalAccess.apiSuffix" : "externalAccess.apiOffSuffix"),
+      });
+    case "feishu-stopped":
+      return t("externalAccess.feishuStopped", {
+        total: mark.total,
+        api: t(mark.general_api ? "externalAccess.apiSuffix" : "externalAccess.apiOffSuffix"),
+      });
+    case "api":
+      return t("externalAccess.apiOnly");
+    case "none":
+    case "legacy":
+      return undefined;
+  }
+}
+
+/** The mark's state class: a listener that is only partly there, or a saved
+ * binding that is not listening, is told apart from "all listening". */
+function externalMarkClass(mark: ExternalInputMark): string {
+  switch (mark.kind) {
+    case "feishu-partial": return "external-partial";
+    case "feishu-stopped": return "external-stopped";
+    case "api": return "external-api";
+    default: return "";
+  }
+}
+
+/** The glyph of the mark, in the same 16px slot as every row icon. The globe
+ * with a check means "every saved binding is listening" and nothing else:
+ * a partly listening Agent keeps that globe and adds a badge, an Agent
+ * with no listener shows a broken link (or the code glyph when the General
+ * API is still open) with the same badge, and the General API alone takes
+ * the code glyph without one. Nothing renders for a mark that claims
+ * nothing. */
+function ExternalInputGlyph({ mark }: { mark: ExternalInputMark }) {
+  switch (mark.kind) {
+    case "feishu":
+      return <GlobeCheck size={16} aria-hidden="true" />;
+    case "feishu-partial":
+      return (
+        <>
+          <GlobeCheck size={16} aria-hidden="true" />
+          <span className="session-external-badge" aria-hidden="true" />
+        </>
+      );
+    case "feishu-stopped":
+      return (
+        <>
+          {mark.general_api ? <Code2 size={16} aria-hidden="true" /> : <Unplug size={16} aria-hidden="true" />}
+          <span className="session-external-badge" aria-hidden="true" />
+        </>
+      );
+    case "api":
+      return <Code2 size={16} aria-hidden="true" />;
+    case "none":
+    case "legacy":
+      return null;
+  }
+}
+
 function memSwitchRunningSessionCount(sessions: Session[]) {
   return sessions.filter(
     (session) =>
@@ -2784,7 +2858,15 @@ function TimemApp() {
       if (event.type === "session_external_input_changed") {
         setSessions((current) => current.map((session) =>
           session.session_id === event.session_id
-            ? { ...session, accepts_external_input: event.accepts_external_input }
+            ? {
+                ...session,
+                accepts_external_input: event.accepts_external_input,
+                // Only the Host's projection names a channel; an event
+                // without it (older Host) leaves the field absent, and a
+                // mark that was shown from an earlier projection clears:
+                // unknown is not listening.
+                external_input: event.external_input,
+              }
             : session,
         ));
         return;
@@ -4802,8 +4884,14 @@ function TimemApp() {
                                         );
                                       const visuallyWorking =
                                         sessionVisuallyWorking(session);
-                                      const externalHint = session.accepts_external_input === true
-                                        ? t("externalAccess.inputHint") : undefined;
+                                      // What the mark may claim comes from the
+                                      // Host's per-channel projection; the
+                                      // client names no channel on its own.
+                                      // The mark also waits for the Host's
+                                      // snapshot: a reconnecting client shows
+                                      // no channel it cannot currently vouch for.
+                                      const externalMark = runtimeReady ? externalInputMark(session) : { kind: "none" as const };
+                                      const externalHint = externalMarkText(externalMark, t);
                                       const statusIcon = visuallyWorking ? (
                                         <span
                                           className="session-working-icon"
@@ -4969,8 +5057,12 @@ function TimemApp() {
                                                 }}
                                               >
                                                 {externalHint ? (
-                                                  <span className="session-member-icon session-external-icon" title={externalHint}>
-                                                    <GlobeCheck size={16} aria-hidden="true" />
+                                                  <span
+                                                    className={`session-member-icon session-external-icon ${externalMarkClass(externalMark)}`}
+                                                    title={externalHint}
+                                                    data-external-mark={externalMark.kind}
+                                                  >
+                                                    <ExternalInputGlyph mark={externalMark} />
                                                   </span>
                                                 ) : (
                                                   // Standalone Agents share the team row's robot mark so every

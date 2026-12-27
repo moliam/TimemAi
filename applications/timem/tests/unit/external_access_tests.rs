@@ -105,7 +105,16 @@ case "$1" in
         case "$*" in
           *--dry-run*) echo "{\"ok\":true,\"dry_run\":true,\"data\":{\"decision\":{\"status\":\"ready\",\"event_key\":\"$3\",\"identity\":\"bot\"}}}" ;;
           *) if [ -f "$FAKE_DIR/consume_fail" ]; then echo "consumer refused" >&2; exit 1; fi
-             echo "[event] ready event_key=$3" >&2; echo "$$" > "$FAKE_DIR/consume_pid.$P"
+             # Decide and record everything before the ready marker: once it
+             # is out, the Host may kill this child at once (a wrong key), so
+             # nothing may be written or read after it that a test relies on.
+             if [ -f "$FAKE_DIR/ready_key" ]; then rk="$(cat "$FAKE_DIR/ready_key")"; else rk="$3"; fi
+             echo "$$" > "$FAKE_DIR/consume_pid.$P"
+             [ -f "$FAKE_DIR/ready_then_eof" ] && armed=1 || armed=0
+             echo "[event] ready event_key=$rk" >&2
+             # Armed: the event stream ends when the test writes close_stream,
+             # while the process stays alive.
+             if [ "$armed" = 1 ]; then while [ ! -f "$FAKE_DIR/close_stream" ]; do sleep 0.02; done; exec 1>&-; fi
              # Like the real consumer, end when stdin closes.
              # (`&` gives a background job /dev/null as stdin, so the
              # consumer's own stdin is duplicated first.)
@@ -1970,4 +1979,453 @@ async fn automatic_recovery_only_lists_lost_connections_and_preserves_manual_tic
     assert!(matches!(take(reconnect, Purpose::Auto), Err(CONFLICT)));
     assert!(take(ticket, Purpose::Manual).is_ok());
     assert_eq!(consume_children(&cli), 0);
+}
+
+// ---- Per-channel external input projection -------------------------------
+//
+// The sidebar shows one mark per Agent. The Host decides what that mark may
+// claim, per channel: a Feishu listener is a consumer that printed its ready
+// marker and has not exited (a binding-table entry with a link), `total` is
+// every saved binding (connected or not), and the General API is the
+// effective flag. The single `accepts_external_input` bit stays for older
+// clients and is exactly "any channel". These tests read the projection and
+// the published event, never a profile or a credential.
+
+type Projection = (ExternalInputProjection, bool);
+
+fn projection_of(state: &AppState, id: &str) -> Projection {
+    let sessions = state.sessions.lock().unwrap();
+    let session = &sessions[id];
+    (session.external_input, session.accepts_external_input)
+}
+
+/// Project `id` the way a settings PUT does: under MEM → sessions → table
+/// with the live epoch the caller holds.
+fn project_like_a_put(state: &AppState, id: &str) {
+    let live_epoch = state.mem_epoch.read().unwrap();
+    let mut sessions = state.sessions.lock().unwrap();
+    let table = state.external_access.locked().unwrap();
+    let session = sessions.get_mut(id).unwrap();
+    project_input(state, session, &table, *live_epoch);
+}
+
+/// The next `session_external_input_changed` of `id` after `after`, as
+/// JSON. Subscribe before the step that publishes: a broadcast channel
+/// delivers to the receivers that exist when the event is published.
+async fn input_event_after(
+    _state: &AppState,
+    mut receiver: tokio::sync::broadcast::Receiver<crate::server::WireEvent>,
+    id: &str,
+    after: u64,
+) -> serde_json::Value {
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let event = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            receiver.recv(),
+        )
+        .await
+        .expect("the Host publishes the change")
+        .expect("the event channel is live");
+        let crate::server::WireEvent::SemanticEvent { event_seq, event } = event else {
+            continue;
+        };
+        if event_seq <= after {
+            continue;
+        }
+        let event = serde_json::to_value(&*event).unwrap();
+        if event["type"] == "session_external_input_changed" && event["session_id"] == id {
+            return event;
+        }
+    }
+}
+
+/// Insert a connection for `(id, profile)` and project as the adopt does.
+async fn connect(state: &AppState, id: &str, profile: &str, app_id: &str) -> u64 {
+    let epoch = *state.mem_epoch.read().unwrap();
+    let link = test_api::live_link(state, id, profile, app_id, epoch).await;
+    test_api::insert_live_binding(state, id, profile, app_id, epoch, link);
+    project_like_a_put(state, id);
+    epoch
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_listener_is_counted_per_channel_and_its_exit_keeps_the_api_channel() {
+    let _cli = FakeCli::install();
+    let mut state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    // General API inherited from the Host default: open before anything
+    // connects. The old bit is true from here on and never moves again in
+    // this test; only the per-channel projection does.
+    state.agent_api = Arc::new(crate::server::agent_api::AgentApi::new(true));
+    assert!(
+        state.agent_api.enabled(),
+        "the fixture Host enables the API"
+    );
+    project_like_a_put(&state, "session-0");
+    let saved_not_connected = (
+        ExternalInputProjection {
+            general_api: true,
+            feishu: FeishuListeners {
+                listening: 0,
+                total: 1,
+            },
+        },
+        true,
+    );
+    assert_eq!(projection_of(&state, "session-0"), saved_not_connected);
+
+    connect(&state, "session-0", "team-a", "cli_a").await;
+    let listening = (
+        ExternalInputProjection {
+            general_api: true,
+            feishu: FeishuListeners {
+                listening: 1,
+                total: 1,
+            },
+        },
+        true,
+    );
+    assert_eq!(
+        projection_of(&state, "session-0"),
+        listening,
+        "a ready consumer is a listener"
+    );
+
+    // The consumer dies on its own: the task retires the row and projects.
+    let after = state.semantic_delivery.baseline();
+    let receiver = state.events.subscribe();
+    {
+        let mut table = state.external_access.locked().unwrap();
+        table
+            .bindings
+            .get_mut(&Key::new("session-0", "team-a"))
+            .unwrap()
+            .link
+            .as_ref()
+            .unwrap()
+            .kill_for_test();
+    }
+    let event = input_event_after(&state, receiver, "session-0", after).await;
+    let live_epoch = *state.mem_epoch.read().unwrap();
+    assert!(
+        test_api::wait_retired(&state, "session-0", "team-a", live_epoch).await,
+        "the task retired its own row"
+    );
+    assert_eq!(
+        event["accepts_external_input"], true,
+        "the bit alone would say nothing changed"
+    );
+    assert_eq!(
+        event["external_input"],
+        json!({ "general_api": true, "feishu": { "listening": 0, "total": 1 } }),
+        "the event names the channel that went away"
+    );
+    assert_eq!(
+        projection_of(&state, "session-0"),
+        saved_not_connected,
+        "snapshot and event agree: stopped with a saved binding is not 'no binding'"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_listeners_are_counted_and_only_this_agents_bindings_count() {
+    let _cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| ExternalAccessSettings::default(), 2);
+    let two = saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")]);
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("session-0")
+        .unwrap()
+        .external_access = two;
+    // session-1 binds the profile the fake CLI knows (`team-b`/`cli_b`).
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("session-1")
+        .unwrap()
+        .external_access = saved_feishu("team-b", "cli_b");
+    project_like_a_put(&state, "session-0");
+    assert_eq!(
+        projection_of(&state, "session-0"),
+        (
+            ExternalInputProjection {
+                general_api: false,
+                feishu: FeishuListeners {
+                    listening: 0,
+                    total: 2
+                }
+            },
+            false,
+        ),
+        "all stopped: the bit is false, total still counts both"
+    );
+    connect(&state, "session-0", "team-a", "cli_a").await;
+    assert_eq!(
+        projection_of(&state, "session-0"),
+        (
+            ExternalInputProjection {
+                general_api: false,
+                feishu: FeishuListeners {
+                    listening: 1,
+                    total: 2
+                }
+            },
+            true,
+        ),
+        "one of two listening is 1/2, never presented as all"
+    );
+    connect(&state, "session-1", "team-b", "cli_b").await;
+    project_like_a_put(&state, "session-0");
+    assert_eq!(
+        projection_of(&state, "session-0").0.feishu.listening,
+        1,
+        "another Agent's listener never counts here"
+    );
+    assert_eq!(
+        projection_of(&state, "session-1").0.feishu,
+        FeishuListeners {
+            listening: 1,
+            total: 1
+        }
+    );
+}
+
+#[tokio::test]
+async fn nothing_published_when_no_channel_changes_and_no_bindings_means_zero_total() {
+    let _cli = NoCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| ExternalAccessSettings::default(), 1);
+    project_like_a_put(&state, "session-0");
+    let first = projection_of(&state, "session-0");
+    assert_eq!(
+        first.0.feishu,
+        FeishuListeners {
+            listening: 0,
+            total: 0
+        },
+        "no binding at all"
+    );
+    let after_first = state.semantic_delivery.baseline();
+    project_like_a_put(&state, "session-0");
+    assert_eq!(projection_of(&state, "session-0"), first);
+    assert_eq!(
+        state.semantic_delivery.baseline(),
+        after_first,
+        "an unchanged projection publishes nothing"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_ready_marker_for_another_event_key_is_not_a_listener() {
+    let cli = FakeCli::install();
+    // The consumer reports a subscription this Host never asked for.
+    std::fs::write(cli.root.join("ready_key"), "im.message.receive_v1_wrong").unwrap();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    project_like_a_put(&state, "session-0");
+    let before = projection_of(&state, "session-0");
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    let started = recover(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(
+        started.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a wrong subscription is a start failure, never a running connection"
+    );
+    let answer = axum::body::to_bytes(started.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    assert_ne!(
+        answer["feishu_running"], true,
+        "the start answers not running"
+    );
+    assert_eq!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-a", epoch),
+        Some("feishu_gateway_event_mismatch"),
+        "the failure is recorded for the row like any other start failure"
+    );
+    assert!(!state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    assert_eq!(
+        projection_of(&state, "session-0"),
+        before,
+        "the projection never counted it"
+    );
+    assert_eq!(consume_children(&cli), 1, "one child was started");
+    // The child that printed the wrong marker is killed: no consumer of
+    // this Host stays alive after the refused start.
+    let mut alive = true;
+    for _ in 0..100 {
+        if consume_children_alive(&cli) == 0 {
+            alive = false;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!alive, "the wrongly-subscribed consumer was killed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stream_that_ends_after_ready_retires_the_listener_and_keeps_the_others() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(
+        &state,
+        |_| saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")]),
+        1,
+    );
+    let epoch = *state.mem_epoch.read().unwrap();
+    // team-a starts plain and stays; team-b is armed to end its stream on a
+    // trigger written below.
+    connect(&state, "session-0", "team-a", "cli_a").await;
+    std::fs::write(cli.root.join("ready_then_eof"), "").unwrap();
+    connect(&state, "session-0", "team-b", "cli_b").await;
+    std::fs::remove_file(cli.root.join("ready_then_eof")).unwrap();
+    assert_eq!(
+        projection_of(&state, "session-0").0.feishu,
+        FeishuListeners {
+            listening: 2,
+            total: 2
+        },
+        "both were adopted alive and projected before anything ends"
+    );
+    let after = state.semantic_delivery.baseline();
+    let receiver = state.events.subscribe();
+    // Only now does the stream of team-b end; its process stays alive.
+    std::fs::write(cli.root.join("close_stream"), "").unwrap();
+    assert!(
+        test_api::wait_retired(&state, "session-0", "team-b", epoch).await,
+        "the task noticed the ended stream and retired its row"
+    );
+    let event = input_event_after(&state, receiver, "session-0", after).await;
+    assert_eq!(
+        event["external_input"]["feishu"],
+        json!({ "listening": 1, "total": 2 }),
+        "the other listener keeps the Agent at 1/2"
+    );
+    assert_eq!(
+        projection_of(&state, "session-0").0.feishu,
+        FeishuListeners {
+            listening: 1,
+            total: 2
+        }
+    );
+    assert!(!state
+        .external_access
+        .running_binding("session-0", "team-b", epoch));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_adopt_of_a_consumer_that_already_ended_lands_nothing_and_answers_not_running() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(
+        &state,
+        |_| saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")]),
+        1,
+    );
+    let epoch = *state.mem_epoch.read().unwrap();
+    // team-a is live first, so the Agent has something to lose.
+    connect(&state, "session-0", "team-a", "cli_a").await;
+    let before = projection_of(&state, "session-0");
+    let baseline = state.semantic_delivery.baseline();
+    // Start team-b through the real start path, end its child before the
+    // adoption, then run the real adoption.
+    std::fs::write(cli.root.join("ready_then_eof"), "").unwrap();
+    let mut link = test_api::live_link(&state, "session-0", "team-b", "cli_b", epoch).await;
+    std::fs::remove_file(cli.root.join("ready_then_eof")).unwrap();
+    std::fs::write(cli.root.join("close_stream"), "").unwrap();
+    // The child's stream ends; the task notices and its link is dead.
+    // (The task's retire finds no row and writes nothing: the link is
+    // still in the test's hands, not in the table.)
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while test_api::link_running(&mut link) && Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !test_api::link_running(&mut link),
+        "the task ended the connection before the adoption"
+    );
+    let outcome = test_api::adopt(&state, "session-0", "team-b", "cli_b", "cli_b", epoch, link);
+    assert_eq!(
+        outcome,
+        Err("feishu_gateway_exited"),
+        "a dead consumer is refused, not adopted"
+    );
+    assert!(!state
+        .external_access
+        .running_binding("session-0", "team-b", epoch));
+    assert!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-b", epoch)
+            .is_none(),
+        "the adoption records nothing itself; the start's error path does"
+    );
+    assert_eq!(
+        projection_of(&state, "session-0"),
+        before,
+        "the projection is untouched"
+    );
+    assert_eq!(
+        state.semantic_delivery.baseline(),
+        baseline,
+        "no success event was published"
+    );
+    // The in-memory settings are what an adoption writes first (and then
+    // persists); a refused adoption leaves them without the intent.
+    assert!(
+        !state.sessions.lock().unwrap()["session-0"]
+            .external_access
+            .reconnect_requested("team-b"),
+        "no reconnect intent was recorded for a connection that never was"
+    );
+}
+
+/// Children of the fake CLI still alive, by the pid files it wrote.
+#[cfg(unix)]
+fn consume_children_alive(cli: &FakeCli) -> usize {
+    std::fs::read_dir(&cli.root)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("consume_pid.")
+                })
+                .filter(|entry| {
+                    let pid = std::fs::read_to_string(entry.path())
+                        .ok()
+                        .and_then(|text| text.trim().parse::<i32>().ok());
+                    pid.is_some_and(|pid| {
+                        // Signal 0 probes existence; a zombie is reaped by the Host.
+                        unsafe { libc::kill(pid, 0) == 0 }
+                    })
+                })
+                .count()
+        })
+        .unwrap_or(0)
 }

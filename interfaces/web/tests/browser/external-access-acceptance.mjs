@@ -58,7 +58,9 @@ function makeSnapshot(supportsExternalAccess) {
       model_endpoints: [{ id: "endpoint-1", name: "Acceptance endpoint", model: "test-model", api_protocol: "openai-compatible", response_protocol: "xml", base_url: "http://127.0.0.1/model", max_llm_input_tokens: 100000, max_llm_output_tokens: 4096, stream: true, api_key_configured: true, http_headers: {} }],
     },
     sessions: [session(SESSION, "External access", worker), {
+      // The General API alone (no Feishu binding): the code glyph, not a globe.
       ...session(SESSION_2, "Other Agent", worker2), accepts_external_input: supportsExternalAccess,
+      external_input: { general_api: supportsExternalAccess, feishu: { listening: 0, total: 0 } },
     }],
     role_library: { roles: [], groups: [] }, session_groups: [],
   };
@@ -204,8 +206,8 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     url: `http://127.0.0.1:${server.address().port}/`, commands, state,
-    externalInput(id, enabled) {
-      const event = { type: "session_external_input_changed", session_id: id, accepts_external_input: enabled };
+    externalInput(id, enabled, feishu = { listening: 0, total: 0 }) {
+      const event = { type: "session_external_input_changed", session_id: id, accepts_external_input: enabled || feishu.listening > 0, external_input: { general_api: enabled, feishu } };
       const frame = { type: "semantic_event", event_seq: ++eventSeq, event };
       for (const peer of peers) peer.send(frame);
     },
@@ -476,9 +478,10 @@ async function main() {
   try {
     await waitFor(() => browser.evaluate(`!!(${rowFor("External access")})`), "session list rendered");
     const externalRow = rowFor("Other Agent");
-    const globe = `(${externalRow}).querySelector('.lucide-globe-check')`;
+    // The General API alone: the code glyph in the mark slot.
+    const globe = `(${externalRow}).querySelector('.session-external-icon svg.lucide-code-xml')`;
     const tint = `getComputedStyle((${externalRow}), '::before').backgroundColor`;
-    const hint = "可接受外部输入请求";
+    const hint = "通用 API 可用，未绑定飞书";
     const point = await browser.evaluate(`(() => {
       const rect = (${globe}).getBoundingClientRect();
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -488,21 +491,21 @@ async function main() {
     const enabledTint = await browser.evaluate(tint);
     assert(/rgba\(0, 0, 0, 0\)|transparent/.test(enabledTint), `external row has no background tint: ${enabledTint}`);
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
-    await waitFor(() => browser.evaluate(`document.querySelector('.global-title-tip')?.innerText === '${hint}'`), "globe hover explains external input");
+    await waitFor(() => browser.evaluate(`document.querySelector('.global-title-tip')?.innerText === '${hint}'`), "mark hover explains the General API");
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 600, y: 400 });
     host.externalInput(SESSION_2, false);
-    await waitFor(() => browser.evaluate(`!(${globe})`), "remote disable clears globe");
+    await waitFor(() => browser.evaluate(`!(${globe})`), "remote disable clears the mark");
     assert(enabledTint === await browser.evaluate(tint), "disabling external input leaves the row surface untouched");
 
-    // A working external-input Agent keeps its globe and breathes colour; an
+    // A working General-API Agent keeps its code glyph and breathes colour; an
     // ordinary working Agent shows the amber dot and never this animation.
     host.externalInput(SESSION_2, true);
-    await waitFor(() => browser.evaluate(`!!(${globe})`), "re-enabled shows globe again");
+    await waitFor(() => browser.evaluate(`!!(${globe})`), "re-enabled shows the mark again");
     const animation = (row) => `getComputedStyle((${row}).querySelector('.session-external-icon')).animationName`;
     assert(await browser.evaluate(animation(externalRow)) === "none", "idle external mark is static");
     host.working(SESSION_2, true);
     await waitFor(() => browser.evaluate(`${animation(externalRow)} === 'external-mark-breathe'`), "working external mark breathes");
-    assert(await browser.evaluate(`!!(${globe})`), "working external Agent keeps its globe, not the amber dot");
+    assert(await browser.evaluate(`!!(${globe})`), "working external Agent keeps its mark, not the amber dot");
     await browser.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     await waitFor(() => browser.evaluate(`${animation(externalRow)} === 'none'`), "reduce stops the working globe");
     await browser.call("Emulation.setEmulatedMedia", { features: [] });
@@ -534,9 +537,9 @@ async function main() {
     assert(!await browser.evaluate(`!!document.querySelector(".external-access-connection")`), "unsaved Allow does not show connection details");
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return host.state.puts.length === 1 && current.save.disabled && current.save.text === "保存" && current; }, "save completed");
-    assert(!await browser.evaluate(`!!(${ordinaryRow}).querySelector('.lucide-globe-check')`), "PUT alone is not a sidebar projection");
+    assert(!await browser.evaluate(`!!(${ordinaryRow}).querySelector('.session-external-icon')`), "PUT alone is not a sidebar projection");
     host.externalInput(SESSION, true);
-    await waitFor(() => browser.evaluate(`!!(${rowFor("External access")}).querySelector('.lucide-globe-check')`), "Host enables the correct Agent");
+    await waitFor(() => browser.evaluate(`!!(${rowFor("External access")}).querySelector('.session-external-icon svg.lucide-code-xml')`), "Host enables the correct Agent");
     const firstPut = host.state.puts[0];
     assert(firstPut.general_enabled === true && Array.isArray(firstPut.feishu_profiles) && firstPut.feishu_profiles.length === 0 && firstPut.previous.general_enabled === null && firstPut.previous.feishu_profiles.length === 0 && firstPut.mem_epoch === 7, `PUT payload carries settings, previous and mem_epoch: ${JSON.stringify(firstPut)}`);
     assert(/已保存。/.test(state.notice) && state.save.disabled, `saved notice and disabled Save: ${JSON.stringify(state)}`);
@@ -777,7 +780,7 @@ async function main() {
     // "let the AI help me connect" click does, exactly once.
     const prompts = promptCommands(host, before);
     assert(prompts.length === 1 && prompts[0].text.startsWith("使用 timem-aboutme skill 帮我连接到我的飞书机器人"), `exactly one prompt, the explicit guidance request: ${JSON.stringify(prompts)}`);
-    console.log("PASS external-access acceptance: globe-check hover, no row tint, working globe breathes colour (ordinary dot does not), live updates, flag-gated menu, no prompt except explicit ask, GET/PUT with previous+mem_epoch, inherit label, explicit allow without flag, App ID unique/ambiguous/unknown, no user names, unsaved-close confirm, 409 keeps conflict notice, explicit connect (offer → confirm → restored → close → refresh), discovered-bots intro, probe unauthenticated/not_found/ready (no auto-save), ask-the-Agent prompt with bot list, zh/en, 390px, Escape");
+    console.log("PASS external-access acceptance: mark hover, no row tint, working mark breathes colour (ordinary dot does not), live updates, flag-gated menu, no prompt except explicit ask, GET/PUT with previous+mem_epoch, inherit label, explicit allow without flag, App ID unique/ambiguous/unknown, no user names, unsaved-close confirm, 409 keeps conflict notice, explicit connect (offer → confirm → restored → close → refresh), discovered-bots intro, probe unauthenticated/not_found/ready (no auto-save), ask-the-Agent prompt with bot list, zh/en, 390px, Escape");
   } finally {
     await browser.close();
     await host.close();

@@ -1600,6 +1600,39 @@ export function sessionVisuallyWorking(session: Session): boolean {
   return session.state === "working" && !sessionCancellationApplies(session);
 }
 
+/** What the sidebar mark of an Agent may claim about external input, from
+ * the Host's per-channel projection only. The client never infers a channel:
+ * a projection it was not given (`undefined`, an older Host) yields
+ * `legacy`, and the caller shows no channel mark for it: the single bit
+ * says something accepts input but not which channel, and unknown is not
+ * listening. A channel is "on" only when the Host says so. */
+export type ExternalInputMark =
+  /** Feishu: every saved binding is listening. */
+  | { kind: "feishu"; listening: number; total: number; general_api: boolean }
+  /** Feishu: some but not all saved bindings are listening. */
+  | { kind: "feishu-partial"; listening: number; total: number; general_api: boolean }
+  /** Saved Feishu bindings, none listening; the General API may still be open. */
+  | { kind: "feishu-stopped"; total: number; general_api: boolean }
+  /** No Feishu binding; the General API is open. */
+  | { kind: "api" }
+  /** Nothing admits a request. */
+  | { kind: "none" }
+  /** No per-channel projection (an older Host): the single bit says that
+   * something accepts input but not which channel, so the mark claims
+   * nothing and renders no channel icon. */
+  | { kind: "legacy"; accepts: boolean };
+
+export function externalInputMark(session: Session): ExternalInputMark {
+  const projection = session.external_input;
+  if (!projection) return { kind: "legacy", accepts: session.accepts_external_input === true };
+  const { listening, total } = projection.feishu;
+  if (total > 0 && listening >= total) return { kind: "feishu", listening, total, general_api: projection.general_api };
+  if (listening > 0) return { kind: "feishu-partial", listening, total, general_api: projection.general_api };
+  if (total > 0) return { kind: "feishu-stopped", total, general_api: projection.general_api };
+  if (projection.general_api) return { kind: "api" };
+  return { kind: "none" };
+}
+
 export function finishTurn(
   session: Session,
   turnId: string | null | undefined,

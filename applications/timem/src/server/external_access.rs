@@ -292,11 +292,7 @@ impl Runtime {
         };
         if *live_epoch == epoch {
             if let Some(session) = sessions.get_mut(&key.session) {
-                // Only this Agent's own connections under the live epoch count.
-                let listening = table.bindings.iter().any(|(k, b)| {
-                    k.session == key.session && b.epoch == *live_epoch && b.listening()
-                });
-                project_input(state, session, listening);
+                project_input(state, session, &table, *live_epoch);
             }
         }
         drop(table);
@@ -644,17 +640,90 @@ pub(super) fn general_enabled(settings: &ExternalAccessSettings, inherited: bool
     settings.general_enabled.unwrap_or(inherited)
 }
 
-// Publish only the effective bit, never profiles or process credentials. Call
-// under the sessions lock so edits and gateway exits are ordered with snapshots.
-fn project_input(state: &AppState, session: &mut super::WebSession, listening: bool) {
-    let enabled = listening || general_enabled(&session.external_access, state.agent_api.enabled());
-    if session.accepts_external_input != enabled {
+/// What the sidebar shows about an Agent's external input, per channel. The
+/// Host is the only authority: `feishu.listening` counts the bindings of
+/// this Agent that confirmed their subscription (the consumer printed its
+/// ready marker and has not exited); `feishu.total` counts the saved
+/// bindings, connected or not, so a stopped binding is never mistaken for
+/// none. `general_api` is the effective General API flag (the per-Agent
+/// override over the Host default). Counts, never profiles or credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(super) struct ExternalInputProjection {
+    pub general_api: bool,
+    pub feishu: FeishuListeners,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(super) struct FeishuListeners {
+    pub listening: u32,
+    pub total: u32,
+}
+
+impl ExternalInputProjection {
+    /// The effective bit older clients read: any channel that admits a
+    /// request right now.
+    pub fn accepts(&self) -> bool {
+        self.general_api || self.feishu.listening > 0
+    }
+}
+
+/// Count the bindings of `id` under `epoch` that hold a live connection.
+/// Call under the table lock. Only the Agent's own bindings under the live
+/// epoch count; a stale entry of a previous MEM never does. A row only
+/// holds a link once its consumer was adopted alive, and the task takes the
+/// link out at its exit, so a counted row is a listener.
+fn listening_bindings(table: &RuntimeState, id: &str, epoch: u64) -> usize {
+    table
+        .bindings
+        .iter()
+        .filter(|(key, binding)| key.session == id && binding.epoch == epoch && binding.listening())
+        .count()
+}
+
+/// The projection of `session` from the binding table and the General API
+/// flag. The caller holds the sessions lock and the table lock, and passes
+/// the live MEM epoch it holds (lock order MEM → sessions → table: this
+/// never takes the MEM lock itself). No profile or credential leaves here.
+fn external_input_projection(
+    state: &AppState,
+    session: &super::WebSession,
+    table: &RuntimeState,
+    epoch: u64,
+) -> ExternalInputProjection {
+    ExternalInputProjection {
+        general_api: general_enabled(&session.external_access, state.agent_api.enabled()),
+        feishu: FeishuListeners {
+            listening: u32::try_from(listening_bindings(table, &session.session_id, epoch))
+                .unwrap_or(u32::MAX),
+            total: u32::try_from(session.external_access.feishu_bindings().len())
+                .unwrap_or(u32::MAX),
+        },
+    }
+}
+
+// Publish only the effective bits, never profiles or process credentials.
+// Call under the sessions lock and the table lock, with the live epoch the
+// caller holds, so edits and gateway exits are ordered with snapshots and
+// the count is the one that is being written. The event carries both
+// channels so a client can tell a Feishu listener from a General API route;
+// the single bit stays for older clients.
+fn project_input(
+    state: &AppState,
+    session: &mut super::WebSession,
+    table: &RuntimeState,
+    epoch: u64,
+) {
+    let next = external_input_projection(state, session, table, epoch);
+    let enabled = next.accepts();
+    if session.external_input != next {
+        session.external_input = next;
         session.accepts_external_input = enabled;
         super::publish_semantic(
             state,
             super::WireEvent::SessionExternalInputChanged {
                 session_id: session.session_id.clone(),
                 accepts_external_input: enabled,
+                external_input: next,
             },
         );
     }
@@ -862,11 +931,7 @@ fn persist(
         .collect();
     // Only this Agent's own children count; another Agent's listener never
     // makes this one accept external input.
-    let listening = table
-        .bindings
-        .iter()
-        .any(|(key, b)| key.session == id && b.epoch == epoch && b.listening());
-    project_input(state, session, listening);
+    project_input(state, session, &table, epoch);
     Ok(revoked)
 }
 
@@ -1076,9 +1141,9 @@ async fn activate(
 /// Adopt a started connection: the gate is held from the read through the
 /// insert and the projection, so a delete that closes the gate either lands
 /// before this (and the child is killed here) or after it (and removes the
-/// row). A connection whose child already ended is retired at once, so its
-/// exit never depends on a later reader noticing it. The link is dropped
-/// outside every lock, which aborts its task and kills its process group.
+/// row). A connection whose child already ended is not adopted at all: its
+/// link is dropped outside every lock (which aborts its task and kills its
+/// process group) and the start is reported as an exit.
 #[allow(clippy::too_many_arguments)]
 fn adopt(
     state: &AppState,
@@ -1127,8 +1192,16 @@ fn adopt(
         drop(link);
         return Err(reason);
     }
-    let link_id = link.id();
-    let exited = !link.is_running();
+    // A consumer that ended between its ready marker and this adoption is
+    // never adopted: no row, no projection, no reconnect intent. Its link
+    // is dropped outside the locks (which kills the process group) and the
+    // start is reported as an exit, so the caller records the failure and
+    // answers `feishu_running: false`, in step with the projection.
+    if !link.is_running() {
+        drop((table, sessions, live_epoch));
+        drop(link);
+        return Err("feishu_gateway_exited");
+    }
     table.bindings.insert(
         key.clone(),
         Binding {
@@ -1138,13 +1211,13 @@ fn adopt(
         },
     );
     table.failures.remove(key);
-    project_input(state, session, !exited);
+    project_input(state, session, &table, epoch);
     drop(table);
     // The connection is up: from now on an unexpected exit is a disconnect
     // the user may be asked to reconnect. The intent is persisted before it
     // is kept in memory, so the two never disagree; a failed write keeps the
     // connection (the user approved it) and only loses the automatic prompt.
-    if !exited && !session.external_access.reconnect_requested(profile) {
+    if !session.external_access.reconnect_requested(profile) {
         let mut next = session.external_access.clone();
         next.feishu_reconnect.push(profile.to_owned());
         match store.and_then(|store| {
@@ -1160,11 +1233,6 @@ fn adopt(
         }
     }
     drop((sessions, live_epoch));
-    if exited {
-        state
-            .external_access
-            .retire_link(state, key, epoch, link_id);
-    }
     Ok(())
 }
 
@@ -1956,6 +2024,36 @@ pub(super) mod test_api {
         )
         .await
         .unwrap()
+    }
+
+    /// Run the real adoption for `(id, profile)` with a link the test
+    /// already holds, the way `activate` does after `start`.
+    #[cfg(unix)]
+    pub(in crate::server) fn adopt(
+        state: &AppState,
+        id: &str,
+        profile: &str,
+        app_id: &str,
+        identity_app_id: &str,
+        epoch: u64,
+        link: feishu_link::Link,
+    ) -> Result<(), &'static str> {
+        super::adopt(
+            state,
+            &Key::new(id, profile),
+            id,
+            epoch,
+            profile,
+            app_id,
+            identity_app_id,
+            link,
+        )
+    }
+
+    /// The liveness the adoption reads, for a link the test holds alone.
+    #[cfg(unix)]
+    pub(in crate::server) fn link_running(link: &mut feishu_link::Link) -> bool {
+        link.is_running()
     }
 
     /// Whether the task of `(id, profile)` has retired its own row: the

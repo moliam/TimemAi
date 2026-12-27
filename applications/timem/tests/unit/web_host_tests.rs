@@ -11413,6 +11413,13 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
     };
     WebSession {
         file_generation: Default::default(),
+        external_input: external_access::ExternalInputProjection {
+            general_api: false,
+            feishu: external_access::FeishuListeners {
+                listening: 0,
+                total: 0,
+            },
+        },
         accepts_external_input: false,
         user_system_prompt: String::new(),
         external_access: Default::default(),

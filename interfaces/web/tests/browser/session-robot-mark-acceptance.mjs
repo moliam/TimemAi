@@ -70,7 +70,10 @@ function makeSnapshot() {
         turns: [{ ...idleTurn("team-busy"), state: "working", final_answer: null, completion: null }],
       }),
       session("s-member", "Team member", { group_id: "team-1" }),
-      session("s-external", "External input", { accepts_external_input: true }),
+      // A Feishu listener (every binding listening): the globe mark alone.
+      session("s-external", "External input", { accepts_external_input: true, external_input: { general_api: false, feishu: { listening: 1, total: 1 } } }),
+      // An older Host's single bit names no channel: the robot stays.
+      session("s-legacy", "Older Host bit", { accepts_external_input: true }),
     ],
     role_library: { roles: [], groups: [] },
     session_groups: [{ id: "team-1", name: "Team" }],
@@ -232,15 +235,15 @@ const rowState = `(() => {
       inTeam: !!button.closest('.session-team-block'),
     };
   };
-  return { idle: describe('Standalone idle'), busy: describe('Busy standalone'), member: describe('Team member'), external: describe('External input') };
+  return { idle: describe('Standalone idle'), busy: describe('Busy standalone'), member: describe('Team member'), external: describe('External input'), legacy: describe('Older Host bit') };
 })()`;
 
 async function main() {
   const host = await startHost();
   const browser = await startBrowser(host.url);
   try {
-    await waitFor(() => browser.evaluate(`document.querySelectorAll('.session-row .session').length >= 5`), "session list renders five Agents");
-    const state = await waitFor(async () => { const s = await browser.evaluate(rowState); return s.idle && s.busy && s.member && s.external && s; }, "all four original rows found");
+    await waitFor(() => browser.evaluate(`document.querySelectorAll('.session-row .session').length >= 6`), "session list renders six Agents");
+    const state = await waitFor(async () => { const s = await browser.evaluate(rowState); return s.idle && s.busy && s.member && s.external && s.legacy && s; }, "all five rows found");
     console.log(JSON.stringify(state));
     // Standalone idle: the robot mark, in a 16px slot exactly like team rows.
     assert(state.idle.marks === 1 && state.idle.svg[0] === "lucide lucide-bot" && !state.idle.inTeam, `standalone idle carries the robot mark ${JSON.stringify(state.idle)}`);
@@ -252,7 +255,9 @@ async function main() {
     assert(state.busy.marks === 1 && state.busy.svg[0] === "" && state.busy.strayStatus === 0 && await browser.evaluate(`!!document.querySelector('.session-row .session .session-member-icon .session-working-icon')`), `busy standalone keeps its spinner in the icon slot ${JSON.stringify(state.busy)}`);
     // External access outranks every other mark: globe alone, nothing beside it.
     assert(state.external.marks === 1 && state.external.svg[0] === "lucide lucide-globe-check" && state.external.strayStatus === 0, `external input shows the globe mark alone ${JSON.stringify(state.external)}`);
-    assert(await browser.evaluate(`document.querySelectorAll('.session-row .session .session-member-icon svg.lucide-bot').length === 2`), "exactly the two ordinary rows show a robot");
+    // The older Host's bit is no proof of a listener: its row keeps the robot.
+    assert(state.legacy.marks === 1 && state.legacy.svg[0] === "lucide lucide-bot", `older Host bit keeps the robot ${JSON.stringify(state.legacy)}`);
+    assert(await browser.evaluate(`document.querySelectorAll('.session-row .session .session-member-icon svg.lucide-bot').length === 3`), "exactly the three ordinary rows show a robot");
     const team = `document.querySelector('.session-team-block[data-team-id="team-1"]')`;
     await browser.evaluate(`${team}.querySelector('.session-group-toggle').click()`);
     await waitFor(() => browser.evaluate(`${team}.querySelector('.session-group-toggle').getAttribute('aria-expanded') === 'false'`), "team collapses");
@@ -301,7 +306,7 @@ async function main() {
         assert(s.idle?.marks === 1 && s.external?.marks === 1 && s.idle.box[0][0] === 16, `geometry ${width} ${theme} ${JSON.stringify(s)}`);
       }
     }
-    console.log("PASS session robot mark acceptance: standalone idle/busy rows carry the robot slot like team rows (16px, Lucide bot), external input shows the globe mark alone and outranks status marks, dark/light 1280/390");
+    console.log("PASS session robot mark acceptance: standalone idle/busy rows carry the robot slot like team rows (16px, Lucide bot), a Feishu listener shows the globe mark alone and outranks status marks, an older Host's bit shows the robot, dark/light 1280/390");
   } finally {
     await browser.close();
     await host.close();
