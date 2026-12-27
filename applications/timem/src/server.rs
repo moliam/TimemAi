@@ -11802,8 +11802,11 @@ struct MemMail {
     /// order, sender excluded). Empty for direct and for pre-team bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recipients: Vec<String>,
-    /// Delivered without waking (mention policy). Persisted with the body
-    /// so the receiving host can present it silently after a restart too.
+    /// Legacy wire/body field, always `false` from this version on: it once
+    /// marked a group mail delivered without waking (mention policy). Kept
+    /// so spool envelopes and stored bodies written by older hosts still
+    /// parse, and written as `false` so they still load there. Wake-up
+    /// follows the recipient list, so no delivery is silent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     silent: bool,
 }
@@ -11828,9 +11831,10 @@ struct MailboxEntry {
     /// before team mail; `reply` then falls back to the peer alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recipients: Vec<String>,
-    /// Incoming group mail only: `"mention"` was delivered silently and is
-    /// still waiting for the reader's next request; `None` once presented or
-    /// for every mail that woke the reader directly. Absent on old indexes.
+    /// Legacy (absent on new indexes): once `Some(true)` marked a group mail
+    /// parked silently for the reader's next request. Wake-up now follows the
+    /// recipient list, not the body, so no delivery is silent; a stored
+    /// `Some(true)` is read back and ignored. Kept so old indexes still load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     silent: Option<bool>,
 }
@@ -13370,7 +13374,7 @@ fn mailbox_tick(state: &AppState) {
                         &mail.recipients,
                         &mailbox.mailbox_name,
                     ),
-                    silent: mail.silent.then_some(true),
+                    silent: None,
                 });
                 changed = true;
             }
@@ -13434,27 +13438,18 @@ fn mailbox_tick(state: &AppState) {
                 }
             };
             let prompt = incoming_mail_prompt(&self_name, &mail);
-            // A silent group mail stays silent only if this reader is not
-            // mentioned; `@id_x` must match the whole token so `id_abc`
-            // never wakes `id_abcd`. Mentioned readers are woken normally.
-            let silent = mailbox.entries[index].silent == Some(true)
-                && !mail_mentions_all(&mail.msg)
-                && !mail_mentions_any_form(&mail.msg, &self_name);
-            let delivered = if silent {
-                primary_worker_handle(state, &session_id)
-                    .and_then(|worker| worker.queue_runtime_note(prompt))
-                    .is_ok()
-            } else {
-                deliver_incoming_mail_with_card(
-                    state,
-                    &session_id,
-                    &prompt,
-                    &self_name,
-                    &mail.from,
-                    &mail.id,
-                )
-                .is_ok()
-            };
+            // Every reader is a recipient, so every reader is delivered the
+            // same way as a direct send: into the current Turn while busy, a
+            // fresh Turn while idle. Nothing in the body changes that.
+            let delivered = deliver_incoming_mail_with_card(
+                state,
+                &session_id,
+                &prompt,
+                &self_name,
+                &mail.from,
+                &mail.id,
+            )
+            .is_ok();
             if delivered {
                 mailbox.entries[index].state = "read".to_string();
                 mailbox.entries[index].silent = None;
@@ -14081,53 +14076,40 @@ fn incoming_mail_prompt(self_name: &str, mail: &MemMail) -> String {
     format!("[mailbox] {} 发来 mail{}:\n{}", mail.from, thread, mail.msg)
 }
 
-/// In-process delivery for local recipients: no spool envelope or receipt is
-/// created. Injection counts as read, matching the cross-instance intake.
-/// `silent` is the mention policy: the mail is recorded as read and queued
-/// as a runtime note for the reader's next request, but it does not wake an
-/// idle Session. A non-silent mail keeps the historical behavior (supplement
-/// into an active Turn, otherwise a fresh Turn).
-fn deliver_local_mailbox_mail_with_policy(
+/// In-process delivery for a local recipient: no spool envelope or receipt
+/// is created, the hand-off itself is the read. The mail goes to every
+/// recipient the way a direct send does: into the current Turn while the
+/// reader is busy (its next request carries it), a fresh Turn while idle.
+/// Who wakes is decided by the recipient list alone.
+fn deliver_local_mailbox_mail(
     state: &AppState,
     recipient_session_id: &str,
     mail: &MemMail,
-    silent: bool,
 ) -> Result<(), String> {
-    let mailbox = load_mailbox_state(state, recipient_session_id)
+    let mut mailbox = load_mailbox_state(state, recipient_session_id)
         .map_err(|error| format!("recipient_mailbox_state_load_failed:{error}"))?;
     let self_name = mailbox.mailbox_name.clone();
     let prompt = incoming_mail_prompt(&self_name, mail);
-    if silent {
-        let worker = primary_worker_handle(state, recipient_session_id)?;
-        worker
-            .queue_runtime_note(prompt)
-            .map_err(|error| format!("recipient_runtime_note_rejected:{error}"))?;
-    } else {
-        deliver_incoming_mail_with_card(
-            state,
-            recipient_session_id,
-            &prompt,
-            &self_name,
-            &mail.from,
-            &mail.id,
-        )?;
-    }
-    let mailbox = {
-        let mut mailbox = mailbox;
-        mailbox.entries.push(MailboxEntry {
-            id: mail.id.clone(),
-            dir: "in".to_string(),
-            peer: mail.from.clone(),
-            created_at_ms: mail.created_at_ms,
-            state: "read".to_string(),
-            notified: true,
-            receipt_sent: true,
-            resp_timeout_secs: default_resp_timeout(),
-            recipients: mail_thread_participants(&mail.from, &mail.recipients, &self_name),
-            silent: None,
-        });
-        mailbox
-    };
+    deliver_incoming_mail_with_card(
+        state,
+        recipient_session_id,
+        &prompt,
+        &self_name,
+        &mail.from,
+        &mail.id,
+    )?;
+    mailbox.entries.push(MailboxEntry {
+        id: mail.id.clone(),
+        dir: "in".to_string(),
+        peer: mail.from.clone(),
+        created_at_ms: mail.created_at_ms,
+        state: "read".to_string(),
+        notified: true,
+        receipt_sent: true,
+        resp_timeout_secs: default_resp_timeout(),
+        recipients: mail_thread_participants(&mail.from, &mail.recipients, &self_name),
+        silent: None,
+    });
     if let Err(error) = save_mailbox_state(state, recipient_session_id, &mailbox) {
         eprintln!(
             "[timem_web_warning] mailbox_local_intake_save_failed session_id={recipient_session_id:?} reason={error}"
@@ -14188,32 +14170,6 @@ fn mail_for(recipient: &str, mail: &MemMail) -> MemMail {
     let mut view = mail.clone();
     view.to = recipient.to_string();
     view
-}
-
-/// `@id_x` mention of exactly `recipient` (a canonical id, so the match is
-/// on the full token; `@id_abc` never matches `id_abcd`).
-fn mail_mentions(body: &str, recipient: &str) -> bool {
-    body.match_indices('@').any(|(index, _)| {
-        let is_token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-        let before = body[..index].chars().next_back();
-        if before.is_some_and(|c| is_token(c) || c == '@') {
-            return false;
-        }
-        body[index + 1..]
-            .strip_prefix(recipient)
-            .is_some_and(|rest| !recipient.is_empty() && !rest.chars().next().is_some_and(is_token))
-    })
-}
-
-/// The same address written either way (`@id_x` or `@x`) names one reader.
-fn mail_mentions_any_form(body: &str, address: &str) -> bool {
-    mail_mentions(body, address)
-        || mail_mentions(body, &crate::mailbox::normalize_mailbox_id(address))
-}
-
-/// `@all` wakes every recipient.
-fn mail_mentions_all(body: &str) -> bool {
-    mail_mentions(body, "all")
 }
 
 /// What the Host did with one mailbox send topic; the error (if any) is the
@@ -14501,8 +14457,9 @@ fn handle_mailbox_send_topic_with_mailbox(
         false
     };
     // One body, one id, shared by every recipient: a thread stays one mail
-    // (visible in `reply`) instead of N private copies.
-    let silent = wakeup == "mention" && audience != "direct";
+    // (visible in `reply`) instead of N private copies. `wakeup` is accepted
+    // for older callers and changes nothing: who wakes is the recipient list.
+    let _ = wakeup;
     // The tool body is moved into `MemMail`; capture the card text first so
     // the card never borrows a moved value.
     let card_body = explicit_tool_body.then(|| msg.clone());
@@ -14513,7 +14470,7 @@ fn handle_mailbox_send_topic_with_mailbox(
         msg,
         created_at_ms,
         recipients: recipients.clone(),
-        silent,
+        silent: false,
     };
     let body_stored = if unique {
         match store_mem_mail(state, &mail) {
@@ -14552,23 +14509,10 @@ fn handle_mailbox_send_topic_with_mailbox(
             let local_recipient = find_local_session_by_mailbox(state, recipient);
             match local_recipient.as_deref() {
                 Some(recipient_session_id) => {
-                    let mentioned = wakeup == "all"
-                        || mail_mentions_any_form(&mail.msg, recipient)
-                        || mail_mentions_all(&mail.msg);
-                    match deliver_local_mailbox_mail_with_policy(
-                        state,
-                        recipient_session_id,
-                        &mail,
-                        silent && !mentioned,
-                    ) {
-                        // A synchronous local hand-off counts as read only
-                        // when the reader was actually woken; a silent
-                        // delivery is parked for the reader's next request,
-                        // so the sender must not be told it was consumed.
+                    match deliver_local_mailbox_mail(state, recipient_session_id, &mail) {
+                        // The synchronous hand-off is the read.
                         Ok(()) => {
-                            if !silent || mentioned {
-                                read_recipients.push(recipient.clone());
-                            }
+                            read_recipients.push(recipient.clone());
                         }
                         Err(reason) => {
                             eprintln!(

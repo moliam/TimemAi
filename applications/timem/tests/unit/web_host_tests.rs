@@ -16703,8 +16703,20 @@ fn register_direct_resume_capture_worker(
     state: &AppState,
     prompts: Arc<Mutex<Vec<String>>>,
 ) -> String {
+    register_capture_worker_with_model(
+        state,
+        "direct_resume_session",
+        DirectResumePromptCaptureModel { prompts },
+    )
+}
+
+fn register_capture_worker_with_model<M: ModelClient + Send + 'static>(
+    state: &AppState,
+    id_prefix: &str,
+    model: M,
+) -> String {
     let ordinal = state.sessions.lock().unwrap().len() as u32;
-    let session_id = unique_web_id("direct_resume_session");
+    let session_id = unique_web_id(id_prefix);
     let context_id = test_context_id(&session_id);
     let worker_dir = std::env::temp_dir().join(format!("timem_web_direct_resume_{}", now_ms()));
     std::fs::create_dir_all(&worker_dir).unwrap();
@@ -16733,7 +16745,7 @@ fn register_direct_resume_capture_worker(
             context_id.clone(),
             Some("Direct resume test".to_string()),
             None,
-            DirectResumePromptCaptureModel { prompts },
+            model,
         )
         .unwrap();
     let mut session = test_web_session(&session_id, ordinal, "Direct resume test".to_string());
@@ -29482,6 +29494,29 @@ fn team_member(
     prompts: &Arc<Mutex<Vec<String>>>,
 ) -> String {
     let session_id = register_direct_resume_capture_worker(state, Arc::clone(prompts));
+    finish_team_member(state, session_id, name, team, mailbox)
+}
+
+/// The same team member with a model the test chooses.
+fn team_member_with_model<M: ModelClient + Send + 'static>(
+    state: &AppState,
+    name: &'static str,
+    team: &str,
+    mailbox: &str,
+    id_prefix: &str,
+    model: M,
+) -> String {
+    let session_id = register_capture_worker_with_model(state, id_prefix, model);
+    finish_team_member(state, session_id, name, team, mailbox)
+}
+
+fn finish_team_member(
+    state: &AppState,
+    session_id: String,
+    name: &'static str,
+    team: &str,
+    mailbox: &str,
+) -> String {
     let path = mailbox_state_path(state, &session_id).unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
@@ -29525,221 +29560,6 @@ fn new_team(state: &AppState, name: &str) -> String {
 /// gets the text on its next request without being woken; a member the body
 /// `@mentions` is woken into a fresh Turn immediately. The sender's ledger
 /// names every recipient and the mail is `read` once any member consumed it.
-#[test]
-fn send_team_delivers_one_mail_to_all_members_and_wakes_only_mentioned() {
-    let (_guard, state, alice) = mailbox_e2e_setup("team_alice");
-    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
-    let team = new_team(&state, "Timem dev");
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::SessionGroupMove {
-            session_id: alice.clone(),
-            group_id: Some(team.clone()),
-        },
-    )
-    .unwrap();
-    let name_alice = load_mailbox_state(&state, &alice).unwrap().mailbox_name;
-    let bob = team_member(&state, "Bob", &team, "id_bob00001", &bob_prompts);
-    let carol_prompts = Arc::new(Mutex::new(Vec::new()));
-    let carol = team_member(&state, "Carol", &team, "id_carol001", &carol_prompts);
-    let name_bob = "id_bob00001".to_string();
-    let name_carol = "id_carol001".to_string();
-
-    // Silent team mail: no mention.
-    let sent = handle_mailbox_send_topic(
-        &state,
-        &alice,
-        &json!({"audience": "team", "wakeup": "mention", "msg": "standup notes: nothing blocked"}),
-    )
-    .expect("send must answer");
-    let mail_id = sent.mail_id.clone();
-    assert!(
-        !sent.initially_read,
-        "idle silent recipients are not woken synchronously"
-    );
-    {
-        let sessions = state.sessions.lock().unwrap();
-        for member in [&bob, &carol] {
-            let session = &sessions[member];
-            assert!(
-                current_turn_id(session).is_none()
-                    && session.pending_turn_id.is_none()
-                    && session.turns.is_empty(),
-                "silent mail must not start a Turn"
-            );
-        }
-    }
-    assert!(bob_prompts.lock().unwrap().is_empty(), "no Bob request yet");
-    assert!(
-        carol_prompts.lock().unwrap().is_empty(),
-        "no Carol request yet"
-    );
-    for member in [&bob, &carol] {
-        let mailbox = load_mailbox_state(&state, member).unwrap();
-        let entry = mailbox
-            .entries
-            .iter()
-            .find(|e| e.id == mail_id)
-            .expect("recipient index");
-        assert_eq!(entry.dir, "in");
-        assert_eq!(
-            entry.state, "read",
-            "recorded as presented; no read-receipt loop"
-        );
-        assert_eq!(entry.silent, None);
-        let thread = mail_thread_participants(
-            &name_alice,
-            &[name_bob.clone(), name_carol.clone()],
-            member_mailbox(&state, member).as_str(),
-        );
-        let expected: Vec<String> = [&name_alice, &name_bob, &name_carol]
-            .iter()
-            .map(|s| s.to_string())
-            .filter(|s| *s != member_mailbox(&state, member))
-            .collect();
-        assert_eq!(thread, expected);
-    }
-    // One body, shared id: the recipients' entries point at the same mail.
-    let body = load_mem_mail(&state, &mail_id).unwrap();
-    assert_eq!(body.recipients, vec![name_bob.clone(), name_carol.clone()]);
-    assert!(body.silent);
-    let sender = load_mailbox_state(&state, &alice).unwrap();
-    let out = sender.entries.iter().find(|e| e.id == mail_id).unwrap();
-    assert_eq!(
-        out.state, "sent",
-        "silent delivery is not consumption; no false read receipt"
-    );
-    assert_eq!(out.recipients, vec![name_bob.clone(), name_carol.clone()]);
-
-    // The silent note is presented exactly once, on Bob's next request.
-    submit_and_drive_direct_resume(&state, &bob, &bob_prompts);
-    let prompt = bob_prompts.lock().unwrap().last().unwrap().clone();
-    assert!(
-        prompt.contains("standup notes") && prompt.contains(&name_alice),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains(&format!("also sent to: {name_carol}")),
-        "{prompt}"
-    );
-    assert!(
-        bob_prompts
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|p| p.contains("standup notes"))
-            .count()
-            == 1
-    );
-
-    // Let Bob's verification Turn finish before the next send.
-    wait_until_session_idle(&state, &bob);
-    // A mentioned member is woken: a fresh Turn carries the mail.
-    let handled = handle_mailbox_send_topic(
-        &state,
-        &alice,
-        &json!({"audience": "team", "wakeup": "mention", "msg": format!("@{name_carol} please review the PR")}),
-    )
-    .unwrap();
-    let woken_id = handled.mail_id.clone();
-    {
-        let sessions = state.sessions.lock().unwrap();
-        assert!(
-            current_turn_id(&sessions[&carol]).is_some(),
-            "mentioned member starts a Turn"
-        );
-        assert!(
-            current_turn_id(&sessions[&bob]).is_none(),
-            "unmentioned member stays idle"
-        );
-    }
-    // A worker can still be preparing its request when its event queue is empty.
-    // Wait for the Host terminal projection before inspecting Carol's capture.
-    wait_until_session_idle(&state, &carol);
-    let carol_prompt = carol_prompts
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|p| p.contains("please review the PR"))
-        .cloned()
-        .expect("mentioned mail reached Carol");
-    assert!(
-        carol_prompt.contains(&format!("@{name_carol}")),
-        "{carol_prompt}"
-    );
-    let carol_mailbox = load_mailbox_state(&state, &carol).unwrap();
-    let carol_entry = carol_mailbox
-        .entries
-        .iter()
-        .find(|e| e.id == woken_id)
-        .unwrap();
-    assert_eq!(
-        carol_entry.state, "read",
-        "woken members consume synchronously"
-    );
-    // The unmentioned member still receives the same silent copy.
-    assert!(load_mailbox_state(&state, &bob)
-        .unwrap()
-        .entries
-        .iter()
-        .any(|entry| entry.id == woken_id && entry.state == "read"));
-    // The sender sees the aggregate receipt because Carol was woken.
-    let alice_out = load_mailbox_state(&state, &alice).unwrap();
-    assert_eq!(
-        alice_out
-            .entries
-            .iter()
-            .find(|e| e.id == woken_id)
-            .unwrap()
-            .state,
-        "read"
-    );
-
-    // `wakeup: "all"` wakes everyone; `@all` in the body does too.
-    handle_mailbox_send_topic(
-        &state,
-        &alice,
-        &json!({"audience": "team", "wakeup": "all", "msg": "all hands"}),
-    );
-    {
-        let sessions = state.sessions.lock().unwrap();
-        assert!(
-            current_turn_id(&sessions[&bob]).is_some()
-                && current_turn_id(&sessions[&carol]).is_some()
-        );
-    }
-    wait_until_session_idle(&state, &bob);
-    wait_until_session_idle(&state, &carol);
-
-    // The bare spelling of an address (`@carol001`, without `id_`) names the
-    // same reader as `@id_carol001`: the sender-side wake decision must agree
-    // with the receiver-side one, or the member stays parked silently.
-    let bare = name_carol.trim_start_matches("id_").to_string();
-    let handled = handle_mailbox_send_topic(
-        &state,
-        &alice,
-        &json!({"audience": "team", "wakeup": "mention", "msg": format!("@{bare} bare spelling please review")}),
-    )
-    .unwrap();
-    assert!(
-        handled.initially_read,
-        "bare-form mention wakes its reader synchronously"
-    );
-    {
-        let sessions = state.sessions.lock().unwrap();
-        assert!(
-            current_turn_id(&sessions[&carol]).is_some(),
-            "bare-form mentioned member starts a Turn"
-        );
-        assert!(
-            current_turn_id(&sessions[&bob]).is_none(),
-            "unmentioned member stays idle on a bare-form mention"
-        );
-    }
-    wait_until_session_idle(&state, &carol);
-}
 
 /// The oversized refusal is the only send that may reach the ledger without
 /// a recipient; it must never index the empty recipient list.
@@ -29764,6 +29584,458 @@ fn mailbox_send_oversized_without_recipient_records_failure_without_panicking() 
         .unwrap()
         .msg
         .starts_with("[refused oversized body:"));
+}
+
+// Delivery is driven by the recipient list, never by the body: whoever is
+// on the list is woken (busy: in the running conversation; idle: a fresh
+// Turn), whoever is not never learns of the mail, and a legacy `wakeup`
+// field changes nothing.
+fn recipient_inbox_entry(state: &AppState, member: &str, mail_id: &str) -> MailboxEntry {
+    load_mailbox_state(state, member)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| e.id == mail_id && e.dir == "in")
+        .unwrap_or_else(|| panic!("recipient index for {mail_id} in {member}"))
+}
+
+fn sender_outbox_entry(state: &AppState, sender: &str, mail_id: &str) -> MailboxEntry {
+    load_mailbox_state(state, sender)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| e.id == mail_id && e.dir == "out")
+        .unwrap_or_else(|| panic!("sender index for {mail_id}"))
+}
+
+fn member_is_on_a_turn(state: &AppState, member: &str) -> bool {
+    let sessions = state.sessions.lock().unwrap();
+    let session = &sessions[member];
+    current_turn_id(session).is_some() || session.pending_turn_id.is_some()
+}
+
+/// A recipient that is on the list has its inbox entry read and its sender
+/// sees read; a recipient that is not on the list has no entry at all.
+fn assert_delivered_to(state: &AppState, sender: &str, member: &str, mail_id: &str) {
+    let entry = recipient_inbox_entry(state, member, mail_id);
+    assert_eq!(entry.state, "read", "{member}: {entry:?}");
+    assert!(
+        entry.silent.is_none(),
+        "{member}: no silent fork any more: {entry:?}"
+    );
+    let out = sender_outbox_entry(state, sender, mail_id);
+    assert_eq!(out.state, "read", "sender sees read: {out:?}");
+}
+
+#[test]
+fn group_mail_wakes_every_recipient_whatever_the_body_says() {
+    let (_guard, state, alice) = mailbox_e2e_setup("recipient_driven_group");
+    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
+    let team = new_team(&state, "Timem dev");
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: alice.clone(),
+            group_id: Some(team.clone()),
+        },
+    )
+    .unwrap();
+    let bob = team_member(&state, "Bob", &team, "id_bob00001", &bob_prompts);
+    let carol_prompts = Arc::new(Mutex::new(Vec::new()));
+    let carol = team_member(&state, "Carol", &team, "id_carol001", &carol_prompts);
+
+    // No mention at all: both recipients are woken, none is left for later.
+    let sent = handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"audience": "team", "msg": "standup notes: nothing blocked"}),
+    )
+    .expect("send must answer");
+    assert!(sent.error.is_none(), "{:?}", sent.error);
+    assert_eq!(sent.accepted_count, 2, "every team member is a recipient");
+    wait_until_session_idle(&state, &bob);
+    wait_until_session_idle(&state, &carol);
+    assert!(
+        !bob_prompts.lock().unwrap().is_empty() && !carol_prompts.lock().unwrap().is_empty(),
+        "both idle recipients ran a Turn"
+    );
+    assert_delivered_to(&state, &alice, &bob, &sent.mail_id);
+    assert_delivered_to(&state, &alice, &carol, &sent.mail_id);
+
+    // A mention does not narrow or widen the list: still both, and the
+    // mentioned reader's request keeps the mention it was addressed with.
+    let sent = handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"audience": "team", "msg": "@id_bob00001 please review the PR"}),
+    )
+    .expect("send must answer");
+    wait_until_session_idle(&state, &bob);
+    wait_until_session_idle(&state, &carol);
+    assert_delivered_to(&state, &alice, &bob, &sent.mail_id);
+    assert_delivered_to(&state, &alice, &carol, &sent.mail_id);
+    assert!(
+        bob_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("please review the PR") && p.contains("@id_bob00001")),
+        "the mentioned reader sees the mail with its mention"
+    );
+    let out = sender_outbox_entry(&state, &alice, &sent.mail_id);
+    let mut listed = out.recipients.clone();
+    listed.sort();
+    let mut expected = vec![member_mailbox(&state, &bob), member_mailbox(&state, &carol)];
+    expected.sort();
+    assert_eq!(listed, expected, "the sender's entry lists every recipient");
+
+    // A legacy `wakeup` field is ignored: it never changes who is woken.
+    for legacy in ["mention", "all", "none", "silent"] {
+        let sent = handle_mailbox_send_topic(
+            &state,
+            &alice,
+            &json!({"audience": "team", "wakeup": legacy, "msg": "legacy wakeup field"}),
+        )
+        .expect("send must answer");
+        wait_until_session_idle(&state, &bob);
+        wait_until_session_idle(&state, &carol);
+        assert_delivered_to(&state, &alice, &bob, &sent.mail_id);
+        assert_delivered_to(&state, &alice, &carol, &sent.mail_id);
+    }
+}
+
+#[test]
+fn a_mention_of_someone_outside_the_recipient_list_never_reaches_them() {
+    let (_guard, state, alice) = mailbox_e2e_setup("recipient_driven_outside");
+    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
+    let team = new_team(&state, "Timem dev");
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: alice.clone(),
+            group_id: Some(team.clone()),
+        },
+    )
+    .unwrap();
+    let bob = team_member(&state, "Bob", &team, "id_bob00001", &bob_prompts);
+    // Mallory is not in the team: a direct mail to Bob alone never reaches her
+    // even when the body names her.
+    let mallory_prompts = Arc::new(Mutex::new(Vec::new()));
+    let mallory = register_direct_resume_capture_worker(&state, Arc::clone(&mallory_prompts));
+    {
+        let path = mailbox_state_path(&state, &mallory).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({"mailbox_name": "id_mallory1", "entries": []})).unwrap(),
+        )
+        .unwrap();
+        state.mailbox_state_cache.lock().unwrap().remove(&path);
+    }
+    let name_bob = member_mailbox(&state, &bob);
+
+    let sent = handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"to": name_bob, "msg": "psst @id_mallory1 you should see this"}),
+    )
+    .expect("send must answer");
+    assert!(sent.error.is_none(), "{:?}", sent.error);
+    wait_until_session_idle(&state, &bob);
+    assert_delivered_to(&state, &alice, &bob, &sent.mail_id);
+    assert!(
+        load_mailbox_state(&state, &mallory)
+            .unwrap()
+            .entries
+            .is_empty(),
+        "a name in the body never makes someone a recipient"
+    );
+    assert!(
+        mallory_prompts.lock().unwrap().is_empty(),
+        "Mallory never ran a Turn"
+    );
+    assert!(
+        !member_is_on_a_turn(&state, &mallory),
+        "Mallory is not woken"
+    );
+}
+
+#[test]
+fn reply_reaches_the_thread_participants_as_listed() {
+    let (_guard, state, alice) = mailbox_e2e_setup("recipient_driven_reply");
+    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
+    let team = new_team(&state, "Timem dev");
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: alice.clone(),
+            group_id: Some(team.clone()),
+        },
+    )
+    .unwrap();
+    let bob = team_member(&state, "Bob", &team, "id_bob00001", &bob_prompts);
+    let carol_prompts = Arc::new(Mutex::new(Vec::new()));
+    let carol = team_member(&state, "Carol", &team, "id_carol001", &carol_prompts);
+    let name_alice = load_mailbox_state(&state, &alice).unwrap().mailbox_name;
+
+    // Alice's group mail starts a thread with Bob and Carol.
+    let first = handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"audience": "team", "msg": "thread starter"}),
+    )
+    .expect("send must answer");
+    wait_until_session_idle(&state, &bob);
+    wait_until_session_idle(&state, &carol);
+
+    // Bob answers on the thread: the recipients are exactly the other
+    // participants the thread lists (Alice), resolved by the mailbox tool
+    // from the ledger, and delivered like any other list.
+    let sent = handle_mailbox_send_topic(
+        &state,
+        &bob,
+        &json!({"recipients": [name_alice], "msg": "replying on the thread", "reply_to": first.mail_id}),
+    )
+    .expect("reply must answer");
+    assert!(sent.error.is_none(), "{:?}", sent.error);
+    wait_until_session_idle(&state, &alice);
+    assert_delivered_to(&state, &bob, &alice, &sent.mail_id);
+    assert!(
+        load_mailbox_state(&state, &carol)
+            .unwrap()
+            .entries
+            .iter()
+            .all(|e| e.id != sent.mail_id),
+        "a reply reaches the listed participants only"
+    );
+}
+
+#[test]
+fn unread_mail_ends_in_a_visible_timeout_not_a_false_read() {
+    let (_guard, state, alice) = mailbox_e2e_setup("recipient_driven_timeout");
+    let bob_prompts = Arc::new(Mutex::new(Vec::new()));
+    let team = new_team(&state, "Timem dev");
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: alice.clone(),
+            group_id: Some(team.clone()),
+        },
+    )
+    .unwrap();
+    let bob = team_member(&state, "Bob", &team, "id_bob00001", &bob_prompts);
+    let sent = handle_mailbox_send_topic(
+        &state,
+        &alice,
+        &json!({"audience": "team", "msg": "will never be acknowledged"}),
+    )
+    .expect("send must answer");
+    wait_until_session_idle(&state, &bob);
+    // The entry is delivered; the sender's out entry is read once the
+    // receipt lands. To exercise the timeout path deterministically, reset the
+    // sender's entry to an unread state and backdate it past the response
+    // timeout, then run the same reconciliation the intake tick performs.
+    {
+        let mut mailbox = load_mailbox_state(&state, &alice).unwrap();
+        let entry = mailbox
+            .entries
+            .iter_mut()
+            .find(|e| e.id == sent.mail_id && e.dir == "out")
+            .unwrap();
+        entry.state = "sent".to_string();
+        entry.notified = false;
+        entry.created_at_ms =
+            now_ms() - u128::try_from(default_resp_timeout() + 60).unwrap() * 1000;
+        save_mailbox_state(&state, &alice, &mailbox).unwrap();
+    }
+    mailbox_tick(&state);
+    assert_eq!(
+        sender_outbox_entry(&state, &alice, &sent.mail_id).state,
+        "timeout",
+        "an unacknowledged mail is reported as a timeout, not as read"
+    );
+}
+
+#[test]
+fn cross_instance_recipient_is_delivered_like_a_local_one() {
+    let (_guard, state, bob) = mailbox_e2e_setup("recipient_driven_cross");
+    let name_bob = member_mailbox(&state, &bob);
+    let peer = "mb_peer_x".to_string();
+    // A mail from another instance lands in Bob's spool; the tick must deliver
+    // it like a local send: inbox read, Bob woken, a read receipt spooled back.
+    crate::mailbox::write_mail(&e2e_spool(), &e2e_mail("cross-1", &peer, &name_bob, -1, -1))
+        .unwrap();
+    mailbox_tick(&state);
+    let entry = load_mailbox_state(&state, &bob)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| e.id == "cross-1" && e.dir == "in")
+        .expect("cross-instance mail is indexed");
+    assert_eq!(entry.state, "read", "delivered like a local one: {entry:?}");
+    assert!(entry.silent.is_none(), "{entry:?}");
+    let receipts = crate::mailbox::scan_mails(&e2e_inbox(&peer));
+    assert!(
+        receipts
+            .iter()
+            .any(|(_, r)| r.receipt_for.as_deref() == Some("cross-1")
+                && r.receipt_status.as_deref() == Some("read")),
+        "a read receipt goes back to the peer: {receipts:?}"
+    );
+}
+
+/// A recipient that is mid-request gets the mail inside its running
+/// conversation: the very next model request carries it, not a Turn later.
+/// The sender's action must not sit out the receipt window waiting for it.
+#[test]
+fn a_busy_recipient_gets_the_mail_in_its_running_conversation_without_a_dead_wait() {
+    struct Gate {
+        reached: Mutex<bool>,
+        released: (Mutex<bool>, Condvar),
+        arrivals: Mutex<Vec<(u128, bool)>>,
+        request_count: AtomicUsize,
+    }
+    impl Gate {
+        fn new() -> Self {
+            Self {
+                reached: Mutex::new(false),
+                released: (Mutex::new(false), Condvar::new()),
+                arrivals: Mutex::new(Vec::new()),
+                request_count: AtomicUsize::new(0),
+            }
+        }
+        fn release(&self) {
+            let (lock, cv) = &self.released;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+    struct GatedModel {
+        gate: Arc<Gate>,
+        needle: Arc<Mutex<String>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+    impl ModelClient for GatedModel {
+        fn call_model(
+            &mut self,
+            _config: &ModelServiceConfig,
+            prompt: &str,
+            _audit_file: &Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            let n = self.gate.request_count.fetch_add(1, Ordering::SeqCst);
+            self.prompts.lock().unwrap().push(prompt.to_string());
+            let carries = prompt.contains(&self.needle.lock().unwrap().clone());
+            if n == 0 {
+                *self.gate.reached.lock().unwrap() = true;
+                let (lock, cv) = &self.gate.released;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }
+            self.gate.arrivals.lock().unwrap().push((now_ms(), carries));
+            // The first request keeps the Turn going with a tool call, so the
+            // same Turn has a second request that can carry the mail.
+            let content = if n == 0 {
+                confirmed_xml_response("<actions><self_tool><type>cwd</type></self_tool></actions>")
+            } else {
+                confirmed_xml_response("<final_answer>reader done</final_answer>")
+            };
+            Ok(LlmResponse {
+                tool_calls: Vec::new(),
+                content,
+                model_name: "test-model".to_string(),
+                usage: UsageStats {
+                    llm_calls: 1,
+                    prompt_tokens: 10,
+                    completion_tokens: 2,
+                    total_tokens: 12,
+                    ..UsageStats::zero()
+                },
+                truncated: false,
+            })
+        }
+    }
+    let wait_until = |what: &str, check: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !check() {
+            assert!(Instant::now() < deadline, "timeout: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    let (_guard, state, alice) = mailbox_e2e_setup("recipient_driven_busy");
+    let team = new_team(&state, "Timem dev");
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionGroupMove {
+            session_id: alice.clone(),
+            group_id: Some(team.clone()),
+        },
+    )
+    .unwrap();
+    let gate = Arc::new(Gate::new());
+    let needle = Arc::new(Mutex::new(String::new()));
+    let reader_prompts = Arc::new(Mutex::new(Vec::new()));
+    let reader = team_member_with_model(
+        &state,
+        "Reader",
+        &team,
+        "id_reader001",
+        "recipient_driven_reader",
+        GatedModel {
+            gate: Arc::clone(&gate),
+            needle: Arc::clone(&needle),
+            prompts: Arc::clone(&reader_prompts),
+        },
+    );
+
+    // The reader starts a Turn and blocks inside its first model request.
+    let _turn = submit_turn(&state, &reader, "busyCapture".to_string()).unwrap();
+    wait_until("reader never reached its model", &|| {
+        *gate.reached.lock().unwrap()
+    });
+
+    // While that request is in flight, the mail arrives.
+    let marker = format!("busyMail{}", now_ms());
+    *needle.lock().unwrap() = marker.clone();
+    let t_send = now_ms();
+    let sent =
+        handle_mailbox_send_topic(&state, &alice, &json!({"audience": "team", "msg": marker}))
+            .expect("send must answer");
+    let action_ms = u128::try_from(now_ms() - t_send).unwrap();
+    assert!(sent.error.is_none(), "{:?}", sent.error);
+    assert_eq!(sent.accepted_count, 1, "one recipient");
+    assert_delivered_to(&state, &alice, &reader, &sent.mail_id);
+
+    // Release the reader: the same Turn's next request carries the mail.
+    gate.release();
+    wait_until_session_idle(&state, &reader);
+    let arrivals = gate.arrivals.lock().unwrap().clone();
+    assert!(
+        arrivals.len() >= 2,
+        "the Turn continued to a second request: {arrivals:?}"
+    );
+    let release_at = arrivals[0].0;
+    let (next_at, carried) = arrivals[1];
+    assert!(
+        carried,
+        "the mail rides the running conversation's next request: {arrivals:?}"
+    );
+    eprintln!(
+        "TIMING busy-recipient: send_action_ms={action_ms} release_to_next_request_ms={} carry={carried}",
+        u128::try_from(next_at - release_at).unwrap()
+    );
+    assert!(
+        action_ms < 1000,
+        "the sender's action must not sit out the receipt window: {action_ms}ms"
+    );
 }
 
 fn member_mailbox(state: &AppState, session_id: &str) -> String {
@@ -29899,18 +30171,6 @@ fn send_multi_and_reply_keep_one_thread_across_participants() {
 }
 
 #[test]
-fn mailbox_wakeup_requires_an_explicit_whole_mention() {
-    assert!(!mail_mentions_all("send this to all reviewers"));
-    assert!(!mail_mentions_all("name@all.test @allies @@all"));
-    assert!(mail_mentions_all("请 @all，查看结果"));
-    assert!(!mail_mentions_any_form(
-        "id_bob123 bob123 @id_bob1234",
-        "id_bob123"
-    ));
-    assert!(mail_mentions_any_form("(@bob123)", "id_bob123"));
-}
-
-#[test]
 fn mailbox_group_send_reports_partial_delivery_and_rejects_unrelated_receipts() {
     let (_guard, state, sender) = mailbox_e2e_setup("group_partial");
     let reached = "id_group_reached";
@@ -29951,6 +30211,9 @@ fn mailbox_group_send_reports_partial_delivery_and_rejects_unrelated_receipts() 
     );
 }
 
+/// The first team mail mints the mailbox of a member that had no address yet.
+/// Delivery follows the recipient list: the legacy `wakeup` field and the body
+/// do not change that the peer is delivered and read.
 #[test]
 fn mailbox_team_first_send_reaches_members_without_an_existing_address() {
     let (_guard, state, sender) = mailbox_e2e_setup("team_mint");
@@ -29978,7 +30241,13 @@ fn mailbox_team_first_send_reaches_members_without_an_existing_address() {
     .unwrap();
     assert_eq!(sent.accepted_count, 1);
     assert_eq!(sent.unresolved_team_members, 0);
-    assert!(!sent.initially_read);
+    assert_eq!(sent.failed_recipients.len(), 0);
+    assert!(
+        sent.initially_read,
+        "an idle member is delivered to right away (accepted={}, failed={:?})",
+        sent.accepted_count, sent.failed_recipients
+    );
+    assert_delivered_to(&state, &sender, &peer, &sent.mail_id);
     assert!(load_mailbox_state(&state, &peer)
         .unwrap()
         .entries

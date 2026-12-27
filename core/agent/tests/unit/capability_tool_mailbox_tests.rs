@@ -414,10 +414,9 @@ fn mailbox_send_team_defers_recipient_expansion_to_the_host() {
     );
     let payload = sent_payload(&runtime);
     assert_eq!(payload["audience"], "team");
-    assert_eq!(
-        payload["wakeup"], "mention",
-        "group mail is silent unless mentioned by default"
-    );
+    // `wakeup` is a legacy field the tool still forwards for older Hosts;
+    // it carries no policy any more, so the default is `all`.
+    assert_eq!(payload["wakeup"], "all");
     assert_eq!(payload["to"], "");
     assert!(payload.get("recipients").is_none(), "{payload}");
     assert!(
@@ -448,7 +447,7 @@ fn mailbox_send_multi_dedupes_and_mirrors_the_first_recipient_into_to() {
     );
     assert_eq!(payload["wakeup"], "all");
     assert!(
-        text.contains("2 recipients") && text.contains("Wake-up requested for every recipient"),
+        text.contains("2 recipients") && text.contains("Every recipient is woken on delivery"),
         "{text}"
     );
 

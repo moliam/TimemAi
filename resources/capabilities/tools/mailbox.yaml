@@ -14,9 +14,10 @@ description: |
   - `send_multi`: a nonempty `to` array of IDs.
   - `reply`: use `mail_id` to reach the original sender and other recipients, excluding yourself.
 
-  Mail appears in each recipient's next model request; no polling needed.
-  For team, multi and reply, mention `@id_abc123` in `msg` to wake that Agent.
-  Others stay idle unless you use `@all` or `wakeup: "all"`.
+  Mail reaches every listed recipient and wakes them, whether they are idle
+  or busy (a busy Agent reads it in its current work); no polling needed.
+  Who wakes is decided by the recipient list alone, never by the body: an
+  `@id_abc123` or `@all` in `msg` is plain text and changes nothing.
   On partial acceptance, never resend to accepted recipients. A group read
   receipt confirms at least one handoff, not all. Read receipts, timeouts and
   failures appear once, in the result or a `[mailbox]` notice that survives restarts.
@@ -31,7 +32,7 @@ input_schema: |
       "action": {"type":"string","enum":["send","send_team","send_multi","reply","list","search","read"],"description":"Defaults to send."},
       "to": {"type":["string","array"],"items":{"type":"string"},"minItems":1,"description":"Mailbox ID (id_abc123 or abc123) for send; IDs for send_multi."},
       "msg": {"type":"string","description":"Required for sends and replies. Max 64 KiB; use files for larger payloads."},
-      "wakeup": {"type":"string","enum":["mention","all"],"description":"Group wake policy. Default: mention. Ignored for direct send."},
+      "wakeup": {"type":"string","enum":["mention","all"],"description":"Legacy; accepted for older callers and ignored. Every recipient is woken on delivery."},
       "query": {"type":"string","description":"Case-insensitive body text for search (up to 128 words of context per side)."},
       "mail_id": {"type":"string","description":"For read or reply: message ID from list, search or a send result."},
       "count": {"type":"integer","minimum":1,"maximum":100,"description":"List/search limit: 1-100, default 20."},

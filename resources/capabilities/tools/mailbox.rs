@@ -196,21 +196,13 @@ pub(crate) fn execute_send(
         }
         _ => (Vec::new(), ""),
     };
-    // Group audience (team/multi/reply) is delivered silently by default: it
-    // lands in every inbox and is injected into the recipient's next request,
-    // but only a mentioned member (`@id_x` matching a recipient, or `@all`) is
-    // woken with a fresh turn. A direct `send` keeps the wake-on-delivery
-    // contract. `wakeup: "all"` forces the wake for a group audience.
+    // Every recipient is woken on delivery, the same as a direct send; the
+    // body decides nothing. `wakeup` is kept so older callers that still send
+    // `mention`/`all` are not rejected, but it changes nothing on the Host.
     let wakeup = match str_field(action, "wakeup").to_ascii_lowercase().as_str() {
         "mention" => "mention",
         "all" => "all",
-        _ => {
-            if audience == "direct" {
-                "all"
-            } else {
-                "mention"
-            }
-        }
+        _ => "all",
     };
     let session_id = core.current_session_id();
     // The runtime owns mail-id assignment: the Host persists the envelope and
@@ -302,10 +294,8 @@ pub(crate) fn execute_send(
     } else {
         format!("you will be notified if it is not read within {resp_timeout}s")
     };
-    let wake_note = if group && wakeup == "mention" {
-        " Silent delivery: wake-up requested for members mentioned in the body (@id or @all); other members are not woken."
-    } else if group {
-        " Wake-up requested for every recipient; queued recipients may be reached later."
+    let wake_note = if group {
+        " Every recipient is woken on delivery; queued recipients may be reached later."
     } else {
         ""
     };

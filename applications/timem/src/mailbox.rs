@@ -50,8 +50,10 @@ pub struct MailboxMail {
     /// team mail existed, so older hosts keep parsing the same files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipients: Vec<String>,
-    /// Team/multi/reply mail delivered without waking the reader (`mention`
-    /// policy). The receiving host presents it on the reader's next request.
+    /// Legacy field, always `false` from this version on. It once marked a
+    /// group mail delivered without waking the reader (`mention` policy);
+    /// wake-up now follows the recipient list. Kept so envelopes written by
+    /// older hosts still parse, and written `false` so they still load there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub silent: bool,
 }
