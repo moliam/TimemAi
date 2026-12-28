@@ -5,6 +5,7 @@ import type { Strings } from "./strings.zh";
 
 export const en: Strings = {
   choice: {
+    dockTitle: "Waiting for your answer",
     title: "The Agent needs your pick",
     other: "I want to say something else",
     otherPlaceholder: "Type what you want to say…",

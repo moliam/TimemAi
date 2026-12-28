@@ -149,6 +149,25 @@ describe("user message history", () => {
     expect(isSystemTriggeredUserEntry(entry("普通输入"))).toBe(false);
   });
 
+  // An admitted external request (Feishu / General API) is the requester's
+  // own message: it is not a runtime notice, so the bubble renders it like
+  // hand-typed input and the history lists it as human input, in either
+  // language of the Host's source line.
+  it("counts an external request as human input, not a system notice", () => {
+    for (const text of [
+      "飞书请求来源: {\"platform\":\"feishu\"}\n\ntimem 团队进展汇报一下",
+      "Request source: {\"platform\":\"http\"}\n\nsummarize the team's progress",
+    ]) {
+      const external = entry(text, "external_request", 2);
+      expect(isSystemTriggeredUserEntry(external)).toBe(false);
+      const t = turn("turn-ext", [external, entry("[mailbox] peer 发来 mail: 请继续", "mailbox_status", 3)]);
+      // A frame that mixes the request with a notice keeps the request as the
+      // human entry, exactly like a task would.
+      expect(userMessageHistoryItems([t])[0].text).toBe(text);
+      expect(userMessageHistoryItems([t])[0].entryCount).toBe(2);
+    }
+  });
+
   it("collapses whitespace and truncates by character count", () => {
     expect(previewUserMessageText("  a\n\n b\tc  ")).toBe("a b c");
     expect(previewUserMessageText("   ")).toBe("");

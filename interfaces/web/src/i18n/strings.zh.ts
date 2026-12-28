@@ -2,6 +2,7 @@
 // 约束见 docs/web-i18n-architecture.md：此文件之外的 UI 可见文案是缺陷。
 export const zh = {
   choice: {
+    dockTitle: "等你回答",
     title: "Agent 想请你选一个",
     other: "我想说其他的",
     otherPlaceholder: "输入你想说的…",

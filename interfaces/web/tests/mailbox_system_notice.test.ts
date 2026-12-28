@@ -66,4 +66,16 @@ describe("mailbox system notices", () => {
       /turn-user-content\$\{systemOnlyFrame \? " system-only" : ""\}/,
     );
   });
+
+  // The transparent treatment belongs to a frame whose entries are all mail;
+  // a system frame that also carries a non-mail entry keeps the system fill,
+  // so no entry is left as bare text on the page background.
+  it("keeps the system fill when a mail frame also carries a non-mail entry", () => {
+    expect(styles).toMatch(
+      /\.turn-user-content\.system-only:has\(\.turn-user-entry\.mailbox\):not\(:has\(\.turn-user-entry:not\(\.mailbox\)\)\) \{ background: transparent/,
+    );
+    expect(styles).not.toMatch(
+      /\.turn-user-content\.system-only:has\(\.turn-user-entry\.mailbox\) \{/,
+    );
+  });
 });

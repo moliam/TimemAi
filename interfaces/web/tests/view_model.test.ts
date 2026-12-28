@@ -5,6 +5,7 @@ import { zh } from "../src/i18n/strings.zh";
 import {
   ChatHistoryRecord,
   ChatMessage,
+  Choice,
   CoreTopicEvent,
   Session,
   VersionedTurnProjection,
@@ -49,6 +50,7 @@ import {
   finishSessionDraftSubmission,
   finishTurn,
   groupDecisionsBySessionTurn,
+  pendingInteractionDockItems,
   hasOnlyFreeTalkActivity,
   manualToolGenCommand,
   MAX_AUTO_HYDRATE_EVENTS,
@@ -6304,5 +6306,40 @@ describe("external input mark", () => {
     expect(externalInputMark(session({ accepts_external_input: true }))).toEqual({ kind: "legacy", accepts: true });
     expect(externalInputMark(session({ accepts_external_input: false }))).toEqual({ kind: "legacy", accepts: false });
     expect(externalInputMark(session({}))).toEqual({ kind: "legacy", accepts: false });
+  });
+
+  describe("pending interaction dock", () => {
+    const choice = (id: string, turnId: string, state: Choice["state"] = "pending"): Choice => ({
+      id, session_id: "session_1", turn_id: turnId, question: `q ${id}`, options: ["a", "b"],
+      deadline_ms: null, state, placement: "working", answer: null,
+    });
+    const decisionFor = (requestId: string, turnId: string, topicName = "core.request") => ({
+      ...requestDecision(topic(topicName, { request_id: requestId }, "waiting_user"))!,
+      turnId,
+    });
+
+    it("docks the working turn's pending cards so a long streamed answer cannot scroll them away", () => {
+      const choicesByTurn = new Map([[sessionTurnKey("session_1", "turn_work"), [choice("c1", "turn_work"), choice("c2", "turn_work", "answered")]]]);
+      const items = pendingInteractionDockItems("session_1", "turn_work", [decisionFor("r1", "turn_work")], choicesByTurn, ["svg.review"]);
+      expect(items.map((item) => [item.kind, item.key])).toEqual([["decision", expect.any(String)], ["choice", "c1"]]);
+      expect(items[0]).toMatchObject({ kind: "decision", position: 1, total: 1 });
+    });
+
+    it("carries nothing once the turn ended: the read-only card after the answer takes over", () => {
+      const choicesByTurn = new Map([[sessionTurnKey("session_1", "turn_work"), [choice("c1", "turn_work")]]]);
+      expect(pendingInteractionDockItems("session_1", null, [decisionFor("r1", "turn_work")], choicesByTurn, [])).toEqual([]);
+    });
+
+    it("ignores cards of other turns and sessions and the excluded inline topics", () => {
+      const choicesByTurn = new Map([
+        [sessionTurnKey("session_1", "turn_old"), [choice("c_old", "turn_old")]],
+        [sessionTurnKey("session_2", "turn_work"), [{ ...choice("c_other", "turn_work"), session_id: "session_2" }]],
+      ]);
+      const items = pendingInteractionDockItems("session_1", "turn_work", [
+        decisionFor("r_svg", "turn_work", "svg.review"),
+        { ...decisionFor("r_old", "turn_old") },
+      ], choicesByTurn, ["svg.review"]);
+      expect(items).toEqual([]);
+    });
   });
 });

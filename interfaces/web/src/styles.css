@@ -1730,6 +1730,16 @@ button:disabled { cursor: not-allowed; }
 :root[data-theme="light"] .composer-cwd-inline span { color: #627780; }
 :root[data-theme="light"] .composer-actions { border-top-color: #17324d14; }
 /* 留出左侧导航列和间距，余下宽度由父级 flex 拉伸到输入框右缘。 */
+/* 待答区：working turn 的待回答卡（choice / decision）固定在 composer 上方。
+   长 turn 的流式答案区会把 turn 帧推到视口上方数万像素之外，需要用户动作的卡不能随内容流滚走。
+   高度有硬上限并内部滚动，窄屏更低，绝不遮住 composer。 */
+.pending-interaction-dock { flex: none; min-height: 0; max-height: min(40dvh, 320px); margin-inline-start: calc(var(--composer-nav-size) + var(--composer-nav-gap)); display: grid; margin-bottom: 7px; padding: 8px 9px; border: 1px solid #4d9a91; border-radius: 11px; background: #292929; box-shadow: 0 8px 24px #0006; }
+.pending-interaction-dock-scroll { min-height: 0; max-height: calc(min(40dvh, 320px) - 18px); display: grid; gap: 8px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.pending-interaction-dock-scroll > .choice-card { margin: 0; }
+.pending-interaction-dock-scroll > .inline-decision { max-width: none; margin: 0; }
+.pending-interaction-dock[data-count="1"] { padding-bottom: 9px; }
+:root[data-theme="light"] .pending-interaction-dock { border-color: #2f8f84; background: #f4f6f7; box-shadow: 0 8px 24px #30424b1f; }
+@media (max-width: 720px) { .pending-interaction-dock { max-height: min(34dvh, 240px); margin-inline-start: 0; } .pending-interaction-dock-scroll { max-height: calc(min(34dvh, 240px) - 18px); } }
 .queued-message-list { min-height: 0; margin-inline-start: calc(var(--composer-nav-size) + var(--composer-nav-gap)); display: grid; gap: 5px; margin-bottom: 7px; padding: 8px 9px; border: 1px solid #404040; border-radius: 11px; background: #292929; }
 .queued-message-list.summary-only { gap: 0; padding-block: 7px; }
 .queued-message-list > header { min-width: 0; display: flex; align-items: center; gap: 7px; padding: 0 2px 2px; color: #c5c5c5; font-size: 11px; font-weight: 700; }
@@ -2408,8 +2418,11 @@ body {
    all mail adds no grey fill, padding or rule of its own, so the blue is not
    doubled by grey. Its radius and clipping stay, so the card reads as the
    bubble. Timer-only bubbles keep the neutral system fill above. */
-.turn-user-content.system-only:has(.turn-user-entry.mailbox) { background: transparent; border-color: transparent; padding: 0; }
-.turn-user-content.system-only:has(.turn-user-entry.mailbox) .turn-user-entry.mailbox { padding: 0; background: transparent; }
+/* Only a frame whose entries are all mail is transparent. A frame that also
+   carries another entry (a timer, a notice) keeps the system fill, so that
+   entry never ends up as bare text on the page background. */
+.turn-user-content.system-only:has(.turn-user-entry.mailbox):not(:has(.turn-user-entry:not(.mailbox))) { background: transparent; border-color: transparent; padding: 0; }
+.turn-user-content.system-only:has(.turn-user-entry.mailbox):not(:has(.turn-user-entry:not(.mailbox))) .turn-user-entry.mailbox { padding: 0; background: transparent; }
 .turn-user-content.system-only .turn-user-entry.mailbox + .turn-user-entry.mailbox { border-top: 0; margin-top: 8px; }
 :root[data-theme="light"] .turn-user-content,
 :root[data-theme="light"] .turn-stream-tools .turn-work-item.user-supplement { background: #d9edff; color: #17324d; }

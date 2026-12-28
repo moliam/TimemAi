@@ -6,6 +6,7 @@ import {
   Activity,
   ChatHistoryRecord,
   ChatMessage,
+  Choice,
   ClientCommand,
   clientId,
   CoreTopicEvent,
@@ -2140,6 +2141,57 @@ export function decisionsFromSessions(sessions: readonly Session[]) {
 
 export function sessionTurnKey(sessionId: string, turnId: string) {
   return `${sessionId}\u0000${turnId}`;
+}
+
+/// Cards that need the user's answer right now and therefore belong in the
+/// dock above the composer instead of the turn's work frame.
+///
+/// The frame sits between the user's message and the streamed answer. In a
+/// long working turn the answer area grows to tens of thousands of pixels and
+/// pushes the frame (and the question inside it) far above the viewport while
+/// the thread stays pinned to the latest output. A question that needs an
+/// answer must not scroll away with the work, so while the asking turn is
+/// working its pending cards are rendered by the dock; once the turn ends
+/// (or the card is answered / timed out / cancelled) the existing
+/// answer-following read-only placement takes over and the dock carries
+/// nothing, so a card never exists twice.
+///
+/// Only the active session's working turn is docked: a backgrounded timeline
+/// keeps its own frame cards. `decisions` are the session's decisions; SVG
+/// review requests stay inline as before.
+export type PendingInteractionDockItem =
+  | { kind: "decision"; key: string; decision: Decision; position: number; total: number }
+  | { kind: "choice"; key: string; choice: Choice };
+
+export function pendingInteractionDockItems(
+  sessionId: string,
+  workingTurnId: string | null | undefined,
+  decisions: readonly Decision[],
+  choicesByTurn: ReadonlyMap<string, Choice[]>,
+  excludedDecisionTopics: readonly string[],
+): PendingInteractionDockItem[] {
+  if (!workingTurnId) return [];
+  const key = sessionTurnKey(sessionId, workingTurnId);
+  const items: PendingInteractionDockItem[] = [];
+  const turnDecisions = (decisionsByTurnFor(decisions, key)).filter(
+    (decision) => !excludedDecisionTopics.includes(decision.event.topic.name),
+  );
+  turnDecisions.forEach((decision, index) =>
+    items.push({ kind: "decision", key: decisionKey(decision), decision, position: index + 1, total: turnDecisions.length }),
+  );
+  for (const choice of choicesByTurn.get(key) ?? []) {
+    if (choice.state !== "pending") continue;
+    items.push({ kind: "choice", key: choice.id, choice });
+  }
+  return items;
+}
+
+function decisionsByTurnFor(decisions: readonly Decision[], key: string): Decision[] {
+  // Decisions of one turn only; the caller passes the session's list.
+  return decisions.filter((decision) => {
+    if (!decision.turnId) return false;
+    return sessionTurnKey(decision.event.session_id, decision.turnId) === key;
+  });
 }
 
 export function groupDecisionsBySessionTurn(decisions: Decision[]) {

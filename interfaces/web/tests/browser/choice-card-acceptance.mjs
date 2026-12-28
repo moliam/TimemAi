@@ -215,6 +215,9 @@ const cardState = `(() => {
   return {
     text: card.textContent, turnId: turn?.dataset.turnId ?? null,
     inWork: !!work && work.contains(card),
+    inDock: !!card.closest('.pending-interaction-dock'),
+    inViewport: rect.top >= 0 && rect.bottom <= window.innerHeight,
+    copies: document.querySelectorAll('.choice-card').length,
     afterAnswer: !!answer && !!(answer.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING),
     options: [...card.querySelectorAll('.choice-option')].map((label) => ({ text: label.textContent.trim(), checked: label.querySelector('input').checked, disabled: label.querySelector('input').disabled })),
     customOpen: !!card.querySelector('.choice-custom'),
@@ -230,9 +233,10 @@ async function main() {
   const browser = await startBrowser(host.url);
   try {
     await waitFor(() => browser.evaluate(`document.querySelectorAll('[data-turn-id]').length`), "turns rendered");
-    // 1. The question renders inside the asking (working) turn, in the work area, pending.
+    // 1. While the asking turn works, the question renders in the dock above the composer
+    //    (see choice-dock-acceptance.mjs for the long-turn reproduction), once, pending.
     const initial = await waitFor(async () => { const state = await browser.evaluate(cardState); if (state?.visible) return state; return false; }, "choice card rendered from the snapshot");
-    assert(initial.turnId === TURN_WORK && initial.inWork, `working placement inside the asking turn's work area: ${JSON.stringify(initial)}`);
+    assert(initial.inDock && initial.inViewport && initial.copies === 1, `working placement in the composer dock, once, in the viewport: ${JSON.stringify(initial)}`);
     assert(initial.text.includes("先做哪一步？") && initial.options.map((o) => o.text).join("|") === "先写测试|先改实现|我想说其他的", `question and options: ${initial.text}`);
     assert(initial.confirm.disabled && initial.busy === "false", `confirm disabled until a pick: ${JSON.stringify(initial.confirm)}`);
     assert(!host.commands.some((command) => command.type === "choice_confirm"), "rendering sends no choice command");
@@ -261,6 +265,7 @@ async function main() {
     host.send({ type: "choice_updated", choice: choice({ state: "answered", answer: { option_index: 1 } }) });
     state = await waitFor(async () => { const current = await browser.evaluate(cardState); return current.result && current; }, "answered result shown");
     assert(/已选：先改实现/.test(state.result) && !state.confirm && !state.options.length, `terminal card is read-only: ${JSON.stringify(state)}`);
+    assert(state.turnId === TURN_WORK && !state.inDock && state.copies === 1, `the answered card returns into the asking turn, once: ${JSON.stringify(state)}`);
     assert(host.commands.filter((command) => command.type === "choice_confirm").length === 1, "terminal projection sends nothing");
 
     // 4. A final-placement question renders after the finished turn's answer; free text goes as custom_text.

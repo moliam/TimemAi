@@ -379,6 +379,26 @@ It must not contain:
   `timeline_seq`; a Turn the mail itself started keeps it as the opening bubble
   entry; timers stay bubble entries. `user_message_history.ts` owns that rule so
   the bubble, the stream and the message-history anchors agree.
+  An admitted external request (Feishu or the General API, Host entry kind
+  `external_request`) is the requester's own message, not a runtime notice:
+  it renders in the user bubble like a hand-typed task (same fill and type,
+  the Host's source line kept as plain text, no tag) and the message history
+  counts it as human input. `systemEntryKind` lists only Host-authored kinds
+  (timer, observation, choice timeout, team notice, mail); the neutral
+  system fill belongs to frames made of those kinds, and a frame is
+  transparent only when every entry is a mail card that paints itself.
+- Cards that need the user's answer now (a pending Agent question or runtime
+  request) while their Turn works are rendered by the dock above the
+  composer (`PendingInteractionDock` in `main.tsx`, items from
+  `view_model.ts pendingInteractionDockItems`), never only inside the turn
+  frame: a long streamed answer pushes that frame tens of thousands of
+  pixels above the viewport while the thread stays pinned to the latest
+  output. The dock carries only the active session's pending cards of its
+  working turn, is height-capped with internal scrolling (lower cap on narrow
+  screens) so it never covers the composer, and is rebuilt from the hello
+  snapshot on reconnect. The turn frame keeps settled (answered / timed out /
+  cancelled) cards read-only, so a card never exists twice; once the Turn
+  ends, its cards follow the answer exactly once as before.
 - Model service/model networking, prompt or response-protocol parsing, memory/tool
   execution, command approval policy, or audit persistence.
 - Reinterpretation of core topic semantics from unstructured strings when a

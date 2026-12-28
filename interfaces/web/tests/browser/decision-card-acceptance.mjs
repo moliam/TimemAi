@@ -218,9 +218,11 @@ const cardState = `(() => {
   const card = cards[0];
   const rect = card?.getBoundingClientRect();
   const toggle = document.querySelector('.turn-interaction.active .work-collapse-toggle');
-  const below = card?.closest('.turn-assistant-frame')?.nextElementSibling?.getBoundingClientRect();
+  // While the turn works the card is docked above the composer; what follows is the composer column.
+  const below = (card?.closest('.pending-interaction-dock') ?? card?.closest('.turn-assistant-frame'))?.nextElementSibling?.getBoundingClientRect();
   return {
     count: cards.length,
+    inDock: !!card?.closest('.pending-interaction-dock'),
     visible: !!rect && rect.width > 0 && rect.height > 0,
     left: rect ? Math.round(rect.left) : null, right: rect ? Math.round(rect.right) : null,
     bottom: rect ? Math.round(rect.bottom) : null, belowTop: below ? Math.round(below.top) : null,
@@ -246,6 +248,7 @@ async function main() {
     host.send({ type: "core_topic", session_id: SESSION, turn_id: TURN, turn_event_id: "tev-1", event: { session_id: SESSION, worker_id: "worker-1", context_id: "context-1", topic: { name: "core.user.approval.request" }, state: { name: "waiting_user" }, payload: { request_id: REQUEST_ID, request: { message: "允许运行 cargo test 吗？" } } } });
     const shown = await waitFor(async () => { const state = await browser.evaluate(cardState); return state.visible && state; }, "decision card visible while the work panel is collapsed");
     assert(shown.count === 1, `exactly one card ${JSON.stringify(shown)}`);
+    assert(shown.inDock, `the working turn's request is docked above the composer ${JSON.stringify(shown)}`);
     assert(shown.expanded === "false", `card must not depend on expanding the work panel ${JSON.stringify(shown)}`);
     assert(shown.text.includes("允许运行 cargo test 吗？"), `card shows the request ${shown.text}`);
     assert(shown.busy === "false" && shown.enabled > 0, `card is actionable ${JSON.stringify(shown)}`);

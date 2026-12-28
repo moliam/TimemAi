@@ -287,6 +287,8 @@ import {
   runtimeConnectionLabel,
   sessionCancellationApplies,
   shouldRenderTurnWorkFrame,
+  pendingInteractionDockItems,
+  type PendingInteractionDockItem,
   sessionContextReading,
   sessionContextCompressPending,
   sessionCreateDecision,
@@ -10867,8 +10869,16 @@ function boundChoices(choices: Choice[]): Choice[] {
   return choices.filter((choice) => !dropped.has(choice.id)).slice(-MAX_CLIENT_CHOICES);
 }
 const EMPTY_DECISIONS: Decision[] = [];
+const EMPTY_DOCK_ITEMS: PendingInteractionDockItem[] = [];
+/// Decision topics that keep their own inline placement and never enter the dock.
+const DOCK_EXCLUDED_DECISION_TOPICS: readonly string[] = [SVG_REVIEW];
 const TurnHistoryRequestContext = createContext<(sessionId: string, turnId: string, priority?: boolean) => void>(() => {});
 const SessionTimelineActiveContext = createContext(false);
+/// True inside the active session's timeline: its working turn's pending
+/// question cards are rendered by the dock above the composer, so the turn
+/// frame must not render them a second time. A backgrounded timeline keeps
+/// its own inline cards.
+const PendingCardsDockedContext = createContext(false);
 
 /**
  * Captures the topmost visible turn as a hydration scroll anchor. Turn
@@ -11127,6 +11137,9 @@ const VisibleTurnList = memo(function VisibleTurnList({
 type SessionTimelinePaneProps = {
   session: Session;
   active: boolean;
+  /// The composer dock renders this timeline's working-turn cards while it is
+  /// active; the turn frames then skip them.
+  dockEnabled: boolean;
   isCancelling: boolean;
   decisionsByTurn: ReadonlyMap<string, Decision[]>;
   choicesByTurn: ReadonlyMap<string, Choice[]>;
@@ -11155,6 +11168,7 @@ type SessionTimelinePaneProps = {
 const SessionTimelinePane = memo(function SessionTimelinePane({
   session,
   active,
+  dockEnabled,
   isCancelling,
   decisionsByTurn,
   choicesByTurn,
@@ -11219,6 +11233,9 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
       aria-hidden={!active || undefined}
     >
       <SessionTimelineActiveContext.Provider value={active}>
+        {/* The dock carries the active session's working-turn cards; the
+            turn frames inside this timeline must not duplicate them. */}
+        <PendingCardsDockedContext.Provider value={active && dockEnabled}>
         {active && (() => {
           const mountedIds = new Set(visibleTurns.map((turn) => turn.turn_id));
           return Array.from(choicesByTurn.values()).flat().filter((choice) =>
@@ -11254,6 +11271,7 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
           onRequestToolGen={onRequestToolGen}
           onRequestMessageDelete={onRequestMessageDelete}
         />
+      </PendingCardsDockedContext.Provider>
       </SessionTimelineActiveContext.Provider>
     </section>
   );
@@ -12008,6 +12026,20 @@ function TimemThread({
     () => groupDecisionsBySessionTurn(decisions),
     [decisions],
   );
+  // Cards that need the user's answer now live above the composer (see
+  // pendingInteractionDockItems). Only the active session's working turn is
+  // docked; the turn frame renders the read-only card after the turn ends.
+  const dockItems = useMemo<PendingInteractionDockItem[]>(() => {
+    if (!activeSessionId) return EMPTY_DOCK_ITEMS;
+    const working = activeSession?.turns.find((turn) => turn.state === "working");
+    return pendingInteractionDockItems(
+      activeSessionId,
+      working?.turn_id ?? null,
+      decisions,
+      choicesByTurn,
+      DOCK_EXCLUDED_DECISION_TOPICS,
+    );
+  }, [activeSession, activeSessionId, decisions, choicesByTurn]);
   const historyButtonLabel = sessionInteractionLocked
     ? `${sessionInteractionLockReason} · ${t("sessions.lockHistoryLocked")}`
     : loadingHistory
@@ -13496,6 +13528,7 @@ function TimemThread({
             key={session.session_id}
             session={session}
             active={session.session_id === activeSessionId}
+            dockEnabled={session.session_id === activeSessionId}
             isCancelling={
               session.session_id === activeSessionId && isCancelling
             }
@@ -13523,6 +13556,16 @@ function TimemThread({
       </div>
 
       <div className="composer-wrap aui-thread-footer">
+        {dockItems.length > 0 && (
+          <PendingInteractionDock
+            items={dockItems}
+            pendingChoiceIds={pendingChoiceIds}
+            pendingDecisionKeys={pendingDecisionKeys}
+            locked={sessionInteractionLocked}
+            onChoiceReply={onChoiceReply}
+            onDecisionReply={onDecisionReply}
+          />
+        )}
           {!!activeSession && displayQueuedMessages.length > 0 && (
             <section
               className={`queued-message-list ${queuePanelCollapsed ? "summary-only" : ""} ${queuedMessagesPaused ? "paused" : ""}`}
@@ -14907,9 +14950,18 @@ const TurnInteraction = memo(function TurnInteraction({
   // while the turn runs it sits beside the runtime request cards; once the
   // turn has ended it moves after the answer, so the reply is the last word.
   // `placement` stays on the wire for published clients but no longer routes.
+  // While the asking turn works, the dock above the composer owns the pending
+  // cards (see pendingInteractionDockItems): the frame would otherwise carry
+  // them tens of thousands of pixels above the viewport in a long turn.
+  const cardsDocked = useContext(PendingCardsDockedContext) && isWorking;
+  // While docked the frame keeps only the settled (answered / timed out /
+  // cancelled) cards, read-only, where the question was asked; the pending
+  // ones live in the dock. After the turn every card returns here.
   const choiceCards = (slot: "working" | "final") =>
     (isWorking ? slot === "working" : slot === "final")
-      ? turnChoices.map((choice) => (
+      ? turnChoices
+          .filter((choice) => !cardsDocked || choice.state !== "pending")
+          .map((choice) => (
           <ChoiceCard
             key={choice.id}
             choice={choice}
@@ -14919,7 +14971,7 @@ const TurnInteraction = memo(function TurnInteraction({
           />
         ))
       : [];
-  const decisionCards = decisions
+  const decisionCards = (cardsDocked ? EMPTY_DECISIONS : decisions)
     .filter((item) => item.event.topic.name !== SVG_REVIEW)
     .map((decision, index) => (
       <InlineDecision
@@ -24468,6 +24520,68 @@ function removeToolgenRequestsForSession(
 ) {
   const prefix = `${sessionId}:`;
   return new Set(Array.from(pending).filter((key) => !key.startsWith(prefix)));
+}
+
+/// The question dock above the composer. A working turn's streamed answer can
+/// grow for tens of thousands of pixels and carry the turn frame (and the
+/// question in it) far above the viewport; a question that needs the user's
+/// answer must stay within reach, so it is rendered here while the asking
+/// turn works. The dock carries only pending cards: once the turn ends, or
+/// the Host publishes answered / timed_out / cancelled, the card leaves the
+/// dock and the turn renders it read-only after the answer as before.
+/// Height is capped (narrow screens included) and scrolls internally so the
+/// composer is never covered.
+function PendingInteractionDock({
+  items,
+  pendingChoiceIds,
+  pendingDecisionKeys,
+  locked,
+  onChoiceReply,
+  onDecisionReply,
+}: {
+  items: PendingInteractionDockItem[];
+  pendingChoiceIds: ReadonlySet<string>;
+  pendingDecisionKeys: Set<string>;
+  locked: boolean;
+  onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
+  onDecisionReply: (
+    decision: Decision,
+    reply: "accept" | "decline" | "always_allow",
+    review?: DiagramReply,
+  ) => void;
+}) {
+  return (
+    <section
+      className="pending-interaction-dock"
+      aria-label={t("choice.dockTitle")}
+      aria-live="polite"
+      data-count={items.length}
+    >
+      <div className="pending-interaction-dock-scroll">
+        {items.map((item) =>
+          item.kind === "choice" ? (
+            <ChoiceCard
+              key={item.key}
+              choice={item.choice}
+              pending={pendingChoiceIds.has(item.choice.id)}
+              locked={locked}
+              onReply={(reply) => onChoiceReply(item.choice, reply)}
+            />
+          ) : (
+            <InlineDecision
+              key={item.key}
+              decision={item.decision}
+              pending={pendingDecisionKeys.has(decisionKey(item.decision))}
+              locked={locked}
+              position={item.position}
+              total={item.total}
+              onReply={(reply) => onDecisionReply(item.decision, reply)}
+            />
+          ),
+        )}
+      </div>
+    </section>
+  );
 }
 
 function InlineDecision({
