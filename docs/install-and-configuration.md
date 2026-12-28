@@ -691,6 +691,12 @@ The `timem` Web mode enables a small process-lifecycle recorder by default. Its 
 to preserve evidence for a later investigation when the Web host exits
 unexpectedly, without continuously logging model or browser traffic.
 
+`timem --help` / `-h` and `timem --version` / `-V` only print and exit. They
+run before the MEM directory is created and before the recorder is installed,
+so neither flag writes, reads, or locks anything under the MEM or its
+diagnostics directory. They also skip the shutdown process-cleanup path, so a
+print-only flag never removes the Runtime's managed process scopes.
+
 Files are stored under:
 
 ```text
@@ -727,8 +733,8 @@ replies, Web access tokens, HTTP header values, and tool inputs/outputs are not
 part of the default lifecycle report.
 
 On a graceful exit, `last-exit.json` records the actual selected trigger:
-`ctrl_c`, `sigterm`, `sighup`, `parent_process_exited`, `server_completed`, or
-`help_requested`. It also records whether runtime cleanup completed. A startup
+`ctrl_c`, `sigterm`, `sighup`, `parent_process_exited`, or `server_completed`.
+It also records whether runtime cleanup completed. A startup
 or runtime error is recorded separately as `startup_or_runtime_error`, with a
 bounded best-effort redaction of common credential shapes.
 

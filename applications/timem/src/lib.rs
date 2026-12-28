@@ -96,9 +96,23 @@ pub fn run_web(args: Vec<String>) {
             exit_with_process_cleanup(2);
         }
     };
-    if preflight == server::WebPreflight::Version {
-        server::print_version();
-        exit_with_process_cleanup(0);
+    // `--help` and `--version` are pure reads: they print and return before
+    // any MEM directory, diagnostics recorder, workspace lock, or process-wide
+    // state is touched, so neither flag leaves anything on disk. They must not
+    // take the process-exit cleanup path either: that path removes this
+    // Runtime's managed process scopes from the real cgroup tree, which a
+    // flag that only prints has no business touching. `main` returns `()`, so
+    // returning here exits with status 0.
+    match preflight {
+        server::WebPreflight::Version => {
+            server::print_version();
+            return;
+        }
+        server::WebPreflight::Help => {
+            server::print_help();
+            return;
+        }
+        server::WebPreflight::Run => {}
     }
     // Consume inherited credentials before any threads or subprocesses exist.
     let restarted = std::env::var_os("TIMEM_WEB_RESTARTED").is_some();
@@ -145,28 +159,20 @@ pub fn run_web(args: Vec<String>) {
             exit_with_process_cleanup(2);
         }
     };
-    let help_or_version_requested = matches!(
-        preflight,
-        server::WebPreflight::Help | server::WebPreflight::Version
-    );
-    let workspace_lock = if help_or_version_requested {
-        None
-    } else {
-        if let Err(error) = agent_core::create_memory_dir(&memory_root) {
-            eprintln!("[timem_web_diagnostics_unavailable] {error}");
-            eprintln!("\nTimem Web could not start.\n\n{error}\n");
+    if let Err(error) = agent_core::create_memory_dir(&memory_root) {
+        eprintln!("[timem_web_diagnostics_unavailable] {error}");
+        eprintln!("\nTimem Web could not start.\n\n{error}\n");
+        exit_with_process_cleanup(2);
+    }
+    let workspace_lock = match acquire_workspace_instance_lock(&memory_root) {
+        Ok(lock) => lock,
+        Err(error) => {
+            let message = server::friendly_workspace_instance_error(
+                error,
+                memory_root.to_string_lossy().as_ref(),
+            );
+            eprintln!("\nTimem Web could not start.\n\n{message}\n");
             exit_with_process_cleanup(2);
-        }
-        match acquire_workspace_instance_lock(&memory_root) {
-            Ok(lock) => Some(lock),
-            Err(error) => {
-                let message = server::friendly_workspace_instance_error(
-                    error,
-                    memory_root.to_string_lossy().as_ref(),
-                );
-                eprintln!("\nTimem Web could not start.\n\n{message}\n");
-                exit_with_process_cleanup(2);
-            }
         }
     };
     let diagnostics = lifecycle_diagnostics::LifecycleDiagnostics::install_for(&memory_root, &args)
@@ -271,6 +277,35 @@ mod launch_mode_tests {
         assert!(
             startup.contains("workspace_instance_lock_failed"),
             "{startup}"
+        );
+    }
+
+    #[test]
+    fn help_and_version_print_and_return_without_process_cleanup() {
+        // Help and version must not reach `exit_with_process_cleanup`: that
+        // path removes managed process scopes from the real cgroup tree, and
+        // a print-only flag must never touch it. Returning in-process proves
+        // the path: `std::process::exit` (or any cleanup+exit) would take the
+        // whole test binary down instead of coming back to this assertion.
+        let root = std::env::temp_dir().join(format!("timem-cli-pure-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for flag in ["--help", "-h", "--version", "-V"] {
+            let space = root.join(format!("mem{}", flag.trim_start_matches('-')));
+            run_web(vec![
+                flag.to_string(),
+                "--space".to_string(),
+                space.display().to_string(),
+            ]);
+            assert!(
+                !space.exists(),
+                "{flag} must not create its MEM: {}",
+                space.display()
+            );
+        }
+        assert!(
+            !root.exists(),
+            "print-only flags must not create anything under {}",
+            root.display()
         );
     }
 

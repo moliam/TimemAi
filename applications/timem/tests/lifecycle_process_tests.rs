@@ -133,7 +133,7 @@ fn injected_rust_panic_writes_redacted_report_and_preserves_running_marker() {
     let mem = root.join("mem");
     fs::create_dir_all(&mem).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_timem"))
-        .args(["--help", "--space", mem.to_str().unwrap()])
+        .args(["--space", mem.to_str().unwrap()])
         .env("TIMEM_WEB_TEST_FAULT", "panic_after_diagnostics_install")
         .output()
         .unwrap();
@@ -153,26 +153,36 @@ fn injected_rust_panic_writes_redacted_report_and_preserves_running_marker() {
 #[test]
 fn sigkill_residue_is_promoted_by_the_next_start_without_guessing_cause() {
     let root = temporary_root("sigkill");
-    let mem = root.join("mem");
     let (mut child, diagnostics, current) = spawn_running_web(&root);
     let killed_pid = child.0.id();
     assert_eq!(unsafe { libc::kill(killed_pid as i32, libc::SIGKILL) }, 0);
     wait_until(WAIT_TIMEOUT, || child.0.try_wait().ok().flatten().is_some());
     assert!(current.is_file());
     assert!(!diagnostics.join("last-exit.json").exists());
-    let restart = Command::new(env!("CARGO_BIN_EXE_timem"))
-        .args(["--help", "--space", mem.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(restart.status.success(), "{}", output_text(&restart));
+    // The promoting start is a real Web run: only a process that installs the
+    // lifecycle recorder may judge and archive a predecessor's residue.
+    let (mut successor, successor_diagnostics, successor_marker) = spawn_running_web(&root);
+    assert_eq!(successor_diagnostics, diagnostics);
     let previous = read_json(&diagnostics.join("previous-abnormal-exit.json"));
     assert_eq!(previous["status"], "abnormal_exit_detected_on_next_start");
     assert_eq!(previous["exact_cause"], "unknown");
     assert_eq!(previous["pid"], killed_pid);
+    assert!(
+        !current.exists(),
+        "the killed run's marker is promoted, not kept"
+    );
+    assert_eq!(current_markers(&diagnostics), vec![successor_marker]);
+    assert_eq!(
+        unsafe { libc::kill(successor.0.id() as i32, libc::SIGTERM) },
+        0
+    );
+    wait_until(WAIT_TIMEOUT, || {
+        successor.0.try_wait().ok().flatten().is_some()
+    });
     assert!(current_markers(&diagnostics).is_empty());
     assert_eq!(
         read_json(&diagnostics.join("last-exit.json"))["exit_reason"],
-        "help_requested"
+        "sigterm"
     );
     fs::remove_dir_all(root).unwrap();
 }
@@ -200,7 +210,7 @@ fn second_web_process_cannot_open_the_same_mem_workspace() {
 #[test]
 fn version_and_usage_errors_bypass_a_running_workspace_lock() {
     let root = temporary_root("preflight-before-lock");
-    let (mut first, _, _) = spawn_running_web(&root);
+    let (mut first, diagnostics, _) = spawn_running_web(&root);
     let mem = root.join("mem");
 
     let version = Command::new(env!("CARGO_BIN_EXE_timem"))
@@ -221,6 +231,50 @@ fn version_and_usage_errors_bypass_a_running_workspace_lock() {
         output_text(&clean_version)
     );
     assert!(!clean_version_root.exists());
+
+    // Help is as pure as version: no MEM directory, no lifecycle diagnostics,
+    // and no interaction with a workspace another host already holds.
+    let clean_help_root = root.join("help-mem");
+    let clean_help = Command::new(env!("CARGO_BIN_EXE_timem"))
+        .args(["--help", "--space", clean_help_root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let clean_help_text = output_text(&clean_help);
+    assert!(clean_help.status.success(), "{clean_help_text}");
+    assert!(
+        clean_help_text.contains("Usage: timem [options]"),
+        "{clean_help_text}"
+    );
+    assert!(
+        !clean_help_text.contains("lifecycle diagnostics"),
+        "{clean_help_text}"
+    );
+    assert!(
+        !clean_help_root.exists(),
+        "help must not create the MEM directory: {}",
+        clean_help_root.display()
+    );
+
+    let held_markers = current_markers(&diagnostics);
+    let held_help = Command::new(env!("CARGO_BIN_EXE_timem"))
+        .args(["--help", "--space", mem.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let held_help_text = output_text(&held_help);
+    assert!(held_help.status.success(), "{held_help_text}");
+    assert!(
+        held_help_text.contains("Usage: timem [options]"),
+        "{held_help_text}"
+    );
+    assert!(
+        !held_help_text.contains("already open"),
+        "help must bypass the running workspace lock: {held_help_text}"
+    );
+    assert_eq!(
+        current_markers(&diagnostics),
+        held_markers,
+        "help must not add or remove lifecycle diagnostics files"
+    );
 
     let invalid = Command::new(env!("CARGO_BIN_EXE_timem"))
         .args([

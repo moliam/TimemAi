@@ -28212,7 +28212,7 @@ pub(crate) fn print_version() {
     println!("Timem Web {}", env!("CARGO_PKG_VERSION"));
 }
 
-fn print_help() {
+pub(crate) fn print_help() {
     println!("Timem Web\n\nUsage: timem [options]\n       timem diagram --help       built-in diagram Skill CLI\n       timem feishu --help        bundled Feishu gateway\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --agent-api                  expose /api/agent/v1 for external Agents (same access rules as the WebUI)\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
 }
 
