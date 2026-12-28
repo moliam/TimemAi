@@ -424,6 +424,15 @@ impl NativeHttpTransport {
         // stream produced. If the thread never got here, the record is not
         // written to the audit at all (see the watchdog).
         if let Some(report) = fired_report {
+            // The verdict is already `Fired`, so the client *is* wedged, but
+            // the latch is a separate step the watchdog takes after its own
+            // `fire()`: between the two, this owner may already have
+            // returned and a later `execute` on the same client would reach
+            // the network again. An owner that observed `Fired` latches the
+            // poison itself before returning; the watchdog's store is the
+            // same value and stays idempotent (it covers the case where the
+            // owner thread never returns here).
+            client_poisoned.store(true, Ordering::SeqCst);
             let _ = append_audit_event(
                 audit_file,
                 &watchdog_audit_event(&report, inactivity_timeout),
@@ -655,6 +664,12 @@ fn spawn_transport_watchdog(
                 tests::watchdog_lost_arbitration(&report.audit_request_id);
                 return;
             }
+            // Test-only pause point *after* the verdict is `Fired` and
+            // *before* the client is poisoned: the window in which an owner
+            // that observed `Fired` may already be returning. No-op in
+            // production builds; the order of the two steps is unchanged.
+            #[cfg(test)]
+            tests::watchdog_won(&report.audit_request_id);
             client_poisoned.store(true, Ordering::SeqCst);
             eprintln!(
                 "[timem_model_watchdog] transport wedged: stage={} audit_request_id={} \

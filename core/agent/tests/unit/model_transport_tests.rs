@@ -422,6 +422,26 @@ pub(super) fn watchdog_fired(audit_request_id: &str) {
     }
 }
 
+/// Test-only pause point *after* the watchdog won the arbitration and
+/// *before* it poisons the client: lets a test move the owner through its
+/// `Fired` observation and into a later `execute` while the latch is still
+/// open. Keyed by request id like `WATCHDOG_FIRED_HOOK`.
+static WATCHDOG_WON_HOOK: std::sync::Mutex<Option<(String, Box<dyn FnOnce() + Send>)>> =
+    std::sync::Mutex::new(None);
+
+pub(super) fn watchdog_won(audit_request_id: &str) {
+    let hook = WATCHDOG_WON_HOOK
+        .lock()
+        .ok()
+        .and_then(|mut hook| match hook.as_mut() {
+            Some((id, _)) if id == audit_request_id => hook.take().map(|(_, hook)| hook),
+            _ => None,
+        });
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Test-only record that a watchdog reached its fire point but lost the
 /// arbitration to the owner (the request had already completed).
 static WATCHDOG_LOST_ARBITRATIONS: std::sync::Mutex<Vec<String>> =
@@ -1207,6 +1227,301 @@ fn delayed_watchdog_of_a_completed_request_cannot_touch_the_next_request() {
     let _ = std::fs::remove_file(&first_audit);
     let _ = std::fs::remove_file(&second_stream);
     let _ = std::fs::remove_file(&second_audit);
+}
+
+/// The opposite arbitration from the test above: the watchdog *wins* while
+/// the owner is still stuck, then pauses between `Fired` and the client
+/// poison. The owner observes `Fired`, writes its own audit and returns a
+/// timeout; the very next `execute` on the same client must be refused
+/// before any network request, even though the watchdog has not latched yet.
+/// The owner latches the poison itself on the `Fired` path.
+#[test]
+fn a_winning_watchdog_poisons_the_client_before_the_owner_lets_the_next_request_out() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let wait = Duration::from_secs(6);
+    let (second_wire_tx, second_wire_rx) = std::sync::mpsc::channel();
+    let (second_send_tx, second_send_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (first_done_tx, first_done_rx) = std::sync::mpsc::channel();
+    let (won_tx, won_rx) = std::sync::mpsc::channel();
+    let (latch_tx, latch_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        first.set_read_timeout(Some(wait)).unwrap();
+        assert!(read_http_request(&mut first).contains("owner-one"));
+        let _ = first.write_all(&http_json_response("200 OK", &success_body("first")));
+        drop(first);
+        // A second connection is a test failure, but the server must answer
+        // it so the owner thread can finish and report. With the fix in
+        // place no second connection ever arrives, so the accept is bounded
+        // and the thread always exits instead of leaking behind the test.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let second = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break Some(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("second accept failed: {error}"),
+            }
+        };
+        let Some(mut second) = second else {
+            return;
+        };
+        second.set_read_timeout(Some(wait)).unwrap();
+        assert!(read_http_request(&mut second).contains("owner-two"));
+        second_wire_tx.send(()).unwrap();
+        let _ = second_send_rx.recv_timeout(wait);
+        let _ = second.write_all(&http_json_response("200 OK", &success_body("second")));
+    });
+    let config = local_config(addr, 1);
+    let first_audit = test_audit_file("winner-race-one");
+    let second_audit = test_audit_file("winner-race-two");
+    let first_stream = api_audit_stream_path(&first_audit);
+    let second_stream = api_audit_stream_path(&second_audit);
+    let reports = watchdog_report_collector();
+    let owner = {
+        let config = config.clone();
+        let reports = std::sync::Arc::clone(&reports);
+        let first_audit = first_audit.clone();
+        let second_audit = second_audit.clone();
+        thread::spawn(move || {
+            install_thread_watchdog_sink(&reports);
+            let mut client = test_http_client();
+            let mut polls = 0u32;
+            let first = client.call_model(&config, "owner-one", &first_audit, &mut || {
+                polls += 1;
+                if polls == 2 {
+                    // Hold the transport thread past the watchdog budget.
+                    release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                    return true;
+                }
+                false
+            });
+            first_done_tx
+                .send(first.map(|response| response.content))
+                .unwrap();
+            // The second request runs on the same client right after the
+            // first one returned; the latch must already be in effect.
+            let mut config = config;
+            config.timeout_secs = 5;
+            client
+                .call_model(&config, "owner-two", &second_audit, &mut || false)
+                .map(|response| response.content)
+        })
+    };
+    // Wait for request one's watchdog to win and pause before the poison.
+    let started = Instant::now();
+    let old_id = loop {
+        if let Ok(doc) = read_api_audit_doc(&first_stream) {
+            if let Some(id) = doc["events"]
+                .as_array()
+                .and_then(|events| events.iter().find(|e| e["type"] == "llm_request"))
+                .and_then(|e| e["audit_request_id"].as_str())
+            {
+                break id.to_string();
+            }
+        }
+        assert!(started.elapsed() < wait, "first request not audited");
+        thread::sleep(Duration::from_millis(5));
+    };
+    *WATCHDOG_WON_HOOK.lock().unwrap() = Some((
+        old_id.clone(),
+        Box::new(move || {
+            won_tx.send(()).unwrap();
+            latch_rx.recv_timeout(wait).unwrap();
+        }),
+    ));
+    won_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    // The owner returns a timeout while the watchdog is still paused before
+    // its own poison store.
+    release_tx.send(()).unwrap();
+    let first = first_done_rx.recv_timeout(wait).unwrap();
+    assert_eq!(first, Err("model_timeout: stage=watchdog".to_string()));
+    // The second request must be refused before any wire activity.
+    let second_wire = second_wire_rx
+        .recv_timeout(Duration::from_millis(500))
+        .is_ok();
+    latch_tx.send(()).unwrap();
+    // The server exits on its own when no second connection ever arrives
+    // (the fixed behaviour), so this send is best effort.
+    let _ = second_send_tx.send(());
+    let second = owner.join().unwrap();
+    server.join().unwrap();
+    crate::set_thread_model_watchdog_sink(None);
+    assert!(
+        !second_wire,
+        "a confirmed wedge must not admit another network request on the poisoned client"
+    );
+    assert_eq!(
+        second,
+        Err("model_timeout: stage=transport_poisoned".to_string()),
+        "second request must fail fast on the poisoned client"
+    );
+    let first_events = read_api_audit_doc(&first_stream).unwrap()["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        first_events
+            .iter()
+            .any(|e| e["type"] == "model_watchdog" && e["audit_request_id"] == old_id),
+        "{first_events:?}"
+    );
+    let second_events = read_api_audit_doc(&second_stream).unwrap()["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !second_events.iter().any(|e| e["type"] == "model_watchdog"),
+        "{second_events:?}"
+    );
+    // The watchdog's own report still reaches the sink exactly once.
+    let published = reports.lock().unwrap().clone();
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0].audit_request_id, old_id);
+    let _ = std::fs::remove_file(&first_stream);
+    let _ = std::fs::remove_file(&first_audit);
+    let _ = std::fs::remove_file(&second_stream);
+    let _ = std::fs::remove_file(&second_audit);
+}
+
+/// The losing side keeps its silence *and* leaves the latch alone: the
+/// watchdog is paused before firing, the owner completes first, and only
+/// then is the watchdog let go. It must lose the arbitration, publish
+/// nothing, and the client must stay healthy for a third request.
+#[test]
+fn a_watchdog_that_lost_the_arbitration_leaves_the_client_healthy() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let wait = Duration::from_secs(6);
+    let (third_wire_tx, third_wire_rx) = std::sync::mpsc::channel();
+    let (third_send_tx, third_send_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (sampled_tx, sampled_rx) = std::sync::mpsc::channel();
+    let (fire_tx, fire_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        first.set_read_timeout(Some(wait)).unwrap();
+        read_http_request(&mut first);
+        let _ = first.write_all(&http_json_response("200 OK", &success_body("first")));
+        drop(first);
+        // Requests two and three must both reach the model: the client was
+        // never poisoned by the loser.
+        for label in ["owner-two", "owner-three"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(wait)).unwrap();
+            assert!(read_http_request(&mut stream).contains(label));
+            if label == "owner-three" {
+                third_wire_tx.send(()).unwrap();
+                let _ = third_send_rx.recv_timeout(wait);
+            }
+            let _ = stream.write_all(&http_json_response("200 OK", &success_body(label)));
+        }
+    });
+    let config = local_config(addr, 1);
+    let first_audit = test_audit_file("lost-race-one");
+    let second_audit = test_audit_file("lost-race-two");
+    let third_audit = test_audit_file("lost-race-three");
+    let reports = watchdog_report_collector();
+    let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
+    let owner = {
+        let config = config.clone();
+        let reports = std::sync::Arc::clone(&reports);
+        let first_audit = first_audit.clone();
+        let second_audit = second_audit.clone();
+        let third_audit = third_audit.clone();
+        thread::spawn(move || {
+            install_thread_watchdog_sink(&reports);
+            let mut client = test_http_client();
+            let mut polls = 0u32;
+            let first = client.call_model(&config, "owner-one", &first_audit, &mut || {
+                polls += 1;
+                if polls == 2 {
+                    // Hold the transport past the watchdog budget until the
+                    // test has paused that watchdog before its fire point.
+                    release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                    return true;
+                }
+                false
+            });
+            // The first request ends as cancelled: the owner released it.
+            assert_eq!(
+                first.map(|response| response.content),
+                Err("cancelled_by_user".to_string())
+            );
+            let second = client
+                .call_model(&config, "owner-two", &second_audit, &mut || false)
+                .map(|response| response.content);
+            second_done_tx.send(second).unwrap();
+            client
+                .call_model(&config, "owner-three", &third_audit, &mut || false)
+                .map(|response| response.content)
+        })
+    };
+    let started = Instant::now();
+    let old_id = loop {
+        if let Ok(doc) = read_api_audit_doc(&api_audit_stream_path(&first_audit)) {
+            if let Some(id) = doc["events"]
+                .as_array()
+                .and_then(|events| events.iter().find(|e| e["type"] == "llm_request"))
+                .and_then(|e| e["audit_request_id"].as_str())
+            {
+                break id.to_string();
+            }
+        }
+        assert!(started.elapsed() < wait, "first request not audited");
+        thread::sleep(Duration::from_millis(5));
+    };
+    // Pause the watchdog *before* it fires, let the owner complete, and run
+    // a second request to completion while the watchdog is still paused.
+    *WATCHDOG_FIRED_HOOK.lock().unwrap() = Some((
+        old_id.clone(),
+        Box::new(move || {
+            sampled_tx.send(()).unwrap();
+            fire_rx.recv_timeout(wait).unwrap();
+        }),
+    ));
+    sampled_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    release_tx.send(()).unwrap();
+    let second = second_done_rx.recv_timeout(wait).unwrap();
+    assert_eq!(second, Ok("owner-two".to_string()));
+    // Let the loser go; it must find `Completed` and do nothing.
+    fire_tx.send(()).unwrap();
+    third_wire_rx.recv_timeout(wait).unwrap();
+    third_send_tx.send(()).unwrap();
+    let third = owner.join().unwrap();
+    server.join().unwrap();
+    crate::set_thread_model_watchdog_sink(None);
+    assert!(
+        watchdog_lost_arbitration_for(&old_id),
+        "the paused watchdog must have lost the arbitration"
+    );
+    assert_eq!(
+        third,
+        Ok("owner-three".to_string()),
+        "a client whose watchdog lost must stay healthy"
+    );
+    assert!(
+        reports.lock().unwrap().is_empty(),
+        "no sink report for a completed request"
+    );
+    let _ = std::fs::remove_file(&first_audit);
+    let _ = std::fs::remove_file(&second_audit);
+    let _ = std::fs::remove_file(&third_audit);
 }
 
 /// A transport failure must pair with the request that was *last*
