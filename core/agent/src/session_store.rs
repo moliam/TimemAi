@@ -359,6 +359,13 @@ pub enum StoredMailDirection {
 /// record as the body so reload, reconnect and the live event draw one card;
 /// `mail_id` is the spool id and is what makes two identical bodies in one
 /// turn distinguishable.
+///
+/// `opened_turn` is set by the Host at the one moment an incoming card
+/// becomes a Turn's input (the Turn opened for that mail). A mail that joined
+/// a Turn already running, an outgoing card, a receipt or a user-typed
+/// `[mailbox]` line never carries it. Absent on old records and means false;
+/// false is never written, so an old binary reading a new record sees the
+/// shape it already knows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredMailCard {
     pub version: u8,
@@ -366,6 +373,12 @@ pub struct StoredMailCard {
     pub mail_id: String,
     pub sender: StoredMailParty,
     pub recipients: Vec<StoredMailParty>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub opened_turn: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ChatHistoryRecord {

@@ -489,6 +489,7 @@ fn mailbox_record(turn_id: &str, mail_id: &str, created_at_ms: i64) -> ChatHisto
                 name: None,
                 status: StoredMailStatus::Accepted,
             }],
+            opened_turn: false,
         }),
         content: "[mailbox] sender_box 发来 mail:\nsame body".to_string(),
     }
@@ -554,6 +555,46 @@ fn mail_card_on_history_message_round_trips_and_old_lines_stay_cardless() {
         serde_json::to_value(StoredMailDirection::Out).unwrap(),
         serde_json::json!("out")
     );
+}
+
+#[test]
+fn opened_turn_is_absent_when_false_and_round_trips_when_true() {
+    // Old record: the card has no `opened_turn` key. It reads as false, and
+    // writing it back emits no key, so an older binary sees the shape it
+    // already knows (byte-compatible round trip).
+    let old_line = r#"{"type":"message","role":"user","turn_id":"turn_1","created_at_ms":10,"kind":"mailbox","mail_card":{"version":1,"direction":"in","mail_id":"mail_old","sender":{"id":"sender_box","name":"Sender Agent","status":"unknown"},"recipients":[{"id":"reader_box","status":"accepted"}]},"content":"[mailbox] sender_box 发来 mail:\nold body"}"#;
+    let old: ChatHistoryRecord = serde_json::from_str(old_line).unwrap();
+    let ChatHistoryRecord::Message {
+        mail_card: Some(card),
+        ..
+    } = &old
+    else {
+        panic!("the old record still carries its card");
+    };
+    assert!(
+        !card.opened_turn,
+        "absent means false; nothing is inferred from the body or the kind"
+    );
+    assert_eq!(
+        serde_json::to_string(&old).unwrap(),
+        old_line,
+        "false is never written back"
+    );
+
+    // A record the Host marked when the mail opened the Turn keeps the mark
+    // through JSON and back.
+    let mut opened = mailbox_record("turn_1", "mail_a", 10);
+    if let ChatHistoryRecord::Message {
+        mail_card: Some(card),
+        ..
+    } = &mut opened
+    {
+        card.opened_turn = true;
+    }
+    let text = serde_json::to_string(&opened).unwrap();
+    assert!(text.contains("\"opened_turn\":true"), "{text}");
+    let back: ChatHistoryRecord = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, opened);
 }
 
 #[test]

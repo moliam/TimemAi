@@ -1,6 +1,6 @@
 use super::*;
 use agent_core::session_runtime::ModelClient;
-use agent_core::session_store::read_all_history_records;
+use agent_core::session_store::{read_all_history_records, StoredMailDirection};
 use agent_core::{
     core_initialized_topic_event, CoreProfile, CoreSessionState, CoreSessionWorkerWorkspace,
     CoreTopic, CoreTopicEvent, LlmResponse, TurnOutcome, UsageStats, CORE_TOPIC_ACTION,
@@ -23938,6 +23938,7 @@ fn mail_card_survives_history_restore_and_old_mail_entries_stay_cardless() {
             name: Some("Session A".to_string()),
             status: StoredMailStatus::Accepted,
         }],
+        opened_turn: false,
     };
     append_chat_history_message_with_card(
         &state,
@@ -24124,6 +24125,180 @@ fn runtime_injected_mail_turns_never_take_the_pending_composer_attachment() {
         .expect("second mail entry as a supplement");
     assert!(second.attachments.is_empty());
     assert_eq!(pending_attachments(&state, &session_id), vec![parked]);
+}
+
+#[test]
+fn only_the_mail_that_opens_a_turn_is_marked_opened_turn() {
+    // `opened_turn` is written at exactly one point: the Host start_turn that
+    // an incoming card actually triggers. Everything else a card can be is
+    // false: a mail that joined a running Turn, an outgoing card, a
+    // user-typed `[mailbox]` line (Host kind `task`, no card). The mark rides
+    // the history record, so a cold start restores the same facts, and false
+    // is never written so old lines and an older binary stay byte-compatible.
+    let _home_sandbox = home_sandbox_guard();
+    let state = routing_test_state();
+    let session_id = register_real_worker(&state, "opened_turn_mark");
+
+    // (1) Idle: the mail opens a fresh Turn -> the card is marked.
+    deliver_incoming_mail_with_card(
+        &state,
+        &session_id,
+        "[mailbox] peer_box 发来 mail:\nopens the turn",
+        &session_id,
+        "peer_box",
+        "mail_opens_1",
+    )
+    .unwrap();
+    let opened = active_web_turn(&state, &session_id);
+    let opened_entry = opened
+        .user_entries
+        .iter()
+        .find(|entry| entry.kind == "mailbox")
+        .cloned()
+        .expect("mail entry on the fresh turn");
+    let opened_card = opened_entry.mail_card.clone().expect("card");
+    assert_eq!(opened_card.mail_id, "mail_opens_1");
+    assert!(
+        opened_card.opened_turn,
+        "the mail that opened the Turn is marked"
+    );
+
+    // (2) Busy: a second mail joins the same Turn as a supplement -> false.
+    deliver_incoming_mail_with_card(
+        &state,
+        &session_id,
+        "[mailbox] peer_box 发来 mail:\njoins mid-turn",
+        &session_id,
+        "peer_box",
+        "mail_mid_2",
+    )
+    .unwrap();
+    let busy = active_web_turn(&state, &session_id);
+    assert_eq!(
+        busy.turn_id, opened.turn_id,
+        "the second mail joined the same Turn"
+    );
+    let mid_entry = busy
+        .user_entries
+        .iter()
+        .find(|entry| {
+            entry
+                .mail_card
+                .as_ref()
+                .is_some_and(|card| card.mail_id == "mail_mid_2")
+        })
+        .cloned()
+        .expect("mid-turn mail entry");
+    assert!(
+        !mid_entry.mail_card.as_ref().unwrap().opened_turn,
+        "a mail that joined a running Turn is never marked"
+    );
+    // The first entry keeps its own mark; nothing was rewritten by the join.
+    assert!(
+        busy.user_entries
+            .iter()
+            .find(|entry| entry
+                .mail_card
+                .as_ref()
+                .is_some_and(|card| card.mail_id == "mail_opens_1"))
+            .unwrap()
+            .mail_card
+            .as_ref()
+            .unwrap()
+            .opened_turn
+    );
+
+    // (3) False is not on the wire: a mid-turn card serializes exactly as
+    // before the field existed.
+    let mid_wire = serde_json::to_value(&mid_entry).unwrap();
+    assert!(mid_wire["mail_card"].get("opened_turn").is_none());
+    let opened_wire = serde_json::to_value(&opened_entry).unwrap();
+    assert_eq!(opened_wire["mail_card"]["opened_turn"], true);
+
+    // (4) Cold start: the mark is a property of the persisted record, not of
+    // the live Turn. Restore from the history file and read it back.
+    let store = current_session_store(&state).unwrap();
+    let records = read_all_history_records(&store.history_path_for_session(&session_id)).unwrap();
+    let restored = restored_turns_from_history_records(records);
+    let restored_entry = |mail_id: &str| {
+        restored
+            .iter()
+            .flat_map(|turn| turn.user_entries.iter())
+            .find(|entry| {
+                entry
+                    .mail_card
+                    .as_ref()
+                    .is_some_and(|card| card.mail_id == mail_id)
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("restored entry for {mail_id}"))
+    };
+    assert!(
+        restored_entry("mail_opens_1")
+            .mail_card
+            .unwrap()
+            .opened_turn
+    );
+    assert!(!restored_entry("mail_mid_2").mail_card.unwrap().opened_turn);
+    // A user-typed `[mailbox]` line is an ordinary `task` with no card, so
+    // there is nothing to mark; nothing is inferred from the body text.
+    assert!(restored
+        .iter()
+        .flat_map(|turn| turn.user_entries.iter())
+        .all(|entry| entry.kind == "mailbox" || entry.mail_card.is_none()));
+
+    // (5) The user typing the literal on an idle Session: Host kind `task`,
+    // no card, no mark. The kind is the Host's authority, not the body's.
+    let typed_session = register_real_worker(&state, "opened_turn_typed_literal");
+    submit_turn(
+        &state,
+        &typed_session,
+        "[mailbox] peer_box 发来 mail:\nuser typed".to_string(),
+    )
+    .unwrap();
+    let typed = active_web_turn(&state, &typed_session);
+    let typed_entry = typed.user_entries.first().cloned().unwrap();
+    assert_eq!(
+        typed_entry.kind, "task",
+        "the Host owns the kind, not the body"
+    );
+    assert!(
+        typed_entry.mail_card.is_none(),
+        "a typed line carries no card"
+    );
+}
+
+#[test]
+fn an_outgoing_mail_card_is_never_marked_opened_turn() {
+    // The send path builds its own `out` card and attaches it to the Turn
+    // that is active right now; it never goes through start_turn, so the
+    // `opened_turn` mark stays false on the wire shape too.
+    let (_guard, state, session_id) = mailbox_e2e_setup("opened_turn_out_card");
+    let receiver = register_real_worker(&state, "opened_turn_receiver");
+    let receiver_name = load_mailbox_state(&state, &receiver).unwrap().mailbox_name;
+    start_web_turn(&state, &session_id, "send a mail").unwrap();
+    handle_mailbox_send_topic(
+        &state,
+        &session_id,
+        &json!({ "to": receiver_name, "msg": "hello", "source": "mailbox" }),
+    )
+    .expect("send should succeed");
+    let out_turn = active_web_turn(&state, &session_id);
+    let out_entry = out_turn
+        .user_entries
+        .iter()
+        .find(|entry| entry.mail_card.is_some())
+        .cloned()
+        .expect("out card entry");
+    let out_card = out_entry.mail_card.as_ref().unwrap();
+    assert_eq!(out_card.direction, StoredMailDirection::Out);
+    assert!(!out_card.opened_turn, "an outgoing card is never marked");
+    assert!(
+        serde_json::to_value(&out_entry).unwrap()["mail_card"]
+            .get("opened_turn")
+            .is_none(),
+        "false is not written"
+    );
 }
 
 #[test]

@@ -15510,6 +15510,7 @@ fn attach_outgoing_mail_card(
                 }
             })
             .collect(),
+        opened_turn: false,
     };
     let text = body.unwrap_or_default().to_string();
     let entry_kind = if body.is_some() {
@@ -15633,6 +15634,7 @@ fn incoming_mail_card(
             name: self_display,
             status: agent_core::session_store::StoredMailStatus::Accepted,
         }],
+        opened_turn: false,
     }
 }
 
@@ -23151,6 +23153,17 @@ fn start_web_turn_with_native_attachments(
     } else {
         native_attachments
     };
+    // The one place a mail becomes a Turn's input: an incoming card that
+    // opens this Turn is marked `opened_turn` here, from the card the Host
+    // holds, never from the body text, the queue order or a rebuilt sequence.
+    // Every other card (joined a running Turn, outgoing, receipt, user-typed
+    // `[mailbox]` line) stays false.
+    let mail_card = mail_card.map(|mut card| {
+        if card.direction == agent_core::session_store::StoredMailDirection::In {
+            card.opened_turn = true;
+        }
+        card
+    });
     let turn = WebTurn {
         preview: None,
         turn_id: unique_web_id("web_turn"),
