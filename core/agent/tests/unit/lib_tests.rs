@@ -917,9 +917,16 @@ fn team_role_texts_keep_their_verbatim_spacing() {
     );
     assert!(TEAM_ROLE_INTRO.ends_with("全面达标性验收。"));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("team.  Refer to team's info to know your members. \n"));
+    // Paragraph two: the analysis-and-ordering duty, then seeing the work
+    // through; paragraph three: not doing the heavy work oneself and the
+    // tracking table. The two double spaces and the curly `Don’t` are part
+    // of the wording, as is the straight `member's`.
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("order,  to make"));
+    assert!(TEAM_ROLE_PROMPT_ADMIN.contains(
+        "efficient manner, accompishing the task. Oversee the work and see it through to completion.  Don’t let minor issues stop you halfway and leave work unfinished.\nDon't dive into"
+    ));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("administration.  You should focus on  and maintain a member's  role assignments/ professional field/ work state tracking table"));
-    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("proper agent.  \nUse multi-Agent"));
+    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("proper agent.\nUse multi-Agent"));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("Agent’s working context"));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("purposeful,  but clear and thorough.\n"));
     // The admin prompt ends with the standing instruction about lessons; the
@@ -929,8 +936,8 @@ fn team_role_texts_keep_their_verbatim_spacing() {
     assert!(TEAM_ROLE_PROMPT_ADMIN.ends_with(&format!("\n{STANDING_LESSON}")));
     assert_eq!(
         TEAM_ROLE_PROMPT_ADMIN.split("\n").count(),
-        4,
-        "three paragraphs of leadership plus the standing instruction"
+        5,
+        "four paragraphs of leadership plus the standing instruction"
     );
     for other in [
         TEAM_ROLE_PROMPT_AESTHETIC,
