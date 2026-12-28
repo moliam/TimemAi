@@ -338,9 +338,13 @@ pub(super) fn configure_private_file_options(options: &mut std::fs::OpenOptions)
     options.mode(0o600);
 }
 
+/// Opens the lease file and takes its OS lock. Returns as soon as the lock is
+/// held: nothing after the lock can fail, so an `Err` here always means the
+/// OS lock is NOT held (the file could not be opened, or another holder has
+/// it and the error is normalized to `ErrorKind::WouldBlock`).
 pub(super) fn open_diagnostic_file_lease(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -349,7 +353,6 @@ pub(super) fn open_diagnostic_file_lease(path: &std::path::Path) -> std::io::Res
         .write(true)
         .mode(0o600)
         .open(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();
         return Err(if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -359,6 +362,15 @@ pub(super) fn open_diagnostic_file_lease(path: &std::path::Path) -> std::io::Res
         });
     }
     Ok(file)
+}
+
+/// Tightens a lease file this process already holds the OS lock on, through
+/// the handle that holds it: a file another process owns (contention, a
+/// failed open) must never be touched, and a failure here happens AFTER the
+/// lock is held — it is not "no lease".
+pub(super) fn tighten_lease_permissions(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
 }
 
 pub(super) fn fill_secure_random(bytes: &mut [u8]) -> std::io::Result<()> {

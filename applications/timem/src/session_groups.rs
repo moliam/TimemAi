@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_SESSION_GROUPS: usize = 64;
 pub const MAX_SESSION_GROUP_NAME_CHARS: usize = 80;
@@ -794,33 +795,138 @@ pub fn normalize_session_group_system_prompt(text: &str) -> Result<String, Strin
     })
 }
 
+/// What a start found wrong with one MEM file it could not read as written,
+/// kept so the Host can tell the user and the file can be found again.
+/// `file` and `backup_path` are the user's own paths (shown verbatim so they
+/// can be copied); `reason` is the loader's stable code, never file content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemFileDiagnostic {
+    pub file: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub reason: String,
+}
+
+/// A corrupt teams file is moved aside (never deleted) and the store is
+/// read as empty, so the product still starts and the user can be told.
+/// The file is renamed to `<name>.corrupt-backup-<timestamp>` beside the
+/// original; the rename is atomic within the directory.
+fn quarantine_corrupt_teams_file(path: &Path) -> Option<PathBuf> {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let backup = path.with_file_name(format!(
+        "{}.corrupt-backup-{suffix}",
+        path.file_name()?.to_str()?
+    ));
+    match fs::rename(path, &backup) {
+        Ok(()) => {
+            // A rename keeps the file's mode: an unreadable file (0o000)
+            // must not stay unreadable as a backup, or the user cannot
+            // restore from it by hand. The owner gets it back, nobody else.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600));
+            }
+            Some(backup)
+        }
+        Err(_) => None,
+    }
+}
+
 /// Reads the store. A v1 record (no `version`) is loaded with its members
 /// taken from the Sessions' `group_id` (passed in by the Host, which owns
 /// the Session table) and its raw JSON kept for verbatim round-trip. A
 /// record with a higher `version` is kept as an unsupported group: it is
 /// never migrated or modified, and its members are refused closed.
+///
+/// A file that is not JSON at all, or that cannot be read, is not a store
+/// this build refuses to start on: it is moved aside and the store is read
+/// as empty, and the start reports it through `diagnostic`. The teams are
+/// gone from the product until the user restores the backup, but every
+/// member Agent still exists (the Session index is separate) and is
+/// restored as an independent Agent by the Host. A store that is readable
+/// but structurally invalid (a torn record, two owners of one Session) is
+/// still refused closed: that is a defect to look at, not a damaged file.
+/// The store without the damage report: what tests and tools read.
+#[allow(dead_code)]
 pub fn load_session_groups(
     memory_dir: &Path,
     members_by_group: &dyn Fn(&str) -> Vec<(String, String)>,
 ) -> Result<Vec<SessionGroup>, String> {
+    load_session_groups_with_diagnostic(memory_dir, members_by_group).map(|(groups, _)| groups)
+}
+
+/// [`load_session_groups`] with the damage it had to set aside, if any.
+pub fn load_session_groups_with_diagnostic(
+    memory_dir: &Path,
+    members_by_group: &dyn Fn(&str) -> Vec<(String, String)>,
+) -> Result<(Vec<SessionGroup>, Option<MemFileDiagnostic>), String> {
     let path = session_groups_path(memory_dir);
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), None))
+        }
         Err(_) => return Err("session_group_store_metadata_failed".into()),
     };
     if !metadata.is_file() || !file_within_bounds(metadata.len()) {
         return Err("session_group_store_invalid".into());
     }
-    let bytes = fs::read(path).map_err(|_| "session_group_store_read_failed".to_string())?;
-    let records = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
-        .map_err(|_| "session_group_store_parse_failed".to_string())?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        // Unreadable (permissions, I/O): set aside if the directory allows
+        // a rename, so a later save cannot land on a file whose content is
+        // unknown; the teams are read as empty for this start either way.
+        Err(_) => {
+            let backup_path = quarantine_corrupt_teams_file(&path);
+            eprintln!(
+                "[timem_web_warning] session_group_store_unreadable_quarantined file={} backup={}",
+                path.display(),
+                backup_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".into())
+            );
+            return Ok((
+                Vec::new(),
+                Some(MemFileDiagnostic {
+                    file: path,
+                    backup_path,
+                    reason: "session_group_store_read_failed".into(),
+                }),
+            ));
+        }
+    };
+    let records = match serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
+        Ok(records) => records,
+        Err(_) => {
+            let backup_path = quarantine_corrupt_teams_file(&path);
+            eprintln!(
+                "[timem_web_warning] session_group_store_corruption_quarantined file={} backup={}",
+                path.display(),
+                backup_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".into())
+            );
+            return Ok((
+                Vec::new(),
+                Some(MemFileDiagnostic {
+                    file: path,
+                    backup_path,
+                    reason: "session_group_store_parse_failed".into(),
+                }),
+            ));
+        }
+    };
     let mut groups = Vec::with_capacity(records.len());
     for record in records {
         groups.push(session_group_from_record(record, members_by_group)?);
     }
     validate_session_groups(&groups)?;
-    Ok(groups)
+    Ok((groups, None))
 }
 
 /// Branches on the `version` field first, so a newer record is never read

@@ -332,6 +332,9 @@ pub(super) fn dispatch(
                 .command_global_barrier
                 .write()
                 .map_err(|_| "endpoint_barrier_unavailable")?;
+            // Holding the barrier is not ownership: verify the MEM lease after
+            // the barrier and before the endpoint store is written.
+            super::mem_ownership_refusal(&state)?;
             if cancelled.load(Ordering::SeqCst)
                 || std::time::Instant::now() >= expires
                 || state.session_restore_in_progress.load(Ordering::SeqCst)

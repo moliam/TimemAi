@@ -145,6 +145,12 @@ pub(super) fn tick(state: &AppState) {
     let Ok(_barrier) = state.command_global_barrier.read() else {
         return;
     };
+    // Holding the barrier is not ownership: a delivery that waited behind a
+    // reset can wake up after this Host lost its MEM lease. Refuse, do not
+    // write a card result into a directory that is no longer ours.
+    if super::mem_ownership_refusal(state).is_err() {
+        return;
+    }
     let pending = {
         let Ok(mut choices) = state.choices.lock() else {
             return;

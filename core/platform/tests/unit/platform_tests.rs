@@ -1624,6 +1624,113 @@ fn escalation_plan_runs_migration_before_controller_enablement() {
     std::fs::remove_dir_all(&fake_dir).unwrap();
 }
 
+#[cfg(unix)]
+mod diagnostic_file_lease {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const SEED_CONTENT: &[u8] = b"{\"holder\":\"owner\"}\n";
+
+    fn lease_test_dir(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "timem-lease-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after Unix epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create lease test dir");
+        root
+    }
+
+    fn seeded_lease_file(tag: &str) -> (PathBuf, PathBuf) {
+        let root = lease_test_dir(tag);
+        let path = root.join("web_instance.json");
+        std::fs::write(&path, SEED_CONTENT).expect("seed lease file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+            .expect("seed lease permissions");
+        (root, path)
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path)
+            .expect("lease metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn contended_lease_open_reports_would_block_and_leaves_the_holders_file_intact() {
+        let (root, path) = seeded_lease_file("contention");
+        let holder = open_diagnostic_file_lease(&path).expect("first holder acquires the lease");
+        assert_eq!(
+            mode_of(&path),
+            0o640,
+            "taking a lease must not tighten an existing lease file"
+        );
+
+        let contended =
+            open_diagnostic_file_lease(&path).expect_err("a second holder must be refused");
+        assert_eq!(
+            contended.kind(),
+            std::io::ErrorKind::WouldBlock,
+            "contention is normalized to WouldBlock: {contended}"
+        );
+        assert_eq!(
+            mode_of(&path),
+            0o640,
+            "contention must not touch the holder's permissions"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read held lease file"),
+            SEED_CONTENT,
+            "contention must not touch the holder's content"
+        );
+
+        drop(holder);
+        let reacquired =
+            open_diagnostic_file_lease(&path).expect("dropping the holder releases the lease");
+        assert_eq!(
+            mode_of(&path),
+            0o640,
+            "reacquiring must not tighten an existing lease file either"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read reacquired lease file"),
+            SEED_CONTENT
+        );
+        drop(reacquired);
+        std::fs::remove_dir_all(&root).expect("remove lease test dir");
+    }
+
+    #[test]
+    fn lease_open_keeps_existing_permissions_until_tighten_is_asked_for() {
+        let (root, path) = seeded_lease_file("tighten");
+        let lease = open_diagnostic_file_lease(&path).expect("holder acquires the lease");
+        assert_eq!(
+            mode_of(&path),
+            0o640,
+            "opening a lease must not tighten an existing file by itself"
+        );
+
+        tighten_lease_permissions(&lease).expect("explicit tighten");
+        assert_eq!(
+            mode_of(&path),
+            0o600,
+            "explicit tighten narrows the held lease file to 0600"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read tightened lease file"),
+            SEED_CONTENT,
+            "tightening must keep the lease file content"
+        );
+        drop(lease);
+        std::fs::remove_dir_all(&root).expect("remove lease test dir");
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod private_scope {
     use super::*;

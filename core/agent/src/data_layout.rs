@@ -62,6 +62,12 @@ impl RuntimeDataLayout {
             .unwrap_or_else(|| self.data_root.join(&self.space))
     }
 
+    /// The directory given directly (`--space <dir>`), when the layout was
+    /// not built from a data root plus a space name.
+    pub fn direct_memory_dir(&self) -> Option<&Path> {
+        self.direct_memory_dir.as_deref()
+    }
+
     pub fn memory_dir(&self) -> PathBuf {
         self.direct_memory_dir
             .clone()

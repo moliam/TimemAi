@@ -151,7 +151,7 @@ pub fn run(args: Vec<String>) {
     let audit_file = layout.api_audit_file();
     let action_audit_file = layout.action_audit_file();
     let session_store = SessionStore::new(&memory_dir);
-    let restored_session = load_resumable_shell_session(&session_store);
+    let (restored_session, mem_diagnostics) = load_resumable_shell_session(&session_store);
     let session_env = restored_session
         .as_ref()
         .map(|session| shell_session_effective_env(&env, session))
@@ -264,6 +264,14 @@ pub fn run(args: Vec<String>) {
     let mut workspace_pending = !load_workspace_dirs_from_path(&workspace_config).is_empty();
 
     if let Some(input) = options.once_json_input.as_deref() {
+        if !mem_diagnostics.is_empty() {
+            // Non-interactive: state the degradation and go on. No key is
+            // read here, so the line names no keys.
+            eprintln!(
+                "{}",
+                shell_mem_degraded_status_line_passive(&mem_diagnostics)
+            );
+        }
         let turn_id = shell_turn_id();
         append_shell_history_message(
             &session_store,
@@ -371,6 +379,41 @@ pub fn run(args: Vec<String>) {
         print!("{}", render_startup_status_block(&startup_messages));
     }
     println!("{}\n", startup_control_hint());
+
+    // A start that had to set damaged MEM data aside says so now — after the
+    // UI-mode selector, so the line never advertises keys the selector is
+    // still waiting on the terminal for — and reads the one key that answers
+    // it in the same phase: [D] prints the diagnostics, [Q] exits. Any other
+    // key, and any non-TTY start, goes straight into the TUI as before.
+    if !mem_diagnostics.is_empty() {
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if interactive {
+            eprintln!("{}", shell_mem_degraded_status_line(&mem_diagnostics));
+        } else {
+            eprintln!(
+                "{}",
+                shell_mem_degraded_status_line_passive(&mem_diagnostics)
+            );
+        }
+        if interactive {
+            let _ = crossterm::terminal::enable_raw_mode();
+        }
+        let action = if interactive {
+            read_shell_mem_degraded_action(&mut std::io::stdin())
+        } else {
+            ShellMemDegradedAction::Continue
+        };
+        if interactive {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+        match action {
+            ShellMemDegradedAction::Details => {
+                eprintln!("{}", shell_mem_degraded_details(&mem_diagnostics));
+            }
+            ShellMemDegradedAction::Quit => exit_with_process_cleanup(0),
+            ShellMemDegradedAction::Continue => {}
+        }
+    }
 
     let history_file = audit_file.with_file_name("shell_history.txt");
     let mut editor = ShellLineEditor::new(history_file);
@@ -644,7 +687,7 @@ fn load_or_create_shell_session(
     include_reasoning_in_context: bool,
     current_dir: &Path,
 ) -> StoredSession {
-    if let Some(session) = load_resumable_shell_session(session_store) {
+    if let Some(session) = load_resumable_shell_session(session_store).0 {
         return session;
     }
     new_shell_session(
@@ -657,7 +700,24 @@ fn load_or_create_shell_session(
     )
 }
 
-fn load_resumable_shell_session(session_store: &SessionStore) -> Option<StoredSession> {
+/// One thing the shell start could not read and set aside (the original is
+/// kept under `backup_path`, never overwritten). The shell has no Host
+/// `mem_diagnostic` list of its own, so these are the same facts from the
+/// Agent index it loads at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShellMemDiagnostic {
+    /// The Host's own `mem_diagnostic.kind` name for this fact class.
+    pub(crate) kind: &'static str,
+    pub(crate) file: PathBuf,
+    pub(crate) backup_path: Option<PathBuf>,
+    /// Stable code, never file content.
+    pub(crate) message: String,
+}
+
+fn load_resumable_shell_session(
+    session_store: &SessionStore,
+) -> (Option<StoredSession>, Vec<ShellMemDiagnostic>) {
+    let mut diagnostics = Vec::new();
     match session_store.list_sessions_resilient() {
         Ok(recovery) => {
             if let Some(backup) = recovery.backup_path.as_ref() {
@@ -666,20 +726,147 @@ fn load_resumable_shell_session(session_store: &SessionStore) -> Option<StoredSe
                     recovery.invalid_records,
                     backup.display()
                 );
+                eprintln!("{}", shell_mem_recovery_hint(&session_store.index_path()));
+                diagnostics.push(ShellMemDiagnostic {
+                    kind: "session_index",
+                    file: session_store.index_path(),
+                    backup_path: recovery.backup_path.clone(),
+                    message: format!("session_index_invalid_records:{}", recovery.invalid_records),
+                });
             }
-            recovery
-                .sessions
-                .into_iter()
-                .find(stored_session_is_resumable)
+            (
+                recovery
+                    .sessions
+                    .into_iter()
+                    .find(stored_session_is_resumable),
+                diagnostics,
+            )
         }
         Err(error) => {
             eprintln!(
                 "[session_recovery_error] could not load or repair the Agent index: {error}. Timem will start a new Agent without deleting the existing Agent data. Inspect {} and its sibling backup files, fix permissions/free disk space, then restart to recover old Agents.",
                 session_store.index_path().display()
             );
-            None
+            eprintln!("{}", shell_mem_recovery_hint(&session_store.index_path()));
+            diagnostics.push(ShellMemDiagnostic {
+                kind: "session_index",
+                file: session_store.index_path(),
+                backup_path: None,
+                message: "session_index_unreadable".to_string(),
+            });
+            (None, diagnostics)
         }
     }
+}
+
+/// The one status line the shell prints before its TUI when a start had to
+/// set damaged MEM data aside: what happened, where the backup is, that a
+/// new Agent still works, and the two keys that answer it. zh + en, the same
+/// copy the Web banner uses.
+fn shell_mem_degraded_status_line(diagnostics: &[ShellMemDiagnostic]) -> String {
+    let backup = shell_mem_degraded_backup(diagnostics);
+    format!(
+        "部分数据无法读取，已隔离到 {backup}；新建 Agent 可继续工作；[D]诊断 [Q]退出\nSome data couldn't be read and was quarantined to {backup}; a new Agent can continue; [D] diagnostics [Q] quit"
+    )
+}
+
+/// The same line where no key can be read (piped stdin, `--once-json`): it
+/// states the degradation without advertising `[D]` / `[Q]`.
+fn shell_mem_degraded_status_line_passive(diagnostics: &[ShellMemDiagnostic]) -> String {
+    let backup = shell_mem_degraded_backup(diagnostics);
+    format!(
+        "部分数据无法读取，已隔离到 {backup}；新建 Agent 可继续工作\nSome data couldn't be read and was quarantined to {backup}; a new Agent can continue"
+    )
+}
+
+fn shell_mem_degraded_backup(diagnostics: &[ShellMemDiagnostic]) -> String {
+    diagnostics
+        .iter()
+        .find_map(|diagnostic| diagnostic.backup_path.as_ref())
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn shell_mem_file_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "session_record" => "单条聊天记录 / A chat record",
+        "session_index" => "Agent 索引 / Agent index",
+        "session_groups" => "团队定义 / Team definitions",
+        "mem_settings" => "工作区设置 / Workspace settings",
+        "temporary_maintenance" => "临时文件维护状态 / Temporary file maintenance state",
+        "model_endpoints" => "模型端点 / Model endpoints",
+        "mcp_config" => "MCP 配置 / MCP configuration",
+        "role_library" => "角色库 / Role library",
+        "message_queue" => "消息队列 / Message queue",
+        _ => "其他 / Other",
+    }
+}
+
+/// `[D]` output: every diagnostic in full, on stderr, before the TUI starts.
+fn shell_mem_degraded_details(diagnostics: &[ShellMemDiagnostic]) -> String {
+    let mut out = format!(
+        "详情（{} 项） / Details ({})\n",
+        diagnostics.len(),
+        diagnostics.len()
+    );
+    for diagnostic in diagnostics {
+        out.push_str(&format!(
+            "  [mem_diagnostic] kind={} ({}) file={} backup={} message={}\n",
+            diagnostic.kind,
+            shell_mem_file_kind_label(diagnostic.kind),
+            diagnostic.file.display(),
+            diagnostic
+                .backup_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            diagnostic.message
+        ));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellMemDegradedAction {
+    /// Any other key, or a non-interactive start: go straight into the TUI.
+    Continue,
+    /// `D`: print the full diagnostics, then continue into the TUI.
+    Details,
+    /// `Q`: exit before the TUI.
+    Quit,
+}
+
+pub(crate) fn shell_mem_degraded_action_from_key(byte: u8) -> ShellMemDegradedAction {
+    match byte {
+        b'd' | b'D' => ShellMemDegradedAction::Details,
+        b'q' | b'Q' => ShellMemDegradedAction::Quit,
+        _ => ShellMemDegradedAction::Continue,
+    }
+}
+
+/// Wait for the one key that answers the degraded status line (`[D]` / `[Q]`).
+/// Only called when stdin is a terminal: a pipe or `--once-json` start never
+/// blocks and goes straight on as before.
+fn read_shell_mem_degraded_action<R: Read>(input: &mut R) -> ShellMemDegradedAction {
+    let mut byte = [0u8; 1];
+    match input.read(&mut byte) {
+        Ok(1) => shell_mem_degraded_action_from_key(byte[0]),
+        _ => ShellMemDegradedAction::Continue,
+    }
+}
+
+/// The self-rescue path for a damaged MEM, in product terms: nothing is
+/// deleted; a reset keeps the old directory as a backup. The shell has no
+/// reset command of its own, so the hint names where the reset lives.
+fn shell_mem_recovery_hint(index_path: &Path) -> String {
+    let space = index_path
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(index_path);
+    format!(
+        "[mem_recovery_hint] The old data is kept. To start over without losing it, run the Web UI on this Agent space (timem, no --shell) and use its reset, which moves the directory aside as a backup; or move {} aside by hand and start Timem again.",
+        space.display()
+    )
 }
 
 fn new_shell_session(

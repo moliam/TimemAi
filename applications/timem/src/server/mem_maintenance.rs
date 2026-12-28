@@ -51,23 +51,158 @@ impl TemporaryMaintenanceRuntimeState {
     }
 }
 
-fn temporary_maintenance_state_path(memory_dir: &Path) -> PathBuf {
+pub(super) fn temporary_maintenance_state_path(memory_dir: &Path) -> PathBuf {
     memory_dir.join("temporary_maintenance_state.json")
 }
 
+#[allow(dead_code)]
 pub(super) fn load_temporary_maintenance_runtime_state(
     memory_dir: &Path,
 ) -> Result<TemporaryMaintenanceRuntimeState, String> {
+    load_temporary_maintenance_runtime_state_with_diagnostic(memory_dir).map(|(state, _)| state)
+}
+
+/// [`load_temporary_maintenance_runtime_state`] with the damage it set
+/// aside, if any. A file that is not JSON is moved aside (kept) and the
+/// defaults are used; a file that cannot be read is left in place and the
+/// defaults are used, so the product starts either way and the user is
+/// told. Retention state is bookkeeping, never the user's only copy.
+pub(super) fn load_temporary_maintenance_runtime_state_with_diagnostic(
+    memory_dir: &Path,
+) -> Result<(TemporaryMaintenanceRuntimeState, Option<MemFileDiagnostic>), String> {
     let path = temporary_maintenance_state_path(memory_dir);
-    let persisted = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|_| "temporary_maintenance_state_parse_failed".to_string())?,
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            PersistedTemporaryMaintenanceState::default()
+            return Ok((
+                TemporaryMaintenanceRuntimeState::from_persisted(Default::default()),
+                None,
+            ))
         }
-        Err(_) => return Err("temporary_maintenance_state_read_failed".to_string()),
+        Err(_) => {
+            // Unreadable: set it aside if the directory allows a rename, so
+            // the next save cannot land on a file whose content is unknown.
+            let backup_path = quarantine_corrupt_mem_file(&path);
+            return Ok((
+                TemporaryMaintenanceRuntimeState::from_persisted(Default::default()),
+                Some(MemFileDiagnostic {
+                    file: path,
+                    backup_path,
+                    reason: "temporary_maintenance_state_read_failed".into(),
+                }),
+            ));
+        }
     };
-    Ok(TemporaryMaintenanceRuntimeState::from_persisted(persisted))
+    match serde_json::from_slice::<PersistedTemporaryMaintenanceState>(&bytes) {
+        Ok(persisted) => Ok((
+            TemporaryMaintenanceRuntimeState::from_persisted(persisted),
+            None,
+        )),
+        Err(_) => {
+            let backup_path = quarantine_corrupt_mem_file(&path);
+            eprintln!(
+                "[timem_web_warning] temporary_maintenance_state_corruption_quarantined file={} backup={}",
+                path.display(),
+                backup_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into())
+            );
+            Ok((
+                TemporaryMaintenanceRuntimeState::from_persisted(Default::default()),
+                Some(MemFileDiagnostic {
+                    file: path,
+                    backup_path,
+                    reason: "temporary_maintenance_state_parse_failed".into(),
+                }),
+            ))
+        }
+    }
+}
+
+/// Moves a damaged MEM file aside as `<name>.corrupt-backup-<timestamp>`
+/// beside the original, so nothing the user had is deleted and the path can
+/// be shown. `None` when the rename itself failed (the file is left as is).
+pub(super) fn quarantine_corrupt_mem_file(path: &Path) -> Option<PathBuf> {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let backup = path.with_file_name(format!(
+        "{}.corrupt-backup-{suffix}",
+        path.file_name()?.to_str()?
+    ));
+    match std::fs::rename(path, &backup) {
+        Ok(()) => {
+            // A rename keeps the file's mode: an unreadable file (0o000)
+            // must not stay unreadable as a backup, or the user cannot
+            // restore from it by hand. The owner gets it back, nobody else.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600));
+            }
+            Some(backup)
+        }
+        Err(_) => None,
+    }
+}
+
+/// [`load_web_mem_settings`] with the damage it set aside. Only a file that
+/// is not JSON (`mem_settings_parse_failed`) is moved aside; a file that
+/// cannot be read (`mem_settings_read_failed`) is left in place; either way
+/// the defaults are used and the start reports it. A settings file from a
+/// newer build or with a torn metadata block is still refused: that is a
+/// version or defect problem, not a damaged file the user can be told to
+/// restore from a backup.
+pub(super) fn load_web_mem_settings_with_diagnostic(
+    memory_dir: &Path,
+    debug: bool,
+) -> Result<(ManagedMemSettings, Option<MemFileDiagnostic>), String> {
+    let path = web_mem_settings_path(memory_dir);
+    match load_web_mem_settings(memory_dir, debug) {
+        Ok(settings) => Ok((settings, None)),
+        Err(error) if error == "mem_settings_parse_failed" => {
+            let backup_path = quarantine_corrupt_mem_file(&path);
+            eprintln!(
+                "[timem_web_warning] mem_settings_corruption_quarantined file={} backup={}",
+                path.display(),
+                backup_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".into())
+            );
+            let settings = load_web_mem_settings(memory_dir, debug)?;
+            Ok((
+                settings,
+                Some(MemFileDiagnostic {
+                    file: path,
+                    backup_path,
+                    reason: error,
+                }),
+            ))
+        }
+        Err(error) if error == "mem_settings_read_failed" => {
+            // The file cannot be read (permissions, I/O, not a regular
+            // file). A rename only needs the directory, so it is still
+            // set aside like a corrupt file; when even that fails the
+            // start is refused as before, so a settings file is never
+            // overwritten by defaults while its content is still unknown.
+            let backup_path = quarantine_corrupt_mem_file(&path).ok_or(error)?;
+            eprintln!(
+                "[timem_web_warning] mem_settings_unreadable_quarantined file={} backup={}",
+                path.display(),
+                backup_path.display()
+            );
+            let settings = load_web_mem_settings(memory_dir, debug)?;
+            Ok((
+                settings,
+                Some(MemFileDiagnostic {
+                    file: path,
+                    backup_path: Some(backup_path),
+                    reason: "mem_settings_read_failed".into(),
+                }),
+            ))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn save_temporary_maintenance_runtime_state(
@@ -85,6 +220,11 @@ pub(super) fn checkpoint_temporary_maintenance_runtime(
     mem: &mut WebMemState,
     now: Instant,
 ) -> Result<Duration, String> {
+    // A Host that no longer holds a lease on its directory writes nothing:
+    // the background checkpoint must not land in the peer's directory.
+    if let Some(reason) = mem.unavailable.as_deref() {
+        return Err(reason.to_string());
+    }
     mem.temporary_maintenance.checkpoint(now);
     save_temporary_maintenance_runtime_state(&mem.layout.memory_dir(), &mem.temporary_maintenance)?;
     Ok(mem.temporary_maintenance.accumulated_runtime)
@@ -707,6 +847,9 @@ pub(super) enum TemporaryMaintenanceAttempt {
 pub(super) async fn run_idle_temporary_maintenance(
     state: AppState,
 ) -> Result<TemporaryMaintenanceAttempt, String> {
+    // Pruning and deleting inside a directory this Host no longer owns would
+    // destroy another process's data; refuse before any scan.
+    super::mem_ownership_refusal(&state)?;
     if has_live_mem_work(&state)? {
         return Ok(TemporaryMaintenanceAttempt::Busy);
     }
@@ -722,6 +865,10 @@ pub(super) async fn run_idle_temporary_maintenance(
                 .write()
                 .map_err(|_| "command_global_barrier_poisoned".to_string())
                 .and_then(|_guard| {
+                    // Waiting for the barrier is not ownership: a reset whose
+                    // rollback was refused may have released this Host's lease
+                    // while this pass was queued behind it.
+                    super::mem_ownership_refusal(&state)?;
                     if has_live_mem_work(&state)? {
                         return Ok(TemporaryMaintenanceAttempt::Busy);
                     }
@@ -856,6 +1003,9 @@ pub(super) fn complete_temporary_maintenance(state: &AppState, now: Instant) -> 
             .mem
             .lock()
             .map_err(|_| "mem_state_poisoned".to_string())?;
+        if let Some(reason) = mem.unavailable.as_deref() {
+            return Err(reason.to_string());
+        }
         let completed = TemporaryMaintenanceRuntimeState {
             accumulated_runtime: Duration::ZERO,
             checkpoint_started_at: now,
@@ -883,6 +1033,110 @@ pub(super) fn record_idle_temporary_maintenance_failure(state: &AppState, error:
         .checkpoint("idle_temporary_maintenance_failed", details);
 }
 
+/// One rolling pass under a single MEM epoch read guard: the ownership
+/// check, the store and budget it reads, and the deletion it performs all
+/// belong to the same generation. The budget and store are read from the live
+/// state under that guard, never captured before it: a pass that waited out a
+/// reset or switch must act on the workspace that is current now (or not at
+/// all), never on the one it saw before.
+pub(super) fn run_conversation_rolling_pass(state: &AppState) {
+    #[cfg(test)]
+    rolling_gate::pass_through();
+    // The MEM switch barrier: a reset or switch holds the epoch write for its
+    // whole section, so this pass cannot overlap it, and the lease check
+    // refuses a directory this Host lost.
+    let Ok(_switch) = state.mem_epoch.read() else {
+        return;
+    };
+    if super::mem_ownership_refusal(state).is_err() {
+        return;
+    }
+    let (store, max_bytes) = {
+        let Ok(mem) = state.mem.lock() else {
+            return;
+        };
+        (
+            mem.session_store.clone(),
+            mem.settings.conversation_capacity_bytes,
+        )
+    };
+    let Some(max_bytes) = max_bytes else {
+        return;
+    };
+    match apply_conversation_rolling_eviction(state, &store, Some(max_bytes)) {
+        Ok(0) => {}
+        // Routine rolling is hygiene, not an actionable anomaly: a
+        // busy multi-agent workload reclaims bytes every tick, so a
+        // per-tick summary line floods the terminal. Operators opt
+        // back in via TIMEM_WEB_HISTORY_ROLLING_LOG=1; real
+        // failures keep the dedicated warning below.
+        Ok(reclaimed) => {
+            if super::env_flag("TIMEM_WEB_HISTORY_ROLLING_LOG") {
+                eprintln!(
+                    "[timem_web_history_rolling] reclaimed_bytes={reclaimed} budget_bytes={max_bytes}"
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!("[timem_web_warning] conversation_rolling_eviction_failed error={error}")
+        }
+    }
+}
+
+/// Test-only deterministic hook: a rolling pass announces that it is about to
+/// take the MEM epoch guard and waits until the test lets it through, so a
+/// reset or switch can be pinned between the pass's start and its guard.
+/// Production never arms it.
+#[cfg(test)]
+pub(crate) mod rolling_gate {
+    use std::sync::{Condvar, Mutex};
+
+    static ARMED: Mutex<bool> = Mutex::new(false);
+    static ANNOUNCED: Mutex<bool> = Mutex::new(false);
+    static ANNOUNCED_CV: Condvar = Condvar::new();
+    static RELEASED: Mutex<bool> = Mutex::new(false);
+    static RELEASED_CV: Condvar = Condvar::new();
+
+    pub(crate) fn arm() {
+        *ANNOUNCED.lock().unwrap() = false;
+        *RELEASED.lock().unwrap() = false;
+        *ARMED.lock().unwrap() = true;
+    }
+
+    pub(crate) fn wait_announced() {
+        let mut announced = ANNOUNCED.lock().unwrap();
+        while !*announced {
+            announced = ANNOUNCED_CV.wait(announced).unwrap();
+        }
+    }
+
+    pub(crate) fn release() {
+        *RELEASED.lock().unwrap() = true;
+        RELEASED_CV.notify_all();
+    }
+
+    pub(super) fn pass_through() {
+        if !*ARMED.lock().unwrap() {
+            return;
+        }
+        {
+            let mut announced = ANNOUNCED.lock().unwrap();
+            *announced = true;
+            ANNOUNCED_CV.notify_all();
+        }
+        let mut released = RELEASED.lock().unwrap();
+        while !*released {
+            released = RELEASED_CV.wait(released).unwrap();
+        }
+        // Reset through the guards already held: locking RELEASED again
+        // while holding it would deadlock the pass against itself.
+        *released = false;
+        drop(released);
+        *ARMED.lock().unwrap() = false;
+        *ANNOUNCED.lock().unwrap() = false;
+    }
+}
+
 /// Periodic rolling eviction for conversation history. The idle maintenance
 /// loop only runs while the whole instance is quiet, which a long-running
 /// multi-agent workload never is, so history grew without bound and the mailbox
@@ -892,38 +1146,9 @@ pub(super) fn spawn_conversation_rolling_loop(state: AppState) {
     tokio::spawn(async move {
         loop {
             sleep(CONVERSATION_ROLLING_INTERVAL).await;
-            let (store, max_bytes) = {
-                let Ok(mem) = state.mem.lock() else {
-                    continue;
-                };
-                (
-                    mem.session_store.clone(),
-                    mem.settings.conversation_capacity_bytes,
-                )
-            };
-            let Some(max_bytes) = max_bytes else {
-                continue;
-            };
             let state_for_task = state.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                match apply_conversation_rolling_eviction(&state_for_task, &store, Some(max_bytes)) {
-                    Ok(0) => {}
-                    // Routine rolling is hygiene, not an actionable anomaly: a
-                    // busy multi-agent workload reclaims bytes every tick, so a
-                    // per-tick summary line floods the terminal. Operators opt
-                    // back in via TIMEM_WEB_HISTORY_ROLLING_LOG=1; real
-                    // failures keep the dedicated warning below.
-                    Ok(reclaimed) => {
-                        if super::env_flag("TIMEM_WEB_HISTORY_ROLLING_LOG") {
-                            eprintln!(
-                                "[timem_web_history_rolling] reclaimed_bytes={reclaimed} budget_bytes={max_bytes}"
-                            );
-                        }
-                    }
-                    Err(error) => eprintln!(
-                        "[timem_web_warning] conversation_rolling_eviction_failed error={error}"
-                    ),
-                }
+                run_conversation_rolling_pass(&state_for_task);
             })
             .await;
         }

@@ -6,6 +6,7 @@ use agent_core::{
     CoreTopic, CoreTopicEvent, LlmResponse, TurnOutcome, UsageStats, CORE_TOPIC_ACTION,
     CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE,
 };
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Condvar;
 use std::thread;
@@ -8755,7 +8756,8 @@ fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
             "the byte bound, not the team count, stopped the loop"
         );
         // The last accepted file is what the loader reads back, intact.
-        let reloaded = load_session_groups(&store_dir, &|_: &str| Vec::new()).unwrap();
+        let reloaded =
+            crate::session_groups::load_session_groups(&store_dir, &|_: &str| Vec::new()).unwrap();
         let reloaded_summaries: Vec<crate::session_groups::SessionGroupSummary> =
             reloaded.iter().cloned().map(Into::into).collect();
         let groups_summaries: Vec<crate::session_groups::SessionGroupSummary> =
@@ -12647,6 +12649,8 @@ pub(crate) fn routing_test_state() -> AppState {
         command_lanes: Arc::new(Mutex::new(HashMap::new())),
         command_global_barrier: Arc::new(RwLock::new(())),
         mem_epoch: Arc::new(RwLock::new(1)),
+        mem_switch_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        mem_write_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         debug: None,
         runtime_log: RuntimeLog::default(),
         lifecycle_diagnostics: LifecycleDiagnostics::disabled(),
@@ -14985,6 +14989,21 @@ fn register_cancellable_mem_switch_worker(
     entered: Arc<AtomicUsize>,
     worker_dir: &Path,
 ) -> String {
+    register_mem_switch_worker_with_model(state, worker_dir, move || CancellableMemSwitchModel {
+        entered,
+    })
+}
+
+/// A session with one real Core worker bound to it, driven by the caller's
+/// model; the worker is the kind a reset must stop before moving anything.
+fn register_mem_switch_worker_with_model<M>(
+    state: &AppState,
+    worker_dir: &Path,
+    model: impl FnOnce() -> M,
+) -> String
+where
+    M: ModelClient + Send + 'static,
+{
     let session_id = unique_web_id("mem_switch_session");
     let context_id = test_context_id(&session_id);
     let core = AgentCore::new(
@@ -15011,7 +15030,7 @@ fn register_cancellable_mem_switch_worker(
             context_id.clone(),
             Some("MEM switch worker".to_string()),
             None,
-            CancellableMemSwitchModel { entered },
+            model(),
         )
         .unwrap();
     let mut session = test_web_session(&session_id, 0, "MEM switch worker".to_string());
@@ -21079,7 +21098,7 @@ fn model_endpoint_delete_many_is_atomic_and_bounded() {
         ["endpoint-two"]
     );
     assert_eq!(
-        load_model_endpoints_resilient(&memory_dir)
+        load_model_endpoints_resilient(&memory_dir, &mut Vec::new())
             .unwrap()
             .iter()
             .map(|endpoint| endpoint.id.clone())
@@ -21135,7 +21154,7 @@ fn model_endpoint_delete_many_is_atomic_and_bounded() {
         "model_endpoint_delete_selection_invalid"
     );
     assert_eq!(
-        load_model_endpoints_resilient(&memory_dir)
+        load_model_endpoints_resilient(&memory_dir, &mut Vec::new())
             .unwrap()
             .iter()
             .map(|endpoint| endpoint.id.clone())
@@ -21250,7 +21269,9 @@ fn model_endpoint_scale_and_concurrency_performance_profile() {
 
         let reload_started = std::time::Instant::now();
         assert_eq!(
-            load_model_endpoints_resilient(&memory_dir).unwrap().len(),
+            load_model_endpoints_resilient(&memory_dir, &mut Vec::new())
+                .unwrap()
+                .len(),
             count
         );
         let reload_elapsed = reload_started.elapsed();
@@ -21332,7 +21353,7 @@ fn legacy_model_endpoints_load_with_default_token_limits() {
     )
     .unwrap();
 
-    let endpoints = load_model_endpoints_resilient(&memory_dir).unwrap();
+    let endpoints = load_model_endpoints_resilient(&memory_dir, &mut Vec::new()).unwrap();
     assert!(endpoints[0].catalog_id.is_none());
     assert_eq!(endpoints[0].max_llm_input_tokens, 100_000);
     assert_eq!(endpoints[0].max_llm_output_tokens, 10_000);
@@ -23320,7 +23341,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
         assert_eq!(restored.model_endpoint_id, stored.model_endpoint_id);
     }
     let memory_dir = state.mem.lock().unwrap().layout.memory_dir();
-    let restored = load_model_endpoints_resilient(&memory_dir).unwrap();
+    let restored = load_model_endpoints_resilient(&memory_dir, &mut Vec::new()).unwrap();
     assert_eq!(restored[0].name, "Production renamed");
     assert_eq!(restored[0].max_llm_input_tokens, 1_000_000);
     assert_eq!(restored[0].max_llm_output_tokens, 50_000);
@@ -23401,7 +23422,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
         },
     )
     .unwrap();
-    assert!(load_model_endpoints_resilient(&memory_dir)
+    assert!(load_model_endpoints_resilient(&memory_dir, &mut Vec::new())
         .unwrap()
         .is_empty());
     // Deleting the endpoint prunes every bound Session chain immediately; the
@@ -25664,12 +25685,12 @@ fn catalog_legacy_endpoint_file_round_trip_preserves_configuration_and_log_bytes
     let log = root.join("legacy-audit.jsonl");
     let log_bytes = b"{\"type\":\"legacy_event\",\"content\":\"preserve me\"}\n";
     std::fs::write(&log, log_bytes).unwrap();
-    let mut endpoints = load_model_endpoints_resilient(&root).unwrap();
+    let mut endpoints = load_model_endpoints_resilient(&root, &mut Vec::new()).unwrap();
     assert!(endpoints[0].catalog_id.is_none());
     assert_eq!(std::fs::read(model_endpoints_path(&root)).unwrap(), bytes);
     endpoints[0].name = "修改名称".into();
     save_model_endpoints(&root, &endpoints).unwrap();
-    let loaded = load_model_endpoints_resilient(&root).unwrap();
+    let loaded = load_model_endpoints_resilient(&root, &mut Vec::new()).unwrap();
     let actual = serde_json::to_value(&loaded[0]).unwrap();
     for (key, expected) in value[0].as_object().unwrap() {
         if key != "name" {
@@ -25696,7 +25717,7 @@ fn unknown_catalog_import_and_persisted_endpoint_become_custom_without_parameter
     assert!(normalized.catalog_id.is_none());
     let original = serde_json::to_vec(&json!([value])).unwrap();
     std::fs::write(model_endpoints_path(&root), &original).unwrap();
-    let loaded = load_model_endpoints_resilient(&root).unwrap();
+    let loaded = load_model_endpoints_resilient(&root, &mut Vec::new()).unwrap();
     assert!(loaded[0].catalog_id.is_none());
     assert_eq!(
         std::fs::read(model_endpoints_path(&root)).unwrap(),
@@ -25712,9 +25733,11 @@ fn unknown_catalog_import_and_persisted_endpoint_become_custom_without_parameter
         );
     }
     save_model_endpoints(&root, &loaded).unwrap();
-    assert!(load_model_endpoints_resilient(&root).unwrap()[0]
-        .catalog_id
-        .is_none());
+    assert!(
+        load_model_endpoints_resilient(&root, &mut Vec::new()).unwrap()[0]
+            .catalog_id
+            .is_none()
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -25755,7 +25778,7 @@ fn zhipu_catalog_endpoints_roundtrip_and_reject_forbidden_efforts() {
         endpoints.push(endpoint);
     }
     save_model_endpoints(&root, &endpoints).unwrap();
-    let restored = load_model_endpoints_resilient(&root).unwrap();
+    let restored = load_model_endpoints_resilient(&root, &mut Vec::new()).unwrap();
     assert_eq!(
         serde_json::to_value(&restored).unwrap(),
         serde_json::to_value(&endpoints).unwrap()
@@ -25879,7 +25902,7 @@ fn kimi_catalog_endpoints_roundtrip_and_reject_forbidden_efforts() {
         endpoints.push(endpoint);
     }
     save_model_endpoints(&root, &endpoints).unwrap();
-    let restored = load_model_endpoints_resilient(&root).unwrap();
+    let restored = load_model_endpoints_resilient(&root, &mut Vec::new()).unwrap();
     assert_eq!(
         serde_json::to_value(&restored).unwrap(),
         serde_json::to_value(&endpoints).unwrap()
@@ -26012,7 +26035,7 @@ fn stale_catalog_id_naming_another_model_is_dropped_on_save_and_load() {
     ]);
     let path = model_endpoints_path(&root);
     std::fs::write(&path, persisted.to_string()).unwrap();
-    let loaded = load_model_endpoints_resilient(&root).unwrap();
+    let loaded = load_model_endpoints_resilient(&root, &mut Vec::new()).unwrap();
     assert_eq!(loaded[0].catalog_id, None, "v1 stale id dropped on read");
     assert_eq!(
         loaded[1].catalog_id, None,
@@ -26088,7 +26111,7 @@ fn kimi_code_catalog_endpoints_roundtrip_and_protocol_defaults() {
         endpoints.push(endpoint);
     }
     save_model_endpoints(&root, &endpoints).unwrap();
-    let restored = load_model_endpoints_resilient(&root).unwrap();
+    let restored = load_model_endpoints_resilient(&root, &mut Vec::new()).unwrap();
     assert_eq!(
         serde_json::to_value(&restored).unwrap(),
         serde_json::to_value(&endpoints).unwrap()
@@ -26142,7 +26165,7 @@ fn endpoint_requirements_and_cleared_preferences_survive_session_cache_roundtrip
     })).unwrap();
     let endpoint = normalize_model_endpoint_input(None, input).unwrap();
     save_model_endpoints(&root, &[endpoint]).unwrap();
-    let loaded = load_model_endpoints_resilient(&root).unwrap();
+    let loaded = load_model_endpoints_resilient(&root, &mut Vec::new()).unwrap();
     assert_eq!(
         serde_json::to_value(&loaded[0].requirements).unwrap(),
         demand
@@ -26270,7 +26293,7 @@ fn endpoint_share_commands_roundtrip_categories_collisions_and_private_delivery(
     assert_eq!(model_endpoint_config(&state, &id).unwrap(), original);
     let mem = state.mem.lock().unwrap();
     assert_eq!(
-        load_model_endpoints_resilient(&mem.layout.memory_dir()).unwrap(),
+        load_model_endpoints_resilient(&mem.layout.memory_dir(), &mut Vec::new()).unwrap(),
         mem.model_endpoints
     );
     drop(mem);
@@ -26369,7 +26392,7 @@ fn endpoint_share_failed_persistence_is_atomic_and_concurrent_names_are_unique()
     assert_eq!(model_endpoint_config(&state, &id).unwrap(), endpoint);
     let mem = state.mem.lock().unwrap();
     assert_eq!(
-        load_model_endpoints_resilient(&mem.layout.memory_dir()).unwrap(),
+        load_model_endpoints_resilient(&mem.layout.memory_dir(), &mut Vec::new()).unwrap(),
         mem.model_endpoints
     );
     drop(mem);
@@ -26499,7 +26522,7 @@ fn model_endpoint_import_persistence_failure_is_atomic_and_retryable() {
     let mem = state.mem.lock().unwrap();
     assert_eq!(mem.model_endpoints.len(), 3);
     assert_eq!(
-        load_model_endpoints_resilient(&mem.layout.memory_dir()).unwrap(),
+        load_model_endpoints_resilient(&mem.layout.memory_dir(), &mut Vec::new()).unwrap(),
         mem.model_endpoints
     );
     drop(mem);
@@ -26584,7 +26607,7 @@ fn stale_capability_probe_event_cannot_overwrite_an_edited_endpoint() {
     let mem = state.mem.lock().unwrap();
     assert_eq!(mem.model_endpoints, vec![edited_endpoint]);
     assert_eq!(
-        load_model_endpoints_resilient(&mem.layout.memory_dir()).unwrap(),
+        load_model_endpoints_resilient(&mem.layout.memory_dir(), &mut Vec::new()).unwrap(),
         mem.model_endpoints
     );
     drop(mem);
@@ -35905,7 +35928,7 @@ fn timem_aboutme_worker_confirmation_commits_live_and_custom_wire_is_used() {
         before["requirements"]["wire"]
     );
     let memory = state.mem.lock().unwrap().layout.memory_dir();
-    let persisted = load_model_endpoints_resilient(&memory)
+    let persisted = load_model_endpoints_resilient(&memory, &mut Vec::new())
         .unwrap()
         .pop()
         .unwrap();
@@ -38464,4 +38487,1716 @@ fn editing_an_endpoint_does_not_bind_an_unbound_agent() {
         vec![bound_id.to_string()],
         "the bound Agent's chain is refreshed, not rewritten"
     );
+}
+
+// ---------------------------------------------------------------------------
+// MEM self-rescue: a damaged file is set aside, the product still starts,
+// the user is told, and can start over (mem_reset) or switch away.
+// ---------------------------------------------------------------------------
+
+fn rescue_space(tag: &str) -> (AppState, PathBuf, PathBuf) {
+    // `rescue_space_at` takes the process-wide HOME sandbox lock; taking it
+    // here as well would deadlock against it.
+    let data_dir_raw = std::env::temp_dir().join(unique_web_id(&format!("timem_rescue_{tag}")));
+    std::fs::create_dir_all(&data_dir_raw).unwrap();
+    let data_dir = std::fs::canonicalize(data_dir_raw).unwrap();
+    rescue_space_at(&data_dir)
+}
+
+/// A Host whose workspace is `<data_dir>/space`, on an existing directory.
+fn rescue_space_at(data_dir: &Path) -> (AppState, PathBuf, PathBuf) {
+    let _home_sandbox = home_sandbox_guard();
+    let mut state = routing_test_state();
+    let data_dir = data_dir.to_path_buf();
+    let memory_dir = data_dir.join("space");
+    std::fs::create_dir_all(&memory_dir).unwrap();
+    let mut template = (*state.template).clone();
+    template.current_dir = data_dir.clone();
+    template.workspace_dirs = vec![data_dir.clone()];
+    template.data_dir = data_dir.clone();
+    template.initial_space = memory_dir.display().to_string();
+    state.template = Arc::new(template);
+    (state, data_dir, memory_dir)
+}
+
+fn backups_named(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(prefix)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// A teams file, settings file or retention state that is not JSON is moved
+/// aside (kept, readable) and the start goes on with defaults; the start
+/// reports each one with its kind, the file and the backup. Nothing else
+/// about the store changes. A file that cannot be read at all is set aside
+/// too, so the next save cannot land on unknown content.
+#[test]
+fn corrupt_mem_files_are_set_aside_and_reported_instead_of_blocking_the_start() {
+    let (state, data_dir, memory_dir) = rescue_space("files");
+    std::fs::write(session_groups_path(&memory_dir), b"{ not json").unwrap();
+    std::fs::write(web_mem_settings_path(&memory_dir), b"{ nope").unwrap();
+    std::fs::write(temporary_maintenance_state_path(&memory_dir), b"{ nope").unwrap();
+    let unreadable = memory_dir.join("unreadable-marker");
+    std::fs::write(&unreadable, b"x").unwrap();
+    drop(state);
+
+    let mem = WebMemState::new(data_dir.clone(), memory_dir.display().to_string()).unwrap();
+    assert!(mem.session_groups.is_empty(), "teams read as empty");
+    let kinds: Vec<&str> = mem.diagnostics.iter().map(|d| d.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["session_groups", "mem_settings", "temporary_maintenance"]
+    );
+    for diagnostic in &mem.diagnostics {
+        assert!(diagnostic
+            .file
+            .starts_with(memory_dir.display().to_string().as_str()));
+        let backup = diagnostic
+            .backup_path
+            .as_ref()
+            .expect("a corrupt file is moved aside, not deleted");
+        let bytes = std::fs::read(backup).unwrap();
+        let original = match diagnostic.kind.as_str() {
+            "session_groups" => &b"{ not json"[..],
+            _ => &b"{ nope"[..],
+        };
+        assert_eq!(
+            bytes, original,
+            "the backup is the damaged file, byte for byte"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(
+                std::fs::metadata(backup).unwrap().permissions().mode() & 0o400 != 0,
+                "the backup is readable by its owner"
+            );
+        }
+    }
+    // The originals are gone from their names: a later save starts clean.
+    assert!(!session_groups_path(&memory_dir).exists());
+    assert!(!web_mem_settings_path(&memory_dir).exists());
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// An unreadable file (mode 000) is set aside like a corrupt one and the
+/// backup is made readable, so the user can restore from it by hand.
+#[test]
+fn unreadable_mem_file_is_set_aside_with_a_readable_backup() {
+    let (state, data_dir, memory_dir) = rescue_space("unreadable");
+    let path = session_groups_path(&memory_dir);
+    std::fs::write(
+        &path,
+        b"[{\"id\":\"g\",\"name\":\"T\",\"version\":2,\"members\":[]}]",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    drop(state);
+    let mem = WebMemState::new(data_dir.clone(), memory_dir.display().to_string()).unwrap();
+    assert_eq!(mem.diagnostics.len(), 1);
+    assert_eq!(mem.diagnostics[0].kind, "session_groups");
+    assert_eq!(
+        mem.diagnostics[0].message,
+        "session_group_store_read_failed"
+    );
+    let backup = mem.diagnostics[0].backup_path.as_ref().unwrap();
+    assert_eq!(
+        std::fs::read(backup).unwrap(),
+        b"[{\"id\":\"g\",\"name\":\"T\",\"version\":2,\"members\":[]}]"
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// Every start, clean or not, reports what it set aside through `hello`:
+/// `mem_status` is `degraded` with the list, `ok` with none. The list is
+/// the one the start collected (kept for the process), not re-derived.
+#[test]
+fn hello_reports_mem_status_and_the_diagnostics_of_the_start() {
+    let (state, data_dir, memory_dir) = rescue_space("hello");
+    std::fs::write(session_groups_path(&memory_dir), b"{ not json").unwrap();
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    let snapshot = snapshot_for(&state, 0);
+    assert_eq!(snapshot.server.mem_status, "degraded");
+    assert_eq!(snapshot.server.mem_diagnostic.len(), 1);
+    assert_eq!(snapshot.server.mem_diagnostic[0].kind, "session_groups");
+    assert_eq!(
+        snapshot.server.mem_diagnostic[0].message,
+        "session_group_store_parse_failed"
+    );
+    assert!(snapshot.server.mem_diagnostic[0].backup_path.is_some());
+
+    let (clean_state, clean_dir, clean_memory) = rescue_space("hello_clean");
+    set_test_mem(
+        &clean_state,
+        clean_dir.clone(),
+        &clean_memory.display().to_string(),
+    );
+    let clean = snapshot_for(&clean_state, 0);
+    assert_eq!(clean.server.mem_status, "ok");
+    assert!(clean.server.mem_diagnostic.is_empty());
+    let _ = std::fs::remove_dir_all(data_dir);
+    let _ = std::fs::remove_dir_all(clean_dir);
+}
+
+/// A member whose team is gone from the store (the teams file was set
+/// aside) is restored as an independent Agent: it is listed, it can work,
+/// and it belongs to no team. Nothing is discarded.
+#[test]
+fn members_of_a_team_lost_with_the_teams_file_come_back_as_independent_agents() {
+    let (state, data_dir, memory_dir) = rescue_space("orphan");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let Some(WireEvent::SessionGroupCreated {
+        group_id,
+        admin_session_id,
+        ..
+    }) = handle_command_with_id(
+        &state,
+        0,
+        Some(&unique_web_id("orphan_team_create")),
+        ClientCommand::SessionGroupCreate {
+            name: "Studio".to_string(),
+            members: SessionGroupCreateMembers {
+                worker: 1,
+                ..Default::default()
+            },
+            roles: None,
+            prompts: None,
+            workspace_dir: None,
+        },
+    )
+    .unwrap()
+    else {
+        panic!("session_group_created");
+    };
+    let before = current_mem_state(&state).unwrap();
+    let members: Vec<String> = before
+        .session_groups
+        .iter()
+        .find(|group| group.id == group_id)
+        .unwrap()
+        .members
+        .iter()
+        .map(|member| member.session_id.clone())
+        .collect();
+    assert_eq!(members.len(), 2, "admin and worker");
+    assert!(members.contains(&admin_session_id));
+    drop(state);
+    // Damage the teams file and start again.
+    std::fs::write(session_groups_path(&memory_dir), b"{ not json").unwrap();
+    let state = rescue_space("orphan").0;
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let restored = restore_stored_sessions(&state).unwrap();
+    assert_eq!(restored, 2, "every member comes back");
+    let sessions = state.sessions.lock().unwrap();
+    for session_id in &members {
+        let session = sessions.get(session_id).expect("the member is restored");
+        assert_eq!(session.group_id, None, "it belongs to no team now");
+        assert!(session.input_blocked_reason.is_none(), "it can work");
+    }
+    drop(sessions);
+    let snapshot = snapshot_for(&state, 0);
+    assert_eq!(snapshot.server.mem_status, "degraded");
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// `mem_reset` needs the workspace's own name: a wrong confirmation moves
+/// nothing. The right one moves the whole directory aside under
+/// `<name>.reset-backup-<ts>` (every file kept), continues in a fresh
+/// directory at the same path with a starter Agent, and the new `hello` is
+/// clean. Live work needs `stop_running`, like a switch.
+#[test]
+fn mem_reset_moves_the_workspace_aside_and_continues_fresh() {
+    let (state, data_dir, memory_dir) = rescue_space("reset");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let first = create_session(
+        &state,
+        Some("Before reset".to_string()),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    std::fs::write(session_groups_path(&memory_dir), b"{ not json").unwrap();
+    // Re-read so the start sees the damage (a running Host would have it from its own start).
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    assert_eq!(snapshot_for(&state, 0).server.mem_status, "degraded");
+
+    let wrong = handle_command(
+        &state,
+        0,
+        ClientCommand::MemReset {
+            confirm: "not-the-name".to_string(),
+            stop_running: true,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(wrong, "mem_reset_confirm_mismatch");
+    assert!(
+        backups_named(&data_dir, "space.reset-backup-").is_empty(),
+        "a refused reset moves nothing"
+    );
+
+    assert!(
+        handle_command(
+            &state,
+            0,
+            ClientCommand::MemReset {
+                confirm: "space".to_string(),
+                stop_running: true
+            },
+        )
+        .unwrap()
+        .is_none(),
+        "the reset broadcasts its fresh hello itself"
+    );
+    let snapshot = snapshot_for(&state, 0);
+    let backups = backups_named(&data_dir, "space.reset-backup-");
+    assert_eq!(backups.len(), 1);
+    let backup = &backups[0];
+    assert!(
+        backup.join("sessions").is_dir(),
+        "the Agents are kept in the backup"
+    );
+    assert!(
+        backup.join("sessions").join(&first).is_dir(),
+        "the pre-reset Agent is kept"
+    );
+    // The start had already set the damaged file aside; the reset keeps that copy too.
+    let quarantined = backups_named(backup, "session_groups.json.corrupt-backup-");
+    assert_eq!(quarantined.len(), 1, "the reset keeps the set-aside copy");
+    assert_eq!(
+        std::fs::read(&quarantined[0]).unwrap(),
+        b"{ not json",
+        "the damaged file is kept as it was"
+    );
+    assert_eq!(
+        snapshot.server.mem_status, "ok",
+        "the fresh directory is clean"
+    );
+    assert!(snapshot.server.mem_diagnostic.is_empty());
+    assert_eq!(
+        snapshot.server.mem.memory_dir,
+        absolute_path(&memory_dir).display().to_string(),
+        "the workspace continues at the same path"
+    );
+    assert!(
+        !state.sessions.lock().unwrap().contains_key(&first),
+        "old Agents are not in the new workspace"
+    );
+    assert!(
+        !state.sessions.lock().unwrap().is_empty(),
+        "a starter Agent exists"
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// The switch list names every workspace under the data root, the current
+/// one first, each with a read-only verdict: healthy, or the first file
+/// that would not parse. Listing never writes.
+#[test]
+fn mem_spaces_list_names_each_workspace_with_a_health_verdict() {
+    let (state, data_dir, memory_dir) = rescue_space("spaces");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    let damaged = data_dir.join("damaged");
+    std::fs::create_dir_all(&damaged).unwrap();
+    std::fs::write(session_groups_path(&damaged), b"{ nope").unwrap();
+    std::fs::write(web_mem_settings_path(&damaged), b"{}").unwrap();
+    let plain = data_dir.join("not-a-workspace");
+    std::fs::create_dir_all(&plain).unwrap();
+
+    let Some(WireEvent::MemSpacesListed { spaces }) =
+        handle_command(&state, 0, ClientCommand::MemSpacesList).unwrap()
+    else {
+        panic!("mem_spaces_listed");
+    };
+    let names: Vec<&str> = spaces.iter().map(|space| space.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["space", "damaged"],
+        "the current one first; a directory with no MEM files is not offered"
+    );
+    assert!(spaces[0].current && spaces[0].healthy && spaces[0].reason.is_none());
+    assert!(!spaces[1].current && !spaces[1].healthy);
+    assert_eq!(
+        spaces[1].reason.as_deref(),
+        Some("session_group_store_parse_failed")
+    );
+    assert!(spaces[1]
+        .path
+        .starts_with(data_dir.display().to_string().as_str()));
+    assert!(
+        std::fs::read(session_groups_path(&damaged)).unwrap() == b"{ nope",
+        "listing repairs nothing"
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// The confirmation is compared exactly, like the Web UI: a padded variant
+/// of the right name is refused and moves nothing (fail closed on both sides).
+#[test]
+fn mem_reset_refuses_a_padded_confirmation_and_moves_nothing() {
+    let (state, data_dir, memory_dir) = rescue_space("padded");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let _ = create_session(&state, Some("Kept".to_string()), None, BTreeMap::new()).unwrap();
+    for padded in [" space", "space ", " space ", "Space", ""] {
+        let refused = handle_command(
+            &state,
+            0,
+            ClientCommand::MemReset {
+                confirm: padded.to_string(),
+                stop_running: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(refused, "mem_reset_confirm_mismatch", "confirm {padded:?}");
+    }
+    assert!(backups_named(&data_dir, "space.reset-backup-").is_empty());
+    assert!(
+        memory_dir.join("sessions").is_dir(),
+        "the workspace stays where it is"
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// A quarantined `session.json` is reported as `session_record` on the file
+/// that was moved, and a repaired index as `session_index` on the index; the
+/// Web names the kind in product terms, so the two must not be confused.
+#[test]
+fn session_record_damage_is_reported_with_its_own_kind_and_file() {
+    let (state, data_dir, memory_dir) = rescue_space("record_kind");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let kept = create_session(&state, Some("Kept".to_string()), None, BTreeMap::new()).unwrap();
+    let damaged =
+        create_session(&state, Some("Damaged".to_string()), None, BTreeMap::new()).unwrap();
+    drop(state);
+    std::fs::write(
+        memory_dir
+            .join("sessions")
+            .join(&damaged)
+            .join("session.json"),
+        b"{ broken",
+    )
+    .unwrap();
+    let mem = WebMemState::new(data_dir.clone(), memory_dir.display().to_string()).unwrap();
+    let records: Vec<&MemDiagnostic> = mem
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.kind == "session_record")
+        .collect();
+    assert_eq!(records.len(), 1, "{:?}", mem.diagnostics);
+    assert_eq!(
+        records[0].file,
+        memory_dir
+            .join("sessions")
+            .join(&damaged)
+            .join("session.json")
+            .display()
+            .to_string(),
+        "the file is the record that was moved"
+    );
+    assert!(records[0]
+        .backup_path
+        .as_deref()
+        .is_some_and(|path| path.contains("session.json.session-metadata-corrupt-backup-")));
+    assert!(
+        !mem.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "session_index"),
+        "no index repair happened, so no index entry"
+    );
+    assert!(
+        memory_dir
+            .join("sessions")
+            .join(&kept)
+            .join("session.json")
+            .is_file(),
+        "the healthy record is untouched"
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// A damaged `next_turn_intents.json` (the message queue) is set aside and
+/// reported like every other quarantined file: `kind: message_queue`, the
+/// backup path, and the start is `degraded` so the Web shows it.
+#[test]
+fn message_queue_damage_is_reported_and_the_start_is_degraded() {
+    let (state, data_dir, memory_dir) = rescue_space("queue");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let session =
+        create_session(&state, Some("Queued".to_string()), None, BTreeMap::new()).unwrap();
+    drop(state);
+    std::fs::write(
+        memory_dir
+            .join("sessions")
+            .join(&session)
+            .join("next_turn_intents.json"),
+        b"{ nope",
+    )
+    .unwrap();
+    let state = rescue_space("queue").0;
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    restore_stored_sessions(&state).unwrap();
+    let mem = current_mem_state(&state).unwrap();
+    let queue: Vec<&MemDiagnostic> = mem
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.kind == "message_queue")
+        .collect();
+    assert_eq!(queue.len(), 1, "{:?}", mem.diagnostics);
+    let backup = queue[0]
+        .backup_path
+        .as_deref()
+        .expect("the backup is named");
+    assert_eq!(
+        std::fs::read(backup).unwrap(),
+        b"{ nope",
+        "the damaged queue is kept as it was"
+    );
+    // The restored Agent writes a fresh, empty queue in place of the damaged one.
+    let fresh: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            memory_dir
+                .join("sessions")
+                .join(&session)
+                .join("next_turn_intents.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fresh["items"].as_array().map(Vec::len),
+        Some(0),
+        "the fresh queue is empty"
+    );
+    let snapshot = snapshot_for(&state, 0);
+    assert_eq!(snapshot.server.mem_status, "degraded");
+    assert!(snapshot
+        .server
+        .mem_diagnostic
+        .iter()
+        .any(|d| d.kind == "message_queue"));
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// With a direct `--space` directory the switchable set is that directory's
+/// siblings: an unhealthy sibling is listed with its reason, a nested
+/// directory inside the workspace is not offered, and reset backups are not
+/// workspaces.
+#[test]
+fn mem_spaces_list_for_a_direct_directory_offers_its_siblings_only() {
+    let (state, data_dir, _memory_dir) = rescue_space("direct");
+    let root = data_dir
+        .parent()
+        .unwrap()
+        .join(unique_web_id("timem_rescue_direct_root"));
+    let workspace = root.join("space");
+    std::fs::create_dir_all(workspace.join("sessions")).unwrap();
+    std::fs::write(workspace.join("mem_settings.json"), b"{}").unwrap();
+    set_test_mem(&state, root.clone(), &workspace.display().to_string());
+    let sibling = root.join("sibling");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(sibling.join("session_groups.json"), b"{ nope").unwrap();
+    std::fs::write(sibling.join("mem_settings.json"), b"{}").unwrap();
+    let nested = workspace.join("nested");
+    std::fs::create_dir_all(nested.join("sessions")).unwrap();
+    std::fs::create_dir_all(root.join("space.reset-backup-1")).unwrap();
+
+    let Some(WireEvent::MemSpacesListed { spaces }) =
+        handle_command(&state, 0, ClientCommand::MemSpacesList).unwrap()
+    else {
+        panic!("mem_spaces_listed");
+    };
+    let names: Vec<&str> = spaces.iter().map(|space| space.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["space", "sibling"],
+        "siblings only; no nested, no reset backup"
+    );
+    assert!(spaces[0].current && spaces[0].healthy);
+    assert!(!spaces[1].current && !spaces[1].healthy);
+    assert_eq!(
+        spaces[1].reason.as_deref(),
+        Some("session_group_store_parse_failed")
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A model request that ignores the cancel signal entirely, like a transport
+/// stuck before any timeout: the worker thread never finishes on its own.
+struct StuckTransportModel {
+    entered: Arc<AtomicUsize>,
+    release: Arc<AtomicBool>,
+}
+
+impl ModelClient for StuckTransportModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _prompt: &str,
+        _audit_file: &Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        // Long enough to outlive the test's bound; released by the test at teardown.
+        let started = Instant::now();
+        while !self.release.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err("stuck_transport_released".to_string())
+    }
+}
+
+fn set_mem_reset_shutdown_bound(millis: u64) {
+    crate::server::MEM_RESET_SHUTDOWN_BOUND_OVERRIDE_MS.store(millis, Ordering::SeqCst);
+}
+
+/// A reset whose writers do not stop in time is refused: the directory is
+/// not moved, no backup exists, admission reopens (a later command is
+/// accepted), and the Host keeps serving the same workspace.
+#[test]
+fn mem_reset_refused_when_a_writer_does_not_stop_keeps_the_workspace_and_admission() {
+    let mut state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("mem_reset_stuck"));
+    std::fs::create_dir_all(&root).unwrap();
+    let data_dir = root.join("data");
+    let space = data_dir.join("space");
+    let mut template = (*state.template).clone();
+    template.current_dir = root.clone();
+    template.workspace_dirs = vec![root.clone()];
+    template.data_dir = data_dir.clone();
+    template.initial_space = space.display().to_string();
+    state.template = Arc::new(template);
+    set_test_mem(&state, data_dir.clone(), &space.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicBool::new(false));
+    let session_id = register_mem_switch_worker_with_model(&state, &root, || StuckTransportModel {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    submit_turn(&state, &session_id, "stuck".to_string()).unwrap();
+    let started = Instant::now();
+    while entered.load(Ordering::SeqCst) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(15));
+        thread::sleep(Duration::from_millis(5));
+    }
+    let before = directory_fingerprint(&space);
+    set_mem_reset_shutdown_bound(300);
+    let refused = reset_mem_space(&state, TEST_PORT, "space", true).unwrap_err();
+    set_mem_reset_shutdown_bound(0);
+    release.store(true, Ordering::SeqCst);
+    assert!(
+        refused.starts_with("mem_reset_worker_shutdown_failed"),
+        "{refused}"
+    );
+    assert!(refused.contains("timeout"), "{refused}");
+    assert_eq!(
+        directory_fingerprint(&space),
+        before,
+        "the workspace is byte-for-byte unchanged"
+    );
+    assert!(
+        backups_named(&data_dir, "space.reset-backup-").is_empty(),
+        "no backup: nothing moved"
+    );
+    assert_eq!(current_mem_state(&state).unwrap().layout.space_dir(), space);
+    assert!(
+        !state.mem_switch_in_progress.load(Ordering::SeqCst),
+        "admission reopens after the refusal"
+    );
+    // The old workspace is still served: a plain command is admitted and answered.
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("after-refused-reset"),
+        ClientCommand::ChatSearch {
+            query: "anything".to_string(),
+            session_id: Some(session_id.clone()),
+            limit: Some(5),
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Every file name and byte under `dir`, so "unchanged" is a fact, not a
+/// feeling. Excludes the lease file, which a live Host rewrites.
+fn directory_fingerprint(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current).unwrap().flatten() {
+            let path = entry.path();
+            let name = path.strip_prefix(dir).unwrap().display().to_string();
+            if path.is_dir() {
+                stack.push(path);
+            } else if name != "web_instance.json" {
+                out.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// Every file of `before` is still present byte for byte in `dir`; the
+/// reset may add its own bookkeeping (the maintenance checkpoint written
+/// into the OLD directory before the rename) but must not lose or change
+/// any old file.
+fn assert_old_files_intact(dir: &Path, before: &BTreeMap<String, Vec<u8>>, what: &str) {
+    let after = directory_fingerprint(dir);
+    for (name, bytes) in before {
+        assert_eq!(
+            after.get(name),
+            Some(bytes),
+            "{what}: old file {name} is missing or changed"
+        );
+    }
+}
+
+/// A busy workspace reset: the old work is interrupted and written into the
+/// OLD directory, which is then renamed to a backup; the fresh directory
+/// and its hello carry no old Agent, queue or history; the backup has them.
+#[test]
+fn mem_reset_with_running_work_keeps_the_old_state_in_the_backup_only() {
+    let mut state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("mem_reset_busy"));
+    std::fs::create_dir_all(&root).unwrap();
+    let data_dir = root.join("data");
+    let space = data_dir.join("space");
+    let mut template = (*state.template).clone();
+    template.current_dir = root.clone();
+    template.workspace_dirs = vec![root.clone()];
+    template.data_dir = data_dir.clone();
+    template.initial_space = space.display().to_string();
+    state.template = Arc::new(template);
+    set_test_mem(&state, data_dir.clone(), &space.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let session_id = register_cancellable_mem_switch_worker(&state, Arc::clone(&entered), &root);
+    submit_turn(&state, &session_id, "keep running".to_string()).unwrap();
+    let started = Instant::now();
+    while entered.load(Ordering::SeqCst) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(15));
+        thread::sleep(Duration::from_millis(5));
+    }
+    // A queued task in the old workspace must travel with it, not into the new one.
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("queued-before-reset"),
+        ClientCommand::TurnSubmit {
+            session_id: session_id.clone(),
+            text: "must stay with the old workspace".to_string(),
+            attachment_ids: None,
+            input_kind: None,
+            source_turn_id: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        reset_mem_space(&state, TEST_PORT, "space", false).unwrap_err(),
+        "mem_switch_active_sessions_confirmation_required"
+    );
+    let snapshot = reset_mem_space(&state, TEST_PORT, "space", true).unwrap();
+    assert_eq!(snapshot.server.mem_status, "ok");
+    let backups = backups_named(&data_dir, "space.reset-backup-");
+    assert_eq!(backups.len(), 1);
+    let backup = &backups[0];
+    // The first and user-visible invariant: nothing of the old workspace
+    // (Agent, queue, history) is in the new directory. With the old
+    // sequence (rename first, then stop and interrupt) the interrupted
+    // history and the Agent record were written through the old path into
+    // the new directory, and the old Agent came back as if it were new.
+    assert!(
+        !space.join("sessions").join(&session_id).exists(),
+        "no old Agent directory in the new workspace"
+    );
+    // The old Agent, its interrupted turn, its queued task and its history live in the backup.
+    let stored = SessionStore::new(backup)
+        .load_session(&session_id)
+        .unwrap()
+        .expect("the old Agent is in the backup");
+    assert_eq!(stored.state, StoredSessionState::Interrupted);
+    let backup_history = std::fs::read(
+        backup
+            .join("sessions")
+            .join(&session_id)
+            .join("raw_chat_history.jsonl"),
+    )
+    .unwrap();
+    let backup_text = String::from_utf8_lossy(&backup_history);
+    assert!(
+        backup_text.contains("keep running"),
+        "the old turn's input is in the backup history"
+    );
+    assert!(
+        backup_text.contains("must stay with the old workspace"),
+        "the queued task is in the backup history"
+    );
+    assert!(
+        backup
+            .join("sessions")
+            .join(&session_id)
+            .join("next_turn_intents.json")
+            .exists(),
+        "the old queue file is in the backup"
+    );
+    // The fresh directory knows nothing of the old Agent.
+    let fresh_store = SessionStore::new(&space);
+    let fresh_ids: Vec<String> = fresh_store
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.session_id)
+        .collect();
+    assert!(
+        !fresh_ids.contains(&session_id),
+        "fresh Agents: {fresh_ids:?}"
+    );
+    let fresh_text = directory_fingerprint(&space);
+    assert!(
+        !fresh_text.values().any(|bytes| {
+            let text = String::from_utf8_lossy(bytes);
+            text.contains("keep running") || text.contains("must stay with the old workspace")
+        }),
+        "no old history text in the new workspace"
+    );
+    assert!(
+        snapshot.sessions.iter().all(|s| s.session_id != session_id),
+        "the fresh hello lists no old Agent"
+    );
+    assert!(
+        state
+            .manager
+            .lock()
+            .unwrap()
+            .statuses()
+            .iter()
+            .all(|status| status.identity.session_id != session_id),
+        "every old writer is gone; only the fresh workspace's workers remain"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The hello projects the exact confirmation name the reset compares, so
+/// the Interface shows it verbatim. A legal directory name that an Interface
+/// would cut apart on its own (`qa\workspace`) is projected whole, and the
+/// switch list carries the same text per workspace.
+#[test]
+fn hello_projects_the_exact_reset_confirmation_name() {
+    let (state, data_dir, _memory_dir) = rescue_space("confirm_name");
+    let root = data_dir
+        .parent()
+        .unwrap()
+        .join(unique_web_id("timem_rescue_confirm_root"));
+    let odd = root.join("qa\\workspace");
+    std::fs::create_dir_all(odd.join("sessions")).unwrap();
+    std::fs::write(odd.join("mem_settings.json"), b"{}").unwrap();
+    set_test_mem(&state, root.clone(), &odd.display().to_string());
+    let snapshot = snapshot_for(&state, 0);
+    assert_eq!(snapshot.server.mem_reset_confirm_name, "qa\\workspace");
+    // The same text is what the reset accepts, and nothing else.
+    assert_eq!(
+        reset_mem_space(&state, TEST_PORT, "workspace", true).unwrap_err(),
+        "mem_reset_confirm_mismatch"
+    );
+    let Some(WireEvent::MemSpacesListed { spaces }) =
+        handle_command(&state, 0, ClientCommand::MemSpacesList).unwrap()
+    else {
+        panic!("mem_spaces_listed");
+    };
+    assert!(spaces
+        .iter()
+        .any(|space| space.name == "qa\\workspace"
+            && space.mem_reset_confirm_name == "qa\\workspace"));
+    let _ = std::fs::remove_dir_all(data_dir);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn set_mem_switch_failpoint(step: u8) {
+    crate::server::MEM_SWITCH_FAILPOINT.store(step, Ordering::SeqCst);
+}
+
+fn reset_refusal_with_failpoint(
+    tag: &str,
+    failpoint: u8,
+) -> (String, BTreeMap<String, Vec<u8>>, PathBuf, AppState) {
+    let (state, data_dir, memory_dir) = rescue_space(tag);
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let _ = create_session(&state, Some("Kept".to_string()), None, BTreeMap::new()).unwrap();
+    drop(state);
+    // A fresh Host on the same directory, as after a restart; the lease file
+    // it rewrites is excluded from the fingerprint.
+    let state = rescue_space_at(&data_dir).0;
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    restore_stored_sessions(&state).unwrap();
+    let before = directory_fingerprint(&memory_dir);
+    set_mem_switch_failpoint(failpoint);
+    let refused = reset_mem_space(&state, TEST_PORT, "space", true).unwrap_err();
+    set_mem_switch_failpoint(0);
+    (refused, before, memory_dir, state)
+}
+
+/// The Host lost its lease on `memory_dir`: every MEM writer is refused with
+/// `code` and a later browser write command cannot reach the directory at
+/// all (the peer's bytes stay exactly as they were).
+fn assert_mem_writes_closed(state: &AppState, memory_dir: &Path, code: &str) {
+    assert!(
+        !state.web_instance.lock().unwrap().lock_held(),
+        "the old lease was released: the Host no longer owns the path"
+    );
+    assert_eq!(
+        crate::server::mem_admission_refusal(state).unwrap_err(),
+        code,
+        "every MEM writer is refused with the recorded reason"
+    );
+    let peer_before = directory_fingerprint(memory_dir);
+    let completion = execute_browser_command(
+        state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: Some("after-lease-lost".to_string()),
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: ClientCommand::SessionCreate {
+                model_endpoint_id: None,
+                display_name: Some("Must not be written".to_string()),
+                workspace_dir: None,
+                group_id: None,
+                env: BTreeMap::new(),
+            },
+        },
+    );
+    assert!(
+        matches!(
+            completion.ack,
+            Some(WireEvent::CommandAck {
+                status: CommandAckStatus::Rejected,
+                ..
+            })
+        ),
+        "a browser write command is refused: {:?}",
+        completion.ack
+    );
+    assert_eq!(
+        directory_fingerprint(memory_dir),
+        peer_before,
+        "the directory the Host no longer owns is byte for byte untouched"
+    );
+}
+
+/// Building the fresh workspace is a step taken under the fresh lease, so a
+/// failure there leaves the lease taken: the backup stays where the rename
+/// put it, the fresh directory stays beside it (no lease ever points at a
+/// renamed path), the old data is byte for byte intact in the backup, and
+/// the refusal says the lease was taken and names the failing step.
+#[test]
+fn mem_reset_construction_failure_after_the_fresh_lease_keeps_the_backup_and_the_fresh_directory() {
+    let (refused, before, memory_dir, state) =
+        reset_refusal_with_failpoint("construct_after_lease", 1);
+    assert!(
+        refused.contains("mem_reset_rollback_refused_lease_taken"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("mem_switch_test_failpoint_1"),
+        "names the failing step: {refused}"
+    );
+    assert!(
+        !refused.contains("lease_race") && !refused.contains("unproven"),
+        "a lease was taken; this is neither a lost race nor an unproven path: {refused}"
+    );
+    let data_dir = memory_dir.parent().unwrap().to_path_buf();
+    let backups = backups_named(&data_dir, "space.reset-backup-");
+    assert_eq!(backups.len(), 1, "the backup stays where the rename put it");
+    assert_old_files_intact(&backups[0], &before, "the old data is intact in the backup");
+    assert!(memory_dir.is_dir(), "the fresh directory stays too");
+    assert!(
+        !memory_dir.join("sessions").exists(),
+        "the workspace was not built with the lease that failed"
+    );
+    assert_mem_writes_closed(
+        &state,
+        &memory_dir,
+        "mem_reset_rollback_refused_lease_taken",
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// Failure after the fresh lease was acquired: nothing moves back (a lease
+/// must never point at a renamed directory), both directories exist, and
+/// the refusal says so.
+#[test]
+fn mem_reset_failure_after_the_lease_keeps_both_directories() {
+    let (refused, before, memory_dir, state) =
+        reset_refusal_with_failpoint("rollback_after_lease", 2);
+    assert!(
+        refused.contains("mem_reset_rollback_refused_lease_taken"),
+        "{refused}"
+    );
+    assert!(refused.contains("mem_switch_test_failpoint_2"), "{refused}");
+    let data_dir = memory_dir.parent().unwrap().to_path_buf();
+    let backups = backups_named(&data_dir, "space.reset-backup-");
+    assert_eq!(backups.len(), 1, "the backup stays");
+    assert_old_files_intact(&backups[0], &before, "the old data is intact in the backup");
+    assert!(memory_dir.is_dir(), "the fresh directory stays too");
+    // The fresh lease was dropped with the failed switch: this Host holds no
+    // lease on the path it serves, so it must not write there either.
+    assert_mem_writes_closed(
+        &state,
+        &memory_dir,
+        "mem_reset_rollback_refused_lease_taken",
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// Another process takes the fresh path's lease before this reset can: the
+/// fresh directory is not ours to move, the old backup stays beside it, and
+/// the refusal names the race.
+#[test]
+fn mem_reset_losing_the_fresh_lease_race_moves_nothing() {
+    let (refused, before, memory_dir, state) =
+        reset_refusal_with_failpoint("rollback_lease_race", 3);
+    *crate::server::MEM_SWITCH_RACE_LEASE.lock().unwrap() = None;
+    assert!(
+        refused.contains("mem_reset_rollback_refused_lease_race"),
+        "{refused}"
+    );
+    assert!(!refused.contains("lease_taken"), "{refused}");
+    let data_dir = memory_dir.parent().unwrap().to_path_buf();
+    let backups = backups_named(&data_dir, "space.reset-backup-");
+    assert_eq!(backups.len(), 1, "the backup stays where the rename put it");
+    assert_old_files_intact(&backups[0], &before, "the old data is intact in the backup");
+    assert!(
+        memory_dir.is_dir(),
+        "the fresh directory (now leased by another) is untouched"
+    );
+    // Ownership fail-closed: the peer owns this path now, so this Host let
+    // go of its old lease, refuses every MEM writer and cannot write into
+    // the peer's directory with a later browser command.
+    assert_mem_writes_closed(&state, &memory_dir, "mem_reset_lease_lost_to_peer");
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// A publish failure after the OS lock was taken is "lease acquired" for
+/// the rollback decision (the lock was held, the file exists on the fresh
+/// path): nothing moves back, both directories stay, the refusal names the
+/// write failure, and the lock is released with the failed lease. The Host
+/// then holds no lease on its path at all, so it stops writing MEM.
+#[test]
+fn mem_reset_publish_failure_after_the_lock_does_not_roll_back_and_releases_the_lock() {
+    let (state, data_dir, memory_dir) = rescue_space("rollback_publish");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let _ = create_session(&state, Some("Kept".to_string()), None, BTreeMap::new()).unwrap();
+    drop(state);
+    let state = rescue_space_at(&data_dir).0;
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    restore_stored_sessions(&state).unwrap();
+    let before = directory_fingerprint(&memory_dir);
+    crate::web_instance::FAIL_NEXT_PUBLISH.store(true, Ordering::SeqCst);
+    let refused = reset_mem_space(&state, TEST_PORT, "space", true).unwrap_err();
+    assert!(
+        refused.contains("web_instance_write_failed"),
+        "names the write failure: {refused}"
+    );
+    assert!(
+        refused.contains("mem_reset_rollback_refused_lease_taken"),
+        "the lock was held: {refused}"
+    );
+    let backups = backups_named(&data_dir, "space.reset-backup-");
+    assert_eq!(backups.len(), 1, "the backup stays");
+    assert_old_files_intact(&backups[0], &before, "the old data is intact in the backup");
+    assert!(memory_dir.is_dir(), "the fresh directory stays too");
+    // The lock was released with the failed lease, and the Host stopped
+    // writing MEM: a second reset is refused by the closed gate (not as
+    // `in_use` by this process's own leftover lock, and it moves nothing).
+    assert_mem_writes_closed(
+        &state,
+        &memory_dir,
+        "mem_reset_rollback_refused_lease_taken",
+    );
+    let second = reset_mem_space(&state, TEST_PORT, "space", true);
+    assert_eq!(
+        second.unwrap_err(),
+        "mem_reset_rollback_refused_lease_taken",
+        "writes stay closed until restart"
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// b9 复现（v1.1 拒签的 PUT 阻断）：在真实租约下旧 Host 输掉 fresh 路径的
+/// 租约竞争，胜方的目录归别人所有。设置 PUT 不走浏览器命令入口，过去只比
+/// 对 mem_epoch（失败的 reset 不推进它），于是仍写进胜方目录；现在它必须在
+/// 持有命令屏障之后、写入之前验证所有权：返回错误状态，胜方目录逐字节不变。
+#[tokio::test]
+async fn external_access_settings_put_is_refused_after_the_peer_won_the_mem_lease() {
+    let (state, data_dir, memory_dir) = rescue_space("qa_owner_http_put");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    let old_lease_path = memory_dir.join("web_instance.json");
+    *state.web_instance.lock().unwrap() = WebInstanceLease::acquire(&old_lease_path).unwrap();
+    state.sessions.lock().unwrap().clear();
+    let id = create_session(
+        &state,
+        Some("Owner test Agent".into()),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    set_mem_switch_failpoint(3);
+    let error = reset_mem_space(&state, TEST_PORT, "space", true).unwrap_err();
+    set_mem_switch_failpoint(0);
+    let winner = crate::server::MEM_SWITCH_RACE_LEASE
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap();
+    assert!(
+        error.contains("mem_reset_rollback_refused_lease_race"),
+        "{error}"
+    );
+    assert!(winner.lock_held(), "the peer holds the winning OS lease");
+    assert_eq!(
+        crate::server::mem_admission_refusal(&state).unwrap_err(),
+        "mem_reset_lease_lost_to_peer"
+    );
+    let peer_before = directory_fingerprint(&memory_dir);
+    let payload: external_access::Update = serde_json::from_value(json!({
+        "mem_epoch": *state.mem_epoch.read().unwrap(),
+        "general_enabled": true,
+        "previous": {}
+    }))
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+    let response = external_access::put(
+        State((state.clone(), TEST_PORT)),
+        loopback_client(),
+        axum::extract::Path(id),
+        Query(AuthQuery { token: None }),
+        headers,
+        Json(payload),
+    )
+    .await;
+    assert!(
+        response.status().is_client_error() || response.status().is_server_error(),
+        "closed workspace must reject an authenticated settings mutation: {}",
+        response.status()
+    );
+    assert_eq!(
+        directory_fingerprint(&memory_dir),
+        peer_before,
+        "the winning workspace is byte for byte untouched"
+    );
+    drop(winner);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// b9 复现（v1.1 拒签的在途阻断）：维护已经过了入口检查，正等命令屏障；reset
+/// 在屏障被占住时输掉租约竞争，胜方目录随后归另一个 Host 所有。屏障释放后，
+/// 维护必须先验证所有权、再碰工作区：不扫描也不改写胜方历史，并返回失去租约
+/// 的原因。持屏障后、首次工作区 I/O 前的检查是同一个所有权检查。
+#[test]
+fn maintenance_waiting_at_the_barrier_does_not_touch_the_peer_after_the_lease_is_lost() {
+    let (state, data_dir, memory_dir) = rescue_space("qa_inflight_v12");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let barrier = state.command_global_barrier.write().unwrap();
+    let mut work = Box::pin(mem_maintenance::run_idle_temporary_maintenance(
+        state.clone(),
+    ));
+    let waker = futures_util::task::noop_waker();
+    let mut context = std::task::Context::from_waker(&waker);
+    assert!(
+        work.as_mut().poll(&mut context).is_pending(),
+        "maintenance waits at the barrier while reset runs"
+    );
+    set_mem_switch_failpoint(3);
+    let error = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::MemReset {
+            confirm: "space".into(),
+            stop_running: true,
+        },
+    )
+    .unwrap_err();
+    set_mem_switch_failpoint(0);
+    let winner = crate::server::MEM_SWITCH_RACE_LEASE
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap();
+    assert!(
+        error.contains("mem_reset_rollback_refused_lease_race"),
+        "{error}"
+    );
+    // The winning directory: another Host's Agent with history old enough that
+    // a maintenance pass would delete it if it scanned.
+    let store = SessionStore::new(&memory_dir);
+    let peer_agent = test_web_session("winner-session", 0, "Winner Agent".into());
+    store
+        .upsert_session(&stored_session_from_web_session_with_store(
+            &store,
+            &peer_agent,
+        ))
+        .unwrap();
+    store
+        .append_history_record(
+            "winner-session",
+            &ChatHistoryRecord::Event {
+                role: ChatHistoryRole::System,
+                turn_id: "peer-history".into(),
+                created_at_ms: now_ms_i64() - 6 * MILLIS_PER_DAY,
+                kind: ChatHistoryEventKind::Repair,
+                content: "peer-owned record".into(),
+                extra: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let old_history = std::fs::read(store.history_path_for_session("winner-session")).unwrap();
+    let peer_before = directory_fingerprint(&memory_dir);
+    drop(barrier);
+    // The maintenance thread only needs the barrier, which is released now; a
+    // refused pass returns at once, a wedged one trips the deadline.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = loop {
+        match work.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(result) => break result,
+            std::task::Poll::Pending => {
+                assert!(
+                    Instant::now() < deadline,
+                    "maintenance must not wedge after the barrier is released"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    assert_eq!(result.unwrap_err(), "mem_reset_lease_lost_to_peer");
+    let after = std::fs::read(store.history_path_for_session("winner-session"));
+    assert!(
+        after
+            .as_ref()
+            .is_ok_and(|contents| contents == &old_history),
+        "an already-dispatched maintenance pass must not prune the peer's history"
+    );
+    assert_eq!(
+        directory_fingerprint(&memory_dir),
+        peer_before,
+        "no scan or write landed in the directory this Host no longer owns"
+    );
+    drop(winner);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// A pre-lease, non-race I/O failure on the lease fetch leaves the fresh
+/// directory's ownership unproven: the lease file cannot even be opened
+/// (a real OS permission error), so nobody can say whether another process
+/// owns that path. This is not the same as losing a lease race, and not the
+/// same as a rollback that failed after ownership was already given up: here
+/// the reset must keep the old backup beside the fresh directory, move
+/// nothing, close every MEM writer with its own reason and say so once.
+#[cfg(unix)]
+#[test]
+fn mem_reset_unopenable_fresh_lease_leaves_an_unproven_directory_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    let (state, data_dir, memory_dir) = rescue_space("rollback_unproven_lease");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let _ = create_session(&state, Some("Kept".to_string()), None, BTreeMap::new()).unwrap();
+    drop(state);
+    // A fresh Host on the same directory, as after a restart.
+    let state = rescue_space_at(&data_dir).0;
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    restore_stored_sessions(&state).unwrap();
+    let before = directory_fingerprint(&memory_dir);
+    set_mem_switch_failpoint(5);
+    let refused = reset_mem_space(&state, TEST_PORT, "space", true).unwrap_err();
+    set_mem_switch_failpoint(0);
+    // Make the injected file readable again before inspecting the directory.
+    let lease_path = memory_dir.join("web_instance.json");
+    let _ = std::fs::set_permissions(&lease_path, std::fs::Permissions::from_mode(0o600));
+    assert!(
+        refused.contains("mem_reset_rollback_refused_lease_unproven"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("web_instance_lock_open_failed"),
+        "names the real open failure: {refused}"
+    );
+    assert!(
+        !refused.contains("lease_taken") && !refused.contains("lease_race"),
+        "neither a taken lease nor a lost race: {refused}"
+    );
+    let backups = backups_named(&data_dir, "space.reset-backup-");
+    assert_eq!(backups.len(), 1, "the backup stays where the rename put it");
+    assert_old_files_intact(&backups[0], &before, "the old data is intact in the backup");
+    let fresh = directory_fingerprint(&memory_dir);
+    assert!(
+        fresh.is_empty() && lease_path.is_file(),
+        "the workspace was never built: only the unopenable lease file is there: {:?}",
+        fresh.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !memory_dir.join("sessions").exists(),
+        "no session index was touched under a lease this Host could not take"
+    );
+    assert!(
+        backups_named(&data_dir, "space.reset-failed-").is_empty(),
+        "nothing was renamed aside"
+    );
+    // Ownership unproven: the old lease is released, every MEM writer refuses
+    // with the reason, and the Host does not advertise a reset that worked.
+    assert_mem_writes_closed(&state, &memory_dir, "mem_reset_lease_unproven");
+    assert_eq!(
+        state.mem.lock().unwrap().diagnostics.last().unwrap().kind,
+        "mem_reset_lease_unproven"
+    );
+    assert_eq!(
+        snapshot_for(&state, TEST_PORT).server.mem_status,
+        "degraded"
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// A switch to a workspace another process holds the OS lease on must change
+/// nothing there: no chmod of the directory, no resilient loader rewriting a
+/// damaged file, no quarantine copy, no session index repair. The refusal is
+/// the ordinary "already running" message, and the current workspace stays
+/// current and writable.
+#[cfg(unix)]
+#[test]
+fn mem_switch_to_a_lease_held_space_leaves_its_directory_byte_and_mode_intact() {
+    use std::os::unix::fs::PermissionsExt;
+    let (state, data_dir, memory_dir) = rescue_space("switch_lease_held");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    // The target: a workspace another Host is running on. Its mode is not the
+    // one a startup would impose (0750, not 0700) and one of its files is
+    // damaged (a startup would quarantine it and rewrite the file).
+    let target = data_dir.join("target");
+    std::fs::create_dir_all(target.join("sessions")).unwrap();
+    std::fs::write(target.join("model_endpoints.json"), b"not json").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let peer_lease = WebInstanceLease::acquire(&target.join("web_instance.json")).unwrap();
+    // The holder's lease file is looser than a startup would impose: losing
+    // the lease attempt must leave it exactly as the holder left it.
+    let peer_lease_path = target.join("web_instance.json");
+    std::fs::set_permissions(&peer_lease_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let peer_lease_bytes = std::fs::read(&peer_lease_path).unwrap();
+    let mode_before = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+    let bytes_before = directory_fingerprint(&target);
+    let error =
+        switch_mem_space(&state, TEST_PORT, &target.display().to_string(), true).unwrap_err();
+    assert!(
+        error.contains("already running"),
+        "the refusal is the ordinary in-use message: {error}"
+    );
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+        mode_before,
+        "the peer's directory mode is untouched: no chmod before the lease"
+    );
+    assert_eq!(
+        directory_fingerprint(&target),
+        bytes_before,
+        "the peer's directory is byte for byte untouched"
+    );
+    assert_eq!(
+        std::fs::read(target.join("model_endpoints.json")).unwrap(),
+        b"not json",
+        "no resilient loader rewrote the peer's damaged file"
+    );
+    assert!(
+        backups_named(&target, "model_endpoints.json.corrupt-backup-").is_empty(),
+        "no quarantine copy was made in the peer's directory"
+    );
+    assert!(
+        !target.join("sessions").join(".metadata-v2").exists(),
+        "no session store was initialised in the peer's directory"
+    );
+    assert_eq!(
+        std::fs::metadata(&peer_lease_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644,
+        "contention never tightens the holder's lease file mode"
+    );
+    assert_eq!(
+        std::fs::read(&peer_lease_path).unwrap(),
+        peer_lease_bytes,
+        "contention never rewrites the holder's lease file"
+    );
+    assert_eq!(
+        snapshot_for(&state, TEST_PORT).server.mem.memory_dir,
+        absolute_path(&memory_dir).display().to_string(),
+        "the refused switch left the current workspace current"
+    );
+    assert!(
+        mem_admission_refusal(&state).is_ok(),
+        "the current workspace stays writable"
+    );
+    let created = create_session(
+        &state,
+        Some("Still current".to_string()),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(memory_dir.join("sessions").join(&created).is_dir());
+    drop(peer_lease);
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// A switch that loses the target path's lease race to another process builds
+/// nothing there: the winner's directory holds only its lease file (no
+/// sessions, no workspace files), the refusal is the ordinary "already
+/// running" message, and the current workspace stays current and writable.
+#[test]
+fn mem_switch_losing_the_target_lease_race_builds_nothing_in_the_winners_directory() {
+    let (state, data_dir, memory_dir) = rescue_space("switch_race");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let target = data_dir.join("raced");
+    set_mem_switch_failpoint(3);
+    let error =
+        switch_mem_space(&state, TEST_PORT, &target.display().to_string(), true).unwrap_err();
+    set_mem_switch_failpoint(0);
+    let winner = crate::server::MEM_SWITCH_RACE_LEASE
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap();
+    assert!(winner.lock_held(), "the peer holds the target's OS lease");
+    assert!(
+        error.contains("already running"),
+        "the refusal is the ordinary in-use message: {error}"
+    );
+    let mut built: Vec<String> = std::fs::read_dir(&target)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    built.sort();
+    assert_eq!(
+        built,
+        vec!["web_instance.json".to_string()],
+        "the winner's directory holds only its lease file"
+    );
+    assert!(
+        !target.join("sessions").exists(),
+        "no session workspace was built in the winner's directory"
+    );
+    assert_eq!(
+        snapshot_for(&state, TEST_PORT).server.mem.memory_dir,
+        absolute_path(&memory_dir).display().to_string(),
+        "the refused switch left the current workspace current"
+    );
+    assert!(
+        mem_admission_refusal(&state).is_ok(),
+        "the current workspace stays writable"
+    );
+    let created = create_session(
+        &state,
+        Some("Still current".to_string()),
+        None,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(memory_dir.join("sessions").join(&created).is_dir());
+    drop(winner);
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// The first rename succeeded and creating the fresh directory fails with a
+/// real EACCES (the parent went read-only right after the rename): the
+/// backup stays where the rename put it, no fresh directory exists, and since
+/// this Host never proved ownership of the path it closes every MEM writer
+/// with the unproven reason.
+#[cfg(unix)]
+#[test]
+fn mem_reset_directory_creation_failure_after_the_rename_keeps_the_backup_and_closes_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let (state, data_dir, memory_dir) = rescue_space("reset_mkdir_failed");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let _ = create_session(&state, Some("Kept".to_string()), None, BTreeMap::new()).unwrap();
+    drop(state);
+    // A fresh Host on the same directory, as after a restart.
+    let state = rescue_space_at(&data_dir).0;
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    restore_stored_sessions(&state).unwrap();
+    let before = directory_fingerprint(&memory_dir);
+    set_mem_switch_failpoint(6);
+    let refused = reset_mem_space(&state, TEST_PORT, "space", true).unwrap_err();
+    set_mem_switch_failpoint(0);
+    // The parent was made read-only by the failpoint; restore it to inspect
+    // and clean up.
+    let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755));
+    assert!(
+        refused.starts_with("mem_reset_fresh_directory_failed:"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("mem_directory_create_failed"),
+        "the real I/O failure travels with the refusal: {refused}"
+    );
+    assert!(
+        !refused.contains("lease_taken")
+            && !refused.contains("lease_race")
+            && !refused.contains("unproven"),
+        "neither a lease was taken nor a race was lost: {refused}"
+    );
+    let backups = backups_named(&data_dir, "space.reset-backup-");
+    assert_eq!(backups.len(), 1, "the backup stays where the rename put it");
+    assert_old_files_intact(&backups[0], &before, "the old data is intact in the backup");
+    assert!(
+        !memory_dir.exists(),
+        "the fresh directory was never created"
+    );
+    assert!(
+        backups_named(&data_dir, "space.reset-failed-").is_empty(),
+        "nothing was renamed aside"
+    );
+    assert!(
+        !state.web_instance.lock().unwrap().lock_held(),
+        "the old lease was released: the Host no longer owns the path"
+    );
+    assert_eq!(
+        crate::server::mem_admission_refusal(&state).unwrap_err(),
+        "mem_reset_lease_unproven",
+        "every MEM writer is refused with the recorded reason"
+    );
+    assert_eq!(
+        state.mem.lock().unwrap().diagnostics.last().unwrap().kind,
+        "mem_reset_lease_unproven"
+    );
+    assert_eq!(
+        snapshot_for(&state, TEST_PORT).server.mem_status,
+        "degraded"
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// Sizes only: a failing fingerprint assertion must not print megabytes of
+/// file bytes into the test log.
+fn fingerprint_sizes(fp: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, usize> {
+    fp.iter()
+        .map(|(name, bytes)| (name.clone(), bytes.len()))
+        .collect()
+}
+
+/// Seeds a session whose archive is dominated by one process record (the
+/// first thing rolling eviction reclaims), so a pass with a small budget has
+/// something to delete.
+fn seed_rolling_process_history(store: &SessionStore, session_id: &str, bytes: usize) {
+    let mut session = agent_core::session_store::new_stored_session(
+        session_id,
+        session_id,
+        "/work",
+        StoredSessionProfile::default(),
+        store.history_path_for_session(session_id),
+    );
+    session.updated_at_ms = now_ms_i64();
+    store.upsert_session(&session).unwrap();
+    store
+        .append_history_record(
+            session_id,
+            &ChatHistoryRecord::Event {
+                role: ChatHistoryRole::System,
+                turn_id: "rolling-1".to_string(),
+                created_at_ms: now_ms_i64(),
+                kind: ChatHistoryEventKind::Progress,
+                content: "p".repeat(bytes),
+                extra: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+}
+
+/// A Host that just reset its workspace at the same path: a rolling pass that
+/// was already dispatched before the reset must not clean the fresh root with
+/// the OLD workspace's budget. The pass waits at the switch barrier having
+/// captured nothing; when it is let through it reads the current workspace's
+/// store and capacity under the barrier's read side.
+#[test]
+fn conversation_rolling_pass_uses_the_fresh_workspaces_budget_after_a_same_path_reset() {
+    let (state, data_dir, memory_dir) = rescue_space("rolling_reset");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    // The old workspace's budget is the smallest legal one (8 MiB total, 4 MiB
+    // stable): history over that in the fresh root would be evicted if the
+    // pass kept this number across the reset.
+    state
+        .mem
+        .lock()
+        .unwrap()
+        .settings
+        .conversation_capacity_bytes = Some(8 * 1024 * 1024);
+    mem_maintenance::rolling_gate::arm();
+    let pass_state = state.clone();
+    let pass = thread::spawn(move || mem_maintenance::run_conversation_rolling_pass(&pass_state));
+    mem_maintenance::rolling_gate::wait_announced();
+    let epoch = state.mem_epoch.write().unwrap();
+    reset_mem_space(&state, TEST_PORT, "space", true).unwrap();
+    // The fresh root holds history over the old budget but far under the
+    // fresh workspace's own budget (the 128 MiB default).
+    let fresh_store = SessionStore::new(&memory_dir);
+    seed_rolling_process_history(&fresh_store, "fresh-session", 4 * 1024 * 1024 + 512 * 1024);
+    let fresh_before = directory_fingerprint(&memory_dir);
+    mem_maintenance::rolling_gate::release();
+    drop(epoch);
+    pass.join().unwrap();
+    let fresh_after = directory_fingerprint(&memory_dir);
+    assert!(
+        fresh_after == fresh_before,
+        "a pass released after the reset must not evict the fresh root with the old budget (before: {:?}, after: {:?})",
+        fingerprint_sizes(&fresh_before),
+        fingerprint_sizes(&fresh_after)
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// A Host switching to another workspace: a rolling pass that was already
+/// dispatched must not evict from the OLD root with the old budget either.
+/// It reads the store and capacity from the current workspace under the
+/// barrier, so the directory this Host left is never touched.
+#[test]
+fn conversation_rolling_pass_does_not_touch_the_old_root_after_a_switch() {
+    let (state, data_dir, memory_dir) = rescue_space("rolling_switch");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let old_store = SessionStore::new(&memory_dir);
+    seed_rolling_process_history(&old_store, "old-session", 4 * 1024 * 1024 + 512 * 1024);
+    state
+        .mem
+        .lock()
+        .unwrap()
+        .settings
+        .conversation_capacity_bytes = Some(8 * 1024 * 1024);
+    let other = data_dir.join("other");
+    mem_maintenance::rolling_gate::arm();
+    let pass_state = state.clone();
+    let pass = thread::spawn(move || mem_maintenance::run_conversation_rolling_pass(&pass_state));
+    mem_maintenance::rolling_gate::wait_announced();
+    let epoch = state.mem_epoch.write().unwrap();
+    switch_mem_space(&state, TEST_PORT, &other.display().to_string(), true).unwrap();
+    let old_before = directory_fingerprint(&memory_dir);
+    mem_maintenance::rolling_gate::release();
+    drop(epoch);
+    pass.join().unwrap();
+    let old_after = directory_fingerprint(&memory_dir);
+    assert!(
+        old_after == old_before,
+        "a pass released after the switch must not evict the workspace this Host left (before: {:?}, after: {:?})",
+        fingerprint_sizes(&old_before),
+        fingerprint_sizes(&old_after)
+    );
+    assert_eq!(
+        snapshot_for(&state, TEST_PORT).server.mem.memory_dir,
+        absolute_path(&other).display().to_string(),
+        "the switch completed"
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+/// The fresh path's OS lock was taken and then the permission step of the
+/// held lease failed (the filesystem refused the mode change): the failure is
+/// classified as a taken lease — not as "proven unowned" — the failed handle
+/// released the lock again, the backup stays where the rename put it, and
+/// every MEM writer is closed. The failure is injected at the exact step,
+/// while the OS lock is really held (asserted at that moment inside the step).
+#[test]
+fn mem_reset_lease_permission_failure_after_the_lock_is_held_keeps_the_backup_and_closes_writes() {
+    let (state, data_dir, memory_dir) = rescue_space("permission_after_lock");
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let _ = create_session(&state, Some("Kept".to_string()), None, BTreeMap::new()).unwrap();
+    drop(state);
+    // A fresh Host on the same directory, as after a restart.
+    let state = rescue_space_at(&data_dir).0;
+    set_test_mem(&state, data_dir.clone(), &memory_dir.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    restore_stored_sessions(&state).unwrap();
+    let before = directory_fingerprint(&memory_dir);
+    crate::web_instance::FAIL_NEXT_LEASE_PERMISSIONS.store(true, Ordering::SeqCst);
+    let refused = reset_mem_space(&state, TEST_PORT, "space", true).unwrap_err();
+    assert!(
+        !crate::web_instance::FAIL_NEXT_LEASE_PERMISSIONS.load(Ordering::SeqCst),
+        "the injected failure was consumed by the fresh lease's permission step"
+    );
+    assert!(
+        refused.starts_with("mem_reset_rollback_refused_lease_taken:"),
+        "the failure happened after the OS lock was held: {refused}"
+    );
+    assert!(
+        refused.contains("web_instance_lock_init_failed"),
+        "names the step that failed after the lock: {refused}"
+    );
+    assert!(
+        !refused.contains("lease_race") && !refused.contains("unproven"),
+        "neither a lost race nor an unproven path: {refused}"
+    );
+    let data_dir = memory_dir.parent().unwrap().to_path_buf();
+    let backups = backups_named(&data_dir, "space.reset-backup-");
+    assert_eq!(backups.len(), 1, "the backup stays where the rename put it");
+    assert_old_files_intact(&backups[0], &before, "the old data is intact in the backup");
+    assert!(memory_dir.is_dir(), "the fresh directory stays");
+    assert!(
+        !memory_dir.join("sessions").exists(),
+        "the workspace was never built after the failed permission step"
+    );
+    // The failed lease released its lock: a fresh lease on the path can be
+    // taken right away by this process.
+    let lease_path = memory_dir.join("web_instance.json");
+    let reacquired = WebInstanceLease::acquire(&lease_path);
+    assert!(
+        reacquired.is_ok(),
+        "the failed lease must have released the OS lock: {:?}",
+        reacquired.err()
+    );
+    drop(reacquired);
+    assert_mem_writes_closed(
+        &state,
+        &memory_dir,
+        "mem_reset_rollback_refused_lease_taken",
+    );
+    assert_eq!(
+        state.mem.lock().unwrap().diagnostics.last().unwrap().kind,
+        "mem_reset_rollback_refused_lease_taken"
+    );
+    let _ = std::fs::remove_dir_all(data_dir);
 }

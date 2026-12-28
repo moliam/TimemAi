@@ -967,6 +967,11 @@ impl WorkspaceInstanceLock {
                 format!("workspace_instance_lock_open_failed:{error}")
             }
         })?;
+        // The OS lock is held from here on; tightening the held file is a
+        // separate step, so its failure is not reported as "the lock could
+        // not be opened" (the failed handle is dropped, releasing the lock).
+        os::tighten_lease_permissions(&file)
+            .map_err(|error| format!("workspace_instance_lock_permissions_failed:{error}"))?;
         let owner = WorkspaceInstanceOwner {
             schema_version: 1,
             pid: std::process::id(),

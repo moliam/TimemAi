@@ -355,7 +355,12 @@ pub(super) fn execute_browser_command_checked(
         _global_write_guard = None;
         _global_read_guard = None;
     }
-    let is_mem_switch = matches!(command, ClientCommand::MemSwitch { .. });
+    // A reset advances the epoch like a switch and takes the epoch write
+    // lock inside the handler: holding the read guard here would deadlock it.
+    let is_mem_switch = matches!(
+        command,
+        ClientCommand::MemSwitch { .. } | ClientCommand::MemReset { .. }
+    );
     let mem_epoch_guard = if is_mem_switch {
         None
     } else {
@@ -371,6 +376,13 @@ pub(super) fn execute_browser_command_checked(
             command_id.as_deref(),
             "command_mem_epoch_stale".to_string(),
         );
+    }
+    // A workspace reset in flight admits nothing that could start or append
+    // work; the reset itself (and a switch) are the only commands through.
+    if !is_mem_switch {
+        if let Err(error) = super::mem_admission_refusal(state) {
+            return rejected_browser_command(state, command_id.as_deref(), error);
+        }
     }
     if !authorized() {
         return rejected_browser_command(

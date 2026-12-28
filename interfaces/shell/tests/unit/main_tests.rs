@@ -9,28 +9,32 @@ use super::{
     push_thinking_queue_bytes, queued_input_drain_from_bytes, queued_text_to_questions,
     random_spinner_tick, raw_multiline_paste_display, raw_multiline_paste_needs_confirmation,
     read_approval_key, read_approval_key_until, read_menu_key, read_paste_recovery_key,
-    reedline_keyboard_protocol_enter_sequence, reedline_keyboard_protocol_exit_sequence,
-    render_approval_choices, render_config_apply_report, render_direct_resume_choices,
-    render_direct_resume_prompt, render_expand_output_choices, render_expand_output_prompt,
-    render_note_box_at_width, render_paste_recovery_choices, render_paste_recovery_prompt,
-    render_queued_user_line, render_raw_multiline_paste_submit_choices,
-    render_raw_multiline_paste_submit_prompt, render_round_limit_choices,
-    render_round_limit_prompt, render_settings_menu, render_stale_context_choices,
-    render_stale_context_prompt, render_startup_banner_at_width, render_startup_status_block,
-    render_submitted_user_line_rewrite, render_user_approval_prompt, render_user_input_prompt,
-    render_work_instructions_load_choices, render_work_instructions_load_prompt,
-    render_workspace_command_report, render_workspace_delete_choices, render_workspace_menu,
-    rendered_terminal_rows, resolve_paste_markers, resolve_work_instruction_context_for_turn,
-    runtime_help_text, sanitize_user_input, settings_menu_rows, shell_session_effective_env,
+    read_shell_mem_degraded_action, reedline_keyboard_protocol_enter_sequence,
+    reedline_keyboard_protocol_exit_sequence, render_approval_choices, render_config_apply_report,
+    render_direct_resume_choices, render_direct_resume_prompt, render_expand_output_choices,
+    render_expand_output_prompt, render_note_box_at_width, render_paste_recovery_choices,
+    render_paste_recovery_prompt, render_queued_user_line,
+    render_raw_multiline_paste_submit_choices, render_raw_multiline_paste_submit_prompt,
+    render_round_limit_choices, render_round_limit_prompt, render_settings_menu,
+    render_stale_context_choices, render_stale_context_prompt, render_startup_banner_at_width,
+    render_startup_status_block, render_submitted_user_line_rewrite, render_user_approval_prompt,
+    render_user_input_prompt, render_work_instructions_load_choices,
+    render_work_instructions_load_prompt, render_workspace_command_report,
+    render_workspace_delete_choices, render_workspace_menu, rendered_terminal_rows,
+    resolve_paste_markers, resolve_work_instruction_context_for_turn, runtime_help_text,
+    sanitize_user_input, settings_menu_rows, shell_mem_degraded_action_from_key,
+    shell_mem_degraded_details, shell_mem_degraded_status_line,
+    shell_mem_degraded_status_line_passive, shell_mem_recovery_hint, shell_session_effective_env,
     shell_session_env_values, shell_session_profile, shell_session_work_dir, startup_control_hint,
     strip_ansi, strip_paste_markers, submitted_input_rows, take_shell_resume_notice,
     timem_reedline_keybindings, utf8_expected_len, work_instruction_shell_load_result,
     workspace_menu_line_count, wrapped_terminal_rows, ApprovalChoice, ApprovalKey, CliTurnUi,
     ConfigField, ConfigRow, ConfigTableItem, CoreTopicEvent, HostDecision, HostDecisionRequest,
     MenuKey, PasteRecord, PasteRecoveryChoice, PasteRecoveryKey, PasteRecoverySummary,
-    QueuedInputDrain, SharedPasteRecords, SharedPrefillInput, ShellUiMode, ThinkingStatus,
-    TimemEditMode, TimemPasteHighlighter, TimemReedlinePrompt, TurnUi, ANSI_HIGHLIGHT,
-    PASTE_END_MARKER, PASTE_START_MARKER, STATIC_PROMPT, TURN_CANCEL_REQUESTED,
+    QueuedInputDrain, SharedPasteRecords, SharedPrefillInput, ShellMemDegradedAction,
+    ShellMemDiagnostic, ShellUiMode, ThinkingStatus, TimemEditMode, TimemPasteHighlighter,
+    TimemReedlinePrompt, TurnUi, ANSI_HIGHLIGHT, PASTE_END_MARKER, PASTE_START_MARKER,
+    STATIC_PROMPT, TURN_CANCEL_REQUESTED,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,7 +54,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -3086,4 +3090,143 @@ fn emit_content_working_note_reaches_only_active_shell_panels() {
             timem_shell::render_observation_panel(&snapshot.observations).contains("uniqueMarker")
         );
     }
+}
+
+#[test]
+fn mem_recovery_hint_names_the_space_and_keeps_the_old_data() {
+    let index = Path::new("/data/space/sessions/index.jsonl");
+    let hint = shell_mem_recovery_hint(index);
+    assert!(hint.starts_with("[mem_recovery_hint] "));
+    assert!(
+        hint.contains("/data/space"),
+        "names the Agent space to move aside: {hint}"
+    );
+    assert!(
+        hint.contains("no --shell"),
+        "names where the reset lives: {hint}"
+    );
+    assert!(
+        !hint.to_lowercase().contains("delete"),
+        "nothing is deleted: {hint}"
+    );
+}
+
+fn sample_mem_diagnostics() -> Vec<ShellMemDiagnostic> {
+    vec![ShellMemDiagnostic {
+        kind: "session_index",
+        file: PathBuf::from("/data/space/sessions/index.jsonl"),
+        backup_path: Some(PathBuf::from(
+            "/data/space/sessions/index.jsonl.corrupt-backup-123",
+        )),
+        message: "session_index_invalid_records:1".to_string(),
+    }]
+}
+
+#[test]
+fn mem_degraded_status_line_is_bilingual_and_names_the_backup() {
+    let line = shell_mem_degraded_status_line(&sample_mem_diagnostics());
+    assert!(line.contains("部分数据无法读取"), "zh half: {line}");
+    assert!(
+        line.contains("Some data couldn't be read"),
+        "en half: {line}"
+    );
+    assert!(
+        line.contains("index.jsonl.corrupt-backup-123"),
+        "names the backup: {line}"
+    );
+    assert!(line.contains("[D]诊断 [Q]退出"), "zh keys: {line}");
+    assert!(line.contains("[D] diagnostics [Q] quit"), "en keys: {line}");
+    assert!(
+        !line.to_lowercase().contains("delete"),
+        "nothing is deleted: {line}"
+    );
+}
+
+/// A start that cannot read a key (piped stdin, `--once-json`) still says the
+/// data was set aside, but never advertises keys it will not honor.
+#[test]
+fn mem_degraded_passive_line_names_the_backup_and_advertises_no_keys() {
+    let line = shell_mem_degraded_status_line_passive(&sample_mem_diagnostics());
+    assert!(line.contains("部分数据无法读取"), "zh half: {line}");
+    assert!(
+        line.contains("Some data couldn't be read"),
+        "en half: {line}"
+    );
+    assert!(
+        line.contains("index.jsonl.corrupt-backup-123"),
+        "names the backup: {line}"
+    );
+    assert!(
+        !line.contains("[D]") && !line.contains("[Q]"),
+        "no key hint where no key is read: {line}"
+    );
+    assert!(
+        !line.to_lowercase().contains("delete"),
+        "nothing is deleted: {line}"
+    );
+}
+
+#[test]
+fn mem_degraded_details_lists_every_diagnostic_in_full() {
+    let diagnostics = sample_mem_diagnostics();
+    let details = shell_mem_degraded_details(&diagnostics);
+    assert!(details.contains("详情（1 项） / Details (1)"), "{details}");
+    assert!(details.contains("kind=session_index"), "{details}");
+    assert!(details.contains("Agent 索引 / Agent index"), "{details}");
+    assert!(
+        details.contains("/data/space/sessions/index.jsonl"),
+        "{details}"
+    );
+    assert!(
+        details.contains("index.jsonl.corrupt-backup-123"),
+        "{details}"
+    );
+    assert!(
+        details.contains("session_index_invalid_records:1"),
+        "{details}"
+    );
+}
+
+#[test]
+fn mem_degraded_keys_are_d_for_diagnostics_q_for_quit_and_anything_else_continues() {
+    assert_eq!(
+        shell_mem_degraded_action_from_key(b'd'),
+        ShellMemDegradedAction::Details
+    );
+    assert_eq!(
+        shell_mem_degraded_action_from_key(b'D'),
+        ShellMemDegradedAction::Details
+    );
+    assert_eq!(
+        shell_mem_degraded_action_from_key(b'q'),
+        ShellMemDegradedAction::Quit
+    );
+    assert_eq!(
+        shell_mem_degraded_action_from_key(b'Q'),
+        ShellMemDegradedAction::Quit
+    );
+    assert_eq!(
+        shell_mem_degraded_action_from_key(b'\r'),
+        ShellMemDegradedAction::Continue,
+        "enter and any other key go straight into the TUI"
+    );
+}
+
+#[test]
+fn mem_degraded_key_wait_reads_one_byte_and_never_blocks_on_a_closed_input() {
+    for (key, expected) in [
+        (b'd', ShellMemDegradedAction::Details),
+        (b'q', ShellMemDegradedAction::Quit),
+        (b'x', ShellMemDegradedAction::Continue),
+    ] {
+        let mut input: &[u8] = std::slice::from_ref(&key);
+        let action = read_shell_mem_degraded_action(&mut input);
+        assert_eq!(action, expected, "key {:?}", key as char);
+    }
+    // A closed reader (no terminal) ends the wait instead of hanging the start.
+    let mut empty: &[u8] = &[];
+    assert_eq!(
+        read_shell_mem_degraded_action(&mut empty),
+        ShellMemDegradedAction::Continue
+    );
 }

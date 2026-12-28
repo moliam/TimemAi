@@ -26,14 +26,17 @@ use work_diagrams::WorkDiagrams;
 
 use crate::semantic_delivery::OrderedEventDelivery;
 use crate::session_groups::{
-    load_session_groups, member_name, new_session_group, normalize_session_group_name,
-    normalize_session_group_system_prompt, save_session_groups, validate_team_custom_role_duty,
-    validate_team_custom_role_name, SessionGroup, SessionGroupSummary, TeamCustomRole, TeamMember,
-    TeamRoleKey, MAX_SESSION_GROUPS, MAX_TEAM_ACTIVE_MEMBERS, MAX_TEAM_CUSTOM_ROLES,
+    load_session_groups_with_diagnostic, member_name, new_session_group,
+    normalize_session_group_name, normalize_session_group_system_prompt, save_session_groups,
+    session_groups_path, validate_team_custom_role_duty, validate_team_custom_role_name,
+    MemFileDiagnostic, SessionGroup, SessionGroupSummary, TeamCustomRole, TeamMember, TeamRoleKey,
+    MAX_SESSION_GROUPS, MAX_TEAM_ACTIVE_MEMBERS, MAX_TEAM_CUSTOM_ROLES,
     MAX_TEAM_CUSTOM_ROLE_DUTIES_TOTAL_BYTES, SESSION_GROUP_VERSION,
 };
 use crate::session_teams::{render_resident_team, TeamRole};
-use crate::web_instance::{WebInstanceInfo, WebInstanceLease, WebInstanceRegistration};
+use crate::web_instance::{
+    LeaseAcquireFailure, WebInstanceInfo, WebInstanceLease, WebInstanceRegistration,
+};
 use crate::worker_roles::{
     load_role_library, load_roles, normalize_group_name, normalize_role_fields,
     recover_role_library, role_library_path, roles_path_for_history, save_role_library, WorkerRole,
@@ -281,6 +284,16 @@ struct AppState {
     command_lanes: Arc<Mutex<HashMap<String, Arc<TicketCommandLane>>>>,
     command_global_barrier: Arc<RwLock<()>>,
     mem_epoch: Arc<RwLock<u64>>,
+    /// Admission is closed while a workspace reset stops its writers: every
+    /// command that could start or append work is refused with
+    /// `mem_switch_in_progress` until the reset either completes (new epoch,
+    /// fresh hello) or gives up (old workspace still served, nothing moved).
+    mem_switch_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// Set once this Host no longer owns the directory it serves (see
+    /// `WebMemState::unavailable`). Never cleared: a Host that lost its
+    /// lease must stop writing MEM until it is restarted. Checked without a
+    /// lock so every writer gate can read it on a hot path.
+    mem_write_closed: Arc<std::sync::atomic::AtomicBool>,
     agent_api: Arc<agent_api::AgentApi>,
     external_access: Arc<external_access::Runtime>,
     debug: Option<Arc<DebugStore>>,
@@ -378,6 +391,59 @@ struct WebMemState {
     session_groups: Vec<SessionGroup>,
     settings: ManagedMemSettings,
     temporary_maintenance: TemporaryMaintenanceRuntimeState,
+    /// What this start found damaged in MEM and set aside (a corrupt or
+    /// unreadable file moved to a backup, a record dropped from the index).
+    /// Kept for the life of the process so every `hello` carries it; never
+    /// persisted. Empty on a clean start.
+    diagnostics: Vec<MemDiagnostic>,
+    /// Set when this Host no longer holds a lease on the directory it serves
+    /// (a reset lost the fresh path to another process, took the lease and
+    /// failed, or could not move the old directory back): its old lease was
+    /// released and every writer into MEM is refused with this code until
+    /// the Host is restarted on an explicit space. Never persisted; `hello`
+    /// carries it as a `mem_diagnostic` (mem_status degraded).
+    unavailable: Option<String>,
+}
+
+/// One damaged thing a start set aside instead of refusing to run. `kind`
+/// names the file class for the interface; `file` and `backup_path` are the
+/// user's own paths, shown verbatim so they can be copied to restore by
+/// hand; `message` is a stable code (never file content). A diagnostic never
+/// means data was deleted: a set-aside file is kept under `backup_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemDiagnostic {
+    pub kind: String,
+    pub file: String,
+    pub backup_path: Option<String>,
+    pub message: String,
+}
+
+/// One workspace in the switch list. `path` is the absolute directory the
+/// `mem_switch` command takes; `current` marks the one in use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemSpaceEntry {
+    pub path: String,
+    pub name: String,
+    /// The text a `mem_reset` of that workspace would require, projected
+    /// verbatim for the Interface (same derivation as `name`).
+    pub mem_reset_confirm_name: String,
+    pub current: bool,
+    pub healthy: bool,
+    pub reason: Option<String>,
+}
+
+impl MemDiagnostic {
+    fn from_file(kind: &str, diagnostic: &MemFileDiagnostic) -> Self {
+        Self {
+            kind: kind.to_string(),
+            file: diagnostic.file.display().to_string(),
+            backup_path: diagnostic
+                .backup_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            message: diagnostic.reason.clone(),
+        }
+    }
 }
 
 impl WebMemState {
@@ -399,10 +465,15 @@ impl WebMemState {
             validate_web_space_name(&space)?;
             RuntimeDataLayout::new(data_dir, space.clone())
         };
+        let mut diagnostics: Vec<MemDiagnostic> = Vec::new();
         let mcp_store = McpStore::new(layout.memory_dir());
-        let mcp_configs = load_mcp_configs_resilient(&mcp_store)?;
-        let role_library = load_role_library_resilient(&role_library_path(&layout.memory_dir()))?;
-        let model_endpoints = load_model_endpoints_resilient(&layout.memory_dir())?;
+        let mcp_configs = load_mcp_configs_resilient(&mcp_store, &mut diagnostics)?;
+        let role_library = load_role_library_resilient(
+            &role_library_path(&layout.memory_dir()),
+            &mut diagnostics,
+        )?;
+        let model_endpoints =
+            load_model_endpoints_resilient(&layout.memory_dir(), &mut diagnostics)?;
         let session_groups = {
             // One resilient pass over the session index, bucketed by team.
             // A corrupt record is quarantined by the store and logged; the
@@ -413,6 +484,56 @@ impl WebMemState {
             let recovery = store
                 .list_sessions_resilient()
                 .map_err(|error| format!("session_group_member_index_unreadable:{error}"))?;
+            if recovery.repaired() {
+                // One recovery pass may repair the index, quarantine damaged
+                // `session.json` records, or both. Each kind is reported on
+                // its own file: the Web names the kind in product terms, and
+                // a mislabelled entry would point the user at the wrong file.
+                let index_backup = recovery
+                    .backup_paths
+                    .iter()
+                    .find(|path| {
+                        path.file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with("index.jsonl."))
+                    })
+                    .cloned();
+                let record_backups: Vec<&PathBuf> = recovery
+                    .backup_paths
+                    .iter()
+                    .filter(|path| {
+                        path.file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with("session.json."))
+                    })
+                    .collect();
+                if let Some(backup) = index_backup {
+                    diagnostics.push(MemDiagnostic {
+                        kind: "session_index".to_string(),
+                        file: store.index_path().display().to_string(),
+                        backup_path: Some(backup.display().to_string()),
+                        // A recovery pass is either an index repair (count =
+                        // removed records) or a record quarantine (count =
+                        // moved files); a mixed pass never happens, so the
+                        // count belongs to whichever kind produced backups.
+                        message: format!(
+                            "session_index_corruption invalid_records={}",
+                            recovery.invalid_records
+                        ),
+                    });
+                }
+                for backup in record_backups {
+                    // The record was moved from `<sessions>/<id>/session.json`.
+                    let original = backup
+                        .parent()
+                        .map(|dir| dir.join("session.json"))
+                        .unwrap_or_else(|| backup.clone());
+                    diagnostics.push(MemDiagnostic {
+                        kind: "session_record".to_string(),
+                        file: original.display().to_string(),
+                        backup_path: Some(backup.display().to_string()),
+                        message: "session_record_corruption quarantined=1".to_string(),
+                    });
+                }
+            }
             if recovery.repaired() {
                 eprintln!(
                     "[timem_web_warning] session_group_member_index_corruption invalid_records={} backups={}",
@@ -441,9 +562,13 @@ impl WebMemState {
                         .push((session.session_id, session.display_name));
                 }
             }
-            let groups = load_session_groups(&layout.memory_dir(), &|group_id: &str| {
-                by_group.get(group_id).cloned().unwrap_or_default()
-            })?;
+            let (groups, groups_diagnostic) =
+                load_session_groups_with_diagnostic(&layout.memory_dir(), &|group_id: &str| {
+                    by_group.get(group_id).cloned().unwrap_or_default()
+                })?;
+            if let Some(diagnostic) = groups_diagnostic {
+                diagnostics.push(MemDiagnostic::from_file("session_groups", &diagnostic));
+            }
             groups
                 .into_iter()
                 .map(|mut group| {
@@ -454,8 +579,19 @@ impl WebMemState {
                 })
                 .collect::<Vec<_>>()
         };
-        let settings = load_web_mem_settings(&layout.memory_dir(), debug)?;
-        let temporary_maintenance = load_temporary_maintenance_runtime_state(&layout.memory_dir())?;
+        let (settings, settings_diagnostic) =
+            load_web_mem_settings_with_diagnostic(&layout.memory_dir(), debug)?;
+        if let Some(diagnostic) = settings_diagnostic {
+            diagnostics.push(MemDiagnostic::from_file("mem_settings", &diagnostic));
+        }
+        let (temporary_maintenance, maintenance_diagnostic) =
+            load_temporary_maintenance_runtime_state_with_diagnostic(&layout.memory_dir())?;
+        if let Some(diagnostic) = maintenance_diagnostic {
+            diagnostics.push(MemDiagnostic::from_file(
+                "temporary_maintenance",
+                &diagnostic,
+            ));
+        }
         let session_store = SessionStore::new(layout.memory_dir());
         Ok(Self {
             space,
@@ -469,6 +605,8 @@ impl WebMemState {
             session_groups,
             settings,
             temporary_maintenance,
+            diagnostics,
+            unavailable: None,
             layout,
         })
     }
@@ -657,7 +795,10 @@ fn ensure_model_endpoints_readme(memory_dir: &Path) {
     let _ = std::fs::write(&path, MODEL_ENDPOINTS_README);
 }
 
-fn load_model_endpoints_resilient(memory_dir: &Path) -> Result<Vec<ModelEndpointConfig>, String> {
+fn load_model_endpoints_resilient(
+    memory_dir: &Path,
+    diagnostics: &mut Vec<MemDiagnostic>,
+) -> Result<Vec<ModelEndpointConfig>, String> {
     let path = model_endpoints_path(memory_dir);
     if !path.exists() {
         return Ok(Vec::new());
@@ -687,6 +828,12 @@ fn load_model_endpoints_resilient(memory_dir: &Path) -> Result<Vec<ModelEndpoint
                 "[timem_web_warning] model_endpoint_corruption_quarantined error={error} backup={}",
                 backup.display()
             );
+            diagnostics.push(MemDiagnostic {
+                kind: "model_endpoints".to_string(),
+                file: path.display().to_string(),
+                backup_path: Some(backup.display().to_string()),
+                message: error.to_string(),
+            });
             Ok(Vec::new())
         }
     }
@@ -722,7 +869,10 @@ fn save_model_endpoints(
         .map_err(|error| format!("model_endpoint_store_replace_failed:{error}"))
 }
 
-fn load_mcp_configs_resilient(mcp_store: &McpStore) -> Result<Vec<McpServerConfig>, String> {
+fn load_mcp_configs_resilient(
+    mcp_store: &McpStore,
+    diagnostics: &mut Vec<MemDiagnostic>,
+) -> Result<Vec<McpServerConfig>, String> {
     match mcp_store.list() {
         Ok(configs) => Ok(configs),
         Err(error) if error.starts_with("mcp_store_parse_failed:") => {
@@ -735,13 +885,22 @@ fn load_mcp_configs_resilient(mcp_store: &McpStore) -> Result<Vec<McpServerConfi
                 "[timem_web_warning] mcp_config_corruption_quarantined error={error} backup={}",
                 backup.display()
             );
+            diagnostics.push(MemDiagnostic {
+                kind: "mcp_config".to_string(),
+                file: mcp_store.file().display().to_string(),
+                backup_path: Some(backup.display().to_string()),
+                message: error.split(':').next().unwrap_or(&error).to_string(),
+            });
             mcp_store.list()
         }
         Err(error) => Err(error),
     }
 }
 
-fn load_role_library_resilient(path: &Path) -> Result<WorkerRoleLibrary, String> {
+fn load_role_library_resilient(
+    path: &Path,
+    diagnostics: &mut Vec<MemDiagnostic>,
+) -> Result<WorkerRoleLibrary, String> {
     match load_role_library(path) {
         Ok(library) => Ok(library),
         Err(error) if worker_role_error_is_recoverable(&error) => {
@@ -771,6 +930,12 @@ fn load_role_library_resilient(path: &Path) -> Result<WorkerRoleLibrary, String>
                 recovered.groups.len(),
                 backup.display()
             );
+            diagnostics.push(MemDiagnostic {
+                kind: "role_library".to_string(),
+                file: path.display().to_string(),
+                backup_path: Some(backup.display().to_string()),
+                message: error.split(':').next().unwrap_or(&error).to_string(),
+            });
             Ok(recovered)
         }
         Err(error) => Err(format!(
@@ -1566,6 +1731,9 @@ fn prune_session_view_focus(
 }
 
 fn save_session_view_focus(state: &AppState) {
+    if mem_ownership_refusal(state).is_err() {
+        return;
+    }
     let live: BTreeSet<String> = match state.sessions.lock() {
         Ok(sessions) => sessions.keys().cloned().collect(),
         Err(_) => return,
@@ -1899,6 +2067,12 @@ enum WireEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// The workspaces found under the data root, in the order the Host
+    /// would start them. `healthy` is a read-only verdict on the three
+    /// files a start needs; `reason` names the first problem found.
+    MemSpacesListed {
+        spaces: Vec<MemSpaceEntry>,
+    },
     FileUploaded {
         session_id: String,
         file: WebAttachment,
@@ -2069,6 +2243,18 @@ struct ServerInfo {
     debug_mode: bool,
     performance_trace: bool,
     restoring: bool,
+    /// `"degraded"` when this start set aside damaged MEM data (a file
+    /// moved to a backup, records dropped from the index); `"ok"` otherwise.
+    /// The product works either way: the user is told, not blocked.
+    mem_status: &'static str,
+    /// What was set aside, in the order it was found. Empty when `ok`.
+    /// Every path is the user's own and may be copied to restore by hand.
+    mem_diagnostic: Vec<MemDiagnostic>,
+    /// The exact text a `mem_reset` confirmation must equal: the workspace
+    /// directory's own name, as the reset compares it. Projected so the
+    /// Interface shows it verbatim instead of deriving its own basename
+    /// (a legal name such as `qa\workspace` would otherwise be cut apart).
+    mem_reset_confirm_name: String,
     mem: WebMemInfo,
     runtime_options: Vec<WebRuntimeOption>,
     session_env_defaults: BTreeMap<String, String>,
@@ -3331,6 +3517,20 @@ enum ClientCommand {
         #[serde(default)]
         stop_running: bool,
     },
+    /// Starts this workspace over. `confirm` must be the workspace
+    /// directory's own name, typed by the user: a reset moves the whole MEM
+    /// directory aside (never deletes it) and continues in a fresh one at
+    /// the same path. Live work needs `stop_running`, like a switch.
+    MemReset {
+        confirm: String,
+        #[serde(default)]
+        stop_running: bool,
+    },
+    /// Lists the workspaces beside the current one (every directory under
+    /// the data root), each with a read-only health verdict, so the user can
+    /// switch away from a damaged one. Nothing is read beyond the three
+    /// files that decide whether a start would be clean.
+    MemSpacesList,
     MemTemporaryRetentionUpdate {
         days: Option<u16>,
         #[serde(default)]
@@ -3419,6 +3619,8 @@ impl ClientCommand {
                 | Self::ModelEndpointShareImport { .. }
                 | Self::ModelEndpointAvailabilityRefresh
                 | Self::MemSwitch { .. }
+                | Self::MemReset { .. }
+                | Self::MemSpacesList
         )
     }
 
@@ -3452,6 +3654,8 @@ impl ClientCommand {
             | Self::McpServerDefaultToggle { .. }
             | Self::McpServerSecretsReveal { .. }
             | Self::MemSwitch { .. }
+            | Self::MemReset { .. }
+            | Self::MemSpacesList
             | Self::MemTemporaryRetentionUpdate { .. }
             | Self::MemConversationCapacityUpdate { .. }
             | Self::MemMailboxCapacityUpdate { .. }
@@ -3580,6 +3784,8 @@ impl ClientCommand {
             | Self::SessionTurnsLoad { .. } => None,
             Self::RuntimeUpdate { .. }
             | Self::MemSwitch { .. }
+            | Self::MemReset { .. }
+            | Self::MemSpacesList
             | Self::MemTemporaryRetentionUpdate { .. }
             | Self::MemConversationCapacityUpdate { .. }
             | Self::MemMailboxCapacityUpdate { .. }
@@ -3682,6 +3888,8 @@ impl ClientCommand {
                 }
                 | Self::RuntimeUpdate { .. }
                 | Self::MemSwitch { .. }
+                | Self::MemReset { .. }
+                | Self::MemSpacesList
                 | Self::MemTemporaryRetentionUpdate { .. }
                 | Self::MemConversationCapacityUpdate { .. }
                 | Self::MemMailboxCapacityUpdate { .. }
@@ -3773,6 +3981,7 @@ impl ClientCommand {
                 | Self::MemTemporaryItemsDelete { .. }
                 | Self::MemStorageUsageQuery
                 | Self::SessionResourceUsageQuery { .. }
+                        | Self::MemSpacesList
         )
     }
 
@@ -3959,6 +4168,8 @@ pub async fn run(
         command_lanes: Arc::new(Mutex::new(HashMap::new())),
         command_global_barrier: Arc::new(RwLock::new(())),
         mem_epoch: Arc::new(RwLock::new(1)),
+        mem_switch_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        mem_write_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         agent_api,
         external_access: Default::default(),
         debug,
@@ -4253,6 +4464,7 @@ fn persist_prompt_context_snapshots(
     state: &AppState,
     manager: &CoreSessionWorkerManager,
 ) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     let mut first_error = None;
     let worker_states = manager
         .statuses()
@@ -4358,6 +4570,7 @@ fn persist_prompt_context_snapshot_for_session(
 /// down. A repeated stop is a no-op: the previous stop snapshot is the last
 /// usable generation and must not be replaced by a failed export.
 fn persist_session_stop_context_snapshot(state: &AppState, session_id: &str) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     let worker_id = state
         .sessions
         .lock()
@@ -8393,6 +8606,11 @@ fn handle_command_with_external_access(
                 server_id,
             }));
         }
+        ClientCommand::MemSpacesList => {
+            return Ok(Some(WireEvent::MemSpacesListed {
+                spaces: list_mem_spaces(state)?,
+            }));
+        }
         ClientCommand::MemTemporaryItemsList => {
             let memory_dir = state
                 .mem
@@ -8884,6 +9102,24 @@ fn handle_command_with_external_access(
                     event_replay_floor: event_cursor,
                 });
         }
+        ClientCommand::MemReset {
+            confirm,
+            stop_running,
+        } => {
+            let mut epoch = state
+                .mem_epoch
+                .write()
+                .map_err(|_| "mem_epoch_poisoned".to_string())?;
+            reset_mem_space(state, port, &confirm, stop_running)?;
+            *epoch = epoch.saturating_add(1);
+            state
+                .semantic_delivery
+                .broadcast_baseline_with(|event_cursor| WireEvent::Hello {
+                    snapshot: snapshot_for(state, port),
+                    event_cursor,
+                    event_replay_floor: event_cursor,
+                });
+        }
     }
 
     Ok(None)
@@ -9038,28 +9274,447 @@ fn interrupt_old_mem_sessions_after_worker_shutdown(
     Ok(())
 }
 
+/// Read-only health verdict on one workspace directory: a start would be
+/// clean when the three files a start reads first are either absent (a new
+/// workspace) or parse. A directory that is not a workspace at all (no MEM
+/// files ever written) is reported unhealthy with a reason, never repaired
+/// or refused here; the verdict only informs a choice.
+fn probe_mem_space(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err("mem_space_not_a_directory".into());
+    }
+    let groups = session_groups_path(dir);
+    if groups.exists() && !groups.is_file() {
+        return Err("session_group_store_invalid".into());
+    }
+    for (path, code) in [
+        (&groups, "session_group_store_parse_failed"),
+        (&web_mem_settings_path(dir), "mem_settings_parse_failed"),
+        (
+            &temporary_maintenance_state_path(dir),
+            "temporary_maintenance_state_parse_failed",
+        ),
+    ] {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+            return Err(code.into());
+        }
+    }
+    Ok(())
+}
+
+/// Every directory under the data root that looks like a workspace, with
+/// its verdict; the current one first. Never writes.
+fn list_mem_spaces(state: &AppState) -> Result<Vec<MemSpaceEntry>, String> {
+    let mem = current_mem_state(state)?;
+    let layout = mem.layout.clone();
+    drop(mem);
+    let current = absolute_path(layout.space_dir());
+    // The switchable set is the current workspace's siblings: with a named
+    // space that is the data root, with a direct `--space` directory it is
+    // that directory's parent. A nested directory is never offered (a
+    // workspace inside a workspace is not a switch target), and an
+    // unrelated data root is not scanned.
+    let data_root = if layout.direct_memory_dir().is_some() {
+        current
+            .parent()
+            .map(absolute_path)
+            .ok_or_else(|| "mem_spaces_list_failed:workspace_has_no_parent".to_string())?
+    } else {
+        absolute_path(layout.data_root())
+    };
+    let mut spaces = Vec::new();
+    let entries =
+        std::fs::read_dir(&data_root).map_err(|error| format!("mem_spaces_list_failed:{error}"))?;
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        // Reset backups and set-aside copies are not workspaces to switch to.
+        .filter(|path| {
+            !path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(".reset-backup-"))
+        })
+        .collect();
+    if !dirs.iter().any(|dir| absolute_path(dir) == current) && current.is_dir() {
+        dirs.push(current.clone());
+    }
+    dirs.sort();
+    for dir in dirs {
+        let absolute = absolute_path(&dir);
+        let is_current = absolute == current;
+        // Only directories that are, or once were, a workspace: a directory
+        // with none of the MEM files and no sessions is not offered.
+        let looks_like_space = session_groups_path(&absolute).exists()
+            || web_mem_settings_path(&absolute).exists()
+            || absolute.join("sessions").is_dir();
+        if !looks_like_space && !is_current {
+            continue;
+        }
+        let verdict = probe_mem_space(&absolute);
+        let name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        spaces.push(MemSpaceEntry {
+            mem_reset_confirm_name: name.clone(),
+            name,
+            path: absolute.display().to_string(),
+            current: is_current,
+            healthy: verdict.is_ok(),
+            reason: verdict.err(),
+        });
+    }
+    spaces.sort_by_key(|space| !space.current);
+    Ok(spaces)
+}
+
+/// Moves the current MEM directory aside as `<name>.reset-backup-<ts>`
+/// and continues in a fresh directory at the same path. Nothing is deleted:
+/// the backup holds every Agent, history and setting as they were, and the
+/// new hello reports where it is. Refused unless `confirm` is the
+/// directory's own name, and live work needs `stop_running` like a switch.
+/// The rename happens after every refusal was judged, so a refused reset
+/// moves nothing.
+fn reset_mem_space(
+    state: &AppState,
+    port: u16,
+    confirm: &str,
+    stop_running: bool,
+) -> Result<WebSnapshot, String> {
+    // Sequence (lead-approved): refuse a wrong name -> close admission ->
+    // stop every writer with a bound -> let the old work finish its
+    // bookkeeping in the OLD directory -> rename to a backup -> build the
+    // fresh directory -> hello. Nothing is renamed while a writer is alive,
+    // and a step that fails leaves the old workspace untouched and served.
+    let memory_dir = absolute_path(current_mem_state(state)?.layout.memory_dir());
+    // Once a reset closed MEM writes (a lost lease), nothing reopens it but
+    // a restart on an explicit space: a new reset would build on a directory
+    // this Host no longer owns.
+    mem_write_closed_refusal(state)?;
+    // The Web UI compares the typed text exactly; the Host must not accept a
+    // padded variant the UI would have refused (fail closed on every side).
+    let name = mem_reset_confirm_name(state).ok_or("mem_reset_workspace_name_unavailable")?;
+    if confirm != name {
+        return Err("mem_reset_confirm_mismatch".to_string());
+    }
+    let live_sessions = live_sessions_for_mem_switch(state)?;
+    if !live_sessions.is_empty() && !stop_running {
+        return Err("mem_switch_active_sessions_confirmation_required".to_string());
+    }
+    let _admission = MemAdmissionGuard::close(&state.mem_switch_in_progress);
+    // Stop the writers first; the directory moves only once they are gone.
+    {
+        let mut manager = state
+            .manager
+            .lock()
+            .map_err(|_| "worker_manager_poisoned".to_string())?;
+        if let Err(error) =
+            manager.request_shutdown_all_and_wait_bounded(mem_reset_worker_shutdown_bound())
+        {
+            // The manager is untouched: the old workspace keeps being served,
+            // admission reopens on drop, and the refusal names the step.
+            let reason = format!("mem_reset_worker_shutdown_failed:{error}");
+            state.runtime_log.record(
+                "mem_reset_refused",
+                json!({ "step": "worker_shutdown", "reason": reason }),
+            );
+            return Err(reason);
+        }
+    }
+    interrupt_old_mem_sessions_after_worker_shutdown(state, &live_sessions)?;
+    {
+        let mut mem = state
+            .mem
+            .lock()
+            .map_err(|_| "mem_state_poisoned".to_string())?;
+        // Still the old directory here: the checkpoint lands where it belongs.
+        checkpoint_temporary_maintenance_runtime(&mut mem, Instant::now())?;
+    }
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let backup = memory_dir.with_file_name(format!("{name}.reset-backup-{suffix}"));
+    if backup.exists() {
+        return Err("mem_reset_backup_exists".to_string());
+    }
+    std::fs::rename(&memory_dir, &backup)
+        .map_err(|error| format!("mem_reset_rename_failed:{error}"))?;
+    state.runtime_log.record(
+        "mem_reset",
+        json!({ "backup": backup.display().to_string(), "path": memory_dir.display().to_string() }),
+    );
+    // Test-only: the first rename has succeeded and the fresh directory has
+    // not been created yet; making the parent read-only here makes that
+    // creation fail with a real EACCES (not the rename's).
+    #[cfg(all(test, unix))]
+    if MEM_SWITCH_FAILPOINT.load(std::sync::atomic::Ordering::SeqCst) == 6 {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = memory_dir.parent() {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555));
+        }
+    }
+    let path_text = memory_dir.display().to_string();
+    // The writers are already stopped and the old state is already written:
+    // the switch below only builds the fresh directory, takes its lease and
+    // restores (nothing). Its own stop/checkpoint steps are skipped so no
+    // old-state write can land in the new directory.
+    let mut phase = ResetPhase::Renamed;
+    match switch_mem_space_inner(
+        state,
+        port,
+        &path_text,
+        stop_running,
+        true,
+        MemSwitchPreparation::AlreadyStopped,
+        Some(&mut phase),
+    ) {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) => {
+            // After the rename nothing is ever moved back. A path that was
+            // renamed away and then re-created may already belong to another
+            // process, and a plain rename cannot prove the name stayed free;
+            // so every failure keeps the backup where the rename put it,
+            // closes every MEM writer, and names the phase it failed in.
+            // Only a restart on an explicit space reopens writes.
+            //
+            // The classification is the reset's own phase and nothing else:
+            // the lease stages are set by the typed `LeaseAcquireFailure` and
+            // by the lock-held callback, so no error text decides it.
+            let (reason, refusal) = match phase {
+                ResetPhase::LeaseContended => (
+                    "mem_reset_lease_lost_to_peer",
+                    "mem_reset_rollback_refused_lease_race",
+                ),
+                ResetPhase::LeaseUnavailable => (
+                    "mem_reset_lease_unproven",
+                    "mem_reset_rollback_refused_lease_unproven",
+                ),
+                ResetPhase::Renamed => (
+                    "mem_reset_lease_unproven",
+                    "mem_reset_fresh_directory_failed",
+                ),
+                // A failure after the OS lock was held — including one after
+                // the lock but before the workspace was built (permissions,
+                // first publish) — is a taken lease that failed.
+                ResetPhase::LeaseAcquired | ResetPhase::Constructed | ResetPhase::Published => (
+                    "mem_reset_rollback_refused_lease_taken",
+                    "mem_reset_rollback_refused_lease_taken",
+                ),
+            };
+            state.runtime_log.record(
+                "mem_reset_failed_after_rename",
+                json!({
+                    "step": "fresh_directory",
+                    "error": error,
+                    "phase": format!("{phase:?}"),
+                    "rollback": false,
+                }),
+            );
+            close_mem_writes(state, &memory_dir, reason);
+            // The step that failed travels with the refusal: the user (and
+            // the log) can see what broke.
+            Err(format!("{refusal}:{error}"))
+        }
+    }
+}
+
+/// Test-only fault injection for the steps after a reset's rename; every
+/// failure is classified by the real phase, and each phase needs a real
+/// failure to prove it. 1 = fail while building the fresh workspace (after
+/// its lease was taken), 2 = fail while aligning settings / publishing
+/// (lease held), 3 = another process takes the fresh path's lease first (a
+/// lease race, kept held for the test), 5 = the fresh lease file cannot be
+/// opened (a real OS permission error, not a race), 6 = the parent directory
+/// becomes read-only right after the rename, so creating the fresh directory
+/// fails with a real EACCES before any lease is fetched. Production has no
+/// such switch.
+#[cfg(test)]
+pub(crate) static MEM_SWITCH_FAILPOINT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// The lease a lease-race failpoint holds, so the race outlives the reset.
+#[cfg(test)]
+pub(crate) static MEM_SWITCH_RACE_LEASE: std::sync::Mutex<Option<WebInstanceLease>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn mem_switch_failpoint(step: u8) -> Result<(), String> {
+    if MEM_SWITCH_FAILPOINT.load(std::sync::atomic::Ordering::SeqCst) == step {
+        Err(format!("mem_switch_test_failpoint_{step}"))
+    } else {
+        Ok(())
+    }
+}
+
+/// How long a reset waits for every worker thread to finish before it
+/// refuses. Long enough for an ordinary model round to observe the cancel,
+/// short enough that a stuck transport cannot hold the user's reset.
+const MEM_RESET_WORKER_SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
+
+/// Test-only override in milliseconds (0 = the default bound); the bound is
+/// the one number a reset's refusal timing depends on, and a test must not
+/// wait ten real seconds to see the refusal.
+#[cfg(test)]
+pub(crate) static MEM_RESET_SHUTDOWN_BOUND_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn mem_reset_worker_shutdown_bound() -> Duration {
+    #[cfg(test)]
+    {
+        let millis = MEM_RESET_SHUTDOWN_BOUND_OVERRIDE_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if millis > 0 {
+            return Duration::from_millis(millis);
+        }
+    }
+    MEM_RESET_WORKER_SHUTDOWN_BOUND
+}
+
+/// Whether `switch_mem_space_inner` must stop the old writers and checkpoint
+/// the old state itself (a switch) or arrives with both already done (a
+/// reset, whose steps have to happen before the directory is renamed).
+#[derive(Clone)]
+enum MemSwitchPreparation {
+    StopAndCheckpoint,
+    /// The reset's own progress through the steps after its rename, on the
+    /// reset's stack: a failure is classified by phase, never by guessing
+    /// from a path name. Nothing is shared, so nothing can be read stale.
+    AlreadyStopped,
+}
+
+/// How far a reset got, advanced by the reset itself on its own stack. The
+/// failure classification reads this and nothing else — never an error text:
+/// once the fresh path's OS lease is held a failure is "lease taken"; before
+/// that it is a lost race (`LeaseContended`), a lease fetch that failed before
+/// the lock (`LeaseUnavailable`), or a preparation step that failed before any
+/// lease was fetched (`Renamed`). No reset failure moves the backup back,
+/// whatever the phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResetPhase {
+    /// The old directory was renamed to its backup; nothing else happened yet
+    /// (only failures of the pre-lease preparation, such as creating the
+    /// fresh directory, can leave it here).
+    Renamed,
+    /// The fresh path's OS lease is held by another process: the fetch lost
+    /// the race and nothing on that path was built, moved or changed.
+    LeaseContended,
+    /// The lease fetch failed before the OS lock was held (the lease file
+    /// could not be opened or locked): whether that path belongs to someone
+    /// else is unproven.
+    LeaseUnavailable,
+    /// The fresh path's OS lease is held (advanced the moment the lock is
+    /// taken, before permissions and the first publish — a later failure
+    /// leaves the lock released with the dropped handle, but this Host did
+    /// hold it).
+    LeaseAcquired,
+    /// The fresh workspace was built under that lease.
+    Constructed,
+    /// The fresh lease was published; the switch completed.
+    Published,
+}
+
+impl ResetPhase {
+    fn lease_acquired(&self) -> bool {
+        matches!(
+            self,
+            ResetPhase::LeaseAcquired | ResetPhase::Constructed | ResetPhase::Published
+        )
+    }
+}
+
 fn switch_mem_space(
     state: &AppState,
     port: u16,
     path: &str,
     stop_running: bool,
 ) -> Result<WebSnapshot, String> {
+    // A switch checkpoints the OLD directory first; after a lost lease that
+    // directory is not this Host's, so no switch is possible until restart.
+    mem_write_closed_refusal(state)?;
+    switch_mem_space_inner(
+        state,
+        port,
+        path,
+        stop_running,
+        false,
+        MemSwitchPreparation::StopAndCheckpoint,
+        None,
+    )
+}
+
+/// `force` re-reads the workspace at `path` even when it is the current
+/// one: a reset renames the directory and continues at the same path, so
+/// the current and next paths are equal by design.
+fn switch_mem_space_inner(
+    state: &AppState,
+    port: u16,
+    path: &str,
+    stop_running: bool,
+    force: bool,
+    preparation: MemSwitchPreparation,
+    // The reset's phase cell; `None` for a switch. Advanced only here, on
+    // the caller's stack, so the rollback decision is never stale.
+    mut phase: Option<&mut ResetPhase>,
+) -> Result<WebSnapshot, String> {
     let requested_path = Path::new(path);
-    let mut next_mem = if requested_path.is_absolute() {
-        WebMemState::from_directory_with_debug_defaults(requested_path, state.debug.is_some())?
+    // Path arithmetic only: the target layout is computed without touching the
+    // filesystem. Nothing is created, chmodded, quarantined or repaired until
+    // the target's OS lease is held by this Host, so a directory owned by
+    // another process is left exactly as it is.
+    let data_root = current_mem_state(state)?.layout.data_root().to_path_buf();
+    let next_layout = if requested_path.is_absolute() {
+        let memory_dir = validate_web_mem_directory(requested_path)?;
+        RuntimeDataLayout::from_memory_dir(memory_dir.clone(), memory_dir)
     } else {
         validate_web_space_name(path)?;
-        let data_root = current_mem_state(state)?.layout.data_root().to_path_buf();
-        WebMemState::new_with_debug_defaults(data_root, path.to_string(), state.debug.is_some())?
+        RuntimeDataLayout::new(data_root, path.to_string())
     };
     let current_path = absolute_path(current_mem_state(state)?.layout.space_dir());
-    let next_path = absolute_path(next_mem.layout.space_dir());
-    if current_path == next_path {
+    let next_path = absolute_path(next_layout.space_dir());
+    if current_path == next_path && !force {
         return Ok(snapshot_for(state, port));
     }
     let live_sessions = live_sessions_for_mem_switch(state)?;
     if !live_sessions.is_empty() && !stop_running {
         return Err("mem_switch_active_sessions_confirmation_required".to_string());
+    }
+    let target_memory_dir = next_layout.memory_dir();
+    // A target that does not exist yet gets its directory skeleton so the
+    // lease file has a parent; an existing directory is left untouched (no
+    // chmod, no recovery pass, no index repair) until the lease proves it is
+    // ours.
+    if !target_memory_dir.exists() {
+        std::fs::create_dir_all(&target_memory_dir).map_err(|error| {
+            format!(
+                "mem_directory_create_failed:{}:{error}",
+                target_memory_dir.display()
+            )
+        })?;
+    }
+    // Test-only: another process takes the target path's lease first and
+    // keeps holding it.
+    #[cfg(test)]
+    if MEM_SWITCH_FAILPOINT.load(std::sync::atomic::Ordering::SeqCst) == 3 {
+        let held = WebInstanceLease::acquire(&target_memory_dir.join("web_instance.json"))
+            .map_err(|error| format!("mem_switch_test_race_lease_failed:{error}"))?;
+        *MEM_SWITCH_RACE_LEASE.lock().unwrap() = Some(held);
+    }
+    // Test-only: the lease file cannot be opened by this process (a real OS
+    // permission error, not a race). Whether anyone else owns that path is
+    // then unproven, which is a different boundary from a lost lease race.
+    #[cfg(all(test, unix))]
+    if MEM_SWITCH_FAILPOINT.load(std::sync::atomic::Ordering::SeqCst) == 5 {
+        use std::os::unix::fs::PermissionsExt;
+        let lease_path = target_memory_dir.join("web_instance.json");
+        std::fs::write(&lease_path, b"")
+            .map_err(|error| format!("mem_switch_test_unopenable_lease_failed:{error}"))?;
+        std::fs::set_permissions(&lease_path, std::fs::Permissions::from_mode(0o000))
+            .map_err(|error| format!("mem_switch_test_unopenable_lease_failed:{error}"))?;
     }
     let running_instance_info = state
         .web_instance
@@ -9067,31 +9722,114 @@ fn switch_mem_space(
         .map_err(|_| "web_instance_poisoned".to_string())?
         .info()
         .clone();
-    let mut next_web_instance =
-        WebInstanceLease::acquire(&web_instance_path(&next_mem)).map_err(|error| {
-            friendly_web_instance_error(error, next_mem.layout.data_root(), &next_mem.space)
-        })?;
+    // The phase advances the moment the OS lock is held, not when `acquire`
+    // returns: a failed publish leaves the lock taken, and that is "lease
+    // acquired" for the rollback decision.
+    let lease_path = target_memory_dir.join("web_instance.json");
+    let acquire_result = {
+        let phase_cell = phase.as_deref_mut();
+        WebInstanceLease::acquire_with(&lease_path, || {
+            if let Some(phase) = phase_cell {
+                *phase = ResetPhase::LeaseAcquired;
+            }
+        })
+    };
+    let mut next_web_instance = match acquire_result {
+        Ok(lease) => lease,
+        Err(failure) => {
+            // The stage comes from the typed failure (and from the phase the
+            // lock-held callback already advanced), never from an error text.
+            if let Some(phase) = phase.as_deref_mut() {
+                if !phase.lease_acquired() {
+                    *phase = match failure {
+                        LeaseAcquireFailure::Contended => ResetPhase::LeaseContended,
+                        // The lease fetch failed before the OS lock: the
+                        // path's ownership is unproven.
+                        LeaseAcquireFailure::BeforeLock(_) => ResetPhase::LeaseUnavailable,
+                        // Defensive: a failure after the lock was held is
+                        // always "lease acquired" (the callback advanced the
+                        // phase before it).
+                        LeaseAcquireFailure::AfterLock(_) => ResetPhase::LeaseAcquired,
+                    };
+                }
+            }
+            let error = failure.message();
+            // A reset that lost the race for its own fresh path to another
+            // process must not move or build that directory: the other holder
+            // owns it.
+            if phase.is_some() && error == "web_instance_in_use" {
+                return Err("mem_reset_fresh_lease_in_use".to_string());
+            }
+            return Err(friendly_web_instance_error(
+                error,
+                next_layout.data_root(),
+                next_layout.space(),
+            ));
+        }
+    };
+    // Test-only: fail while building the fresh workspace, after its lease
+    // was taken.
+    #[cfg(test)]
+    mem_switch_failpoint(1)?;
+    // The lease is ours: only now is the target workspace built (permissions
+    // tightened, damaged files quarantined, the session index repaired). A
+    // directory held by another process never reaches this point.
+    let mut next_mem = if requested_path.is_absolute() {
+        WebMemState::from_directory_with_debug_defaults(requested_path, state.debug.is_some())?
+    } else {
+        WebMemState::new_with_debug_defaults(
+            next_layout.data_root().to_path_buf(),
+            path.to_string(),
+            state.debug.is_some(),
+        )?
+    };
+    if let Some(phase) = phase.as_deref_mut() {
+        *phase = ResetPhase::Constructed;
+    }
+    #[cfg(test)]
+    mem_switch_failpoint(2)?;
     align_owned_settings(&mut next_mem, state.debug.is_some())?;
     next_web_instance.publish(&running_instance_info)?;
+    if let Some(phase) = phase {
+        *phase = ResetPhase::Published;
+    }
     apply_instance_resource_caps_from_mem(&next_mem);
-    let old_manager = {
-        let mut manager = state
-            .manager
-            .lock()
-            .map_err(|_| "worker_manager_poisoned".to_string())?;
-        for worker_id in manager
-            .statuses()
-            .into_iter()
-            .map(|status| status.identity.worker_id)
-            .collect::<Vec<_>>()
-        {
-            let _ = manager.request_shutdown(&worker_id);
+    match preparation {
+        MemSwitchPreparation::StopAndCheckpoint => {
+            let old_manager = {
+                let mut manager = state
+                    .manager
+                    .lock()
+                    .map_err(|_| "worker_manager_poisoned".to_string())?;
+                for worker_id in manager
+                    .statuses()
+                    .into_iter()
+                    .map(|status| status.identity.worker_id)
+                    .collect::<Vec<_>>()
+                {
+                    let _ = manager.request_shutdown(&worker_id);
+                }
+                std::mem::take(&mut *manager)
+            };
+            let shutdown_result = old_manager.shutdown_all();
+            interrupt_old_mem_sessions_after_worker_shutdown(state, &live_sessions)?;
+            shutdown_result
+                .map_err(|error| format!("mem_switch_worker_shutdown_failed:{error}"))?;
         }
-        std::mem::take(&mut *manager)
-    };
-    let shutdown_result = old_manager.shutdown_all();
-    interrupt_old_mem_sessions_after_worker_shutdown(state, &live_sessions)?;
-    shutdown_result.map_err(|error| format!("mem_switch_worker_shutdown_failed:{error}"))?;
+        MemSwitchPreparation::AlreadyStopped => {
+            // The reset stopped every writer and wrote the old state's
+            // bookkeeping before the rename; the manager it left behind has
+            // no live worker to join.
+            let old_manager = {
+                let mut manager = state
+                    .manager
+                    .lock()
+                    .map_err(|_| "worker_manager_poisoned".to_string())?;
+                std::mem::take(&mut *manager)
+            };
+            let _ = old_manager.shutdown_all_detached();
+        }
+    }
     {
         let mut sessions = state
             .sessions
@@ -9108,7 +9846,9 @@ fn switch_mem_space(
             .lock()
             .map_err(|_| "mem_state_poisoned".to_string())?;
         let switched_at = Instant::now();
-        checkpoint_temporary_maintenance_runtime(&mut mem, switched_at)?;
+        if matches!(preparation, MemSwitchPreparation::StopAndCheckpoint) {
+            checkpoint_temporary_maintenance_runtime(&mut mem, switched_at)?;
+        }
         next_mem.temporary_maintenance.checkpoint_started_at = switched_at;
         *mem = next_mem;
     }
@@ -11390,6 +12130,7 @@ fn append_history_record(
     session_id: &str,
     record: &ChatHistoryRecord,
 ) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     // History appends are the hot path. They never trigger repository/MEM-wide
     // scans; retention and capacity work runs only from explicit Settings
     // commands.
@@ -11439,6 +12180,7 @@ fn persist_restored_session_runtime_cache(
     state: &AppState,
     stored: &StoredSession,
 ) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     let (profile, env, env_overrides) = {
         let sessions = state
             .sessions
@@ -12053,6 +12795,7 @@ fn timers_path(state: &AppState, session_id: &str) -> Result<PathBuf, String> {
 }
 
 fn persist_timers(state: &AppState, session_id: &str) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     let timers = state
         .sessions
         .lock()
@@ -13565,6 +14308,7 @@ fn evict_oldest_mem_mail_locked(
 /// in this MEM is reconciled in one pass so a deleted block cannot stay visible
 /// in a session that is not currently ticking.
 fn drop_mem_mail_index_entries(state: &AppState, ids: &HashSet<String>) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     let sessions_dir = current_session_store(state)?.sessions_dir();
     let entries = match std::fs::read_dir(sessions_dir) {
         Ok(entries) => entries,
@@ -13775,6 +14519,7 @@ fn store_mem_mail_with_budget(
     mail: &MemMail,
     enforce_budget: bool,
 ) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     let dir = mem_mail_dir(state)?;
     let _io_guard = state
         .mem_mail_runtime
@@ -14282,6 +15027,7 @@ fn save_mailbox_state(
     session_id: &str,
     mailbox: &MailboxState,
 ) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     let path = mailbox_state_path(state, session_id)?;
     save_mailbox_state_at(&path, mailbox)?;
     state
@@ -14428,6 +15174,11 @@ fn mailbox_tick(state: &AppState) {
         .session_restore_in_progress
         .load(std::sync::atomic::Ordering::SeqCst)
     {
+        return;
+    }
+    // A Host that lost its lease must not persist mail bodies, indexes or
+    // receipts into a directory it no longer owns.
+    if mem_ownership_refusal(state).is_err() {
         return;
     }
     let now = now_ms();
@@ -14879,6 +15630,7 @@ fn deliver_incoming_mail_with_card(
     sender_id: &str,
     mail_id: &str,
 ) -> Result<(), String> {
+    mem_admission_refusal(state)?;
     let card = incoming_mail_card(state, session_id, self_name, sender_id, mail_id);
     let turn_active = state
         .sessions
@@ -14933,6 +15685,7 @@ fn deliver_mailbox_prompt(
     text: &str,
     entry_kind: &str,
 ) -> Result<(), String> {
+    mem_admission_refusal(state)?;
     let turn_active = state
         .sessions
         .lock()
@@ -16037,6 +16790,11 @@ fn deliver_timer_fire(
     fire_text: &str,
     queue_timeout_minutes: u64,
 ) -> bool {
+    // A reset in flight refuses the fire; the caller parks the timer as
+    // `delivery_failed` (visible, re-enablable) instead of losing it.
+    if mem_admission_refusal(state).is_err() {
+        return false;
+    }
     let turn_active = state
         .sessions
         .lock()
@@ -16481,11 +17239,38 @@ fn load_message_queue_resilient(
     match load_message_queue(state, session_id) {
         Ok(queue) => queue,
         Err(error) => {
+            // A set-aside queue is reported like every other quarantined
+            // MEM file: the backup exists, so the start is `degraded` and the
+            // Web shows it. The queue's own path carries the session id, so
+            // the diagnostic names the kind and the session, not the file.
+            let mut backup_path = None;
+            let mut original = None;
             if let Ok(path) = next_turn_intents_path(state, session_id) {
                 if path.exists() {
                     let backup =
                         path.with_extension(format!("corrupt-{}", unique_web_id("message-queue")));
-                    let _ = std::fs::rename(&path, &backup);
+                    if std::fs::rename(&path, &backup).is_ok() {
+                        backup_path = Some(backup.display().to_string());
+                        original = Some(path.display().to_string());
+                    }
+                }
+            }
+            if let (Some(backup_path), Some(original)) = (backup_path, original) {
+                // Restore can run while another thread holds the MEM lock
+                // and waits on this one; a diagnostic must never deadlock,
+                // so the push is best-effort and the warning line below
+                // still names the file.
+                if let Ok(mut mem) = state.mem.try_lock() {
+                    mem.diagnostics.push(MemDiagnostic {
+                        kind: "message_queue".to_string(),
+                        file: original,
+                        backup_path: Some(backup_path.clone()),
+                        message: format!("message_queue_restore_failed:{error}"),
+                    });
+                } else {
+                    eprintln!(
+                        "[timem_web_warning] message_queue_diagnostic_skipped_mem_busy session_id={session_id:?} backup={backup_path}"
+                    );
                 }
             }
             eprintln!("[timem_web_warning] message_queue_restore_failed session_id={session_id:?} reason={error}");
@@ -16495,6 +17280,7 @@ fn load_message_queue_resilient(
 }
 
 fn persist_message_queue(state: &AppState, session_id: &str) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     let queue = state
         .sessions
         .lock()
@@ -16991,6 +17777,7 @@ fn publish_groups_updated(state: &AppState) -> Result<(), String> {
 }
 
 fn persist_web_session(state: &AppState, session_id: &str) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     // Keep the Session locked through the write so a concurrent metadata
     // save cannot restore a snapshot taken before a System prompt edit.
     let sessions = state
@@ -17019,6 +17806,7 @@ fn restore_previous_session(state: &AppState, session_id: &str, previous: WebSes
 }
 
 fn persist_web_session_candidate(state: &AppState, session: &WebSession) -> Result<(), String> {
+    mem_ownership_refusal(state)?;
     let stored = stored_session_from_web_session(state, session);
     current_session_store(state)?.upsert_session(&stored)
 }
@@ -17114,6 +17902,135 @@ fn stored_session_from_web_session_with_store(
             .work_instruction_selection
             .as_ref()
             .map(|selection| selection.iter().cloned().collect()),
+    }
+}
+
+/// The workspace's own name as `mem_reset` compares it: the final path
+/// component of the memory directory, verbatim. `None` when the directory
+/// has no name to confirm (the reset refuses with the same condition).
+fn mem_reset_confirm_name(state: &AppState) -> Option<String> {
+    let memory_dir = absolute_path(current_mem_state(state).ok()?.layout.memory_dir());
+    memory_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+}
+
+/// The one admission check for a workspace reset in flight. Shared by the
+/// browser command path, mail/timer/admin delivery, so a reset never races
+/// a writer it did not stop.
+/// This Host no longer holds a lease on `memory_dir`: release its old lease
+/// (so it neither blocks the peer nor is believed by itself), record why,
+/// push the diagnostic every `hello` carries, and close every MEM writer
+/// (`mem_admission_refusal`). The loaded state stays readable; data stays on
+/// disk where the rename left it. Only a restart on an explicit space
+/// reopens writes.
+fn close_mem_writes(state: &AppState, memory_dir: &Path, reason: &str) {
+    if let Ok(mut lease) = state.web_instance.lock() {
+        lease.release_lock();
+    } else {
+        eprintln!("[timem_web_warning] mem_reset_lease_release_skipped_poisoned");
+    }
+    match state.mem.lock() {
+        Ok(mut mem) => {
+            mem.unavailable = Some(reason.to_string());
+            mem.diagnostics.push(MemDiagnostic {
+                kind: reason.to_string(),
+                file: memory_dir.display().to_string(),
+                backup_path: None,
+                message: format!("{reason}:restart_timem_on_an_explicit_space_to_reopen_writes"),
+            });
+        }
+        Err(_) => eprintln!("[timem_web_warning] mem_reset_lease_lost_state_unavailable"),
+    }
+    state
+        .mem_write_closed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    state.runtime_log.record(
+        "mem_reset_write_closed",
+        json!({ "path": memory_dir.display().to_string(), "reason": reason }),
+    );
+}
+
+fn mem_admission_refusal(state: &AppState) -> Result<(), String> {
+    if state
+        .mem_switch_in_progress
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err("mem_switch_in_progress".to_string());
+    }
+    // A Host that no longer holds a lease on its directory keeps serving what
+    // it loaded, but every writer into MEM is refused: the path on disk is
+    // not its own any more (or no longer exists).
+    mem_ownership_refusal(state)
+}
+
+/// Refuse only when this Host lost its lease (not while a reset is merely
+/// in flight: the reset itself writes the OLD directory's bookkeeping under
+/// `mem_switch_in_progress`). Every persistence tail calls this so nothing
+/// that was already running can land in a directory this Host no longer owns.
+fn mem_write_closed_refusal(state: &AppState) -> Result<(), String> {
+    if state
+        .mem_write_closed
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(mem_unavailable_code(state));
+    }
+    Ok(())
+}
+
+/// The commit fence for every MEM writer: the Host must still own the path it
+/// is about to write. A writer can lose that ownership in flight — a reset
+/// whose rollback is refused releases this Host's old lease
+/// (`close_mem_writes`) — so passing admission once is not enough: a writer
+/// that took the switch barrier re-asks this right before it writes.
+fn mem_ownership_refusal(state: &AppState) -> Result<(), String> {
+    mem_write_closed_refusal(state)?;
+    // The OS lease is the ownership itself, not a cached flag: `false` means
+    // this Host let the directory go (or never got it), and another process
+    // may own it now.
+    if !state
+        .web_instance
+        .lock()
+        .map(|lease| lease.lock_held())
+        .unwrap_or(false)
+    {
+        return Err(mem_unavailable_code(state));
+    }
+    Ok(())
+}
+
+/// The refusal code for a closed MEM: the reason recorded when the lease was
+/// lost or the reset failed after its rename (`mem_reset_lease_lost_to_peer`,
+/// `mem_reset_lease_unproven`, `mem_reset_rollback_refused_lease_taken`).
+/// Never empty once `mem_write_closed` is set.
+fn mem_unavailable_code(state: &AppState) -> String {
+    state
+        .mem
+        .lock()
+        .ok()
+        .and_then(|mem| mem.unavailable.clone())
+        .unwrap_or_else(|| "mem_workspace_unavailable".to_string())
+}
+
+/// Closes admission for a reset and reopens it on drop, so an early return
+/// (refusal, timeout, failed rename) can never leave the Host locked.
+struct MemAdmissionGuard {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl MemAdmissionGuard {
+    fn close(flag: &Arc<std::sync::atomic::AtomicBool>) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self {
+            flag: Arc::clone(flag),
+        }
+    }
+}
+
+impl Drop for MemAdmissionGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -25290,6 +26207,11 @@ fn resubmit_unconsumed_supplements(
     } else {
         None
     };
+    // Holding the barrier is not ownership: if this Host lost its MEM lease
+    // while the turn was ending, the external handoffs are not re-admitted.
+    if _admission.is_some() && mem_ownership_refusal(state).is_err() {
+        supplements.retain(|item| item.external_request_id.is_none());
+    }
     supplements.retain(|item| {
         item.external_request_id
             .as_deref()
@@ -25994,6 +26916,15 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             debug_mode: state.debug.is_some(),
             performance_trace: state.runtime_log.enabled(),
             restoring,
+            mem_status: if current_mem_state(state).is_ok_and(|mem| !mem.diagnostics.is_empty()) {
+                "degraded"
+            } else {
+                "ok"
+            },
+            mem_diagnostic: current_mem_state(state)
+                .map(|mem| mem.diagnostics.clone())
+                .unwrap_or_default(),
+            mem_reset_confirm_name: mem_reset_confirm_name(state).unwrap_or_default(),
             mem,
             runtime_options,
             session_env_defaults,

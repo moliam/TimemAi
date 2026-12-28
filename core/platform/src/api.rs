@@ -19,8 +19,14 @@ static POWERSHELL_HOST_ENVIRONMENT: OnceLock<String> = OnceLock::new();
 /// Opens a single-writer lease file while allowing concurrent diagnostic reads.
 ///
 /// Contention is normalized to `ErrorKind::WouldBlock`; callers own only their
-/// domain-specific error text, while permission/share/locking policy stays in
-/// the platform backend.
+/// domain-specific error text, while share/locking policy stays in the platform
+/// backend.
+///
+/// Contract: this returns as soon as the OS lease is held. Nothing fallible
+/// happens after the lock is taken, so `Err` always means the lease is NOT
+/// held. Tightening the held file's permissions is a separate step
+/// (`tighten_lease_permissions`) the holder performs on the returned handle,
+/// so a failure there is never mistaken for "the lease was not obtained".
 pub fn open_diagnostic_file_lease(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     return crate::shared::open_diagnostic_file_lease(path);
@@ -33,6 +39,23 @@ pub fn open_diagnostic_file_lease(path: &Path) -> std::io::Result<std::fs::File>
             .read(true)
             .write(true)
             .open(path)
+    }
+}
+
+/// Tightens the permissions of a lease file this process already holds an OS
+/// lock on (0600 on Unix; a no-op where the platform has no such mode).
+///
+/// Kept separate from `open_diagnostic_file_lease` on purpose: the OS lock is
+/// held while this runs, so an `Err` here means "the lease was acquired and
+/// its initialisation failed", which the caller must classify as a taken
+/// lease (the failed handle is dropped, releasing the lock again).
+pub fn tighten_lease_permissions(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return crate::shared::tighten_lease_permissions(file);
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
     }
 }
 

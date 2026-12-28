@@ -7606,3 +7606,38 @@ fn emit_content_rejects_closed_worker_channel() {
     let event = agent_core::host::memo_topic_event_with_op("s", None, "test");
     assert!(!TurnUi::post_local_content(&mut ui, &event));
 }
+
+/// A worker that already stopped counts as stopped: a reset waiting for
+/// every writer to finish must not be refused because one had exited earlier.
+#[test]
+fn bounded_shutdown_of_an_already_stopped_worker_succeeds() {
+    let dir = tmp_dir("bounded_shutdown_stopped");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "session_worker_bounded_stopped", 4),
+        CancellableCountingModel {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        },
+    );
+    let handle = worker.handle();
+    let _ = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+    worker
+        .request_shutdown_and_wait_bounded(Duration::from_secs(2))
+        .expect("the worker stops within the bound");
+    // Second call on the same, now stopped, worker: still a success.
+    worker
+        .request_shutdown_and_wait_bounded(Duration::from_secs(1))
+        .expect("a stopped worker is the state this call wants");
+    let _ = handle;
+}

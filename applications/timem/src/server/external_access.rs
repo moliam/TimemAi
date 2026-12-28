@@ -1239,6 +1239,17 @@ fn persist(
     {
         return Err(CONFLICT);
     }
+    // The barrier alone does not make this directory ours: a reset whose
+    // rollback was refused closes MEM writes and releases this Host's lease
+    // without bumping the epoch, so the same-epoch check above passes. Verify
+    // ownership (and admission) after the barrier and before any write.
+    if let Err(error) = super::mem_admission_refusal(state) {
+        return Err(if error == "mem_switch_in_progress" {
+            CONFLICT
+        } else {
+            UNAVAILABLE
+        });
+    }
     let store = current_session_store(state).map_err(|_| UNAVAILABLE)?;
     let mut sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
     let session = sessions.get_mut(id).ok_or(NOT_FOUND)?;
@@ -1665,11 +1676,19 @@ fn adopt(
     if !session.external_access.reconnect_requested(profile) {
         let mut next = session.external_access.clone();
         next.feishu_reconnect.push(profile.to_owned());
-        match store.and_then(|store| {
-            let mut stored = stored_session_from_web_session_with_store(&store, session);
-            stored.external_access.clone_from(&next);
-            store.upsert_session(&stored)
-        }) {
+        // A lost MEM lease closes writes: keep the connection (the user
+        // approved it) but never persist the intent into a directory this
+        // Host no longer owns.
+        let persisted = if super::mem_ownership_refusal(state).is_ok() {
+            store.and_then(|store| {
+                let mut stored = stored_session_from_web_session_with_store(&store, session);
+                stored.external_access.clone_from(&next);
+                store.upsert_session(&stored)
+            })
+        } else {
+            Err("mem_workspace_unavailable".to_string())
+        };
+        match persisted {
             Ok(()) => session.external_access = next,
             Err(error) => state.runtime_log.record(
                 "external_reconnect_intent_persistence_failed",

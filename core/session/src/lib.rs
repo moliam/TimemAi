@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 pub use timem_ui_contract::commands::ToolGenRequest;
@@ -1744,7 +1744,68 @@ impl CoreSessionWorkerHandle {
 pub struct CoreSessionWorker {
     handle: CoreSessionWorkerHandle,
     event_rx: Receiver<CoreSessionWorkerEvent>,
-    join: Option<JoinHandle<()>>,
+    join: Arc<WorkerJoin>,
+}
+
+/// The worker thread's join handle behind a shared cell: an owning shutdown
+/// takes the handle, while a caller that must not block forever (a workspace
+/// reset waiting for every writer to stop) waits on the completion flag with
+/// a bound and leaves the thread to finish on its own.
+#[derive(Default)]
+struct WorkerJoin {
+    handle: Mutex<Option<JoinHandle<()>>>,
+    finished: Mutex<WorkerJoinState>,
+    finished_signal: Condvar,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum WorkerJoinState {
+    #[default]
+    Running,
+    Finished,
+    Panicked,
+}
+
+impl WorkerJoin {
+    fn take(&self) -> Option<JoinHandle<()>> {
+        self.handle.lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    fn mark(&self, state: WorkerJoinState) {
+        if let Ok(mut guard) = self.finished.lock() {
+            *guard = state;
+        }
+        self.finished_signal.notify_all();
+    }
+
+    /// Waits until the thread has finished, or the bound passes. Returns
+    /// `Ok(())` when finished, `Err(panicked)` when the thread panicked, and
+    /// `Err(timeout)` when it is still running.
+    fn wait_bounded(&self, timeout: Duration) -> Result<(), String> {
+        let started = Instant::now();
+        let mut guard = match self.finished.lock() {
+            Ok(guard) => guard,
+            Err(_) => return Err("core_session_worker_join_poisoned".to_string()),
+        };
+        loop {
+            match *guard {
+                WorkerJoinState::Finished => return Ok(()),
+                WorkerJoinState::Panicked => {
+                    return Err("core_session_worker_thread_panicked".to_string())
+                }
+                WorkerJoinState::Running => {}
+            }
+            let remaining = match timeout.checked_sub(started.elapsed()) {
+                Some(remaining) => remaining,
+                None => return Err("core_session_worker_shutdown_timeout".to_string()),
+            };
+            let (next, _) = match self.finished_signal.wait_timeout(guard, remaining) {
+                Ok(pair) => pair,
+                Err(_) => return Err("core_session_worker_join_poisoned".to_string()),
+            };
+            guard = next;
+        }
+    }
 }
 
 struct ManagedSessionWorker {
@@ -2155,6 +2216,28 @@ impl CoreSessionWorkerManager {
         } else {
             Ok(())
         }
+    }
+
+    /// Signals every worker to stop and waits, with one bound for all of
+    /// them, until their threads have finished. The manager is kept: on a
+    /// timeout the caller still owns it and can keep serving the old
+    /// workspace. `shutdown_all` afterwards finishes what this started.
+    pub fn request_shutdown_all_and_wait_bounded(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        for managed in self.workers.values_mut() {
+            let _ = managed.worker.handle().request_shutdown();
+            managed.state = CoreSessionWorkerLifecycleState::Stopping;
+        }
+        for managed in self.workers.values() {
+            let remaining = timeout.checked_sub(started.elapsed()).unwrap_or_default();
+            managed
+                .worker
+                .request_shutdown_and_wait_bounded(remaining)?;
+        }
+        Ok(())
     }
 
     pub fn shutdown_all_detached(self) -> Result<(), String> {
@@ -2763,7 +2846,10 @@ impl CoreSessionWorker {
         Self {
             handle,
             event_rx,
-            join: Some(join),
+            join: Arc::new(WorkerJoin {
+                handle: Mutex::new(Some(join)),
+                ..WorkerJoin::default()
+            }),
         }
     }
 
@@ -2775,17 +2861,56 @@ impl CoreSessionWorker {
         &self.event_rx
     }
 
-    pub fn shutdown(mut self) -> Result<(), String> {
+    pub fn shutdown(self) -> Result<(), String> {
         self.handle.cancel_current_turn();
         let _ = self.handle.request_shutdown();
         if let Some(join) = self.join.take() {
-            join.join()
-                .map_err(|_| "core_session_worker_thread_panicked".to_string())?;
+            let joined = join.join();
+            self.join.mark(if joined.is_ok() {
+                WorkerJoinState::Finished
+            } else {
+                WorkerJoinState::Panicked
+            });
+            joined.map_err(|_| "core_session_worker_thread_panicked".to_string())?;
+        } else {
+            // Someone else already took the handle (a bounded wait in flight):
+            // the thread's own completion is the only honest signal.
+            self.join.wait_bounded(Duration::from_secs(5))?;
         }
         Ok(())
     }
 
-    pub fn shutdown_detached(mut self) {
+    /// Asks the worker to stop and waits for its thread with a bound. A model
+    /// request that never returns keeps the thread past the cancel signal; a
+    /// caller that must not move the directory out from under a live worker
+    /// (a workspace reset) learns that in time instead of waiting forever.
+    /// On timeout the worker keeps shutting down on its own; the caller is
+    /// told and keeps its own state (nothing is consumed here).
+    pub fn request_shutdown_and_wait_bounded(&self, timeout: Duration) -> Result<(), String> {
+        self.handle.cancel_current_turn();
+        // A worker whose command channel is already closed has stopped: that
+        // is the state this call wants, not a failure of it.
+        if let Err(error) = self.handle.request_shutdown() {
+            if error != "core_session_worker_stopped" {
+                return Err(error);
+            }
+        }
+        let Some(join) = self.join.take() else {
+            return self.join.wait_bounded(timeout);
+        };
+        let shared = Arc::clone(&self.join);
+        std::thread::spawn(move || {
+            let joined = join.join();
+            shared.mark(if joined.is_ok() {
+                WorkerJoinState::Finished
+            } else {
+                WorkerJoinState::Panicked
+            });
+        });
+        self.join.wait_bounded(timeout)
+    }
+
+    pub fn shutdown_detached(self) {
         self.handle.cancel_current_turn();
         let _ = self.handle.request_shutdown();
         let _ = self.join.take();
@@ -2797,7 +2922,12 @@ impl Drop for CoreSessionWorker {
         self.handle.cancel_current_turn();
         let _ = self.handle.request_shutdown();
         if let Some(join) = self.join.take() {
-            let _ = join.join();
+            let joined = join.join();
+            self.join.mark(if joined.is_ok() {
+                WorkerJoinState::Finished
+            } else {
+                WorkerJoinState::Panicked
+            });
         }
     }
 }
