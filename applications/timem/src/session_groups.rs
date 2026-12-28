@@ -297,6 +297,15 @@ pub struct TeamMember {
     pub role: Option<TeamRoleKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
+    /// The role's display label as of the member's last role change: for an
+    /// active member the current name of its role (it follows a rename), for
+    /// an archived member the name the role carried when the member left
+    /// (the archived row keeps a readable label after the role itself is
+    /// removed). Absent on records written before role edits; the projection
+    /// then falls back to the role's current name, else to the member's own
+    /// display name. Never an authority: identity stays the role key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_name: Option<String>,
     #[serde(default)]
     pub archived: bool,
 }
@@ -393,6 +402,26 @@ impl SessionGroup {
         }
     }
 
+    /// The label the product shows for this member's role: its role's
+    /// current name while the team still defines the role (an active member
+    /// is shown under a renamed role's new name at once, so an archived one
+    /// is too); for an archived member of a role since removed, the label
+    /// kept on the member. A record from before role edits carries no kept
+    /// label: the member's own display name (`<label>-<index>`) yields it,
+    /// so an archived row never shows an empty role.
+    pub fn member_role_name<'a>(&'a self, member: &'a TeamMember) -> Option<&'a str> {
+        let key = member.role.as_ref()?;
+        self.role_label(key)
+            .or(member.role_name.as_deref())
+            .or_else(|| {
+                member
+                    .display_name
+                    .as_deref()
+                    .and_then(|name| name.rsplit_once('-'))
+                    .map(|(label, _)| label)
+            })
+    }
+
     /// The order the product lists a role in: the built-in roles first in
     /// their own order, then the team-defined roles in definition order.
     pub fn role_rank(&self, role_key: &TeamRoleKey) -> usize {
@@ -475,6 +504,12 @@ pub struct TeamMemberSummary {
     pub role: Option<TeamRoleKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
+    /// The label to show for `role`: the role's current name for an active
+    /// member, the kept label for an archived member of a role since
+    /// removed. Absent for a member without a role (a team awaiting its
+    /// mapping). Clients read this first and fall back to `roles[]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_name: Option<String>,
     #[serde(default)]
     pub archived: bool,
 }
@@ -498,6 +533,7 @@ impl From<&SessionGroup> for SessionGroupSummary {
                 .members
                 .iter()
                 .map(|member| TeamMemberSummary {
+                    role_name: group.member_role_name(member).map(str::to_string),
                     session_id: member.session_id.clone(),
                     display_name: member.display_name.clone().unwrap_or_default(),
                     role: member.role.clone(),
@@ -879,6 +915,7 @@ fn legacy_group_from_record(
                 display_name: Some(display_name),
                 role: None,
                 index: None,
+                role_name: None,
                 archived: false,
             })
             .collect(),

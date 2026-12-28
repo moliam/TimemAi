@@ -676,6 +676,7 @@ fn create_member_agent(
         display_name: Some(name),
         role: Some(role.clone()),
         index: Some(index),
+        role_name: Some(role_label.to_string()),
         archived: false,
     })
 }
@@ -1124,6 +1125,7 @@ pub(super) fn confirm_roles(
             display_name: Some(name.clone()),
             role: Some(key),
             index: Some(index),
+            role_name: Some(entry.role.display_name().to_string()),
             archived: false,
         });
         renames.push((entry.session_id.clone(), name));
@@ -1277,6 +1279,7 @@ pub(super) fn member_update(
     group_id: &str,
     add: SessionGroupMemberAdd,
     remove: Vec<String>,
+    roles: Option<SessionGroupRolesEdit>,
     request_id: &str,
 ) -> Result<WireEvent, String> {
     let _edit = state
@@ -1302,23 +1305,21 @@ pub(super) fn member_update(
     }
     // The team-defined-role additions are judged whole before anything
     // exists: the shape and counts of `custom` first, then each id against
-    // this team's own roles. A refusal here has touched no state.
+    // this team's own roles. A role defined in this very edit takes its
+    // members through its own `count`, never through `add.custom` (its id
+    // does not exist yet). A refusal here has touched no state.
     let custom = add.parse_custom()?;
     let custom_total = custom
         .values()
         .fold(0u64, |total, count| total.saturating_add(*count));
-    let add_total = u64::from(add.builtin_total()).saturating_add(custom_total);
-    if add_total == 0 && remove.is_empty() {
-        return Err("session_group_member_update_empty".into());
-    }
-    let admin = group.admin().map(|member| member.session_id.clone());
-    if add.admin > 1 || (add.admin == 1 && admin.is_some()) {
-        return Err("session_group_admin_count_fixed".into());
-    }
     for role_id in custom.keys() {
         if !group.roles.iter().any(|role| &role.id == role_id) {
             return Err("session_group_role_unknown".into());
         }
+    }
+    let admin = group.admin().map(|member| member.session_id.clone());
+    if add.admin > 1 || (add.admin == 1 && admin.is_some()) {
+        return Err("session_group_admin_count_fixed".into());
     }
     let mut seen = BTreeSet::new();
     for session_id in &remove {
@@ -1335,6 +1336,68 @@ pub(super) fn member_update(
             return Err("session_group_admin_immutable".into());
         }
     }
+    // The role edits are judged whole against the team as it is now, with
+    // the members this edit archives already gone: structure, every text,
+    // the role budget, every id, and that no removed role keeps an active
+    // member. A refusal here has touched no state.
+    let roles = roles.unwrap_or_default();
+    let (role_creates, role_updates, role_removes) =
+        validate_session_group_roles_edit(&roles, &group, &remove)?;
+    // A role removed in this very submission can take no member: adding one
+    // through `add.custom` would leave an active member pointing at a role
+    // the team no longer defines. Refused, whole, like a role that keeps an
+    // active member.
+    for role_id in custom.keys() {
+        if role_removes.contains(role_id) {
+            return Err("session_group_role_in_use".into());
+        }
+    }
+    let roles_changed =
+        !role_creates.is_empty() || !role_updates.is_empty() || !role_removes.is_empty();
+    let mut role_creates = role_creates;
+    // The creation's guidance rule: each text judged by the Agent prompt
+    // rules (blank kept as none), the whole edit within the creation budget.
+    for role in role_creates.iter_mut() {
+        normalize_create_prompt_text(&mut role.guidance)?;
+    }
+    let guidance_total = role_creates
+        .iter()
+        .map(|role| role.guidance.len())
+        .sum::<usize>();
+    if guidance_total > SESSION_GROUP_CREATE_PROMPTS_TOTAL_MAX_BYTES {
+        return Err("session_group_create_prompt_total_too_large".into());
+    }
+    let created_total = role_creates.iter().fold(0u64, |total, role| {
+        total.saturating_add(u64::from(role.count))
+    });
+    let add_total = u64::from(add.builtin_total())
+        .saturating_add(custom_total)
+        .saturating_add(created_total);
+    if add_total == 0 && remove.is_empty() && !roles_changed {
+        return Err("session_group_member_update_empty".into());
+    }
+    // The duties total is judged on the result: the roles that stay carry
+    // their new or current duty, the created ones theirs.
+    let duties_after = group
+        .roles
+        .iter()
+        .filter(|role| !role_removes.contains(&role.id))
+        .map(|role| {
+            role_updates
+                .iter()
+                .find(|update| update.id == role.id)
+                .and_then(|update| update.duty.as_deref())
+                .unwrap_or(role.duty.as_str())
+                .len()
+        })
+        .sum::<usize>()
+        + role_creates
+            .iter()
+            .map(|role| role.duty.len())
+            .sum::<usize>();
+    if duties_after > MAX_TEAM_CUSTOM_ROLE_DUTIES_TOTAL_BYTES {
+        return Err("session_group_role_duty_too_long".into());
+    }
     // The cap is judged on the result; a team already above it may shed
     // members, but any add must land the team back under the cap.
     let after = active_after(&group, add_total, &remove);
@@ -1342,6 +1405,67 @@ pub(super) fn member_update(
         return Err("session_group_role_limit".into());
     }
     let mut draft = group.clone();
+    // The role definitions change on the draft first, so every member this
+    // edit creates is created against the roles it will be listed under.
+    // A renamed role re-labels its active members at once (their kept
+    // label follows the role); an archived member's kept label never moves.
+    for update in &role_updates {
+        let Some(role) = draft.roles.iter_mut().find(|role| role.id == update.id) else {
+            continue;
+        };
+        if let Some(name) = &update.name {
+            role.name = name.clone();
+            for member in draft.members.iter_mut() {
+                if !member.archived
+                    && member.role.as_ref().and_then(TeamRoleKey::custom_role_id)
+                        == Some(update.id.as_str())
+                {
+                    member.role_name = Some(name.clone());
+                }
+            }
+        }
+        if let Some(duty) = &update.duty {
+            role.duty = duty.clone();
+        }
+    }
+    // A removed role leaves its members their key, and the label its
+    // archived rows show from then on is the name the role has at this
+    // moment (a rename in the same submission included). While the role
+    // exists its archived members show its current name; at removal that
+    // name is written on them, so the label never jumps back to an older
+    // name afterwards.
+    for role_id in &role_removes {
+        let Some(name) = draft
+            .roles
+            .iter()
+            .find(|role| &role.id == role_id)
+            .map(|role| role.name.clone())
+        else {
+            continue;
+        };
+        for member in draft.members.iter_mut() {
+            if member.role.as_ref().and_then(TeamRoleKey::custom_role_id) == Some(role_id.as_str())
+            {
+                member.role_name = Some(name.clone());
+            }
+        }
+    }
+    let removed_ids: Vec<String> = role_removes.clone();
+    draft.roles.retain(|role| !removed_ids.contains(&role.id));
+    for role in &role_creates {
+        draft.roles.push(TeamCustomRole {
+            id: role.id.clone(),
+            name: role.name.clone(),
+            duty: role.duty.clone(),
+        });
+    }
+    // A team that has had its roles edited is written as the record version
+    // that edit produced, from now on: once a team reached version 3 it is
+    // never written back as 2, whether or not it still defines a role and
+    // whether or not a restart happened in between.
+    if roles_changed {
+        draft.version = Some(draft.record_version().max(group.record_version()));
+    }
     let mut created: Vec<TeamMember> = Vec::new();
     for role in TeamRole::LIST {
         let key = TeamRoleKey::builtin(role);
@@ -1356,7 +1480,10 @@ pub(super) fn member_update(
                 SessionInitialPrompts::default(),
                 None,
             ) {
-                Ok(member) => created.push(member),
+                Ok(mut member) => {
+                    member.role_name = Some(role.display_name().to_string());
+                    created.push(member)
+                }
                 Err(error) => {
                     discard_created_members(state, &created);
                     return Err(error);
@@ -1370,23 +1497,57 @@ pub(super) fn member_update(
     // creation, and never carried by a later addition. Each takes its
     // role's next index, never a number an earlier (even archived) member
     // already used, and its product name is `<role name>-<index>`.
-    for role in &group.roles {
-        let Some(count) = custom.get(&role.id).copied() else {
-            continue;
-        };
-        let key = TeamRoleKey::custom(&role.id);
+    // The name is the one this edit leaves the role with: a role renamed in
+    // the same submission names its new members under the new name. A role
+    // removed in this submission takes no member (`add.custom` against it
+    // was refused), so every id here is a role the team still defines.
+    let custom_targets: Vec<(String, String)> = draft
+        .roles
+        .iter()
+        .filter(|role| custom.contains_key(&role.id))
+        .map(|role| (role.id.clone(), role.name.clone()))
+        .collect();
+    for (role_id, role_name) in custom_targets {
+        let count = custom[&role_id];
+        let key = TeamRoleKey::custom(&role_id);
         for _ in 0..count {
             let index = draft.allocate_index(&key);
             match create_member_agent(
                 state,
                 group_id,
                 &key,
-                &role.name,
+                &role_name,
                 index,
                 SessionInitialPrompts::default(),
                 None,
             ) {
-                Ok(member) => created.push(member),
+                Ok(mut member) => {
+                    member.role_name = Some(role_name.clone());
+                    created.push(member)
+                }
+                Err(error) => {
+                    discard_created_members(state, &created);
+                    return Err(error);
+                }
+            }
+        }
+    }
+    // The roles defined in this edit get their members last, in definition
+    // order, each carrying its role's work guidance once into its own
+    // Agent prompt, exactly as at creation.
+    for role in &role_creates {
+        let key = TeamRoleKey::custom(&role.id);
+        for _ in 0..role.count {
+            let index = draft.allocate_index(&key);
+            let initial = SessionInitialPrompts {
+                user_system: role.guidance.clone(),
+                role_system: String::new(),
+            };
+            match create_member_agent(state, group_id, &key, &role.name, index, initial, None) {
+                Ok(mut member) => {
+                    member.role_name = Some(role.name.clone());
+                    created.push(member)
+                }
                 Err(error) => {
                     discard_created_members(state, &created);
                     return Err(error);
@@ -1439,7 +1600,15 @@ pub(super) fn member_update(
         publish_restored_session(state, &member.session_id, false);
     }
     // The edit is on disk; a failed admin notice is reported, never a
-    // reason to repeat the edit.
+    // reason to repeat the edit. A role edit alone (no member joined or
+    // left) is not a change of team membership: the admin is not told.
+    if created.is_empty() && remove.is_empty() {
+        return Ok(WireEvent::SessionGroupMemberResult {
+            group_id: group_id.to_string(),
+            request_id: request_id.to_string(),
+            notified: None,
+        });
+    }
     let notified = notify_admin(state, group_id, &created, &remove).is_ok();
     Ok(WireEvent::SessionGroupMemberResult {
         group_id: group_id.to_string(),

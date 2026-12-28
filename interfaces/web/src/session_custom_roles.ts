@@ -4,6 +4,9 @@ import type { CreateRole } from "./protocol";
 
 export const CUSTOM_ROLE_CAP = 8;
 export type RoleDraft = { id: string; name: string; duty: string; guidance: string; count: string; open: boolean };
+/** A draft row in the member dialog can also be marked for removal; the
+ * creation dialog never sets it. */
+export type RemovableDraft = RoleDraft & { remove?: boolean };
 const reserved = new Set([...Object.keys(HOST_ROLE_NAME), ...Object.values(HOST_ROLE_NAME)].map((name) => name.toLowerCase()));
 const control = /\p{Cc}/u;
 

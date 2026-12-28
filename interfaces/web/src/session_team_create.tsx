@@ -13,6 +13,7 @@ import { LoaderCircle, Minus, ArrowUpRight, Plus, Users, X } from "lucide-react"
 import { useT, type StringKey } from "./i18n";
 import { clientId, type ClientCommand, type Session, type SessionGroup, type ProjectedRole, type TeamCreatePrompts, type TeamRole, type WireEvent } from "./protocol";
 import { CUSTOM_ROLE_CAP, roleProblems, rolesForCommand, type RoleDraft } from "./session_custom_roles";
+import { hasRoleEdits, isExisting, roleEditProblems, roleEditsForCommand, rowsFromGroup, type RoleEditRow } from "./session_team_roles_edit";
 import { projectedRoleLabel, roleLabel } from "./session_team_roles_confirm";
 import { suggestSessionWorkspaces, tailPath, type SuggestedWorkspace } from "./view_model";
 import { useTeamRequest, type TeamTransport } from "./session_team_request";
@@ -86,6 +87,7 @@ export type TeamWriteReply =
 function writeErrorLabel(error: string): StringKey {
   switch (error) {
     case "session_group_role_unknown": return "teamEdit.roleUnknown";
+    case "session_group_role_in_use": return "teamEdit.roleInUse";
     case "session_group_role_invalid": return "teamEdit.roleInvalid";
     case "session_group_role_count_invalid": return "teamEdit.roleCountInvalid";
     case "session_group_role_limit_reached": return "teamEdit.roleLimit";
@@ -654,6 +656,38 @@ export function TeamMembersDialog(props: {
   const membersProblemId = `${titleId}-problem`;
   const [remove, setRemove] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
+  // Team-defined role definitions are edited in the same submission. The draft
+  // is bound to the roles the Host has (plus rows added here); any change to
+  // the Host's roles drops the draft, as the roster change does for ticks.
+  const rolesKey = (props.group.roles ?? []).map((role) => `${role.id}:${role.name}:${role.duty}`).join("\n");
+  const [roleRows, setRoleRows] = useState<RoleEditRow[]>(() => rowsFromGroup(props.group, titleId));
+  const [removedRole, setRemovedRole] = useState<{ row: RoleEditRow; index: number }>();
+  const nextRoleId = useRef(0);
+  useEffect(() => {
+    setRoleRows(rowsFromGroup(props.group, titleId));
+    setRemovedRole(undefined);
+  }, [rolesKey, titleId]);
+  const roleProblemsNow = roleEditProblems(roleRows, props.group, remove);
+  const roleEdits = roleEditsForCommand(roleRows);
+  const roleFieldProblem = (() => {
+    for (const [index, problems] of roleProblemsNow.rows.entries()) {
+      const problem = problems.name ?? problems.duty ?? (isExisting(roleRows[index]) ? undefined : problems.count);
+      if (problem) return { rowId: roleRows[index].id, problem };
+    }
+    return null;
+  })();
+  // Guidance of the roles created here is judged like the creation dialog:
+  // each ≤ 8 KiB, their sum ≤ 32 KiB (the Host's budget for the members this
+  // submission adds). The first problem is shown; the field is marked, the
+  // draft stays.
+  const createdGuidance = roleRows.filter((row) => !isExisting(row) && !row.remove && row.guidance !== "");
+  const oversizedGuidance = createdGuidance.find((row) => utf8Bytes(row.guidance) > PROMPT_ITEM_MAX_BYTES) ?? null;
+  const guidanceBytes = createdGuidance.reduce((sum, row) => sum + utf8Bytes(row.guidance), 0);
+  const guidanceProblem: StringKey | null = oversizedGuidance ? "teamEdit.errorPromptItemTooLarge" : guidanceBytes > PROMPTS_TOTAL_MAX_BYTES ? "teamEdit.errorPromptsTotalTooLarge" : null;
+  const roleProblem = roleProblemsNow.inUse.length > 0 || roleRows.some((row) => isExisting(row) && row.remove && (parseCount(addText[`custom:${row.roleId}`] ?? "0") ?? 0) > 0) ? "teamEdit.roleInUse" as StringKey
+    : roleProblemsNow.overCap ? "teamEdit.roleLimit" as StringKey
+    : roleProblemsNow.duplicates.length > 0 ? "teamEdit.roleDuplicate" as StringKey
+    : roleFieldProblem?.problem ?? guidanceProblem;
   const rosterKey = (props.group.members ?? []).map((member) => `${member.session_id}:${member.archived ? 1 : 0}`).join("\n");
   const request = useTeamWrite(props.transport, "team-members", (reply): reply is TeamMemberResultReply => reply.type === "session_group_member_result");
   useEffect(() => {
@@ -673,12 +707,15 @@ export function TeamMembersDialog(props: {
     ?? props.group.members?.find((member) => member.session_id === id)?.display_name ?? id;
   // "Dirty" follows the counts the Host would receive ("00" is still 0); an
   // unparsable draft is blocked with its reason instead of counting as a change.
-  const dirty = adding > 0 || remove.size > 0;
+  const dirty = adding > 0 || remove.size > 0 || hasRoleEdits(roleRows);
+  // A role created here brings its own members in the same submission.
+  const roleAdding = (roleEdits.create ?? []).reduce((sum, role) => sum + role.count, 0);
   // Only an addition is bounded, and by the roster as it will be after this
   // one submission: a swap at a full 24 is allowed, a pure removal always is.
-  const projected = active.length - remove.size + adding;
-  const over = adding > 0 && projected > TEAM_ACTIVE_MEMBER_CAP;
-  const blocked = addProblem !== null || over;
+  const projected = active.length - remove.size + adding + roleAdding;
+  const over = (adding > 0 || roleAdding > 0) && projected > TEAM_ACTIVE_MEMBER_CAP;
+  const membersProblem = addProblem ?? (over ? "teamEdit.errorTotalOver" : roleProblem);
+  const blocked = membersProblem !== null;
   const close = () => { if (!request.busy) props.onClose(); };
   const submit = () => {
     if (!dirty || blocked || request.busy || props.transport.disabled) return;
@@ -693,6 +730,7 @@ export function TeamMembersDialog(props: {
       group_id: props.group.id,
       ...(adding > 0 ? { add } : {}),
       ...(remove.size > 0 ? { remove: [...remove] } : {}),
+      ...(hasRoleEdits(roleRows) ? { roles: roleEdits } : {}),
     }, (result) => {
       // The Host applied the edit: the dialog closes on that result alone and
       // reports it; the caller only decides whether a notice is needed.
@@ -702,6 +740,28 @@ export function TeamMembersDialog(props: {
   };
   const changeCount = (key: ProjectedRole, text: string) => {
     setAddText((current) => ({ ...current, [key]: text }));
+    request.clearError();
+  };
+  const [roleEditing, setRoleEditing] = useState(false);
+  const [roleFocusId, setRoleFocusId] = useState<string>();
+  useEffect(() => {
+    if (!roleFocusId) return;
+    const element = document.getElementById(roleFocusId);
+    element?.focus();
+    element?.scrollIntoView({ block: "nearest" });
+    setRoleFocusId(undefined);
+  }, [roleFocusId]);
+  const changeRoleRow = (id: string, patch: Partial<RoleEditRow>) => {
+    setRoleRows((current) => current.map((row) => row.id === id ? ({ ...row, ...patch } as RoleEditRow) : row));
+    if (!("open" in patch)) request.clearError();
+  };
+  const addRoleRow = (undo = false) => {
+    if (roleRows.filter((row) => !(isExisting(row) && row.remove)).length >= CUSTOM_ROLE_CAP) return;
+    const restore = undo && removedRole;
+    const row: RoleEditRow = restore ? restore.row : { id: `${titleId}-new-role-${nextRoleId.current++}`, name: "", duty: "", guidance: "", count: "1", open: true };
+    setRoleRows((current) => { const next = [...current]; next.splice(restore ? restore.index : current.length, 0, { ...row, open: true }); return next; });
+    setRemovedRole(undefined);
+    setRoleFocusId(`${row.id}-name`);
     request.clearError();
   };
   const renderCount = (entry: typeof entries[number], isCustom = false) => <CountStepper key={entry.key}
@@ -737,6 +797,9 @@ export function TeamMembersDialog(props: {
         <ul>
           {additions.map(({ key, name, count }) => <li key={key}>{t("teamEdit.impactAddRole", { name, count: count ?? 0 })}</li>)}
           {[...remove].map((id) => <li key={id}>{t("teamEdit.removeMember", { name: nameOf(id) })}</li>)}
+          {(roleEdits.create ?? []).map((role, index) => <li key={`c-${index}`} data-testid="team-members-confirm-role-create">{t("teamEdit.impactRoleCreate", { name: role.name, count: role.count })}</li>)}
+          {(roleEdits.update ?? []).map((role) => { const before = (props.group.roles ?? []).find(({ id }) => id === role.id); return <li key={`u-${role.id}`} data-testid="team-members-confirm-role-update">{role.name && t("teamEdit.impactRoleUpdate", { before: before?.name ?? role.id, name: role.name })}{role.duty && <div>{t("teamEdit.impactRoleDuty", { name: role.name ?? before?.name ?? role.id, duty: role.duty })}</div>}</li>; })}
+          {(roleEdits.remove ?? []).map((id) => { const before = (props.group.roles ?? []).find((role) => role.id === id); return <li key={`r-${id}`} data-testid="team-members-confirm-role-remove">{t("teamEdit.impactRoleRemove", { name: before?.name ?? id })}</li>; })}
         </ul>
         {remove.size > 0 && <p>{t("teamEdit.archiveEffect")}</p>}
       </section> : null}
@@ -745,7 +808,7 @@ export function TeamMembersDialog(props: {
         <h3>{t("teamEdit.activeMembers")}</h3>
         <ul className="team-members-list" role="list">
           {active.map((member) => <li key={member.session_id} className="team-members-row" data-session-id={member.session_id} data-role={member.role}>
-            <span className="team-members-role">{member.role ? projectedRoleLabel(props.group, member.role, t) : ""}</span>
+            <span className="team-members-role">{member.role ? projectedRoleLabel(props.group, member.role, t, member.role_name) : ""}</span>
             <span className="team-members-name" dir="auto">{nameOf(member.session_id)}</span>
             {member.role === "admin" ? <span className="team-members-admin">{t("teamEdit.adminFixed")}</span>
               : <label className="team-members-remove">
@@ -775,11 +838,70 @@ export function TeamMembersDialog(props: {
           </div>)}
         </details>}
       </section>
+      <section className="team-members-section team-members-roles" aria-label={t("teamEdit.roles")} data-testid="team-members-roles">
+        <details className="team-members-custom" open={roleRows.some((row) => !isExisting(row)) || roleEditing}>
+          <summary>{t("teamEdit.rolesTitle", { count: roleRows.filter((row) => !(isExisting(row) && row.remove)).length })}</summary>
+          <ul className="team-members-builtin-roles" role="list">
+            {builtins.map((role) => <li key={role.key} className="team-members-role-fixed"><strong>{role.name}</strong><span dir="auto">{role.duty}</span></li>)}
+          </ul>
+          {roleRows.map((row, index) => {
+            const errors = roleProblemsNow.rows[index];
+            const existing = isExisting(row);
+            const activeCount = existing ? (props.group.members ?? []).filter((member) => member.role === `custom:${row.roleId}` && !member.archived).length : 0;
+            const owner = existing ? row.original.name : t("teamEdit.customRole", { index: index + 1 });
+            return <section key={row.id} className="team-custom-role" data-testid="team-members-role" data-role-id={existing ? row.roleId : undefined} aria-label={owner}
+              data-removed={row.remove || undefined}>
+              <CountStepper id={`${row.id}-count`} min={existing ? 0 : 1} max={TEAM_ACTIVE_MEMBER_CAP} disabled={request.busy || props.transport.disabled || !!row.remove}
+                text={existing ? (addText[`custom:${row.roleId}`] ?? "0") : row.count} value={existing ? parseCount(addText[`custom:${row.roleId}`] ?? "0") : parseCount(row.count)}
+                label={row.name.trim() || owner} description={existing ? t("teamEdit.roleActiveCount", { count: activeCount }) : (errors.count ? t(errors.count) : row.duty)}
+                problem={!existing && errors.count ? errors.count : null} describedBy={membersProblemId}
+                onText={(text) => existing ? changeCount(`custom:${row.roleId}`, text) : changeRoleRow(row.id, { count: text })}
+                onStep={(value) => existing ? changeCount(`custom:${row.roleId}`, String(value)) : changeRoleRow(row.id, { count: String(value) })}
+                trailing={<button type="button" className="team-role-edit" aria-label={`${t("teamEdit.editRole")} · ${owner}`}
+                  aria-expanded={row.open} aria-controls={`${row.id}-fields`} disabled={request.busy || props.transport.disabled || !!row.remove}
+                  onClick={() => { changeRoleRow(row.id, { open: !row.open }); setRoleEditing(true); }}>{t("teamEdit.editRole")}</button>} />
+              {row.open && <div className="team-create-prompt-panel" id={`${row.id}-fields`}>
+                {(["name", "duty"] as const).map((field) => <label key={field} className="team-create-prompt">
+                  <span>{t(field === "name" ? "teamEdit.customName" : "teamEdit.customDuty")}</span>
+                  {field === "duty" && <small className="team-create-role-use">{t("teamEdit.dutyHint")}</small>}
+                  <input id={`${row.id}-${field}`} required value={row[field]} disabled={request.busy || props.transport.disabled || !!row.remove} autoComplete="off"
+                    aria-invalid={!!errors[field]} aria-describedby={errors[field] ? `${row.id}-${field}-issue` : undefined}
+                    onChange={(event) => changeRoleRow(row.id, { [field]: event.target.value })} />
+                  {errors[field] && <small className="team-create-problem" id={`${row.id}-${field}-issue`}>{t(errors[field])}</small>}
+                </label>)}
+                {!existing && <PromptField id={`${row.id}-guidance`} label={t("teamEdit.guidance")} hint={t("teamEdit.guidanceHint")}
+                  value={row.guidance} bytes={utf8Bytes(row.guidance)} problem={oversizedGuidance?.id === row.id} disabled={request.busy || props.transport.disabled || !!row.remove}
+                  describedBy={`${titleId}-prompt-total`} problemId={membersProblemId} onChange={(guidance) => changeRoleRow(row.id, { guidance })} />}
+              </div>}
+              <button type="button" className="team-role-remove" data-testid="team-members-role-remove" aria-label={`${t("teamEdit.removeRole")} · ${owner}`}
+                disabled={request.busy || props.transport.disabled || !!row.remove}
+                onClick={() => {
+                  if (existing) { changeRoleRow(row.id, { remove: true, open: false }); }
+                  else {
+                    setRemovedRole({ row, index });
+                    setRoleRows((current) => current.filter((item) => item.id !== row.id));
+                    setRoleFocusId(`${titleId}-role-add`);
+                  }
+                  setConfirming(false);
+                  request.clearError();
+                }}>{t("teamEdit.removeRole")}</button>
+              {existing && row.remove && <button type="button" className="team-role-undo" onClick={() => changeRoleRow(row.id, { remove: false })}>{t("teamEdit.undo")}</button>}
+            </section>;
+          })}
+          {removedRole && <div role="status">{t("teamEdit.removed", { name: removedRole.row.name.trim() || t("teamEdit.customRole", { index: removedRole.index + 1 }) })}
+            <button type="button" disabled={request.busy || props.transport.disabled} onClick={() => addRoleRow(true)}>{t("teamEdit.undo")}</button></div>}
+          <button type="button" id={`${titleId}-role-add`} className="team-role-add" data-testid="team-members-role-add"
+            disabled={request.busy || props.transport.disabled || roleRows.filter((row) => !(isExisting(row) && row.remove)).length >= CUSTOM_ROLE_CAP}
+            onClick={() => addRoleRow()}><Plus size={14} aria-hidden="true" />{t("teamEdit.addCustom")}</button>
+          <p className="team-create-hint">{t("teamEdit.rolesEditHint")}</p>
+          {guidanceBytes > 0 && <p className="team-create-prompt-total" tabIndex={-1} id={`${titleId}-prompt-total`} data-over={guidanceProblem !== null || undefined}>{t(guidanceProblem === "teamEdit.errorPromptsTotalTooLarge" ? "teamEdit.promptsTotalOverBytes" : "teamEdit.promptsTotalBytes", { bytes: guidanceBytes })}</p>}
+        </details>
+      </section>
       {archived.length > 0 && <details className="team-members-archived" data-testid="team-members-archived">
         <summary>{t("teamEdit.archivedMembers", { count: archived.length })}</summary>
         <ul className="team-members-list" role="list">
           {archived.map((member) => <li key={member.session_id} className="team-members-row is-archived" data-session-id={member.session_id}>
-            <span className="team-members-role">{member.role ? projectedRoleLabel(props.group, member.role, t) : ""}</span>
+            <span className="team-members-role">{member.role ? projectedRoleLabel(props.group, member.role, t, member.role_name) : ""}</span>
             <button type="button" className="team-members-open" data-testid="team-members-open"
               aria-label={t("teamEdit.openArchived", { name: nameOf(member.session_id) })}
               onClick={() => { if (!request.busy) props.onOpenSession(member.session_id); }}>
@@ -791,11 +913,15 @@ export function TeamMembersDialog(props: {
       </details>}
       </div>
     </div>
-    {(addProblem || over) && <p className="team-create-problem" id={membersProblemId} role="alert">{t(addProblem ?? "teamEdit.errorTotalOver", { count: projected, cap: TEAM_ACTIVE_MEMBER_CAP })}</p>}
+    {/* One visible, announced reason for a blocked review: the roster
+        problem first, else the roles problem (a role still in use after
+        this submission, the role cap, a duplicate name). Archiving the last
+        active member in the same submission clears the in-use reason. */}
+    {membersProblem && <p className="team-create-problem" id={membersProblemId} role="alert" data-testid="team-members-problem">{t(membersProblem, { count: projected, cap: TEAM_ACTIVE_MEMBER_CAP, field: t("teamEdit.guidance") })}</p>}
     {request.error && <p className="team-create-error" role="alert">{t(request.error)}</p>}
     {!confirming ? <footer className="team-create-actions">
       <button type="button" className="secondary" disabled={request.busy} onClick={close}>{t("common.cancel")}</button>
-      <button type="button" className="primary" data-testid="team-members-next" ref={nextButton} disabled={props.transport.disabled || request.busy || !dirty || blocked} aria-describedby={addProblem || over ? membersProblemId : undefined} onClick={() => setConfirming(true)}>
+      <button type="button" className="primary" data-testid="team-members-next" ref={nextButton} disabled={props.transport.disabled || request.busy || !dirty || blocked} aria-describedby={membersProblem ? membersProblemId : undefined} onClick={() => setConfirming(true)}>
         {t("teamEdit.review")}
       </button>
     </footer> : <footer className="team-create-actions">

@@ -73,9 +73,10 @@ describe("team roster edit and creation", () => {
   });
 
   it("bounds only an addition, by the roster as it will be after the one submission", () => {
-    // A swap at a full roster is allowed; a pure removal always is.
-    expect(create).toContain("const projected = active.length - remove.size + adding;");
-    expect(create).toContain("const over = adding > 0 && projected > TEAM_ACTIVE_MEMBER_CAP;");
+    // A swap at a full roster is allowed; a pure removal always is. Members a
+    // new role brings in this submission count as an addition too.
+    expect(create).toContain("const projected = active.length - remove.size + adding + roleAdding;");
+    expect(create).toContain("const over = (adding > 0 || roleAdding > 0) && projected > TEAM_ACTIVE_MEMBER_CAP;");
     // Members are added by role only: the command never names an existing Agent.
     expect(create).toMatch(/type: "session_group_member_update"[\s\S]*?\.\.\.\(adding > 0 \? \{ add \} : \{\}\)/);
     expect(main).not.toContain("moveSessionToTeam");

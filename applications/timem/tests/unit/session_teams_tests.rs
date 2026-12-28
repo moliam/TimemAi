@@ -403,6 +403,7 @@ fn mapped_store_invariants() {
             )),
             role: Some(role.into()),
             index: Some(index),
+            role_name: None,
             archived: false,
         }
     }

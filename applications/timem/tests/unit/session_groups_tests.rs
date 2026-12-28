@@ -34,6 +34,7 @@ fn custom_member(id: &str, role: &TeamRoleKey, index: u32) -> TeamMember {
         display_name: Some(format!("设计师-{index}")),
         role: Some(role.clone()),
         index: Some(index),
+        role_name: None,
         archived: false,
     }
 }
@@ -52,6 +53,7 @@ fn custom_team(id: &str) -> SessionGroup {
             display_name: Some("管理员-1".to_string()),
             role: Some(TeamRoleKey::builtin(TeamRole::Admin)),
             index: Some(1),
+            role_name: None,
             archived: false,
         },
         custom_member("s_d1", &custom, 1),
@@ -130,6 +132,7 @@ fn a_built_in_only_team_stays_version_two_without_roles() {
         display_name: Some("管理员-1".to_string()),
         role: Some(TeamRoleKey::builtin(TeamRole::Admin)),
         index: Some(1),
+        role_name: None,
         archived: false,
     }];
     group.repair_next_index();
@@ -223,6 +226,7 @@ fn a_team_defined_role_is_never_the_admin() {
         display_name: Some("管理员-2".to_string()),
         role: Some(TeamRoleKey::builtin(TeamRole::Admin)),
         index: Some(2),
+        role_name: None,
         archived: false,
     });
     assert_eq!(
@@ -359,6 +363,7 @@ fn a_mixed_store_keeps_the_custom_role_team_verbatim_when_another_team_changes()
         display_name: Some("管理员-1".to_string()),
         role: Some(TeamRoleKey::builtin(TeamRole::Admin)),
         index: Some(1),
+        role_name: None,
         archived: false,
     }];
     plain.repair_next_index();

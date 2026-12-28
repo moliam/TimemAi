@@ -534,6 +534,7 @@ fn existing_team_edits_keep_the_team_defined_roles_and_their_members() {
             group_id: group_id.clone(),
             add: worker_members(1).into(),
             remove: vec![designer.session_id.clone()],
+            roles: None,
         },
     )
     .expect("member update");
@@ -619,6 +620,26 @@ fn update_members(
             group_id: group_id.to_string(),
             add,
             remove,
+            roles: None,
+        },
+    )
+}
+
+/// A roles-only edit (no member add/remove) through the real command.
+fn edit_roles(
+    state: &AppState,
+    group_id: &str,
+    roles: crate::server::SessionGroupRolesEdit,
+) -> Result<Option<WireEvent>, String> {
+    handle_command_with_id(
+        state,
+        CUSTOM_ROLES_TEST_PORT,
+        Some(&unique_web_id("custom_team_roles")),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group_id.to_string(),
+            add: crate::server::SessionGroupMemberAdd::default(),
+            remove: Vec::new(),
+            roles: Some(roles),
         },
     )
 }
@@ -1005,4 +1026,747 @@ fn the_wire_shape_of_add_custom_is_read_not_dropped() {
         panic!("session_group_create");
     };
     assert!(members.has_custom());
+}
+
+// ---------------------------------------------------------------------------
+// Role edits: `session_group_member_update.roles` (create, update, remove)
+// ---------------------------------------------------------------------------
+
+fn roles_edit(
+    create: serde_json::Value,
+    update: serde_json::Value,
+    remove: Vec<String>,
+) -> crate::server::SessionGroupRolesEdit {
+    serde_json::from_value(json!({ "create": create, "update": update, "remove": remove }))
+        .expect("the roles edit shape parses")
+}
+
+fn custom_role_id(summary: &crate::session_groups::SessionGroupSummary, name: &str) -> String {
+    summary
+        .roles
+        .iter()
+        .find(|role| role.name == name)
+        .unwrap_or_else(|| panic!("{name} in {:?}", summary.roles))
+        .id
+        .clone()
+}
+
+/// A role is added to an existing team in one submission: defined, given
+/// its members with the role's work guidance copied once into each one's
+/// own Agent prompt, the team written as version 3 from now on (also when
+/// the process is not restarted), and the roster every member reads shows
+/// the new role and members. A restart reads it all back the same.
+#[test]
+fn a_role_is_created_with_its_members_and_upgrades_a_v2_team_in_place() {
+    let scratch = scratch_host("roles_create");
+    let state = &scratch.state;
+    let (group_id, admin) =
+        create_with_roles(state, "Plain", worker_members(1), None).expect("created");
+    let before = summary(state, &group_id);
+    assert_eq!(
+        before.version, 2,
+        "a team of built-in roles only starts at v2"
+    );
+
+    let guidance = "只给本次新增的评审员的指导";
+    let edit = roles_edit(
+        json!([{ "name": "评审员", "duty": "独立评审交付物", "guidance": guidance, "count": 2 }]),
+        json!([]),
+        Vec::new(),
+    );
+    let Some(WireEvent::SessionGroupMemberResult { notified, .. }) =
+        edit_roles(state, &group_id, edit).expect("the role edit applies")
+    else {
+        panic!("session_group_member_result");
+    };
+    assert_eq!(notified, None, "members joined: the admin is told");
+
+    let after = summary(state, &group_id);
+    assert_eq!(after.version, 3, "the team is version 3 from the edit on");
+    assert_eq!(after.roles.len(), 1);
+    let reviewer_id = custom_role_id(&after, "评审员");
+    let r1 = member_named(&after, "评审员-1");
+    let r2 = member_named(&after, "评审员-2");
+    assert_eq!(
+        r1.role.as_ref().map(|k| k.as_str()),
+        Some(format!("custom:{reviewer_id}").as_str())
+    );
+    assert_eq!((r1.index, r2.index), (Some(1), Some(2)));
+    assert_eq!(after.members.len(), 4, "admin, worker, two reviewers");
+    assert_eq!(row(state, &r1.session_id).user_system_prompt, guidance);
+    assert_eq!(row(state, &r2.session_id).user_system_prompt, guidance);
+    assert!(!serde_json::to_string(&after).unwrap().contains(guidance));
+
+    let raw = manifest_raw(&scratch);
+    assert_eq!(
+        raw[0]["version"],
+        json!(3),
+        "the manifest is written as v3 now"
+    );
+    let roster = roster_for(state, &admin).0;
+    assert!(roster.contains("- \"评审员-1\" (id_"), "{roster}");
+    assert!(
+        roster.contains("Custom roles in this team:\n- \"评审员\": \"独立评审交付物\"\n"),
+        "{roster}"
+    );
+
+    let restarted = restarted(&scratch);
+    let restored = summary(&restarted, &group_id);
+    assert_eq!(restored.version, 3);
+    assert_eq!(restored.roles, after.roles);
+}
+
+/// Renaming a role and re-wording its duty changes the team's definition
+/// and what the roster prints at once; the members keep their role key,
+/// index, product name and their own prompt. The archived member's label
+/// follows the role too while the role exists.
+#[test]
+fn renaming_a_role_relabels_the_roster_and_keeps_members_as_they_are() {
+    let scratch = scratch_host("roles_rename");
+    let state = &scratch.state;
+    let roles = json!([
+        {"name": "设计师", "duty": "负责视觉设计与实现", "guidance": "建队时的指导", "count": 1},
+        {"name": "调研员", "duty": "收集并核对资料", "count": 1}
+    ]);
+    let (group_id, admin) =
+        create_with_roles(state, "Studio", worker_members(1), Some(roles)).expect("created");
+    let before = summary(state, &group_id);
+    let designer_id = custom_role_id(&before, "设计师");
+    let researcher = member_named(&before, "调研员-1");
+    let designer = member_named(&before, "设计师-1");
+
+    let edit = roles_edit(
+        json!([]),
+        json!([{ "id": designer_id, "name": " 视觉设计师 ", "duty": "负责视觉稿与走查" }]),
+        Vec::new(),
+    );
+    let Some(WireEvent::SessionGroupMemberResult { notified, .. }) =
+        edit_roles(state, &group_id, edit).expect("the rename applies")
+    else {
+        panic!("session_group_member_result");
+    };
+    assert_eq!(notified, None, "a role edit alone is no membership change");
+
+    let after = summary(state, &group_id);
+    assert_eq!(after.roles[0].name, "视觉设计师", "trimmed");
+    assert_eq!(after.roles[0].duty, "负责视觉稿与走查");
+    let same = member_named(&after, "设计师-1");
+    assert_eq!(
+        same.session_id, designer.session_id,
+        "the member is not recreated"
+    );
+    assert_eq!(same.index, Some(1));
+    assert_eq!(
+        same.role_name.as_deref(),
+        Some("视觉设计师"),
+        "the label follows the rename"
+    );
+    assert_eq!(
+        row(state, &designer.session_id).user_system_prompt,
+        "建队时的指导",
+        "an edit never touches a member's prompt"
+    );
+    assert_eq!(
+        row(state, &designer.session_id).display_name,
+        "设计师-1",
+        "the product name is not regenerated"
+    );
+
+    let roster = roster_for(state, &admin).0;
+    assert!(
+        roster.contains("- \"设计师-1\" (id_") && roster.contains("[\"视觉设计师\"]"),
+        "{roster}"
+    );
+    assert!(
+        roster.contains("- \"视觉设计师\": \"负责视觉稿与走查\"\n"),
+        "{roster}"
+    );
+    assert!(!roster.contains("负责视觉设计与实现"), "{roster}");
+
+    // An archived member still shows the role's current name.
+    update_members(
+        state,
+        &group_id,
+        Default::default(),
+        vec![researcher.session_id.clone()],
+    )
+    .expect("archive the researcher");
+    let archived = summary(state, &group_id)
+        .members
+        .into_iter()
+        .find(|member| member.session_id == researcher.session_id)
+        .unwrap();
+    assert!(archived.archived);
+    assert_eq!(archived.role_name.as_deref(), Some("调研员"));
+}
+
+/// A role with an active member is refused for removal, whole and before
+/// anything changes. Once every member of the role has left (archived in
+/// an earlier edit, or archived in this very submission), the role goes:
+/// the archived rows keep their role key and a readable label, and the
+/// manifest keeps the role's index counter so a number is never reused.
+#[test]
+fn a_role_is_removed_only_once_no_active_member_keeps_it() {
+    let scratch = scratch_host("roles_remove");
+    let state = &scratch.state;
+    let roles = json!([
+        {"name": "设计师", "duty": "负责视觉设计与实现", "count": 1},
+        {"name": "调研员", "duty": "收集并核对资料", "count": 1}
+    ]);
+    let (group_id, admin) =
+        create_with_roles(state, "Studio", worker_members(1), Some(roles)).expect("created");
+    let before = summary(state, &group_id);
+    let designer_id = custom_role_id(&before, "设计师");
+    let researcher_id = custom_role_id(&before, "调研员");
+    let designer = member_named(&before, "设计师-1");
+    let researcher = member_named(&before, "调研员-1");
+
+    // Active member: refused, nothing changes.
+    let edit = roles_edit(json!([]), json!([]), vec![designer_id.clone()]);
+    assert_eq!(
+        edit_roles(state, &group_id, edit).err().as_deref(),
+        Some("session_group_role_in_use")
+    );
+    assert_eq!(summary(state, &group_id).roles, before.roles);
+    assert!(row(state, &designer.session_id)
+        .input_blocked_reason
+        .is_none());
+
+    // Archived in an earlier edit: the role goes, the archived row keeps a label.
+    update_members(
+        state,
+        &group_id,
+        Default::default(),
+        vec![designer.session_id.clone()],
+    )
+    .expect("archive the designer");
+    let edit = roles_edit(json!([]), json!([]), vec![designer_id.clone()]);
+    edit_roles(state, &group_id, edit).expect("the role goes once its member left");
+    let after = summary(state, &group_id);
+    assert_eq!(after.roles.len(), 1);
+    assert_eq!(after.roles[0].id, researcher_id);
+    let archived = after
+        .members
+        .iter()
+        .find(|member| member.session_id == designer.session_id)
+        .unwrap();
+    assert_eq!(
+        archived.role.as_ref().map(|k| k.as_str()),
+        Some(format!("custom:{designer_id}").as_str())
+    );
+    assert_eq!(
+        archived.role_name.as_deref(),
+        Some("设计师"),
+        "the archived row keeps the role's label"
+    );
+    let raw = manifest_raw(&scratch);
+    assert_eq!(
+        raw[0]["next_index"][format!("custom:{designer_id}").as_str()],
+        json!(2),
+        "the counter stays"
+    );
+    let roster = roster_for(state, &admin).0;
+    assert!(
+        !roster.contains("设计师"),
+        "a removed role is gone from the roster: {roster}"
+    );
+
+    // Archived in the same submission: allowed, judged on the result.
+    let edit = roles_edit(json!([]), json!([]), vec![researcher_id.clone()]);
+    let result = handle_command_with_id(
+        state,
+        CUSTOM_ROLES_TEST_PORT,
+        Some(&unique_web_id("roles_and_archive")),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group_id.clone(),
+            add: Default::default(),
+            remove: vec![researcher.session_id.clone()],
+            roles: Some(edit),
+        },
+    )
+    .expect("archive and remove in one submission");
+    assert!(matches!(
+        result,
+        Some(WireEvent::SessionGroupMemberResult { .. })
+    ));
+    let final_state = summary(state, &group_id);
+    assert!(final_state.roles.is_empty(), "no role left");
+    assert_eq!(
+        final_state.version, 3,
+        "a team that reached v3 is never written back as v2"
+    );
+
+    // The restart reads the same record.
+    let restarted = restarted(&scratch);
+    let restored = summary(&restarted, &group_id);
+    assert!(restored.roles.is_empty());
+    assert_eq!(restored.version, 3);
+    let restored_archived = restored
+        .members
+        .iter()
+        .find(|member| member.session_id == researcher.session_id)
+        .unwrap();
+    assert_eq!(restored_archived.role_name.as_deref(), Some("调研员"));
+}
+
+/// A version 3 record written by an older build carries no kept label; the
+/// archived member of a role since removed still shows a label from its own
+/// product name, never an empty role. Known degradation, not a promise.
+#[test]
+fn a_member_without_a_kept_label_falls_back_to_its_product_name() {
+    let group = SessionGroup {
+        roles: Vec::new(),
+        members: vec![TeamMember {
+            session_id: "s1".to_string(),
+            display_name: Some("旧名-1".to_string()),
+            role: Some(TeamRoleKey::custom("team_role_gone")),
+            index: Some(1),
+            role_name: None,
+            archived: true,
+        }],
+        ..new_session_group("g".to_string(), "T".to_string())
+    };
+    assert_eq!(group.member_role_name(&group.members[0]), Some("旧名"));
+}
+
+/// A version 2 team that had its roles edited in this process (never
+/// restarted) and then lost its last role is still written as version 3:
+/// the version only ever goes up.
+#[test]
+fn the_version_only_goes_up_within_one_process() {
+    let scratch = scratch_host("roles_version");
+    let state = &scratch.state;
+    let (group_id, _) =
+        create_with_roles(state, "Plain", worker_members(1), None).expect("created");
+    let edit = roles_edit(
+        json!([{ "name": "评审员", "duty": "独立评审交付物", "count": 1 }]),
+        json!([]),
+        Vec::new(),
+    );
+    edit_roles(state, &group_id, edit).expect("create");
+    assert_eq!(summary(state, &group_id).version, 3);
+    let reviewer = custom_role_id(&summary(state, &group_id), "评审员");
+    let reviewer_member = member_named(&summary(state, &group_id), "评审员-1");
+    let edit = roles_edit(json!([]), json!([]), vec![reviewer]);
+    handle_command_with_id(
+        state,
+        CUSTOM_ROLES_TEST_PORT,
+        Some(&unique_web_id("roles_last")),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group_id.clone(),
+            add: Default::default(),
+            remove: vec![reviewer_member.session_id.clone()],
+            roles: Some(edit),
+        },
+    )
+    .expect("archive and remove");
+    assert_eq!(summary(state, &group_id).version, 3, "never back to 2");
+    assert_eq!(
+        manifest_raw(&scratch)[0]["version"],
+        json!(3),
+        "the disk says 3"
+    );
+}
+
+/// Every refusal is atomic and names one stable reason: structure, unknown
+/// ids, duplicate or reserved names, blank fields, a zero count, the role
+/// and member caps, and the duties total judged on the result. Nothing
+/// changes on any of them: not the roles, not the members, not the rows.
+#[test]
+fn role_edit_refusals_are_atomic_and_stable() {
+    let scratch = scratch_host("roles_refuse");
+    let state = &scratch.state;
+    let roles = json!([
+        {"name": "设计师", "duty": "负责视觉设计与实现", "count": 1},
+        {"name": "调研员", "duty": "收集并核对资料", "count": 1}
+    ]);
+    let (group_id, _) =
+        create_with_roles(state, "Studio", worker_members(1), Some(roles)).expect("created");
+    let before = summary(state, &group_id);
+    let designer_id = custom_role_id(&before, "设计师");
+    let researcher_id = custom_role_id(&before, "调研员");
+    let sessions_before: Vec<String> = before
+        .members
+        .iter()
+        .map(|m| m.session_id.clone())
+        .collect();
+    let rows_before: Vec<String> = sessions_before
+        .iter()
+        .map(|id| row(state, id).display_name.clone())
+        .collect();
+
+    let cases: Vec<(crate::server::SessionGroupRolesEdit, &str)> = vec![
+        // unknown id on update / remove
+        (roles_edit(json!([]), json!([{ "id": "team_role_nope", "name": "x" }]), vec![]), "session_group_role_unknown"),
+        (roles_edit(json!([]), json!([]), vec!["team_role_nope".to_string()]), "session_group_role_unknown"),
+        // bare update entry
+        (roles_edit(json!([]), json!([{ "id": designer_id }]), vec![]), "session_group_role_invalid"),
+        // same id twice in update, or in update and remove
+        (roles_edit(json!([]), json!([{ "id": designer_id, "name": "a" }, { "id": designer_id, "duty": "b" }]), vec![]), "session_group_role_invalid"),
+        (roles_edit(json!([]), json!([{ "id": designer_id, "name": "a" }]), vec![designer_id.clone()]), "session_group_role_invalid"),
+        // duplicate / reserved / blank / too long names
+        (roles_edit(json!([{ "name": "设计师", "duty": "x", "count": 1 }]), json!([]), vec![]), "session_group_role_name_duplicate"),
+        (roles_edit(json!([{ "name": "Worker", "duty": "x", "count": 1 }]), json!([]), vec![]), "session_group_role_name_reserved"),
+        (roles_edit(json!([{ "name": "   ", "duty": "x", "count": 1 }]), json!([]), vec![]), "session_group_role_name_required"),
+        (roles_edit(json!([{ "name": "评", "duty": "   ", "count": 1 }]), json!([]), vec![]), "session_group_role_duty_required"),
+        (roles_edit(json!([]), json!([{ "id": researcher_id, "name": "设计师" }]), vec![]), "session_group_role_name_duplicate"),
+        (roles_edit(json!([]), json!([{ "id": researcher_id, "duty": "" }]), vec![]), "session_group_role_duty_required"),
+        // zero count
+        (roles_edit(json!([{ "name": "评审员", "duty": "x", "count": 0 }]), json!([]), vec![]), "session_group_role_count_invalid"),
+        // duties total judged on the result: 6 roles of 170 bytes join the 2
+        // roles (51 bytes) the team has: 1071 > 1024
+        (
+            roles_edit(
+                json!((0..6).map(|i| json!({ "name": format!("角色{i}"), "duty": "x".repeat(170), "count": 1 })).collect::<Vec<_>>()),
+                json!([]),
+                vec![],
+            ),
+            "session_group_role_duty_too_long",
+        ),
+    ];
+    for (edit, reason) in cases {
+        let error = edit_roles(state, &group_id, edit)
+            .err()
+            .unwrap_or_else(|| panic!("{reason} is refused"));
+        assert_eq!(error, reason);
+        let now = summary(state, &group_id);
+        assert_eq!(now.roles, before.roles, "{reason}: roles untouched");
+        assert_eq!(now.members, before.members, "{reason}: members untouched");
+    }
+    for (id, name) in sessions_before.iter().zip(&rows_before) {
+        assert_eq!(&row(state, id).display_name, name);
+    }
+
+    // Caps: more than 8 roles in one edit; the member cap judged with the
+    // created roles' members (23 active + a role of 2 members > 24).
+    let eight: Vec<_> = (0..9)
+        .map(|i| json!({ "name": format!("角色{i}"), "duty": "x", "count": 1 }))
+        .collect();
+    let error = edit_roles(
+        state,
+        &group_id,
+        roles_edit(json!(eight), json!([]), vec![]),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error, "session_group_role_limit_reached");
+    assert_eq!(summary(state, &group_id).roles, before.roles);
+    let error = edit_roles(
+        state,
+        &group_id,
+        roles_edit(
+            json!([{ "name": "评审员", "duty": "x", "count": 25 }]),
+            json!([]),
+            vec![],
+        ),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error, "session_group_role_limit");
+    assert_eq!(summary(state, &group_id).roles, before.roles);
+}
+
+/// The wire shape is strict: an `id` on a creation, a `guidance` on an
+/// update, an unknown key, or a missing `count` is refused, never dropped.
+/// `add.custom` may not name a role created in the same submission.
+#[test]
+fn the_wire_shape_of_the_roles_edit_is_strict() {
+    let refused = |value: serde_json::Value| {
+        serde_json::from_value::<ClientCommand>(value)
+            .map_err(|error| error.to_string())
+            .expect_err("refused")
+    };
+    assert!(refused(json!({ "type": "session_group_member_update", "group_id": "g", "roles": { "create": [{ "name": "a", "duty": "b", "count": 1, "id": "x" }] } })).contains("unknown field"));
+    assert!(refused(json!({ "type": "session_group_member_update", "group_id": "g", "roles": { "update": [{ "id": "r", "guidance": "x" }] } })).contains("unknown field"));
+    assert!(refused(json!({ "type": "session_group_member_update", "group_id": "g", "roles": { "delete": ["r"] } })).contains("unknown field"));
+    assert!(refused(json!({ "type": "session_group_member_update", "group_id": "g", "roles": { "create": [{ "name": "a", "duty": "b" }] } })).contains("missing field"));
+    let parsed: ClientCommand = serde_json::from_value(json!({
+        "type": "session_group_member_update", "group_id": "g",
+        "roles": { "create": [{ "name": "a", "duty": "b", "count": 2 }], "update": [{ "id": "r", "name": "c" }], "remove": ["q"] }
+    }))
+    .expect("the shape parses");
+    let ClientCommand::SessionGroupMemberUpdate {
+        roles: Some(roles), ..
+    } = parsed
+    else {
+        panic!("session_group_member_update with roles");
+    };
+    assert_eq!(roles.create.len(), 1);
+    assert_eq!(roles.create[0].count, 2);
+    assert_eq!(roles.update[0].id, "r");
+    assert_eq!(roles.remove, vec!["q".to_string()]);
+    // No roles at all: the field is optional.
+    let parsed: ClientCommand = serde_json::from_value(
+        json!({ "type": "session_group_member_update", "group_id": "g", "remove": ["s"] }),
+    )
+    .expect("parses without roles");
+    assert!(matches!(
+        parsed,
+        ClientCommand::SessionGroupMemberUpdate { roles: None, .. }
+    ));
+
+    let scratch = scratch_host("roles_wire");
+    let state = &scratch.state;
+    let (group_id, _) =
+        create_with_roles(state, "Studio", worker_members(1), None).expect("created");
+    // An empty roles edit with nothing else is an empty submission.
+    let error = edit_roles(state, &group_id, roles_edit(json!([]), json!([]), vec![]))
+        .err()
+        .unwrap();
+    assert_eq!(error, "session_group_member_update_empty");
+    // `add.custom` cannot name the role this submission creates.
+    let result = handle_command_with_id(
+        state,
+        CUSTOM_ROLES_TEST_PORT,
+        Some(&unique_web_id("custom_cross")),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group_id.clone(),
+            add: member_add(0, Some(custom_map(&[("team_role_future", json!(1))]))),
+            remove: Vec::new(),
+            roles: Some(roles_edit(
+                json!([{ "name": "评审员", "duty": "x", "count": 1 }]),
+                json!([]),
+                vec![],
+            )),
+        },
+    );
+    assert_eq!(result.err().as_deref(), Some("session_group_role_unknown"));
+    assert!(
+        summary(state, &group_id).roles.is_empty(),
+        "nothing was created"
+    );
+}
+
+/// A role cannot be removed in the same submission that adds its members:
+/// `add.custom` naming a removed role is refused as `session_group_role_in_use`
+/// before anything exists — no Agent, no role change, no row. When the role
+/// survives the submission, `add.custom` works as always.
+#[test]
+fn custom_additions_into_a_role_removed_in_the_same_submission_are_refused() {
+    let scratch = scratch_host("roles_add_remove_same");
+    let state = &scratch.state;
+    let roles = json!([
+        {"name": "设计师", "duty": "负责视觉设计与实现", "count": 1},
+        {"name": "调研员", "duty": "收集并核对资料", "count": 1}
+    ]);
+    let (group_id, _) =
+        create_with_roles(state, "Studio", worker_members(1), Some(roles)).expect("created");
+    let before = summary(state, &group_id);
+    let designer_id = custom_role_id(&before, "设计师");
+    let researcher_id = custom_role_id(&before, "调研员");
+    let designer = member_named(&before, "设计师-1");
+    let sessions_before: Vec<String> = before
+        .members
+        .iter()
+        .map(|m| m.session_id.clone())
+        .collect();
+
+    // The designer is archived in this submission, so removal would be
+    // allowed — but adding its members in the same breath is not.
+    let result = handle_command_with_id(
+        state,
+        CUSTOM_ROLES_TEST_PORT,
+        Some(&unique_web_id("roles_add_removed")),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group_id.clone(),
+            add: member_add(0, Some(custom_map(&[(&designer_id, json!(1))]))),
+            remove: vec![designer.session_id.clone()],
+            roles: Some(roles_edit(json!([]), json!([]), vec![designer_id.clone()])),
+        },
+    );
+    assert_eq!(result.err().as_deref(), Some("session_group_role_in_use"));
+    let now = summary(state, &group_id);
+    assert_eq!(now.roles, before.roles, "no role was removed");
+    assert_eq!(
+        now.members, before.members,
+        "no member was archived or created"
+    );
+    assert!(row(state, &designer.session_id)
+        .input_blocked_reason
+        .is_none());
+    let sessions_after: Vec<String> = now.members.iter().map(|m| m.session_id.clone()).collect();
+    assert_eq!(
+        sessions_after, sessions_before,
+        "no Agent was created for the removed role"
+    );
+    {
+        let transcripts = state.sessions.lock().unwrap();
+        for session_id in sessions_before.iter() {
+            assert!(transcripts.contains_key(session_id));
+        }
+        assert_eq!(
+            transcripts.len(),
+            sessions_before.len(),
+            "no extra session row was left behind"
+        );
+    }
+
+    // A role that stays: `add.custom` still works.
+    let result = handle_command_with_id(
+        state,
+        CUSTOM_ROLES_TEST_PORT,
+        Some(&unique_web_id("roles_add_kept")),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group_id.clone(),
+            add: member_add(0, Some(custom_map(&[(&researcher_id, json!(1))]))),
+            remove: Vec::new(),
+            roles: Some(roles_edit(json!([]), json!([]), vec![])),
+        },
+    );
+    assert!(result.is_ok(), "add.custom into a kept role still works");
+    let after = summary(state, &group_id);
+    let added = member_named(&after, "调研员-2");
+    assert_eq!(added.role_name.as_deref(), Some("调研员"));
+}
+
+/// A role renamed and given members in one submission: the new members are
+/// named and labelled under the new name, while members that existed before
+/// keep their product names and only their role label follows the rename.
+#[test]
+fn a_rename_in_the_same_submission_names_the_new_members() {
+    let scratch = scratch_host("roles_rename_add");
+    let state = &scratch.state;
+    let roles = json!([{"name": "设计师", "duty": "负责视觉设计与实现", "count": 1}]);
+    let (group_id, _) =
+        create_with_roles(state, "Studio", worker_members(1), Some(roles)).expect("created");
+    let before = summary(state, &group_id);
+    let designer_id = custom_role_id(&before, "设计师");
+    let designer = member_named(&before, "设计师-1");
+
+    let result = handle_command_with_id(
+        state,
+        CUSTOM_ROLES_TEST_PORT,
+        Some(&unique_web_id("roles_rename_add")),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group_id.clone(),
+            add: member_add(0, Some(custom_map(&[(&designer_id, json!(1))]))),
+            remove: Vec::new(),
+            roles: Some(roles_edit(
+                json!([]),
+                json!([{ "id": designer_id, "name": "视觉设计师" }]),
+                vec![],
+            )),
+        },
+    )
+    .expect("rename and add");
+    assert!(matches!(
+        result,
+        Some(WireEvent::SessionGroupMemberResult { .. })
+    ));
+    let after = summary(state, &group_id);
+    assert_eq!(after.roles[0].name, "视觉设计师");
+    let old_member = after
+        .members
+        .iter()
+        .find(|member| member.session_id == designer.session_id)
+        .unwrap();
+    assert_eq!(
+        old_member.display_name, "设计师-1",
+        "an existing member is not renamed"
+    );
+    assert_eq!(old_member.role_name.as_deref(), Some("视觉设计师"));
+    let new_member = after
+        .members
+        .iter()
+        .find(|member| member.display_name == "视觉设计师-2")
+        .unwrap_or_else(|| panic!("a new member named after the new role: {:?}", after.members));
+    assert_eq!(new_member.role_name.as_deref(), Some("视觉设计师"));
+    assert_eq!(new_member.index, Some(2));
+    assert_eq!(
+        row(state, &new_member.session_id).display_name,
+        "视觉设计师-2"
+    );
+}
+
+/// The label of an archived member of a role follows the role while the
+/// role exists, and is the name the role had when it was removed once it is
+/// gone: archive one member, rename the role, archive the other member and
+/// remove the role — both archived rows keep the renamed name, never the
+/// name from before the rename.
+#[test]
+fn a_removed_role_keeps_the_name_it_had_at_removal_for_its_archived_members() {
+    let scratch = scratch_host("roles_remove_name");
+    let state = &scratch.state;
+    let roles = json!([{"name": "设计师", "duty": "负责视觉设计与实现", "count": 2}]);
+    let (group_id, _) =
+        create_with_roles(state, "Studio", worker_members(1), Some(roles)).expect("created");
+    let before = summary(state, &group_id);
+    let designer_id = custom_role_id(&before, "设计师");
+    let d1 = member_named(&before, "设计师-1");
+    let d2 = member_named(&before, "设计师-2");
+
+    // Archive the first member, then rename with the second still active.
+    update_members(
+        state,
+        &group_id,
+        Default::default(),
+        vec![d1.session_id.clone()],
+    )
+    .expect("archive the first designer");
+    edit_roles(
+        state,
+        &group_id,
+        roles_edit(
+            json!([]),
+            json!([{ "id": designer_id, "name": "视觉设计师" }]),
+            vec![],
+        ),
+    )
+    .expect("rename");
+    let renamed = summary(state, &group_id);
+    let archived_first = renamed
+        .members
+        .iter()
+        .find(|member| member.session_id == d1.session_id)
+        .unwrap();
+    assert_eq!(
+        archived_first.role_name.as_deref(),
+        Some("视觉设计师"),
+        "the current name while the role exists"
+    );
+
+    // Archive the second member and remove the role in one submission.
+    handle_command_with_id(
+        state,
+        CUSTOM_ROLES_TEST_PORT,
+        Some(&unique_web_id("roles_rename_then_remove")),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group_id.clone(),
+            add: Default::default(),
+            remove: vec![d2.session_id.clone()],
+            roles: Some(roles_edit(json!([]), json!([]), vec![designer_id.clone()])),
+        },
+    )
+    .expect("archive and remove");
+    let after = summary(state, &group_id);
+    assert!(after.roles.is_empty());
+    for session_id in [&d1.session_id, &d2.session_id] {
+        let row = after
+            .members
+            .iter()
+            .find(|member| &member.session_id == session_id)
+            .unwrap();
+        assert!(row.archived);
+        assert_eq!(
+            row.role_name.as_deref(),
+            Some("视觉设计师"),
+            "the name at removal, not the name before the rename"
+        );
+    }
+    // The same after a restart, from the manifest on disk.
+    let restarted = restarted(&scratch);
+    let restored = summary(&restarted, &group_id);
+    assert!(restored.roles.is_empty());
+    for session_id in [&d1.session_id, &d2.session_id] {
+        let row = restored
+            .members
+            .iter()
+            .find(|member| &member.session_id == session_id)
+            .unwrap();
+        assert_eq!(
+            row.role_name.as_deref(),
+            Some("视觉设计师"),
+            "after a restart"
+        );
+    }
 }

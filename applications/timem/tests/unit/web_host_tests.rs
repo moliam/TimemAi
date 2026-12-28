@@ -8775,6 +8775,7 @@ fn team_system_prompt_is_private_persisted_and_projected_to_every_member() {
             group_id: team.clone(),
             add: Default::default(),
             remove: vec![bob.clone()],
+            roles: None,
         },
     )
     .unwrap();
@@ -9134,6 +9135,7 @@ fn empty_session_group_can_be_deleted() {
             group_id: group_id.clone(),
             add: none_members().into(),
             remove: vec![worker.clone()],
+            roles: None,
         },
     )
     .is_ok());
@@ -9666,6 +9668,7 @@ fn a_role_prompt_reaches_the_worker_only_while_the_member_has_its_role() {
             group_id: team.clone(),
             add: none_members().into(),
             remove: vec![worker.clone()],
+            roles: None,
         },
     )
     .unwrap();
@@ -9938,6 +9941,7 @@ fn a_team_can_be_created_in_a_chosen_directory_and_each_member_keeps_its_own() {
             group_id: team.clone(),
             add: members_with(1).into(),
             remove: vec![],
+            roles: None,
         },
     )
     .unwrap();
@@ -10182,6 +10186,7 @@ fn a_pending_member_is_discarded_by_identity_on_restart() {
             display_name: Some("审美家-1".to_string()),
             role: Some(TeamRole::Aesthetic.into()),
             index: Some(1),
+            role_name: None,
             archived: false,
         });
     }
@@ -10296,6 +10301,7 @@ fn a_failed_admin_notice_reports_not_notified_without_undoing_the_edit() {
             group_id: team.clone(),
             add: members_with(1).into(),
             remove: Vec::new(),
+            roles: None,
         },
     )
     .unwrap() else {
@@ -10490,6 +10496,7 @@ fn archiving_a_working_member_stops_work_keeps_history_and_refuses_input() {
             group_id: team.clone(),
             add: Default::default(),
             remove: vec![worker.clone()],
+            roles: None,
         },
     )
     .unwrap() else {
@@ -10656,6 +10663,7 @@ fn a_snapshot_shows_a_team_edit_whole_or_not_at_all() {
             display_name: Some("Worker-7".to_string()),
             role: Some(TeamRole::Worker.into()),
             index: Some(7),
+            role_name: None,
             archived: false,
         });
     }
@@ -10714,6 +10722,7 @@ fn a_snapshot_shows_a_team_edit_whole_or_not_at_all() {
         display_name: Some("Worker-7".to_string()),
         role: Some(TeamRole::Worker.into()),
         index: Some(7),
+        role_name: None,
         archived: false,
     });
     state.mem.lock().unwrap().session_groups.push(draft.clone());
@@ -31425,6 +31434,7 @@ fn add_team_worker(state: &AppState, team: &str) -> String {
             group_id: team.to_string(),
             add: members_with(1).into(),
             remove: Vec::new(),
+            roles: None,
         },
     )
     .unwrap() else {
@@ -37121,6 +37131,7 @@ async fn archiving_a_member_closes_its_external_input_projection_at_once() {
             group_id: team.clone(),
             add: Default::default(),
             remove: vec![worker.clone()],
+            roles: None,
         },
     )
     .unwrap() else {

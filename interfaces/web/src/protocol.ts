@@ -121,6 +121,11 @@ export type SessionGroupMember = {
   session_id: string;
   display_name: string;
   role?: ProjectedRole;
+  /** The Host's label for `role` at projection time. For a team-defined
+   * role it is the current name, or the name the role had when it was
+   * removed (archived rows keep it); the client renders this first and only
+   * falls back to `roles[]`. */
+  role_name?: string;
   index?: number;
   archived: boolean;
 };
@@ -1309,11 +1314,22 @@ export type ClientCommand =
    * role (the Host creates and names them) and archives the listed members.
    * `add.admin` is only for a legacy team without one. Never sends a
    * member that is not on the roster the client last read. */
+  /** Team-defined role definitions are edited in the same atomic submission
+   * as the roster: the Host applies create, then update, then role remove.
+   * `update`/`remove` name roles that exist before this submission and
+   * never the ones created in it; `add.custom` likewise. A role with active
+   * members cannot be removed. The Host generates role ids; a `create` entry
+   * carries no id. */
   | {
       type: "session_group_member_update";
       group_id: string;
       add?: Partial<Record<TeamRole, number>> & { custom?: Record<string, number> };
       remove?: string[];
+      roles?: {
+        create?: CreateRole[];
+        update?: Array<{ id: string; name?: string; duty?: string }>;
+        remove?: string[];
+      };
     }
   | { type: "default_skills"; action: DefaultSkillAction }
   | { type: "skills"; session_id: string; action: SkillAction }

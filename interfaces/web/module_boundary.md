@@ -188,13 +188,16 @@ It may contain:
   removed draft. The descriptions preview is local and never shows guidance,
   member identities, or predicted indices. Guidance is a single submitted text
   per role for the shared prompt budget; it is not a role system prompt.
-  Custom role definitions are read-only after creation. The roster and sidebar
-  resolve the Host's `custom:<id>` against its definitions, not the display name.
-  Management lists all existing definitions in Host order, including roles with
-  zero active members. It submits custom counts by stable role ID alongside
-  built-in counts and individual archives in one reviewed command. Custom role
-  duties are shown on demand beside their counts; guidance is not projected or
-  inherited when adding members.
+  In the roster dialog, built-in definitions are read-only. Team-defined
+  definitions can be created, renamed, given a new duty or removed in the
+  same reviewed `session_group_member_update` as additions and archives.
+  A role with active members after the edit cannot be removed; leaving and
+  deleting the role may happen together. Refusals leave the draft in place.
+  Existing custom counts are keyed by role ID; a new definition carries its
+  own count and optional guidance. Guidance is not projected or inherited
+  by later additions. The roster reads Host member `role_name` first and
+  falls back to current definitions; an archived member does not lose its
+  label when a role is deleted. Member display names do not change on rename.
   Creation-dialog rules: the name field is focused on open (not the close
   button); the name's Enter submits only outside an IME composition
   (`nativeEvent.isComposing` / keyCode 229; no timing heuristic), so a Chinese

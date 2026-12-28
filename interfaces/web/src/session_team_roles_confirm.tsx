@@ -35,9 +35,13 @@ export type RolesReply =
 
 export const TEAM_ROLES: readonly TeamRole[] = ["admin", "aesthetic", "worker", "quality"];
 
-export function projectedRoleLabel(group: SessionGroup, role: import("./protocol").ProjectedRole, t: (key: StringKey) => string): string | undefined {
+export function projectedRoleLabel(group: SessionGroup, role: import("./protocol").ProjectedRole, t: (key: StringKey) => string, snapshot?: string): string | undefined {
   const builtin = TEAM_ROLES.find((key) => key === role);
-  return builtin ? t(roleLabel(builtin)) : group.roles?.find(({ id }) => `custom:${id}` === role)?.name;
+  if (builtin) return t(roleLabel(builtin));
+  // A team-defined role's label is the Host's: the member's `role_name`
+  // (current name, or the name a removed role had when it was removed) comes
+  // first; `roles[]` serves members of roles that still exist.
+  return snapshot ?? group.roles?.find(({ id }) => `custom:${id}` === role)?.name;
 }
 
 export function roleLabel(role: TeamRole): StringKey {

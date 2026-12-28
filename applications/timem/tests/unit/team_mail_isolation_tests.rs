@@ -113,6 +113,7 @@ fn archive_member(state: &AppState, group_id: &str, member: &str) {
             group_id: group_id.to_string(),
             add: Default::default(),
             remove: vec![member.to_string()],
+            roles: None,
         },
     )
     .unwrap();
@@ -401,6 +402,7 @@ fn add_team_worker(state: &AppState, group_id: &str) -> String {
             }
             .into(),
             remove: Vec::new(),
+            roles: None,
         },
     )
     .unwrap();

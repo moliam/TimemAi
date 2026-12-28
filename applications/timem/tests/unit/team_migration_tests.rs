@@ -1157,6 +1157,7 @@ fn add_worker(state: &AppState, group_id: &str) -> String {
             }
             .into(),
             remove: Vec::new(),
+            roles: None,
         },
     )
     .unwrap() else {

@@ -2445,6 +2445,207 @@ pub fn parse_session_group_custom_roles(
     Ok(out)
 }
 
+/// The `roles` half of `session_group_member_update`: the team's own role
+/// definitions edited in the same transaction as the member edit. Every
+/// list is optional; the whole object is judged before anything exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGroupRolesEdit {
+    #[serde(default)]
+    pub create: Vec<SessionGroupRoleCreateWire>,
+    #[serde(default)]
+    pub update: Vec<SessionGroupRoleUpdateWire>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// One role to define, with the members it starts with. Strict: an `id`
+/// (the Host assigns it), a `guidance` on anything but a creation, or any
+/// unknown key is refused rather than dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGroupRoleCreateWire {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub duty: String,
+    #[serde(default)]
+    pub guidance: String,
+    /// Required: a role the team defines always starts with at least one
+    /// member to carry its work guidance (zero is refused like at creation).
+    pub count: u32,
+}
+
+/// One existing role to rename and/or re-word. At least one of `name`,
+/// `duty` must be present; a present field is never blank.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGroupRoleUpdateWire {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub duty: Option<String>,
+}
+
+/// A role to create, as validated before anything exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGroupRoleCreate {
+    pub id: String,
+    pub name: String,
+    pub duty: String,
+    pub guidance: String,
+    pub count: u32,
+}
+
+/// A role to edit, as validated before anything exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGroupRoleUpdate {
+    pub id: String,
+    pub name: Option<String>,
+    pub duty: Option<String>,
+}
+
+/// The `roles` edit, validated whole against the team as it is now:
+/// structure, every name, duty and guidance by the creation's rules, the
+/// role budget, uniqueness against the team's current roles and the other
+/// edits, that every updated or removed id names a current role exactly
+/// once, and that no removal leaves an active member behind once the
+/// members in `members_leaving` have gone. The member cap and the duties
+/// total are judged on the result by the caller. A refusal here has touched
+/// no state.
+pub fn validate_session_group_roles_edit(
+    edit: &SessionGroupRolesEdit,
+    group: &SessionGroup,
+    members_leaving: &[String],
+) -> Result<
+    (
+        Vec<SessionGroupRoleCreate>,
+        Vec<SessionGroupRoleUpdate>,
+        Vec<String>,
+    ),
+    String,
+> {
+    let creates = edit.create.len();
+    let removes = edit.remove.len();
+    let after = group
+        .roles
+        .len()
+        .saturating_add(creates)
+        .saturating_sub(removes);
+    if after > MAX_TEAM_CUSTOM_ROLES {
+        return Err("session_group_role_limit_reached".into());
+    }
+    let mut created: Vec<SessionGroupRoleCreate> = Vec::with_capacity(creates);
+    let mut names: BTreeSet<String> = group
+        .roles
+        .iter()
+        .map(|role| role.name.trim().to_lowercase())
+        .collect();
+    for entry in &edit.create {
+        let name = entry.name.trim();
+        validate_team_custom_role_name(name)?;
+        if !names.insert(name.to_lowercase()) {
+            return Err("session_group_role_name_duplicate".into());
+        }
+        let duty = entry.duty.trim();
+        validate_team_custom_role_duty(duty)?;
+        if entry.count == 0 {
+            return Err("session_group_role_count_invalid".into());
+        }
+        created.push(SessionGroupRoleCreate {
+            id: unique_web_id("team_role"),
+            name: name.to_string(),
+            duty: duty.to_string(),
+            guidance: entry.guidance.trim().to_string(),
+            count: entry.count,
+        });
+    }
+    // Every updated or removed id names a current role, exactly once, and
+    // never both.
+    let mut touched: BTreeSet<&str> = BTreeSet::new();
+    let mut updates: Vec<SessionGroupRoleUpdate> = Vec::with_capacity(edit.update.len());
+    for entry in &edit.update {
+        if entry.name.is_none() && entry.duty.is_none() {
+            return Err("session_group_role_invalid".into());
+        }
+        if !group.roles.iter().any(|role| role.id == entry.id) {
+            return Err("session_group_role_unknown".into());
+        }
+        if !touched.insert(entry.id.as_str()) {
+            return Err("session_group_role_invalid".into());
+        }
+        let name = match &entry.name {
+            Some(name) => {
+                let name = name.trim();
+                validate_team_custom_role_name(name)?;
+                Some(name.to_string())
+            }
+            None => None,
+        };
+        let duty = match &entry.duty {
+            Some(duty) => {
+                let duty = duty.trim();
+                validate_team_custom_role_duty(duty)?;
+                Some(duty.to_string())
+            }
+            None => None,
+        };
+        updates.push(SessionGroupRoleUpdate {
+            id: entry.id.clone(),
+            name,
+            duty,
+        });
+    }
+    let mut removed: Vec<String> = Vec::with_capacity(removes);
+    for id in &edit.remove {
+        if !group.roles.iter().any(|role| role.id == *id) {
+            return Err("session_group_role_unknown".into());
+        }
+        if !touched.insert(id.as_str()) {
+            return Err("session_group_role_invalid".into());
+        }
+        removed.push(id.clone());
+    }
+    // A rename may not take the name of another role that stays (under
+    // either its current or its new name), nor a built-in role's name.
+    // Judged on the result: the roles after all edits, each with one name.
+    let mut final_names: BTreeSet<String> = BTreeSet::new();
+    for role in &group.roles {
+        if removed.contains(&role.id) {
+            continue;
+        }
+        let name = updates
+            .iter()
+            .find(|update| update.id == role.id)
+            .and_then(|update| update.name.as_deref())
+            .unwrap_or(role.name.trim());
+        if !final_names.insert(name.to_lowercase()) {
+            return Err("session_group_role_name_duplicate".into());
+        }
+    }
+    for role in &created {
+        if !final_names.insert(role.name.to_lowercase()) {
+            return Err("session_group_role_name_duplicate".into());
+        }
+    }
+    // A removed role may not keep an active member. Judged on the result of
+    // the whole edit: a member this edit archives (or one already archived)
+    // does not keep its role in use, so the last member may leave and the
+    // role go in one submission.
+    for member in group.active_members() {
+        if members_leaving.contains(&member.session_id) {
+            continue;
+        }
+        if let Some(id) = member.role.as_ref().and_then(TeamRoleKey::custom_role_id) {
+            if removed.contains(&id.to_string()) {
+                return Err("session_group_role_in_use".into());
+            }
+        }
+    }
+    Ok((created, updates, removed))
+}
+
 /// The prompts a team is created with. Every field is optional; an empty
 /// string counts as absent. Unknown keys are refused so a typo never
 /// silently drops what the user wrote.
@@ -2740,6 +2941,9 @@ enum ClientCommand {
         add: SessionGroupMemberAdd,
         #[serde(default)]
         remove: Vec<String>,
+        /// The team's own role definitions, edited in the same transaction.
+        #[serde(default)]
+        roles: Option<SessionGroupRolesEdit>,
     },
     SessionReorder {
         #[serde(default)]
@@ -7737,9 +7941,10 @@ fn handle_command_with_external_access(
             group_id,
             add,
             remove,
+            roles,
         } => {
             let request_id = command_id.ok_or("session_group_member_request_id_required")?;
-            let event = teams::member_update(state, &group_id, add, remove, request_id)?;
+            let event = teams::member_update(state, &group_id, add, remove, roles, request_id)?;
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
