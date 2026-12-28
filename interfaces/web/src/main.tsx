@@ -9,7 +9,7 @@ import { GlobeCheck } from "./globe_check_icon";
 import { externalInputMark, type ExternalInputMark } from "./view_model";
 import { t as i18nT, type StringKey, type TFunction } from "./i18n";
 import { ExternalAccessPanel } from "./external_access_panel";
-import { ChoiceCard, type ChoiceReply } from "./choice_card";
+import { ChoiceCard, ChoiceSettledRow, type ChoiceReply } from "./choice_card";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon } from "./tool_invocation";
 import { ToolBanner, ToolBannerDetails } from "./tool_banner";
@@ -18,6 +18,7 @@ import { insideMergeableStreamRow, useSelectionGestureGuard } from "./selection_
 import { EndpointSharePanel, type ShareTransport, type ShareResult } from "./endpoint_share";
 import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, parseEndpointWire, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, nativeCompactionSupported, toggleEndpointNativeCompaction, type ProviderSpec } from "./model_endpoints";
 import { persistComposerDraftTexts, readComposerDraftTexts } from "./composer_drafts";
+import { readDockFold, writeDockFold } from "./dock_fold";
 import { SESSION_CREATE_CONFIRM_TIMEOUT_MS, sessionCreateFailure, sessionCreateUnconfirmed } from "./session_create_guard";
 import { sessionRenameFailure } from "./session_rename_guard";
 import { SessionNoticeDialog } from "./session_notice_dialog";
@@ -289,6 +290,8 @@ import {
   runtimeConnectionLabelKey,
   sessionCancellationApplies,
   shouldRenderTurnWorkFrame,
+  dockAutoCollapse,
+  dockStackLayout,
   pendingInteractionDockItems,
   type PendingInteractionDockItem,
   sessionContextReading,
@@ -2216,6 +2219,9 @@ function TimemApp() {
     // A reconnect re-syncs every choice from the hello snapshot; stale local marks must go.
     pendingChoiceIdsRef.current.clear();
     setPendingChoiceIds(new Set());
+    // The intent to move focus after the user's answer is as transient as the
+    // pending command it belongs to: it must not outlive a reconnect or an
+    // Agent switch and be consumed by a later card it did not answer.
     pendingRenameSessionIdsRef.current.clear();
     pendingDeleteSessionIdsRef.current.clear();
     pendingDeleteMessageKeysRef.current.clear();
@@ -11886,6 +11892,19 @@ function TimemThread({
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [collapsedQueuePanelSessionIds, setCollapsedQueuePanelSessionIds] =
     useState<Set<string>>(() => new Set());
+  // Question dock, folded per Agent like the queue panel. A manual fold is the
+  // user's call; an automatic one (work queued while a question waited) is
+  // undone when the queue drains. Auto-folding happens once per working turn.
+  const [foldedDockSessionIds, setFoldedDockSessionIds] = useState<Set<string>>(() => new Set(readDockFold().folded));
+  const [manuallyFoldedDockSessionIds, setManuallyFoldedDockSessionIds] = useState<Set<string>>(() => new Set(readDockFold().manual));
+  // The working turn whose queue already auto-folded the dock, per Agent. It
+  // is remembered like the fold itself so a reload keeps the distinction
+  // between an automatic fold (undone when the queue drains) and the user's.
+  const [autoFoldedDockTurns, setAutoFoldedDockTurns] = useState<Record<string, string>>(() => readDockFold().autoTurn);
+  const [manualFoldDockTurns, setManualFoldDockTurns] = useState<Record<string, string>>(() => readDockFold().manualTurn);
+  // The active Agent is never evicted from the bounded fold memory.
+  const dockActiveSessionId = activeSession?.session_id;
+  useEffect(() => { writeDockFold(foldedDockSessionIds, manuallyFoldedDockSessionIds, autoFoldedDockTurns, manualFoldDockTurns, dockActiveSessionId); }, [foldedDockSessionIds, manuallyFoldedDockSessionIds, autoFoldedDockTurns, manualFoldDockTurns, dockActiveSessionId]);
   const queuedItemsRef = useRef<HTMLDivElement | null>(null);
   const prevQueuedCountRef = useRef(0);
   const [draggedQueueMessageId, setDraggedQueueMessageId] = useState<string>();
@@ -12112,6 +12131,54 @@ function TimemThread({
       DOCK_EXCLUDED_DECISION_TOPICS,
     );
   }, [activeSession, activeSessionId, decisions, choicesByTurn]);
+  // Settled questions of the docked turn: the dock's progress reads "n / total"
+  // over every question of the turn, answered ones included, so the user sees
+  // how far they got. Purely a count from the Host projection.
+  const dockSettledCount = useMemo(() => {
+    if (!activeSessionId) return 0;
+    const working = activeSession?.turns.find((turn) => turn.state === "working");
+    if (!working) return 0;
+    return (choicesByTurn.get(sessionTurnKey(activeSessionId, working.turn_id)) ?? []).filter((choice) => choice.state !== "pending").length;
+  }, [activeSession, activeSessionId, choicesByTurn]);
+  const dockTurnId =
+    activeSession?.turns.find((turn) => turn.state === "working")?.turn_id ?? null;
+  const dockFoldKey = activeSessionId && dockTurnId ? sessionTurnKey(activeSessionId, dockTurnId) : null;
+  const dockQueueLength = displayQueuedMessages.length;
+  const dockManuallyFolded = !!activeSessionId && manuallyFoldedDockSessionIds.has(activeSessionId);
+  const dockFolded = !!activeSessionId && foldedDockSessionIds.has(activeSessionId);
+  // Fold once per working turn when work is queued while a question waits;
+  // unfold when the queue drains, unless the user folded it themselves.
+  // Nothing here moves focus: the composer keeps typing through both changes.
+  const autoFoldedDockTurn = activeSessionId ? autoFoldedDockTurns[activeSessionId] : undefined;
+  const manualFoldDockTurn = activeSessionId ? manualFoldDockTurns[activeSessionId] : undefined;
+  const dockToggledThisTurn = manualFoldDockTurn !== undefined && manualFoldDockTurn === dockFoldKey;
+  useEffect(() => {
+    if (!activeSessionId) return;
+    // Turn handoff: both marks live as long as their turn, and an automatic
+    // fold dies with it. Only the user's own fold survives into the next turn.
+    if ((autoFoldedDockTurn !== undefined && autoFoldedDockTurn !== dockFoldKey)
+      || (manualFoldDockTurn !== undefined && manualFoldDockTurn !== dockFoldKey)) {
+      setAutoFoldedDockTurns((prev) => { const next = { ...prev }; delete next[activeSessionId]; return next; });
+      setManualFoldDockTurns((prev) => { const next = { ...prev }; delete next[activeSessionId]; return next; });
+      if (dockFolded && !dockManuallyFolded) {
+        setFoldedDockSessionIds((prev) => { const next = new Set(prev); next.delete(activeSessionId); return next; });
+      }
+      return;
+    }
+    // Once the user toggles the fold in this turn, it is theirs until the next turn:
+    // neither a queue change nor a drained queue touches it.
+    if (!dockFoldKey || dockItems.length === 0 || dockManuallyFolded || dockToggledThisTurn) return;
+    if (!dockFolded) {
+      if (autoFoldedDockTurn === dockFoldKey) return;
+      if (!dockAutoCollapse(dockQueueLength)) return;
+      setAutoFoldedDockTurns((prev) => ({ ...prev, [activeSessionId]: dockFoldKey }));
+      setFoldedDockSessionIds((prev) => new Set(prev).add(activeSessionId));
+      return;
+    }
+    if (dockQueueLength === 0 && autoFoldedDockTurn === dockFoldKey) {
+      setFoldedDockSessionIds((prev) => { const next = new Set(prev); next.delete(activeSessionId); return next; });
+    }
+  }, [activeSessionId, dockFoldKey, dockItems.length, dockManuallyFolded, dockToggledThisTurn, dockFolded, dockQueueLength, autoFoldedDockTurn, manualFoldDockTurn]);
   const historyButtonLabel = sessionInteractionLocked
     ? `${sessionInteractionLockReason} · ${t("sessions.lockHistoryLocked")}`
     : loadingHistory
@@ -13635,6 +13702,27 @@ function TimemThread({
             pendingChoiceIds={pendingChoiceIds}
             pendingDecisionKeys={pendingDecisionKeys}
             locked={sessionInteractionLocked}
+            folded={dockFolded}
+            queueLength={dockQueueLength}
+            settledCount={dockSettledCount}
+            onToggleFold={() => {
+              if (!activeSessionId) return;
+              const nowFolded = dockFolded;
+              setManuallyFoldedDockSessionIds((prev) => {
+                const next = new Set(prev);
+                if (nowFolded) next.delete(activeSessionId); else next.add(activeSessionId);
+                return next;
+              });
+              setFoldedDockSessionIds((prev) => {
+                const next = new Set(prev);
+                if (nowFolded) next.delete(activeSessionId); else next.add(activeSessionId);
+                return next;
+              });
+              // The user's own decision replaces the automatic mark and holds
+              // for the rest of this turn.
+              setAutoFoldedDockTurns((prev) => { const next = { ...prev }; delete next[activeSessionId]; return next; });
+              if (dockFoldKey) setManualFoldDockTurns((prev) => ({ ...prev, [activeSessionId]: dockFoldKey }));
+            }}
             onChoiceReply={onChoiceReply}
             onDecisionReply={onDecisionReply}
           />
@@ -14858,8 +14946,9 @@ const TurnInteraction = memo(function TurnInteraction({
     (count, run) => count + run.summary.activities.length,
     0,
   );
-  // Agent questions of this turn stay visible until the turn archives (answered
-  // ones read-only), exactly like runtime requests; they count as visible process.
+  // A settled Agent question is one line of the work timeline. It no longer
+  // blocks the stream archive from folding the frame (see below), but the
+  // frame itself must still exist once the turn ended so the row is shown.
   const turnChoices = choicesByTurn.get(sessionTurnKey(sessionId, turn.turn_id)) ?? EMPTY_CHOICES;
   const hasVisibleProcess =
     scrollItems.some((item) => item.activity !== null) || decisions.length > 0 || turnChoices.length > 0;
@@ -15027,22 +15116,22 @@ const TurnInteraction = memo(function TurnInteraction({
   // cards (see pendingInteractionDockItems): the frame would otherwise carry
   // them tens of thousands of pixels above the viewport in a long turn.
   const cardsDocked = useContext(PendingCardsDockedContext) && isWorking;
-  // While docked the frame keeps only the settled (answered / timed out /
-  // cancelled) cards, read-only, where the question was asked; the pending
-  // ones live in the dock. After the turn every card returns here.
+  // While docked the frame keeps the settled (answered / timed out / cancelled)
+  // choices as one-line rows where the question was asked; the pending ones
+  // live in the dock. After the turn the settled rows stay rows, exactly once.
   const choiceCards = (slot: "working" | "final") =>
     (isWorking ? slot === "working" : slot === "final")
       ? turnChoices
           .filter((choice) => !cardsDocked || choice.state !== "pending")
-          .map((choice) => (
-          <ChoiceCard
-            key={choice.id}
-            choice={choice}
-            pending={pendingChoiceIds.has(choice.id)}
-            locked={sessionInteractionLocked}
-            onReply={(reply) => onChoiceReply(choice, reply)}
-          />
-        ))
+          .map((choice) => choice.state === "pending"
+            ? <ChoiceCard
+                key={choice.id}
+                choice={choice}
+                pending={pendingChoiceIds.has(choice.id)}
+                locked={sessionInteractionLocked}
+                onReply={(reply) => onChoiceReply(choice, reply)}
+              />
+            : <ChoiceSettledRow key={choice.id} choice={choice} />)
       : [];
   const decisionCards = (cardsDocked ? EMPTY_DECISIONS : decisions)
     .filter((item) => item.event.topic.name !== SVG_REVIEW)
@@ -15104,7 +15193,7 @@ const TurnInteraction = memo(function TurnInteraction({
           </div>
         </section>
       )}
-      {showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0 || turnChoices.length > 0) && (
+      {showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0 || turnChoices.some((choice) => choice.state !== "pending")) && (
         <section
           className={`turn-assistant-frame ${isWorking ? "working" : interrupted ? "interrupted" : turn.state} ${workStreamVisible ? "" : "collapsed-work"}${!workStreamVisible && pendingCards.length > 0 ? " decision-open" : ""}`}
         >
@@ -24581,6 +24670,10 @@ function PendingInteractionDock({
   pendingChoiceIds,
   pendingDecisionKeys,
   locked,
+  folded,
+  queueLength,
+  settledCount,
+  onToggleFold,
   onChoiceReply,
   onDecisionReply,
 }: {
@@ -24588,6 +24681,12 @@ function PendingInteractionDock({
   pendingChoiceIds: ReadonlySet<string>;
   pendingDecisionKeys: Set<string>;
   locked: boolean;
+  folded: boolean;
+  /** Queued user messages of the active Agent; only used for the announcement. */
+  queueLength: number;
+  /** Questions of this turn the Host already settled; the progress counts them. */
+  settledCount: number;
+  onToggleFold: () => void;
   onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onDecisionReply: (
     decision: Decision,
@@ -24595,24 +24694,64 @@ function PendingInteractionDock({
     review?: DiagramReply,
   ) => void;
 }) {
+  // Runtime requests keep their cards (every one of them, as before). Agent
+  // questions stack: one is open, the rest count in Host order. `items` already
+  // holds only what the Host says is pending, so the next question appears when
+  // the Host publishes the current one's terminal state, never on the click.
+  const decisions = items.filter((item): item is Extract<PendingInteractionDockItem, { kind: "decision" }> => item.kind === "decision");
+  const questions = items.filter((item): item is Extract<PendingInteractionDockItem, { kind: "choice" }> => item.kind === "choice");
+  const { current: currentQuestion, waiting } = dockStackLayout(questions);
+  const current = currentQuestion;
+  const total = settledCount + questions.length;
+  const position = settledCount + 1;
+  const [announcement, setAnnouncement] = useState("");
+
+  const toggle = () => {
+    setAnnouncement(t(folded ? "choice.dockExpandedAnnounce" : "choice.dockCollapsedAnnounce",
+      folded ? { current: 1, total } : { count: total + queueLength }));
+    onToggleFold();
+  };
+  const headingLabel = (item: PendingInteractionDockItem) =>
+    item.kind === "choice" ? item.choice.question : item.decision.title;
+  const shownWaiting = waiting.slice(0, 3);
+  const hiddenWaiting = waiting.length - shownWaiting.length;
+
   return (
     <section
-      className="pending-interaction-dock"
+      className={`pending-interaction-dock${folded ? " collapsed" : ""}`}
       aria-label={t("choice.dockTitle")}
-      aria-live="polite"
       data-count={items.length}
+      data-folded={folded ? "true" : "false"}
     >
-      <div className="pending-interaction-dock-scroll">
-        {items.map((item) =>
-          item.kind === "choice" ? (
-            <ChoiceCard
-              key={item.key}
-              choice={item.choice}
-              pending={pendingChoiceIds.has(item.choice.id)}
-              locked={locked}
-              onReply={(reply) => onChoiceReply(item.choice, reply)}
-            />
-          ) : (
+      <div className="pending-interaction-dock-head">
+        <span className="pending-interaction-dock-title">
+          {current?.kind === "choice" && pendingChoiceIds.has(current.key) && (
+            <LoaderCircle className="choice-card-pending" size={12} aria-hidden="true" />
+          )}
+          {t("choice.dockTitle")}
+        </span>
+        {questions.length > 0 && <span className="pending-interaction-dock-progress" aria-hidden="true">
+          {t("choice.dockProgress", { current: position, total })}
+        </span>}
+        {waiting.length > 0 && (
+          <span className="pending-interaction-dock-remaining" title={t("choice.dockRemaining", { count: waiting.length })}>
+            {t("choice.dockRemaining", { count: waiting.length })}
+          </span>
+        )}
+        <button
+          type="button"
+          className="dock-toggle"
+          aria-expanded={!folded}
+          title={folded ? t("choice.dockExpand") : t("choice.dockCollapse")}
+          onClick={toggle}
+        >
+          {folded ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronUp size={13} aria-hidden="true" />}
+          {folded ? t("choice.dockExpand") : t("choice.dockCollapse")}
+        </button>
+      </div>
+      {!folded && (
+        <div className="pending-interaction-dock-scroll">
+          {decisions.map((item) => (
             <InlineDecision
               key={item.key}
               decision={item.decision}
@@ -24622,9 +24761,37 @@ function PendingInteractionDock({
               total={item.total}
               onReply={(reply) => onDecisionReply(item.decision, reply)}
             />
-          ),
-        )}
-      </div>
+          ))}
+          {current && current.kind === "choice" && (
+            <ChoiceCard
+              key={current.key}
+              choice={current.choice}
+              pending={pendingChoiceIds.has(current.key)}
+              locked={locked}
+              position={total > 1 ? position : undefined}
+              total={total > 1 ? total : undefined}
+              inDock
+              onReply={(reply) => onChoiceReply(current.choice, reply)}
+            />
+          )}
+        </div>
+      )}
+      {!folded && shownWaiting.length > 0 && (
+        <ul className="pending-interaction-dock-queue" aria-label={t("choice.dockRemaining", { count: waiting.length })}>
+          {shownWaiting.map((item, index) => (
+            <li key={item.key} title={headingLabel(item)}>
+              <span aria-hidden="true">{position + index + 1}</span>
+              <span>{t("choice.queueItemLabel", { index: position + index + 1, question: headingLabel(item) })}</span>
+            </li>
+          ))}
+          {hiddenWaiting > 0 && (
+            <li data-more="true">
+              <span>{t("choice.dockMore", { count: hiddenWaiting })}</span>
+            </li>
+          )}
+        </ul>
+      )}
+      <span className="pending-interaction-dock-announce" role="status" aria-live="polite">{announcement}</span>
     </section>
   );
 }

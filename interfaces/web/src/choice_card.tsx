@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { LoaderCircle } from "lucide-react";
+import { AlertTriangle, Check, Circle, Clock, LoaderCircle } from "lucide-react";
 import { useT } from "./i18n";
 import type { Choice } from "./protocol";
 import "./choice_card.css";
@@ -8,11 +8,16 @@ import "./choice_card.css";
 // terminal state (answered / timed_out / cancelled). Nothing here decides the outcome.
 export type ChoiceReply = { option_index?: number; custom_text?: string };
 
-export function ChoiceCard({ choice, pending, locked, onReply }: {
+export function ChoiceCard({ choice, pending, locked, onReply, position, total, inDock = false }: {
   choice: Choice;
   pending: boolean;
   locked: boolean;
   onReply: (reply: ChoiceReply) => void;
+  /** 1-based position among the dock's cards (Host order); omitted when unknown. */
+  position?: number;
+  total?: number;
+  /** Inside the composer dock the container already draws the edge. */
+  inDock?: boolean;
 }) {
   const t = useT();
   const groupId = useId();
@@ -35,30 +40,15 @@ export function ChoiceCard({ choice, pending, locked, onReply }: {
     else if (selected !== null) onReply({ option_index: selected });
   };
 
-  const answerLabel = (() => {
-    if (choice.state === "answered") {
-      if (choice.answer?.custom_text) return t("choice.answeredCustom", { text: choice.answer.custom_text });
-      const index = choice.answer?.option_index;
-      if (index !== undefined && choice.options[index] !== undefined) return t("choice.answeredOption", { option: choice.options[index] });
-      return t("choice.answered");
-    }
-    if (choice.state === "timed_out") return t("choice.timedOut");
-    // A cancelled card that still carries a pick is a delivery the Host gave up
-    // on: say so, instead of implying the Agent received the answer.
-    if (choice.state === "cancelled") {
-      if (choice.answer?.custom_text) return t("choice.notDeliveredCustom", { text: choice.answer.custom_text });
-      const index = choice.answer?.option_index;
-      if (index !== undefined && choice.options[index] !== undefined) return t("choice.notDeliveredOption", { option: choice.options[index] });
-      return t("choice.cancelled");
-    }
-    return null;
-  })();
+  const answerLabel = choiceOutcomeLabel(choice, t);
 
-  return <section className="choice-card" data-choice-id={choice.id} aria-label={t("choice.title")} aria-busy={pending}>
+  return <section className={`choice-card${inDock ? " in-dock" : ""}`} data-choice-id={choice.id} aria-label={t("choice.title")} aria-busy={pending}>
     <div className="choice-card-heading">
       <span className="eyebrow">
         {pending && <LoaderCircle className="choice-card-pending" size={12} aria-hidden="true" />}
-        {t("choice.title")}
+        {position !== undefined && total !== undefined && total > 1
+          ? t("choice.position", { current: position, total })
+          : t("choice.title")}
       </span>
       <h2>{choice.question}</h2>
     </div>
@@ -69,7 +59,7 @@ export function ChoiceCard({ choice, pending, locked, onReply }: {
             onChange={() => { setSelected(index); setCustomOpen(false); }} />
           <span>{option}</span>
         </label>)}
-        <label className="choice-option">
+        <label className="choice-option choice-option-other">
           <input type="radio" name={groupId} value="custom" checked={customOpen} disabled={disabled}
             onChange={() => { setCustomOpen(true); setSelected(null); }} />
           <span>{t("choice.other")}</span>
@@ -88,4 +78,38 @@ export function ChoiceCard({ choice, pending, locked, onReply }: {
     </>}
     {terminal && <p className={`choice-card-result ${choice.state}`} role="status">{answerLabel}</p>}
   </section>;
+}
+
+
+/// The outcome copy for a settled (answered / timed out / cancelled) choice.
+/// A cancelled card that still carries a pick is a delivery the Host gave up
+/// on: say so, instead of implying the Agent received the answer.
+export function choiceOutcomeLabel(choice: Choice, t: typeof import("./i18n").t): string | null {
+  if (choice.state === "answered") {
+    if (choice.answer?.custom_text) return t("choice.answeredCustom", { text: choice.answer.custom_text });
+    const index = choice.answer?.option_index;
+    if (index !== undefined && choice.options[index] !== undefined) return t("choice.answeredOption", { option: choice.options[index] });
+    return t("choice.answered");
+  }
+  if (choice.state === "timed_out") return t("choice.timedOut");
+  if (choice.state === "cancelled") {
+    if (choice.answer?.custom_text) return t("choice.notDeliveredCustom", { text: choice.answer.custom_text });
+    const index = choice.answer?.option_index;
+    if (index !== undefined && choice.options[index] !== undefined) return t("choice.notDeliveredOption", { option: choice.options[index] });
+    return t("choice.cancelled");
+  }
+  return null;
+}
+
+/// A settled choice is one line of the work timeline, not a card: no frame,
+/// no question text (kept in `title`), the outcome copy reused verbatim.
+export function ChoiceSettledRow({ choice }: { choice: Choice }) {
+  const t = useT();
+  const label = choiceOutcomeLabel(choice, t);
+  if (!label) return null;
+  const Icon = choice.state === "answered" ? Check : choice.state === "timed_out" ? Clock : choice.answer ? AlertTriangle : Circle;
+  return <p className={`choice-settled-row ${choice.state}`} data-choice-id={choice.id} title={choice.question} role="status">
+    <Icon size={11} aria-hidden="true" />
+    <span>{label}</span>
+  </p>;
 }

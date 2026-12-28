@@ -9,14 +9,15 @@
 .choice-options { display: grid; gap: 2px; min-width: 0; }
 .choice-option { display: flex; align-items: flex-start; gap: 7px; min-height: 32px; box-sizing: border-box; padding: 5px 7px; border: 1px solid transparent; border-radius: 6px; cursor: pointer; line-height: 1.45; }
 .choice-option:hover:has(input:not(:checked):not(:disabled)) { background: var(--management-panel-soft); }
-.choice-option:has(input:checked) { border-color: var(--management-accent-border); background: var(--management-accent-surface); }
+.choice-option:has(input:checked) { border-color: transparent; background: var(--management-accent-surface); box-shadow: inset 2px 0 0 var(--management-accent); }
+.choice-option-other { margin-top: 4px; border-top: 1px solid var(--management-border); border-top-left-radius: 0; border-top-right-radius: 0; }
 .choice-option:has(input:focus-visible) { outline: 2px solid var(--management-accent); outline-offset: -2px; }
 .choice-option:has(input:disabled) { cursor: default; opacity: .7; }
 .choice-option input { margin: 3px 0 0; width: 13px; height: 13px; flex: none; accent-color: var(--management-accent); }
 .choice-custom { box-sizing: border-box; width: 100%; min-width: 0; min-height: 32px; padding: 5px 7px; border: 1px solid var(--management-border); border-radius: 6px; background: var(--management-card); color: var(--management-text); font: inherit; }
 .choice-custom:disabled { opacity: .7; }
 .choice-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
-.choice-actions .primary { min-height: 32px; padding: 4px 10px; border: 1px solid var(--management-accent-border); border-radius: 7px; background: var(--management-accent-surface); color: var(--management-text); font: inherit; font-weight: 600; cursor: pointer; }
+.choice-actions .primary { min-height: 32px; padding: 4px 10px; border: 1px solid transparent; border-radius: 7px; background: var(--management-accent-surface); color: var(--management-text); font: inherit; font-weight: 600; cursor: pointer; }
 .choice-actions .primary:hover:not(:disabled) { background: var(--management-accent-surface-hover); border-color: var(--management-accent); }
 .choice-actions .primary:disabled { opacity: .55; cursor: default; }
 .choice-card-status { color: var(--management-muted); font-size: 12px; }
@@ -30,3 +31,19 @@
 .endpoint-write-decision .secondary:hover:not(:disabled) { background: var(--management-panel-soft); }
 .endpoint-write-decision .secondary:disabled { opacity: .55; cursor: default; }
 .endpoint-write-decision button:focus-visible { outline: 2px solid var(--management-accent); outline-offset: 1px; }
+
+/* Inside the composer dock the container already draws the edge and the
+   question list scrolls in the card, never the page. */
+.choice-card.in-dock { max-width: none; margin: 0; border: 0; background: transparent; padding: 2px 0 0; }
+.choice-card.in-dock .choice-options { max-height: calc(min(44dvh, 360px) - 32px - 2.25rem - 7.5rem); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+@media (max-width: 720px) { .choice-card.in-dock .choice-options { max-height: calc(min(40dvh, 300px) - 32px - 2.25rem - 7.5rem); } }
+
+/* A settled choice is one line of the work timeline: no frame, no fill. */
+.choice-settled-row { display: flex; align-items: center; gap: 6px; box-sizing: border-box; min-height: 24px; margin: 0; padding: 2px 0; color: var(--management-muted); font-size: 12px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.choice-settled-row svg { flex: none; }
+.choice-settled-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.choice-settled-row.answered { color: var(--management-text); }
+.choice-settled-row.timed_out, .choice-settled-row.cancelled { font-style: italic; }
+/* Narrow screens may wrap the outcome, but to two lines at most; the question
+   and the full copy stay in `title`. */
+@media (max-width: 720px) { .choice-settled-row { white-space: normal; overflow-wrap: anywhere; max-height: 48px; } .choice-settled-row > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; } }

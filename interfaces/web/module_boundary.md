@@ -28,8 +28,8 @@ It may contain:
   details entry, so its ids stay visible at every width and a long list
   folds as on wider layouts. On the narrowest phones (≤340px) an incoming
   route may wrap: each field takes its own line, so a list that fits there
-  has no fold at all and nothing is hidden; an outgoing card keeps its
-  one-line route. Separate recipients inline with semicolons. Sender and
+  has no fold at all and nothing is hidden. The time may take its own last
+  line; an outgoing card keeps its one-line route. Separate recipients inline with semicolons. Sender and
   recipient lists each collapse independently only when the list really
   overflows its own room; this is local display state. On phones (≤480px)
   an incoming card also carries the one visible, focusable "details" entry
@@ -457,11 +457,31 @@ It must not contain:
   frame: a long streamed answer pushes that frame tens of thousands of
   pixels above the viewport while the thread stays pinned to the latest
   output. The dock carries only the active session's pending cards of its
-  working turn, is height-capped with internal scrolling (lower cap on narrow
-  screens) so it never covers the composer, and is rebuilt from the hello
-  snapshot on reconnect. The turn frame keeps settled (answered / timed out /
-  cancelled) cards read-only, so a card never exists twice; once the Turn
-  ends, its cards follow the answer exactly once as before.
+  working turn and is rebuilt from the hello snapshot on reconnect. Runtime
+  requests keep every card; Agent questions stack: exactly one is open, the
+  rest are counted in Host order and the next one opens only when the Host
+  publishes the current one's terminal state, never on the click. Queuing
+  work while a question waits folds the dock once to a single line. Two
+  browser-local facts are kept apart per Agent, each bounded and remembered
+  across reload: whether the dock is folded now, and whose Turn already
+  auto-folded it (so the same Turn never folds twice even after the unfold
+  and a reload; a drained queue unfolds an automatic fold). A manual toggle
+  wins for the rest of that Turn: nothing automatic folds or unfolds it
+  until the next Turn. Both marks end with their Turn, and an automatic fold
+  ends with it too, so the next Turn's first question is never hidden; only
+  the user's own fold survives the handoff until the user opens it. The
+  memory holds at most 64 Agents and evicts atomically: the active Agent is
+  never evicted, a kept automatic fold always keeps the turn that made it,
+  and a fold without a source and without a manual mark is dropped on read
+  and on write, so a reload can never leave a fold nothing can undo. Rendering the
+  next question does not assign focus. The dock toggle and choice controls are
+  keyboard-operable; a terminal projection does not pull focus from the
+  composer. The dock
+  is height-capped (lower cap on narrow screens) so
+  it never covers the composer. A settled (answered / timed out / cancelled)
+  question is one read-only line of the turn's work timeline, exactly once,
+  folding with the frame like any other activity; once the Turn ends it stays
+  a line after the answer.
 - Model service/model networking, prompt or response-protocol parsing, memory/tool
   execution, command approval policy, or audit persistence.
 - Reinterpretation of core topic semantics from unstructured strings when a

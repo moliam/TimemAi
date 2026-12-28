@@ -30,6 +30,7 @@ const chrome = chromeCandidates.find((candidate) => existsSync(candidate));
 if (!chrome) throw new Error(`Chrome/Chromium not found; checked: ${chromeCandidates.join(", ")}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
+const roleInUseReason = /将该角色的成员移出团队|remove its members from the team/;
 async function waitFor(check, message, timeout = 10000) {
   const deadline = Date.now() + timeout;
   let last;
@@ -334,7 +335,7 @@ async function main() {
     await browser.evaluate(`(() => { const row = document.querySelector('[data-testid="team-members-role"][data-role-id="r_b"]'); row.querySelector('.team-role-undo').click(); })()`);
     await browser.evaluate(`(() => { const row = document.querySelector('[data-testid="team-members-role"][data-role-id="r_a"]'); row.querySelector('[data-testid="team-members-role-remove"]').click(); })()`);
     s = await waitFor(async () => { const cur = await browser.evaluate(snapshotState); return cur.roleRows.find((r) => r.id === "r_a")?.removed && cur; }, "active role marked for removal");
-    assert(s.nextDisabled === true && /活跃成员|active members/.test(s.problem ?? s.alert ?? ""), `active role removal blocked with the reason: ${JSON.stringify({ problem: s.problem, alert: s.alert, next: s.nextDisabled })}`);
+    assert(s.nextDisabled === true && roleInUseReason.test(s.problem ?? s.alert ?? ""), `active role removal blocked with the reason: ${JSON.stringify({ problem: s.problem, alert: s.alert, next: s.nextDisabled })}`);
     await browser.evaluate(`(() => { const label = [...document.querySelectorAll('.team-members-row')].find((row) => row.querySelector('.team-members-name')?.textContent === '审阅者-1'); label.querySelector('.team-members-remove input').click(); })()`);
     s = await waitFor(async () => { const cur = await browser.evaluate(snapshotState); return cur.nextDisabled === false && cur; }, "archiving the last active member unblocks the removal");
     // 3. Rename the other role in the same submission; the review lists both; the command is one atomic update; the Host refreshes the projection; display names stay.
@@ -375,7 +376,7 @@ async function main() {
     await browser.evaluate(`(() => { const row = document.querySelector('[data-testid="team-members-role"][data-role-id="r_b"]'); row.querySelector('[data-testid="team-members-role-remove"]').click(); })()`);
     const cmd3 = await submitAndSettle();
     s = await waitFor(async () => { const cur = await browser.evaluate(snapshotState); return cur.alert && cur; }, "refusal shown in place");
-    assert(/活跃成员|active members/.test(s.alert) && s.open && s.roleRows.find((r) => r.id === "r_b")?.removed, `draft kept on refusal: ${JSON.stringify({ alert: s.alert, rows: s.roleRows.map((r) => [r.id, r.removed]) })}`);
+    assert(roleInUseReason.test(s.alert) && s.open && s.roleRows.find((r) => r.id === "r_b")?.removed, `draft kept on refusal: ${JSON.stringify({ alert: s.alert, rows: s.roleRows.map((r) => [r.id, r.removed]) })}`);
     assert(host.commands.filter((c) => c.type === "session_group_member_update").length >= 3, "the refusal was a real command");
     // 6. Remove the archived-only role for real: succeeds, archived row keeps the snapshot label.
     host.refusals.length = 0;

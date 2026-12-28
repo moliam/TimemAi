@@ -1733,13 +1733,30 @@ button:disabled { cursor: not-allowed; }
 /* 待答区：working turn 的待回答卡（choice / decision）固定在 composer 上方。
    长 turn 的流式答案区会把 turn 帧推到视口上方数万像素之外，需要用户动作的卡不能随内容流滚走。
    高度有硬上限并内部滚动，窄屏更低，绝不遮住 composer。 */
-.pending-interaction-dock { flex: none; min-height: 0; max-height: min(40dvh, 320px); margin-inline-start: calc(var(--composer-nav-size) + var(--composer-nav-gap)); display: grid; margin-bottom: 7px; padding: 8px 9px; border: 1px solid #4d9a91; border-radius: 11px; background: #292929; box-shadow: 0 8px 24px #0006; }
-.pending-interaction-dock-scroll { min-height: 0; max-height: calc(min(40dvh, 320px) - 18px); display: grid; gap: 8px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+/* The question dock shows one card at a time (see dockStackLayout); the rest
+   are counted in a short list. The dock is capped, and when folded it is one
+   32px line so the composer stays in reach. */
+.pending-interaction-dock { --dock-max: min(44dvh, 360px); flex: none; min-height: 0; max-height: var(--dock-max); margin-inline-start: calc(var(--composer-nav-size) + var(--composer-nav-gap)); display: grid; grid-template-rows: auto minmax(0, 1fr) auto; margin-bottom: 7px; padding: 6px 9px; border: 1px solid #4d9a91; border-radius: 11px; background: #292929; box-shadow: 0 8px 24px #0006; }
+.pending-interaction-dock.collapsed { display: block; height: 32px; min-height: 32px; max-height: 32px; padding: 0 9px; overflow: hidden; }
+.pending-interaction-dock-head { display: flex; align-items: center; gap: 8px; min-height: 32px; color: var(--management-muted); font-size: 12px; }
+.pending-interaction-dock.collapsed .pending-interaction-dock-head { height: 32px; }
+.pending-interaction-dock-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-weight: 600; color: var(--management-text); }
+.pending-interaction-dock-title .choice-card-pending { flex: none; }
+.pending-interaction-dock-progress { flex: none; color: var(--management-muted); font-variant-numeric: tabular-nums; }
+.pending-interaction-dock-remaining { flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pending-interaction-dock-head .dock-toggle { margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 2px 6px; border: 0; border-radius: 5px; background: transparent; color: var(--management-muted); font: inherit; cursor: pointer; }
+.pending-interaction-dock-head .dock-toggle:hover { background: var(--management-panel-soft); color: var(--management-text); }
+.pending-interaction-dock-head .dock-toggle:focus-visible { outline: 2px solid var(--management-accent); outline-offset: 1px; }
+.pending-interaction-dock-scroll { min-height: 0; overflow: hidden; display: grid; }
 .pending-interaction-dock-scroll > .choice-card { margin: 0; }
-.pending-interaction-dock-scroll > .inline-decision { max-width: none; margin: 0; }
-.pending-interaction-dock[data-count="1"] { padding-bottom: 9px; }
+.pending-interaction-dock-scroll > .inline-decision { max-width: none; margin: 0; overflow-y: auto; max-height: calc(var(--dock-max) - 32px); }
+.pending-interaction-dock-queue { display: grid; gap: 0; margin-top: 2px; padding-top: 2px; border-top: 1px solid var(--management-border); list-style: none; }
+.pending-interaction-dock-queue li { display: flex; align-items: center; gap: 6px; min-height: 28px; color: var(--management-muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pending-interaction-dock-queue li > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pending-interaction-dock-queue li[data-more] { font-style: italic; }
+.pending-interaction-dock-announce { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 :root[data-theme="light"] .pending-interaction-dock { border-color: #2f8f84; background: #f4f6f7; box-shadow: 0 8px 24px #30424b1f; }
-@media (max-width: 720px) { .pending-interaction-dock { max-height: min(34dvh, 240px); margin-inline-start: 0; } .pending-interaction-dock-scroll { max-height: calc(min(34dvh, 240px) - 18px); } }
+@media (max-width: 720px) { .pending-interaction-dock { --dock-max: min(40dvh, 300px); margin-inline-start: 0; } }
 .queued-message-list { min-height: 0; margin-inline-start: calc(var(--composer-nav-size) + var(--composer-nav-gap)); display: grid; gap: 5px; margin-bottom: 7px; padding: 8px 9px; border: 1px solid #404040; border-radius: 11px; background: #292929; }
 .queued-message-list.summary-only { gap: 0; padding-block: 7px; }
 .queued-message-list > header { min-width: 0; display: flex; align-items: center; gap: 7px; padding: 0 2px 2px; color: #c5c5c5; font-size: 11px; font-weight: 700; }

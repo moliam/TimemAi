@@ -205,7 +205,7 @@ async function startBrowser(url) {
 }
 
 const cardState = `(() => {
-  const card = document.querySelector('.choice-card[data-choice-id="choice-1"]');
+  const card = document.querySelector('.choice-card[data-choice-id="choice-1"], .choice-settled-row[data-choice-id="choice-1"]');
   if (!card) return null;
   const turn = card.closest('[data-turn-id]');
   const turnEl = turn ? card.closest('article') : null;
@@ -217,13 +217,14 @@ const cardState = `(() => {
     inWork: !!work && work.contains(card),
     inDock: !!card.closest('.pending-interaction-dock'),
     inViewport: rect.top >= 0 && rect.bottom <= window.innerHeight,
-    copies: document.querySelectorAll('.choice-card').length,
+    copies: document.querySelectorAll('.choice-card[data-choice-id="choice-1"], .choice-settled-row[data-choice-id="choice-1"]').length,
+    settledRow: card.classList.contains('choice-settled-row'),
     afterAnswer: !!answer && !!(answer.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING),
     options: [...card.querySelectorAll('.choice-option')].map((label) => ({ text: label.textContent.trim(), checked: label.querySelector('input').checked, disabled: label.querySelector('input').disabled })),
     customOpen: !!card.querySelector('.choice-custom'),
     confirm: (() => { const button = card.querySelector('.choice-actions .primary'); return button ? { text: button.textContent, disabled: button.disabled } : null; })(),
     busy: card.getAttribute('aria-busy'),
-    result: card.querySelector('.choice-card-result')?.textContent ?? null,
+    result: card.querySelector('.choice-card-result')?.textContent ?? (card.classList.contains('choice-settled-row') ? card.textContent.trim() : null),
     visible: rect.width > 0 && rect.height > 0,
   };
 })()`;
@@ -247,7 +248,8 @@ async function main() {
       return { width: card.getBoundingClientRect().width, height: card.getBoundingClientRect().height,
         rowHeight: row.getBoundingClientRect().height, focus: getComputedStyle(row).outlineStyle };
     })()`);
-    assert(compact.width <= 360 && compact.height <= 208 && compact.rowHeight >= 28 && compact.focus === "solid",
+    // In the dock the card spans the dock (no frame of its own); inside a turn frame it stays ≤ 22rem.
+    assert(compact.width <= (initial.inDock ? 1000 : 360) && compact.height <= 208 && compact.rowHeight >= 28 && compact.focus === "solid",
       `compact card keeps a usable row and visible keyboard focus: ${JSON.stringify(compact)}`);
 
     // 2. Pick an option -> Confirm sends exactly one choice_confirm and locks the card until the Host answers.
@@ -265,7 +267,11 @@ async function main() {
     host.send({ type: "choice_updated", choice: choice({ state: "answered", answer: { option_index: 1 } }) });
     state = await waitFor(async () => { const current = await browser.evaluate(cardState); return current.result && current; }, "answered result shown");
     assert(/已选：先改实现/.test(state.result) && !state.confirm && !state.options.length, `terminal card is read-only: ${JSON.stringify(state)}`);
-    assert(state.turnId === TURN_WORK && !state.inDock && state.copies === 1, `the answered card returns into the asking turn, once: ${JSON.stringify(state)}`);
+    assert(state.turnId === TURN_WORK && !state.inDock && state.copies === 1 && state.settledRow, `the answered choice returns into the asking turn as one row: ${JSON.stringify(state)}`);
+    {
+      const row = await browser.evaluate(`(() => { const row = document.querySelector('.choice-settled-row[data-choice-id="choice-1"]'); if (!row) return null; const cs = getComputedStyle(row); return { hasHeading: !!row.querySelector('h2'), hasOptions: !!row.querySelector('.choice-option'), title: row.getAttribute('title'), height: Math.round(row.getBoundingClientRect().height), border: cs.borderStyle }; })()`);
+      assert(row && !row.hasHeading && !row.hasOptions && row.title === "先做哪一步？" && row.height <= 48 && row.border === "none", `settled choice is a single line with the question only in the title: ${JSON.stringify(row)}`);
+    }
     assert(host.commands.filter((command) => command.type === "choice_confirm").length === 1, "terminal projection sends nothing");
 
     // 4. A final-placement question renders after the finished turn's answer; free text goes as custom_text.

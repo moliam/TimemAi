@@ -603,15 +603,49 @@ async function main() {
       assert(ids.nameTitle === `小明 (${longMailId})`, `the name carries the full id on hover (${width}): ${JSON.stringify(ids)}`);
       assert(ids.only !== "none" && /^inline/.test(ids.only) && ids.onlyText === "id_recipient_only", `an id that is the only name stays visible (${width}): ${JSON.stringify(ids)}`);
       assert(ids.routeFits && ids.docScroll <= 1, `the route fits the card and the page never scrolls sideways (${width}): ${JSON.stringify(ids)}`);
-      // An outgoing card with a named recipient keeps its id at every width:
-      // it has no details entry, so a hidden id there would be unreadable
-      // on a phone. It stays one line, fits, and carries no button.
-      const namedOut = await browser.evaluate(`(() => { const card = document.querySelector('[data-turn-id="mail-named-out"] .mail-card'); const id = card.querySelector('.mail-party-id'); const route = card.querySelector('.mail-card-route');
-        return { idText: id?.textContent, idVisible: !!id && getComputedStyle(id).display !== 'none' && id.getBoundingClientRect().width > 0, idTitle: card.querySelector('.mail-party-name')?.title,
-          routeH: Math.round(route.getBoundingClientRect().height), overflow: route.scrollWidth - route.clientWidth, docScroll: document.documentElement.scrollWidth - innerWidth,
-          buttons: card.querySelectorAll('button').length, labels: [...card.querySelectorAll('.mail-route-label')].map((e) => e.textContent).join('') }; })()`);
-      assert(namedOut.idText === "id_rrrrrrrr" && namedOut.idVisible && namedOut.idTitle === "Review (id_rrrrrrrr)" && namedOut.overflow <= 1 && namedOut.docScroll <= 1 && namedOut.buttons === 0 && namedOut.labels === "发送接收：" && namedOut.routeH <= (width > 340 ? 24 : 48),
+      // Outgoing mail has no general details button. Its recipient field can
+      // still fold when the list itself (not the outer route) is clipped.
+      const namedCard = '[data-turn-id="mail-named-out"] .mail-card';
+      const namedToggle = `${namedCard} .mail-route-field .system-entry-toggle`;
+      const namedState = () => browser.evaluate(`(() => {
+        const card = document.querySelector('${namedCard}');
+        const route = card.querySelector('.mail-card-route');
+        const list = route.querySelector('.mail-parties');
+        const id = list.querySelector('.mail-party-id');
+        const toggle = card.querySelector('${namedToggle}');
+        const range = document.createRange();
+        range.selectNodeContents(id);
+        const rects = [...range.getClientRects()];
+        const box = list.getBoundingClientRect();
+        return { idText: id.textContent, idVisible: getComputedStyle(id).display !== 'none' && id.getBoundingClientRect().width > 0,
+          idTitle: list.querySelector('.mail-party-name')?.title,
+          idFits: rects.length > 0 && rects.every(r => r.left >= box.left - 1 && r.right <= box.right + 1 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1),
+          routeH: Math.round(route.getBoundingClientRect().height), overflow: route.scrollWidth - route.clientWidth,
+          docScroll: document.documentElement.scrollWidth - innerWidth, listClipped: list.scrollWidth > list.clientWidth + 1,
+          details: !!card.querySelector('.mail-card-details'), hasToggle: !!toggle, expanded: toggle?.getAttribute('aria-expanded') ?? null,
+          labels: [...route.querySelectorAll('.mail-route-label')].map(e => e.textContent).join('') };
+      })()`);
+      await waitFor(async () => {
+        const v = await namedState();
+        return v.listClipped ? v.hasToggle && v.expanded === "false" : !v.hasToggle;
+      }, async () => `outgoing recipient toggle follows actual list clipping (${width}): ${JSON.stringify(await namedState())}`);
+      const namedOut = await namedState();
+      assert(namedOut.idText === "id_rrrrrrrr" && namedOut.idVisible && namedOut.idTitle === "Review (id_rrrrrrrr)" && namedOut.overflow <= 1 && namedOut.docScroll <= 1 && !namedOut.details && namedOut.labels === "发送接收：" && namedOut.routeH <= (width > 340 ? 24 : 48),
         `a named outgoing recipient keeps its readable id (${width}): ${JSON.stringify(namedOut)}`);
+      if (namedOut.listClipped) {
+        await browser.evaluate(`document.querySelector('${namedToggle}').focus()`);
+        assert(await browser.evaluate(`document.activeElement === document.querySelector('${namedToggle}')`), "outgoing recipient toggle is focusable");
+        await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r", unmodifiedText: "\r" });
+        await browser.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+        await waitFor(async () => {
+          const v = await namedState();
+          return v.expanded === "true" && v.idText === namedOut.idText && v.idVisible && v.idFits && v.overflow <= 1 && v.docScroll <= 1;
+        }, async () => `expanding the outgoing list makes the full id readable (${width}): ${JSON.stringify(await namedState())}`);
+        await click(`document.querySelector('${namedToggle}').click()`);
+        await waitFor(async () => (await namedState()).expanded === "false", "outgoing recipient list folds again");
+      } else {
+        assert(namedOut.idFits, `a fitting outgoing list shows the full id without a toggle (${width}): ${JSON.stringify(namedOut)}`);
+      }
       if (width <= 480) {
         // A CDP Enter activates a focused <button> only when the keydown
         // carries text (as a real keyboard does); without it nothing fires
@@ -733,16 +767,39 @@ async function main() {
     const checkHeader = async (selector, outgoing, labels, width) => {
       const result = await browser.evaluate(`(() => {
         const card = document.querySelector('${selector}');
-        const fields = [...card.querySelectorAll('.mail-route-field')];
+        const route = card.querySelector('.mail-card-route');
+        const fields = [...route.querySelectorAll('.mail-route-field')];
+        const narrowIncoming = ${!outgoing && width <= 340};
+        let narrowLayout = null;
+        if (narrowIncoming) {
+          const bounds = route.getBoundingClientRect();
+          const box = (el) => {
+            const r = el.getBoundingClientRect();
+            return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+          };
+          const time = route.querySelector(':scope > time');
+          const clock = time && box(time);
+          const parties = fields.map(box);
+          const [sender, recipients] = parties;
+          const children = [...route.children].filter(el => el !== time).map(box);
+          const intersects = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+          const inside = (r) => r.width > 0 && r.height > 0 && r.left >= bounds.left - 1 && r.right <= bounds.right + 1 && r.top >= bounds.top - 1 && r.bottom <= bounds.bottom + 1;
+          narrowLayout = { parties, clock, fieldsOrdered: parties.length === 2 && sender.bottom <= recipients.top + 1,
+            clockReadable: !!clock && inside(clock) && getComputedStyle(time).visibility === 'visible'
+              && !!time.textContent.trim() && time.scrollWidth <= time.clientWidth + 1,
+            clockPlaced: !!clock && !!recipients && clock.top >= recipients.top - 1 && children.every(r => !intersects(r, clock)),
+            routeFits: route.scrollWidth <= route.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1 };
+        }
         return { labels: fields.map((f) => [...f.querySelectorAll('.mail-route-label')].map((l) => l.textContent).join('')),
           inline: fields.every((f) => Math.abs(f.querySelector('.mail-route-label').getBoundingClientRect().top - f.querySelector('.mail-parties').getBoundingClientRect().top) < 5),
-          rows: card.querySelector('.mail-card-route').offsetHeight, overflow: card.scrollWidth - card.clientWidth,
+          rows: route.offsetHeight, narrowLayout, overflow: card.scrollWidth - card.clientWidth,
           icon: !!card.querySelector('.mail-card-route > ${outgoing ? ".lucide-send" : ".lucide-mail"}'),
           standalone: !!card.querySelector(':scope > .mailbox-entry-head:not(.mail-card-route)') };
       })()`);
-      // One route line; at ≤340 the recipients take a second line (≤48px).
+      // At ≤340 an incoming card may put the clock on its own last line.
       assert(result.labels.join() === labels && result.inline && result.icon && !result.standalone && result.overflow <= 1
-        && result.rows <= (width > 340 ? 24 : 48), `mail header is one route line: ${JSON.stringify(result)}`);
+        && (result.narrowLayout ? result.narrowLayout.fieldsOrdered && result.narrowLayout.clockReadable && result.narrowLayout.clockPlaced && result.narrowLayout.routeFits
+          : result.rows <= (width > 340 ? 24 : 48)), `mail header keeps its direction and readable route: ${JSON.stringify(result)}`);
     };
     for (const width of [1280, 390, 320]) {
       await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });

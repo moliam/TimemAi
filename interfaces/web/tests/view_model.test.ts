@@ -51,6 +51,8 @@ import {
   finishSessionDraftSubmission,
   finishTurn,
   groupDecisionsBySessionTurn,
+  dockAutoCollapse,
+  dockStackLayout,
   pendingInteractionDockItems,
   hasOnlyFreeTalkActivity,
   manualToolGenCommand,
@@ -6392,6 +6394,22 @@ describe("external input mark", () => {
         { ...decisionFor("r_old", "turn_old") },
       ], choicesByTurn, ["svg.review"]);
       expect(items).toEqual([]);
+    });
+
+    it("shows the first card and counts the rest in Host order, never two open", () => {
+      const choicesByTurn = new Map([[sessionTurnKey("session_1", "turn_work"), [choice("c1", "turn_work"), choice("c2", "turn_work"), choice("c3", "turn_work")]]]);
+      const items = pendingInteractionDockItems("session_1", "turn_work", [], choicesByTurn, []);
+      expect(dockStackLayout(items)).toMatchObject({ current: { kind: "choice", key: "c1" }, waiting: [{ key: "c2" }, { key: "c3" }] });
+      // The next card becomes current only because the Host moved c1 out of pending.
+      const settled = new Map([[sessionTurnKey("session_1", "turn_work"), [choice("c1", "turn_work", "answered"), choice("c2", "turn_work"), choice("c3", "turn_work")]]]);
+      expect(dockStackLayout(pendingInteractionDockItems("session_1", "turn_work", [], settled, [])).current).toMatchObject({ key: "c2" });
+      expect(dockStackLayout([])).toEqual({ current: null, waiting: [] });
+    });
+
+    it("folds the dock when work is queued while a question waits", () => {
+      expect(dockAutoCollapse(0)).toBe(false);
+      expect(dockAutoCollapse(1)).toBe(true);
+      expect(dockAutoCollapse(3)).toBe(true);
     });
   });
 });

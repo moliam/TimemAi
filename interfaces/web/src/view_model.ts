@@ -2200,6 +2200,27 @@ export function pendingInteractionDockItems(
   return items;
 }
 
+/// One dock shows one card at a time; the rest are counted. This is the
+/// whole stack in Host order: nothing dropped, nothing reordered.
+export type DockStackLayout = {
+  current: PendingInteractionDockItem | null;
+  waiting: PendingInteractionDockItem[];
+};
+
+export function dockStackLayout(
+  items: readonly PendingInteractionDockItem[],
+): DockStackLayout {
+  const [first, ...rest] = items;
+  return { current: first ?? null, waiting: rest };
+}
+
+/// Queuing work while a question waits folds the dock so the composer stays
+/// in reach. Once per turn: the caller keeps the turn that already folded,
+/// and a manual fold is the user's call, so neither is decided here.
+export function dockAutoCollapse(queueLength: number): boolean {
+  return queueLength >= 1;
+}
+
 function decisionsByTurnFor(decisions: readonly Decision[], key: string): Decision[] {
   // Decisions of one turn only; the caller passes the session's list.
   return decisions.filter((decision) => {

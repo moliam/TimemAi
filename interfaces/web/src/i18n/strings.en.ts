@@ -6,6 +6,15 @@ import type { Strings } from "./strings.zh";
 export const en: Strings = {
   choice: {
     dockTitle: "Waiting for your answer",
+    dockProgress: "{current} / {total}",
+    dockRemaining: "{count} more",
+    dockMore: "{count} more not shown",
+    dockCollapse: "Collapse questions",
+    dockExpand: "Expand questions",
+    dockCollapsedAnnounce: "Questions collapsed. {count} still waiting.",
+    dockExpandedAnnounce: "Questions expanded. {current} of {total}.",
+    queueItemLabel: "Question {index}: {question}",
+    position: "Question {current} / {total}",
     title: "The Agent needs your pick",
     other: "I want to say something else",
     otherPlaceholder: "Type what you want to say…",

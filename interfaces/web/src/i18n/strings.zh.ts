@@ -3,6 +3,15 @@
 export const zh = {
   choice: {
     dockTitle: "等你回答",
+    dockProgress: "{current} / {total}",
+    dockRemaining: "还有 {count} 个",
+    dockMore: "还有 {count} 个未显示",
+    dockCollapse: "收起待答区",
+    dockExpand: "展开待答区",
+    dockCollapsedAnnounce: "已收起待答区，还有 {count} 个问题待回答。",
+    dockExpandedAnnounce: "已展开待答区，第 {current} 个，共 {total} 个。",
+    queueItemLabel: "第 {index} 个问题：{question}",
+    position: "问题 {current} / {total}",
     title: "Agent 想请你选一个",
     other: "我想说其他的",
     otherPlaceholder: "输入你想说的…",

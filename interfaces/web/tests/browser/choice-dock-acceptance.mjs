@@ -2,8 +2,8 @@
 // rendered by the dock above the composer (the turn frame would be pushed
 // tens of thousands of pixels above the viewport by the streamed work), stays
 // clickable, sends exactly one `choice_confirm`, leaves the dock when answered
-// or when the turn ends (then exactly one read-only / pending card follows the
-// answer), and is restored from the hello snapshot after a reload.
+// or when the turn ends (then exactly one read-only row / pending card follows
+// the answer), and is restored from the hello snapshot after a reload.
 // Env: DOCK_LANG zh|en, DOCK_WIDTH px, DOCK_THEME dark|light, DOCK_ACTIONS,
 // TIMEM_WEB_DIST, TIMEM_WEB_SHOTS. Runs the built dist through a scripted host.
 import { createStartupDiagnostics } from "./browser-startup.mjs";
@@ -234,7 +234,7 @@ async function startBrowser(url, language, width, theme) {
 
 
 const geometry = `(() => {
-  const all = [...document.querySelectorAll('.choice-card[data-choice-id="choice-1"]')];
+  const all = [...document.querySelectorAll('.choice-card[data-choice-id="choice-1"], .choice-settled-row[data-choice-id="choice-1"]')];
   const cards = all.map((card) => { const r = card.getBoundingClientRect(); const inDock = !!card.closest('.pending-interaction-dock'); const inFrame = !!card.closest('.turn-assistant-frame'); return { inDock, inFrame, top: Math.round(r.top), bottom: Math.round(r.bottom), w: Math.round(r.width), h: Math.round(r.height), inViewport: r.top >= 0 && r.bottom <= window.innerHeight }; });
   const dock = document.querySelector('.pending-interaction-dock');
   const composer = document.querySelector('.composer textarea');
@@ -244,14 +244,14 @@ const geometry = `(() => {
   return { cards, dockCount: document.querySelectorAll('.pending-interaction-dock').length, dock: dr ? { top: Math.round(dr.top), bottom: Math.round(dr.bottom), h: Math.round(dr.height), maxH: getComputedStyle(dock).maxHeight } : null, dockScroll: dscroll ? { scrollH: dscroll.scrollHeight, clientH: dscroll.clientHeight, overflowY: getComputedStyle(dscroll).overflowY } : null, composer: { top: Math.round(cr.top), bottom: Math.round(cr.bottom) }, frameTop: frame ? Math.round(frame.getBoundingClientRect().top) : null, vh: window.innerHeight, overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1 };
 })()`;
 const cardState = `(() => {
-  const card = document.querySelector('.pending-interaction-dock .choice-card[data-choice-id="choice-1"]') || document.querySelector('.choice-card[data-choice-id="choice-1"]');
+  const card = document.querySelector('.pending-interaction-dock .choice-card[data-choice-id="choice-1"]') || document.querySelector('.choice-card[data-choice-id="choice-1"], .choice-settled-row[data-choice-id="choice-1"]');
   if (!card) return null;
   const r = card.getBoundingClientRect();
   const turnEl = card.closest('[data-turn-id]'); const answer = turnEl?.querySelector('.turn-final-delivery, .turn-answer');
   return { inDock: !!card.closest('.pending-interaction-dock'), inFrame: !!card.closest('.turn-assistant-frame'), afterAnswer: !!answer && !!(answer.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING), visible: r.width > 0 && r.height > 0,
     text: card.textContent, options: [...card.querySelectorAll('.choice-option')].map((label) => ({ text: label.textContent.trim(), checked: label.querySelector('input').checked, disabled: label.querySelector('input').disabled })),
     confirm: (() => { const b = card.querySelector('.choice-actions .primary'); return b ? { disabled: b.disabled } : null; })(),
-    result: card.querySelector('.choice-card-result')?.textContent ?? null };
+    result: card.querySelector('.choice-card-result')?.textContent ?? (card.classList.contains('choice-settled-row') ? card.textContent.trim() : null) };
 })()`;
 
 async function main() {
@@ -263,9 +263,11 @@ async function main() {
   try {
     await waitFor(() => browser.evaluate(`document.querySelectorAll('[data-turn-id]').length`), "turns rendered");
     // The reproduction itself: the turn frame with the question sits far above the viewport.
-    const before = await waitFor(async () => { const g = await browser.evaluate(geometry); return g.frameTop !== null && g; }, "long turn frame rendered");
-    console.log(`reproduction: working frame top=${before.frameTop}px at ${ACTION_COUNT} actions (viewport ${before.vh}px)`);
-    assert(before.frameTop < -5000, `reproduction: the working frame is pushed far above the viewport (${before.frameTop})`);
+    // Reproduction context only: with this many actions the work is far above
+    // the viewport (in stream mode the working frame itself is not rendered;
+    // the pending question lives in the dock either way).
+    const before = await waitFor(async () => { const g = await browser.evaluate(geometry); return g.cards.length === 1 && g; }, "question rendered");
+    console.log(`reproduction: frame top=${before.frameTop}px at ${ACTION_COUNT} actions (viewport ${before.vh}px)`);
     // 1. The pending card is in the dock above the composer, inside the viewport, exactly once.
     const docked = await waitFor(async () => { const g = await browser.evaluate(geometry); return g.cards.length === 1 && g.cards[0].inDock && g.cards[0].inViewport && g; }, "card docked in viewport");
     assert(!docked.cards[0].inFrame, `the frame no longer carries a second copy: ${JSON.stringify(docked.cards)}`);
@@ -277,7 +279,8 @@ async function main() {
   assert(!host.commands.some((command) => command.type === "choice_confirm"), "rendering sends no choice command");
     // Narrow screens: capped height with internal scrolling, composer still visible.
     if (width <= 720) {
-      assert(docked.dock.h <= 240 && docked.dockScroll.overflowY === "auto", `narrow dock is capped and scrollable: ${JSON.stringify(docked)}`);
+      // ≤720: the dock is capped at min(40dvh, 300px); the option list scrolls inside the card.
+      assert(docked.dock.h <= 300 && docked.dock.maxH === "300px", `narrow dock is capped: ${JSON.stringify(docked)}`);
     }
     // 2. Pick + Confirm: exactly one choice_confirm, card locks while pending.
     await browser.evaluate(`document.querySelector('.pending-interaction-dock .choice-card[data-choice-id="choice-1"] .choice-option:nth-child(2) input').click()`);
@@ -298,14 +301,15 @@ async function main() {
     }
     assert(settled, `answered card leaves the dock: ${JSON.stringify(lastSettle)}`);
     const answeredResult = (await browser.evaluate(cardState)).result;
-    assert((language === "zh" ? /已选：先改实现/ : /You chose: 先改实现/).test(answeredResult ?? "") && settled.cards.length === 1 && !settled.cards[0].inDock, `one read-only card in the asking turn: ${JSON.stringify({ answeredResult, settled })}`);
+    assert((language === "zh" ? /已选：先改实现/ : /You chose: 先改实现/).test(answeredResult ?? "") && settled.cards.length === 1 && !settled.cards[0].inDock, `one read-only row in the asking turn: ${JSON.stringify({ answeredResult, settled })}`);
+    { const row = await browser.evaluate(`(() => { const row = document.querySelector('.choice-settled-row[data-choice-id="choice-1"]'); return row ? { h: Math.round(row.getBoundingClientRect().height), heading: !!row.querySelector('h2') } : null; })()`); assert(row && row.h <= 48 && !row.heading, `settled choice renders as a row, not a card: ${JSON.stringify(row)}`); }
     // 4. The turn ends with a pending card still open: it moves after the answer, still pending and actionable, not duplicated.
     host.send({ type: "choice_updated", choice: choice({ id: "choice-2", question: "还要继续吗？", options: ["继续", "到此为止"] }) });
     const g2 = await waitFor(async () => { const g = await browser.evaluate(geometry.replace(/choice-1/g, "choice-2")); return g.cards.length > 0 && g; }, "second question rendered");
     const g2dock = await waitFor(async () => { const g = await browser.evaluate(geometry.replace(/choice-1/g, "choice-2")); return g.cards.filter((c) => c.inDock).length === 1 && g; }, `second question docked: ${JSON.stringify(g2)}`);
     host.send({ type: "turn_updated", session_id: SESSION, turn: { ...makeSnapshot([]).sessions[0].turns[1], state: "finished", final_answer: "这是最终答复。", completion: { stop_reason: "EndTurn" } } });
     host.send({ type: "turn_finished", session_id: SESSION, turn_id: TURN_WORK, outcome: { message_id: `msg-${TURN_WORK}`, text: "这是最终答复。", completion: { stop_reason: "EndTurn" } } });
-    const afterEnd = await waitFor(async () => { const g = await browser.evaluate(`(() => { const all = [...document.querySelectorAll('.choice-card')]; return { dock: document.querySelectorAll('.pending-interaction-dock').length, ids: all.map((c) => c.getAttribute('data-choice-id')), answer: !!document.querySelector('[data-turn-id="${TURN_WORK}"] .turn-answer-delivery, [data-turn-id="${TURN_WORK}"] .turn-final-delivery') }; })()`); return g.dock === 0 && g; }, "dock empty after the turn ended");
+    const afterEnd = await waitFor(async () => { const g = await browser.evaluate(`(() => { const all = [...document.querySelectorAll('.choice-card, .choice-settled-row')]; return { dock: document.querySelectorAll('.pending-interaction-dock').length, ids: all.map((c) => c.getAttribute('data-choice-id')), answer: !!document.querySelector('[data-turn-id="${TURN_WORK}"] .turn-answer-delivery, [data-turn-id="${TURN_WORK}"] .turn-final-delivery') }; })()`); return g.dock === 0 && g; }, "dock empty after the turn ended");
     assert(afterEnd.ids.includes("choice-2") && afterEnd.ids.filter((id) => id === "choice-2").length === 1, `the open question follows the answer exactly once: ${JSON.stringify(afterEnd)}`);
     const two = await browser.evaluate(cardState.replace(/choice-1/g, "choice-2"));
     assert(two && !two.inDock && !two.inFrame && !two.result && two.confirm && two.options.every((o) => !o.disabled), `the open question stays actionable after the answer: ${JSON.stringify(two)}`);
