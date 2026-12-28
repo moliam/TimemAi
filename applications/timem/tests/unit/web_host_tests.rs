@@ -37068,9 +37068,13 @@ async fn archiving_a_member_closes_its_external_input_projection_at_once() {
     }
     let child_pid = {
         let link = crate::server::external_access::tests::live_link_stub();
-        external_access::test_api::insert_live_binding(&state, &worker, "team-a", "cli_a", epoch, link)
+        external_access::test_api::insert_live_binding(
+            &state, &worker, "team-a", "cli_a", epoch, link,
+        )
     };
-    state.external_access.reproject(&state, &[worker.clone(), admin.clone()]);
+    state
+        .external_access
+        .reproject(&state, &[worker.clone(), admin.clone()]);
     let open = |id: &str| {
         let sessions = state.sessions.lock().unwrap();
         let session = sessions.get(id).unwrap();
@@ -37078,7 +37082,11 @@ async fn archiving_a_member_closes_its_external_input_projection_at_once() {
     };
     let (worker_open, worker_accepts) = open(&worker);
     assert_eq!(
-        (worker_open.general_api, worker_open.feishu.listening, worker_open.feishu.total),
+        (
+            worker_open.general_api,
+            worker_open.feishu.listening,
+            worker_open.feishu.total
+        ),
         (true, 1, 1),
         "both channels open before the archive"
     );
@@ -37088,7 +37096,10 @@ async fn archiving_a_member_closes_its_external_input_projection_at_once() {
     let mut first = state.events.subscribe();
     let mut second = state.events.subscribe();
     // Observed alive before the archive, so "gone" after it is a real kill.
-    assert!(alive(child_pid), "the fixture child is alive before the archive");
+    assert!(
+        alive(child_pid),
+        "the fixture child is alive before the archive"
+    );
 
     let Some(WireEvent::SessionGroupMemberResult { .. }) = handle_command_with_id(
         &state,
@@ -37127,13 +37138,23 @@ async fn archiving_a_member_closes_its_external_input_projection_at_once() {
         let (Some(changed_at), Some(archived_at)) = (changed_at, archived_at) else {
             panic!("the closed projection and the archive are both published: {events:?}");
         };
-        assert!(changed_at < archived_at, "the channels close before the archive is announced");
+        assert!(
+            changed_at < archived_at,
+            "the channels close before the archive is announced"
+        );
     }
     assert_dead(child_pid).await;
-    assert!(external_access::test_api::gate_closed(&state, &worker), "the gate stays closed");
+    assert!(
+        external_access::test_api::gate_closed(&state, &worker),
+        "the gate stays closed"
+    );
     let (worker_closed, worker_accepts) = open(&worker);
     assert_eq!(
-        (worker_closed.general_api, worker_closed.feishu.listening, worker_closed.feishu.total),
+        (
+            worker_closed.general_api,
+            worker_closed.feishu.listening,
+            worker_closed.feishu.total
+        ),
         (false, 0, 1),
         "no open channel, the saved count kept"
     );
@@ -37191,7 +37212,13 @@ async fn archiving_a_member_closes_its_external_input_projection_at_once() {
     state.sessions.lock().unwrap().clear();
     restore_stored_sessions(&state).unwrap();
     let (after, accepts) = open(&worker);
-    assert!((after.general_api, after.feishu.listening, after.feishu.total) == (false, 0, 1));
+    assert!(
+        (
+            after.general_api,
+            after.feishu.listening,
+            after.feishu.total
+        ) == (false, 0, 1)
+    );
     assert!(!accepts);
     let row = session_row(&state, &worker);
     assert!(row.archived);
