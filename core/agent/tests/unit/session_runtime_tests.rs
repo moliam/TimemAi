@@ -5626,7 +5626,80 @@ fn session_turn_can_cancel_before_model_call_without_network() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A user stop after completed model rounds must still report the usage those
+/// rounds accrued. Before the fix the cancelled outcome was built from a
+/// hard-coded zero `UsageStats`, so a turn stopped after N billed rounds was
+/// recorded as never having called the model (the production round-817 turn
+/// showed `llm_calls=0` after 93 minutes of model traffic).
+struct CancelAfterResponsesUi {
+    responses_seen: u32,
+    cancel_after: u32,
+}
+
+impl TurnUi for CancelAfterResponsesUi {
+    fn on_model_interaction_response(&mut self, _round: u32, _response: &LlmResponse) {
+        self.responses_seen = self.responses_seen.saturating_add(1);
+    }
+
+    fn is_cancel_requested(&mut self) -> bool {
+        self.responses_seen >= self.cancel_after
+    }
+}
+
 #[test]
+fn cancelled_turn_keeps_usage_accrued_before_the_stop() {
+    let dir = tmp_dir("cancel_keeps_stats");
+    let audit = dir.join("audit.json");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    core.set_max_rounds(10);
+    core.set_reminder_tips_config(crate::ReminderTipsConfig { schedules: vec![] });
+    let mut config = test_config();
+    let working = r#"{"working_still_action":{"memmgr":{"type":"scratch","op":"search","search_text":"","limit":1}}}"#;
+    let mut model = ReplayModel::new((0..3).map(|_| Ok(llm(working, 1_000, false))));
+    let mut ui = CancelAfterResponsesUi {
+        responses_seen: 0,
+        cancel_after: 3,
+    };
+
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "跑三轮再停",
+            session: "cancel_keeps_stats_session",
+            audit_file: &audit,
+            runtime: "test_runtime",
+            run_bash_target: "test_target",
+            additional_context: None,
+            images: &[],
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+
+    assert_eq!(model.prompts.len(), 3, "stop lands after the third round");
+    assert_eq!(outcome.stop_reason, Some(TurnStopReason::CancelledByUser));
+    assert_eq!(outcome.stats.llm_calls, 3, "{:?}", outcome.stats);
+    assert_eq!(outcome.stats.prompt_tokens, 3_000);
+    assert_eq!(
+        outcome
+            .latest_usage
+            .as_ref()
+            .map(|usage| usage.prompt_tokens),
+        Some(1_000)
+    );
+    let events = read_audit_events(&audit);
+    let final_event = audit_event(&events, "turn_final").expect("turn_final audited");
+    assert_eq!(
+        final_event["stop_summary"]["stop_reason"],
+        "cancelled_by_user"
+    );
+    assert_eq!(final_event["stats"]["llm_calls"], 3, "{final_event}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+#[test]
+
 fn cancelled_turn_injects_one_runtime_note_before_next_user_and_runtime_context() {
     let dir = tmp_dir("cancel_next_prompt_note");
     let audit = dir.join("audit.json");

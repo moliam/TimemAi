@@ -41560,3 +41560,64 @@ fn a_team_notice_that_can_open_no_turn_reports_failure() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// `ModelWatchdog` is diagnosis only: the Host records the typed report in
+/// the product runtime.log under its own stage with every field, scoped to
+/// the session/worker, and leaves the worker state alone (the wedged turn
+/// is not an error state; the Core's poisoned-client path handles that).
+#[test]
+fn model_watchdog_worker_event_is_recorded_in_runtime_log_without_touching_worker_state() {
+    let _home_sandbox = home_sandbox_guard();
+    let mut state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("model_watchdog_runtime_log"));
+    let runtime_log_path = root.join("runtime.log");
+    std::fs::create_dir_all(&root).unwrap();
+    state.runtime_log = RuntimeLog::with_path_and_limit(runtime_log_path.clone(), 64 * 1024);
+    let session_id = "session_model_watchdog";
+    let report = agent_core::ModelWatchdogReport {
+        stage: "block_on:response_body".to_string(),
+        transport_tid: Some(4242),
+        thread_states: vec![
+            json!({"tid": "4242", "comm": "model_transport", "wchan": "hrtimer_nanosleep", "syscall": "230", "running": false, "is_transport_thread": true}),
+            json!({"tid": "1", "comm": "main", "wchan": "epoll_wait", "syscall": "232", "running": false, "is_transport_thread": false}),
+        ],
+        thread_states_truncated: true,
+        elapsed_ms: 11_004,
+        timeout_secs: 130,
+        audit_request_id: "model_request_watchdog_test".to_string(),
+    };
+    handle_worker_event(
+        &state,
+        session_id,
+        CoreSessionWorkerEvent::ModelWatchdog { report },
+    );
+    let diagnostic = std::fs::read_to_string(&runtime_log_path).unwrap();
+    let records = diagnostic
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let record = records
+        .iter()
+        .find(|record| record["stage"] == "model_watchdog")
+        .unwrap_or_else(|| panic!("no model_watchdog record: {diagnostic}"));
+    let fields = &record["fields"];
+    assert_eq!(fields["session_id"], session_id);
+    assert_eq!(fields["worker_id"], test_worker_id(session_id));
+    assert_eq!(fields["context_id"], test_context_id(session_id));
+    assert_eq!(fields["stage"], "block_on:response_body");
+    assert_eq!(fields["transport_tid"], 4242);
+    assert_eq!(fields["thread_states_truncated"], true);
+    assert_eq!(fields["elapsed_ms"], 11_004);
+    assert_eq!(fields["timeout_secs"], 130);
+    assert_eq!(fields["audit_request_id"], "model_request_watchdog_test");
+    assert_eq!(fields["thread_states"].as_array().unwrap().len(), 2);
+    assert_eq!(fields["thread_states"][0]["is_transport_thread"], true);
+    // Diagnosis only: no error state, no model_error activity.
+    assert!(!diagnostic.contains("\"model_error\""));
+    assert!(!diagnostic.contains("worker_state"));
+    std::mem::take(&mut *state.manager.lock().unwrap())
+        .shutdown_all_detached()
+        .unwrap();
+    std::fs::remove_dir_all(&state.template.data_dir).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

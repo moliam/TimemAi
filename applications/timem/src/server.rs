@@ -26175,6 +26175,36 @@ fn handle_scoped_worker_event(
                 json!({ "kind": "model_error", "error": error }),
             );
         }
+        CoreSessionWorkerEvent::ModelWatchdog { report } => {
+            // Diagnosis only: the wedged turn cannot be interrupted from the
+            // Host and the worker state is untouched. The typed report is
+            // the product-side record (debug runtime.log); the same facts
+            // are already in the API audit and on stderr from the Core.
+            let agent_core::ModelWatchdogReport {
+                stage,
+                transport_tid,
+                thread_states,
+                thread_states_truncated,
+                elapsed_ms,
+                timeout_secs,
+                audit_request_id,
+            } = report;
+            state.runtime_log.record(
+                "model_watchdog",
+                json!({
+                    "session_id": session_id,
+                    "worker_id": worker_id,
+                    "context_id": context_id,
+                    "stage": stage,
+                    "transport_tid": transport_tid,
+                    "thread_states": thread_states,
+                    "thread_states_truncated": thread_states_truncated,
+                    "elapsed_ms": elapsed_ms,
+                    "timeout_secs": timeout_secs,
+                    "audit_request_id": audit_request_id,
+                }),
+            );
+        }
         CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => {
             if let Ok(mut sessions) = state.sessions.lock() {
                 if let Some(session) = sessions.get_mut(session_id) {

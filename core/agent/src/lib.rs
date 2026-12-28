@@ -232,7 +232,8 @@ pub use model_service_config::{
     ModelServiceConfigSource,
 };
 pub use model_transport::{
-    call_model, call_model_with_cancel, validate_model_private_ca_pem, HttpModelClient,
+    call_model, call_model_with_cancel, set_thread_model_watchdog_sink,
+    validate_model_private_ca_pem, HttpModelClient, ModelWatchdogReport,
 };
 pub use native_compaction::{
     interpret_native_compaction_response, native_compaction_attempt_allowed,

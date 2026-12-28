@@ -8247,3 +8247,45 @@ fn cancel_hands_back_every_queued_supplement_exactly_once_in_order_and_the_next_
         "two model requests: the cancelled turn and the next turn"
     );
 }
+
+/// The watchdog sink routes a typed report onto the worker's own channel as
+/// `ModelWatchdog`, unchanged, from more than one calling thread (the
+/// transport may spawn several watchdog threads over a worker's life).
+#[test]
+fn model_watchdog_sink_delivers_the_typed_report_on_the_worker_channel() {
+    let (event_tx, event_rx) = mpsc::channel();
+    let sink = model_watchdog_event_sink(event_tx);
+    let report = agent_core::ModelWatchdogReport {
+        stage: "should_cancel".to_string(),
+        transport_tid: Some(42),
+        thread_states: vec![serde_json::json!({
+            "tid": "42", "comm": "model_transport", "wchan": "hrtimer_nanosleep",
+            "syscall": "230", "running": false, "is_transport_thread": true,
+        })],
+        thread_states_truncated: false,
+        elapsed_ms: 11_004,
+        timeout_secs: 1,
+        audit_request_id: "model_request_test".to_string(),
+    };
+    let first = std::thread::spawn({
+        let sink = Arc::clone(&sink);
+        let report = report.clone();
+        move || sink(report)
+    });
+    let second = std::thread::spawn({
+        let sink = Arc::clone(&sink);
+        let report = report.clone();
+        move || sink(report)
+    });
+    first.join().unwrap();
+    second.join().unwrap();
+    for _ in 0..2 {
+        match event_rx.try_recv() {
+            Ok(CoreSessionWorkerEvent::ModelWatchdog { report: delivered }) => {
+                assert_eq!(delivered, report);
+            }
+            other => panic!("expected ModelWatchdog, got {other:?}"),
+        }
+    }
+    assert!(event_rx.try_recv().is_err());
+}

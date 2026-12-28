@@ -11,6 +11,8 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::sleep;
@@ -31,14 +33,81 @@ const ADAPTIVE_TIMEOUT_STEP_SECS: u64 = 10;
 /// intent and is never shortened.
 const ADAPTIVE_TIMEOUT_MAX_SECS: u64 = 300;
 
+/// Grace the watchdog allows beyond the inactivity budget before it declares
+/// the transport wedged. The inactivity timer itself fires exactly at the
+/// budget when the runtime is polled; the watchdog only matters when the
+/// transport thread is not reaching its poll point, so a small grace avoids
+/// racing a healthy timeout.
+pub(crate) const WATCHDOG_GRACE: Duration = Duration::from_secs(10);
+/// Upper bound on rows in a `model_watchdog` event's `thread_states`; the
+/// transport thread's own row is always kept when present.
+const MAX_WATCHDOG_THREAD_STATES: usize = 64;
+/// Transport stages reported by the watchdog. Updated at every synchronous
+/// step around `block_on` and inside the two callbacks that run on the
+/// transport thread, so a wedge can be attributed to the exact step.
+const STAGE_CLIENT: &str = "client_for";
+const STAGE_REQUEST_BODY: &str = "request_body";
+const STAGE_RESPONSE_HEADERS: &str = "block_on:response_headers";
+const STAGE_RESPONSE_BODY: &str = "block_on:response_body";
+const STAGE_SHOULD_CANCEL: &str = "should_cancel";
+const STAGE_ON_CONTENT: &str = "on_content";
+
 thread_local! {
     static THREAD_HTTP_MODEL_CLIENT: RefCell<HttpModelClient> =
         RefCell::new(HttpModelClient::default());
 }
 
+/// Typed diagnosis the transport watchdog emits when it declares the
+/// transport thread wedged. Mirrors the `model_watchdog` audit event; the
+/// per-thread rows are structured kernel facts (`tid`, `comm`, `wchan`,
+/// `syscall`, `running`, `is_transport_thread`), never flattened text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelWatchdogReport {
+    /// Last synchronous stage the transport thread entered.
+    pub stage: String,
+    /// Kernel thread id of the transport thread (Linux; `None` elsewhere).
+    pub transport_tid: Option<u64>,
+    /// Bounded kernel-side state of the process's threads; the transport
+    /// thread's own row is always kept when present.
+    pub thread_states: Vec<serde_json::Value>,
+    /// Whether `thread_states` dropped rows because of the cap.
+    pub thread_states_truncated: bool,
+    /// Time since the watchdog started, i.e. since the request dispatched.
+    pub elapsed_ms: u64,
+    /// Effective inactivity timeout (seconds) the request ran under.
+    pub timeout_secs: u64,
+    /// The `audit_request_id` of the request *last* dispatched by this
+    /// execute, so the report pairs with that `llm_request`.
+    pub audit_request_id: String,
+}
+
+type ModelWatchdogSink = std::sync::Arc<dyn Fn(ModelWatchdogReport) + Send + Sync>;
+
+thread_local! {
+    /// Owner of watchdog reports for `execute` calls on this thread. Set by
+    /// the thread that runs the session worker before its first model call
+    /// (the transport is thread-local, so the thread that runs `execute`
+    /// is the worker thread); `execute` copies it into the watchdog thread.
+    static MODEL_WATCHDOG_SINK: RefCell<Option<ModelWatchdogSink>> = const { RefCell::new(None) };
+}
+
+/// Installs the per-thread sink for [`ModelWatchdogReport`]; `None` clears
+/// it. Callers outside a session worker (catalog probes, tests) leave the
+/// default `None`: the report still reaches the audit file and stderr.
+pub fn set_thread_model_watchdog_sink(sink: Option<ModelWatchdogSink>) {
+    MODEL_WATCHDOG_SINK.with(|current| *current.borrow_mut() = sink);
+}
+
 pub struct HttpModelClient {
     transport: Option<NativeHttpTransport>,
     use_environment_proxy: bool,
+    /// Latched only by a watchdog that *won the arbitration* of its own
+    /// request (the request's transport thread never reached its poll point
+    /// again before that call ended) and kept across `discard_transport`,
+    /// which replaces the runtime and client but must not forget that this
+    /// client's transport thread wedged once. A watchdog that fires after
+    /// its request completed loses the arbitration and touches nothing.
+    poisoned: Arc<AtomicBool>,
 }
 
 impl Default for HttpModelClient {
@@ -46,7 +115,165 @@ impl Default for HttpModelClient {
         Self {
             transport: None,
             use_environment_proxy: true,
+            poisoned: Arc::new(AtomicBool::new(false)),
         }
+    }
+}
+
+/// Verdict of one `execute` call, decided by exactly one atomic
+/// arbitration between "the owner returned" and "the watchdog fired".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchVerdict {
+    /// Still running: neither side has claimed the call.
+    Open = 0,
+    /// The owner returned; a late watchdog must stay silent.
+    Completed = 1,
+    /// The watchdog won: the owner reports the wedge when it next can.
+    Fired = 2,
+}
+
+impl WatchVerdict {
+    fn from_bits(bits: u8) -> Self {
+        match bits {
+            1 => Self::Completed,
+            2 => Self::Fired,
+            _ => Self::Open,
+        }
+    }
+}
+
+/// Observation state of exactly one `execute` call, shared between the
+/// transport thread (the owner) and that call's watchdog thread. The
+/// watchdog cannot interrupt a wedged `block_on` (a current-thread runtime
+/// can only be shut down by its owner, and a thread stuck in synchronous
+/// code never returns to a poll point); what it can do is win the
+/// arbitration, name the stage that wedged, record the kernel-side thread
+/// state, and poison the client so the *next* `execute` fails fast instead
+/// of wedging again. Nothing here outlives the call: a watchdog that fires
+/// after the owner returned finds `Completed` and writes nothing, so a
+/// stale observer can neither fail a later request nor label it.
+#[derive(Default)]
+struct TransportWatch {
+    /// The arbitration point. `Completed` and `Fired` are both terminal and
+    /// mutually exclusive; whichever `compare_exchange` succeeds first decides.
+    verdict: AtomicU8,
+    /// The typed report of the wedge, stored *before* the verdict becomes
+    /// `Fired`, so an owner that observes `Fired` always finds it here.
+    report: Mutex<Option<ModelWatchdogReport>>,
+    /// Last synchronous stage the transport thread entered.
+    stage: Mutex<&'static str>,
+    /// The `wait_for_progress` stage currently surrounding the callbacks;
+    /// callbacks restore this on exit so a wedge is attributed correctly.
+    poll_stage: Mutex<&'static str>,
+    /// Kernel thread id of the thread running `execute`, so the watchdog can
+    /// flag which row of `thread_states` is the wedged transport thread.
+    transport_tid: Mutex<Option<u64>>,
+    /// Last instant the transport thread proved it is still reaching its
+    /// poll point (a chunk arrived, or a callback was invoked). The watchdog
+    /// measures *inactivity* from this instant, never total duration, so a
+    /// long but progressing stream is never mistaken for a wedge.
+    last_progress: Mutex<Option<Instant>>,
+}
+
+impl TransportWatch {
+    fn set_stage(&self, stage: &'static str) {
+        if let Ok(mut current) = self.stage.lock() {
+            *current = stage;
+        }
+    }
+
+    /// Enter a poll stage: both the reported stage and the restore target.
+    fn set_poll_stage(&self, stage: &'static str) {
+        self.set_stage(stage);
+        if let Ok(mut poll) = self.poll_stage.lock() {
+            *poll = stage;
+        }
+    }
+
+    /// Leave a callback: restore the surrounding poll stage.
+    fn restore_poll_stage(&self) {
+        let poll = self
+            .poll_stage
+            .lock()
+            .map(|poll| *poll)
+            .unwrap_or(STAGE_RESPONSE_BODY);
+        self.set_stage(poll);
+    }
+
+    fn stage(&self) -> &'static str {
+        self.stage.lock().map(|stage| *stage).unwrap_or("unknown")
+    }
+
+    fn mark_progress(&self) {
+        if let Ok(mut at) = self.last_progress.lock() {
+            *at = Some(Instant::now());
+        }
+    }
+
+    fn last_progress(&self) -> Option<Instant> {
+        self.last_progress.lock().ok().and_then(|at| *at)
+    }
+
+    fn set_transport_tid(&self, tid: u64) {
+        if let Ok(mut current) = self.transport_tid.lock() {
+            *current = Some(tid);
+        }
+    }
+
+    fn transport_tid(&self) -> Option<u64> {
+        self.transport_tid.lock().ok().and_then(|tid| *tid)
+    }
+
+    fn verdict(&self) -> WatchVerdict {
+        WatchVerdict::from_bits(self.verdict.load(Ordering::SeqCst))
+    }
+
+    fn fired(&self) -> bool {
+        self.verdict() == WatchVerdict::Fired
+    }
+
+    /// Watchdog side: store the report, then try to win the arbitration.
+    /// Returns `false` when the owner already completed, in which case the
+    /// caller must act as if it had never fired.
+    fn fire(&self, report: ModelWatchdogReport) -> bool {
+        if let Ok(mut slot) = self.report.lock() {
+            *slot = Some(report);
+        }
+        self.verdict
+            .compare_exchange(
+                WatchVerdict::Open as u8,
+                WatchVerdict::Fired as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Owner side, exactly once when the call ends: claim completion and
+    /// report whether the watchdog won first (its report is then waiting).
+    fn complete(&self) -> Option<ModelWatchdogReport> {
+        let previous = WatchVerdict::from_bits(
+            self.verdict
+                .swap(WatchVerdict::Completed as u8, Ordering::SeqCst),
+        );
+        if previous == WatchVerdict::Fired {
+            return self.report.lock().ok().and_then(|mut slot| slot.take());
+        }
+        None
+    }
+}
+
+/// Kernel thread id of the calling thread (Linux `gettid`); `None` elsewhere.
+fn current_kernel_thread_id() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: gettid takes no arguments and cannot fault.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        u64::try_from(tid).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -125,12 +352,131 @@ impl NativeHttpTransport {
         inactivity_timeout: Duration,
         should_cancel: &mut dyn FnMut() -> bool,
         on_content: Option<&mut dyn FnMut(&serde_json::Value)>,
+        audit_file: &Path,
+        current_request_id: &std::sync::Arc<std::sync::Mutex<String>>,
+        client_poisoned: &Arc<AtomicBool>,
+    ) -> Result<NativeHttpResponse, String> {
+        if client_poisoned.load(Ordering::SeqCst) {
+            // A previous execute on this client never returned to its poll
+            // point before its watchdog won; its runtime may still hold a
+            // wedged connection. Fail fast so the caller's retry/terminal
+            // policy runs instead of wedging a second time on the same
+            // client. Only a watchdog that won its own request latches this.
+            return Err("model_timeout: stage=transport_poisoned".to_string());
+        }
+        // Observation state is per call: a late watchdog of an earlier call
+        // has nothing in common with this one.
+        let watchdog = Arc::new(TransportWatch::default());
+        watchdog.set_stage(STAGE_CLIENT);
+        if let Some(tid) = current_kernel_thread_id() {
+            watchdog.set_transport_tid(tid);
+        }
+        // The sender lives exactly as long as this call; dropping it wakes
+        // the watchdog immediately, so the healthy path costs one thread
+        // create and zero polling.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let report_sink = MODEL_WATCHDOG_SINK.with(|sink| sink.borrow().clone());
+        let watchdog_thread = match spawn_transport_watchdog(
+            Arc::clone(&watchdog),
+            Arc::clone(client_poisoned),
+            std::sync::Arc::clone(current_request_id),
+            inactivity_timeout,
+            done_rx,
+            report_sink,
+        ) {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                // Diagnosis only: losing the watchdog must never fail the
+                // request, which still runs under its in-flight timer.
+                let _ = append_audit_event(
+                    audit_file,
+                    &serde_json::json!({
+                        "type": "model_watchdog_spawn_failed",
+                        "audit_request_id": *current_request_id.lock().unwrap_or_else(|e| e.into_inner()),
+                        "error": error.to_string(),
+                    }),
+                );
+                None
+            }
+        };
+        let result = self.execute_inner(
+            config,
+            request,
+            controlled,
+            refresh,
+            inactivity_timeout,
+            should_cancel,
+            on_content,
+            &watchdog,
+        );
+        // The single arbitration point of this call. The watchdog may be
+        // mid-flight; whichever side changes `verdict` from `Open` first
+        // decides. A watchdog that finds `Completed` stays silent for good.
+        let fired_report = watchdog.complete();
+        drop(done_tx);
+        // Detached on purpose: a wedged transport must not block the caller
+        // on the watchdog; the watchdog exits on its own deadline or signal.
+        drop(watchdog_thread);
+        // The watchdog won while this call was still owned by this thread:
+        // the owner writes the audit record itself (same path identity as
+        // its own `llm_request`/`llm_error`, no epoch change) and the call
+        // ends as a timeout instead of returning whatever the delayed
+        // stream produced. If the thread never got here, the record is not
+        // written to the audit at all (see the watchdog).
+        if let Some(report) = fired_report {
+            let _ = append_audit_event(
+                audit_file,
+                &watchdog_audit_event(&report, inactivity_timeout),
+            );
+            return Err("model_timeout: stage=watchdog".to_string());
+        }
+        result
+    }
+
+    fn execute_inner(
+        &mut self,
+        config: &ModelServiceConfig,
+        request: &PreparedModelHttpRequest,
+        controlled: bool,
+        refresh: &mut dyn FnMut() -> Result<Option<Vec<u8>>, String>,
+        inactivity_timeout: Duration,
+        cancel: &mut dyn FnMut() -> bool,
+        on_content: Option<&mut dyn FnMut(&serde_json::Value)>,
+        watchdog: &TransportWatch,
     ) -> Result<NativeHttpResponse, String> {
         let client = self.client_for(config)?;
+        watchdog.set_stage(STAGE_REQUEST_BODY);
         let headers = request_headers(request)?;
         let body = bounded_request_body(&request.model_request.body)?;
         let endpoint = Url::parse(&request.endpoint)
             .map_err(|error| format!("model_request_url_error: {error}"))?;
+        // Both callbacks run synchronously on this thread inside the
+        // future. Mark entry and restore the surrounding stage on exit so a
+        // wedge inside a callback is attributed to it and not to the poll.
+        let mut marked_cancel = || {
+            watchdog.set_stage(STAGE_SHOULD_CANCEL);
+            // Being asked at all means the transport thread is back at its
+            // poll loop: that is progress for the watchdog.
+            watchdog.mark_progress();
+            // A watchdog that already fired means the previous gap was a
+            // wedge; stop polling so `execute` can report it (the result is
+            // overridden there, so the exact cancel value does not matter).
+            let cancelled = watchdog.fired() || cancel();
+            watchdog.restore_poll_stage();
+            cancelled
+        };
+        let should_cancel: &mut dyn FnMut() -> bool = &mut marked_cancel;
+        let mut marked_content = on_content.map(|callback| {
+            move |event: &serde_json::Value| {
+                watchdog.set_stage(STAGE_ON_CONTENT);
+                watchdog.mark_progress();
+                callback(event);
+                watchdog.restore_poll_stage();
+            }
+        });
+        let on_content = marked_content
+            .as_mut()
+            .map(|callback| callback as &mut dyn FnMut(&serde_json::Value));
         self.runtime.block_on(execute_with_redirects(
             &client,
             endpoint,
@@ -142,8 +488,225 @@ impl NativeHttpTransport {
             inactivity_timeout,
             should_cancel,
             on_content,
+            watchdog,
         ))
     }
+}
+
+/// Kernel-side state of every thread in this process, read from `/proc` on
+/// Linux. `wchan` names the kernel wait channel, `syscall` the current
+/// system call number, and `running` means the thread is in user code rather
+/// than in a system call. Together with the last transport stage this lets a
+/// reader tell "parked in epoll/futex" from "stuck in a synchronous section",
+/// which is the whole point of the watchdog.
+fn thread_kernel_states(transport_tid: Option<u64>) -> (Vec<serde_json::Value>, bool) {
+    let mut states: Vec<serde_json::Value> = Vec::new();
+    let mut truncated = false;
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return (states, truncated);
+    };
+    for task in tasks.flatten() {
+        let read = |name: &str| std::fs::read_to_string(task.path().join(name)).unwrap_or_default();
+        let syscall = read("syscall");
+        let wchan = read("wchan");
+        let name = read("comm");
+        let running = syscall.trim() == "running";
+        if wchan.trim() == "0" && !running {
+            continue;
+        }
+        let tid = task.file_name().to_string_lossy().to_string();
+        let is_transport = transport_tid.is_some_and(|transport| tid == transport.to_string());
+        let row = serde_json::json!({
+            "tid": tid,
+            "comm": name.trim(),
+            "wchan": wchan.trim(),
+            "syscall": syscall.split(' ').next().unwrap_or("").to_string(),
+            "running": running,
+            "is_transport_thread": is_transport,
+        });
+        if states.len() < MAX_WATCHDOG_THREAD_STATES {
+            states.push(row);
+            continue;
+        }
+        truncated = true;
+        // Bound the record but never lose the one row that matters.
+        if is_transport {
+            if let Some(index) = states
+                .iter()
+                .position(|state| state["is_transport_thread"] != true)
+            {
+                states.swap_remove(index);
+                states.push(row);
+            }
+        }
+    }
+    (states, truncated)
+}
+
+/// Audit shape of a watchdog report. The record is written by the owner
+/// thread (`execute`), never by the watchdog thread: the owner holds the
+/// path identity of its own `llm_request`/`llm_error`, while a detached
+/// diagnostic thread could outlive the execute epoch and the mem space
+/// that owned the path.
+fn watchdog_audit_event(
+    report: &ModelWatchdogReport,
+    inactivity_timeout: Duration,
+) -> serde_json::Value {
+    let mut event = serde_json::to_value(report).unwrap_or_default();
+    event["type"] = serde_json::json!("model_watchdog");
+    event["time_ms"] = serde_json::json!(crate::now_ms());
+    event["inactivity_budget_ms"] =
+        serde_json::json!((inactivity_timeout + WATCHDOG_GRACE).as_millis() as u64);
+    event
+}
+
+/// Watch the transport thread for a wedge: no progress mark for the whole
+/// inactivity budget plus grace while `execute` has not returned. Progress
+/// is measured from the last `mark_progress` (a chunk arrived, or a
+/// callback ran), never from total duration, so a long but progressing
+/// stream is never declared wedged. When the budget elapses the watchdog
+/// first tries to win the call's arbitration (`TransportWatch::fire`). Only
+/// the winner publishes the typed report, poisons the client latch, writes
+/// two self-contained lines to stderr (for external process managers and
+/// terminals; this is *not* the product runtime.log) and hands the report
+/// to the thread's session sink, which is the path that reaches the product
+/// `runtime.log`. A watchdog that lost (the owner already returned) is
+/// inert: it can neither fail nor label a later request on this client.
+///
+/// The watchdog thread itself never touches the audit file. The owner
+/// (`execute`) writes the audit record from its own thread when it next
+/// reaches a poll point or returns, because only the owner holds the path
+/// identity of its request records; a thread that never returns leaves no
+/// audit record, and the diagnosis is then stderr plus a best-effort
+/// `ModelWatchdog` event (lost if the worker's receiver is removed first).
+///
+/// The wedged thread itself cannot be interrupted from here (see
+/// `TransportWatch`); the latch makes the next `execute` fail fast.
+fn spawn_transport_watchdog(
+    watch: Arc<TransportWatch>,
+    client_poisoned: Arc<AtomicBool>,
+    current_request_id: std::sync::Arc<std::sync::Mutex<String>>,
+    inactivity_timeout: Duration,
+    done_rx: std::sync::mpsc::Receiver<()>,
+    report_sink: Option<ModelWatchdogSink>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let inactivity_budget = inactivity_timeout + WATCHDOG_GRACE;
+    std::thread::Builder::new()
+        .name("timem-model-watchdog".to_string())
+        .spawn(move || {
+            let started = Instant::now();
+            loop {
+                let anchor = watch.last_progress().unwrap_or(started);
+                let Some(remaining) = anchor
+                    .checked_add(inactivity_budget)
+                    .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+                else {
+                    // The budget has fully elapsed since the last progress
+                    // mark: this is the wedge, not a near-miss.
+                    break;
+                };
+                match done_rx.recv_timeout(remaining) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                // The wait ended against the anchor read before it. A chunk
+                // or callback may have marked progress in the meantime; that
+                // is a near-miss, so restart the wait from the new anchor.
+                if watch
+                    .last_progress()
+                    .is_some_and(|at| at.elapsed() < inactivity_budget)
+                {
+                    continue;
+                }
+                break;
+            }
+            // `execute` may have returned in the instant since the budget
+            // elapsed; its dropped sender shows up as Disconnected here and
+            // this is a near-miss, not a wedge.
+            if matches!(
+                done_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ) {
+                return;
+            }
+            let stage = watch.stage();
+            let transport_tid = watch.transport_tid();
+            let (thread_states, thread_states_truncated) = thread_kernel_states(transport_tid);
+            let audit_request_id = current_request_id
+                .lock()
+                .map(|id| id.clone())
+                .unwrap_or_default();
+            let report = ModelWatchdogReport {
+                stage: stage.to_string(),
+                transport_tid,
+                thread_states,
+                thread_states_truncated,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                timeout_secs: inactivity_timeout.as_secs(),
+                audit_request_id,
+            };
+            #[cfg(test)]
+            tests::watchdog_fired(&report.audit_request_id);
+            // The one arbitration with the owner. Losing it means the
+            // request already completed: no report, no stderr line, no
+            // sink event, no poison, no audit. The late observer is inert.
+            if !watch.fire(report.clone()) {
+                #[cfg(test)]
+                tests::watchdog_lost_arbitration(&report.audit_request_id);
+                return;
+            }
+            client_poisoned.store(true, Ordering::SeqCst);
+            eprintln!(
+                "[timem_model_watchdog] transport wedged: stage={} audit_request_id={} \
+                 the transport thread stopped reaching its poll point; the full event follows on the next line",
+                report.stage, report.audit_request_id
+            );
+            eprintln!(
+                "[timem_model_watchdog] event={}",
+                serde_json::to_string(&report).unwrap_or_default()
+            );
+            #[cfg(test)]
+            tests::watchdog_diagnostic(&report);
+            if let Some(sink) = report_sink {
+                // Best effort: the worker's channel is unbounded, so this
+                // never blocks; it is dropped only if the worker's receiver
+                // was already removed (see the delivery note in the docs).
+                sink(report);
+            }
+        })
+}
+
+/// Audit record for a transport-level failure (timeout, network, TLS, cancel)
+/// that produced no HTTP response. `error` keeps only the classifier prefix:
+/// the full reqwest detail carries the endpoint URL, which must not land in
+/// the audit file. Pairing with the request is by `audit_request_id`.
+fn model_transport_error_audit_event(
+    audit_request_id: &str,
+    error: &str,
+    elapsed: Duration,
+    timeout_secs: u64,
+) -> serde_json::Value {
+    let facts = crate::model_error::parse_model_error(error);
+    let kind = if error == "cancelled_by_user" {
+        "cancelled_by_user".to_string()
+    } else {
+        facts.class.token().to_string()
+    };
+    let prefix = error
+        .split_once(':')
+        .map(|(head, _)| head)
+        .unwrap_or(error)
+        .chars()
+        .take(64)
+        .collect::<String>();
+    serde_json::json!({
+        "type": "llm_error",
+        "audit_request_id": audit_request_id,
+        "error_kind": kind,
+        "error": prefix,
+        "elapsed_ms": elapsed.as_millis() as u64,
+        "timeout_secs": timeout_secs,
+    })
 }
 
 // Prepared bytes are reusable within this loop, never inside reqwest for a
@@ -179,6 +742,7 @@ async fn execute_with_redirects(
     inactivity_timeout: Duration,
     should_cancel: &mut dyn FnMut() -> bool,
     mut on_content: Option<&mut dyn FnMut(&serde_json::Value)>,
+    watchdog: &TransportWatch,
 ) -> Result<NativeHttpResponse, String> {
     let started = Instant::now();
     let mut redirect_count = 0;
@@ -210,6 +774,7 @@ async fn execute_with_redirects(
                 None => break post.send(),
             }
         };
+        watchdog.set_poll_stage(STAGE_RESPONSE_HEADERS);
         let mut response = wait_for_progress(
             pending,
             inactivity_timeout,
@@ -278,6 +843,7 @@ async fn execute_with_redirects(
         let mut stream = crate::model_stream::OpenAiContentStream::default();
         let mut response_body = Vec::new();
         loop {
+            watchdog.set_poll_stage(STAGE_RESPONSE_BODY);
             let chunk = wait_for_progress(
                 response.chunk(),
                 inactivity_timeout,
@@ -288,6 +854,7 @@ async fn execute_with_redirects(
             .map_err(|error| map_reqwest_error(error, "response_body"))?;
             match chunk {
                 Some(bytes) => {
+                    watchdog.mark_progress();
                     if response_body.len().saturating_add(bytes.len()) > MAX_MODEL_RESPONSE_BYTES {
                         return Err(model_response_too_large());
                     }
@@ -684,6 +1251,7 @@ impl HttpModelClient {
         Self {
             transport: None,
             use_environment_proxy: false,
+            poisoned: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -784,6 +1352,13 @@ impl HttpModelClient {
             tests::after_prepare_audit();
             Ok::<(), String>(())
         };
+        // `refresh` owns `audit_request_id` (an image-excluded re-dispatch
+        // takes a new id and audits it as a new `llm_request`). The error
+        // path and the watchdog must pair with the id that was *last*
+        // dispatched, so every re-dispatch publishes the new id through
+        // this shared cell (also read from the watchdog thread).
+        let current_request_id =
+            std::sync::Arc::new(std::sync::Mutex::new(audit_request_id.clone()));
         if guard.is_none() {
             audit(http_request, &audit_request_id)?;
         }
@@ -820,6 +1395,9 @@ impl HttpModelClient {
                 if audited {
                     audit_request_id = crate::unique_id("model_request");
                 }
+                if let Ok(mut current) = current_request_id.lock() {
+                    *current = audit_request_id.clone();
+                }
                 audit(&prepared, &audit_request_id)?;
                 audited = true;
                 return Ok(Some(bytes));
@@ -828,6 +1406,10 @@ impl HttpModelClient {
         let observer = on_content
             .as_mut()
             .map(|callback| &mut **callback as &mut dyn FnMut(&serde_json::Value));
+        // The client's poison latch is the only state shared across calls;
+        // everything the watchdog observes is created per call inside.
+        let poisoned = Arc::clone(&self.poisoned);
+        let dispatch_started = Instant::now();
         let result = self.transport()?.execute(
             config,
             http_request,
@@ -836,11 +1418,31 @@ impl HttpModelClient {
             timeout,
             should_cancel,
             observer,
+            audit_file,
+            &current_request_id,
+            &poisoned,
         );
         let response = match result {
             Ok(response) => response,
             Err(error) => {
                 self.discard_transport();
+                // Transport failures used to leave no audit trace: only the
+                // retry loop wrote `model_retry`, so a request that never
+                // returned (and therefore never reached the retry loop) was
+                // invisible except as an unanswered `llm_request`. Record the
+                // failure here, before any retry decision, with the same
+                // request id so request/response/error pair up by id.
+                let final_request_id = current_request_id
+                    .lock()
+                    .map(|id| id.clone())
+                    .unwrap_or_default();
+                let event = model_transport_error_audit_event(
+                    &final_request_id,
+                    &error,
+                    dispatch_started.elapsed(),
+                    timeout_secs,
+                );
+                let _ = append_audit_event(audit_file, &event);
                 return Err(error);
             }
         };

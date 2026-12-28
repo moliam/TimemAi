@@ -223,9 +223,20 @@ pub struct StoppedTurn {
 
 impl TurnStopSummary {
     pub fn cancelled_by_user() -> Self {
+        Self::cancelled_by_user_with_stats(UsageStats::zero(), None)
+    }
+
+    /// A cancelled turn still owns the usage it accrued before the stop:
+    /// rounds that completed model calls were billed even if the final
+    /// answer was never produced. Zeroing them here made a long turn look
+    /// like it never called the model once the user stopped it.
+    pub fn cancelled_by_user_with_stats(
+        stats: UsageStats,
+        latest_usage: Option<UsageStats>,
+    ) -> Self {
         Self {
-            stats: UsageStats::zero(),
-            latest_usage: None,
+            stats,
+            latest_usage,
             repair_issue: None,
             stop_reason: TurnStopReason::CancelledByUser,
             detail: TurnStopDetail::None,

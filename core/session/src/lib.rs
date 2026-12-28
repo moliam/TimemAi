@@ -351,6 +351,13 @@ pub enum CoreSessionWorkerEvent {
     ModelError {
         error: String,
     },
+    /// The transport watchdog declared the worker's model transport wedged
+    /// (no progress for the whole inactivity budget while inside
+    /// `execute`). Typed diagnosis, delivered on this worker's channel like
+    /// `ModelError`; the wedged turn itself cannot be interrupted from here.
+    ModelWatchdog {
+        report: agent_core::ModelWatchdogReport,
+    },
     UnconsumedSupplements {
         supplements: Vec<UnconsumedSupplement>,
     },
@@ -2620,6 +2627,14 @@ impl CoreSessionWorker {
             )
             .with_worker_scope(&identity.context_id, &identity.worker_id);
             let _ = event_tx.send(CoreSessionWorkerEvent::Topics(vec![init_event]));
+            // Watchdog diagnoses are produced on a thread spawned from inside
+            // the model transport, which runs on this thread. Route them to
+            // this worker's own channel; they are FIFO-ordered before
+            // `WorkerStopped` because the wedged `execute` has not returned
+            // when they are sent.
+            agent_core::set_thread_model_watchdog_sink(Some(model_watchdog_event_sink(
+                event_tx.clone(),
+            )));
             let mut profiler = RuntimeProfiler::default();
             let mut ui = WorkerTurnUi {
                 event_tx: event_tx.clone(),
@@ -3212,6 +3227,20 @@ impl Drop for CoreSessionWorker {
             });
         }
     }
+}
+
+fn model_watchdog_event_sink(
+    event_tx: Sender<CoreSessionWorkerEvent>,
+) -> std::sync::Arc<dyn Fn(agent_core::ModelWatchdogReport) + Send + Sync> {
+    // `Sender` is `Send` but not `Sync`; the sink may be invoked from more
+    // than one watchdog thread over the worker's life, so share it behind a
+    // mutex. The channel is unbounded: sending never blocks the watchdog.
+    let event_tx = std::sync::Mutex::new(event_tx);
+    std::sync::Arc::new(move |report| {
+        if let Ok(event_tx) = event_tx.lock() {
+            let _ = event_tx.send(CoreSessionWorkerEvent::ModelWatchdog { report });
+        }
+    })
 }
 
 struct WorkerTurnUi {

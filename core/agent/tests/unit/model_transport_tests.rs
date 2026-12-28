@@ -348,6 +348,933 @@ fn stalled_response_hits_configured_inactivity_timeout() {
 }
 
 #[test]
+fn transport_failure_is_audited_with_the_request_id() {
+    // A transport failure never produces an HTTP response, so before this
+    // fix it left no audit record at all: only the retry loop wrote
+    // `model_retry`, and a request that never returned never reached it.
+    // Pair the failure with its request by id and keep the endpoint URL out.
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{")
+            .unwrap();
+        stream.flush().unwrap();
+        thread::sleep(Duration::from_millis(1300));
+    });
+    let config = local_config(addr, 1);
+    let audit_file = test_audit_file("failure-audit");
+    let error = call_model(&config, "failure-audit", &audit_file).unwrap_err();
+    assert_eq!(
+        error,
+        "model_timeout: stage=response_body no progress for 1 seconds"
+    );
+    server.join().unwrap();
+    let audit = read_api_audit_doc(&api_audit_stream_path(&audit_file)).unwrap();
+    let events = audit["events"].as_array().unwrap();
+    let request = events
+        .iter()
+        .find(|e| e["type"] == "llm_request")
+        .expect("request audited");
+    let failure = events
+        .iter()
+        .find(|e| e["type"] == "llm_error")
+        .expect("transport failure audited");
+    assert_eq!(failure["audit_request_id"], request["audit_request_id"]);
+    assert_eq!(failure["error_kind"], "timeout");
+    assert_eq!(failure["error"], "model_timeout");
+    assert_eq!(failure["timeout_secs"], 1);
+    assert!(failure["elapsed_ms"].as_u64().unwrap() >= 1000);
+    // The reqwest detail carries the endpoint URL; it must not be persisted.
+    let failure_text = failure.to_string();
+    assert!(!failure_text.contains(&addr.to_string()), "{failure_text}");
+    assert!(!failure_text.contains("http://"), "{failure_text}");
+    let _ = std::fs::remove_file(audit_file);
+}
+
+/// Test-only pause point of the watchdog thread between "fired" and the
+/// audit write, so tests can move the owner (execute) and the audit path
+/// while the diagnosis is in flight. Process-wide because the watchdog runs
+/// on its own thread; one test uses it at a time.
+static WATCHDOG_FIRED_HOOK: std::sync::Mutex<Option<(String, Box<dyn FnOnce() + Send>)>> =
+    std::sync::Mutex::new(None);
+static WATCHDOG_DIAGNOSTICS: std::sync::Mutex<Vec<crate::ModelWatchdogReport>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(super) fn watchdog_fired(audit_request_id: &str) {
+    // Keyed by request id so a watchdog left behind by an earlier test can
+    // never consume another test's hook.
+    let hook = WATCHDOG_FIRED_HOOK
+        .lock()
+        .ok()
+        .and_then(|mut hook| match hook.as_mut() {
+            Some((id, _)) if id == audit_request_id => hook.take().map(|(_, hook)| hook),
+            _ => None,
+        });
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Test-only record that a watchdog reached its fire point but lost the
+/// arbitration to the owner (the request had already completed).
+static WATCHDOG_LOST_ARBITRATIONS: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(super) fn watchdog_lost_arbitration(audit_request_id: &str) {
+    if let Ok(mut lost) = WATCHDOG_LOST_ARBITRATIONS.lock() {
+        lost.push(audit_request_id.to_string());
+    }
+}
+
+fn watchdog_lost_arbitration_for(audit_request_id: &str) -> bool {
+    WATCHDOG_LOST_ARBITRATIONS
+        .lock()
+        .map(|lost| lost.iter().any(|id| id == audit_request_id))
+        .unwrap_or(false)
+}
+
+pub(super) fn watchdog_diagnostic(report: &crate::ModelWatchdogReport) {
+    if let Ok(mut records) = WATCHDOG_DIAGNOSTICS.lock() {
+        records.push(report.clone());
+    }
+}
+
+/// Blocks until the watchdog thread for `audit_request_id` has emitted its
+/// stderr diagnosis (which happens right after `fired` is latched).
+fn take_watchdog_diagnostic(audit_request_id: &str) -> crate::ModelWatchdogReport {
+    let started = Instant::now();
+    loop {
+        if let Ok(mut records) = WATCHDOG_DIAGNOSTICS.lock() {
+            if let Some(index) = records
+                .iter()
+                .position(|report| report.audit_request_id == audit_request_id)
+            {
+                return records.remove(index);
+            }
+        }
+        // The watchdog fires at inactivity + grace (11s with a 1s timeout),
+        // so wait well past that.
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "watchdog diagnostic for {audit_request_id} never arrived"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Installs a sink on the calling thread (the thread that will run
+/// `execute`) and returns a handle to the collected reports.
+fn install_thread_watchdog_sink(
+    collected: &std::sync::Arc<std::sync::Mutex<Vec<crate::ModelWatchdogReport>>>,
+) {
+    let target = std::sync::Arc::clone(collected);
+    crate::set_thread_model_watchdog_sink(Some(std::sync::Arc::new(move |report| {
+        target.lock().unwrap().push(report);
+    })));
+}
+
+fn watchdog_report_collector() -> std::sync::Arc<std::sync::Mutex<Vec<crate::ModelWatchdogReport>>>
+{
+    std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
+}
+
+/// Simulates the production wedge: the transport thread is stuck inside a
+/// synchronous callback (not parked), so the inactivity timer inside
+/// `block_on` is never polled and the request never returns on its own.
+/// The watchdog must fire, name the stage it saw, record kernel thread
+/// state (bounded, with the transport row kept), hand a typed report to
+/// the thread's sink, and poison the client so the *next* request fails
+/// fast instead of wedging a second time.
+#[test]
+fn watchdog_reports_a_wedged_callback_and_poisons_the_next_execute() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let (mut stream, _) = loop {
+            if let Ok(accepted) = listener.accept() {
+                break accepted;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no connection");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let _ = read_http_request(&mut stream);
+        // Answer normally; the wedge is on our side, inside should_cancel.
+        let body = success_body("late");
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    });
+    // More threads than `thread_states` may hold, so the cap is exercised
+    // and the transport row must still survive it. Only Linux reads /proc.
+    #[cfg(target_os = "linux")]
+    let crowd = {
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut joins = Vec::new();
+        for _ in 0..80 {
+            let release = std::sync::Arc::clone(&release);
+            joins.push(thread::spawn(move || {
+                while !release.load(std::sync::atomic::Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }));
+        }
+        (release, joins)
+    };
+    let config = local_config(addr, 1);
+    let audit_file = test_audit_file("watchdog-wedge");
+    let mut client = test_http_client();
+    let wedge_for = Duration::from_secs(1) + WATCHDOG_GRACE + Duration::from_millis(1500);
+    let reports = watchdog_report_collector();
+    install_thread_watchdog_sink(&reports);
+    let mut polls = 0u32;
+    let first = client.call_model(&config, "wedge", &audit_file, &mut || {
+        polls += 1;
+        if polls == 1 {
+            // Let the first select! poll the request future so the server
+            // sees the connection; the wedge starts on the next tick.
+            return false;
+        }
+        // Block the transport thread past the watchdog deadline, then
+        // report cancel so the call unwinds once the block ends.
+        thread::sleep(wedge_for);
+        true
+    });
+    server.join().unwrap();
+    // The wedge is reported as a timeout of *this* call, not as the cancel
+    // the stub eventually returned; the audit record is written by the
+    // owner thread before the call returns.
+    assert_eq!(first.unwrap_err(), "model_timeout: stage=watchdog");
+    #[cfg(target_os = "linux")]
+    {
+        crowd.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        for join in crowd.1 {
+            join.join().unwrap();
+        }
+    }
+    crate::set_thread_model_watchdog_sink(None);
+
+    let audit = read_api_audit_doc(&api_audit_stream_path(&audit_file)).unwrap();
+    let events = audit["events"].as_array().unwrap();
+    let request = events
+        .iter()
+        .find(|e| e["type"] == "llm_request")
+        .expect("request audited");
+    let watchdog = events
+        .iter()
+        .find(|e| e["type"] == "model_watchdog")
+        .expect("watchdog audit event");
+    assert_eq!(watchdog["audit_request_id"], request["audit_request_id"]);
+    assert_eq!(watchdog["stage"], "should_cancel", "{watchdog}");
+    assert_eq!(watchdog["timeout_secs"], 1);
+    assert_eq!(
+        watchdog["inactivity_budget_ms"],
+        (Duration::from_secs(1) + WATCHDOG_GRACE).as_millis() as u64
+    );
+    assert!(watchdog["elapsed_ms"].as_u64().unwrap() >= 1_000);
+    assert!(watchdog["time_ms"].as_i64().unwrap() > 0);
+    // The owner paired its own failure with the same request.
+    let failure = events
+        .iter()
+        .find(|e| e["type"] == "llm_error")
+        .expect("owner audited the watchdog timeout");
+    assert_eq!(failure["audit_request_id"], request["audit_request_id"]);
+    assert_eq!(failure["error"], "model_timeout");
+    let watchdog_text = watchdog.to_string();
+    assert!(
+        !watchdog_text.contains(&addr.to_string()),
+        "{watchdog_text}"
+    );
+    // The typed report reaches the thread's sink with the same facts as the
+    // audit event, paired with the request that was dispatched.
+    let report = reports
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("sink report");
+    assert_eq!(report.stage, "should_cancel");
+    assert_eq!(report.timeout_secs, 1);
+    assert_eq!(
+        report.audit_request_id,
+        request["audit_request_id"].as_str().unwrap()
+    );
+    assert!(report.elapsed_ms >= 1_000);
+    assert_eq!(
+        report.thread_states_truncated,
+        watchdog["thread_states_truncated"] == true
+    );
+    assert_eq!(
+        report.thread_states.len(),
+        watchdog["thread_states"].as_array().unwrap().len()
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        // Kernel thread facts exist only on Linux. The transport row must be
+        // flagged so a reader can tell which thread wedged without guessing;
+        // its wait name is whatever the wedge is in (here a nanosleep), so
+        // the assertion is about attribution, not about a specific wchan.
+        let transport_tid = watchdog["transport_tid"].as_u64().expect("transport tid");
+        let states = watchdog["thread_states"].as_array().expect("thread states");
+        assert!(states.len() <= 64, "thread_states cap: {}", states.len());
+        assert_eq!(watchdog["thread_states_truncated"], true);
+        let transport_row = states
+            .iter()
+            .find(|state| state["is_transport_thread"] == true)
+            .unwrap_or_else(|| panic!("transport thread row missing: {states:?}"));
+        assert_eq!(transport_row["tid"], transport_tid.to_string());
+        assert!(!transport_row["wchan"].as_str().unwrap().is_empty());
+        let transport = report.transport_tid.expect("report transport tid");
+        assert_eq!(
+            Some(transport),
+            report
+                .thread_states
+                .iter()
+                .find(|row| row["is_transport_thread"] == true)
+                .and_then(|row| row["tid"].as_str())
+                .and_then(|tid| tid.parse::<u64>().ok())
+        );
+    }
+
+    // Poisoned: the next execute fails before touching the network.
+    let second = client.call_model(&config, "poisoned", &audit_file, &mut || false);
+    assert_eq!(
+        second.unwrap_err(),
+        "model_timeout: stage=transport_poisoned"
+    );
+    let audit = read_api_audit_doc(&api_audit_stream_path(&audit_file)).unwrap();
+    let events = audit["events"].as_array().unwrap();
+    let poisoned = events
+        .iter()
+        .rfind(|e| e["type"] == "llm_error")
+        .expect("poisoned failure audited");
+    assert_eq!(poisoned["error_kind"], "timeout");
+    assert_eq!(poisoned["error"], "model_timeout");
+    let _ = std::fs::remove_file(audit_file);
+}
+
+/// The watchdog measures *inactivity*, never total duration: a stream that
+/// keeps delivering content well past `inactivity + grace` must complete
+/// normally, leave no `model_watchdog` event, and leave the client usable.
+/// This is the regression for the v1 watchdog that poisoned any request
+/// longer than its budget.
+#[test]
+fn watchdog_stays_quiet_for_a_progressing_stream_and_does_not_poison() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let chunks = 30u32;
+    let interval_ms = 400u64;
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let _ = read_http_request(&mut stream);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+        let chunk = |stream: &mut std::net::TcpStream, data: &str| {
+            write!(stream, "{:x}\r\n{}\r\n", data.len(), data).unwrap();
+            stream.flush().unwrap();
+        };
+        for _ in 0..chunks {
+            chunk(
+                &mut stream,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n",
+            );
+            thread::sleep(Duration::from_millis(interval_ms));
+        }
+        chunk(
+            &mut stream,
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        );
+        stream.write_all(b"0\r\n\r\n").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            if let Ok((mut next, _)) = listener.accept() {
+                next.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let _ = read_http_request(&mut next);
+                next.write_all(&http_json_response("200 OK", &success_body("second")))
+                    .unwrap();
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+    let config = local_config(addr, 1);
+    let audit_file = test_audit_file("watchdog-progressing");
+    let mut client = test_http_client();
+    let reports = watchdog_report_collector();
+    install_thread_watchdog_sink(&reports);
+    let started = Instant::now();
+    let first = client
+        .call_model(&config, "stream", &audit_file, &mut || false)
+        .unwrap();
+    let elapsed = started.elapsed();
+    // The stream ran longer than the whole watchdog budget, so the watchdog
+    // had every chance to misfire had it measured total duration.
+    assert!(
+        elapsed > Duration::from_secs(1) + WATCHDOG_GRACE,
+        "{elapsed:?}"
+    );
+    assert_eq!(first.content, "x".repeat(chunks as usize));
+    let second = client
+        .call_model(&config, "second", &audit_file, &mut || false)
+        .map(|response| response.content);
+    let second_reached_wire = server.join().unwrap();
+    crate::set_thread_model_watchdog_sink(None);
+    let audit = read_api_audit_doc(&api_audit_stream_path(&audit_file)).unwrap();
+    let events = audit["events"].as_array().unwrap();
+    let watchdog_events = events
+        .iter()
+        .filter(|e| e["type"] == "model_watchdog")
+        .count();
+    assert_eq!(watchdog_events, 0, "{events:?}");
+    assert!(reports.lock().unwrap().is_empty());
+    assert_eq!(second, Ok("second".to_string()));
+    assert!(second_reached_wire, "second request never reached the wire");
+    let _ = std::fs::remove_file(audit_file);
+}
+
+/// The healthy path must not trip the watchdog: a request that answers
+/// well inside its budget leaves no `model_watchdog` event and does not
+/// poison the client.
+#[test]
+fn watchdog_stays_quiet_for_a_healthy_request() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        let body = success_body("ok");
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    });
+    let config = local_config(addr, 30);
+    let audit_file = test_audit_file("watchdog-quiet");
+    let mut client = test_http_client();
+    let response = client
+        .call_model(&config, "healthy", &audit_file, &mut || false)
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(response.content, "ok");
+    let audit = read_api_audit_doc(&api_audit_stream_path(&audit_file)).unwrap();
+    let events = audit["events"].as_array().unwrap();
+    assert!(
+        !events.iter().any(|e| e["type"] == "model_watchdog"),
+        "{events:?}"
+    );
+    let _ = std::fs::remove_file(audit_file);
+}
+
+/// Audit ownership: the watchdog thread never writes the audit file. While
+/// the owner (`execute`) is still wedged the record is absent; when the
+/// owner returns it writes the record itself on its own thread, paired with
+/// its request, and ends the call as a timeout. A detached diagnostic
+/// thread therefore can never outlive the execute epoch and the mem space
+/// that owned the audit path.
+#[test]
+fn watchdog_thread_never_writes_the_audit_and_the_owner_writes_it_on_return() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let (mut stream, _) = loop {
+            if let Ok(accepted) = listener.accept() {
+                break accepted;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no connection");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let _ = read_http_request(&mut stream);
+        let body = success_body("late");
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    });
+    let config = local_config(addr, 1);
+    let audit_file = test_audit_file("watchdog-owner-writes");
+    let audit_stream = api_audit_stream_path(&audit_file);
+    let mut client = test_http_client();
+    let reports = watchdog_report_collector();
+    let (fired_tx, fired_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wedge_release = std::sync::Arc::clone(&release);
+    let transport = {
+        let config = config.clone();
+        let audit_file = audit_file.clone();
+        let reports = std::sync::Arc::clone(&reports);
+        thread::spawn(move || {
+            // The sink is per thread and `execute` runs here.
+            install_thread_watchdog_sink(&reports);
+            let mut polls = 0u32;
+            client.call_model(&config, "wedge", &audit_file, &mut || {
+                polls += 1;
+                if polls == 1 {
+                    return false;
+                }
+                let started = Instant::now();
+                while !wedge_release.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(20),
+                        "owner never released"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                true
+            })
+        })
+    };
+    // The request id is on the wire before the wedge; arm the pause hook
+    // for exactly this request, then wait for the watchdog to reach it.
+    let started = Instant::now();
+    let request_id = loop {
+        if let Ok(doc) = read_api_audit_doc(&audit_stream) {
+            if let Some(id) = doc["events"]
+                .as_array()
+                .and_then(|events| events.iter().find(|e| e["type"] == "llm_request"))
+                .and_then(|e| e["audit_request_id"].as_str())
+            {
+                break id.to_string();
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "request not audited"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    *WATCHDOG_FIRED_HOOK.lock().unwrap() = Some((
+        request_id.clone(),
+        Box::new(move || {
+            fired_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        }),
+    ));
+    // The watchdog has fired and is paused before its stderr/sink output;
+    // the owner is still wedged and nothing has reached the audit yet.
+    fired_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let events_before = read_api_audit_doc(&audit_stream).unwrap()["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !events_before.iter().any(|e| e["type"] == "model_watchdog"),
+        "{events_before:?}"
+    );
+    resume_tx.send(()).unwrap();
+    let report = take_watchdog_diagnostic(&request_id);
+    let events_still = read_api_audit_doc(&audit_stream).unwrap()["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !events_still.iter().any(|e| e["type"] == "model_watchdog"),
+        "watchdog thread wrote the audit while the owner was wedged: {events_still:?}"
+    );
+    let sunk = reports.lock().unwrap().clone();
+    assert_eq!(sunk, vec![report.clone()]);
+    assert_eq!(report.stage, "should_cancel");
+    assert_eq!(report.audit_request_id, request_id);
+    assert!(report.elapsed_ms >= 1_000);
+    assert_eq!(report.timeout_secs, 1);
+    // The owner unwinds: it writes the record itself, paired with its own
+    // request, and ends the call as a timeout.
+    release.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        transport.join().unwrap().unwrap_err(),
+        "model_timeout: stage=watchdog"
+    );
+    server.join().unwrap();
+    let events = read_api_audit_doc(&audit_stream).unwrap()["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let watchdog = events
+        .iter()
+        .find(|e| e["type"] == "model_watchdog")
+        .expect("owner wrote the watchdog record");
+    assert_eq!(watchdog["audit_request_id"], request_id);
+    assert_eq!(watchdog["stage"], "should_cancel");
+    let failure = events
+        .iter()
+        .find(|e| e["type"] == "llm_error")
+        .expect("owner audited the failure");
+    assert_eq!(failure["audit_request_id"], request_id);
+    assert_eq!(failure["error"], "model_timeout");
+    let _ = std::fs::remove_file(&audit_stream);
+    let _ = std::fs::remove_file(&audit_file);
+}
+
+/// The watchdog's diagnosis (stderr + session sink) must not depend on the
+/// audit lock: with another writer holding the space's audit lock the
+/// watchdog still reports on time, and only the owner's own audit write
+/// waits for the lock like any other writer.
+#[test]
+fn watchdog_diagnostic_does_not_wait_for_the_audit_lock() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let (mut stream, _) = loop {
+            if let Ok(accepted) = listener.accept() {
+                break accepted;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no connection");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let _ = read_http_request(&mut stream);
+        let body = success_body("late");
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    });
+    let config = local_config(addr, 1);
+    let audit_file = test_audit_file("watchdog-busy-lock");
+    let audit_stream = api_audit_stream_path(&audit_file);
+    let mut client = test_http_client();
+    let reports = watchdog_report_collector();
+    let wedge_for = Duration::from_secs(1) + WATCHDOG_GRACE + Duration::from_millis(1500);
+    let transport = {
+        let config = config.clone();
+        let audit_file = audit_file.clone();
+        let reports = std::sync::Arc::clone(&reports);
+        thread::spawn(move || {
+            install_thread_watchdog_sink(&reports);
+            let mut polls = 0u32;
+            client.call_model(&config, "wedge", &audit_file, &mut || {
+                polls += 1;
+                if polls == 1 {
+                    return false;
+                }
+                thread::sleep(wedge_for);
+                true
+            })
+        })
+    };
+    // The request is on the wire before the lock is taken, so the holder
+    // stands in for a writer that started after the request wedged.
+    let started = Instant::now();
+    let request_id = loop {
+        if let Ok(doc) = read_api_audit_doc(&audit_stream) {
+            if let Some(id) = doc["events"]
+                .as_array()
+                .and_then(|events| events.iter().find(|e| e["type"] == "llm_request"))
+                .and_then(|e| e["audit_request_id"].as_str())
+            {
+                break id.to_string();
+            }
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    };
+    let guard = crate::MemGuard::for_audit_file(&audit_file);
+    let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+    // The holder signals from inside the lock, so "the lock is taken" is a
+    // fact the test observes rather than a timing guess.
+    let holder = thread::spawn(move || {
+        guard.with_write(|| {
+            let _ = locked_tx.send(());
+            unlock_rx.recv()
+        })
+    });
+    locked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("holder took the audit lock");
+    // A plain blocking write that must wait behind the holder: it cannot
+    // finish while the holder keeps the lock.
+    let probe = {
+        let audit_file = audit_file.clone();
+        thread::spawn(move || {
+            crate::append_audit_event(&audit_file, &serde_json::json!({"type": "probe"}))
+        })
+    };
+    // Diagnosis arrives while the lock is held and the owner is wedged.
+    let report = take_watchdog_diagnostic(&request_id);
+    assert_eq!(report.audit_request_id, request_id);
+    let sunk = reports.lock().unwrap().clone();
+    assert_eq!(sunk, vec![report.clone()]);
+    assert!(
+        !probe.is_finished(),
+        "audit lock was not held for the whole wedge"
+    );
+    // Release: the probe write completes, then the owner unwinds and writes
+    // its own record (waiting for the lock like any other writer).
+    unlock_tx.send(()).unwrap();
+    let _ = holder.join().unwrap();
+    let _ = probe.join().unwrap();
+    assert_eq!(
+        transport.join().unwrap().unwrap_err(),
+        "model_timeout: stage=watchdog"
+    );
+    server.join().unwrap();
+    let events = read_api_audit_doc(&audit_stream).unwrap()["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let watchdog = events
+        .iter()
+        .find(|e| e["type"] == "model_watchdog")
+        .expect("owner wrote the watchdog record");
+    assert_eq!(watchdog["audit_request_id"], request_id);
+    let _ = std::fs::remove_file(&audit_stream);
+    let _ = std::fs::remove_file(&audit_file);
+}
+
+#[test]
+fn delayed_watchdog_of_a_completed_request_cannot_touch_the_next_request() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let wait = Duration::from_secs(6);
+    let (second_wire_tx, second_wire_rx) = std::sync::mpsc::channel();
+    let (second_send_tx, second_send_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (first_done_tx, first_done_rx) = std::sync::mpsc::channel();
+    let (sampled_tx, sampled_rx) = std::sync::mpsc::channel();
+    let (fire_tx, fire_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        first.set_read_timeout(Some(wait)).unwrap();
+        assert!(read_http_request(&mut first).contains("owner-one"));
+        let _ = first.write_all(&http_json_response("200 OK", &success_body("first")));
+        drop(first);
+        let (mut second, _) = listener.accept().unwrap();
+        second.set_read_timeout(Some(wait)).unwrap();
+        assert!(read_http_request(&mut second).contains("owner-two"));
+        second_wire_tx.send(()).unwrap();
+        let _ = second_send_rx.recv_timeout(wait);
+        // The fixed request must reach the fake model's answer.
+        let _ = second.write_all(&http_json_response("200 OK", &success_body("second")));
+    });
+    let config = local_config(addr, 1);
+    let first_audit = test_audit_file("delayed-watchdog-one");
+    let second_audit = test_audit_file("delayed-watchdog-two");
+    let first_stream = api_audit_stream_path(&first_audit);
+    let second_stream = api_audit_stream_path(&second_audit);
+    let reports = watchdog_report_collector();
+    let owner = {
+        let config = config.clone();
+        let reports = std::sync::Arc::clone(&reports);
+        let first_audit = first_audit.clone();
+        let second_audit = second_audit.clone();
+        thread::spawn(move || {
+            install_thread_watchdog_sink(&reports);
+            let mut client = test_http_client();
+            let mut polls = 0u32;
+            let first = client.call_model(&config, "owner-one", &first_audit, &mut || {
+                polls += 1;
+                if polls == 2 {
+                    // Hold the transport thread past the watchdog budget;
+                    // the test releases it once request two is on the wire.
+                    release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                    return true;
+                }
+                false
+            });
+            first_done_tx
+                .send(first.map(|response| response.content))
+                .unwrap();
+            let mut config = config;
+            config.timeout_secs = 5;
+            client
+                .call_model(&config, "owner-two", &second_audit, &mut || false)
+                .map(|response| response.content)
+        })
+    };
+    // Arm the pause hook for request one before its watchdog fires, and
+    // wait until that watchdog has sampled and is about to fire.
+    let started = Instant::now();
+    let old_id = loop {
+        if let Ok(doc) = read_api_audit_doc(&first_stream) {
+            if let Some(id) = doc["events"]
+                .as_array()
+                .and_then(|events| events.iter().find(|e| e["type"] == "llm_request"))
+                .and_then(|e| e["audit_request_id"].as_str())
+            {
+                break id.to_string();
+            }
+        }
+        assert!(started.elapsed() < wait, "first request not audited");
+        thread::sleep(Duration::from_millis(5));
+    };
+    *WATCHDOG_FIRED_HOOK.lock().unwrap() = Some((
+        old_id.clone(),
+        Box::new(move || {
+            sampled_tx.send(()).unwrap();
+            fire_rx.recv_timeout(wait).unwrap();
+        }),
+    ));
+    sampled_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    // Request one completes while its watchdog is paused before firing.
+    release_tx.send(()).unwrap();
+    let first = first_done_rx.recv_timeout(wait).unwrap();
+    assert_eq!(first, Err("cancelled_by_user".to_string()));
+    // Request two is on the wire before the old watchdog is let go.
+    second_wire_rx.recv_timeout(wait).unwrap();
+    fire_tx.send(()).unwrap();
+    second_send_tx.send(()).unwrap();
+    let second = owner.join().unwrap();
+    server.join().unwrap();
+    crate::set_thread_model_watchdog_sink(None);
+    let second_events = read_api_audit_doc(&second_stream).unwrap()["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let foreign_watchdog = second_events.iter().any(|e| {
+        e["type"] == "model_watchdog" && e["audit_request_id"].as_str() == Some(old_id.as_str())
+    });
+    assert_eq!(
+        second,
+        Ok("second".to_string()),
+        "second request must succeed"
+    );
+    assert!(
+        !foreign_watchdog,
+        "old watchdog leaked into the second audit: {second_events:?}"
+    );
+    assert!(
+        !second_events.iter().any(|e| e["type"] == "model_watchdog"),
+        "{second_events:?}"
+    );
+    // The late observer lost the arbitration and published nothing.
+    assert!(
+        watchdog_lost_arbitration_for(&old_id),
+        "old watchdog must have lost the arbitration"
+    );
+    assert!(
+        reports.lock().unwrap().is_empty(),
+        "no sink report for a completed request"
+    );
+    let _ = std::fs::remove_file(&first_stream);
+    let _ = std::fs::remove_file(&first_audit);
+    let _ = std::fs::remove_file(&second_stream);
+    let _ = std::fs::remove_file(&second_audit);
+}
+
+/// A transport failure must pair with the request that was *last*
+/// dispatched: an image-excluded re-dispatch takes a new
+/// `audit_request_id`, and the error that follows belongs to that request,
+/// not to the abandoned one. The endpoint URL must stay out of the record.
+#[test]
+fn transport_error_pairs_with_the_last_prepared_request_id() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(error) => panic!("local test server bind failed: {error}"),
+    };
+    let (config, request) = guarded_fixture(&listener);
+    let audit = test_audit_file("revoked-error-id");
+    let token = crate::ExternalRequestRevocation::new();
+    REVOKE_ON_AUDIT.set(Some(token.clone()));
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let wire = read_http_request(&mut stream);
+        assert!(wire.contains("data:image/png;base64,R1JFRU4="));
+        assert!(!wire.contains("data:image/png;base64,UkVE"));
+        // Drop after the real changed POST, before any response headers.
+    });
+    let failure = test_http_client()
+        .stream_checked(
+            &config,
+            &request,
+            Some(&|_| !token.is_revoked()),
+            &audit,
+            &mut || false,
+            &mut |_| {},
+        )
+        .unwrap_err();
+    server.join().unwrap();
+    assert!(token.is_revoked());
+    assert!(
+        failure.starts_with("model_network_error: stage=response_headers"),
+        "{failure}"
+    );
+    let events = read_api_audit_doc(&api_audit_stream_path(&audit)).unwrap()["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let requests = events
+        .iter()
+        .filter(|e| e["type"] == "llm_request")
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 2);
+    assert_ne!(
+        requests[0]["audit_request_id"],
+        requests[1]["audit_request_id"]
+    );
+    let error = events
+        .iter()
+        .find(|e| e["type"] == "llm_error")
+        .expect("transport failure audited");
+    assert!(!error.to_string().contains(&config.base_url));
+    assert_eq!(error["audit_request_id"], requests[1]["audit_request_id"]);
+    assert_eq!(error["error_kind"], "transport");
+    assert_eq!(error["error"], "model_network_error");
+    let _ = std::fs::remove_file(audit);
+}
+
+#[test]
 fn adaptive_timeout_grows_with_estimated_input_tokens() {
     assert_eq!(effective_model_timeout_secs(120, 0), 120);
     assert_eq!(effective_model_timeout_secs(120, 19_999), 120);
@@ -1115,6 +2042,7 @@ fn provisional_content_arrives_before_server_can_finish_response() {
     });
     let config = local_config(addr, 10);
     let request = prepare_model_http_request(&config, "stream test");
+    let audit_file = test_audit_file("stream-execute");
     let mut transport = NativeHttpTransport::new(false).unwrap();
     let mut text = String::new();
     let response = transport
@@ -1133,6 +2061,11 @@ fn provisional_content_arrives_before_server_can_finish_response() {
                 );
                 observed_tx.send(()).unwrap();
             }),
+            &audit_file,
+            &std::sync::Arc::new(std::sync::Mutex::new(
+                "model_request_test_stream".to_string(),
+            )),
+            &std::sync::Arc::default(),
         )
         .unwrap();
     server.join().unwrap();
@@ -1346,6 +2279,7 @@ fn responses_provisional_content_arrives_before_terminal() {
     config.api_protocol = ApiProtocol::OpenAiResponses;
     config.openai_compatible.stream = true;
     let request = prepare_model_http_request(&config, "stream test");
+    let audit_file = test_audit_file("stream-execute");
     let mut transport = NativeHttpTransport::new(false).unwrap();
     let mut text = String::new();
     let response = transport
@@ -1367,6 +2301,11 @@ fn responses_provisional_content_arrives_before_terminal() {
                 );
                 observed_tx.send(()).unwrap();
             }),
+            &audit_file,
+            &std::sync::Arc::new(std::sync::Mutex::new(
+                "model_request_test_stream".to_string(),
+            )),
+            &std::sync::Arc::default(),
         )
         .unwrap();
     server.join().unwrap();

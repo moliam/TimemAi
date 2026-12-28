@@ -101,6 +101,74 @@ content_policy}，不重试也不换端点。
 `model_service_ui`/`view_model` 按分类给出「欠费 / 套餐 / 额度 / 权限 / 内容策略 / 模型不存在 /
 请求被拒 / 上下文超限」等文案，旧的无分类错误串按状态归类，仍兼容只发消息的供应商。
 
+## 传输挂起：`llm_error` 与 `model_watchdog`
+
+模型传输在 `core/agent/src/model_transport.rs` 用 current-thread tokio runtime 单次 `block_on`，
+每个阶段（`response_headers` / `response_body`）都包了 inactivity 超时（`effective_model_timeout_secs`，
+基线 + 每 20K 输入 token 10s，上限 300s）。该超时依赖 runtime 被 poll；若传输线程在 `block_on`
+内被某段同步代码占住、不再回到 poll 点，超时永远不会触发，请求永不终态化，Stop 也无法中断
+（`should_cancel` 同样依赖 poll）。
+
+审计口径（`api_audit.jsonl.segments`，按 `audit_request_id` 配对；事件**不带** session/turn 字段，
+多 Agent 共用一个审计文件时禁止按时间邻近归因）：
+
+| 事件 | 写入时机 | 关键字段 |
+|---|---|---|
+| `llm_request` | 请求体就绪、`block_on` 之前 | `timeout_secs` `estimated_input_tokens` `endpoint` `model` |
+| `llm_response` | 收到完整 HTTP 响应（含 4xx/5xx） | `status` `error_kind` `transport.elapsed_ms` `transport.ttfb_ms` |
+| `llm_error` | 传输失败、无 HTTP 响应（超时/网络/TLS/取消） | `error_kind`（timeout/transport/…）`error`（仅分类前缀，不含 URL）`elapsed_ms` `timeout_secs`；`audit_request_id` 是**最后一次实际派发**的请求（图片撤销重准备会换 id，错误配新请求而非被废弃的那条） |
+| `model_retry` | 重试循环决定重试 | `attempt` `max_attempts` `delay_ms` `error` |
+| `model_watchdog` | 看门狗判定传输线程 wedge（整个 inactivity 预算 + 10s grace 内无任何进展，且 `execute` 仍未返回）；记录由 **execute 所在线程**在下一 poll 点或返回前写入（见下「落点与所有权」） | `stage` `transport_tid` `thread_states[]`（≤64 行，传输线程行必留）`thread_states_truncated` `elapsed_ms` `timeout_secs` `inactivity_budget_ms` `audit_request_id`（最后一次派发）`time_ms`（owner 写入时刻） |
+| `model_watchdog_spawn_failed` | 诊断线程创建失败；请求照常运行，仅无看门狗 | `audit_request_id` `error` |
+
+**inactivity，不是总耗时**：每次 chunk 到达、`should_cancel`/`on_content` 回调被调用都刷新
+`last_progress`；看门狗从最后一次进展起算预算。持续有数据的长流无论跑多久都不会被判 wedge，更不会毒化客户端。
+
+### 看门狗触发后的落点与所有权（选型 A+B：看门狗线程不写审计）
+
+看门狗在 `execute` 内派生的独立线程上运行，它可能比 `execute` 活得更久（execute 的线程可能
+已返回、同一客户端的下一次请求已开始、worker 已退出、同路径 MEM 已换代），所以**它不持有任何
+路径身份，不碰审计文件，也不共享任何跨请求状态**。
+
+**每次 execute 一个观察对象 + 一个原子仲裁点**：stage / tid / last_progress / 报告都属于本次调用；
+`verdict`（`Open → Completed | Fired`）由 owner 返回时的 `swap(Completed)` 与看门狗到期的
+`compare_exchange(Open→Fired)` 竞争，**只有一个能赢**。看门狗先把报告存入再 CAS；CAS 失败
+（请求已完成）则**完全静默**：不 stderr、不 sink、不毒化、不写审计——迟到的观察者既不能让
+同一客户端的下一次请求失败，也不能把它标成 `stage=watchdog`，更不能把旧 id 的记录写进它的审计。
+客户端毒化是独立 latch，只由赢了自己那次仲裁的看门狗置位。赢的一方（看门狗）做：发布类型化报告
+`ModelWatchdogReport`、两行自包含 stderr、尽力投递会话事件。审计记录由 **owner 自己**写：
+
+| 落点 | 谁写 | 何时 | 纪律 |
+|---|---|---|---|
+| 审计 `model_watchdog` | **execute 所在线程**（owner） | `execute` 下一个 poll 点（`should_cancel` 看到 `fired` 即停止轮询）或 `block_on` 返回后、`done_tx` drop 之前 | 与它自己的 `llm_request`/`llm_error` 同路径身份，同一把 MemGuard；本条写完后调用以 `model_timeout: stage=watchdog` 终态化，`llm_error` 与之配对。**线程永不返回（真卡死）⇒ 审计无此记录**，排障步骤 1 的「有 request 无 response/error 且 retry=0」仍是挂起判据 |
+| debug runtime.log | Host（`runtime_log.record("model_watchdog", …)`） | 经 thread-local sink → `CoreSessionWorkerEvent::ModelWatchdog` → Host `handle_scoped_worker_event` | **尽力送达**：通道无界、发送不阻塞；接收端是 worker 的 receiver，随 `CoreSessionWorker` 移除而 drop。可能丢失的交错：看门狗检查后、发送前被挂起 → worker 退出 → Host drain 到 `WorkerStopped` → **直接移除** receiver。直接移除只有 `shutdown_worker` 的 4 个调用点：`ClientCommand::SessionDelete`（删 Agent，含组内 peer）、`discard_persisted_session` 与 `discard_unpersisted_session`（创建回滚）、`revive_session_primary_worker`（复活/替换 primary worker）。`remove_stopped` 要等 Host 先 drain 到 `WorkerStopped`，而看门狗只在 `execute` 未返回时触发，`WorkerStopped` 尚未入队，所以普通 stop 不会先于已入队的事件移除 receiver。**丢失不算产品日志通过**，质安单列 |
+| stderr | 看门狗线程 | 触发后立即 | 两行自包含（第二行完整事件 JSON），给外部进程管理器/终端。**stderr ≠ 产品 runtime.log**：`RuntimeLog` 只由 debug Host 创建且是显式 `record`，不是 stderr 重定向 |
+
+为什么不选「看门狗线程写审计 + 锁/目录身份校验」：`done_rx` 连接检查只约束检查瞬间，检查后挂起
+再恢复仍可能落到新 MEM；inode 校验跨平台不一致、也不覆盖原地替换。把写审计收回 owner 线程后，
+问题从「证明两个线程的时序」变成「只有持有路径身份的线程写」，无需第二套生命周期。
+
+排障步骤：
+
+1. 找「发出后永不返回」的请求：`llm_request` 有、同 `audit_request_id` 无 `llm_response`/`llm_error`。
+   此时 `model_retry` 必为 0（线程没从传输返回，到不了重试循环）——这是「挂起」而非「超时」的判据。
+2. 看 `model_watchdog`（或 debug runtime.log 的 `model_watchdog` 记录）：`stage` 指出线程最后进入的
+   同步段（`client_for` / `request_body` / `block_on:response_headers` / `block_on:response_body` /
+   `should_cancel` / `on_content`）；`thread_states[]` 里 `is_transport_thread=true` 的那行是传输线程的
+   内核等待状态（`wchan` 如 `epoll_wait`/`futex_wait_queue`/`hrtimer_nanosleep`，`syscall` 编号，
+   `running` 表示在用户态）。两者合起来区分「parked 但没被唤醒」和「卡在同步段」。
+   `thread_states_truncated=true` 表示行数被截到 64，但传输线程行一定保留。
+3. 看门狗赢了自己那次调用的仲裁后，该调用以 `model_timeout: stage=watchdog` 终态化（owner 写完
+   记录后返回），客户端被毒化：同进程内该线程的**下一次**模型请求直接返回
+   `model_timeout: stage=transport_poisoned`（`llm_error.error_kind=timeout`），走正常重试/终态路径。
+   已卡死的那一轮无法从外部中断（current-thread runtime 只能由持有者关闭；同步段占住的线程
+   不会回到 poll 点），由 Host 侧 Stop 强制终结。
+4. 用户取消的 turn 保留已累计的 `stats`/`latest_usage`（`turn_final.stats.llm_calls` 反映取消前
+   已完成的模型调用次数），不再归零。
+
+诊断文案约定：看门狗触发 = 传输线程曾不 park；报告问题时附 `model_watchdog` 事件的
+`stage` + `thread_states`，不需要源码或重新编译。
+
 ## 兼容与验证
 
 旧配置缺失新字段仍可读取；未知旧模板 ID 降级自定义；加载不改写历史。兼容协议路径与新需求路径显式区分。测试覆盖纯策略、描述加载、payload 映射/篡改拒绝、旧配置恢复、真实本地 HTTP 工具往返、Web 编辑与隔离宿主浏览器。不使用付费远端 API，不重启开发实例。

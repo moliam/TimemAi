@@ -711,7 +711,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
 
     let (text, stopped, final_parts) = loop {
         if take_cancel_request(ui, &mut turn_projection) {
-            break cancelled_turn_parts();
+            break cancelled_turn_parts(core.current_stats(), latest_usage.clone());
         }
         // Forced-compaction notices ride the earliest loop iteration after a
         // threshold crossing or provider-usage quality follow-up so live UI can
@@ -990,7 +990,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                             response.model_wait.saturating_add(response.retry_wait),
                         );
                         if take_cancel_request(ui, &mut turn_projection) {
-                            break cancelled_turn_parts();
+                            break cancelled_turn_parts(core.current_stats(), latest_usage.clone());
                         }
                         if response.parallel_tool_control_omitted {
                             profile.parallel_supported = false;
@@ -1101,7 +1101,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                             turn_projection.set_activity(TurnActivity::Running),
                         );
                         if take_cancel_request(ui, &mut turn_projection) {
-                            break cancelled_turn_parts();
+                            break cancelled_turn_parts(core.current_stats(), latest_usage.clone());
                         }
                         // A rejected native tool-call payload is a protocol
                         // violation, not a dead endpoint: the response never
@@ -2023,7 +2023,7 @@ pub fn cancelled_turn_result() -> (
     Option<String>,
     Option<TurnStopReason>,
 ) {
-    let (text, stopped, _) = cancelled_turn_parts();
+    let (text, stopped, _) = cancelled_turn_parts(&UsageStats::zero(), None);
     let stopped = stopped.expect("cancelled turn must stop");
     (
         text,
@@ -2035,12 +2035,18 @@ pub fn cancelled_turn_result() -> (
 }
 
 #[allow(clippy::type_complexity)]
-fn cancelled_turn_parts() -> (
+fn cancelled_turn_parts(
+    stats: &UsageStats,
+    latest_usage: Option<UsageStats>,
+) -> (
     String,
     Option<StoppedTurn>,
     Option<(UsageStats, Option<UsageStats>, Option<String>, String)>,
 ) {
-    turn_stop_parts(TurnStopSummary::cancelled_by_user())
+    turn_stop_parts(TurnStopSummary::cancelled_by_user_with_stats(
+        stats.clone(),
+        latest_usage,
+    ))
 }
 
 #[allow(clippy::type_complexity)]
