@@ -18,9 +18,10 @@ use super::*;
 pub(super) const TEAM_NOTICE_KIND: &str = "team_notice";
 
 /// What restore learned about one Session from the manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TeamGate {
-    pub role: Option<TeamRole>,
+    /// The member's role key: a built-in role's wire name or `custom:<id>`.
+    pub role: Option<TeamRoleKey>,
     pub index: Option<u32>,
     pub archived: bool,
     pub pending: bool,
@@ -242,7 +243,7 @@ pub(super) fn restore_gate(state: &AppState, stored: &mut StoredSession) -> Team
         Pending,
         Member {
             name: Option<String>,
-            role: Option<TeamRole>,
+            role: Option<TeamRoleKey>,
             index: Option<u32>,
             archived: bool,
         },
@@ -258,7 +259,7 @@ pub(super) fn restore_gate(state: &AppState, stored: &mut StoredSession) -> Team
                 None => Decision::Orphan,
                 Some(member) => Decision::Member {
                     name: member.display_name.clone(),
-                    role: member.role,
+                    role: member.role.clone(),
                     index: member.index,
                     archived: member.archived,
                 },
@@ -332,7 +333,7 @@ pub(super) fn apply_gate(state: &AppState, session_id: &str, gate: &TeamGate) {
     let Some(session) = sessions.get_mut(session_id) else {
         return;
     };
-    session.team_role = gate.role;
+    session.team_role = gate.role.clone();
     session.team_index = gate.index;
     session.archived = gate.archived;
     session.input_blocked_reason = gate.blocked_reason;
@@ -456,7 +457,7 @@ fn project_rows<'a>(group: &SessionGroup, sessions: impl IntoIterator<Item = &'a
         if !pending && session.team_pending.as_deref() == Some(group.id.as_str()) {
             session.team_pending = None;
         }
-        session.team_role = if pending { None } else { member.role };
+        session.team_role = if pending { None } else { member.role.clone() };
         session.team_index = if pending { None } else { member.index };
         session.archived = member.archived;
         if let Some(name) = member.display_name.as_deref() {
@@ -644,19 +645,23 @@ fn publish_groups(state: &AppState) {
     }
 }
 
-/// Creates one member Agent (row, worker, name `<role>-<index>`) without
+/// Creates one member Agent (row, worker, name `<role label>-<index>`) without
 /// touching the manifest. The caller adds the returned member to its
 /// draft and persists the draft once; on failure the caller discards every
-/// Agent it created so a failed edit leaves nothing behind.
+/// Agent it created so a failed edit leaves nothing behind. The role is the
+/// member's role key (a built-in one or a role the team defines), and the
+/// label is what its name is built from: the built-in role's display name or
+/// the team-defined role's name.
 fn create_member_agent(
     state: &AppState,
     group_id: &str,
-    role: TeamRole,
+    role: &TeamRoleKey,
+    role_label: &str,
     index: u32,
     initial_prompts: SessionInitialPrompts,
     workspace_dir: Option<String>,
 ) -> Result<TeamMember, String> {
-    let name = member_name(role, index);
+    let name = member_name(role_label, index);
     {
         let sessions = state
             .sessions
@@ -669,7 +674,7 @@ fn create_member_agent(
     Ok(TeamMember {
         session_id,
         display_name: Some(name),
-        role: Some(role),
+        role: Some(role.clone()),
         index: Some(index),
         archived: false,
     })
@@ -792,17 +797,19 @@ fn close_admission(state: &AppState, session_id: &str) {
     state.external_access.close_and_project(state, session_id);
 }
 
-/// Active (non-archived) member count after a hypothetical edit.
-fn active_after(group: &SessionGroup, add: &SessionGroupCreateMembers, remove: &[String]) -> usize {
+/// Active (non-archived) member count after a hypothetical edit: the
+/// members removed from the active list are dropped and every addition
+/// (built-in and team-defined together) is added. Saturates instead of
+/// wrapping, so a huge count can only fail the cap.
+fn active_after(group: &SessionGroup, add_total: u64, remove: &[String]) -> usize {
     let before = group.active_members().count();
     let removed = group
         .members
         .iter()
         .filter(|member| !member.archived && remove.contains(&member.session_id))
         .count();
-    before
-        .saturating_sub(removed)
-        .saturating_add(add.total() as usize)
+    let added = usize::try_from(add_total).unwrap_or(usize::MAX);
+    before.saturating_sub(removed).saturating_add(added)
 }
 
 /// Creates a team with its admin and the requested members, all-or-nothing:
@@ -812,6 +819,7 @@ pub(super) fn create_team(
     state: &AppState,
     name: String,
     members: SessionGroupCreateMembers,
+    roles: Option<serde_json::Value>,
     prompts: Option<serde_json::Value>,
     workspace_dir: Option<String>,
     request_id: &str,
@@ -819,13 +827,21 @@ pub(super) fn create_team(
     if members.admin != 0 {
         return Err("session_group_admin_count_fixed".into());
     }
+    // A team's own roles take their first members through `roles[].count`
+    // only: an explicit `members.custom` at creation is refused rather than
+    // silently read as an addition.
+    if members.has_custom() {
+        return Err("session_group_role_invalid".into());
+    }
+    // The team-defined roles are judged before anything exists: structure,
+    // their count, each name and duty, the member count of each role, and
+    // the uniqueness of their names. A refusal here has touched no state.
+    let mut roles = parse_session_group_custom_roles(roles)?;
     // The prompts are judged before anything exists: structure, per-field
-    // size and content, the total, and no prompt for a role without a
-    // member. A refusal here has touched no state.
-    let prompts = match prompts {
-        Some(value) => Some(SessionGroupCreatePrompts::parse(value)?.validate(&members)?),
-        None => None,
-    };
+    // size and content, the total (the team-defined roles' guidance
+    // included), and no prompt for a role without a member. A refusal here
+    // has touched no state.
+    let prompts = SessionGroupCreatePrompts::validate_creation(prompts, &members, &mut roles)?;
     // The initial directory is judged by the single Agent's rule (absolute,
     // existing, a directory; unregistered is fine) before any member is
     // created, and resolved to its canonical text once. Absent means the
@@ -858,11 +874,33 @@ pub(super) fn create_team(
     }
     let name = normalize_session_group_name(&name)?;
     ensure_unique_session_group_name(&groups, &name, None)?;
-    // The cap is judged on the result: one admin plus the requested members.
-    if 1 + members.total() as usize > MAX_TEAM_ACTIVE_MEMBERS {
+    // The cap is judged on the result: the admin, the built-in roles'
+    // members and every team-defined role's members together.
+    let custom_total = roles.iter().fold(0usize, |total, role| {
+        total.saturating_add(role.count as usize)
+    });
+    if 1usize
+        .saturating_add(members.total() as usize)
+        .saturating_add(custom_total)
+        > MAX_TEAM_ACTIVE_MEMBERS
+    {
         return Err("session_group_role_limit".into());
     }
     let mut draft = new_session_group(unique_web_id("session_group"), name);
+    // Each team-defined role gets a stable id of its own; the manifest is
+    // the authority for it from here on (never reused, never edited).
+    draft.roles = roles
+        .iter()
+        .map(|role| TeamCustomRole {
+            id: unique_web_id("team_role"),
+            name: role.name.clone(),
+            duty: role.duty.clone(),
+        })
+        .collect();
+    // A team that defines roles of its own is the newer record version from
+    // the moment it exists, so what clients read right after creation and
+    // what a restart reads are the same.
+    draft.version = Some(draft.stored_version());
     // The team's shared prompt is the one the team has carried so far, in
     // the manifest and under its budget like every later edit of it.
     if let Some(prompts) = prompts.as_ref() {
@@ -894,7 +932,8 @@ pub(super) fn create_team(
     let mut created: Vec<TeamMember> = Vec::new();
     for (role, count) in plan {
         for _ in 0..count {
-            let index = draft.allocate_index(role);
+            let key = TeamRoleKey::builtin(role);
+            let index = draft.allocate_index(&key);
             let initial = prompts
                 .as_ref()
                 .map(|prompts| SessionInitialPrompts {
@@ -905,7 +944,50 @@ pub(super) fn create_team(
             match create_member_agent(
                 state,
                 &draft.id,
-                role,
+                &key,
+                role.display_name(),
+                index,
+                initial,
+                workspace_dir.clone(),
+            ) {
+                Ok(member) => created.push(member),
+                Err(error) => {
+                    discard_created_members(state, &created);
+                    unregister_draft(state, &draft.id);
+                    return Err(error);
+                }
+            }
+        }
+    }
+    // The team-defined roles' members come after the built-in ones, in
+    // definition order. The role's work guidance is copied once, here, into
+    // each member's own Agent prompt: it never enters the manifest, the
+    // roster or a role prompt.
+    let custom_plan: Vec<(TeamRoleKey, String, String, u32)> = draft
+        .roles
+        .iter()
+        .zip(roles.iter())
+        .map(|(role, input)| {
+            (
+                TeamRoleKey::custom(&role.id),
+                role.name.clone(),
+                input.guidance.clone(),
+                input.count,
+            )
+        })
+        .collect();
+    for (key, role_label, guidance, count) in custom_plan {
+        for _ in 0..count {
+            let index = draft.allocate_index(&key);
+            let initial = SessionInitialPrompts {
+                user_system: guidance.clone(),
+                role_system: String::new(),
+            };
+            match create_member_agent(
+                state,
+                &draft.id,
+                &key,
+                &role_label,
                 index,
                 initial,
                 workspace_dir.clone(),
@@ -1020,6 +1102,8 @@ pub(super) fn confirm_roles(
         name: group.name.clone(),
         version: Some(SESSION_GROUP_VERSION),
         members: Vec::new(),
+        // A team from before roles never carries a team-defined role.
+        roles: Vec::new(),
         next_index: crate::session_groups::empty_next_index(),
         system_prompt: group.system_prompt.clone(),
         legacy: None,
@@ -1029,15 +1113,16 @@ pub(super) fn confirm_roles(
     };
     let mut renames: Vec<(String, String)> = Vec::new();
     for entry in &mapping {
-        let index = mapped.allocate_index(entry.role);
-        let name = member_name(entry.role, index);
+        let key = TeamRoleKey::builtin(entry.role);
+        let index = mapped.allocate_index(&key);
+        let name = member_name(entry.role.display_name(), index);
         // Member names are unique inside the team only (independent Agents
         // and other teams are another domain and never block the mapping);
         // every index is allocated once, so the mapping cannot repeat a name.
         mapped.members.push(TeamMember {
             session_id: entry.session_id.clone(),
             display_name: Some(name.clone()),
-            role: Some(entry.role),
+            role: Some(key),
             index: Some(index),
             archived: false,
         });
@@ -1047,13 +1132,15 @@ pub(super) fn confirm_roles(
     // the team is never left migrated but empty.
     let mut created: Vec<TeamMember> = Vec::new();
     if members.is_empty() && create_admin {
-        let index = mapped.allocate_index(TeamRole::Admin);
+        let key = TeamRoleKey::builtin(TeamRole::Admin);
+        let index = mapped.allocate_index(&key);
         // A later admin (roles confirmation) or member (edit) gets no
         // creation prompts: those are set once, when the team is created.
         match create_member_agent(
             state,
             group_id,
-            TeamRole::Admin,
+            &key,
+            TeamRole::Admin.display_name(),
             index,
             SessionInitialPrompts::default(),
             None,
@@ -1188,7 +1275,7 @@ fn publish_restored_members(state: &AppState, group_id: &str) {
 pub(super) fn member_update(
     state: &AppState,
     group_id: &str,
-    add: SessionGroupCreateMembers,
+    add: SessionGroupMemberAdd,
     remove: Vec<String>,
     request_id: &str,
 ) -> Result<WireEvent, String> {
@@ -1213,12 +1300,25 @@ pub(super) fn member_update(
     if group.migration_required() {
         return Err("session_team_migration_required".into());
     }
-    if add.total() == 0 && remove.is_empty() {
+    // The team-defined-role additions are judged whole before anything
+    // exists: the shape and counts of `custom` first, then each id against
+    // this team's own roles. A refusal here has touched no state.
+    let custom = add.parse_custom()?;
+    let custom_total = custom
+        .values()
+        .fold(0u64, |total, count| total.saturating_add(*count));
+    let add_total = u64::from(add.builtin_total()).saturating_add(custom_total);
+    if add_total == 0 && remove.is_empty() {
         return Err("session_group_member_update_empty".into());
     }
     let admin = group.admin().map(|member| member.session_id.clone());
     if add.admin > 1 || (add.admin == 1 && admin.is_some()) {
         return Err("session_group_admin_count_fixed".into());
+    }
+    for role_id in custom.keys() {
+        if !group.roles.iter().any(|role| &role.id == role_id) {
+            return Err("session_group_role_unknown".into());
+        }
     }
     let mut seen = BTreeSet::new();
     for session_id in &remove {
@@ -1237,24 +1337,51 @@ pub(super) fn member_update(
     }
     // The cap is judged on the result; a team already above it may shed
     // members, but any add must land the team back under the cap.
-    let after = active_after(&group, &add, &remove);
-    if add.total() > 0 && after > MAX_TEAM_ACTIVE_MEMBERS {
+    let after = active_after(&group, add_total, &remove);
+    if add_total > 0 && after > MAX_TEAM_ACTIVE_MEMBERS {
         return Err("session_group_role_limit".into());
     }
     let mut draft = group.clone();
     let mut created: Vec<TeamMember> = Vec::new();
-    for role in [
-        TeamRole::Admin,
-        TeamRole::Aesthetic,
-        TeamRole::Worker,
-        TeamRole::Quality,
-    ] {
-        for _ in 0..add.get(role) {
-            let index = draft.allocate_index(role);
+    for role in TeamRole::LIST {
+        let key = TeamRoleKey::builtin(role);
+        for _ in 0..add.builtin(role) {
+            let index = draft.allocate_index(&key);
             match create_member_agent(
                 state,
                 group_id,
-                role,
+                &key,
+                role.display_name(),
+                index,
+                SessionInitialPrompts::default(),
+                None,
+            ) {
+                Ok(member) => created.push(member),
+                Err(error) => {
+                    discard_created_members(state, &created);
+                    return Err(error);
+                }
+            }
+        }
+    }
+    // The team-defined roles' new members come after the built-in ones, in
+    // the team's own role order whatever order the request named them in.
+    // They start with no work guidance: guidance is copied once, at
+    // creation, and never carried by a later addition. Each takes its
+    // role's next index, never a number an earlier (even archived) member
+    // already used, and its product name is `<role name>-<index>`.
+    for role in &group.roles {
+        let Some(count) = custom.get(&role.id).copied() else {
+            continue;
+        };
+        let key = TeamRoleKey::custom(&role.id);
+        for _ in 0..count {
+            let index = draft.allocate_index(&key);
+            match create_member_agent(
+                state,
+                group_id,
+                &key,
+                &role.name,
                 index,
                 SessionInitialPrompts::default(),
                 None,

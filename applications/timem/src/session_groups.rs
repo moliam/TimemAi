@@ -32,6 +32,7 @@ fn split_record_bytes(record: &serde_json::Value) -> (usize, usize) {
     let mut base = record.clone();
     if let serde_json::Value::Object(map) = &mut base {
         map.remove("version");
+        map.remove("roles");
         map.remove("members");
         map.remove("next_index");
     }
@@ -50,18 +51,234 @@ fn file_within_bounds(len: u64) -> bool {
 /// judged on the result of a mixed add/remove. Existing teams above it are
 /// never truncated and may still shed members.
 pub const MAX_TEAM_ACTIVE_MEMBERS: usize = 24;
-/// The on-disk record version this binary writes. A record without
-/// `version` is a pre-roles team (v1) that the user must map once; a record
-/// with a higher version is left untouched and refused, never migrated.
-pub const SESSION_GROUP_VERSION: u32 = 2;
-
 pub use agent_core::TeamRole;
+
+/// The on-disk record version of a team whose roles are all built-in: the
+/// shape every existing build reads. A record without `version` is a
+/// pre-roles team (v1) that the user must map once; a record with a higher
+/// version is left untouched and refused, never migrated. A team that
+/// defines its own roles is written as [`SESSION_GROUP_VERSION_CUSTOM_ROLES`].
+pub const SESSION_GROUP_VERSION: u32 = 2;
+/// The record version of a team that carries custom roles. An older build
+/// sees a version above the one it knows and keeps the record verbatim
+/// (`unsupported_version`, refused closed) — the same path a pre-roles team
+/// takes, so a downgrade never rewrites or loses a custom-role team.
+pub const SESSION_GROUP_VERSION_CUSTOM_ROLES: u32 = 3;
+/// Upper bound on the custom roles one team may define.
+pub const MAX_TEAM_CUSTOM_ROLES: usize = 8;
+/// Bound on a custom role's name (the label the roster prints per member).
+pub const MAX_TEAM_CUSTOM_ROLE_NAME_CHARS: usize = 24;
+/// Bound on one custom role's duty text: the roster prints it to every
+/// member on every request, so it is one short line, not a paragraph.
+pub const MAX_TEAM_CUSTOM_ROLE_DUTY_BYTES: usize = 200;
+/// Bound on every custom role's duty text of one team together, so one
+/// team cannot grow every member's prompt without limit.
+pub const MAX_TEAM_CUSTOM_ROLE_DUTIES_TOTAL_BYTES: usize = 1024;
+/// Bound on a custom role's stable id.
+pub const MAX_TEAM_CUSTOM_ROLE_ID_BYTES: usize = 64;
+/// Prefix of a custom role's wire key (`custom:<id>`).
+pub const CUSTOM_ROLE_KEY_PREFIX: &str = "custom:";
+
+/// The wire spelling of each built-in role: exactly what the enum's serde
+/// name has always been, so a stored or projected built-in role is byte for
+/// byte what it was before custom roles existed.
+fn builtin_role_name(role: TeamRole) -> &'static str {
+    match role {
+        TeamRole::Admin => "admin",
+        TeamRole::Aesthetic => "aesthetic",
+        TeamRole::Worker => "worker",
+        TeamRole::Quality => "quality",
+    }
+}
+
+fn builtin_role_from_name(name: &str) -> Option<TeamRole> {
+    TeamRole::LIST
+        .into_iter()
+        .find(|role| builtin_role_name(*role) == name)
+}
+
+/// Key of a member's role inside its team: a built-in role's wire name
+/// (`admin`, `aesthetic`, `worker`, `quality`) or `custom:<id>` for a role
+/// the team defined. It is the one authority a member's role is stored and
+/// projected as; the built-in spelling is unchanged, so no existing record
+/// or client payload moves.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TeamRoleKey(String);
+
+impl TeamRoleKey {
+    pub fn builtin(role: TeamRole) -> Self {
+        Self(builtin_role_name(role).to_string())
+    }
+
+    /// The key of a team-defined role, from its stable id.
+    pub fn custom(id: &str) -> Self {
+        Self(format!("{CUSTOM_ROLE_KEY_PREFIX}{id}"))
+    }
+
+    /// Parses a stored or projected key; `None` for anything this build
+    /// does not define (callers fail closed rather than guess).
+    pub fn parse(text: &str) -> Option<Self> {
+        if builtin_role_from_name(text).is_some() {
+            return Some(Self(text.to_string()));
+        }
+        let id = text.strip_prefix(CUSTOM_ROLE_KEY_PREFIX)?;
+        validate_team_custom_role_id(id).ok()?;
+        Some(Self(text.to_string()))
+    }
+
+    /// The built-in role this key names, if it names one. A custom role is
+    /// never a built-in role: nothing in the product may read admin rights,
+    /// a runtime role prompt or a built-in duty off a custom key.
+    pub fn builtin_role(&self) -> Option<TeamRole> {
+        builtin_role_from_name(&self.0)
+    }
+
+    /// The stable id of the team-defined role this key names.
+    pub fn custom_role_id(&self) -> Option<&str> {
+        self.0.strip_prefix(CUSTOM_ROLE_KEY_PREFIX)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.builtin_role() == Some(TeamRole::Admin)
+    }
+}
+
+impl From<TeamRole> for TeamRoleKey {
+    fn from(role: TeamRole) -> Self {
+        Self::builtin(role)
+    }
+}
+
+/// A role a team defines itself, alongside the four built-in roles: a stable
+/// id, the name the product shows, and one line of duty that every member
+/// reads in the team block. It carries no prompt and grants nothing: a
+/// member of a custom role is an ordinary member, and nothing in the
+/// product reads a right, a built-in duty or a role prompt off it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamCustomRole {
+    pub id: String,
+    pub name: String,
+    pub duty: String,
+}
+
+pub fn validate_team_custom_role_id(id: &str) -> Result<(), String> {
+    let valid = !id.is_empty()
+        && id.len() <= MAX_TEAM_CUSTOM_ROLE_ID_BYTES
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'));
+    valid
+        .then_some(())
+        .ok_or_else(|| "session_group_role_id_invalid".to_string())
+}
+
+/// The role's own display label: the built-in role's product name, or the
+/// team-defined role's name. The label and the member's index make the
+/// member's product name (`<label>-<index>`).
+/// Any line break, whatever the encoding: the ASCII ones (control characters
+/// too), the C1 next line, and the Unicode line and paragraph separators —
+/// text printed into a prompt or a roster line may never start a line of its
+/// own.
+fn contains_line_break(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        )
+    })
+}
+
+pub fn validate_team_custom_role_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("session_group_role_name_required".into());
+    }
+    if name.chars().count() > MAX_TEAM_CUSTOM_ROLE_NAME_CHARS {
+        return Err("session_group_role_name_too_long".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("session_group_role_name_contains_control_character".into());
+    }
+    if contains_line_break(name) {
+        return Err("session_group_role_name_invalid".into());
+    }
+    // The name is printed to every member of the team (in the roster and in
+    // every member's own name): it may not carry a prompt boundary, the same
+    // rule every other user text placed in a prompt obeys.
+    if agent_core::validate_user_system_prompt(name).is_err() {
+        return Err("session_group_role_name_invalid".into());
+    }
+    // A custom role may not wear a built-in role's key or display name:
+    // otherwise a reader (a person or the model) could not tell a built-in
+    // role from a team-defined one by what the product prints.
+    let lowered = name.to_lowercase();
+    let reserved = TeamRole::LIST.into_iter().any(|role| {
+        lowered == builtin_role_name(role) || lowered == role.display_name().to_lowercase()
+    });
+    if reserved {
+        return Err("session_group_role_name_reserved".into());
+    }
+    Ok(())
+}
+
+/// One line of duty, printable to every member in the team block: single
+/// line, bounded, no control character and no prompt boundary that could
+/// restructure the prompt it is rendered into.
+pub fn validate_team_custom_role_duty(duty: &str) -> Result<(), String> {
+    let duty = duty.trim();
+    if duty.is_empty() {
+        return Err("session_group_role_duty_required".into());
+    }
+    if duty.len() > MAX_TEAM_CUSTOM_ROLE_DUTY_BYTES {
+        return Err("session_group_role_duty_too_long".into());
+    }
+    if contains_line_break(duty) || duty.chars().any(char::is_control) {
+        return Err("session_group_role_duty_invalid".into());
+    }
+    if agent_core::validate_user_system_prompt(duty).is_err() {
+        return Err("session_group_role_duty_invalid".into());
+    }
+    Ok(())
+}
+
+/// Structural invariants of one team's custom roles: bounded count, valid
+/// unique ids, valid unique names (a built-in name is reserved) and bounded
+/// duty text whose total stays within the team's budget.
+pub fn validate_team_custom_roles(roles: &[TeamCustomRole]) -> Result<(), String> {
+    if roles.len() > MAX_TEAM_CUSTOM_ROLES {
+        return Err("session_group_role_limit_reached".into());
+    }
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut duties = 0usize;
+    for role in roles {
+        validate_team_custom_role_id(&role.id)?;
+        if !ids.insert(role.id.as_str()) {
+            return Err("session_group_role_id_duplicate".into());
+        }
+        validate_team_custom_role_name(&role.name)?;
+        if !names.insert(role.name.trim().to_lowercase()) {
+            return Err("session_group_role_name_duplicate".into());
+        }
+        validate_team_custom_role_duty(&role.duty)?;
+        duties = duties.saturating_add(role.duty.trim().len());
+    }
+    if duties > MAX_TEAM_CUSTOM_ROLE_DUTIES_TOTAL_BYTES {
+        return Err("session_group_role_duty_too_long".into());
+    }
+    Ok(())
+}
 
 /// `"<label>-<index>"`, the member name the product shows (the role enum,
 /// its display label and its wire spelling live in Core: one definition).
-/// `"<label>-<index>"`, the member name the product shows.
-pub fn member_name(role: TeamRole, index: u32) -> String {
-    format!("{}-{}", role.display_name(), index)
+pub fn member_name(role_label: &str, index: u32) -> String {
+    format!("{role_label}-{index}")
 }
 
 /// One member of a team. The manifest (`session_groups.json`) is the
@@ -77,7 +294,7 @@ pub struct TeamMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<TeamRole>,
+    pub role: Option<TeamRoleKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
     #[serde(default)]
@@ -97,9 +314,13 @@ pub struct SessionGroup {
     /// `SESSION_GROUP_VERSION`.
     pub version: Option<u32>,
     pub members: Vec<TeamMember>,
+    /// The roles this team defines itself, in the order the product lists
+    /// them. Empty for a team of built-in roles only, which is what every
+    /// record written before custom roles carries.
+    pub roles: Vec<TeamCustomRole>,
     /// Next index per role. Never reused: an archived member keeps its
     /// number and a later member of the same role gets the next one.
-    pub next_index: BTreeMap<TeamRole, u32>,
+    pub next_index: BTreeMap<TeamRoleKey, u32>,
     /// Team-wide system prompt, kept from the previous model: a separate
     /// section of every member's system prompt. Blank means none.
     pub system_prompt: String,
@@ -131,9 +352,63 @@ impl SessionGroup {
     }
 
     pub fn admin(&self) -> Option<&TeamMember> {
-        self.members
-            .iter()
-            .find(|member| !member.archived && member.role == Some(TeamRole::Admin))
+        self.members.iter().find(|member| {
+            !member.archived && member.role.as_ref().is_some_and(TeamRoleKey::is_admin)
+        })
+    }
+
+    /// The record version this team is written as: a team that defines its
+    /// own roles needs the newer shape, every other team keeps the one an
+    /// older build already reads.
+    pub fn stored_version(&self) -> u32 {
+        if self.roles.is_empty() {
+            SESSION_GROUP_VERSION
+        } else {
+            SESSION_GROUP_VERSION_CUSTOM_ROLES
+        }
+    }
+
+    /// The version projected to a client and written to disk: `1` while the
+    /// team still awaits its mapping, else the record's own version, never
+    /// below the one its roles need (a team that defines roles is version 3
+    /// from the moment it exists, not only after a restart).
+    pub fn record_version(&self) -> u32 {
+        match self.version {
+            None => 1,
+            Some(version) => version.max(self.stored_version()),
+        }
+    }
+
+    /// The label the product shows for `role_key`: the built-in role's
+    /// display name, or the team-defined role's name. `None` when the key
+    /// names a role this team does not define (a torn record, refused
+    /// closed by the store validation).
+    pub fn role_label(&self, role_key: &TeamRoleKey) -> Option<&str> {
+        match role_key.builtin_role() {
+            Some(role) => Some(role.display_name()),
+            None => role_key
+                .custom_role_id()
+                .and_then(|id| self.roles.iter().find(|role| role.id == id))
+                .map(|role| role.name.as_str()),
+        }
+    }
+
+    /// The order the product lists a role in: the built-in roles first in
+    /// their own order, then the team-defined roles in definition order.
+    pub fn role_rank(&self, role_key: &TeamRoleKey) -> usize {
+        match role_key.builtin_role() {
+            Some(role) => TeamRole::LIST
+                .iter()
+                .position(|candidate| *candidate == role)
+                .unwrap_or(usize::MAX),
+            None => {
+                TeamRole::LIST.len()
+                    + role_key
+                        .custom_role_id()
+                        .and_then(|id| self.roles.iter().position(|role| role.id == id))
+                        .unwrap_or(usize::MAX - TeamRole::LIST.len())
+            }
+        }
     }
 
     pub fn member(&self, session_id: &str) -> Option<&TeamMember> {
@@ -171,6 +446,11 @@ pub struct SessionGroupSummary {
     /// version. A version above what this Host knows is reported as is.
     pub version: u32,
     pub migration_required: bool,
+    /// The roles this team defines itself, in definition order. Never
+    /// carries a member's work guidance: that text lives only in the
+    /// member's own prompt and is never projected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<TeamCustomRole>,
     pub members: Vec<TeamMemberSummary>,
     /// Kept one release for older clients; always `false` now.
     #[serde(default)]
@@ -192,7 +472,7 @@ pub struct TeamMemberSummary {
     /// own current display name (filled in by the Host).
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<TeamRole>,
+    pub role: Option<TeamRoleKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
     #[serde(default)]
@@ -211,15 +491,16 @@ impl From<&SessionGroup> for SessionGroupSummary {
             id: group.id.clone(),
             name: group.name.clone(),
             has_system_prompt: !group.system_prompt.is_empty(),
-            version: group.version.unwrap_or(1),
+            version: group.record_version(),
             migration_required: group.migration_required(),
+            roles: group.roles.clone(),
             members: group
                 .members
                 .iter()
                 .map(|member| TeamMemberSummary {
                     session_id: member.session_id.clone(),
                     display_name: member.display_name.clone().unwrap_or_default(),
-                    role: member.role,
+                    role: member.role.clone(),
                     index: member.index,
                     archived: member.archived,
                 })
@@ -242,10 +523,12 @@ struct StoredSessionGroup {
     id: String,
     name: String,
     version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    roles: Vec<TeamCustomRole>,
     #[serde(default)]
     members: Vec<TeamMember>,
     #[serde(default)]
-    next_index: BTreeMap<TeamRole, u32>,
+    next_index: BTreeMap<TeamRoleKey, u32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     system_prompt: String,
 }
@@ -255,7 +538,8 @@ impl From<&SessionGroup> for StoredSessionGroup {
         Self {
             id: group.id.clone(),
             name: group.name.clone(),
-            version: group.version.unwrap_or(SESSION_GROUP_VERSION),
+            version: group.record_version(),
+            roles: group.roles.clone(),
             members: group.members.clone(),
             next_index: group.next_index.clone(),
             system_prompt: group.system_prompt.clone(),
@@ -288,27 +572,23 @@ impl<'de> Deserialize<'de> for SessionGroup {
 }
 
 /// A fresh index table: every role at zero (the next allocated index is 1).
-pub fn empty_next_index() -> BTreeMap<TeamRole, u32> {
+pub fn empty_next_index() -> BTreeMap<TeamRoleKey, u32> {
     next_index_all_zero()
 }
 
-fn next_index_all_zero() -> BTreeMap<TeamRole, u32> {
-    [
-        TeamRole::Admin,
-        TeamRole::Aesthetic,
-        TeamRole::Worker,
-        TeamRole::Quality,
-    ]
-    .into_iter()
-    .map(|role| (role, 0))
-    .collect()
+fn next_index_all_zero() -> BTreeMap<TeamRoleKey, u32> {
+    TeamRole::LIST
+        .into_iter()
+        .map(|role| (TeamRoleKey::builtin(role), 0))
+        .collect()
 }
 
-fn next_index_from(stored: &BTreeMap<TeamRole, u32>) -> BTreeMap<TeamRole, u32> {
-    // Every role is present so a later allocation never has to insert.
+fn next_index_from(stored: &BTreeMap<TeamRoleKey, u32>) -> BTreeMap<TeamRoleKey, u32> {
+    // Every built-in role is present so a later allocation never has to
+    // insert; a team-defined role's key comes from the stored record.
     let mut out = next_index_all_zero();
     for (role, index) in stored {
-        out.insert(*role, *index);
+        out.insert(role.clone(), *index);
     }
     out
 }
@@ -317,28 +597,26 @@ impl SessionGroup {
     /// Bumps `next_index` so it is at least one past every member's index.
     pub fn repair_next_index(&mut self) {
         for member in &self.members {
-            if let (Some(role), Some(index)) = (member.role, member.index) {
-                let next = self.next_index.entry(role).or_insert(0);
+            if let (Some(role), Some(index)) = (member.role.as_ref(), member.index) {
+                let next = self.next_index.entry(role.clone()).or_insert(0);
                 if *next <= index {
                     *next = index.saturating_add(1);
                 }
             }
         }
-        for role in [
-            TeamRole::Admin,
-            TeamRole::Aesthetic,
-            TeamRole::Worker,
-            TeamRole::Quality,
-        ] {
-            self.next_index.entry(role).or_insert(0);
+        for role in TeamRole::LIST {
+            self.next_index
+                .entry(TeamRoleKey::builtin(role))
+                .or_insert(0);
         }
     }
 
     /// Allocates the next index for `role` (never reused) without inserting
     /// a member; the caller inserts the member with the returned index.
-    pub fn allocate_index(&mut self, role: TeamRole) -> u32 {
+    /// A team-defined role gets its own counter, like a built-in one.
+    pub fn allocate_index(&mut self, role: &TeamRoleKey) -> u32 {
         self.repair_next_index();
-        let next = self.next_index.entry(role).or_insert(0);
+        let next = self.next_index.entry(role.clone()).or_insert(0);
         let index = (*next).max(1);
         *next = index.saturating_add(1);
         index
@@ -351,6 +629,7 @@ pub fn new_session_group(id: String, name: String) -> SessionGroup {
         name,
         version: Some(SESSION_GROUP_VERSION),
         members: Vec::new(),
+        roles: Vec::new(),
         next_index: next_index_all_zero(),
         system_prompt: String::new(),
         legacy: None,
@@ -414,6 +693,7 @@ pub fn validate_session_groups(groups: &[SessionGroup]) -> Result<(), String> {
         }
         agent_core::validate_user_system_prompt(&group.system_prompt)
             .map_err(|_| "session_group_system_prompt_invalid".to_string())?;
+        validate_team_custom_roles(&group.roles)?;
         // A Session belongs to at most one team across the whole store.
         for member in &group.members {
             if member.session_id.is_empty() || member.session_id.len() > MAX_SESSION_GROUP_ID_BYTES
@@ -427,19 +707,33 @@ pub fn validate_session_groups(groups: &[SessionGroup]) -> Result<(), String> {
         if group.version.is_none() {
             continue;
         }
+        let custom_ids: BTreeSet<&str> = group.roles.iter().map(|role| role.id.as_str()).collect();
         let mut admins = 0usize;
         let mut seen_index = BTreeSet::new();
         for member in group.active_members() {
-            let (Some(role), Some(index)) = (member.role, member.index) else {
+            let (Some(role), Some(index)) = (member.role.as_ref(), member.index) else {
                 return Err("session_group_member_unmapped".into());
             };
+            // A member's role must name a built-in role or a role this very
+            // team defines: a key that names nothing is refused closed, never
+            // read as an ordinary member. `parse` restores the key's
+            // invariant (serde reads the newtype's raw text).
+            let Some(role) = TeamRoleKey::parse(role.as_str()) else {
+                return Err("session_group_member_role_unknown".into());
+            };
+            if let Some(id) = role.custom_role_id() {
+                if !custom_ids.contains(id) {
+                    return Err("session_group_member_role_unknown".into());
+                }
+            }
+            let role = &role;
             if index == 0 {
                 return Err("session_group_member_invalid".into());
             }
-            if !seen_index.insert((role, index)) {
+            if !seen_index.insert((role.clone(), index)) {
                 return Err("session_group_member_index_duplicate".into());
             }
-            if role == TeamRole::Admin {
+            if role.is_admin() {
                 admins += 1;
             }
         }
@@ -514,14 +808,24 @@ fn session_group_from_record(
     };
     match version {
         None => legacy_group_from_record(record, members_by_group, None),
-        Some(version) if version == u64::from(SESSION_GROUP_VERSION) => {
+        Some(version)
+            if version == u64::from(SESSION_GROUP_VERSION)
+                || version == u64::from(SESSION_GROUP_VERSION_CUSTOM_ROLES) =>
+        {
             let stored: StoredSessionGroup = serde_json::from_value(record)
                 .map_err(|_| "session_group_store_invalid".to_string())?;
+            // A record written as the built-in-only version cannot carry
+            // custom roles: that would be a shape no writer produces, so it
+            // is refused instead of silently rewritten as the newer version.
+            if stored.version == SESSION_GROUP_VERSION && !stored.roles.is_empty() {
+                return Err("session_group_store_invalid".into());
+            }
             let mut group = SessionGroup {
                 id: stored.id,
                 name: stored.name,
                 version: Some(stored.version),
                 members: stored.members,
+                roles: stored.roles,
                 next_index: next_index_from(&stored.next_index),
                 system_prompt: stored.system_prompt,
                 legacy: None,
@@ -578,6 +882,7 @@ fn legacy_group_from_record(
                 archived: false,
             })
             .collect(),
+        roles: Vec::new(),
         next_index: next_index_all_zero(),
         system_prompt,
         legacy: Some(record),
@@ -634,3 +939,7 @@ pub fn save_session_groups(memory_dir: &Path, groups: &[SessionGroup]) -> Result
             .map_err(|_| "session_group_store_write_failed".to_string())
     })?
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/session_groups_tests.rs"]
+mod tests;

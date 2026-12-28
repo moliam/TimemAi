@@ -166,6 +166,9 @@ scripts/edge_regression.sh
 echo "== release build =="
 cargo build --locked --release --bin timem
 
+echo "== real Host Web team roster acceptance =="
+TIMEM_PROMPTS_E2E=1 TIMEM_STREAM_TEST_BINARY="$ROOT_DIR/target/release/timem" node interfaces/web/tests/browser/team-roster-real-acceptance.mjs zh
+
 echo "== General HTTP attachments: live and revoked across compression =="
 for mode in --http-native --http-xml; do
   for grant in --live --revoke; do

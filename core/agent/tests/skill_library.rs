@@ -1610,6 +1610,25 @@ fn the_aboutme_index_lists_every_on_demand_guide_under_its_skill_row() {
             "{row}"
         );
     }
+    // A team-defined role is a member role too: the member guide's row names
+    // it, so a member whose roster line carries a role the team defines still
+    // matches the member guide, while the admin guide stays the admin's own
+    // (the Host's single admin) and is never claimed for another role.
+    let member_row = skills
+        .lines()
+        .find(|line| line.contains("timem-aboutme/guides/team-member.md"))
+        .unwrap_or_else(|| panic!("team member guide row missing\n{skills}"));
+    assert!(
+        member_row.contains("other than the admin")
+            && member_row.contains("a role the team defines"),
+        "{member_row}"
+    );
+    let admin_row = skills
+        .lines()
+        .find(|line| line.contains("timem-aboutme/guides/team-lead.md"))
+        .unwrap_or_else(|| panic!("team admin guide row missing\n{skills}"));
+    assert!(admin_row.contains("team admin (管理员)"), "{admin_row}");
+    assert!(!admin_row.contains("defines"), "{admin_row}");
     // Only the aboutme skill carries guide rows, and exactly these seven.
     let guide_rows = skills
         .lines()

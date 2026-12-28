@@ -27,8 +27,10 @@ use work_diagrams::WorkDiagrams;
 use crate::semantic_delivery::OrderedEventDelivery;
 use crate::session_groups::{
     load_session_groups, member_name, new_session_group, normalize_session_group_name,
-    normalize_session_group_system_prompt, save_session_groups, SessionGroup, SessionGroupSummary,
-    TeamMember, MAX_SESSION_GROUPS, MAX_TEAM_ACTIVE_MEMBERS, SESSION_GROUP_VERSION,
+    normalize_session_group_system_prompt, save_session_groups, validate_team_custom_role_duty,
+    validate_team_custom_role_name, SessionGroup, SessionGroupSummary, TeamCustomRole, TeamMember,
+    TeamRoleKey, MAX_SESSION_GROUPS, MAX_TEAM_ACTIVE_MEMBERS, MAX_TEAM_CUSTOM_ROLES,
+    MAX_TEAM_CUSTOM_ROLE_DUTIES_TOTAL_BYTES, SESSION_GROUP_VERSION,
 };
 use crate::session_teams::{render_resident_team, TeamRole};
 use crate::web_instance::{WebInstanceInfo, WebInstanceLease, WebInstanceRegistration};
@@ -885,9 +887,11 @@ struct WebSession {
     /// Host: the member's confirmed role and index (`None` while its team
     /// awaits its role mapping, or for an independent Agent), whether it is
     /// archived (history read-only, no input), and why input is blocked.
-    /// Clients render these; they never derive them.
+    /// Clients render these; they never derive them. The value is the role
+    /// key: a built-in role's wire name (`admin`, `aesthetic`, `worker`,
+    /// `quality`) or `custom:<role_id>` for a role the team defines itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    team_role: Option<TeamRole>,
+    team_role: Option<TeamRoleKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     team_index: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2231,6 +2235,13 @@ pub struct SessionGroupCreateMembers {
     pub worker: u32,
     #[serde(default)]
     pub quality: u32,
+    /// Never an addition at creation: a team's own roles get their first
+    /// members through `roles[].count` at creation, and later additions
+    /// through `session_group_member_update.add.custom`. Kept on the wire
+    /// shape only so an explicit `members.custom` is refused
+    /// (`session_group_role_invalid`) instead of being silently dropped.
+    #[serde(default)]
+    pub custom: Option<serde_json::Value>,
 }
 
 /// The product's defaults for a new team's non-admin members.
@@ -2240,6 +2251,7 @@ fn default_session_group_create_members() -> SessionGroupCreateMembers {
         aesthetic: 0,
         worker: 2,
         quality: 1,
+        custom: None,
     }
 }
 
@@ -2251,7 +2263,56 @@ impl SessionGroupCreateMembers {
             .saturating_add(self.quality)
     }
 
-    pub fn get(&self, role: TeamRole) -> u32 {
+    /// Whether an explicit `custom` came with this creation. Absent, null
+    /// and `{}` all mean "none" (a client that serializes every field
+    /// sends `{}`); anything else is refused by team creation.
+    pub fn has_custom(&self) -> bool {
+        self.custom.as_ref().is_some_and(|value| {
+            !value.is_null() && !value.as_object().is_some_and(|map| map.is_empty())
+        })
+    }
+}
+
+/// The `add` half of `session_group_member_update`: how many new Agents of
+/// each role to create. The four built-in counts are the creation shape;
+/// `custom` adds members of the team's own roles, as a map from one of the
+/// team's `roles[].id` to how many — never by the role's displayed name
+/// (that is user text). It is judged whole before anything exists: a
+/// non-object, a non-integer, a negative or an out-of-range count is
+/// `session_group_role_invalid`; a zero count is
+/// `session_group_role_count_invalid`; an id this team does not define is
+/// `session_group_role_unknown`; and the team's member cap is
+/// `session_group_role_limit`. A new member of a team-defined role is an
+/// ordinary member: it gets its role's next index (never a reused one) and
+/// no work guidance (guidance is copied once, at creation, and never
+/// carried by a later addition).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SessionGroupMemberAdd {
+    #[serde(default, rename = "admin")]
+    pub admin: u32,
+    #[serde(default)]
+    pub aesthetic: u32,
+    #[serde(default)]
+    pub worker: u32,
+    #[serde(default)]
+    pub quality: u32,
+    /// Absent, null or `{}`: no member of a team-defined role. Otherwise
+    /// an object of `<role id>: <count>`; the shape is parsed by
+    /// `parse_custom`, which never guesses.
+    #[serde(default)]
+    pub custom: Option<serde_json::Value>,
+}
+
+impl SessionGroupMemberAdd {
+    /// The built-in members requested, all four roles together.
+    pub fn builtin_total(&self) -> u32 {
+        self.admin
+            .saturating_add(self.aesthetic)
+            .saturating_add(self.worker)
+            .saturating_add(self.quality)
+    }
+
+    pub fn builtin(&self, role: TeamRole) -> u32 {
         match role {
             TeamRole::Admin => self.admin,
             TeamRole::Aesthetic => self.aesthetic,
@@ -2259,6 +2320,130 @@ impl SessionGroupCreateMembers {
             TeamRole::Quality => self.quality,
         }
     }
+
+    /// Parses `custom` structurally only: an object mapping a role id to a
+    /// non-negative integer count. Which ids are roles of this team is
+    /// judged by the caller against the manifest. Every entry is checked
+    /// as a number before any count is read, so a malformed map never
+    /// reports a count error; zero is refused once the whole map is
+    /// numeric.
+    pub fn parse_custom(&self) -> Result<BTreeMap<String, u64>, String> {
+        let mut out = BTreeMap::new();
+        let Some(value) = self.custom.as_ref() else {
+            return Ok(out);
+        };
+        if value.is_null() {
+            return Ok(out);
+        }
+        let map = value
+            .as_object()
+            .ok_or_else(|| "session_group_role_invalid".to_string())?;
+        for (id, count) in map {
+            let count = count
+                .as_u64()
+                .ok_or_else(|| "session_group_role_invalid".to_string())?;
+            out.insert(id.clone(), count);
+        }
+        if out.values().any(|count| *count == 0) {
+            return Err("session_group_role_count_invalid".into());
+        }
+        Ok(out)
+    }
+}
+
+/// The built-in counts of a creation shape as an edit's `add`: there is
+/// never a team-defined-role addition behind this conversion.
+impl From<SessionGroupCreateMembers> for SessionGroupMemberAdd {
+    fn from(members: SessionGroupCreateMembers) -> Self {
+        debug_assert!(
+            !members.has_custom(),
+            "a creation shape's custom is refused at creation, never converted into an add"
+        );
+        Self {
+            admin: members.admin,
+            aesthetic: members.aesthetic,
+            worker: members.worker,
+            quality: members.quality,
+            custom: None,
+        }
+    }
+}
+
+/// One role a new team defines itself, as validated before anything exists:
+/// the name the product shows, the one line of duty every member reads, the
+/// optional work guidance copied once into each member's own Agent prompt,
+/// and how many members to create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGroupCustomRoleInput {
+    pub name: String,
+    pub duty: String,
+    pub guidance: String,
+    pub count: u32,
+}
+
+/// The wire shape of one team-defined role: strict, so a typo never
+/// silently drops what the user wrote.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionGroupCustomRoleWire {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    duty: String,
+    #[serde(default)]
+    guidance: String,
+    /// Absent means one. Zero is refused: a role the team defines always
+    /// has at least one member to carry its work guidance.
+    #[serde(default)]
+    count: Option<u32>,
+}
+
+/// Parses and validates the optional `roles` of a team creation before
+/// anything exists: structure (unknown keys refused), the team's role
+/// budget, each name and duty (the same rules the store enforces on what it
+/// reads), the member count per role, and uniqueness of names inside the
+/// team. Absent or `[]` means no team-defined role. A refusal here has
+/// touched no state.
+pub fn parse_session_group_custom_roles(
+    value: Option<serde_json::Value>,
+) -> Result<Vec<SessionGroupCustomRoleInput>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let wire: Vec<SessionGroupCustomRoleWire> =
+        serde_json::from_value(value).map_err(|_| "session_group_role_invalid".to_string())?;
+    if wire.len() > MAX_TEAM_CUSTOM_ROLES {
+        return Err("session_group_role_limit_reached".into());
+    }
+    let mut out: Vec<SessionGroupCustomRoleInput> = Vec::with_capacity(wire.len());
+    let mut names = BTreeSet::new();
+    for entry in wire {
+        let name = entry.name.trim();
+        validate_team_custom_role_name(name)?;
+        if !names.insert(name.to_lowercase()) {
+            return Err("session_group_role_name_duplicate".into());
+        }
+        let duty = entry.duty.trim();
+        validate_team_custom_role_duty(duty)?;
+        let count = entry.count.unwrap_or(1);
+        if count == 0 {
+            return Err("session_group_role_count_invalid".into());
+        }
+        out.push(SessionGroupCustomRoleInput {
+            name: name.to_string(),
+            duty: duty.to_string(),
+            guidance: entry.guidance,
+            count,
+        });
+    }
+    // The duty texts are printed to every member of the team on every
+    // request: the whole team's total stays within its own budget, exactly
+    // as the store validates what it reads back.
+    let duties: usize = out.iter().map(|role| role.duty.len()).sum();
+    if duties > MAX_TEAM_CUSTOM_ROLE_DUTIES_TOTAL_BYTES {
+        return Err("session_group_role_duty_too_long".into());
+    }
+    Ok(out)
 }
 
 /// The prompts a team is created with. Every field is optional; an empty
@@ -2351,29 +2536,9 @@ impl SessionGroupCreatePrompts {
             .into_iter()
             .flat_map(|role| [&mut role.user_system, &mut role.role_system]),
         ) {
-            if text.trim().is_empty() {
-                text.clear();
-                continue;
-            }
-            match agent_core::validate_user_system_prompt(text) {
-                Ok(()) => {}
-                Err("user_system_prompt_too_large") => {
-                    return Err("session_group_create_prompt_too_large".into())
-                }
-                Err(_) => return Err("session_group_create_prompt_content_invalid".into()),
-            }
+            normalize_create_prompt_text(text)?;
         }
-        let total = out.team_system.len()
-            + [
-                &out.roles.admin,
-                &out.roles.aesthetic,
-                &out.roles.worker,
-                &out.roles.quality,
-            ]
-            .into_iter()
-            .map(|role| role.user_system.len() + role.role_system.len())
-            .sum::<usize>();
-        if total > SESSION_GROUP_CREATE_PROMPTS_TOTAL_MAX_BYTES {
+        if out.total_bytes() > SESSION_GROUP_CREATE_PROMPTS_TOTAL_MAX_BYTES {
             return Err("session_group_create_prompt_total_too_large".into());
         }
         for (role, wanted) in [
@@ -2387,6 +2552,61 @@ impl SessionGroupCreatePrompts {
             }
         }
         Ok(out)
+    }
+
+    /// The bytes this object's prompt texts take together.
+    fn total_bytes(&self) -> usize {
+        self.team_system.len()
+            + [
+                &self.roles.admin,
+                &self.roles.aesthetic,
+                &self.roles.worker,
+                &self.roles.quality,
+            ]
+            .into_iter()
+            .map(|role| role.user_system.len() + role.role_system.len())
+            .sum::<usize>()
+    }
+
+    /// Validates everything a creation carries that becomes prompt text: the
+    /// optional prompts object and the optional `guidance` of every
+    /// team-defined role, which is copied once into each member's own Agent
+    /// prompt. One budget covers both (`SESSION_GROUP_CREATE_PROMPTS_TOTAL_MAX_BYTES`),
+    /// counted per input field, not per member it is copied to. A refusal
+    /// here has touched no state.
+    pub fn validate_creation(
+        value: Option<serde_json::Value>,
+        members: &SessionGroupCreateMembers,
+        roles: &mut [SessionGroupCustomRoleInput],
+    ) -> Result<Option<SessionGroupCreatePrompts>, String> {
+        let prompts = match value {
+            Some(value) => Some(Self::parse(value)?.validate(members)?),
+            None => None,
+        };
+        for role in roles.iter_mut() {
+            normalize_create_prompt_text(&mut role.guidance)?;
+        }
+        let total = prompts.as_ref().map(Self::total_bytes).unwrap_or(0)
+            + roles.iter().map(|role| role.guidance.len()).sum::<usize>();
+        if total > SESSION_GROUP_CREATE_PROMPTS_TOTAL_MAX_BYTES {
+            return Err("session_group_create_prompt_total_too_large".into());
+        }
+        Ok(prompts)
+    }
+}
+
+/// Normalizes one prompt text a creation carries: blank-only text is cleared
+/// (nothing is set), anything else is judged by the Agent prompt rules, with
+/// the creation's own stable reasons.
+fn normalize_create_prompt_text(text: &mut String) -> Result<(), String> {
+    if text.trim().is_empty() {
+        text.clear();
+        return Ok(());
+    }
+    match agent_core::validate_user_system_prompt(text) {
+        Ok(()) => Ok(()),
+        Err("user_system_prompt_too_large") => Err("session_group_create_prompt_too_large".into()),
+        Err(_) => Err("session_group_create_prompt_content_invalid".into()),
     }
 }
 
@@ -2456,6 +2676,15 @@ enum ClientCommand {
         /// 质安员). Present but `{}`: exactly one admin, no other member.
         #[serde(default = "default_session_group_create_members")]
         members: SessionGroupCreateMembers,
+        /// Optional roles the team defines itself, in definition order.
+        /// Each (`name`, `duty`, optional `guidance`, optional `count`,
+        /// default one, never zero) creates its own members named
+        /// `<name>-<index>`; its `guidance` is copied once into each of
+        /// their own Agent prompts and never stored in the manifest.
+        /// Absent or `[]`: no team-defined role. Unknown keys, reserved or
+        /// duplicate names and an out-of-budget duty are refused.
+        #[serde(default)]
+        roles: Option<serde_json::Value>,
         /// Optional prompts set once at creation: the team's shared prompt
         /// and, per role, what every member of that role starts with in its
         /// own Agent prompt slot and as its role's additional system prompt.
@@ -2507,8 +2736,9 @@ enum ClientCommand {
     /// independent Agents). The admin can neither be added here nor removed.
     SessionGroupMemberUpdate {
         group_id: String,
+        /// Built-in counts plus `custom`, this team's own roles by id.
         #[serde(default)]
-        add: SessionGroupCreateMembers,
+        add: SessionGroupMemberAdd,
         #[serde(default)]
         remove: Vec<String>,
     },
@@ -5901,12 +6131,20 @@ fn handle_command_with_external_access(
         ClientCommand::SessionGroupCreate {
             name,
             members,
+            roles,
             prompts,
             workspace_dir,
         } => {
             let request_id = command_id.ok_or("session_group_create_request_id_required")?;
-            let event =
-                teams::create_team(state, name, members, prompts, workspace_dir, request_id)?;
+            let event = teams::create_team(
+                state,
+                name,
+                members,
+                roles,
+                prompts,
+                workspace_dir,
+                request_id,
+            )?;
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
@@ -14530,10 +14768,11 @@ pub(crate) struct SessionRosterEntry {
     /// `role-index`, team-unique (for example `Worker-2`).
     pub display_name: String,
     pub mailbox: String,
-    /// The member's confirmed role in its team.
-    pub role: crate::session_teams::TeamRole,
-    /// The member's stable index within its role.
-    pub index: u32,
+    /// The label of the member's role as the product shows it: a built-in
+    /// role's display name or the team-defined role's name. Printed in
+    /// brackets after the member's line, so which role a member holds is
+    /// explicit data in the roster and never guessed from its name.
+    pub role_label: String,
     /// This entry is the Session reading the roster.
     pub is_self: bool,
 }
@@ -14576,15 +14815,35 @@ fn resident_team_for(
     if self_member.archived {
         return Ok(None);
     }
-    let self_role = self_member.role;
+    // Only a built-in role reaches Core: a team-defined role carries no
+    // runtime role prompt and grants nothing (Core's `TeamRole` stays the
+    // four built-in roles).
+    let self_role = self_member
+        .role
+        .as_ref()
+        .and_then(TeamRoleKey::builtin_role);
     let group_name = group.name.clone();
-    let members: Vec<TeamMember> = group.members.clone();
+    let custom_roles: Vec<TeamCustomRole> = group.roles.clone();
+    // Listed in the product's order: the built-in roles in their own order,
+    // then the team-defined ones in definition order, each by index.
+    let mut listed: Vec<(usize, u32, TeamMember, String)> = group
+        .members
+        .iter()
+        .filter(|member| !member.archived)
+        .filter_map(|member| {
+            let key = member.role.as_ref()?;
+            let index = member.index?;
+            let label = group.role_label(key)?.to_string();
+            Some((group.role_rank(key), index, member.clone(), label))
+        })
+        .collect();
+    listed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     drop(mem);
     // Every active member must have a readable address, read exactly once
     // per member: a roster that carries a placeholder would reach the model
     // as if it were real, and a second read could see a different disk.
     let mut mailboxes: BTreeMap<String, String> = BTreeMap::new();
-    for member in members.iter().filter(|member| !member.archived) {
+    for (_, _, member, _) in &listed {
         let Some(mailbox) = read_local_mailbox_name(state, &member.session_id) else {
             let name = state
                 .sessions
@@ -14600,36 +14859,31 @@ fn resident_team_for(
         };
         mailboxes.insert(member.session_id.clone(), mailbox);
     }
-    let mailbox_of = |peer: &str| mailboxes.get(peer).cloned().unwrap_or_default();
-    let mut roster: Vec<SessionRosterEntry> = members
-        .iter()
-        .filter(|member| !member.archived)
-        .filter_map(|member| {
-            let role = member.role?;
-            let index = member.index?;
-            Some(SessionRosterEntry {
-                display_name: member.display_name.clone().unwrap_or_else(|| {
-                    state
-                        .sessions
-                        .lock()
-                        .ok()
-                        .and_then(|sessions| {
-                            sessions
-                                .get(&member.session_id)
-                                .map(|session| session.display_name.clone())
-                        })
-                        .unwrap_or_default()
-                }),
-                mailbox: mailbox_of(&member.session_id),
-                role,
-                index,
-                is_self: member.session_id == session_id,
-            })
+    let roster: Vec<SessionRosterEntry> = listed
+        .into_iter()
+        .map(|(_, _, member, role_label)| SessionRosterEntry {
+            display_name: member.display_name.clone().unwrap_or_else(|| {
+                state
+                    .sessions
+                    .lock()
+                    .ok()
+                    .and_then(|sessions| {
+                        sessions
+                            .get(&member.session_id)
+                            .map(|session| session.display_name.clone())
+                    })
+                    .unwrap_or_default()
+            }),
+            mailbox: mailboxes
+                .get(&member.session_id)
+                .cloned()
+                .unwrap_or_default(),
+            role_label,
+            is_self: member.session_id == session_id,
         })
         .collect();
-    roster.sort_by(|a, b| a.role.cmp(&b.role).then_with(|| a.index.cmp(&b.index)));
     Ok(Some((
-        render_resident_team(&group_name, &roster),
+        render_resident_team(&group_name, &roster, &custom_roles),
         self_role,
     )))
 }
@@ -16457,7 +16711,15 @@ fn role_system_prompt_in_team(
     let Some(member) = group.member(session_id) else {
         return String::new();
     };
-    if member.archived || member.role.is_none() {
+    // Only a built-in role has a runtime role prompt; a member of a role the
+    // team defines itself is an ordinary member and gets nothing here (its
+    // duty travels in the team roster, its guidance in its own Agent prompt).
+    if member.archived
+        || member
+            .role
+            .as_ref()
+            .is_none_or(|role| role.builtin_role().is_none())
+    {
         return String::new();
     }
     text.to_string()
@@ -26804,3 +27066,7 @@ mod team_mail_isolation_tests;
 #[cfg(test)]
 #[path = "../tests/unit/team_migration_tests.rs"]
 mod team_migration_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/team_custom_roles_tests.rs"]
+mod team_custom_roles_tests;

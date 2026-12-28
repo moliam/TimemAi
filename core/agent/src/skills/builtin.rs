@@ -111,7 +111,7 @@ const GUIDE_OCCASIONS: [&str; 7] = [
     "switching the current Agent's endpoint or listing what it can use",
     "connecting Feishu or another external request source",
     "team admin (管理员): splitting and dispatching work, collecting results, final reporting",
-    "team member (审美家, Worker, 质安员): taking an assignment, reporting back to the admin",
+    "team member (any member role other than the admin: 审美家, Worker, 质安员, or a role the team defines): taking an assignment, reporting back to the admin",
     "external reception (Feishu or other external channels): answering on the request's own channel, keeping sources apart",
     "one-off local proxy workflow (example: a local Codex CLI proxy): prepare, configure, start, verify, wrap up — a recipe, never run from the guide",
 ];

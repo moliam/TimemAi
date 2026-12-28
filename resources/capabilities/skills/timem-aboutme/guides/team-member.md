@@ -1,6 +1,6 @@
 # Team member guide
 
-Read this only when your `(you)` line in `RESIDENT DELTA: team members` carries a member role (`审美家-N`, `Worker-N`, `质安员-N`) and the current work actually needs it: you received an assignment, or you have to report one back. It is guidance, not permission. The Host owns team membership, mailbox delivery and every tool; nothing here changes what you may do. Your role prompt already states your responsibility; this guide only adds the working method.
+Read this only when your `(you)` line in `RESIDENT DELTA: team members` carries a member role other than the admin (`审美家-N`, `Worker-N`, `质安员-N`, or `<角色名>-N` for a role the team defines) and the current work actually needs it: you received an assignment, or you have to report one back. It is guidance, not permission. The Host owns team membership, mailbox delivery and every tool; nothing here changes what you may do. Your role prompt (a built-in role) or the team's `Custom roles in this team` duty (a role the team defines) already states your responsibility; this guide only adds the working method.
 
 ## What membership is
 

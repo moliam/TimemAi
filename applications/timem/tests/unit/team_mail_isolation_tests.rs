@@ -66,6 +66,7 @@ fn confirmed_team(state: &AppState, tag: &str) -> (String, String, String) {
         TEAM_TEST_PORT,
         Some(&request_id),
         ClientCommand::SessionGroupCreate {
+            roles: None,
             name: format!("Mail {tag}"),
             members: SessionGroupCreateMembers {
                 worker: 1,
@@ -90,7 +91,7 @@ fn confirmed_team(state: &AppState, tag: &str) -> (String, String, String) {
         group
             .members
             .iter()
-            .find(|member| member.role == Some(TeamRole::Worker))
+            .find(|member| member.role == Some(TeamRole::Worker.into()))
             .expect("the Worker")
             .session_id
             .clone()
@@ -397,7 +398,8 @@ fn add_team_worker(state: &AppState, group_id: &str) -> String {
             add: SessionGroupCreateMembers {
                 worker: 1,
                 ..Default::default()
-            },
+            }
+            .into(),
             remove: Vec::new(),
         },
     )
@@ -414,7 +416,7 @@ fn add_team_worker(state: &AppState, group_id: &str) -> String {
         .unwrap()
         .members
         .iter()
-        .filter(|member| member.role == Some(TeamRole::Worker) && !member.archived)
+        .filter(|member| member.role == Some(TeamRole::Worker.into()) && !member.archived)
         .max_by_key(|member| member.index.unwrap_or(0))
         .unwrap()
         .session_id

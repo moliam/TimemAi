@@ -237,7 +237,7 @@ fn an_empty_legacy_team_is_confirmed_only_by_creating_its_admin() {
     let admin = mapped
         .members
         .iter()
-        .find(|m| m.role == Some(TeamRole::Admin))
+        .find(|m| m.role == Some(TeamRole::Admin.into()))
         .unwrap();
     assert_eq!(admin.display_name, "管理员-1");
     assert_eq!(admin.index, Some(1));
@@ -530,7 +530,7 @@ fn mapping_names_follow_roles_and_ignore_names_outside_the_team() {
     let workers = mapped
         .members
         .iter()
-        .filter(|m| m.role == Some(TeamRole::Worker))
+        .filter(|m| m.role == Some(TeamRole::Worker.into()))
         .map(|m| m.index)
         .collect::<Vec<_>>();
     assert_eq!(workers, [Some(1)]);
@@ -548,6 +548,7 @@ fn confirmed_team(state: &AppState, tag: &str) -> (String, String, String) {
         MIGRATION_TEST_PORT,
         Some(&unique_web_id(&format!("migration_create_{tag}"))),
         ClientCommand::SessionGroupCreate {
+            roles: None,
             name: format!("Other {tag}"),
             members: crate::server::SessionGroupCreateMembers {
                 worker: 1,
@@ -569,7 +570,7 @@ fn confirmed_team(state: &AppState, tag: &str) -> (String, String, String) {
         .unwrap()
         .members
         .iter()
-        .find(|member| member.role == Some(TeamRole::Worker))
+        .find(|member| member.role == Some(TeamRole::Worker.into()))
         .unwrap()
         .session_id
         .clone();
@@ -586,21 +587,21 @@ fn a_newer_record_is_refused_untouched_and_a_malformed_version_is_a_corrupt_stor
     let scratch = scratch_host("future");
     let group_id = "session_group_future".to_string();
     let member = pre_roles_member(&scratch, "Future", &group_id);
-    let record = json!({"id": group_id, "name": "Future", "version": 3, "members": [], "extra_field": {"x": 1}});
+    let record = json!({"id": group_id, "name": "Future", "version": 4, "members": [], "extra_field": {"x": 1}});
     let state = restart_with_records(&scratch, "future", json!([record]));
     assert_eq!(
         confirm(
             &state,
             &group_id,
             vec![(&member, TeamRole::Admin)],
-            3,
+            4,
             false
         )
         .unwrap_err(),
         "session_group_version_unsupported"
     );
     assert_eq!(
-        confirm(&state, &group_id, vec![], 3, true).unwrap_err(),
+        confirm(&state, &group_id, vec![], 4, true).unwrap_err(),
         "session_group_version_unsupported"
     );
     assert_eq!(
@@ -624,7 +625,7 @@ fn a_newer_record_is_refused_untouched_and_a_malformed_version_is_a_corrupt_stor
         "a rename would rewrite the record"
     );
     let raw = manifest_raw(&scratch);
-    assert_eq!(raw[0]["version"], json!(3));
+    assert_eq!(raw[0]["version"], json!(4));
     assert_eq!(raw[0]["extra_field"], json!({"x": 1}), "left untouched");
 
     for bad in [json!(0), json!(-1), json!("2"), json!(1.5), json!(null)] {
@@ -700,7 +701,7 @@ fn an_unconfirmed_member_stays_frozen_across_a_restart_until_the_mapping_is_conf
     for (id, role) in [(&ann, TeamRole::Admin), (&bob, TeamRole::Worker)] {
         let session = row(&first, id);
         assert_eq!(session.input_blocked_reason, None, "{id}: admitted");
-        assert_eq!(session.team_role, Some(role));
+        assert_eq!(session.team_role, Some(role.into()));
         assert_eq!(worker_count(&first, id), 1, "{id}: working now");
         assert!(
             read_local_mailbox_name(&first, id).is_some(),
@@ -1153,7 +1154,8 @@ fn add_worker(state: &AppState, group_id: &str) -> String {
             add: crate::server::SessionGroupCreateMembers {
                 worker: 1,
                 ..Default::default()
-            },
+            }
+            .into(),
             remove: Vec::new(),
         },
     )
@@ -1168,7 +1170,7 @@ fn add_worker(state: &AppState, group_id: &str) -> String {
         .unwrap()
         .members
         .iter()
-        .filter(|member| member.role == Some(TeamRole::Worker) && !member.archived)
+        .filter(|member| member.role == Some(TeamRole::Worker.into()) && !member.archived)
         .max_by_key(|member| member.index.unwrap_or(0))
         .unwrap()
         .session_id
@@ -1316,7 +1318,7 @@ fn latest_worker(state: &AppState, group_id: &str) -> String {
         .unwrap()
         .members
         .iter()
-        .filter(|member| member.role == Some(TeamRole::Worker) && !member.archived)
+        .filter(|member| member.role == Some(TeamRole::Worker.into()) && !member.archived)
         .max_by_key(|member| member.index.unwrap_or(0))
         .unwrap()
         .session_id

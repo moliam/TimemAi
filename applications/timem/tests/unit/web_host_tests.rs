@@ -8280,6 +8280,7 @@ pub(super) fn routing_team_create(
         TEST_PORT,
         Some(&unique_web_id("team_create")),
         ClientCommand::SessionGroupCreate {
+            roles: None,
             name: name.to_string(),
             members,
             prompts: None,
@@ -8806,6 +8807,7 @@ fn session_group_validation_rejects_case_insensitive_duplicate_names() {
             TEST_PORT,
             Some(&unique_web_id("team_create_refusal")),
             ClientCommand::SessionGroupCreate {
+                roles: None,
                 name: "work".to_string(),
                 members: none_members(),
                 prompts: None,
@@ -8821,6 +8823,7 @@ fn session_group_validation_rejects_case_insensitive_duplicate_names() {
             TEST_PORT,
             Some(&unique_web_id("team_create_refusal")),
             ClientCommand::SessionGroupCreate {
+                roles: None,
                 name: "  ".to_string(),
                 members: none_members(),
                 prompts: None,
@@ -8843,24 +8846,24 @@ fn creating_a_team_builds_admin_and_default_members_with_role_names() {
     assert_eq!(summary.version, 2);
     assert!(!summary.migration_required);
     assert_eq!(summary.lead_session_id.as_deref(), Some(admin.as_str()));
-    let names: Vec<(Option<TeamRole>, u32, String)> = summary
+    let names: Vec<(Option<crate::session_groups::TeamRoleKey>, u32, String)> = summary
         .members
         .iter()
-        .map(|m| (m.role, m.index.unwrap_or(0), m.display_name.clone()))
+        .map(|m| (m.role.clone(), m.index.unwrap_or(0), m.display_name.clone()))
         .collect();
     assert_eq!(
         names,
         vec![
-            (Some(TeamRole::Admin), 1, "管理员-1".to_string()),
-            (Some(TeamRole::Worker), 1, "Worker-1".to_string()),
-            (Some(TeamRole::Worker), 2, "Worker-2".to_string()),
-            (Some(TeamRole::Quality), 1, "质安员-1".to_string()),
+            (Some(TeamRole::Admin.into()), 1, "管理员-1".to_string()),
+            (Some(TeamRole::Worker.into()), 1, "Worker-1".to_string()),
+            (Some(TeamRole::Worker.into()), 2, "Worker-2".to_string()),
+            (Some(TeamRole::Quality.into()), 1, "质安员-1".to_string()),
         ]
     );
     let admin_row = session_row(&state, &admin);
     assert_eq!(admin_row.display_name, "管理员-1");
     assert_eq!(admin_row.group_id.as_deref(), Some(group_id.as_str()));
-    assert_eq!(admin_row.team_role, Some(TeamRole::Admin));
+    assert_eq!(admin_row.team_role, Some(TeamRole::Admin.into()));
     assert_eq!(admin_row.team_index, Some(1));
     assert!(!admin_row.archived);
     assert_eq!(admin_row.input_blocked_reason, None);
@@ -8877,7 +8880,10 @@ fn creating_a_team_builds_admin_and_default_members_with_role_names() {
     // The manifest on disk is version 2 with the same members.
     let stored_groups = current_mem_state(&state).unwrap().session_groups.clone();
     assert_eq!(stored_groups[0].version, Some(2));
-    assert_eq!(stored_groups[0].next_index[&TeamRole::Worker], 3);
+    assert_eq!(
+        stored_groups[0].next_index[&crate::session_groups::TeamRoleKey::builtin(TeamRole::Worker)],
+        3
+    );
     // An explicit `{}` creates exactly one admin.
     let (_, only_admin) = routing_team_create(&state, "Solo", none_members());
     let solo = group_summary(
@@ -8903,6 +8909,7 @@ fn creating_a_team_refuses_an_admin_count_and_the_cap() {
             TEST_PORT,
             Some(&unique_web_id("team_create_refusal")),
             ClientCommand::SessionGroupCreate {
+                roles: None,
                 name: "X".to_string(),
                 members: crate::server::SessionGroupCreateMembers {
                     admin: 1,
@@ -8921,6 +8928,7 @@ fn creating_a_team_refuses_an_admin_count_and_the_cap() {
             TEST_PORT,
             Some(&unique_web_id("team_create_refusal")),
             ClientCommand::SessionGroupCreate {
+                roles: None,
                 name: "X".to_string(),
                 members: members_with(24),
                 prompts: None,
@@ -8953,6 +8961,7 @@ fn unsorted_name_is_reserved_for_the_builtin_group() {
                 TEST_PORT,
                 Some(&unique_web_id("team_create_refusal")),
                 ClientCommand::SessionGroupCreate {
+                    roles: None,
                     name: name.to_string(),
                     members: none_members(),
                     prompts: None,
@@ -9123,7 +9132,7 @@ fn empty_session_group_can_be_deleted() {
         Some("archive_worker"),
         ClientCommand::SessionGroupMemberUpdate {
             group_id: group_id.clone(),
-            add: none_members(),
+            add: none_members().into(),
             remove: vec![worker.clone()],
         },
     )
@@ -9214,6 +9223,7 @@ fn create_team_with_prompts_raw(
         TEST_PORT,
         Some(&unique_web_id("team_create_prompts")),
         ClientCommand::SessionGroupCreate {
+            roles: None,
             name: name.to_string(),
             members,
             prompts: Some(prompts),
@@ -9654,7 +9664,7 @@ fn a_role_prompt_reaches_the_worker_only_while_the_member_has_its_role() {
         Some("archive"),
         ClientCommand::SessionGroupMemberUpdate {
             group_id: team.clone(),
-            add: none_members(),
+            add: none_members().into(),
             remove: vec![worker.clone()],
         },
     )
@@ -9824,6 +9834,7 @@ fn create_team_with_dir(
         TEST_PORT,
         Some(&unique_web_id("team_create_dir")),
         ClientCommand::SessionGroupCreate {
+            roles: None,
             name: name.to_string(),
             members,
             prompts: None,
@@ -9925,7 +9936,7 @@ fn a_team_can_be_created_in_a_chosen_directory_and_each_member_keeps_its_own() {
         Some("add-later"),
         ClientCommand::SessionGroupMemberUpdate {
             group_id: team.clone(),
-            add: members_with(1),
+            add: members_with(1).into(),
             remove: vec![],
         },
     )
@@ -9956,6 +9967,7 @@ fn a_team_can_be_created_in_a_chosen_directory_and_each_member_keeps_its_own() {
         TEST_PORT,
         Some(&unique_web_id("team_create_dir")),
         ClientCommand::SessionGroupCreate {
+            roles: None,
             name: "Both".to_string(),
             members: members_with(1),
             prompts: Some(creation_prompts("", &[("worker", "W_OWN", "W_ROLE")])),
@@ -10168,7 +10180,7 @@ fn a_pending_member_is_discarded_by_identity_on_restart() {
         group.members.push(crate::session_groups::TeamMember {
             session_id: listed_id.clone(),
             display_name: Some("审美家-1".to_string()),
-            role: Some(TeamRole::Aesthetic),
+            role: Some(TeamRole::Aesthetic.into()),
             index: Some(1),
             archived: false,
         });
@@ -10282,7 +10294,7 @@ fn a_failed_admin_notice_reports_not_notified_without_undoing_the_edit() {
         Some("edit-1"),
         ClientCommand::SessionGroupMemberUpdate {
             group_id: team.clone(),
-            add: members_with(1),
+            add: members_with(1).into(),
             remove: Vec::new(),
         },
     )
@@ -10642,7 +10654,7 @@ fn a_snapshot_shows_a_team_edit_whole_or_not_at_all() {
         group.members.push(crate::session_groups::TeamMember {
             session_id: new_id.clone(),
             display_name: Some("Worker-7".to_string()),
-            role: Some(TeamRole::Worker),
+            role: Some(TeamRole::Worker.into()),
             index: Some(7),
             archived: false,
         });
@@ -10662,7 +10674,7 @@ fn a_snapshot_shows_a_team_edit_whole_or_not_at_all() {
             .iter()
             .find(|session| session.session_id == new_id)
             .unwrap();
-        assert_eq!(shown.team_role, Some(TeamRole::Worker));
+        assert_eq!(shown.team_role, Some(TeamRole::Worker.into()));
         assert_eq!(shown.team_index, Some(7));
         assert_eq!(
             sessions[&new_id].team_pending.as_deref(),
@@ -10700,7 +10712,7 @@ fn a_snapshot_shows_a_team_edit_whole_or_not_at_all() {
     draft.members.push(crate::session_groups::TeamMember {
         session_id: new_id.clone(),
         display_name: Some("Worker-7".to_string()),
-        role: Some(TeamRole::Worker),
+        role: Some(TeamRole::Worker.into()),
         index: Some(7),
         archived: false,
     });
@@ -31374,7 +31386,7 @@ fn new_member_of(state: &AppState, team: &str) -> crate::session_groups::TeamMem
     summary
         .members
         .iter()
-        .filter(|m| m.role == Some(crate::session_teams::TeamRole::Worker) && !m.archived)
+        .filter(|m| m.role == Some(crate::session_teams::TeamRole::Worker.into()) && !m.archived)
         .max_by_key(|m| m.index.unwrap_or(0))
         .cloned()
         .unwrap_or_else(|| panic!("a Worker in {:?}", summary.members))
@@ -31411,7 +31423,7 @@ fn add_team_worker(state: &AppState, team: &str) -> String {
         Some(&unique_web_id("team_add_worker")),
         ClientCommand::SessionGroupMemberUpdate {
             group_id: team.to_string(),
-            add: members_with(1),
+            add: members_with(1).into(),
             remove: Vec::new(),
         },
     )
