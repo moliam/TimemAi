@@ -277,6 +277,9 @@ export function selfToolPresentation(
   return { kind: "change_cwd", path: input.new_path.trim() };
 }
 
+// `send_team` / `send_multi` are presentation shapes derived from `to`, not
+// tool action names: the tool only accepts `send`, and the UI splits its single
+// ID, array and `all` forms so each keeps its own wording and icon.
 export type MailboxPresentation =
   | { kind: "send"; to: string; msg: string }
   | { kind: "send_team"; msg: string }

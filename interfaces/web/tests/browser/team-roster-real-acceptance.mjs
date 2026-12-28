@@ -549,7 +549,12 @@ async function main() {
     await domClick(`${edit} [data-testid='team-members-next']`);
     await sleep(300);
     const impact = await text(`${edit} [data-testid='team-members-confirm']`);
-    check(impact.includes("Worker-2") && /归档|只读|read.only|archiv/i.test(impact ?? ""), "impact names the member and the consequence", impact);
+    // The confirmation names the action on the member and promises the
+    // consequence (rxtjar wording); the state wording comes only after submit.
+    const expectedImpact = language === "zh"
+      ? ["将 Worker-2 移出团队", "移出团队会停止所选 Agent 的工作。聊天记录会保留，只能查看，不能继续向这些 Agent 发送消息。"]
+      : ["Remove Worker-2 from the team", "Removing the selected Agents from the team stops their work. You can still view their chat history, but you can no longer send them messages."];
+    check(expectedImpact.every((line) => (impact ?? "").includes(line)), "impact names the member being removed and the consequence", { language, impact });
     const resultBefore = client.inbox.length;
     await domClick(`${edit} [data-testid='team-members-submit']`);
     // The Host's typed result for this exact request is the fact; the dialog
@@ -577,6 +582,14 @@ async function main() {
     await sleep(300);
     check((await count(`${arch} [data-session-id='${w2}']`)) === 1, "archived row visible once expanded");
     check((await count(`${arch} [data-session-id='${w2}'] .session-archived-mark`)) === 1 && (await count(`${arch} .session-team-role`)) === 0, "an archived member keeps its archived mark and has no role badge");
+    // After the Host applied the edit the row reads the removed state and
+    // the read-only chat-history consequence in its spoken description.
+    const mark = (await text(`${arch} [data-session-id='${w2}'] .session-archived-mark`)) ?? "";
+    const described = (await attr(`${arch} [data-session-id='${w2}'] button.session`, "aria-description")) ?? "";
+    const stateWording = language === "zh" ? "已移出团队" : "Removed from team";
+    const readOnlyWording = language === "zh" ? "聊天记录只读" : "chat history read-only";
+    check(mark === stateWording, "the removed member's row shows the removed state", { language, mark });
+    check(described.includes(`${stateWording}，${readOnlyWording}`) || described.includes(`${stateWording}, ${readOnlyWording}`), "the removed member's description states the read-only history", { language, described });
     check((await count(`${block} .session-group-tracks > .session-row[data-session-id='${w2}']`)) === 0, "archived not in the active list");
     // Read-only history of the archived member.
     await click(`${arch} [data-session-id='${w2}'] button.session`);

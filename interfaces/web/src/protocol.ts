@@ -604,6 +604,12 @@ export type ChatHistoryRecord =
       created_at_ms: number;
       content: string;
       kind?: WebTurnUserEntry["kind"];
+      /** Present on records the Host wrote for a typed command; evidence of
+       * what was sent, never re-derived by the client. */
+      command_id?: string;
+      /** The structured identity of the mail this record renders, as the Host
+       * stored it at delivery time; absent on records written before it. */
+      mail_card?: MailCard;
     }
   | {
       type: "event";

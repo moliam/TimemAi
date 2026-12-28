@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SessionGroup } from "../src/protocol";
+import { zh } from "../src/i18n/strings.zh";
+import { en } from "../src/i18n/strings.en";
 import { activeMembersOfRole, hasRoleEdits, roleEditProblems, roleEditsForCommand, rowsFromGroup, type RoleEditRow } from "../src/session_team_roles_edit";
 
 const group = (overrides: Partial<SessionGroup> = {}): SessionGroup => ({
@@ -89,5 +91,38 @@ describe("team role editing draft", () => {
     expect(roleEditProblems(rows, group()).overCap).toBe(true);
     rows[0].remove = true;
     expect(roleEditProblems(rows, group()).overCap).toBe(false);
+  });
+});
+
+describe("removed-from-team wording", () => {
+  // The internal `archived` flag, protocol and commands keep their names; only
+  // what a user reads says "removed from team", in both languages.
+  it("names the action, the state and the consequence for the removed members", () => {
+    expect(zh.teamEdit.remove).toBe("移出团队");
+    expect(zh.teamEdit.removeMember).toBe("将 {name} 移出团队");
+    expect(zh.teamEdit.archivedShort).toBe("已移出团队");
+    expect(zh.teamEdit.archivedMark).toBe("已移出团队，聊天记录只读");
+    expect(zh.teamEdit.openArchived).toBe("查看 {name} 的聊天记录");
+    expect(zh.teamEdit.archiveEffect).toContain("停止所选 Agent 的工作");
+    expect(zh.teamEdit.archiveEffect).toContain("不能继续向这些 Agent 发送消息");
+    expect(en.teamEdit.remove).toBe("Remove from team");
+    expect(en.teamEdit.removeMember).toBe("Remove {name} from the team");
+    expect(en.teamEdit.archivedShort).toBe("Removed from team");
+    expect(en.teamEdit.archiveEffect).toContain("stops their work");
+    expect(en.teamEdit.archiveEffect).toContain("no longer send them messages");
+    for (const catalog of [zh.teamEdit, en.teamEdit]) {
+      for (const key of ["remove", "removeMember", "archivedMembers", "archivedMark", "openArchived", "archivedShort", "archiveEffect", "rolesEditHint", "roleInUse"] as const) {
+        expect(catalog[key], key).not.toMatch(/归档|\bArchive\b|\bArchived\b/);
+      }
+    }
+  });
+
+  it("tells the user to remove a role's members from the team before deleting the role", () => {
+    expect(zh.teamEdit.roleInUse).toBe("删除角色前，请先将该角色的成员移出团队。");
+    expect(zh.teamEdit.rolesEditHint).toContain("删除角色前，请先将该角色的成员移出团队。");
+    expect(en.teamEdit.roleInUse).toBe("Before deleting this role, remove its members from the team.");
+    expect(en.teamEdit.rolesEditHint).toContain("Before deleting this role, remove its members from the team.");
+    expect(zh.timer.readOnlyHint).toBe("已移出团队或待确认团队的成员：定时任务只读");
+    expect(en.timer.readOnlyHint).toBe("Timers are read-only for a member removed from the team or a team awaiting confirmation");
   });
 });

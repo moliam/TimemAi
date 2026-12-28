@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { systemEntryKind } from "../src/user_message_history";
+import { zh } from "../src/i18n/strings.zh";
+import { en } from "../src/i18n/strings.en";
 
 const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
 const styles = readFileSync(
@@ -77,5 +79,33 @@ describe("mailbox system notices", () => {
     expect(styles).not.toMatch(
       /\.turn-user-content\.system-only:has\(\.turn-user-entry\.mailbox\) \{/,
     );
+  });
+});
+
+describe("the viewed Agent's own mark on a mail card", () => {
+  // The mark is a plain accessible text placed in the identity before the
+  // name/id, as the visual review settled: no new colour block or icon.
+  it("names the viewed Agent from the Host's mailbox snapshot only", () => {
+    const pane = main.slice(main.indexOf("function SessionTimelinePane("));
+    expect(pane).toMatch(/mailboxSelfName=\{mailboxBySession\[session\.session_id\]\?\.mailbox_name\}/);
+    // The hook sits before any early return so the call order never changes.
+    const message = main.slice(main.indexOf("function MailboxEntryMessage("));
+    const hookAt = message.indexOf("useContext(MailboxSelfNameContext)");
+    expect(hookAt).toBeGreaterThan(-1);
+    expect(hookAt).toBeLessThan(message.indexOf("if (!mail) {"));
+    expect(message).toMatch(/const markSelf = selfName !== undefined && !outgoing && card\?\.direction === "in";/);
+    expect(message).toMatch(/self=\{markSelf && party\.id === selfName\}/);
+    // No derivation from a session id or a display name anywhere in src.
+    expect(main).not.toMatch(/selfName\s*=\s*[^;]*(session_id|display_name)/);
+  });
+
+  it("keeps the mark with the following name or id and leaves the phone id rules alone", () => {
+    expect(styles).toMatch(/\.mail-party-self \{ white-space: nowrap; margin-inline-end: 4px; \}/);
+    expect(styles).toMatch(/\.mail-party-self \+ \.mail-party-name::before, \.mail-party-self \+ \.mail-party-id::before \{ content: "\\2060"; \}/);
+    // Forcing the id visible would undo the phone rule that hides a repeated id.
+    expect(styles).not.toMatch(/\.mail-party-self[^\n]*!important/);
+    expect(styles).not.toMatch(/\.mail-party-self[^{}]*\{[^}]*background/);
+    expect(zh.mailbox.cardSelf).toBe("(我)");
+    expect(en.mailbox.cardSelf).toBe("(me)");
   });
 });

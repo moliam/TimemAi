@@ -2373,6 +2373,11 @@ body {
 .mail-party-separator { margin-inline: 2px 4px; opacity: .6; }
 .mail-party-name { font-weight: 600; }
 /* The id yields to the name and stays inspectable: smaller, lighter, full on hover. */
+/* The viewed Agent's own mark in a recipient row: plain text in the route
+   colour. A zero-width word joiner before the name or id keeps the mark
+   from ending a line alone; the phone id rules above stay in force. */
+.mail-party-self { white-space: nowrap; margin-inline-end: 4px; }
+.mail-party-self + .mail-party-name::before, .mail-party-self + .mail-party-id::before { content: "\2060"; }
 .mail-party-id { font: 10.5px/1.3 var(--insights-mono-font); opacity: .55; margin-inline-start: 4px; }
 .mail-party-id:hover, .mail-party-id:focus-visible { opacity: 1; }
 .mail-party-status { margin-inline-start: 5px; white-space: nowrap; font-size: 11px; border-radius: 4px; padding: 0 5px; background: color-mix(in srgb, currentColor 9%, transparent); }

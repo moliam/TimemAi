@@ -6670,6 +6670,7 @@ function TimemApp() {
           <TimemThread
             activeSession={activeSession}
             sessions={sessions}
+            mailboxBySession={mailboxBySession}
             composerFocusRequest={composerFocusRequest}
             turnJumpRequest={turnJumpRequest}
             turnJumpLocateRevision={turnJumpLocateRevision}
@@ -10874,6 +10875,11 @@ const EMPTY_DOCK_ITEMS: PendingInteractionDockItem[] = [];
 /// Decision topics that keep their own inline placement and never enter the dock.
 const DOCK_EXCLUDED_DECISION_TOPICS: readonly string[] = [SVG_REVIEW];
 const TurnHistoryRequestContext = createContext<(sessionId: string, turnId: string, priority?: boolean) => void>(() => {});
+/** The mailbox name of the Agent whose timeline is being viewed, as the Host
+ * projected it for that Agent (`mailbox_get` / `mailbox_updated`). A mail
+ * card marks the recipient row whose id equals it; absent until the
+ * snapshot arrives and never derived from a session id or a display name. */
+const MailboxSelfNameContext = createContext<string | undefined>(undefined);
 const SessionTimelineActiveContext = createContext(false);
 /// True inside the active session's timeline: its working turn's pending
 /// question cards are rendered by the dock above the composer, so the turn
@@ -11141,6 +11147,9 @@ type SessionTimelinePaneProps = {
   /// The composer dock renders this timeline's working-turn cards while it is
   /// active; the turn frames then skip them.
   dockEnabled: boolean;
+  /// The Host's mailbox name for this pane's own Agent, when its snapshot has
+  /// arrived; a mail card marks the recipient row that is this Agent.
+  mailboxSelfName: string | undefined;
   isCancelling: boolean;
   decisionsByTurn: ReadonlyMap<string, Decision[]>;
   choicesByTurn: ReadonlyMap<string, Choice[]>;
@@ -11170,6 +11179,7 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
   session,
   active,
   dockEnabled,
+  mailboxSelfName,
   isCancelling,
   decisionsByTurn,
   choicesByTurn,
@@ -11234,6 +11244,7 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
       aria-hidden={!active || undefined}
     >
       <SessionTimelineActiveContext.Provider value={active}>
+      <MailboxSelfNameContext.Provider value={mailboxSelfName}>
         {/* The dock carries the active session's working-turn cards; the
             turn frames inside this timeline must not duplicate them. */}
         <PendingCardsDockedContext.Provider value={active && dockEnabled}>
@@ -11273,6 +11284,7 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
           onRequestMessageDelete={onRequestMessageDelete}
         />
       </PendingCardsDockedContext.Provider>
+      </MailboxSelfNameContext.Provider>
       </SessionTimelineActiveContext.Provider>
     </section>
   );
@@ -11399,6 +11411,7 @@ function TimemThread({
   composerFocusRequest,
   activeSession,
   sessions,
+  mailboxBySession,
   turnJumpRequest,
   turnJumpLocateRevision,
   turnJumpLocatedMissing,
@@ -11445,6 +11458,9 @@ function TimemThread({
 }: {
   activeSession: Session | undefined;
   sessions: Session[];
+  /** Mailbox snapshots by session id, as the Host projected them; each
+      timeline pane marks the recipient row that is its own Agent. */
+  mailboxBySession: Readonly<Record<string, MailboxSnapshotInfo | undefined>>;
   composerFocusRequest: number;
   turnJumpRequest: TurnJumpRequest | null;
   turnJumpLocateRevision: number;
@@ -13530,6 +13546,7 @@ function TimemThread({
             session={session}
             active={session.session_id === activeSessionId}
             dockEnabled={session.session_id === activeSessionId}
+            mailboxSelfName={mailboxBySession[session.session_id]?.mailbox_name}
             isCancelling={
               session.session_id === activeSessionId && isCancelling
             }
@@ -23578,11 +23595,14 @@ function RuntimeUnavailableDialog({
   );
 }
 
-function MailPartyRow({ party, status }: { party: MailParty; status?: string }) {
+function MailPartyRow({ party, status, self }: { party: MailParty; status?: string; self?: boolean }) {
   const name = party.name?.trim();
   return (
     <span className="mail-party">
       <span className="mail-party-identity">
+        {/* Only a recipient row that is the viewed Agent itself, matched on
+            the Host's ids; plain text in the identity, before the name. */}
+        {self && <bdi className="mail-party-self">{t("mailbox.cardSelf")}</bdi>}
         {/* The name carries the full id on hover: where a phone hides the
             repeating id, same-name parties stay tellable apart. */}
         {name && name !== party.id && <bdi className="mail-party-name" title={`${name} (${party.id})`}>{name}</bdi>}
@@ -23661,6 +23681,7 @@ function MailRouteField({ labels, parties, sender, arrow }: {
 function MailboxEntryMessage({ entry }: { entry: WebTurnUserEntry }) {
   // Historical turns can stay memoized across a language change.
   useT();
+  const selfName = useContext(MailboxSelfNameContext);
   const outgoing = isOutgoingMailEntry(entry);
   // Phones hide an id that repeats a name; this entry, always visible and
   // focusable there, opens every party list so touch and keyboard users can
@@ -23686,10 +23707,13 @@ function MailboxEntryMessage({ entry }: { entry: WebTurnUserEntry }) {
   // Only Host evidence can identify recipients. Never join historical mail
   // against a mutable roster or interpret mentions as delivery outcomes.
   const sender = card?.sender ?? { id: mail.sender };
+  // The mark is for the viewed Agent's row among the recipients of a mail
+  // it received; an outgoing card (even one copied to self) is not marked.
+  const markSelf = selfName !== undefined && !outgoing && card?.direction === "in";
   const recipients = card?.recipients?.length ? card.recipients.map((party, index) => (
     <Fragment key={`${party.id}:${index}`}>
       {index > 0 && <span className="mail-party-separator">; </span>}
-      <MailPartyRow party={party} status={party.status} />
+      <MailPartyRow party={party} status={party.status} self={markSelf && party.id === selfName} />
     </Fragment>
   )) : t("mailbox.cardUnknown");
   // The card carries its direction: its colors, type and alignment are the

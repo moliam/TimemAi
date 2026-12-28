@@ -1343,6 +1343,14 @@ export function prependHistoryRecords(
   };
 }
 
+/** Every user entry kind the Host's history restore recognises
+ * (`history_user_entry_kind`); any other kind reads as a plain task. */
+const HOST_USER_ENTRY_KINDS: ReadonlySet<string> = new Set([
+  "task", "supplement", "approval", "queued_interrupted", "timer", "mailbox",
+  "mailbox_status", "mailbox_out", "mailbox_out_status", "resource_observation",
+  "choice_timeout", "external_request", "team_notice",
+]);
+
 export function turnsFromHistoryRecords(
   records: ChatHistoryRecord[],
 ): WebTurn[] {
@@ -1361,16 +1369,22 @@ export function turnsFromHistoryRecords(
     turn.created_at_ms = Math.min(turn.created_at_ms, record.created_at_ms);
     if (record.type === "message") {
       if (record.role === "user") {
-        const kind =
-          record.kind &&
-          ["task", "supplement", "approval", "timer"].includes(record.kind)
-            ? record.kind
-            : "task";
+        // The kind is the one the Host wrote for the entry (its own restore
+        // reads the same set); a record from before kinds, or with one the
+        // Host does not know, is a task. Nothing is inferred from the text,
+        // and the mail card is kept as stored: the client never rebuilds it.
+        const kind = record.kind && HOST_USER_ENTRY_KINDS.has(record.kind) ? record.kind : "task";
+        // A stored record carries no position and the client invents none.
+        // Where a rebuilt Turn's mail renders is not decided here: the
+        // placement rule reads the Host's own evidence only (a marker the
+        // Host does not write yet); this function just keeps kind and card.
         turn.user_entries.push({
           kind,
           text: record.content,
           attachments: [],
           created_at_ms: record.created_at_ms,
+          ...(record.mail_card ? { mail_card: record.mail_card } : {}),
+          ...(record.command_id ? { command_id: record.command_id } : {}),
         });
       } else if (record.role === "assistant") {
         turn.final_answer = record.content;

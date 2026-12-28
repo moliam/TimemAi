@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { beforeAll } from "vitest";
 import { setLocale } from "../src/i18n";
@@ -1973,6 +1974,47 @@ describe("web topic view model", () => {
     expect((visible[1].payload.topic as Record<string, unknown>).name).toBe(
       "core.context.compress",
     );
+  });
+
+  it("keeps the Host's evidence on a history page: the written kind and the mail card, never a guess", () => {
+    const card = { version: 1 as const, mail_id: "mail_9", direction: "in" as const, sender: { id: "id_peer" }, recipients: [{ id: "id_me", status: "accepted" as const }] };
+    const [restored] = turnsFromHistoryRecords([
+      { type: "message", role: "user", turn_id: "turn-mail", created_at_ms: 1, kind: "mailbox", command_id: "cmd-1", mail_card: card, content: "id_peer 发来 mail:\nplease review" },
+      { type: "message", role: "user", turn_id: "turn-mail", created_at_ms: 2, kind: "external_request", content: "follow-up" },
+      { type: "message", role: "user", turn_id: "turn-mail", created_at_ms: 3, kind: "something_new", content: "unknown kind" },
+      { type: "message", role: "user", turn_id: "turn-mail", created_at_ms: 4, content: "pre-kinds record" },
+      { type: "message", role: "assistant", turn_id: "turn-mail", created_at_ms: 5, content: "done" },
+    ]);
+    expect(restored.user_entries.map((entry) => entry.kind)).toEqual(["mailbox", "external_request", "task", "task"]);
+    expect(restored.user_entries[0]).toMatchObject({ mail_card: card, command_id: "cmd-1" });
+    // A page carries no position and the client leaves it unset: the live rule
+    // then reads it as a later mail, so it stays in the work stream.
+    expect(restored.user_entries.every((entry) => entry.timeline_seq === undefined)).toBe(true);
+    expect(restored.user_entries.slice(1).every((entry) => entry.mail_card === undefined)).toBe(true);
+  });
+
+  it("a rebuilt Turn invents no position: none is read from the record order or the array", () => {
+    const card = { version: 1 as const, mail_id: "mail_a", direction: "in" as const, sender: { id: "id_peer" }, recipients: [{ id: "id_me", status: "accepted" as const }] };
+    const mail = (turn_id: string, created_at_ms: number, id = "mail_a") => ({ type: "message" as const, role: "user" as const, turn_id, created_at_ms, kind: "mailbox", mail_card: { ...card, mail_id: id }, content: `mail ${id}` });
+    // Complete or trimmed, with or without earlier work: no entry gets a position.
+    for (const records of [
+      [mail("t1", 1), mail("t1", 2, "mail_b")],
+      [{ type: "event", role: "user", turn_id: "t2", created_at_ms: 1, kind: "progress", content: "", source: "core_topic", payload: {} }, mail("t2", 2, "mail_b")],
+      [mail("t3", 1)],
+    ]) {
+      const [rebuilt] = turnsFromHistoryRecords(records);
+      expect(rebuilt.user_entries.every((entry) => entry.timeline_seq === undefined)).toBe(true);
+    }
+  });
+
+  it("a page refresh replaces only the events of a restored Turn: the entries and their mail cards stay", () => {
+    // The hydration commit in main.tsx keeps user_entries (kind and card);
+    // the sequence is cleared on both sides of a page until the placement
+    // rule no longer needs it, so the mixed ordering stays timestamp-based.
+    const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+    const commit = source.slice(source.indexOf("? { ...turn, events: boundedTurnEvents(restored.events)"), source.indexOf("} : turn),", source.indexOf("? { ...turn, events: boundedTurnEvents(restored.events)")));
+    expect(commit).toContain("events_slimmed: false");
+    expect(commit).toMatch(/user_entries: turn\.user_entries\.map\(\(entry\) => \(\{ \.\.\.entry, timeline_seq: undefined \}\)\)/);
   });
 
   it("replaces the ToolGen start row with one terminal failure row", () => {
