@@ -73,6 +73,7 @@ fn confirmed_team(state: &AppState, tag: &str) -> (String, String, String) {
                 ..Default::default()
             },
             prompts: None,
+            workspace_dir: None,
         },
     )
     .unwrap()

@@ -634,6 +634,7 @@ fn create_member_agent(
     role: TeamRole,
     index: u32,
     initial_prompts: SessionInitialPrompts,
+    workspace_dir: Option<String>,
 ) -> Result<TeamMember, String> {
     let name = member_name(role, index);
     {
@@ -643,7 +644,8 @@ fn create_member_agent(
             .map_err(|_| "session_store_poisoned".to_string())?;
         ensure_agent_name_available_in(&sessions, &name, None, Some(group_id))?;
     }
-    let session_id = create_session_for_team_member(state, group_id, &name, initial_prompts)?;
+    let session_id =
+        create_session_for_team_member(state, group_id, &name, initial_prompts, workspace_dir)?;
     Ok(TeamMember {
         session_id,
         display_name: Some(name),
@@ -788,6 +790,7 @@ pub(super) fn create_team(
     name: String,
     members: SessionGroupCreateMembers,
     prompts: Option<serde_json::Value>,
+    workspace_dir: Option<String>,
     request_id: &str,
 ) -> Result<WireEvent, String> {
     if members.admin != 0 {
@@ -798,6 +801,23 @@ pub(super) fn create_team(
     // member. A refusal here has touched no state.
     let prompts = match prompts {
         Some(value) => Some(SessionGroupCreatePrompts::parse(value)?.validate(&members)?),
+        None => None,
+    };
+    // The initial directory is judged by the single Agent's rule (absolute,
+    // existing, a directory; unregistered is fine) before any member is
+    // created, and resolved to its canonical text once. Absent means the
+    // runtime's default; an explicit blank is a relative path and refused
+    // like one, so "cleared" is sent as absent. A canonical path that is
+    // not UTF-8 is refused rather than re-pointed through a lossy string.
+    let workspace_dir = match workspace_dir {
+        Some(path) => Some(
+            state
+                .template
+                .resolve_workspace(Some(&path))?
+                .to_str()
+                .ok_or_else(|| "workspace_not_supported".to_string())?
+                .to_string(),
+        ),
         None => None,
     };
     let _edit = state
@@ -859,7 +879,14 @@ pub(super) fn create_team(
                     role_system: prompts.roles.get(role).role_system.clone(),
                 })
                 .unwrap_or_default();
-            match create_member_agent(state, &draft.id, role, index, initial) {
+            match create_member_agent(
+                state,
+                &draft.id,
+                role,
+                index,
+                initial,
+                workspace_dir.clone(),
+            ) {
                 Ok(member) => created.push(member),
                 Err(error) => {
                     discard_created_members(state, &created);
@@ -1006,6 +1033,7 @@ pub(super) fn confirm_roles(
             TeamRole::Admin,
             index,
             SessionInitialPrompts::default(),
+            None,
         ) {
             Ok(member) => {
                 mapped.members.push(member.clone());
@@ -1200,6 +1228,7 @@ pub(super) fn member_update(
                 role,
                 index,
                 SessionInitialPrompts::default(),
+                None,
             ) {
                 Ok(member) => created.push(member),
                 Err(error) => {

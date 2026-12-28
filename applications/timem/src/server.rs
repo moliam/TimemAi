@@ -2463,6 +2463,15 @@ enum ClientCommand {
         /// a prompt for a role with no member are refused.
         #[serde(default)]
         prompts: Option<serde_json::Value>,
+        /// Optional initial working directory for every member this creation
+        /// makes (the admin included): the same rule as a single Agent's
+        /// `workspace_dir`, judged before anything is created. Absent or
+        /// null: every member starts in the runtime's default directory, as
+        /// before. An explicit blank is a relative path and refused like one
+        /// (`workspace_must_be_absolute`); a client that clears the field
+        /// sends it as absent. The directory is each member's own afterwards.
+        #[serde(default)]
+        workspace_dir: Option<String>,
     },
     SessionGroupUpdate {
         group_id: String,
@@ -5893,9 +5902,11 @@ fn handle_command_with_external_access(
             name,
             members,
             prompts,
+            workspace_dir,
         } => {
             let request_id = command_id.ok_or("session_group_create_request_id_required")?;
-            let event = teams::create_team(state, name, members, prompts, request_id)?;
+            let event =
+                teams::create_team(state, name, members, prompts, workspace_dir, request_id)?;
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
@@ -9368,11 +9379,15 @@ fn create_session_for_team_member(
     group_id: &str,
     name: &str,
     initial_prompts: SessionInitialPrompts,
+    workspace_dir: Option<String>,
 ) -> Result<String, String> {
+    // A directory chosen at creation is already judged and canonical (or the
+    // creation was refused before reaching here); absent means the runtime's
+    // own default, resolved like a single Agent's.
     create_session_in_group(
         state,
         Some(name.to_string()),
-        None,
+        workspace_dir,
         Some(group_id.to_string()),
         None,
         BTreeMap::new(),

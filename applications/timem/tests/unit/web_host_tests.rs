@@ -8283,6 +8283,7 @@ pub(super) fn routing_team_create(
             name: name.to_string(),
             members,
             prompts: None,
+            workspace_dir: None,
         },
     )
     .unwrap()
@@ -8808,6 +8809,7 @@ fn session_group_validation_rejects_case_insensitive_duplicate_names() {
                 name: "work".to_string(),
                 members: none_members(),
                 prompts: None,
+                workspace_dir: None,
             },
         )
         .unwrap_err(),
@@ -8822,6 +8824,7 @@ fn session_group_validation_rejects_case_insensitive_duplicate_names() {
                 name: "  ".to_string(),
                 members: none_members(),
                 prompts: None,
+                workspace_dir: None,
             },
         )
         .unwrap_err(),
@@ -8906,6 +8909,7 @@ fn creating_a_team_refuses_an_admin_count_and_the_cap() {
                     ..Default::default()
                 },
                 prompts: None,
+                workspace_dir: None,
             },
         )
         .unwrap_err(),
@@ -8920,6 +8924,7 @@ fn creating_a_team_refuses_an_admin_count_and_the_cap() {
                 name: "X".to_string(),
                 members: members_with(24),
                 prompts: None,
+                workspace_dir: None,
             },
         )
         .unwrap_err(),
@@ -8951,6 +8956,7 @@ fn unsorted_name_is_reserved_for_the_builtin_group() {
                     name: name.to_string(),
                     members: none_members(),
                     prompts: None,
+                    workspace_dir: None,
                 },
             )
             .unwrap_err(),
@@ -9211,6 +9217,7 @@ fn create_team_with_prompts_raw(
             name: name.to_string(),
             members,
             prompts: Some(prompts),
+            workspace_dir: None,
         },
     )
 }
@@ -9801,6 +9808,295 @@ fn a_team_prompt_that_overflows_the_manifest_rolls_the_creation_back() {
         serde_json::from_slice(&std::fs::read(memory_dir.join("session_groups.json")).unwrap())
             .unwrap();
     assert_eq!(on_disk.as_array().unwrap().len(), 63);
+}
+
+// ---------------------------------------------------------------------------
+// Creation directory
+
+fn create_team_with_dir(
+    state: &AppState,
+    name: &str,
+    members: crate::server::SessionGroupCreateMembers,
+    workspace_dir: Option<&str>,
+) -> Result<Result<(String, String), String>, String> {
+    handle_command_with_id(
+        state,
+        TEST_PORT,
+        Some(&unique_web_id("team_create_dir")),
+        ClientCommand::SessionGroupCreate {
+            name: name.to_string(),
+            members,
+            prompts: None,
+            workspace_dir: workspace_dir.map(str::to_string),
+        },
+    )
+    .map(|event| match event {
+        Some(WireEvent::SessionGroupCreated {
+            group_id,
+            admin_session_id,
+            ..
+        }) => Ok((group_id, admin_session_id)),
+        _ => panic!("session_group_created"),
+    })
+}
+
+fn canonical(path: &std::path::Path) -> String {
+    path.canonicalize().unwrap().to_str().unwrap().to_string()
+}
+
+#[test]
+fn a_team_can_be_created_in_a_chosen_directory_and_each_member_keeps_its_own() {
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_dir"));
+    let chosen = root.join("项目 目录 with spaces");
+    std::fs::create_dir_all(&chosen).unwrap();
+    let mut state = routing_test_state();
+    {
+        let mut template = (*state.template).clone();
+        template.current_dir = root.clone();
+        template.workspace_dirs = vec![root.clone()];
+        state.template = Arc::new(template);
+    }
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let default_dir = canonical(&root);
+    // Chosen: every member of every role, the admin included, starts there.
+    let (team, admin) = create_team_with_dir(
+        &state,
+        "Chosen",
+        crate::server::SessionGroupCreateMembers {
+            worker: 2,
+            quality: 1,
+            ..Default::default()
+        },
+        Some(chosen.to_str().unwrap()),
+    )
+    .unwrap()
+    .unwrap();
+    let summary = group_summary(&state, &team);
+    let members: Vec<String> = std::iter::once(admin.clone())
+        .chain(summary.members.iter().map(|m| m.session_id.clone()))
+        .collect();
+    assert_eq!(members.len(), 5);
+    let store = current_session_store(&state).unwrap();
+    for id in &members {
+        let row = session_row(&state, id);
+        assert_eq!(
+            canonical(std::path::Path::new(&row.current_dir)),
+            canonical(&chosen),
+            "{id}"
+        );
+        assert_eq!(
+            canonical(std::path::Path::new(
+                &store.load_session(id).unwrap().unwrap().current_dir
+            )),
+            canonical(&chosen),
+            "persisted: {id}"
+        );
+        // A worker runs in that directory too.
+        let sessions = state.sessions.lock().unwrap();
+        let worker_dir = sessions[id].contexts[0].current_dir.clone();
+        drop(sessions);
+        assert_eq!(
+            canonical(std::path::Path::new(&worker_dir)),
+            canonical(&chosen),
+            "{id}"
+        );
+    }
+    // Absent: the runtime's default, exactly as before.
+    let (default_team, default_admin) =
+        create_team_with_dir(&state, "Default", none_members(), None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        session_row(&state, &default_admin).current_dir,
+        default_dir,
+        "the admin's row carries the resolved default"
+    );
+    let (null_team, null_admin) = create_team_with_dir(&state, "Null", none_members(), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(session_row(&state, &null_admin).current_dir, default_dir);
+    assert!(default_team != null_team);
+    // The directory is each member's own: a member added later starts in
+    // the default, not in the team's creation directory, and nothing of
+    // the team record carries a directory.
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("add-later"),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: team.clone(),
+            add: members_with(1),
+            remove: vec![],
+        },
+    )
+    .unwrap();
+    let added = group_summary(&state, &team)
+        .members
+        .iter()
+        .find(|m| m.display_name == "Worker-3")
+        .map(|m| m.session_id.clone())
+        .unwrap();
+    assert_eq!(session_row(&state, &added).current_dir, default_dir);
+    let manifest = std::fs::read(
+        current_mem_state(&state)
+            .unwrap()
+            .layout
+            .memory_dir()
+            .join("session_groups.json"),
+    )
+    .unwrap();
+    let manifest = String::from_utf8_lossy(&manifest).to_string();
+    assert!(
+        !manifest.contains("项目 目录") && !manifest.contains("workspace_dir"),
+        "{manifest}"
+    );
+    // Combined with prompts: both land where each belongs.
+    let (both_team, both_admin) = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some(&unique_web_id("team_create_dir")),
+        ClientCommand::SessionGroupCreate {
+            name: "Both".to_string(),
+            members: members_with(1),
+            prompts: Some(creation_prompts("", &[("worker", "W_OWN", "W_ROLE")])),
+            workspace_dir: Some(chosen.to_str().unwrap().to_string()),
+        },
+    )
+    .unwrap()
+    .map(|event| match event {
+        WireEvent::SessionGroupCreated {
+            group_id,
+            admin_session_id,
+            ..
+        } => (group_id, admin_session_id),
+        _ => panic!("session_group_created"),
+    })
+    .unwrap();
+    let both_worker = member_of(&group_summary(&state, &both_team), "Worker-1")
+        .session_id
+        .clone();
+    let row = session_row(&state, &both_worker);
+    assert_eq!(
+        canonical(std::path::Path::new(&row.current_dir)),
+        canonical(&chosen)
+    );
+    assert_eq!(row.role_system_prompt, "W_ROLE");
+    assert_eq!(row.user_system_prompt, "W_OWN");
+    assert_eq!(
+        canonical(std::path::Path::new(
+            &session_row(&state, &both_admin).current_dir
+        )),
+        canonical(&chosen)
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_invalid_team_directory_is_refused_before_anything_is_created() {
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_dir_invalid"));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("not-a-directory.txt");
+    std::fs::write(&file, "x").unwrap();
+    let mut state = routing_test_state();
+    {
+        let mut template = (*state.template).clone();
+        template.current_dir = root.clone();
+        state.template = Arc::new(template);
+    }
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let independent =
+        register_direct_resume_capture_worker(&state, Arc::new(Mutex::new(Vec::new())));
+    let sessions_before = state.sessions.lock().unwrap().len();
+    let groups_before = current_mem_state(&state).unwrap().session_groups.len();
+    let mut events = state.events.subscribe();
+    for (name, path, reason) in [
+        (
+            "Relative",
+            Some("relative/path"),
+            "workspace_must_be_absolute",
+        ),
+        ("Blank", Some("   "), "workspace_must_be_absolute"),
+        (
+            "Missing",
+            Some(root.join("missing").to_str().unwrap()),
+            "workspace_not_found",
+        ),
+        (
+            "File",
+            Some(file.to_str().unwrap()),
+            "workspace_not_directory",
+        ),
+    ] {
+        let error = create_team_with_dir(&state, name, members_with(1), path).unwrap_err();
+        assert_eq!(error, reason, "{name}");
+    }
+    // Nothing was created or persisted, no index was consumed: the next
+    // creation numbers its members from one.
+    assert_eq!(state.sessions.lock().unwrap().len(), sessions_before);
+    assert_eq!(
+        current_mem_state(&state).unwrap().session_groups.len(),
+        groups_before
+    );
+    assert!(state.sessions.lock().unwrap().contains_key(&independent));
+    while let Ok(event) = events.try_recv() {
+        let text = serde_json::to_string(&event).unwrap();
+        assert!(
+            !text.contains("session_group_created") && !text.contains("session_created"),
+            "{text}"
+        );
+    }
+    let (team, admin) = create_team_with_dir(&state, "After", members_with(1), None)
+        .unwrap()
+        .unwrap();
+    let summary = group_summary(&state, &team);
+    assert_eq!(member_of(&summary, "管理员-1").session_id, admin);
+    assert!(summary.members.iter().any(|m| m.display_name == "Worker-1"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_team_directory_survives_a_restart() {
+    let root = std::env::temp_dir().join(unique_web_id("timem_team_dir_restart"));
+    let chosen = root.join("重启 目录");
+    std::fs::create_dir_all(&chosen).unwrap();
+    let mut state = routing_test_state();
+    {
+        let mut template = (*state.template).clone();
+        template.current_dir = root.clone();
+        state.template = Arc::new(template);
+    }
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let (team, admin) = create_team_with_dir(
+        &state,
+        "Restart",
+        members_with(1),
+        Some(chosen.to_str().unwrap()),
+    )
+    .unwrap()
+    .unwrap();
+    let worker = member_of(&group_summary(&state, &team), "Worker-1")
+        .session_id
+        .clone();
+    let groups = current_mem_state(&state).unwrap().session_groups.clone();
+    let mut template = (*state.template).clone();
+    template.data_dir = root.clone();
+    template.initial_space = ".test_mem".to_string();
+    let mut restarted = routing_test_state();
+    restarted.sessions.lock().unwrap().clear();
+    restarted.template = Arc::new(template);
+    set_test_mem(&restarted, root.clone(), ".test_mem");
+    restarted.mem.lock().unwrap().session_groups = groups;
+    assert_eq!(restore_stored_sessions(&restarted).unwrap(), 2);
+    for id in [&admin, &worker] {
+        assert_eq!(
+            canonical(std::path::Path::new(
+                &session_row(&restarted, id).current_dir
+            )),
+            canonical(&chosen),
+            "{id}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Renaming a team keeps its members and re-renders every roster.
