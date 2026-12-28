@@ -930,8 +930,36 @@ pub(super) fn spawn_conversation_rolling_loop(state: AppState) {
     });
 }
 
+/// Runs `task` on the Host's Tokio runtime when the caller is inside one,
+/// and otherwise on a dedicated single-thread runtime of its own. The
+/// startup caller is the restore thread, which is a plain thread outside the
+/// runtime, so it must not depend on `tokio::spawn` finding a reactor.
+pub(super) fn spawn_background_future(
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(task);
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("timem-background-task".to_string())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("[timem_web_warning] background_task_runtime_failed error={error}");
+                    return;
+                }
+            };
+            runtime.block_on(task);
+        });
+}
+
 pub(super) fn spawn_idle_temporary_maintenance_loop(state: AppState) {
-    tokio::spawn(async move {
+    spawn_background_future(async move {
         loop {
             sleep(TEMPORARY_MAINTENANCE_CHECKPOINT_INTERVAL).await;
             let triggered =

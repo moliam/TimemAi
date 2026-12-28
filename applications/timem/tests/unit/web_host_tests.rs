@@ -37826,3 +37826,629 @@ mod agent_name_uniqueness_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+/// A legacy endpoint derived from the Host template's live config, so a
+/// restored legacy Agent (which inherits that config) sees exactly one
+/// complete match, secrets included.
+fn legacy_matching_endpoint(state: &AppState, session_id: &str, id: &str) -> ModelEndpointConfig {
+    let config = state.template.settings.lock().unwrap().config.clone();
+    let _ = session_id;
+    ModelEndpointConfig {
+        catalog_id: config.openai_compatible.catalog_id.clone(),
+        requirements: config.openai_compatible.requirements.clone(),
+        id: id.to_string(),
+        name: id.to_string(),
+        model: config.model.clone(),
+        api_protocol: config.api_protocol.label().to_string(),
+        response_protocol: config.response_protocol.name().to_string(),
+        base_url: config.base_url.clone(),
+        max_llm_input_tokens: config.max_llm_input_tokens,
+        max_llm_output_tokens: config.max_llm_output_tokens,
+        stream: config.openai_compatible.stream,
+        api_key: config.api_key.clone(),
+        http_headers: config.http_headers.clone(),
+        request_fields: config.request_fields.clone(),
+        allow_cross_origin_redirects: config.http_transport.allow_cross_origin_redirects,
+        private_ca_pem: config
+            .http_transport
+            .private_ca_pem
+            .clone()
+            .unwrap_or_default(),
+        reasoning_effort: config.openai_compatible.reasoning_effort.clone(),
+        function_calling: true,
+        capability_probe: None,
+        native_compaction: true,
+        native_compaction_observation: None,
+    }
+}
+
+/// The wire shape of a directory entry, as the upsert command carries it.
+fn endpoint_input_from_config(endpoint: &ModelEndpointConfig) -> ModelEndpointInput {
+    ModelEndpointInput {
+        native_compaction: true,
+        requirements: endpoint.requirements.clone(),
+        catalog_id: endpoint.catalog_id.clone(),
+        id: Some(endpoint.id.clone()),
+        name: endpoint.name.clone(),
+        model: endpoint.model.clone(),
+        api_protocol: endpoint.api_protocol.clone(),
+        response_protocol: endpoint.response_protocol.clone(),
+        base_url: endpoint.base_url.clone(),
+        max_llm_input_tokens: endpoint.max_llm_input_tokens,
+        max_llm_output_tokens: endpoint.max_llm_output_tokens,
+        stream: endpoint.stream,
+        api_key: Some(endpoint.api_key.clone()),
+        http_headers: endpoint.http_headers.clone(),
+        request_fields: endpoint.request_fields.clone(),
+        allow_cross_origin_redirects: endpoint.allow_cross_origin_redirects,
+        private_ca_pem: (!endpoint.private_ca_pem.is_empty())
+            .then(|| endpoint.private_ca_pem.clone()),
+        reasoning_effort: endpoint.reasoning_effort.clone(),
+        function_calling: true,
+    }
+}
+
+/// A real, worker-backed Agent whose legacy endpoint binding is absent.
+fn unbound_agent_for_migration(label: &str) -> (MailboxE2eGuard, AppState, String) {
+    let (guard, mut state) = restore_sandbox(label);
+    let root = std::env::temp_dir().join(unique_web_id(label));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut template = (*state.template).clone();
+    template.current_dir = root.clone();
+    template.workspace_dirs = vec![root.clone()];
+    state.template = Arc::new(template);
+    let session_id = create_session(
+        &state,
+        Some("Legacy".to_string()),
+        Some(root.display().to_string()),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&session_id).unwrap();
+        session.runtime.model_endpoint_id = None;
+        session.runtime.active_model_endpoint_id = None;
+        session.runtime.model_endpoint_ids = Vec::new();
+    }
+    (guard, state, session_id)
+}
+
+/// Turns a live Agent into a stored legacy row and "restarts" the Host: the
+/// row is persisted with no binding at all, the live table is emptied and the
+/// Worker is shut down, exactly as a process restart leaves things. The
+/// caller then sets the endpoint directory and runs the real restore.
+fn store_as_legacy_and_restart(state: &AppState, session_id: &str) {
+    persist_web_session(state, session_id).unwrap();
+    let store = current_session_store(state).unwrap();
+    let mut row = store.load_session(session_id).unwrap().expect("row");
+    row.model_endpoint_id = None;
+    row.model_endpoint_ids = Vec::new();
+    store.upsert_session(&row).unwrap();
+    let worker_ids: Vec<String> = state
+        .sessions
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .map(|session| {
+            session
+                .workers
+                .iter()
+                .map(|worker| worker.worker_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    state.sessions.lock().unwrap().clear();
+    let mut manager = state.manager.lock().unwrap();
+    for worker_id in worker_ids {
+        let _ = manager.shutdown_worker(&worker_id);
+    }
+}
+
+/// The restored Agent's binding as the Host, the Worker and the disk all
+/// see it, read through one helper so the three are always asserted together.
+struct RestoredBinding {
+    id: Option<String>,
+    active: Option<String>,
+    chain: Vec<String>,
+    worker_route_model: String,
+    stored_id: Option<String>,
+    stored_chain: Vec<String>,
+}
+
+fn restored_binding(state: &AppState, session_id: &str) -> RestoredBinding {
+    let (id, active, chain, worker_route_model) = {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[session_id];
+        let route = worker_model_service_route_for_session(state, session).unwrap();
+        (
+            session.runtime.model_endpoint_id.clone(),
+            session.runtime.active_model_endpoint_id.clone(),
+            session.runtime.model_endpoint_ids.clone(),
+            route.config.model,
+        )
+    };
+    let row = current_session_store(state)
+        .unwrap()
+        .load_session(session_id)
+        .unwrap()
+        .expect("row");
+    RestoredBinding {
+        id,
+        active,
+        chain,
+        worker_route_model,
+        stored_id: row.model_endpoint_id,
+        stored_chain: row.model_endpoint_ids,
+    }
+}
+
+/// The startup migration is one step: a stored legacy Agent with exactly one
+/// complete directory match comes back bound, and the binding is the same
+/// in the live row, the Worker the restore spawned and the durable row. The
+/// Worker is never on a stale route and no temporary id is published.
+#[test]
+fn startup_migration_binds_a_unique_match_everywhere_at_once() {
+    let (_guard, state, session_id) = unbound_agent_for_migration("startup_migration_binds_unique");
+    let unique = legacy_matching_endpoint(&state, &session_id, "legacy-unique");
+    store_as_legacy_and_restart(&state, &session_id);
+    state.mem.lock().unwrap().model_endpoints = vec![unique.clone()];
+
+    assert_eq!(restore_stored_sessions(&state).unwrap(), 1);
+    let binding = restored_binding(&state, &session_id);
+    assert_eq!(binding.id.as_deref(), Some("legacy-unique"));
+    assert_eq!(binding.active.as_deref(), Some("legacy-unique"));
+    assert_eq!(binding.chain, vec!["legacy-unique".to_string()]);
+    assert_eq!(
+        binding.worker_route_model, unique.model,
+        "the restored Worker starts on the migrated route"
+    );
+    assert_eq!(binding.stored_id.as_deref(), Some("legacy-unique"));
+    assert_eq!(binding.stored_chain, vec!["legacy-unique".to_string()]);
+    // The projection the client receives agrees with the live row.
+    let profile = state.sessions.lock().unwrap()[&session_id]
+        .runtime_profile
+        .clone();
+    assert_eq!(profile.model_endpoint_id.as_deref(), Some("legacy-unique"));
+}
+
+/// No match, or several: the legacy Agent stays unbound, on the Host, the
+/// Worker and the disk alike, and the restore still succeeds.
+#[test]
+fn startup_migration_leaves_zero_or_several_matches_unbound() {
+    let (_guard, state, session_id) = unbound_agent_for_migration("startup_migration_zero_or_many");
+    let a = legacy_matching_endpoint(&state, &session_id, "legacy-a");
+    let b = legacy_matching_endpoint(&state, &session_id, "legacy-b");
+    store_as_legacy_and_restart(&state, &session_id);
+
+    state.mem.lock().unwrap().model_endpoints = Vec::new();
+    assert_eq!(restore_stored_sessions(&state).unwrap(), 1);
+    let binding = restored_binding(&state, &session_id);
+    assert!(binding.id.is_none() && binding.active.is_none() && binding.chain.is_empty());
+    assert!(binding.stored_id.is_none() && binding.stored_chain.is_empty());
+
+    // Several complete matches are ambiguous: still nothing is guessed.
+    store_as_legacy_and_restart(&state, &session_id);
+    state.mem.lock().unwrap().model_endpoints = vec![a, b];
+    assert_eq!(restore_stored_sessions(&state).unwrap(), 1);
+    let binding = restored_binding(&state, &session_id);
+    assert!(binding.id.is_none() && binding.active.is_none() && binding.chain.is_empty());
+    assert!(binding.stored_id.is_none() && binding.stored_chain.is_empty());
+}
+
+/// A stored binding is never overwritten, whatever the directory holds.
+#[test]
+fn startup_migration_never_overwrites_a_stored_binding() {
+    let (_guard, state, session_id) =
+        unbound_agent_for_migration("startup_migration_keeps_stored_binding");
+    let bound = legacy_matching_endpoint(&state, &session_id, "bound-by-user");
+    let other = legacy_matching_endpoint(&state, &session_id, "legacy-other");
+    store_as_legacy_and_restart(&state, &session_id);
+    {
+        let store = current_session_store(&state).unwrap();
+        let mut row = store.load_session(&session_id).unwrap().unwrap();
+        row.model_endpoint_id = Some("bound-by-user".to_string());
+        row.model_endpoint_ids = vec!["bound-by-user".to_string()];
+        store.upsert_session(&row).unwrap();
+    }
+    state.mem.lock().unwrap().model_endpoints = vec![bound, other];
+
+    assert_eq!(restore_stored_sessions(&state).unwrap(), 1);
+    let binding = restored_binding(&state, &session_id);
+    assert_eq!(binding.id.as_deref(), Some("bound-by-user"));
+    assert_eq!(binding.chain, vec!["bound-by-user".to_string()]);
+    assert_eq!(binding.stored_id.as_deref(), Some("bound-by-user"));
+}
+
+/// Migration is startup-only. At request time an unbound Agent is left
+/// unbound by the binding refresh, even with exactly one complete match in
+/// the directory, and a Turn submitted for it does not bind one either: the
+/// user chooses explicitly.
+#[test]
+fn request_time_unbound_agent_is_not_migrated() {
+    let (_guard, state, session_id) =
+        unbound_agent_for_migration("request_time_unbound_not_migrated");
+    let unique = legacy_matching_endpoint(&state, &session_id, "legacy-unique");
+    state.mem.lock().unwrap().model_endpoints = vec![unique.clone()];
+    assert!(state.sessions.lock().unwrap()[&session_id]
+        .runtime
+        .model_endpoint_id
+        .is_none());
+
+    // The refresh every Turn submission runs first.
+    refresh_bound_model_endpoint(&state, &session_id).unwrap();
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&session_id];
+        assert!(
+            session.runtime.model_endpoint_id.is_none()
+                && session.runtime.active_model_endpoint_id.is_none()
+                && session.runtime.model_endpoint_ids.is_empty(),
+            "an unbound Agent is not migrated at request time"
+        );
+    }
+
+    // The directory-change refresh leaves it unbound too.
+    refresh_sessions_bound_to_endpoints(&state, std::slice::from_ref(&unique.id));
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&session_id];
+        assert!(
+            session.runtime.model_endpoint_id.is_none()
+                && session.runtime.model_endpoint_ids.is_empty()
+        );
+    }
+
+    // Nothing was written to the disk either.
+    let row = current_session_store(&state)
+        .unwrap()
+        .load_session(&session_id)
+        .unwrap()
+        .expect("row");
+    assert!(row.model_endpoint_id.is_none() && row.model_endpoint_ids.is_empty());
+
+    // The pre-submission validation an unbound Agent runs through is the
+    // same refresh: it returns without binding anything, so a Turn never
+    // starts on a guessed endpoint. (Whether an unbound Agent may submit at
+    // all is the template-config question, decided elsewhere.)
+    validate_session_model_service_config(&state, &session_id).unwrap();
+    assert!(state.sessions.lock().unwrap()[&session_id]
+        .runtime
+        .model_endpoint_id
+        .is_none());
+}
+
+/// A deleted endpoint's prune covers a lone migrated binding, so an Agent
+/// migrated at startup is cleaned up like any chain entry when its endpoint
+/// is deleted later.
+#[test]
+fn deletion_prune_covers_a_lone_migrated_binding() {
+    let (_guard, state, session_id) = unbound_agent_for_migration("startup_migration_prune_lone");
+    let unique = legacy_matching_endpoint(&state, &session_id, "legacy-unique");
+    store_as_legacy_and_restart(&state, &session_id);
+    state.mem.lock().unwrap().model_endpoints = vec![unique.clone()];
+    assert_eq!(restore_stored_sessions(&state).unwrap(), 1);
+    assert_eq!(
+        restored_binding(&state, &session_id).id.as_deref(),
+        Some("legacy-unique")
+    );
+
+    state.mem.lock().unwrap().model_endpoints = Vec::new();
+    let deleted = ["legacy-unique".to_string()].into_iter().collect();
+    prune_deleted_model_endpoint_bindings(&state, &deleted).unwrap();
+    let session = &state.sessions.lock().unwrap()[&session_id];
+    assert!(
+        session.runtime.model_endpoint_id.is_none()
+            && session.runtime.active_model_endpoint_id.is_none(),
+        "a lone migrated binding must be pruned like a chain entry"
+    );
+}
+
+/// The startup migration takes MEM alone. While another thread owns the
+/// Session table the migration still completes, which is the property that
+/// makes it unable to form a lock-order cycle with any Sessions -> MEM path.
+/// Deterministic: the table is held for the whole probe by this test.
+#[test]
+fn startup_migration_takes_mem_alone_never_the_session_table() {
+    let (_guard, state, session_id) = unbound_agent_for_migration("startup_migration_mem_only");
+    let unique = legacy_matching_endpoint(&state, &session_id, "legacy-unique");
+    store_as_legacy_and_restart(&state, &session_id);
+    state.mem.lock().unwrap().model_endpoints = vec![unique.clone()];
+    let template = state.template.clone();
+
+    let mut runtime = WebSessionRuntime {
+        model_endpoint_id: None,
+        active_model_endpoint_id: None,
+        model_endpoint_ids: Vec::new(),
+        reasoning_effort_override: None,
+        endpoint_reasoning_efforts: BTreeMap::new(),
+        endpoint_reasoning_auto_adjust: BTreeMap::new(),
+        endpoint_max_input_tokens: BTreeMap::new(),
+        settings: template
+            .restored_session_settings(&BTreeMap::new())
+            .unwrap(),
+        env: BTreeMap::new(),
+        env_overrides: BTreeMap::new(),
+        forward_compatible_cache: BTreeMap::new(),
+    };
+    apply_session_sticky_key(&mut runtime.settings.config, &session_id);
+
+    let table = state.sessions.lock().unwrap();
+    migrate_legacy_endpoint_binding_at_startup(&state, &session_id, &mut runtime).unwrap();
+    drop(table);
+    assert_eq!(runtime.model_endpoint_id.as_deref(), Some("legacy-unique"));
+    assert_eq!(
+        runtime.active_model_endpoint_id.as_deref(),
+        Some("legacy-unique")
+    );
+    assert_eq!(
+        runtime.model_endpoint_ids,
+        vec!["legacy-unique".to_string()]
+    );
+}
+
+/// Until the restore has finished, no command that writes a binding or an
+/// endpoint is admitted, on the Web path or the external API path alike,
+/// while reads and Turn submission stay open. The refusal is the existing
+/// restoring error, so clients already handle it.
+#[test]
+fn restore_period_refuses_binding_and_endpoint_writes_on_every_path() {
+    let (_guard, state, session_id) = unbound_agent_for_migration("restore_gate_writes");
+    state
+        .session_restore_in_progress
+        .store(true, Ordering::SeqCst);
+    let endpoint = legacy_matching_endpoint(&state, &session_id, "legacy-unique");
+
+    let refused = |command: ClientCommand| {
+        let error = handle_command(&state, TEST_PORT, command).unwrap_err();
+        assert_eq!(error, "Agents are still restoring; please retry");
+    };
+    refused(ClientCommand::ModelEndpointUpsert {
+        endpoint: Box::new(endpoint_input_from_config(&endpoint)),
+    });
+    refused(ClientCommand::ModelEndpointDelete {
+        endpoint_id: endpoint.id.clone(),
+    });
+    refused(ClientCommand::ModelEndpointDeleteMany {
+        endpoint_ids: vec![endpoint.id.clone()],
+    });
+    refused(ClientCommand::ModelEndpointApply {
+        session_id: session_id.clone(),
+        endpoint_id: endpoint.id.clone(),
+    });
+    refused(ClientCommand::ModelEndpointChainApply {
+        session_id: session_id.clone(),
+        endpoint_ids: vec![endpoint.id.clone()],
+    });
+    refused(ClientCommand::SessionRuntimeUpdate {
+        session_id: session_id.clone(),
+        key: "model".to_string(),
+        value: "another-model".to_string(),
+    });
+    refused(ClientCommand::SessionEndpointReasoningEffortUpdate {
+        session_id: session_id.clone(),
+        endpoint_id: endpoint.id.clone(),
+        reasoning_effort: "high".to_string(),
+    });
+    refused(ClientCommand::SessionApiKeyUpdate {
+        session_id: session_id.clone(),
+        api_key: "another-secret".to_string(),
+    });
+    refused(ClientCommand::MemSwitch {
+        path: "other".to_string(),
+        stop_running: false,
+    });
+    // Every access path shares this one gate: the WebSocket deliverer and
+    // the external access path both call `handle_command_with_external_access`,
+    // and the external API (`agent_api`) offers no command that writes a
+    // binding or an endpoint at all, so there is nothing to gate there.
+    let external_error = handle_command_with_external_access(
+        &state,
+        TEST_PORT,
+        None,
+        ClientCommand::ModelEndpointApply {
+            session_id: session_id.clone(),
+            endpoint_id: endpoint.id.clone(),
+        },
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(external_error, "Agents are still restoring; please retry");
+
+    // Reads stay open.
+    handle_command(&state, TEST_PORT, ClientCommand::FavoritesList).unwrap();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::SessionTurnsLoad {
+            session_id: session_id.clone(),
+        },
+    )
+    .unwrap();
+
+    state
+        .session_restore_in_progress
+        .store(false, Ordering::SeqCst);
+    // Once the restore is over the same write is admitted again.
+    state.mem.lock().unwrap().model_endpoints = vec![endpoint.clone()];
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::ModelEndpointApply {
+            session_id: session_id.clone(),
+            endpoint_id: endpoint.id.clone(),
+        },
+    )
+    .unwrap();
+}
+
+/// A slow startup probe never delays readiness, and the background threads
+/// do start once the restore is over. The endpoint's probe is parked on a
+/// local listener that accepts and never answers, so the probe is genuinely
+/// slow (it ends at the template's request timeout, 1 s). The restore pass
+/// itself has nothing to wait for and returns at once; the restoring period
+/// ends and the restored Hello is broadcast before the probe has answered.
+/// Releasing the listener lets the probe finish, which proves the probe
+/// thread was started after the restore and ran to completion.
+#[test]
+fn a_slow_startup_probe_does_not_delay_readiness_and_still_runs() {
+    let (_guard, mut state, session_id) = unbound_agent_for_migration("slow_probe_readiness");
+    let mut slow = legacy_matching_endpoint(&state, &session_id, "slow-probe");
+    slow.api_protocol = "openai-responses".to_string();
+    // A listener that accepts and stays silent: the probe waits for its
+    // timeout instead of being refused at once.
+    let stall = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    slow.base_url = format!("http://{}/v1", stall.local_addr().unwrap());
+    slow.api_key = "probe-secret".to_string();
+    assert!(
+        native_compaction_probe_due_at_startup(&slow),
+        "the fixture must be due for a startup probe"
+    );
+    store_as_legacy_and_restart(&state, &session_id);
+    state.mem.lock().unwrap().model_endpoints = vec![slow.clone()];
+    let log_path = std::env::temp_dir().join(unique_web_id("slow_probe_runtime_log"));
+    state.runtime_log = RuntimeLog::with_path_and_limit(log_path.clone(), 64 * 1024);
+    let parked = std::thread::spawn(move || {
+        let (_conn, _) = stall.accept().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+    });
+    let mut receiver = state.events.subscribe();
+
+    let started = Instant::now();
+    finish_session_restore(&state);
+    let restore_took = started.elapsed();
+
+    assert!(
+        restore_took < Duration::from_millis(1000),
+        "readiness waited for the probe: {restore_took:?}"
+    );
+    assert!(
+        !state.session_restore_in_progress.load(Ordering::SeqCst),
+        "the restoring period ended without the probe"
+    );
+    let mut saw_restored_hello = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let event = match receiver.try_recv() {
+            Ok(event) => event,
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(_) => break,
+        };
+        if let WireEvent::Hello { snapshot, .. } = event {
+            if !snapshot.server.restoring {
+                saw_restored_hello = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_restored_hello,
+        "the restored Hello is broadcast without the probe"
+    );
+
+    // Release the probe and let it time out; its failure is recorded, which
+    // is only possible if the probe thread was started after the restore.
+    parked.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let recorded = std::fs::read_to_string(&log_path)
+            .map(|text| text.contains("native_compaction_probe_failed"))
+            .unwrap_or(false);
+        if recorded {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the startup probe did not run after the restore"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A real endpoint edit (the upsert command, display name only) through the
+/// production `publish_endpoint_change` path never binds an unbound Agent,
+/// even though the edited entry is its one complete match. Only Agents that
+/// already carry the binding are refreshed. Reproduces the reviewer's
+/// runtime-edit finding: before the fix, the edit wrote the id and the chain
+/// into the live projection and the durable row.
+#[test]
+fn editing_an_endpoint_does_not_bind_an_unbound_agent() {
+    let (_guard, state, session_id) = unbound_agent_for_migration("endpoint_edit_leaves_unbound");
+    let endpoint = legacy_matching_endpoint(&state, &session_id, "legacy-unique");
+    state.mem.lock().unwrap().model_endpoints = vec![endpoint.clone()];
+    persist_web_session(&state, &session_id).unwrap();
+    assert!(state.sessions.lock().unwrap()[&session_id]
+        .runtime
+        .model_endpoint_id
+        .is_none());
+
+    // The real edit: same id, same request shape, display name only.
+    let mut edited = endpoint.clone();
+    edited.name = "renamed while running".to_string();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::ModelEndpointUpsert {
+            endpoint: Box::new(endpoint_input_from_config(&edited)),
+        },
+    )
+    .unwrap();
+    // The directory itself did change.
+    let directory = state.mem.lock().unwrap().model_endpoints.clone();
+    assert_eq!(directory[0].name, "renamed while running");
+
+    // The unbound Agent is still unbound: live projection, chain, and row.
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&session_id];
+        assert!(
+            session.runtime.model_endpoint_id.is_none()
+                && session.runtime.active_model_endpoint_id.is_none()
+                && session.runtime.model_endpoint_ids.is_empty(),
+            "an endpoint edit must not bind an unbound Agent"
+        );
+    }
+    let row = current_session_store(&state)
+        .unwrap()
+        .load_session(&session_id)
+        .unwrap()
+        .expect("row");
+    assert!(
+        row.model_endpoint_id.is_none() && row.model_endpoint_ids.is_empty(),
+        "nothing was persisted for the unbound Agent"
+    );
+
+    // An Agent that is bound to the edited entry is refreshed as before.
+    let bound_id = "bound-by-user";
+    let bound = legacy_matching_endpoint(&state, &session_id, bound_id);
+    state.mem.lock().unwrap().model_endpoints = vec![endpoint.clone(), bound.clone()];
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::ModelEndpointApply {
+            session_id: session_id.clone(),
+            endpoint_id: bound_id.to_string(),
+        },
+    )
+    .unwrap();
+    let mut renamed = bound.clone();
+    renamed.name = "renamed bound".to_string();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::ModelEndpointUpsert {
+            endpoint: Box::new(endpoint_input_from_config(&renamed)),
+        },
+    )
+    .unwrap();
+    let session = &state.sessions.lock().unwrap()[&session_id];
+    assert_eq!(session.runtime.model_endpoint_id.as_deref(), Some(bound_id));
+    assert_eq!(
+        session.runtime.model_endpoint_ids,
+        vec![bound_id.to_string()],
+        "the bound Agent's chain is refreshed, not rewritten"
+    );
+}

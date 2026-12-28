@@ -169,7 +169,6 @@ const TEMPORARY_MAINTENANCE_BUSY_RETRY_INTERVAL: Duration = Duration::from_secs(
 /// trimmed on this cadence while sessions keep working.
 const CONVERSATION_ROLLING_INTERVAL: Duration = Duration::from_secs(60);
 // Cap on concurrent session-restore worker threads.
-const SESSION_RESTORE_WORKERS: usize = 3;
 
 // Restore only the most recent slice of history for the initial snapshot;
 // earlier turns load lazily via the history_page command while scrolling.
@@ -3188,6 +3187,37 @@ enum FrozenSessionAccess {
 }
 
 impl ClientCommand {
+    /// Whether this command writes the endpoint directory or an Agent's
+    /// endpoint binding. Until the restore (and with it the startup-only
+    /// legacy migration) has finished, such a command is refused on every
+    /// access path, so the migration judges and binds against a directory
+    /// nothing else is editing, and no binding it writes is overwritten by a
+    /// request that raced the startup. Agent creation and renaming are
+    /// refused during restore for their own reason (a partial namespace);
+    /// Turn submission and every read stay open.
+    fn changes_binding_or_endpoint_during_restore(&self) -> bool {
+        matches!(
+            self,
+            Self::SessionCreate { .. }
+                | Self::SessionRename { .. }
+                | Self::SessionRuntimeUpdate { .. }
+                | Self::SessionReasoningEffortUpdate { .. }
+                | Self::SessionEndpointReasoningEffortUpdate { .. }
+                | Self::SessionEndpointReasoningAutoAdjustUpdate { .. }
+                | Self::SessionEndpointMaxInputTokensUpdate { .. }
+                | Self::SessionApiKeyUpdate { .. }
+                | Self::ModelEndpointApply { .. }
+                | Self::ModelEndpointChainApply { .. }
+                | Self::ModelEndpointUpsert { .. }
+                | Self::ModelEndpointDelete { .. }
+                | Self::ModelEndpointDeleteMany { .. }
+                | Self::ModelEndpointImportApply { .. }
+                | Self::ModelEndpointShareImport { .. }
+                | Self::ModelEndpointAvailabilityRefresh
+                | Self::MemSwitch { .. }
+        )
+    }
+
     fn frozen_session_access(&self) -> (FrozenSessionAccess, Option<&str>) {
         fn session(id: &str) -> (FrozenSessionAccess, Option<&str>) {
             (FrozenSessionAccess::Write, Some(id))
@@ -3846,9 +3876,10 @@ pub async fn run(
             &claimed,
         );
     }
-    spawn_idle_temporary_maintenance_loop(state.clone());
-    spawn_model_endpoint_health_scanner(state.clone());
-    spawn_startup_native_compaction_probes(&state);
+    // The startup background threads (idle maintenance, endpoint health
+    // scanner, native-compaction probes) are started by the restore thread
+    // once its join has returned (`finish_session_restore`), so the restore
+    // phase has the Host to itself and a slow probe never delays readiness.
     let shutdown_reason = Arc::new(Mutex::new(None));
     let serve_result = axum::serve(
         listener,
@@ -5926,10 +5957,14 @@ fn handle_command_with_external_access(
 ) -> Result<Option<WireEvent>, String> {
     // A progressive restore exposes only a subset of the MEM namespace.
     // Internal empty-MEM bootstrap still needs to create the first Agent.
-    if matches!(
-        &command,
-        ClientCommand::SessionCreate { .. } | ClientCommand::SessionRename { .. }
-    ) && state.session_restore_in_progress.load(Ordering::SeqCst)
+    // Until the restore (and with it the startup-only legacy endpoint
+    // migration) has finished, no command that would change a binding or an
+    // endpoint is admitted on any access path: a binding written now could
+    // be judged against a directory the migration has not seen, or a
+    // directory edit could land under a migration in flight. Read-only
+    // commands and Turn submission stay open.
+    if state.session_restore_in_progress.load(Ordering::SeqCst)
+        && command.changes_binding_or_endpoint_during_restore()
     {
         return Err("Agents are still restoring; please retry".into());
     }
@@ -9940,6 +9975,9 @@ fn finish_session_restore(state: &AppState) {
                     &state.template.initial_space
                 )
             );
+            // Fail closed: the restoring period stays on. The Host is still
+            // up, so its background maintenance starts here too.
+            spawn_startup_background_threads_after_restore(state.clone());
             return;
         }
     };
@@ -9965,6 +10003,9 @@ fn finish_session_restore(state: &AppState) {
             event_replay_floor: event_cursor,
         });
     let _ = schedule_selected_session_mcp_refreshes(state);
+    // The restore join has returned: the startup phase is over and the
+    // background threads may run.
+    spawn_startup_background_threads_after_restore(state.clone());
 }
 
 fn restore_stored_sessions(state: &AppState) -> Result<usize, String> {
@@ -10311,41 +10352,32 @@ fn restore_stored_sessions_with_runtime_restart_marker(
         }
     }
 
-    // Restore the remaining sessions through a small worker pool (bounded
-    // instead of one thread per session, so huge workspaces do not spawn
-    // unbounded threads). Each session's history is an independent disk read
-    // and shared state is already guarded by mutexes.
-    let worker_count = stored_sessions.len().min(SESSION_RESTORE_WORKERS);
-    let queue = std::sync::Arc::new((
-        std::sync::Mutex::new(stored_sessions),
-        std::sync::Condvar::new(),
-    ));
-    let mut handles = Vec::new();
-    for _ in 0..worker_count {
-        let state = state.clone();
-        let queue = queue.clone();
-        let restored = restored.clone();
-        handles.push(std::thread::spawn(move || loop {
-            let stored = { queue.0.lock().map(|mut q| q.pop()).ok().flatten() };
-            let Some(stored) = stored else { return };
-            let session_id = stored.session_id.clone();
-            match restore_stored_session(&state, stored, record_runtime_restart) {
-                Ok(()) => {
-                    let first = restored.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-                    // Progressive visibility: publish each restored session
-                    // immediately so connected clients see the list fill up
-                    // (newest first) instead of waiting for the whole
-                    // background restore to finish.
-                    publish_restored_session(&state, &session_id, first);
-                }
-                Err(error) => eprintln!(
-                    "[timem_web_session_restore_error] session_id={session_id:?} reason={error}"
-                ),
+    // Restore the remaining sessions serially, newest first. The startup
+    // phase is the one period in which no other Host thread is running yet
+    // (scanners, probes and the HTTP listener all start after this join), so
+    // a single restore thread makes the whole phase's lock behaviour
+    // reasoning-friendly: there is no second restore thread to interleave
+    // with, and no startup-only step has to be written to tolerate one.
+    // Each session's history is an independent disk read either way.
+    let mut remaining = stored_sessions;
+    // The newest session above was the first publication; the rest are
+    // background publications (timeline trimmed as before).
+    let mut first = false;
+    while let Some(stored) = remaining.pop() {
+        let session_id = stored.session_id.clone();
+        match restore_stored_session(state, stored, record_runtime_restart) {
+            Ok(()) => {
+                restored.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Progressive visibility: publish each restored session
+                // immediately so connected clients see the list fill up
+                // (newest first) instead of waiting for the whole restore.
+                publish_restored_session(state, &session_id, first);
+                first = false;
             }
-        }));
-    }
-    for handle in handles {
-        let _ = handle.join();
+            Err(error) => eprintln!(
+                "[timem_web_session_restore_error] session_id={session_id:?} reason={error}"
+            ),
+        }
     }
     Ok(restored.load(std::sync::atomic::Ordering::SeqCst))
 }
@@ -10779,6 +10811,20 @@ fn restore_stored_session(
         env_overrides: stored.env_overrides.clone().unwrap_or_default(),
         forward_compatible_cache,
     };
+    let mut runtime = runtime;
+    // The one legacy migration, before the row exists: a stored Agent with
+    // no binding and exactly one complete directory match is bound here, so
+    // the Worker spawned below starts on the migrated route and the row
+    // that is inserted and persisted already carries id, chain and active.
+    // Startup-only, serial restore, nothing published in between.
+    if let Err(error) =
+        migrate_legacy_endpoint_binding_at_startup(state, &stored.session_id, &mut runtime)
+    {
+        eprintln!(
+            "[timem_web_warning] legacy_endpoint_migration_skipped session_id={:?} reason={error}",
+            stored.session_id
+        );
+    }
     let max_llm_input_tokens = runtime.settings.config.max_llm_input_tokens;
     let runtime_profile = WebSessionRuntimeProfile::from_runtime(&runtime);
     let tool_repo = session_tool_repo(state, &stored.session_id)?;
@@ -10898,6 +10944,21 @@ fn restore_stored_session(
     // Timers are Host authority persisted beside the session; restore them
     // into the projection so the scheduler resumes firing after restart.
     let timers = load_session_timers(state, &stored.session_id);
+    // Built outside the Session table on purpose: `build_work_instruction_view`
+    // reads MEM (`current_session_store` -> `current_mem_state`), and the
+    // Host order is Sessions -> MEM. Computing it before the table is taken
+    // keeps restore from ever holding the table while it waits for MEM.
+    let work_instruction = build_work_instruction_view(
+        state,
+        &stored.session_id,
+        &current_dir,
+        runtime.settings.work_instruction_mode,
+        stored
+            .work_instruction_selected_files
+            .as_ref()
+            .map(|files| files.iter().cloned().collect::<BTreeSet<String>>())
+            .as_ref(),
+    )?;
     {
         let mut sessions = state
             .sessions
@@ -10907,17 +10968,6 @@ fn restore_stored_session(
             session.roles = roles.clone();
         }
         let ordinal = stored.ordinal;
-        let work_instruction = build_work_instruction_view(
-            state,
-            &stored.session_id,
-            &current_dir,
-            runtime.settings.work_instruction_mode,
-            stored
-                .work_instruction_selected_files
-                .as_ref()
-                .map(|files| files.iter().cloned().collect::<BTreeSet<String>>())
-                .as_ref(),
-        )?;
         sessions.insert(
             stored.session_id.clone(),
             WebSession {
@@ -19215,9 +19265,20 @@ fn model_endpoint_config(
 }
 
 fn session_uses_model_endpoint(session: &WebSession, endpoint: &ModelEndpointConfig) -> bool {
-    let config = &session.runtime.settings.config;
+    runtime_uses_model_endpoint(&session.runtime, &session.session_id, endpoint)
+}
+
+/// Whether a runtime's live request shape is exactly `endpoint`, secrets
+/// included. Judged from the runtime alone so a restored Agent can be
+/// matched before its row exists.
+fn runtime_uses_model_endpoint(
+    runtime: &WebSessionRuntime,
+    session_id: &str,
+    endpoint: &ModelEndpointConfig,
+) -> bool {
+    let config = &runtime.settings.config;
     let mut expected_reasoning = endpoint.reasoning_effort.clone();
-    if let Some(reasoning_override) = session.runtime.reasoning_effort_override.as_deref() {
+    if let Some(reasoning_override) = runtime.reasoning_effort_override.as_deref() {
         let mut expected = config.clone();
         if project_endpoint_onto_config(&mut expected, endpoint).is_ok()
             && supported_reasoning_levels(&expected)
@@ -19241,7 +19302,7 @@ fn session_uses_model_endpoint(session: &WebSession, endpoint: &ModelEndpointCon
         && config.api_key == endpoint.api_key
         && {
             let mut expected_headers = endpoint.http_headers.clone();
-            apply_session_sticky_key_to_headers(&mut expected_headers, &session.session_id);
+            apply_session_sticky_key_to_headers(&mut expected_headers, session_id);
             config.http_headers == expected_headers
         }
         && config.request_fields == endpoint.request_fields
@@ -19251,22 +19312,16 @@ fn session_uses_model_endpoint(session: &WebSession, endpoint: &ModelEndpointCon
             == (!endpoint.private_ca_pem.is_empty()).then_some(endpoint.private_ca_pem.as_str())
 }
 
+/// Refreshes every Agent that is bound to the edited endpoint, so its
+/// primary route or chain re-projects the entry as it is now. Only Agents
+/// that already carry the binding are touched: an unbound Agent that merely
+/// happens to match the edited entry is left unbound, because at request
+/// time a binding is made only explicitly (legacy migration is startup-only).
 fn sync_endpoint_runtime_fields(
     state: &AppState,
     previous: &ModelEndpointConfig,
     updated: &ModelEndpointConfig,
 ) -> Result<Vec<(String, WebSessionRuntimeProfile)>, String> {
-    let other_endpoints = {
-        let mem = state
-            .mem
-            .lock()
-            .map_err(|_| "mem_state_poisoned".to_string())?;
-        mem.model_endpoints
-            .iter()
-            .filter(|endpoint| endpoint.id != previous.id)
-            .cloned()
-            .collect::<Vec<_>>()
-    };
     let session_bindings = {
         let sessions = state
             .sessions
@@ -19277,11 +19332,6 @@ fn sync_endpoint_runtime_fields(
             .filter(|(_, session)| {
                 session.runtime.model_endpoint_id.as_deref() == Some(previous.id.as_str())
                     || session.runtime.model_endpoint_ids.contains(&previous.id)
-                    || (session.runtime.model_endpoint_id.is_none()
-                        && session_uses_model_endpoint(session, previous)
-                        && !other_endpoints
-                            .iter()
-                            .any(|endpoint| session_uses_model_endpoint(session, endpoint)))
             })
             .map(|(id, session)| (id.clone(), session.runtime.model_endpoint_ids.clone()))
             .collect::<Vec<_>>()
@@ -19303,45 +19353,52 @@ fn sync_endpoint_runtime_fields(
 
 // Resolve and publish the latest binding snapshot. A running worker applies
 // it best-effort immediately before its next model API request.
-fn refresh_bound_model_endpoint(state: &AppState, session_id: &str) -> Result<(), String> {
-    let unbound = {
-        let sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned".to_string())?;
-        sessions
-            .get(session_id)
-            .ok_or("session_not_found")?
-            .runtime
-            .model_endpoint_id
-            .is_none()
-            && sessions
-                .get(session_id)
-                .is_some_and(|session| session.runtime.active_model_endpoint_id.is_none())
-    };
-    let mut migrated = false;
-    if unbound {
-        // Legacy migration requires a unique complete match, including secrets.
-        let mem = state
-            .mem
-            .lock()
-            .map_err(|_| "mem_state_poisoned".to_string())?;
-        let mut sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned".to_string())?;
-        let session = sessions.get_mut(session_id).ok_or("session_not_found")?;
-        let mut matches = mem
-            .model_endpoints
-            .iter()
-            .filter(|endpoint| session_uses_model_endpoint(session, endpoint));
-        let first = matches.next().map(|endpoint| endpoint.id.clone());
-        if first.is_some() && matches.next().is_none() {
-            session.runtime.model_endpoint_id = first;
-            session.runtime_profile = WebSessionRuntimeProfile::from_runtime(&session.runtime);
-            migrated = true;
-        }
+/// Startup-only legacy endpoint migration, done once and in one piece.
+///
+/// A stored Agent that predates endpoint binding carries no id. When exactly
+/// one directory entry matches its live request shape completely (secrets
+/// included) it is bound to that entry; no match or several matches leave it
+/// unbound for the user to choose. The match is judged and the binding is
+/// written on the runtime before the restored row is inserted, so the Worker
+/// this restore spawns starts on the migrated route and the persisted row
+/// carries it: there is no "bound in memory, not yet active" state and no
+/// temporary id is ever published. It runs only on the serial restore path,
+/// where the row does not exist yet and nothing else can write it, and takes
+/// MEM alone (never MEM -> Sessions). It never runs at request time: an
+/// Agent that becomes unbound later stays unbound until the user binds it.
+fn migrate_legacy_endpoint_binding_at_startup(
+    state: &AppState,
+    session_id: &str,
+    runtime: &mut WebSessionRuntime,
+) -> Result<(), String> {
+    if runtime.model_endpoint_id.is_some() || runtime.active_model_endpoint_id.is_some() {
+        return Ok(());
     }
+    let mem = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned".to_string())?;
+    let mut matches = mem
+        .model_endpoints
+        .iter()
+        .filter(|endpoint| runtime_uses_model_endpoint(runtime, session_id, endpoint));
+    let unique = matches.next().cloned();
+    let ambiguous = matches.next().is_some();
+    drop(mem);
+    if ambiguous {
+        return Ok(());
+    }
+    let Some(endpoint) = unique else {
+        return Ok(());
+    };
+    runtime.model_endpoint_ids = vec![endpoint.id.clone()];
+    bind_endpoint_to_runtime(runtime, session_id, &endpoint)
+}
+
+fn refresh_bound_model_endpoint(state: &AppState, session_id: &str) -> Result<(), String> {
+    // Legacy migration is startup-only (`migrate_legacy_endpoint_binding_at_startup`).
+    // At request time an unbound Agent stays unbound until the user binds it;
+    // an existing binding is never overwritten.
     let id = {
         let sessions = state
             .sessions
@@ -19398,9 +19455,6 @@ fn refresh_bound_model_endpoint(state: &AppState, session_id: &str) -> Result<()
         }
     }
     if let Some(id) = id {
-        if migrated {
-            persist_web_session(state, session_id)?;
-        }
         let endpoint = model_endpoint_config(state, &id)?;
         let matches = {
             let sessions = state
@@ -19414,7 +19468,7 @@ fn refresh_bound_model_endpoint(state: &AppState, session_id: &str) -> Result<()
                     &endpoint,
                 )
         };
-        if !matches || migrated {
+        if !matches {
             let runtime_profile = apply_model_endpoint(state, session_id, &id)?;
             publish_semantic(
                 state,
@@ -20817,6 +20871,19 @@ fn spawn_native_compaction_probe(state: &AppState, endpoint_id: &str) {
         .spawn(move || run_native_compaction_probe(&state, &endpoint_id));
 }
 
+/// Starts the Host's startup background threads: the idle maintenance
+/// loop, the endpoint health scanner and the startup native-compaction
+/// probes. Called by the restore thread once its join has returned (and on
+/// the fail-closed path), so none of them runs while restore still owns the
+/// startup phase. Each runs on its own thread
+/// and never blocks readiness; the probes in particular are sequential
+/// network round trips that must not hold up `serve`.
+fn spawn_startup_background_threads_after_restore(state: AppState) {
+    spawn_idle_temporary_maintenance_loop(state.clone());
+    spawn_model_endpoint_health_scanner(state.clone());
+    spawn_startup_native_compaction_probes(&state);
+}
+
 /// Probes Responses endpoints whose capability is still unknown, sequentially
 /// so a restart never bursts every gateway at once.
 fn spawn_startup_native_compaction_probes(state: &AppState) {
@@ -21063,11 +21130,19 @@ fn prune_deleted_model_endpoint_bindings(
         sessions
             .iter()
             .filter(|(_, session)| {
+                // The legacy migration writes a single binding
+                // (`model_endpoint_id`) without a chain, so a deletion must
+                // look at both: a chain entry and a lone binding alike.
                 session
                     .runtime
                     .model_endpoint_ids
                     .iter()
                     .any(|id| deleted.contains(id))
+                    || session
+                        .runtime
+                        .model_endpoint_id
+                        .as_deref()
+                        .is_some_and(|id| deleted.contains(id))
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>()
