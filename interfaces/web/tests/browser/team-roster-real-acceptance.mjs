@@ -27,7 +27,7 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
-const chromeCandidates = [process.env.CHROME_BIN, "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"].filter(Boolean);
+const chromeCandidates = [process.env.CHROME_BIN, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"].filter(Boolean);
 const chrome = chromeCandidates.find((candidate) => existsSync(candidate));
 if (!chrome) throw new Error("Chrome/Chromium not found");
 const binary = process.env.TIMEM_STREAM_TEST_BINARY || resolve(root, "../../target/debug/timem");
@@ -58,7 +58,7 @@ const promptsE2E = process.env.TIMEM_PROMPTS_E2E === "1";
 const model = createServer(async (req, res) => {
   let body = ""; for await (const chunk of req) body += chunk;
   // The capability probe is not a model turn: only turns are recorded.
-  if (promptsE2E && !body.includes("timem_capability_probe")) {
+  if (!body.includes("timem_capability_probe")) {
     try {
       const parsedBody = JSON.parse(body);
       const parts = [];
@@ -377,6 +377,7 @@ async function main() {
     await waitFor(() => exists(".split-button-menu"), "split menu");
     await click(".split-button-menu [role='menuitem']:last-child");
     await waitFor(() => exists(create), "create dialog");
+    await domClick(`${create} [data-testid="team-customize"]`);
     await setValue(`${create} .team-create-name input`, name);
     if (label === "first" && promptsE2E) {
       // Prompt markers (ASCII, distinct per field): the wire shape and every
@@ -655,6 +656,7 @@ async function main() {
         check(n.nameInDialog, `${tag}: the name input stays inside the dialog with the note above it`, n);
       }
       await viewport(1440, 1000); await sleep(100);
+      await domClick(`${create} [data-testid="team-customize"]`);
       // Real layout at 1440 and at 320 (both languages): the name input and
       // its toggle never overlap; in every role row the stepper and its toggle
       // share one line, the toggle never alone at the left edge.
@@ -764,9 +766,9 @@ async function main() {
       const groupsN = () => snapshot(client)?.session_groups?.length ?? 0;
       await open();
       check((await count(`${create} [data-testid='team-create-workspace']`)) === 1 && (await evaluate(`document.querySelector(${JSON.stringify(dirInput)}).value`)) === "" && !(await exists(clearBtn)), "the directory field is empty by default with no clear button", await evaluate(`document.querySelector(${JSON.stringify(dirInput)}).value`));
-      // The field sits under the name row and above the admin row, in the body's flow.
-      const order = await evaluate(`(() => { const q = (sel) => document.querySelector(${JSON.stringify(create)}).querySelector(sel).getBoundingClientRect(); return { workspaceBelowName: q("[data-testid='team-create-workspace']").top >= q(".team-create-name-row").bottom - 1, adminBelowWorkspace: q("[data-testid='team-create-admin-fixed']").top >= q("[data-testid='team-create-workspace']").bottom - 1 }; })()`);
-      check(order.workspaceBelowName && order.adminBelowWorkspace, "the directory sits under the team name and above the roles", order);
+      // The field sits under the name row and above the role summary, in the body's flow.
+      const order = await evaluate(`(() => { const q = (sel) => document.querySelector(${JSON.stringify(create)}).querySelector(sel).getBoundingClientRect(); return { workspaceBelowName: q("[data-testid='team-create-workspace']").top >= q(".team-create-name-row").bottom - 1, rolesBelowWorkspace: q("[data-testid='team-role-summary']").top >= q("[data-testid='team-create-workspace']").bottom - 1 }; })()`);
+      check(order.workspaceBelowName && order.rolesBelowWorkspace, "the directory sits under the team name and above the roles", order);
       // The suggestions list names the synthetic directory; picking it fills the field and shows the clear button.
       const items = await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${create} .team-create-workspace-list .session-workspace-item`)})].map((b) => b.title)`);
       check(items.includes(dirPath), "the suggestions include the directory in use by an Agent", items);
@@ -812,6 +814,130 @@ async function main() {
       await viewport(1440, 1000); await sleep(100);
       await key("Escape"); await sleep(200);
       check(!(await exists(create)), "cancel after choosing a directory creates nothing");
+    }
+    // Custom roles go through the same modal and real Host as presets.
+    {
+      await click(".session-create-actions .split-button-arrow");
+      await waitFor(() => exists(".split-button-menu"), "split menu");
+      await click(".split-button-menu [role='menuitem']:last-child");
+      await waitFor(() => exists(create), "custom role dialog");
+      const customize = `${create} [data-testid="team-customize"]`;
+      const role = `${create} .team-custom-role`;
+      const field = (f) => `${role} [id$="-${f}"]`;
+      const teamName = `${create} .team-create-name input`;
+      const submit = `${create} [data-testid="team-create-submit"]`;
+      check((await attr(customize, "aria-expanded")) === "false", "role configuration starts collapsed");
+      await setValue(teamName, "WebUI"); // duplicate; must round-trip through Host
+      await viewport(320, 690); await sleep(300);
+      await click(customize);
+      await click(`${create} .team-role-add`);
+      check(await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(field("name"))})`), "new role focuses name");
+      check((await attr(submit, "disabled")) !== null, "missing required role values block create");
+      await setValue(field("name"), "ResearchCoordinatorLong");
+      await setValue(field("duty"), "SHARED-DUTY-TEXT");
+      await setValue(field("guidance"), "PRIVATE-GUIDANCE-TEXT");
+      for (const theme of ["light", "dark"]) {
+        check(await evaluate(`(() => { document.documentElement.dataset.theme = ${JSON.stringify(theme)}; const body = document.querySelector(${JSON.stringify(create + " .team-create-body")}); return body.scrollWidth <= body.clientWidth + 1; })()`), `320px ${theme}: no horizontal overflow`);
+      }
+      await domClick(`${role} .team-role-remove`);
+      check(!(await exists(role)), "remove only changes the draft");
+      await domClick(`${create} .team-role-list [role="status"] button`);
+      check(await evaluate(`document.querySelector(${JSON.stringify(field("guidance"))}).value === "PRIVATE-GUIDANCE-TEXT"`), "undo restores guidance");
+      await setValue(field("duty"), "");
+      await domClick(`${role} .team-role-edit`);
+      await domClick(customize);
+      await click(`${create} .team-locate`);
+      check(await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(field("duty"))})`), "error location opens both disclosures and focuses duty");
+      await setValue(field("duty"), "SHARED-DUTY-TEXT");
+      await setValue(field("guidance"), "界".repeat(2731));
+      check((await attr(field("guidance"), "aria-invalid")) === "true" && (await attr(submit, "disabled")) !== null, "UTF-8 personal guidance is bounded");
+      await setValue(field("guidance"), "PRIVATE-GUIDANCE-TEXT");
+      await viewport(1440, 1000); await sleep(200);
+      await domClick(submit);
+      await waitFor(async () => (await attr(teamName, "aria-invalid")) === "true", "real Host duplicate refusal");
+      check(await evaluate(`document.querySelector(${JSON.stringify(field("guidance"))}).value === "PRIVATE-GUIDANCE-TEXT"`), "Host refusal preserves custom drafts");
+      await setValue(teamName, "WebCustomRoles");
+      await domClick(submit);
+      await waitFor(async () => !(await exists(create)), "custom team created");
+      // The group and its member Sessions are separate Host projections.
+      const customRoster = await waitFor(() => {
+        const view = snapshot(client);
+        const team = group(view, "WebCustomRoles");
+        if (!team || !live(team).every((m) => session(view, m.session_id))) return false;
+        return { view, team };
+      }, "Host projected custom team and every active member Session", 10000);
+      const { view: customView, team } = customRoster;
+      check(team.version === 3 && team.roles?.[0]?.name === "ResearchCoordinatorLong" && team.roles?.[0]?.duty === "SHARED-DUTY-TEXT", "custom role definition round-trips", { version: team.version, roles: team.roles });
+      check(!JSON.stringify(team).includes("PRIVATE-GUIDANCE-TEXT"), "guidance is absent from team projection");
+      rosterCheck(customView, team, ["管理员-1", "Worker-1", "Worker-2", "质安员-1", "ResearchCoordinatorLong-1"]);
+      const custom = who(team, `custom:${team.roles?.[0]?.id}`);
+      check(!!custom, "member is linked by stable Host role ID");
+      for (const [id, hasGuidance] of [[custom, true], [who(team, "admin"), false]]) {
+        const marker = `verify custom role ${hasGuidance ? "member" : "admin"}`;
+        await command(client, "turn_submit", { session_id: id, text: marker });
+        const entry = await waitFor(() => modelSystems.find((item) => item.user.includes(marker)), "model receives first turn");
+        check(entry.system.includes("SHARED-DUTY-TEXT") && entry.system.includes('ResearchCoordinatorLong-1') && entry.system.includes('["ResearchCoordinatorLong"]'), "team prompt links the named member to the shared duty");
+        check(entry.system.includes("PRIVATE-GUIDANCE-TEXT") === hasGuidance, "only the matching member receives personal guidance");
+      }
+      const block = `.session-team-block[data-team-id="${team.id}"]`;
+      await browser.hover(`${block} .session-group-heading`);
+      await click(`${block} .session-group-members`);
+      const edit = "dialog[data-testid='team-members-dialog'][open]";
+      await waitFor(() => exists(edit), "custom team roster opens");
+      const customSection = `${edit} .team-members-custom`;
+      const customCount = `${customSection} .team-create-stepper input`;
+      const customKey = `custom:${team.roles[0].id}`;
+      check((await attr(customSection, "open")) === null, "custom additions start folded");
+      await domClick(`${customSection} > summary`);
+      await domClick(`${customSection} .team-members-duty > summary`);
+      check((await text(`${customSection} .team-members-duty p`)).includes("SHARED-DUTY-TEXT"), "role duty opens beside the count");
+      await viewport(320, 690); await sleep(300);
+      check(await evaluate(`(() => { const b = document.querySelector(${JSON.stringify(edit + " .team-create-body")}); return b.scrollWidth <= b.clientWidth + 1; })()`), "custom additions fit at 320px");
+      await setValue(customCount, "20");
+      const next = `${edit} [data-testid="team-members-next"]`;
+      check((await attr(next, "disabled")) !== null, "custom addition alone would exceed 24");
+      await domClick(`${edit} [data-session-id="${custom}"] input[type=checkbox]`);
+      check((await attr(next, "disabled")) === null, "archive and addition use the final active count");
+      await setValue(customCount, "1");
+      await domClick(next);
+      const impact = `${edit} [data-testid="team-members-confirm"]`;
+      check((await text(impact)).includes("ResearchCoordinatorLong-1") && (await count(`${impact} li`)) === 2, "review lists one addition and one archive separately");
+      const beforeMixed = wire.length;
+      await domClick(`${edit} [data-testid="team-members-submit"]`);
+      await waitFor(async () => !(await exists(edit)), "mixed edit confirmed");
+      const mixed = await waitFor(() => { const g = group(snapshot(client), team.id); return who(g, customKey, 2) && g; }, "new custom member receives next index");
+      check(mixed.members.some((m) => m.session_id === custom && m.archived && m.role === customKey) && mixed.roles[0].duty === "SHARED-DUTY-TEXT", "mixed edit preserves the archived member and duty");
+      check(wire.slice(beforeMixed).filter((f) => f.dir === "out" && f.type === "session_group_member_update").length === 1, "mixed changes send one command");
+      await viewport(1440, 1000); await sleep(300);
+      const openRoster = async () => {
+        await browser.hover(`${block} .session-group-heading`);
+        await click(`${block} .session-group-members`);
+        await waitFor(() => exists(edit), "custom team roster reopens");
+      };
+      const second = who(mixed, customKey, 2);
+      await click(`${block} .session-row[data-session-id="${second}"] button.session`);
+      await waitFor(async () => (await attr(`${block} .session-row[data-session-id="${second}"] button.session`, "aria-current")) === "page", "new member reachable from sidebar");
+      const marker = "verify later addition guidance isolation";
+      await command(client, "turn_submit", { session_id: second, text: marker });
+      const entry = await waitFor(() => modelSystems.find((item) => item.user.includes(marker)), "later member model request");
+      check(entry.system.includes("SHARED-DUTY-TEXT") && !entry.system.includes("PRIVATE-GUIDANCE-TEXT"), "later member gets duty but never inherits guidance");
+      await openRoster();
+      await domClick(`${edit} [data-session-id="${second}"] input[type=checkbox]`);
+      await domClick(next);
+      await domClick(`${edit} [data-testid="team-members-submit"]`);
+      await waitFor(async () => !(await exists(edit)), "archive-only edit confirmed");
+      check(!live(group(snapshot(client), team.id)).some((m) => m.role === customKey), "custom role now has zero active members");
+      await openRoster();
+      await domClick(`${customSection} > summary`);
+      await setValue(customCount, "1");
+      await domClick(next);
+      await domClick(`${edit} [data-testid="team-members-submit"]`);
+      await waitFor(async () => !(await exists(edit)), "zero-active role addition confirmed");
+      check(!!who(group(snapshot(client), team.id), customKey, 3), "zero-active role remains addable and does not reuse indices");
+      await openRoster();
+      await domClick(`${edit} .team-members-archived > summary`);
+      await domClick(`${edit} [data-session-id="${custom}"] .team-members-open`);
+      await waitFor(async () => (await count("textarea:enabled")) === 0, "archived custom history is read-only");
     }
     console.log(`checks failed ${issues.length} ${JSON.stringify(issues)}`);
     if (issues.length) process.exitCode = 1;

@@ -35,6 +35,11 @@ export type RolesReply =
 
 export const TEAM_ROLES: readonly TeamRole[] = ["admin", "aesthetic", "worker", "quality"];
 
+export function projectedRoleLabel(group: SessionGroup, role: import("./protocol").ProjectedRole, t: (key: StringKey) => string): string | undefined {
+  const builtin = TEAM_ROLES.find((key) => key === role);
+  return builtin ? t(roleLabel(builtin)) : group.roles?.find(({ id }) => `custom:${id}` === role)?.name;
+}
+
 export function roleLabel(role: TeamRole): StringKey {
   switch (role) {
     case "admin": return "teamRoles.roleAdmin";

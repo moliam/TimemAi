@@ -181,6 +181,20 @@ It may contain:
   impact confirmation; additions bounded by the roster as it will be after the
   submission, active ≤ 24 as the Host projects it). The Host names every member;
   the client never assembles a roster or predicts an index.
+  The default creation view summarizes the fixed administrator and preset counts.
+  The role disclosure keeps count and prompt drafts and allows up to eight
+  custom role definitions, each with a name, a one-line shared description,
+  a positive count, and optional personal guidance. Undo restores only a
+  removed draft. The descriptions preview is local and never shows guidance,
+  member identities, or predicted indices. Guidance is a single submitted text
+  per role for the shared prompt budget; it is not a role system prompt.
+  Custom role definitions are read-only after creation. The roster and sidebar
+  resolve the Host's `custom:<id>` against its definitions, not the display name.
+  Management lists all existing definitions in Host order, including roles with
+  zero active members. It submits custom counts by stable role ID alongside
+  built-in counts and individual archives in one reviewed command. Custom role
+  duties are shown on demand beside their counts; guidance is not projected or
+  inherited when adding members.
   Creation-dialog rules: the name field is focused on open (not the close
   button); the name's Enter submits only outside an IME composition
   (`nativeEvent.isComposing` / keyCode 229; no timing heuristic), so a Chinese

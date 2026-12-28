@@ -1,3 +1,5 @@
+import { roleProblems, rolesForCommand } from "../src/session_custom_roles";
+import { projectedRoleLabel } from "../src/session_team_roles_confirm";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { zh } from "../src/i18n/strings.zh";
@@ -188,5 +190,29 @@ describe("team dialogs share one request hook; the Host's typed result is the on
     expect(main).toMatch(/!teamMember &&\s*renamingSessionId !==/);
     expect(main).not.toMatch(/groupId=\{newSessionTarget\.groupId\}/);
     expect(protocol).toContain("notified?: false");
+  });
+});
+
+describe("custom team role drafts", () => {
+  const row = { id: "draft-1", open: true, name: " Writer ", count: "2", duty: " Write ", guidance: " only me " };
+  it("checks required values, builtin aliases, duplicates, character and UTF-8 budgets", () => {
+    for (const name of [...Object.values(HOST_ROLE_NAME), "aEsThEtIc", "WORKER", "ADMIN", " quality "]) {
+      expect(roleProblems([{ ...row, name }])[0].name).toBe("teamEdit.roleReserved");
+    }
+    expect(roleProblems([row, { ...row, name: "writer" }])[1].name).toBe("teamEdit.roleDuplicate");
+    expect(roleProblems([{ ...row, name: " ", duty: "", count: "0" }])[0]).toMatchObject({ name: "teamEdit.roleNameRequired", duty: "teamEdit.dutyRequired", count: "teamEdit.roleCountInvalid" });
+    expect(roleProblems([{ ...row, name: "📝".repeat(24), duty: "字".repeat(66) + "ab" }])[0]).toEqual({});
+    expect(roleProblems([{ ...row, name: "📝".repeat(25), duty: "字".repeat(67) }])[0]).toMatchObject({ name: "teamEdit.roleNameInvalid", duty: "teamEdit.dutyInvalid" });
+    expect(roleProblems(Array.from({ length: 6 }, (_, n) => ({ ...row, name: `Role ${n}`, duty: "x".repeat(200) })))[5].duty).toBe("teamEdit.dutiesTotal");
+  });
+  it("sends one guidance per role without UI state; resolves active and archived members by Host ID only", () => {
+    expect(rolesForCommand([row, { ...row, name: "Editor", guidance: "" }])).toEqual([
+      { name: "Writer", count: 2, duty: "Write", guidance: " only me " }, { name: "Editor", count: 2, duty: "Write" },
+    ]);
+    const group: SessionGroup = { id: "g", name: "Team", version: 3, roles: [{ id: "r", name: "Writer", duty: "Write" }],
+      members: [false, true].map((archived) => ({ ...member(String(archived), undefined, archived), role: "custom:r" })) };
+    const roster = splitRoster(group);
+    for (const rows of [roster.active, roster.archived]) expect(projectedRoleLabel(group, rows[0].role!, String)).toBe("Writer");
+    expect(projectedRoleLabel(group, "custom:unknown", String)).toBeUndefined();
   });
 });

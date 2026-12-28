@@ -8576,7 +8576,19 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .team-members-list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
 .team-members-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: center; gap: 8px; min-height: 30px; padding: 2px 8px; border-radius: 7px; font-size: 13px; }
 .team-members-row:hover { background: var(--management-accent-surface); }
-.team-members-role { color: var(--management-muted); font-size: 11px; }
+.team-role-list:not([hidden]), .team-role-summary { display: grid; gap: 12px; min-width: 0; color: var(--management-text); font-size: 13px; overflow-wrap: anywhere; }
+.team-role-summary { grid-template-columns: 1fr auto; align-items: center; gap: 6px; }
+.team-role-summary > span { grid-column: 1 / -1; color: var(--management-muted); line-height: 1.6; }
+.team-role-summary button, .team-role-list > button, .team-role-list [role="status"] button, .team-role-edit, .team-role-remove, .team-locate { display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 4px 8px; border-radius: 6px; background: transparent; color: var(--management-accent); border: 1px solid var(--management-border); font: inherit; font-size: 12px; min-height: 28px; }
+.team-role-list > button, .team-role-summary button:hover, .team-role-edit[aria-expanded="true"] { background: var(--management-accent-surface); }
+.team-role-remove { color: var(--management-muted); margin-top: 6px; border: 0; }
+.team-locate { border: 0; text-decoration: underline; padding: 0; }
+.team-custom-role { min-width: 0; border-top: 1px solid var(--management-border); padding-top: 10px; }
+.team-custom-role .team-create-prompt input { width: 100%; min-width: 0; box-sizing: border-box; padding: 7px 9px; border-radius: 7px; border: 1px solid var(--management-border); background: var(--management-card); color: inherit; font-size: 13px; }
+.team-role-list details { font-size: 12px; line-height: 1.5; }
+.team-role-list summary { cursor: pointer; color: var(--management-accent); }
+.team-role-list details p { margin: 6px 0; overflow-wrap: anywhere; }
+.team-members-role { overflow-wrap: anywhere; color: var(--management-muted); font-size: 11px; }
 .team-members-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .team-members-admin { color: var(--management-muted); font-size: 11px; }
 .team-members-remove { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--management-muted); cursor: pointer; }
@@ -8587,8 +8599,15 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .team-members-archived { border-top: 1px solid var(--management-border); padding-top: 8px; }
 .team-members-archived summary { font-size: 12px; color: var(--management-muted); cursor: pointer; }
 .team-members-archived[open] summary { margin-bottom: 6px; }
-.team-members-confirm { flex-wrap: wrap; }
-.team-members-impact { flex: 1 1 100%; margin: 0 0 4px; font-size: 12px; line-height: 1.5; color: var(--management-muted); }
+.team-members-fields:not([hidden]) { display: grid; gap: 12px; min-width: 0; }
+.team-members-custom, .team-members-duty { min-width: 0; overflow-wrap: anywhere; }
+.team-members-custom > summary, .team-members-duty > summary { cursor: pointer; padding-block: 4px; color: var(--management-accent); font-size: 12px; }
+.team-members-custom-role { border-top: 1px solid var(--management-border); padding-block: 6px; }
+.team-members-custom-role .team-create-stepper-control { grid-column: 2; }
+.team-members-duty p { margin: 4px 0; color: var(--management-muted); font-size: 12px; }
+.team-members-impact { min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; color: var(--management-text); }
+.team-members-impact ul { padding-inline-start: 20px; }
+.team-members-impact li + li { margin-top: 4px; }
 .team-roles-confirm { width: min(560px, calc(100vw - 32px)); }
 .team-roles-confirm-body { display: grid; gap: 8px; padding: 14px 20px 4px; max-height: calc(100vh - 220px); overflow: auto; }
 .team-roles-confirm-columns, .team-roles-confirm-row { display: grid; grid-template-columns: minmax(0, 1.1fr) 120px minmax(0, 1fr); gap: 10px; align-items: center; }
@@ -8609,6 +8628,8 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 @media (max-width: 520px) {
   .team-create-heading, .team-roles-confirm-heading, .team-create-body, .team-roles-confirm-body { padding-inline: 14px; }
   .team-roles-confirm-columns, .team-roles-confirm-row { grid-template-columns: minmax(0, 1fr) 104px minmax(0, 1fr); gap: 6px; }
-  .team-members-row { grid-template-columns: 52px minmax(0, 1fr) auto; }
+  .team-members-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .team-members-row > .team-members-role { grid-column: 1 / -1; }
+  .team-members-name { white-space: normal; overflow-wrap: anywhere; }
 }
 :root[data-theme="light"] .team-create-stepper-control input, :root[data-theme="light"] .team-roles-confirm-select select { background: #fff; color: #24302c; }

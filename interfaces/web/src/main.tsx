@@ -1,5 +1,5 @@
 import { SessionSystemPromptButton, type PromptReply } from "./session_system_prompt";
-import { TeamRolesConfirmDialog, roleLabel as teamRoleLabel } from "./session_team_roles_confirm";
+import { TeamRolesConfirmDialog, projectedRoleLabel } from "./session_team_roles_confirm";
 import { TeamCreateDialog, TeamMembersDialog } from "./session_team_create";
 import { ArtifactScope, PublishedArtifact } from "./published_artifact";
 import { confirmedDrawings, ConfirmedDiagrams, probeDiagram, renderProbe, SVG_REVIEW, SVG_RESULT, type DiagramReply } from "./svg_diagram";
@@ -5003,8 +5003,9 @@ function TimemApp() {
                                       // spoken and shown in the row's tooltip only: every member row
                                       // carries the same name line, with no role badge under it (the
                                       // Host already names the member by role).
-                                      const teamMember = session.group_id != null && sessionGroups.some((group) => group.id === session.group_id);
-                                      const roleHint = teamMember && session.team_role ? t(teamRoleLabel(session.team_role)) : undefined;
+                                      const team = sessionGroups.find((group) => group.id === session.group_id);
+                                      const teamMember = team !== undefined;
+                                      const roleHint = teamMember && session.team_role ? projectedRoleLabel(team, session.team_role, t) : undefined;
                                       const archived = session.archived === true;
                                       const groupHint = groupName === undefined ? t("sessions.unsorted")
                                         : t("sessions.timelineGroup", { name: groupName });

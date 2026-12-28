@@ -109,6 +109,9 @@ export type WorkerRoleLibrary = {
 /** The Host's team roles. The display name is the Host's (`<role>-<index>`
  * in the product's wording); the client renders it and never offers to
  * change it, the role or the team. */
+export type ProjectedRole = TeamRole | `custom:${string}`;
+export type CustomRole = { id: string; name: string; duty: string };
+export type CreateRole = Omit<CustomRole, "id"> & { count: number; guidance?: string };
 export type TeamRole = "admin" | "aesthetic" | "worker" | "quality";
 
 /** A team's member as the Host projects it. `role` and `index` are absent
@@ -117,7 +120,7 @@ export type TeamRole = "admin" | "aesthetic" | "worker" | "quality";
 export type SessionGroupMember = {
   session_id: string;
   display_name: string;
-  role?: TeamRole;
+  role?: ProjectedRole;
   index?: number;
   archived: boolean;
 };
@@ -143,7 +146,8 @@ export type SessionGroup = {
   id: string;
   name: string;
   has_system_prompt?: boolean;
-  version?: 1 | 2;
+  version?: 1 | 2 | 3;
+  roles?: CustomRole[];
   migration_required?: boolean;
   members?: SessionGroupMember[];
   legacy?: boolean;
@@ -260,7 +264,7 @@ export type Session = {
   group_id?: string | null;
   /** The Host's team facts for a member (older Hosts omit them). Archived
    * members keep their history read-only and take no input. */
-  team_role?: TeamRole;
+  team_role?: ProjectedRole;
   team_index?: number;
   archived?: boolean;
   /** Why the Host admits no input for this Session (older Hosts omit it);
@@ -1308,7 +1312,7 @@ export type ClientCommand =
   | {
       type: "session_group_member_update";
       group_id: string;
-      add?: Partial<Record<TeamRole, number>>;
+      add?: Partial<Record<TeamRole, number>> & { custom?: Record<string, number> };
       remove?: string[];
     }
   | { type: "default_skills"; action: DefaultSkillAction }
@@ -1328,7 +1332,7 @@ export type ClientCommand =
    * only; never applied to later additions). Empty strings are omitted, a role
    * whose count is 0 is omitted, and an all-empty `prompts` is omitted; the
    * Host validates every field and refuses the whole creation otherwise. */
-  | { type: "session_group_create"; name: string; members?: Partial<Record<Exclude<TeamRole, "admin">, number>>; prompts?: TeamCreatePrompts;
+  | { type: "session_group_create"; roles?: CreateRole[]; name: string; members?: Partial<Record<Exclude<TeamRole, "admin">, number>>; prompts?: TeamCreatePrompts;
     /** The initial working directory of every member created now (the admin
      * too), each persisted on its own Session and changed later per Agent.
      * Omitted = the Host's default directory, as before (the client omits
