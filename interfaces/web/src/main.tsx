@@ -286,7 +286,7 @@ import {
   requestDecision,
   reserveSessionDraftSubmission,
   resolveActiveSessionId,
-  runtimeConnectionLabel,
+  runtimeConnectionLabelKey,
   sessionCancellationApplies,
   shouldRenderTurnWorkFrame,
   pendingInteractionDockItems,
@@ -4728,12 +4728,12 @@ function TimemApp() {
       : inputBlockedReason === "team_migration_required"
         ? t("teamRoles.frozenHint")
         : sessionInteractionLockReason;
-  const connectionLabel = runtimeConnectionLabel(
+  const connectionLabel = t(runtimeConnectionLabelKey(
     connected,
     snapshotReady,
     runtimeEverConnected,
     reconnectAttempt,
-  );
+  ));
   const upgrade = useUpgradeStatus(runtimeReady, showAppearance && settingsSection === "about", queryToken());
   const showUpdate = !pendingMemSwitch && hasConfirmedUpdate(upgrade.status);
   const settingsTitle = !runtimeReady

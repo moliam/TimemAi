@@ -2261,37 +2261,35 @@ body {
 .mailbox-entry-head > span { margin: 0; }
 /* A mail card owns its direction. Received mail keeps the blue of the user
    side it answers on; mail the Agent sent is the Agent's own act, so it takes
-   the agent text face and a cream fill, and is aligned to the agent text area
+   the agent text face and the neutral card surface, and is aligned to the agent text area
    inside the work stream. Both look the same wherever the Host places them. */
 .mail-card { min-width: 0; max-width: 100%; padding: 9px 14px 10px; overflow-wrap: anywhere; white-space: normal; }
 .mail-card.in { background: #263746; color: #e7f1f8; }
 .mail-card.in .mail-route-label { color: #8fc3e8; }
 .mail-card.out {
   border-radius: 16px 16px 4px 16px;
-  background: #efe4cc;
-  color: #2f2718;
+  background: var(--management-card);
+  color: var(--management-text);
   font-family: var(--agent-other-font), var(--agent-chinese-font), sans-serif;
   font-weight: var(--agent-font-weight);
   font-size: var(--content-size);
   line-height: 1.58;
 }
-.mail-card.out .mail-route-label { color: #6f5a2e; }
+.mail-card.out .mail-route-label { color: var(--management-muted); }
 /* A receipt or status line has no parties to list: it is a one-line notice
    carrying the same direction colours as the card it belongs to. */
 .mail-notice { display: block; padding: 5px 10px; border-radius: 12px 12px 4px 12px; }
 .mail-notice .mailbox-entry-glyph { width: 1.2em; height: 1.2em; opacity: 1; vertical-align: -.22em; margin-inline-end: 6px; }
 .mail-notice > span { margin: 0; }
 .mail-notice.in { background: #263746; color: #e7f1f8; font-size: 12px; line-height: 1.5; }
-.mail-notice.out { background: #efe4cc; color: #2f2718; font-family: var(--agent-other-font), var(--agent-chinese-font), sans-serif; font-weight: var(--agent-font-weight); font-size: var(--content-size); line-height: 1.58; }
+.mail-notice.out { background: var(--management-card); color: var(--management-text); font-family: var(--agent-other-font), var(--agent-chinese-font), sans-serif; font-weight: var(--agent-font-weight); font-size: var(--content-size); line-height: 1.58; }
 :root[data-theme="light"] .mail-notice.in { background: #d9edff; color: #17324d; }
-:root[data-theme="light"] .mail-notice.out { background: #fbf3e0; color: #3d3120; }
-:root[data-theme="light"] .mail-card.out { background: #fbf3e0; color: #3d3120; }
 :root[data-theme="light"] .mail-card.out .mail-route-label { color: #7a5c1c; }
 :root[data-theme="light"] .mail-card.in { background: #d9edff; color: #17324d; }
 :root[data-theme="light"] .mail-card.in .mail-route-label { color: #286792; }
 /* In the work stream the Agent's own mail sits at the agent text area: the
    supplement row loses its user-bubble fill, the icon column collapses and the
-   cream card is aligned to the right edge of that area. */
+   mail card is aligned to the right edge of that area. */
 .turn-stream-tools .turn-work-item.user-supplement.mail-out {
   grid-template-columns: minmax(0, 1fr);
   padding: 0;

@@ -61,8 +61,9 @@ It may contain:
   elsewhere and is not changed by this retention.
   Display the original body as text, stripping only the incoming envelope;
   `mailbox_out` must contain only Host-authorized visible text. `mailbox_out_status` renders metadata only. Receipts stay notices.
-  No colour is added for the card: everything derives from the direction
-  colours, `currentColor` and opacity.
+  Outgoing cards and notices reuse the neutral management card surface and
+  text tokens. Incoming cards retain their blue; direction does not rely on
+  colour alone. No new colour value is added.
 
 - The settings gear and About share one Host upgrade status reader. Read on
   connection and foreground, follow active work and refresh while About is
@@ -328,6 +329,8 @@ It may contain:
   socket effect: it cancels the pending backoff, closes a half-open socket and connects at once;
   an older socket's late close schedules nothing (`socket.current !== null` guard). The banner
   disappears on the next hello. No `window.close`, no `about:blank`, no `role="timer"`.
+  The settings header, including About, renders connection status from shared
+  locale keys for connecting, reconnecting, unavailable, syncing and connected.
 - A right-side Worker Role library shared across Sessions in the active memory
   space. The browser may select Roles per outgoing Session message, create and
   rename groups, and use dnd-kit for keyboard/pointer-accessible ordering and

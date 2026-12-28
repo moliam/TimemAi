@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { beforeAll } from "vitest";
-import { setLocale } from "../src/i18n";
+import { setLocale, t } from "../src/i18n";
 import { zh } from "../src/i18n/strings.zh";
 import {
   ChatHistoryRecord,
@@ -77,7 +77,7 @@ import {
   reserveDraftSubmission,
   reserveSessionDraftSubmission,
   resolveActiveSessionId,
-  runtimeConnectionLabel,
+  runtimeConnectionLabelKey,
   sessionCacheHitPercent,
   sessionCacheTokenTotals,
   sessionModelPulse,
@@ -1603,18 +1603,28 @@ describe("web topic view model", () => {
     expect(sessionInteractionLockReason(true, true, true)).toBe("mem_switch");
   });
 
-  it("reports connection state without hiding a runtime exit behind reconnect text", () => {
-    expect(runtimeConnectionLabel(false, false, false)).toBe(
-      "Connecting to runtime…",
-    );
-    expect(runtimeConnectionLabel(false, false, true)).toBe(
-      "Connection lost. Reconnecting…",
-    );
-    expect(runtimeConnectionLabel(false, false, true, 3)).toBe(
-      "Runtime unavailable. Restart timem.",
-    );
-    expect(runtimeConnectionLabel(true, false, true)).toBe("Syncing runtime…");
-    expect(runtimeConnectionLabel(true, true, true)).toBe("Runtime connected");
+  it("localizes every runtime connection state without hiding an outage", () => {
+    const keys = [
+      runtimeConnectionLabelKey(false, false, false),
+      runtimeConnectionLabelKey(false, false, true),
+      runtimeConnectionLabelKey(false, false, true, 3),
+      runtimeConnectionLabelKey(true, false, true),
+      runtimeConnectionLabelKey(true, true, true),
+    ];
+    try {
+      setLocale("en");
+      expect(keys.map((key) => t(key))).toEqual([
+        "Connecting to runtime…", "Connection lost. Reconnecting…",
+        "Runtime unavailable. Restart timem.", "Syncing runtime…", "Runtime connected",
+      ]);
+      setLocale("zh");
+      expect(keys.map((key) => t(key))).toEqual([
+        "正在连接运行时…", "连接中断，正在重连…", "运行时不可用，请重启 Timem。",
+        "正在同步运行时…", "运行时已连接",
+      ]);
+    } finally {
+      setLocale("zh");
+    }
   });
 
   it("shows the tail of a long cwd while retaining short paths verbatim", () => {

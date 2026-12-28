@@ -191,6 +191,13 @@ async function main() {
     await waitFor(() => host.wsState().hellos === 1, "first hello");
     await sleep(300);
     assert((await browser.evaluate(bannerState())) === null, "no banner while connected");
+    await browser.evaluate(`document.querySelector('.sidebar-settings-button').click()`);
+    const settingsStatus = () => browser.evaluate(`document.querySelector('.settings-runtime-status')?.textContent.trim()`);
+    await waitFor(async () => (await settingsStatus()) === (language === "zh" ? "运行时已连接" : "Runtime connected"), "settings connection status uses the current language");
+    await browser.evaluate(`[...document.querySelectorAll('.settings-center-nav button')].find(b => b.textContent.trim() === ${JSON.stringify(language === "zh" ? "关于" : "About")}).click()`);
+    await waitFor(() => browser.evaluate(`!!document.querySelector('#about-settings-title')`), "About opens");
+    assert((await settingsStatus()) === (language === "zh" ? "运行时已连接" : "Runtime connected"), "About keeps the localized header status");
+    await browser.evaluate(`document.querySelector('.settings-center-header .icon-button').click()`);
     host.knobs.acceptUpgrades = false;
     host.dropAll();
     await waitFor(async () => (await browser.evaluate(bannerState()))?.tone === "unavailable", "the unavailable banner after three failed attempts", 20000);

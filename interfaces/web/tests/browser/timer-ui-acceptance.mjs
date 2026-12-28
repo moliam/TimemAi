@@ -255,8 +255,9 @@ async function startHost() {
   const server = createServer(async (request, response) => {
     try {
       const pathname = new URL(request.url, "http://localhost").pathname;
-      const file = resolve(root, "dist", pathname === "/" ? "index.html" : pathname.slice(1));
-      assert(file.startsWith(resolve(root, "dist")), "unsafe asset path");
+      const dist = resolve(process.env.TIMEM_WEB_DIST ?? resolve(root, "dist"));
+      const file = resolve(dist, pathname === "/" ? "index.html" : pathname.slice(1));
+      assert(file.startsWith(dist + "/"), "unsafe asset path");
       const body = await readFile(file);
       response.writeHead(200, { "content-type": mime[extname(file)] ?? "application/octet-stream" });
       response.end(body);
@@ -488,7 +489,7 @@ async function main() {
     assert(await browser.evaluate(`(() => { const body = document.querySelector('${plain} .turn-user-entry.resource_observation .system-entry-text-body'); return body && body.textContent === '资源使用提醒' && body.scrollHeight <= body.clientHeight + 1 && !document.querySelector('${plain} .turn-user-entry.resource_observation .system-entry-toggle'); })()`),
       "a short system body offers no expand toggle");
     // The direction is the card's own: outgoing mail the Agent sent is a
-    // cream card in the agent's face at the right edge of the agent text
+    // neutral card in the agent's face at the right edge of the agent text
     // area, never in the user bubble; received mail is blue in both the
     // work stream and the mail-started bubble, painted by the card and not
     // by its container. Same in dark and light.
@@ -500,7 +501,8 @@ async function main() {
       const cs = getComputedStyle(el); const rect = el.getBoundingClientRect();
       const area = el.closest('.turn-stream-tools') ?? el.closest('.turn-user-frame'); const areaRect = area.getBoundingClientRect();
       const row = el.closest('.turn-work-item'); const bubble = el.closest('.turn-user-content');
-      return { bg: cs.backgroundColor, color: cs.color, font: cs.fontFamily, weight: cs.fontWeight,
+      const label = el.querySelector('.mail-route-label');
+      return { bg: cs.backgroundColor, color: cs.color, label: label && getComputedStyle(label).color, font: cs.fontFamily, weight: cs.fontWeight,
         inBubble: !!el.closest('.turn-user-frame'), right: Math.round(rect.right), left: Math.round(rect.left),
         areaRight: Math.round(areaRect.right), areaLeft: Math.round(areaRect.left),
         rowBg: row ? getComputedStyle(row).backgroundColor : null, rowIcon: row ? getComputedStyle(row.querySelector('.activity-mark')).display : null,
@@ -508,13 +510,23 @@ async function main() {
         icon: el.querySelector('.mailbox-entry-glyph')?.classList.contains('lucide-send') };
     })()`);
     const agentFace = () => browser.evaluate(`(() => { const cs = getComputedStyle(document.querySelector('[data-turn-id="mail-status"] .turn-final-delivery')); return { font: cs.fontFamily, weight: cs.fontWeight }; })()`);
+    const luminance = (rgb) => rgb.match(/\d+/g).slice(0, 3).map(Number).map((value) => value / 255)
+      .map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+      .reduce((sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i], 0);
+    const contrast = (a, b) => {
+      const [lo, hi] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+      return (hi + 0.05) / (lo + 0.05);
+    };
     const seen = {};
-    for (const theme of ["dark", "light"]) {
+    for (const width of [1280, 320]) for (const theme of ["dark", "light"]) {
+      await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: false });
       await browser.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
       const out = await mailStyle(outCard), bubble = await mailStyle(bubbleIn), stream = await mailStyle(streamIn), face = await agentFace();
       assert(out && bubble && stream, `mail cards missing in ${theme}`);
       assert(!out.inBubble && out.icon, `outgoing mail must be in the work stream with the Send icon: ${JSON.stringify(out)}`);
-      assert(out.bg !== "rgba(0, 0, 0, 0)" && out.bg !== stream.bg && out.bg !== bubble.bg, `outgoing mail is cream, not the incoming blue: ${JSON.stringify({ out, bubble, stream })}`);
+      assert(out.bg === (theme === "dark" ? "rgb(29, 37, 35)" : "rgb(255, 255, 255)"), `outgoing mail uses the neutral surface in ${theme}: ${out.bg}`);
+      assert(bubble.bg === (theme === "dark" ? "rgb(38, 55, 70)" : "rgb(217, 237, 255)"), `incoming mail retains its blue in ${theme}: ${bubble.bg}`);
+      assert(contrast(out.color, out.bg) >= 4.5 && contrast(out.label, out.bg) >= 4.5, `outgoing text and route contrast in ${theme}: ${JSON.stringify(out)}`);
       assert(out.font === face.font && out.weight === face.weight, `outgoing mail uses the agent text face: ${JSON.stringify({ out, face })}`);
       assert(out.rowBg === "rgba(0, 0, 0, 0)" && out.rowIcon === "none" && out.rowIcon !== null, `the supplement row does not frame outgoing mail: ${JSON.stringify(out)}`);
       assert(Math.abs(out.right - out.areaRight) <= 1, `outgoing mail is aligned to the right edge of the agent text area: ${JSON.stringify(out)}`);
@@ -523,6 +535,7 @@ async function main() {
       assert(bubble.bubbleBg === "rgba(0, 0, 0, 0)", `a mail-only bubble adds no fill of its own: ${JSON.stringify(bubble)}`);
       seen[theme] = { out: out.bg, in: bubble.bg };
     }
+    await browser.call("Emulation.clearDeviceMetricsOverride", {});
     assert(seen.dark.out !== seen.light.out && seen.dark.in !== seen.light.in, `both themes paint mail: ${JSON.stringify(seen)}`);
     await browser.evaluate(`document.documentElement.dataset.theme = "dark"`);
     // The incoming card is built to be read, in both themes and at 320px:

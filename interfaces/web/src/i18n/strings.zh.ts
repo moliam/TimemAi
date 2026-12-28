@@ -475,6 +475,11 @@ export const zh = {
     endpointMissing: "接入点已删除，请重新选择",
   },
   runtime: {
+    statusConnecting: "正在连接运行时…",
+    statusReconnecting: "连接中断，正在重连…",
+    statusUnavailable: "运行时不可用，请重启 Timem。",
+    statusConnected: "运行时已连接",
+    statusSyncing: "正在同步运行时…",
     disconnectedTitle: "连接已断开",
     disconnectedDetail: "正在重新连接 Timem 运行时…重连前暂停发送与 Agent 变更。",
     unavailableTitle: "Timem 暂时不可用",

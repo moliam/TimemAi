@@ -486,7 +486,7 @@ export function suggestSessionWorkspaces(
   });
 }
 
-export function runtimeConnectionLabel(
+export function runtimeConnectionLabelKey(
   connected: boolean,
   snapshotReady: boolean,
   runtimeEverConnected: boolean,
@@ -494,11 +494,11 @@ export function runtimeConnectionLabel(
 ) {
   if (!connected && runtimeEverConnected) {
     return reconnectAttempt >= 3
-      ? "Runtime unavailable. Restart timem."
-      : "Connection lost. Reconnecting…";
+      ? "runtime.statusUnavailable"
+      : "runtime.statusReconnecting";
   }
-  if (!connected) return "Connecting to runtime…";
-  return snapshotReady ? "Runtime connected" : "Syncing runtime…";
+  if (!connected) return "runtime.statusConnecting";
+  return snapshotReady ? "runtime.statusConnected" : "runtime.statusSyncing";
 }
 
 /** Which fact locks a control while the runtime is not usable. A stable key,

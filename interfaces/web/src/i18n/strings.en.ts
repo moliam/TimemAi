@@ -478,6 +478,11 @@ export const en: Strings = {
     endpointMissing: "Endpoint removed. Choose another option.",
   },
   runtime: {
+    statusConnecting: "Connecting to runtime…",
+    statusReconnecting: "Connection lost. Reconnecting…",
+    statusUnavailable: "Runtime unavailable. Restart timem.",
+    statusConnected: "Runtime connected",
+    statusSyncing: "Syncing runtime…",
     disconnectedTitle: "Connection lost",
     disconnectedDetail: "Reconnecting to Timem runtime… sending and Agent changes are paused until it reconnects.",
     unavailableTitle: "Timem is temporarily unavailable",
