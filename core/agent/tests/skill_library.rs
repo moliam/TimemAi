@@ -1580,9 +1580,12 @@ fn the_aboutme_index_lists_every_on_demand_guide_under_its_skill_row() {
             "timem://skills/timem-aboutme/guides/feishu-connection.md",
             "connecting Feishu",
         ),
+        // The guide keeps its id and URI; its occasion names the role
+        // ("team admin"), not the whole sentence (the role's display name
+        // in parentheses is wording, not contract).
         (
             "timem://skills/timem-aboutme/guides/team-lead.md",
-            "team lead",
+            "team admin",
         ),
         (
             "timem://skills/timem-aboutme/guides/team-member.md",
