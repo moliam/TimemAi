@@ -922,8 +922,11 @@ fn team_role_texts_keep_their_verbatim_spacing() {
     // tracking table. The two double spaces and the curly `Don’t` are part
     // of the wording, as is the straight `member's`.
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("order,  to make"));
+    // The two duties the user added sit between ordering the work and seeing
+    // it through: members must know their roles and tasks, and the admin owns
+    // the quality of the whole project/results/architecture.
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains(
-        "efficient manner, accompishing the task. Oversee the work and see it through to QUALIFIED completion.  Don’t let minor issues stop you halfway and leave work unfinished.\nDon't dive into"
+        "efficient manner, accompishing the task. You are responsible for making members well know their role and responsibilities, assigned tasks. You are responsible for the whole project/results/architecture's good quality. Oversee the work and see it through to QUALIFIED completion.  Don’t let minor issues stop you halfway and leave work unfinished.\nDon't dive into"
     ));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("administration.  You should focus on  and maintain a member's  role assignments/ professional field/ work state tracking table"));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("proper agent.\nUse multi-Agent"));
